@@ -409,8 +409,18 @@ def _native_parameter_row(source):
     """A literal native rule-table row, not an arbitrary financial-data row."""
     if not source.get('table') or source.get('structural_header') or source.get('row',0)<2:return False
     cells=source['text'].split('|')
-    return len(cells)>1 and bool(normalized(cells[0])) and any(
-        re.fullmatch(r'[+-]?(?:\d+(?:,\d{3})*(?:\.\d+)?|\.\d+)(?:%|‰)?',normalized(c)) for c in cells[1:])
+    if len(cells)<2 or not normalized(cells[0]):return False
+    numeric=r'[+-]?(?:\d+(?:,\d{3})*(?:\.\d+)?|\.\d+)(?:%|‰)?'
+    if any(re.fullmatch(numeric,normalized(c)) for c in cells[1:]):return True
+    # Native allocation matrices can use multiple conditional rate lines
+    # in one cell (e.g. coefficient followed by its applicable branch).
+    # Whitespace/line boundaries are physical, not new formula prose.
+    conditional=0
+    for c in cells[1:]:
+        lines=[line.strip() for line in c.splitlines() if line.strip()]
+        if len(lines)>1 and all(re.fullmatch(numeric+r'\s*[^\d%‰=+*/\n][^\n]*',line) for line in lines):
+            conditional+=1
+    return conditional>0
 
 
 def _native_parameter_owner(source):
@@ -655,6 +665,9 @@ def _validate_unit(uid,source,selected):
         raise ProgramError(f'{uid} 真实财务授权规则不能作为上下文忽略',owner='scope_mapping',kind='coverage')
     if source.get('superseded_entirely') and disposition!='context':
         raise ProgramError(f'{uid} 已被真实财务版本 {source["superseded_by"]} 替代，不得继续把旧口径编入计算',owner='scope_mapping',kind='coverage')
+    if (disposition=='context' and not source.get('superseded_entirely') and
+        _native_parameter_owner(source) and not re.search(r'示例|举例|作废|废止|旧版',source.get('title',''))):
+        raise ProgramError(f'{uid} 为原生制度表中的实际费率/比例/系数行，不能作为背景忽略；请按原文登记有效参数规则',owner='scope_mapping',kind='coverage')
     decision={'disposition':disposition,'reason':selected['reason'],'source':source}
     obligations={};found_formulas=[]
     assertions=[] if source.get('superseded_entirely') else explicit_binding_assertions(source.get('active_text',source['text']))

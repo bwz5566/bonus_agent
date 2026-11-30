@@ -202,7 +202,7 @@ def test_native_elapsed_category_dispatch_must_select_actual_new_old_rate_column
     from bonus_agent.adaptive_compiler import verify_progressive_amounts
     from bonus_agent.commission_sources import ParameterTable
     c=Catalog([])
-    c.tables['T1']=ParameterTable('T1','policy.pptx',1,1,'合同阶梯',[['销售额','新合同','老合同'],['100元以下','10%','5%'],['100元以上','20%','10%']])
+    c.tables['T1']=ParameterTable('T1','policy.pptx',1,1,'合同阶梯',[['销售额','新合同','旧合同'],['100元以下','10%','5%'],['100元以上','20%','10%']])
     metrics={'base':{'expr':100,'rules':[]},'source_elapsed_category:orders:dates:start':{
         'label':'期限类别','expr':op('if',op('gt',key('age'),12),'老合同','新合同'),'rules':['r']}}
     schedules={k:{'method':'progressive','layout':{'table':'T1','orientation':'rows','rows':[2,3],'band_column':1,'rate_column':i},'rules':['r']} for k,i in [('young',2),('old',3)]}
@@ -219,6 +219,88 @@ def test_native_elapsed_category_dispatch_must_select_actual_new_old_rate_column
     with pytest.raises(ProgramError,match='显式分类阶梯') as failure:
         verify_progressive_amounts(metrics,schedules,rules,financial_ids={'amount'},catalog=c)
     assert len(failure.value.details['dispatch_evidence'][0]['incorrect_physical_rate_columns'])==2
+
+
+def test_real_progressive_family_replans_split_category_and_amount_then_binds_physical_axes():
+    from bonus_agent.adaptive_compiler import (progressive_binding_families,regroup_progressive_outline,
+        native_progressive_contract,build_native_progressive_fragment,native_interval_layouts,
+        _compile_prefix,_empty_fragment,_merge_fragment,verify_progressive_amounts)
+    from bonus_agent.commission_sources import ParameterTable
+    c,ds,_,plan,_=fixture()
+    c.tables['T1']=ParameterTable('T1','policy.pptx',1,1,'北部阶梯',
+        [['销售额','新合同','旧合同'],['100元以下','10%','5%'],['100元以上','20%','10%']])
+    c.tables['T2']=ParameterTable('T2','policy.pptx',2,1,'南部阶梯',
+        [['销售额','新合同','旧合同'],['100元以下','8%','4%'],['100元以上','16%','8%']])
+    rules={
+        'r1':{'unit':'a','quote':'按部门对应超额累进阶梯比例计算','phase':'project_policy'},
+        'r2':{'unit':'b','quote':'阶梯奖励按合同的计算基数算','phase':'project_policy'},
+        'r3':{'unit':'c','quote':'北部的阶梯奖励率使用北部表','phase':'project_policy'},
+        'r4':{'unit':'d','quote':'实际金额按合同汇总','phase':'project_policy'},
+        'r5':{'unit':'e','quote':'欠款标记独立核对','phase':'project_policy'}}
+    units={r['unit']:{'text':r['quote']} for r in rules.values()}
+    units['a']['text']='阶梯奖励 | '+rules['r1']['quote']
+    available=_empty_fragment()
+    for tid,table in native_interval_layouts(c).items():
+        for form in table['forms']:
+            available['schedules'][form['id']]={'layout':form['layout'],'method':'progressive','negative':'signed','below':'first','bound_unit':'raw','rate_unit':'percent','includes':[True,True],'rules':['r1']}
+    category='source_category:orders:office';age='source_elapsed_category:orders:date:launch'
+    available['metrics']={'base':{'label':'合同计算基数','type':'number','rules':['r4'],'owner':'project_policy','expr':query('$project','sum',fld('revenue'))},
+        category:{'label':'部门（原文归类）','type':'text','rules':['r3'],'owner':'project_policy','expr':key('office')},
+        age:{'label':'原文月龄类别','type':'text','rules':['r3'],'owner':'project_policy','expr':op('if',op('eq',key('office'),'N'),'新合同','老合同')}}
+    outline={'groups':[{'id':'base','purpose':'先基数','rules':['r4'],'metrics':{'base':'合同计算基数'}},
+        {'id':'category','purpose':'错误地仅允许类别','rules':['r1','r3'],'metrics':{'category_only':'类别字符串'}},
+        {'id':'amount','purpose':'实际金额','rules':['r2'],'metrics':{'another_amount':'阶梯金额'}},
+        {'id':'other','purpose':'独立欠款标记','rules':['r5'],'metrics':{'other':'欠款标记'}}]}
+    families=progressive_binding_families(rules,units,available['schedules'])
+    assert [f['rules'] for f in families]==[['r1','r2','r3']]
+    repaired,bindings,changes=regroup_progressive_outline(outline,families)
+    assert len(repaired['groups'])==3 and repaired['groups'][0]==outline['groups'][0] and repaired['groups'][-1]==outline['groups'][-1]
+    group=repaired['groups'][1];family=bindings[group['id']]
+    assert group['metrics']=={} and set(group['rules'])=={'r1','r2','r3'} and changes[0]['old_groups']==['category','amount']
+    proof=native_progressive_contract(c,family,available,rules)
+    assert proof['mode']=='table_age' and proof['age_metric']==age and proof['required_base']=='base'
+    domains={category:[{'value':'N'},{'value':'S'}],age:[{'value':'新合同'},{'value':'老合同'}]}
+    binding={'base_metric':'base','selectors':[category],'cases':[{'values':['N'],'table':'T1'},{'values':['S'],'table':'T2'}]}
+    f=build_native_progressive_fragment(family,binding,available,domains,proof,owner='project_policy')
+    result=next(iter(f['metrics']))
+    assert len(f['metrics'][result]['expr']['tier']['cases'])==4
+    combined=deepcopy(available);_merge_fragment(combined,f,'project_policy')
+    verify_progressive_amounts(combined['metrics'],combined['schedules'],rules,financial_ids={result},catalog=c)
+    p=_compile_prefix(c,ds,plan['population'],combined,'2027-01')
+    assert {v['key_values']['office']:v['metrics'][result] for v in p.basis()['projects'].values()}=={'N':D(230),'S':D(60)}
+    for invalid in ({**binding,'cases':binding['cases'][:1]},
+                    {**binding,'cases':binding['cases']+[binding['cases'][0]]},
+                    {**binding,'base_metric':'raw_sales_guess'}):
+        with pytest.raises(ProgramError):build_native_progressive_fragment(family,invalid,available,domains,proof,owner='project_policy')
+    # Exercise the actual formal compilation path, including automatic
+    # replan and independently-reviewed-binding receipt creation.
+    from bonus_agent.adaptive_compiler import AdaptiveCompiler
+    from bonus_agent.recovery import fingerprint
+    for rid,r in rules.items():
+        r.update(meaning=r['quote'],kind='policy',operation='calculation',source={'file':'policy.md','where':rid})
+        units[r['unit']].update(file='policy.md',where=rid)
+    phase={k:v for k,v in rules.items() if k in family['rules']}
+    state={'specs':{},'receipts':{}};calls=[];events=[]
+    def request(name,data,prompt,validate,**kwargs):
+        calls.append(name)
+        if name.endswith('/outline'):
+            v={'groups':deepcopy(outline['groups'][1:3])}
+        else:
+            assert '/tier_binding/' in name
+            assert data['rules']['r1']['quote']==rules['r1']['quote']
+            assert data['source_binding_proof']['mode']=='table_age'
+            v=deepcopy(binding)
+        validate(v)
+        state['specs'][name]=deepcopy(v)
+        state['receipts'][name]={'status':'PASS','reviewer':'test-independent','output':fingerprint(v)}
+        return v
+    comp=AdaptiveCompiler(c,'2027-01',request,lambda *a:events.append(a),state)
+    scope={'datasets':{'orders':ds['orders']},'population':plan['population']}
+    compiled=comp._compile_phase('project_policy',phase,rules,units,ds,scope,available)
+    assert compiled['metrics']==f['metrics']
+    assert len(calls)==2 and any('/tier_binding/' in x for x in calls)
+    assert any('outline/replan' in x[0] for x in events)
+    assert any(r.get('confidence')=='deterministic_native_progressive_binding' for r in state['receipts'].values())
 
 
 def test_binding_duplicate_grain_is_not_a_model_default():
@@ -549,6 +631,17 @@ def test_native_parameter_row_owner_is_invariant_to_model_spelling_and_numeric_v
     # Normalization must be idempotent across checkpoint revalidation.
     again,_=validate_clause_chunk({'table-row':unit},proposal)
     assert again==ob
+
+
+def test_conditional_role_rate_cells_are_operative_person_parameters():
+    unit={'file':'policy.pptx','where':'P3.T2.R3','text':'服务负责人 | 40 直营\n30 渠道 | 35 直营\n25 渠道',
+          'table':'T2','row':3,'title':'合同岗位分成比例','table_header':['','新合同','旧合同']}
+    clause={'quote':unit['text'],'meaning':'实际条件角色费率','kind':'table','level':'primary','operation':'parameter'}
+    proposal={'units':{'r':{'disposition':'operative','reason':'原文条件数值','clauses':[clause]}}}
+    ob,_=validate_clause_chunk({'r':unit},proposal)
+    assert ob['r:1']['phase']=='roster' and ob['r:1']['level']=='person'
+    with pytest.raises(ProgramError,match='实际费率/比例/系数行'):
+        validate_clause_chunk({'r':unit},{'units':{'r':{'disposition':'context','reason':'误将条件数字当说明','clauses':[]}}})
 
 
 def test_interval_matrix_header_is_structure_not_a_parameter_obligation():
@@ -946,6 +1039,44 @@ def test_small_remaining_calculation_compiles_without_replanning_accepted_metric
     assert result['metrics']['sales_net']==old['metrics']['sales_net']
 
 
+@pytest.mark.parametrize('failure_kind',['coverage','material'])
+def test_actual_failed_metric_plan_reopens_only_local_output_contract_not_business_material(failure_kind):
+    from bonus_agent.adaptive_compiler import AdaptiveCompiler,_empty_fragment
+    c,ds,_,plan,_=fixture();scope={'datasets':{'orders':ds['orders']},'population':plan['population']}
+    units={'R1':{'text':'净销售额按合同合计','file':'policy.md','where':'第1行'},
+           'R2':{'text':'奖励金额按净销售额核算','file':'policy.md','where':'第2行'}}
+    rules={rid:{'unit':rid,'quote':u['text'],'meaning':u['text'],'phase':'project_policy','kind':'policy','operation':'calculation'} for rid,u in units.items()}
+    calls=[];events=[]
+    def request(name,data,prompt,validate,**kwargs):
+        calls.append(name)
+        if name.endswith('/outline'):
+            v={'groups':[{'id':'base','purpose':'先真实基数','rules':['R1'],'metrics':{'sales_net':'净额'}},
+                         {'id':'mistaken_plan','purpose':'误将金额只允许文字分类','rules':['R2'],'metrics':{'category_only':'类别'}}]}
+        elif name.endswith('/group/base'):
+            v=_empty_fragment();v['metrics']['sales_net']={**plan['metrics']['sales_net'],'rules':['R1']}
+        elif name.endswith('/group/mistaken_plan'):
+            raise ProgramError('计划输出不能表达实际金额' if failure_kind=='coverage' else '实际原始证明材料缺少',
+                owner='project_policy',kind=failure_kind,rules=['R2'],details={'local_attempts_exhausted':True})
+        else:
+            assert '/group/replan_' in name
+            assert data['group']['metrics']=={} and data['group']['rules']==['R2']
+            assert 'sales_net' in data['available_metrics']
+            assert data['replan_evidence']['old_group']['metrics']=={'category_only':'类别'}
+            v=_empty_fragment();v['metrics']['actual_reward']={'label':'实际奖励金额','type':'number','expr':ref('sales_net'),'rules':['R2']}
+        validate(v);return v
+    compiler=AdaptiveCompiler(c,'2027-01',request,lambda *args:events.append(args),{'specs':{},'receipts':{}})
+    if failure_kind=='material':
+        with pytest.raises(ProgramError,match='材料缺少'):
+            compiler._compile_phase('project_policy',rules,rules,units,scope['datasets'],scope,_empty_fragment())
+        assert not any('replan' in x for x in calls)
+    else:
+        result=compiler._compile_phase('project_policy',rules,rules,units,scope['datasets'],scope,_empty_fragment())
+        assert set(result['metrics'])=={'sales_net','actual_reward'}
+        assert calls.count('adaptive/project_policy/group/base')==1
+        assert len([x for x in calls if '/group/replan_' in x])==1
+        assert any('local_replan' in x[0] and x[1] for x in events)
+
+
 def test_standalone_literal_amount_cannot_gain_unstated_freeze_round_or_sign_constraint():
     from bonus_agent.adaptive_compiler import materialize_literal_group,_empty_fragment
     quote='奖励总额 | 净额*费率';rules={'R':{'unit':'U','phase':'hold_policy','kind':'formula','operation':'funding','quote':quote,'formula':'净额*费率'}}
@@ -1016,6 +1147,21 @@ def test_explicit_group_budget_uses_full_month_category_and_bound_reference_not_
     assert proof2['R1']['derived_reference_relation']['target_fields']==['month','shop']
     unproved=deepcopy(missing);unproved['budget']['rules']=[];unproved['budget']['grain']['rules']=[]
     assert source_group_budget_coefficients(c,scope,unproved,units,whole_row,attrs,schedules,'2027-01',probe)==({},set(),{})
+    # A reviewed generic relation can still use the wrong primary field.
+    # The explicit original column pair and actual unique budget grain
+    # repair the binding itself, even when the model omitted its rule ID.
+    from bonus_agent.adaptive_compiler import normalize_reference_relationships
+    wrong=deepcopy(unproved);wrong['budget']['purpose']='lookup'
+    wrong['budget']['relationships']=[{'fields':['plan_month','plan_store'],'target':'sales','target_fields':['month','order'],
+        'cardinality':'optional_many','rules':['C']}]
+    witnessed={**whole_row,'C':{'phase':'scope_mapping','operation':'population','quote':'参考表中有但订单中不存在的对象不参与核算。'}}
+    ref={'datasets':{'budget':wrong['budget']},'checks':[]}
+    repairs=normalize_reference_relationships(scope,ref,witnessed,catalog=c)
+    assert any(x.get('new_target_fields')==['month','shop'] for x in repairs)
+    assert wrong['budget']['relationships'][0]['target_fields']==['month','shop']
+    assert 'R1' in wrong['budget']['relationships'][0]['rules']
+    assert normalize_reference_relationships(scope,ref,witnessed,catalog=c)==[]
+    assert source_group_budget_coefficients(c,scope,wrong,units,witnessed,attrs,schedules,'2027-01',probe)[0]==metrics
     ambiguous=deepcopy(missing);ambiguous['budget']['grain']['keys'].append('extra')
     ambiguous['budget']['fields']['extra']={'kind':'month','nullable':False}
     assert source_group_budget_coefficients(c,scope,ambiguous,units,whole_row,attrs,schedules,'2027-01',probe)==({},set(),{})
