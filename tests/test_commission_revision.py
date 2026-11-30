@@ -126,6 +126,40 @@ def test_specific_feedback_must_have_actual_findings_and_literal_evidence():
     assert cr.relevant_findings(catalog,'basis_review',{'feedback_findings':[row]},requests,{'R1'})==[row]
     row['evidence'][0]['quote']='虚构的系数';
     with pytest.raises(cr.RevisionError,match='不在原文'):cr.relevant_findings(catalog,'basis_review',{'feedback_findings':[row]},requests,{'R1'})
+    row['evidence']=[{'id':'R1'}]
+    hydrated=cr.relevant_findings(catalog,'basis_review',{'feedback_findings':[row]},requests,{'R1'})
+    assert hydrated[0]['evidence']==[{'id':'R1','quote':'毛利缺值系数为1'}]
+    assert row['evidence']==[{'id':'R1'}]  # preserve the actual model response
+
+
+def test_global_revision_review_uses_bounded_examples_and_real_material_cells(tmp_path):
+    from openpyxl import Workbook
+    from bonus_agent.commission_sources import Catalog
+    source=tmp_path/'actual-assignments.xlsx';book=Workbook();ws=book.active;ws.title='Assignments'
+    ws.append(['单号','销售人员']);ws.append(['A1','陈甲']);ws.append(['B2','郑乙']);book.save(source);book.close()
+    catalog=Catalog([source]);catalog.blocks['R1']={'file':'policy.md','where':'第1行','text':'实际人员份额规则'}
+    request={'id':'material-fix','kind':'material_correction','description':'更正 Assignments B2 与 B3 的姓名',
+             'project_keys':[],'source_changes':[source.name],
+             'actual_file_versions':[{'file':source.name,'before':'old','after':'new'}]}
+    projects={str(i):{'key':str(i),'key_values':{'order':str(i)},'metrics':{'gross':i},'total':i,
+                      'payable':i,'alloc':i,'destinations':{}} for i in range(501)}
+    basis={'projects':projects,'totals':{'alloc':125250},'checks':{'projects':501,'funding_checks':501},'metric_fields':{'gross':'总额'}}
+    context=cr.review_context(catalog,{'requests':[request]},'basis_review',basis,None,[])
+    assert len(context['actual_project_indicators'])<=12
+    assert context['project_review_scope']['total_projects']==501
+    assert context['project_review_scope']['all_object_checks']['funding_checks']==501
+    evidence_id=context['required_evidence_ids'][request['id']][0][0]
+    literal=context['source_evidence'][evidence_id]['text']
+    assert 'Assignments!B2 = 陈甲' in literal and 'Assignments!B3 = 郑乙' in literal
+    assert '修订前 old；当前 new' in literal
+    finding={'id':request['id'],'identified':'姓名更正','checked':'读取实际两处单元格','conclusion':'当前姓名已核验','disposition':'verified','evidence':[{'id':evidence_id}]}
+    assert cr.relevant_findings(catalog,'basis_review',{'feedback_findings':[finding]},[request],set(context['source_evidence']),context['required_evidence_ids'])[0]['evidence'][0]['quote']==literal
+    finding['evidence']=[{'id':'R1'}]
+    with pytest.raises(cr.RevisionError,match='缺少该事项'):
+        cr.relevant_findings(catalog,'basis_review',{'feedback_findings':[finding]},[request],{'R1'},context['required_evidence_ids'])
+    targeted=cr.review_context(catalog,{'requests':[dict(request,project_keys=['498','499'])]},'basis_review',basis,None,[])
+    assert [x['key'] for x in targeted['actual_project_indicators']]==['498','499']
+    assert targeted['project_review_scope']['all_explicit_targets_included']
 
 
 def test_material_scope_requires_actual_unchanged_source_namespace(tmp_path):

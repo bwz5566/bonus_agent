@@ -994,7 +994,7 @@ def run_chain(llm,paths,out,*,scenario,period=None,answers=None,resume=True,max_
         # enable deeper reasoning only for a specific unresolved dispute.
         requests=scoped.get('requests',[])
         if requests:
-            instructions+='\n逐一回应 financial_revision.requests。PASS 必须附 feedback_findings 数组，每条 {id,identified,checked,disposition:"corrected/retained/verified",conclusion,evidence:[{id:"实际提供的原文ID",quote:"连续原文"}]}。解释改前改后为何变化或为何保持，不用期望值选规则。仍缺口径返回带已识别内容、缺项、影响和示例的 questions。'
+            instructions+='\n逐一回应 financial_revision.requests。PASS 必须附 feedback_findings 数组，每条 {id,identified,checked,disposition:"corrected/retained/verified",conclusion,evidence:[{id:"实际提供的来源ID"}]}。证据ID只能从 source_evidence 的键选择；required_evidence_ids 中每个事项的每组至少选择一个ID。程序会逐字装入实际来源，无须抄写 quote；不要将反馈ID或条款子ID当成来源ID。材料更正核对实际文件版本及单元格，只能声称已提供的真实证据能证明的内容。全局规则核验基于真实合同、全对象程序检查及代表项目，不从样本推断总额。解释变化或保持原因，不用期望值选规则。仍缺口径返回已识别内容、缺项、影响及示例的 questions。'
         feedback='';protocol_retry=False
         for attempt in range(2):
             r=ask(checker,name,data,instructions,review=True,think=((bool(dispute) or bool(feedback)) and not protocol_retry) if adaptive else (name=='basis_review' or bool(dispute) or bool(feedback)),feedback=feedback)
@@ -1007,11 +1007,14 @@ def run_chain(llm,paths,out,*,scenario,period=None,answers=None,resume=True,max_
                 continue
             if r.get('status')!='PASS' or not requests:break
             try:
-                state.setdefault('revision_findings',{})[name]=rv.relevant_findings(catalog,name,r,requests,set(scoped.get('source_evidence',{})))
+                state.setdefault('revision_findings',{})[name]=rv.relevant_findings(catalog,name,r,requests,set(scoped.get('source_evidence',{})),scoped.get('required_evidence_ids'))
                 break
             except rv.RevisionError as exc:
                 feedback=str(exc)
                 if attempt:raise ChainError(feedback) from exc
+                # Source-ID/format errors are protocol errors, not a reason to
+                # send the entire financial context through deeper reasoning.
+                protocol_retry=True
         if r.get('status')=='PASS':
             state['receipts'][name]={'status':'PASS','inputs':inp,'semantic_inputs':semantic_inp,'reviewer':checker.name,'review':r.get('reason',''),'confidence':'independent_model+all_object_arithmetic'}
             event(name,True,{'receipt':state['receipts'][name]});return None

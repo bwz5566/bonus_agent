@@ -145,7 +145,8 @@ class Contracts:
         reply={'status':'PASS','reason':'fixture independent contract review'}
         if node in ('basis_review','settlement_review') and revision.get('requests'):
             sources=revision['source_evidence'];sid=next((k for k in sources if k.startswith('Rrev_')),next(iter(sources)))
-            quote=sources[sid]['text'];reply['feedback_findings']=[{'id':r['id'],'identified':r['description'],'checked':'实际来源及逐项计算','disposition':'corrected','conclusion':'按明确的新规则或名单处理，原始记录保留','evidence':[{'id':sid,'quote':quote}]} for r in revision['requests']]
+            must=revision.get('required_evidence_ids',{})
+            reply['feedback_findings']=[{'id':r['id'],'identified':r['description'],'checked':'实际来源及逐项计算','disposition':'corrected','conclusion':'按明确的新规则或名单处理，原始记录保留','evidence':[{'id':group[0]} for group in must.get(r['id'],[[sid]])]} for r in revision['requests']]
         return json.dumps(reply,ensure_ascii=False)
 
 

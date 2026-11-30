@@ -883,30 +883,125 @@ def feedback_context(out, revision, node, state, data, *, diagnosed=False):
     old = baseline(out, revision)
     result = {'revision': revision['id'], 'requests': requests,
               'constraint': '异议不是新制度；只按原件或明确授权的新规则处理。反例用于定位，不以期望金额反推参数。'}
+    if node in ('basis_review', 'settlement_review'):
+        before, after = old.get('files', {}), state.get('files', {})
+        for request in requests:
+            if request['kind'] != 'material_correction':continue
+            changed = request.get('source_changes') or sorted(k for k in set(before)|set(after) if before.get(k)!=after.get(k))
+            request['actual_file_versions'] = [{'file':name, 'before':before.get(name), 'after':after.get(name)} for name in changed]
+            if not changed:
+                request['actual_periods'] = {'before':old.get('period'), 'after':state.get('period')}
     if node in BINDINGS and node in old.get('specs', {}):
         result['previous_contract'] = old['specs'][node]
     if node in ('basis_review', 'settlement_review') and old.get('basis'):
         keys = {k for r in requests for k in r.get('project_keys', [])}
         old_projects = old['basis']['projects']
         if keys:
-            result['previous_target_projects'] = {k: old_projects[k] for k in sorted(keys & set(old_projects))}
+            result['previous_target_projects'] = {k: _review_project(old_projects[k]) for k in sorted(keys & set(old_projects))}
         result['previous_totals'] = old['basis']['totals']
     return result
+
+
+def _review_project(project):
+    """Keep the executed values, not the serialized per-row query history."""
+    fields = ('key','key_values','metrics','total','payable','alloc','destinations') if 'metrics' in project else ('key','route','region','old','frozen') + INDICATORS
+    return {k:project.get(k) for k in fields}
+
+
+def _material_review_sources(catalog, request):
+    """Register physical current-source evidence for a material correction.
+
+    The authorized description proves the requested correction, not that the
+    workbook now contains it. Use actual cells when an A1 coordinate is given;
+    otherwise expose the real input version and a bounded physical preview.
+    Never invent a sheet, cell, previous value, or a source for a removed file.
+    """
+    from openpyxl.utils import column_index_from_string, get_column_letter
+    description = ' '.join(str(request.get(k,'') or '') for k in ('description','evidence'))
+    coordinates = list(dict.fromkeys(re.findall(r'(?<![A-Za-z0-9_])\$?([A-Z]{1,3})\$?([1-9]\d{0,6})(?![A-Za-z0-9_])',description)))
+    versions = request.get('actual_file_versions') or [{'file':Path(name).name} for name in request.get('source_changes',[])]
+    blocks = {}
+    def register(file, where, text):
+        block = {'file':file,'where':where,'text':text}
+        sid = 'M'+fingerprint(block)[:20]
+        catalog.blocks[sid] = block;blocks[sid] = block
+        return sid
+    required = []
+    for version in versions:
+        name = Path(version['file']).name
+        sheets = [s for s in catalog.sheets.values() if s.file==name]
+        original = {k:v for k,v in catalog.blocks.items() if k.startswith('R') and v.get('file')==name}
+        paths = [p for p in getattr(catalog,'paths',[]) if Path(p).name==name]
+        physical = bool(sheets or original or paths or any(t.file==name for t in catalog.tables.values()))
+        matching = [s for s in sheets if s.name in description]
+        explicit = matching or (sheets if len(sheets)==1 else [])
+        cells = []
+        for sheet in explicit:
+            for col, row in coordinates:
+                r,c = int(row),column_index_from_string(col)
+                if c>16384 or r>len(sheet.rows) or c>len(sheet.rows[r-1]):continue
+                value = sheet.literal(r,c,display=True)
+                cells.append(f'{sheet.name}!{get_column_letter(c)}{r} = {value if value is not None else "<空白>"}')
+        index = [f'{s.name}（{len(s.rows)}行）' for s in sheets]
+        facts = [f'当前实际来源：{name}；'+('已读取' if physical else '不在当前材料中')]
+        if 'before' in version or 'after' in version:
+            facts.append(f'版本指纹：修订前 {version.get("before") or "未记录"}；当前 {version.get("after") or "未列入"}')
+        if index:facts.append('物理工作表：'+'；'.join(index))
+        if cells:
+            facts.append('当前实际单元格：'+'；'.join(cells))
+        else:
+            # A broad correction without coordinates gets real source data,
+            # not fabricated details about which cell changed.
+            for sheet in (matching or sheets)[:4]:
+                for i in sheet.header_candidates(1)[:1]:
+                    for r in range(i,min(len(sheet.rows),i+1)+1):
+                        raw = ' | '.join(f'{get_column_letter(c)}={str(sheet.literal(r,c,display=True))[:180]}' for c,v in enumerate(sheet.rows[r-1],1) if v is not None)
+                        if raw:facts.append(f'{sheet.name}!{r}: {raw}')
+            for block in list(original.values())[:2]:facts.append(f'{block["where"]}: {block["text"][:800]}')
+        sid = register(name,'实际材料修订核验','\n'.join(facts))
+        required.append([sid])
+    if not versions:
+        # A period-only or file-order correction can legitimately have no
+        # changed file. Cite the observed current physical inventory and period.
+        inventory = [f'{s.file}/{s.name}: {len(s.rows)}行' for s in catalog.sheets.values()]
+        periods=request.get('actual_periods',{})
+        text = f'实际核算期间：修订前 {periods.get("before")}；当前 {periods.get("after")}。当前物理工作表：'+'；'.join(inventory)
+        required.append([register('当前实际材料清单','来源与期间',text)])
+    return blocks, required
 
 
 def review_context(catalog, scoped, node, basis, settlement, overrides):
     """Give reviewers actual counterexamples, not an aggregate or all chat.
 
-    All project keys/indicators are available for an unspecified basis dispute;
-    explicit targets get complete rows and actual physical source snippets.
+    Explicit targets get complete rows and physical source snippets. A global
+    rule correction gets representative actual projects plus the all-object
+    deterministic checks; do not repeat the full population in each prompt.
     """
     projects = (basis or {}).get('projects', {})
     keys = {k for r in scoped['requests'] for k in r.get('project_keys', [])}
-    current = {k: p for k,p in projects.items() if not keys or k in keys}
+    if keys:
+        current = {k:p for k,p in projects.items() if k in keys}
+    elif len(projects)<=12:
+        current = dict(projects)
+    else:
+        # Representative complete projects, including negative/zero/frozen
+        # funding patterns when present; never infer totals from this sample.
+        groups = {}
+        for k,p in projects.items():
+            value=p.get('alloc',0) if 'alloc' in p else p.get('pool',0)
+            try:sign=Decimal(str(value)).compare(Decimal(0))
+            except (InvalidOperation,ValueError):sign=0
+            feature=(sign,tuple(sorted(x for x,v in p.get('destinations',{}).items() if v)),p.get('region'),p.get('old'))
+            groups.setdefault(feature,k)
+        order=list(projects);selected=list(dict.fromkeys([order[0],order[-1],*groups.values()]))[:12]
+        current={k:projects[k] for k in selected}
     if node == 'basis_review':
-        scoped['actual_project_indicators'] = [{k:p.get(k) for k in ('key','key_values','metrics','total','payable','alloc','destinations')} if 'metrics' in p else {k:p.get(k) for k in ('key','route','region','old','frozen') + INDICATORS} for p in current.values()]
+        scoped['actual_project_indicators'] = [_review_project(p) for p in current.values()]
         scoped['current_totals'] = (basis or {}).get('totals', {})
         checks=(basis or {}).get('checks',{})
+        scoped['project_review_scope']={'total_projects':len(projects),'included_projects':len(current),'explicit_target_count':len(keys),'all_explicit_targets_included':not bool(keys-set(current)),
+            'note':'未指定项目的全局规则仅展示实际代表项目；全体项目资金与算术核验由程序完成，样本不能替代全体总额。',
+            'all_object_checks':{k:checks[k] for k in ('projects','population_rows','arithmetic_checks','funding_checks') if k in checks}}
         scoped['diagnostic_priority']={'default_counts':checks.get('default_counts',{}),'unmatched':checks.get('unmatched',{}),
             'rule':'优先核对有缺失/默认/未匹配的指标及财务反例，再检查其实际责任节点；不把低置信度直接等同错误。'}
         words = ('项目','阶梯','费率','汇率','新老','月平均','达成','毛利','库存','逾期','欠款','暂扣','舍入','计算基数','匹配')
@@ -951,16 +1046,29 @@ def review_context(catalog, scoped, node, basis, settlement, overrides):
                     sid = 'E' + fingerprint([loc,text])[:20]
                     block = {'file':s.file,'where':f'{s.name}!{row}','text':text}
                     catalog.blocks[sid]=block;sources[sid]=block
+    # Per-request evidence IDs are selected from actual current sources. The
+    # model selects IDs, while the program supplies immutable literal quotes.
+    required={}
+    for request in scoped['requests']:
+        rid=request['id'];kind=request.get('kind')
+        if kind=='material_correction':
+            evidence, groups = _material_review_sources(catalog,request)
+            sources.update(evidence);required[rid]=groups
+        elif kind=='rule_change' and not request.get('rule_expired'):
+            ruleid=str((request.get('rule') or {}).get('id',rid))
+            ids=[sid for sid in ('Rrev_'+ruleid,'V'+ruleid) if sid in sources]
+            if ids:required[rid]=[ids]
+    scoped['required_evidence_ids'] = required
     scoped['source_evidence'] = sources
     scoped['target_keys_missing_from_current_basis'] = sorted(keys-set(projects))
     return scoped
 
 
-def relevant_findings(catalog, node, reply, requests, allowed=None):
+def relevant_findings(catalog, node, reply, requests, allowed=None, required_evidence=None):
     """A bare PASS isn't evidence that a specific financial objection was read."""
     if not requests:
         return []
-    rows = reply.get('feedback_findings')
+    rows = copy.deepcopy(reply.get('feedback_findings'))
     expected = {r['id'] for r in requests}
     if not isinstance(rows, list) or any(not isinstance(x, dict) for x in rows) or {r.get('id') for r in rows} != expected or len(rows) != len(expected):
         raise RevisionError(f'{node} 复核必须逐条回应实际财务反馈，缺少反馈处理结论；不能只提交 PASS。')
@@ -971,11 +1079,17 @@ def relevant_findings(catalog, node, reply, requests, allowed=None):
         if not isinstance(refs, list) or not refs:
             raise RevisionError(f"财务反馈 {row['id']} 缺少可追溯实际原文。")
         for ref in refs:
-            if not isinstance(ref, dict) or not str(ref.get('quote', '')).strip() or ref.get('id') not in catalog.blocks or (allowed is not None and ref.get('id') not in allowed):
-                raise RevisionError(f"财务反馈 {row['id']} 的依据不是实际原文。")
+            if not isinstance(ref, dict) or ref.get('id') not in catalog.blocks or (allowed is not None and ref.get('id') not in allowed):
+                raise RevisionError(f"财务反馈 {row['id']} 的依据不是实际原文 ID：{ref.get('id') if isinstance(ref,dict) else ref}。必须选用本次提供的 source_evidence ID。")
+            if 'quote' not in ref:
+                ref['quote'] = catalog.blocks[ref['id']]['text']
             norm = lambda s: re.sub(r'\s+', '', str(s))
-            if norm(ref['quote']) not in norm(catalog.blocks[ref['id']]['text']):
+            if not str(ref['quote'] or '').strip() or norm(ref['quote']) not in norm(catalog.blocks[ref['id']]['text']):
                 raise RevisionError(f"财务反馈 {row['id']} 引用的内容不在原文中。")
+        provided={ref['id'] for ref in refs}
+        for group in (required_evidence or {}).get(row['id'],[]):
+            if not provided.intersection(group):
+                raise RevisionError(f"财务反馈 {row['id']} 缺少该事项的实际来源 ID：{group}；不能用其他规则或修订描述代替真实原件。")
     return rows
 
 
