@@ -45,6 +45,7 @@ EXPRESSION_HELP+='\n成员资格写 {"op":"in","args":[待判断值,"类别A","�
 EXPRESSION_HELP+='\n同一物理阶梯表可用紧凑 layout 替代 bands：纵向 {"orientation":"rows","table":"T编号","rows":[实际行号],"band_column":实际区间列整数,"rate_column":实际费率列整数}；横向 {"orientation":"columns","table":"T编号","columns":[实际列号],"band_row":实际行号,"rate_row":实际行号}。也可用sheet与实际列字母。不能省略真实档位。'
 
 EXPRESSION_HELP+='\n按类别选择不同制度阶梯：{"tier":{"selectors":[{"ref":"已编译实际类别指标"},{"ref":"另一类别指标"}],"cases":[{"values":["实际源类别值","实际另一类别值"],"schedule":"实际阶梯ID"}],"value":{"ref":"计算基数"},"output":"amount/rate"}}。每个实际取值组合必须精确命中一项；禁止默认阶梯。制度标题与实际源类别不是同一字段，须用actual_categories的实际值和原文适用范围逐项对应；不可用标题猜源表值。使用原文归类时须直接复用已经从物理字段及原字面值编译的source_category指标，不能用近似文字重新归类；按原类别计算的其他指标仍遵守其原文适用范围。actual_categories是当前对象的观测域而非全制度定义：本期没有对象不等于有原文依据的政策分支无效；不得仅为消除观测域外的分支而重复取值或遗漏原文要求的阶梯表。'
+EXPRESSION_HELP+='\n如果available_metrics有source_elapsed_category，这是从明确原文、实际完整项目关联和月差界限编译的类别，选择对应新/旧等实际类别费率时直接引用它。不可重新按不完整键查日期、颠倒months_between或另外发明“月差非负”的业务限制；原文否则分支保留其完整取值域。'
 
 DATASET_HELP='''数据集合同：datasets={"语义ID":{"label":"用途","fields":{"语义字段":{"kind":"id/text/number/money/ratio/month/date/bool","nullable":false,"unit":"raw/percent/wan/yi（可省默认raw）","normalize":"trim/casefold（可省）","minimum":明确下界（可省）, "maximum":明确上界（可省）, "allowed":[明确允许原值]（可省）, "rules":[字段校验条款ID]（可省）}},"sources":[{"sheet":"实际S编号","header_row":实际行号,"columns":{"语义字段":"列字母"},"start_row":首数据行（可省）, "end_row":末行（可省）, "skip":[{"column":"实际判断列","values":[实际排除原值],"reason":"排除理由","rules":[条款ID]}]（可省）}],"grain":{"kind":"detail/unique","keys":[行身份字段，如预算唯一对象或明细单号；明细无唯一号可空],"duplicates":"error/identical","rules":[条款ID]},"relationships":[{"fields":[外键字段],"target":"已定义的目标数据集ID","target_fields":[真实目标键],"cardinality":"exactly_one/at_least_one/optional_unique","rules":[条款ID]}]（可省）,"rules":[条款ID]}}。
 同一语义数据集可绑定多源，每个来源单独列位置/表头；不同来源单位时 columns字段值可为{"column":"实际列","unit":"raw/percent/wan/yi"}。实际标题提供月度的宽表可用 constants:{"月份字段":{"period":"month"}}；不能把不知月份的表当本月。同一语义列恰有一个来源；缺值保持null，0不是缺失。先明确原始明细还是已汇总唯一对象，再定义去重/加总；不要根据金额猜。'''
@@ -105,6 +106,8 @@ def normalize_calculation_phases(catalog,units,obligations):
         source=units[rule['unit']]
         if source.get('authority'):continue
         quote=rule['quote']
+        if not rule.get('formula') and _elapsed_category_clause(quote):
+            rule.update(phase='project_policy',level='primary',operation='calculation');continue
         # An explicit role remainder is a destination inside person/role
         # settlement, not a second project-level withholding. A named
         # pending bucket also has that meaning when its quoted label repeats
@@ -164,7 +167,7 @@ def normalize_calculation_phases(catalog,units,obligations):
     return obligations
 
 
-def verify_progressive_amounts(metrics,schedules,obligations,*,required_ids=None,financial_ids=None,owner='project_policy'):
+def verify_progressive_amounts(metrics,schedules,obligations,*,required_ids=None,financial_ids=None,owner='project_policy',catalog=None):
     """An explicit marginal-tier rule must reach an actual tier amount."""
     wanted=set(obligations) if required_ids is None else set(required_ids)
     explicit=[rid for rid in wanted if rid in obligations and re.search(r'超额累进|超額累進|累进阶梯',obligations[rid]['quote'])]
@@ -183,26 +186,68 @@ def verify_progressive_amounts(metrics,schedules,obligations,*,required_ids=None
         if isinstance(expr,list):return [n for v in expr for n in tier_amount_nodes(v,seen)]
         return []
     available=set(metrics) if financial_ids is None else set(financial_ids)
+    native_tables=native_interval_layouts(catalog) if catalog is not None else {}
     for rid in explicit:
         found=False;dispatch_ok=False;dispatch_evidence=[]
         linked_tables={s.get('layout',{}).get('table') for s in schedules.values() if s.get('method')=='progressive' and rid in s.get('rules',[])}-{None}
         requires_dispatch=len(linked_tables)>1 and bool(re.search(r'按.{0,8}(?:区域|地区|类别|类型).{0,12}(?:对应|分别|适用).{0,16}(?:阶梯|累进)',obligations[rid]['quote']))
-        recoded={mid for mid,m in metrics.items() if mid.startswith('source_category:') and m['label'].split('（',1)[0] in obligations[rid]['quote']}
+        regional_recoded={mid for mid,m in metrics.items() if mid.startswith('source_category:') and m['label'].split('（',1)[0] in obligations[rid]['quote']}
+        recoded=set(regional_recoded)
+        age_axes={}
+        # Actual physical rate columns may split on a previously compiled
+        # elapsed-month category, even when the prose names only the region.
+        for mid,m in metrics.items():
+            expr=m.get('expr',{})
+            if not mid.startswith('source_elapsed_category:') or not isinstance(expr,dict) or expr.get('op')!='if':continue
+            labels=expr['args'][1:]
+            if len(labels)!=2 or not all(isinstance(x,str) for x in labels):continue
+            for tid in linked_tables&set(native_tables):
+                axes={label:{fingerprint(form['layout']) for form in native_tables[tid]['forms']
+                             if normalized(label) in normalized(form['rate_label'])} for label in labels}
+                first,second=axes.values()
+                if first and second and not first&second:age_axes.setdefault(mid,{})[tid]=axes
+            if mid in age_axes:recoded.add(mid);requires_dispatch=True
         def depends(expr,seen=None):
             seen=set() if seen is None else seen
             refs=_metric_refs(expr)-seen
             return refs|set().union(*(depends(metrics[x]['expr'],seen|refs) for x in refs if x in metrics))
+        def identity_ref(expr,mid,seen=()):
+            if expr=={'ref':mid}:return True
+            if isinstance(expr,dict) and set(expr)=={'ref'} and expr['ref'] in metrics and expr['ref'] not in seen:
+                return identity_ref(metrics[expr['ref']]['expr'],mid,(*seen,expr['ref']))
+            return False
         for mid in sorted(available):
             m=metrics[mid];nodes=tier_amount_nodes(m['expr'],{mid});used=set().union(*(ids for _,ids in nodes))
             if used and (rid in m['rules'] or any(rid in schedules[s].get('rules',[]) for s in used)):
                 found=True
                 tables={schedules[s].get('layout',{}).get('table') for s in used}-{None}
                 explicit_selectors=all('selectors' in t and 'cases' in t for t,_ in nodes)
-                missing_categories=set().union(*(recoded-depends(t.get('selectors',[])) for t,_ in nodes))
-                dispatch_evidence.append({'metric':mid,'selected_tables':sorted(tables),
+                missing_categories=set().union(*(regional_recoded-depends(t.get('selectors',[])) for t,_ in nodes))
+                wrong_axes=[]
+                for t,ids in nodes:
+                    actual_tables={schedules[s].get('layout',{}).get('table') for s in ids}
+                    for category,table_axes in age_axes.items():
+                        if not actual_tables&set(table_axes):continue
+                        positions=[i for i,s in enumerate(t.get('selectors',[])) if identity_ref(s,category)]
+                        if len(positions)!=1:
+                            missing_categories.add(category);continue
+                        ix=positions[0]
+                        for case in t.get('cases',[]):
+                            layout=schedules.get(case.get('schedule'),{}).get('layout',{})
+                            table=layout.get('table');values=case.get('values',[])
+                            if table not in table_axes or ix>=len(values):continue
+                            registered=next((layouts for label,layouts in table_axes[table].items() if values[ix]==label),set())
+                            if fingerprint(layout) not in registered:
+                                wrong_axes.append({'category_metric':category,'actual_value':values[ix],
+                                    'selected_schedule':case.get('schedule'),'physical_table':table,
+                                    'actual_rate_labels':{label:[f['rate_label'] for f in native_tables[table]['forms'] if fingerprint(f['layout']) in layouts]
+                                                          for label,layouts in table_axes[table].items()}})
+                evidence={'metric':mid,'selected_tables':sorted(tables),
                     'missing_tables':sorted(linked_tables-tables),'explicit_selectors':explicit_selectors,
-                    'missing_classification_metrics':sorted(missing_categories)})
-                if linked_tables<=tables and explicit_selectors and not missing_categories:dispatch_ok=True
+                    'missing_classification_metrics':sorted(missing_categories)}
+                if wrong_axes:evidence['incorrect_physical_rate_columns']=wrong_axes
+                dispatch_evidence.append(evidence)
+                if linked_tables<=tables and explicit_selectors and not missing_categories and not wrong_axes:dispatch_ok=True
                 if not requires_dispatch or dispatch_ok:break
         if not found:raise ProgramError('原文明确超额累进阶梯金额；实际可达金额指标未使用method=progressive的tier output=amount，不能仅取整档费率乘全部基数',owner=owner,kind='coverage',rules=[rid],details={'actual_rule':obligations[rid]['quote']})
         if requires_dispatch and not dispatch_ok:
@@ -358,6 +403,133 @@ def literal_category_rules(catalog,scope,obligations,attributes):
     metrics={ident:items[0][1] for ident,items in candidates.items() if len(items)==1}
     covered={rid for m in metrics.values() for rid in m['rules']}
     return metrics,covered
+
+
+def _elapsed_category_clause(quote):
+    """Only a complete source-defined signed month-boundary classification."""
+    comparators={'大于等于':'ge','不小于':'ge','至少':'ge','>=':'ge','≥':'ge',
+                 '大于':'gt','超过':'gt','>':'gt','小于等于':'le','不大于':'le','至多':'le','<=':'le','≤':'le',
+                 '小于':'lt','低于':'lt','<':'lt'}
+    ops='|'.join(re.escape(x) for x in sorted(comparators,key=len,reverse=True))
+    pattern=(r'(?:(?P<label>[^。；，,：:]{1,25})[：:]\s*)?'
+             r'(?P<current>[^。；，,：:]{0,48}?(?:月份|年月|月))\s*(?:与|和|同)\s*(?P<start>[^。；，,：:]{1,45}?)\s*(?:的)?(?:月份|年月)'
+             r'\s*(?:进行)?(?:对比|比较)[，,、]\s*(?:相差|相隔|间隔|经过|差值)?\s*(?:月数|月份数|月份差|月差)\s*'
+             r'(?P<comparison>'+ops+r')\s*(?P<limit>\d+)\s*个?月[，,]?\s*'
+             r'(?:判定|判断|归类|认定|视|划分)?为\s*(?P<yes>[^。；;，,]+)[，,；;]\s*否则'
+             r'(?:判定|判断|归类|认定|视)?为\s*(?P<no>[^。；;，,]+?)[。.]?')
+    for text in _explicit_rule_texts(quote):
+        text=re.sub(r'^\d+[.．、)]\s*','',text)
+        match=re.fullmatch(pattern,text)
+        if not match:continue
+        d=match.groupdict()
+        if d['label'] and re.search(r'示例|举例|旧规则|废止|作废|草案',d['label']):continue
+        d['yes']=d['yes'].strip().strip('「」“”"');d['no']=d['no'].strip().strip('「」“”"')
+        if not d['yes'] or not d['no'] or d['yes']==d['no'] or re.search(r'如果|并且|同时|另行|例外',d['yes']+d['no']):continue
+        return {**d,'op':comparators[d['comparison']],'limit':int(d['limit'])}
+    return None
+
+
+def _physical_field_names(catalog,data):
+    """Actual header names, with a suffix for genuinely repeated columns."""
+    result=defaultdict(set)
+    for src in data.get('sources',[]):
+        sheet=catalog.sheet(src);head=[normalized(v) if v is not None else '' for v in sheet.rows[src['header_row']-1]]
+        for field,binding in src.get('columns',{}).items():
+            col=binding['column'] if isinstance(binding,dict) else binding
+            i=column_index_from_string(col)-1;label=head[i]
+            if label:result[field].add(label+str(head[:i+1].count(label)) if head.count(label)>1 else label)
+    return result
+
+
+def literal_elapsed_categories(catalog,scope,datasets,obligations,attributes):
+    """Bind an explicit month comparison to one real, uniquely related date.
+
+    The threshold, comparator, names of both categories and the date source
+    are read from the actual rule/physical columns. The complete reviewed
+    object identity is retained. In particular the literal 'otherwise'
+    includes signed negative intervals unless an actual further rule says
+    otherwise; no invented chronology check changes the source definition.
+    """
+    pop=scope['population'];main=pop['dataset'];data=datasets[main];keys=pop['keys']
+    current=[k for k in keys if data['fields'][k]['kind']=='month']
+    if len(current)!=1:return {},set()
+    current=current[0];main_names=_physical_field_names(catalog,data)
+    def matching_kind(a,b):
+        return a==b or {a,b}<={'text','id'}
+    def current_matches(label):
+        n=normalized(label)
+        return n in main_names[current] or bool(re.fullmatch(
+            r'(?:销售单|订单|项目|合同|交易|业务|核算|对象|主对象|本期|当前|当期|出货|销售|结算)(?:的)?(?:月份|月|年月)',n))
+    def complete_match(name,ds,names_):
+        grain=ds.get('grain',{});rk=grain.get('keys',[])
+        if grain.get('kind')!='unique' or len(rk)!=len(keys):return None
+        declared=[r for r in ds.get('relationships',[]) if r['target']==main]
+        if declared:
+            matches=[]
+            for rel in declared:
+                if set(rel['fields'])!=set(rk) or set(rel['target_fields'])!=set(keys):continue
+                if all(matching_kind(ds['fields'][a]['kind'],data['fields'][b]['kind']) for a,b in zip(rel['fields'],rel['target_fields'])):
+                    matches.append(dict(zip(rel['fields'],rel['target_fields'])))
+            return matches[0] if len(matches)==1 else None
+        pairs={}
+        for f in rk:
+            kind=ds['fields'][f]['kind']
+            possible={k for k in keys if matching_kind(kind,data['fields'][k]['kind']) and names_[f]&main_names[k]}
+            if not possible and kind=='month':possible={current}
+            if len(possible)!=1:return None
+            pairs[f]=next(iter(possible))
+        return pairs if set(pairs.values())==set(keys) else None
+    sources=[]
+    for name,ds in datasets.items():
+        physical=_physical_field_names(catalog,ds)
+        for field,info in ds['fields'].items():
+            if info['kind'] not in ('date','month') or (name==main and field==current):continue
+            if name==main:
+                mid=f'source:{main}:{field}'
+                expr={'key':field} if field in keys else {'ref':mid} if mid in attributes else None
+            else:
+                match=complete_match(name,ds,physical)
+                expr={'query':{'dataset':name,'aggregate':'unique','match':{f:{'key':k} for f,k in match.items()},
+                               'value':{'field':field},'empty':'error','nulls':'error','duplicates':'error'}} if match else None
+            if expr is not None:sources.append((name,field,info['kind'],physical[field],expr))
+    found=defaultdict(list)
+    for rid,r in obligations.items():
+        if r['phase']!='project_policy' or r.get('formula'):continue
+        parsed=_elapsed_category_clause(r['quote'])
+        if not parsed or not current_matches(parsed['current']):continue
+        start=normalized(parsed['start'])
+        viable=[s for s in sources if start in s[3]]
+        if len(viable)!=1:continue
+        source=viable[0];found[source[:2]].append((rid,parsed,source))
+    result={};covered=set()
+    for (dataset,field),entries in found.items():
+        specs={(p['op'],p['limit'],p['yes'],p['no']) for _,p,_ in entries}
+        # Conflicting actual categories or boundaries are genuine semantics,
+        # not a reason to silently choose the first source instruction.
+        if len(specs)!=1:continue
+        ids=[rid for rid,_,_ in entries];parsed=entries[0][1];source=entries[0][2]
+        compare,threshold,yes,no=next(iter(specs));suffix=f'{main}:{dataset}:{field}'
+        start_id,age_id,category_id=[f'source_elapsed_{name}:{suffix}' for name in ('start','months','category')]
+        supporting=[]
+        for rid,r in obligations.items():
+            if rid in ids or r['phase']!='project_policy' or r.get('formula'):continue
+            # A standalone transition note with the same exact threshold and
+            # both category names is accounted for by the explicit detailed
+            # comparator. Other new-customer/role/exception rules stay live.
+            q=normalized(r['quote']).translate(str.maketrans('','','“”「」"'))
+            if compare in ('gt','ge') and re.fullmatch(
+                    r'(?:量产后|投产后|首次[发發][货貨]后|首次交付后)(?:[^()\d。；]{0,10}[(])?'+str(threshold)+
+                    r'(?:个)?月[)]?(?:的)?'+re.escape(normalized(no))+r'(?:会|则)?转为'+re.escape(normalized(yes))+r'[。.]?',q):
+                supporting.append(rid)
+        rules=[*ids,*supporting]
+        def metric(label,expr,kind,rs):return {'label':label,'expr':expr,'type':kind,'rules':rs,'owner':'project_policy'}
+        result[start_id]=metric(parsed['start']+'（实际完整关联唯一取值）',source[4],source[2],ids)
+        result[age_id]=metric(parsed['current']+'与'+parsed['start']+'的原文月差',
+            {'op':'months_between','args':[{'ref':start_id},{'key':current}]},'number',ids)
+        result[category_id]=metric((parsed['label'] or yes+'/'+no)+'（实际原文月差分类）',
+            {'op':'if','args':[{'op':compare,'args':[{'ref':age_id},threshold]},yes,no]},'text',rules)
+        covered.update(rules)
+    return result,covered
 
 
 def observed_category_domains(program,*,limit=24):
@@ -1403,6 +1575,9 @@ def replay_basis(catalog,saved,period):
     expected_categories,_=literal_category_rules(catalog,scope,obligations,attrs)
     if any(parts['project_policy']['metrics'].get(k)!=v for k,v in expected_categories.items()):
         raise ProgramError('已保存项目类别未执行原文明示的来源字段条件归类，需要从阶梯选择前重新编译',owner='project_policy',kind='coverage')
+    expected_elapsed,_=literal_elapsed_categories(catalog,scope,datasets,obligations,attrs)
+    if any(parts['project_policy']['metrics'].get(k)!=v for k,v in expected_elapsed.items()):
+        raise ProgramError('已保存日期分类未采用当前真实唯一完整键、原文月差方向与阈值，需要在阶梯选择前重编译',owner='project_policy',kind='coverage')
     expected_history,_=source_period_averages(catalog,scope,obligations,period,scope_probe)
     if any(parts['coefficient_policy']['metrics'].get(k)!=v for k,v in expected_history.items()):
         raise ProgramError('已保存客户/主对象历史平均指标与实际原文明示窗口、金额及活动月份定义不一致',owner='coefficient_policy',kind='coverage')
@@ -1428,7 +1603,7 @@ def replay_basis(catalog,saved,period):
     for m in p.metrics.values():validate_numeric_literals(m['expr'],m['rules'],obligations,owner=m.get('owner','project_policy'))
     verify_parameter_usage(fragment['parameters'],fragment['schedules'],{'metrics':p.metrics,'population':p.population,'checks':p.checks},obligations,owner='hold_policy')
     financial_ids=_financial_metrics(p)
-    verify_progressive_amounts(p.metrics,fragment['schedules'],obligations,financial_ids=financial_ids)
+    verify_progressive_amounts(p.metrics,fragment['schedules'],obligations,financial_ids=financial_ids,catalog=catalog)
     unused=[v['metrics'][3] for v in grouped_proof.values() if v['metrics'][3] not in financial_ids]
     if unused:raise ProgramError(f'原文明示的分组达成系数未进入实际资金计算：{unused}',owner='hold_policy',kind='coverage')
     proof=coverage(obligations,{ph:parts[ph] for ph in BASIS_PHASES},phases=BASIS_PHASES,
@@ -1952,6 +2127,16 @@ class AdaptiveCompiler:
                 receipt={'status':'PASS','inputs':fingerprint({'scope':scope,'rules':proof['rule_sources']}),'output':fingerprint(proof),'reviewer':'程序','review':'原文逐字条件、实际物理字段、未命中原值和真实项目粒度已确定','confidence':'deterministic_literal_category'}
                 self.state.setdefault('specs',{})[task]=deepcopy(proof);self.state.setdefault('receipts',{})[task]=receipt;self.state.setdefault('task_owners',{})[task]=phase
                 self.event(task,True,{'receipt':receipt,'proof':proof})
+            elapsed,elapsed_covered=literal_elapsed_categories(self.catalog,scope,datasets,all_rules,previous['metrics'])
+            if elapsed:
+                prepared['metrics'].update(elapsed);table_covered.update(elapsed_covered)
+                task='adaptive/project_policy/source_elapsed_categories'
+                proof={'metrics':elapsed,'rule_sources':{r:all_rules[r]['quote'] for r in elapsed_covered}}
+                receipt={'status':'PASS','inputs':fingerprint({'scope':scope,'datasets':datasets,'rules':proof['rule_sources']}),
+                    'output':fingerprint(proof),'reviewer':'程序','review':'真实完整唯一关联、原文明示日期方向、阈值端点和否则分支已确定；不增加无来源非负限制',
+                    'confidence':'deterministic_source_elapsed_category'}
+                self.state.setdefault('specs',{})[task]=deepcopy(proof);self.state.setdefault('receipts',{})[task]=receipt;self.state.setdefault('task_owners',{})[task]=phase
+                self.event(task,True,{'receipt':receipt,'proof':proof})
             # The first calculation prompt sees the actual small categorical
             # domains. Later groups reuse domains measured during validation.
             probe=deepcopy(previous);_merge_fragment(probe,prepared,phase)
@@ -2013,7 +2198,7 @@ class AdaptiveCompiler:
             for m in v['metrics'].values():validate_numeric_literals(m['expr'],m['rules'],all_rules,owner=phase)
             # A correct earlier amount does not validate a different new
             # amount in the current group. Start at the actual candidate.
-            verify_progressive_amounts(combined['metrics'],combined['schedules'],all_rules,required_ids=group['rules'],financial_ids=set(v['metrics']),owner=phase)
+            verify_progressive_amounts(combined['metrics'],combined['schedules'],all_rules,required_ids=group['rules'],financial_ids=set(v['metrics']),owner=phase,catalog=self.catalog)
             probe_program=_compile_prefix(self.catalog,datasets,scope['population'],combined,self.period,owner=phase)
             formula_ids=set(group['rules']) if all_group_rules else {r for r in group['rules'] if all_rules[r].get('formula')}
             if formula_ids:

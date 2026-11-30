@@ -148,6 +148,79 @@ def test_elapsed_month_source_direction_rejects_reversed_project_date_even_if_ar
     validate_elapsed_month_direction(c,scope,datasets,metrics,available,rules,owner='project_policy')
 
 
+@given(threshold=st.integers(min_value=0,max_value=180),
+       comparison=st.sampled_from([('大于','gt'),('大于等于','ge'),('小于','lt'),('不大于','le')]),
+       prefix=st.sampled_from(['','期限类型 | ','类别定义：','2. 类别定义：']))
+@settings(max_examples=44)
+def test_month_category_parser_preserves_actual_threshold_and_comparator(threshold,comparison,prefix):
+    from bonus_agent.adaptive_compiler import _elapsed_category_clause
+    symbol,opname=comparison
+    raw=f'{prefix}合同月份与首次交付日期的月份比较，相差月数{symbol}{threshold}个月，判定为长期合同，否则为普通合同。'
+    p=_elapsed_category_clause(raw)
+    assert p and p['limit']==threshold and p['op']==opname
+    assert p['start']=='首次交付日期' and p['yes']=='长期合同' and p['no']=='普通合同'
+
+
+def test_source_elapsed_categories_keep_full_identity_signed_age_and_explicit_endpoint():
+    from bonus_agent.adaptive_compiler import literal_elapsed_categories,_compile_prefix,_empty_fragment
+    c=Catalog([])
+    c.sheets['S1']=Sheet('S1','orders.xlsx','Orders',[('月份','合同号','销售额'),
+        ('202701','X',100),('202702','X',200),('202702','Y',300)])
+    c.sheets['S2']=Sheet('S2','dates.xlsx','Launch',[('统计月份','合同号','首次交付日期'),
+        ('202701','X','2027-02-10'),('202702','X','2026-02-28'),('202702','Y','2026-01-01')])
+    def fields(**kinds):return {k:{'kind':v,'nullable':False} for k,v in kinds.items()}
+    sales={'label':'合同交易','fields':fields(month='month',contract='id',amount='money'),
+        'sources':[{'sheet':'S1','header_row':1,'columns':{'month':'A','contract':'B','amount':'C'}}],
+        'grain':{'kind':'detail','keys':[],'duplicates':'error','rules':[]},'rules':[]}
+    dates={'label':'合同首交','fields':fields(stat_month='month',agreement='id',start='date'),
+        'sources':[{'sheet':'S2','header_row':1,'columns':{'stat_month':'A','agreement':'B','start':'C'}}],
+        'grain':{'kind':'unique','keys':['stat_month','agreement'],'duplicates':'error','rules':[]},'rules':[]}
+    ds={'orders':sales,'start_dates':dates}
+    scope={'datasets':{'orders':sales},'population':{'dataset':'orders','keys':['month','contract'],'where':True,'rules':[]}}
+    q='合同月份与首次交付日期的月份对比，相差月数大于12个月，判定为老合同，否则为新合同'
+    rules={'R1':{'quote':'期限分类 | '+q,'phase':'project_policy'},
+        'R2':{'quote':'类别：'+q+'。','phase':'project_policy'},
+        'R3':{'quote':'首次交付后(12个月)的新合同会转为老合同','phase':'project_policy'}}
+    metrics,covered=literal_elapsed_categories(c,scope,ds,rules,{})
+    assert covered=={'R1','R2','R3'}
+    start,age,category=[next(k for k in metrics if k.startswith('source_elapsed_'+kind+':')) for kind in ('start','months','category')]
+    assert metrics[start]['expr']['query']['match']=={'stat_month':key('month'),'agreement':key('contract')}
+    assert metrics[start]['expr']['query']['aggregate']=='unique'
+    f=_empty_fragment();f['metrics']=metrics
+    p=_compile_prefix(c,ds,scope['population'],f,'2027-01~2027-02')
+    actual={(r['key_values']['month'],r['key_values']['contract']):(r['metrics'][age],r['metrics'][category]) for r in p.basis()['projects'].values()}
+    assert actual=={('202701','X'):(D(-1),'新合同'),('202702','X'):(D(12),'新合同'),('202702','Y'):(D(13),'老合同')}
+    ambiguous=deepcopy(ds);ambiguous['other_start']=deepcopy(dates)
+    assert literal_elapsed_categories(c,scope,ambiguous,rules,{})==({},set())
+    conflict=deepcopy(rules);conflict['R2']['quote']=q.replace('12个月','10个月')
+    assert literal_elapsed_categories(c,scope,ds,conflict,{})==({},set())
+    incomplete=deepcopy(ds);incomplete['start_dates']['grain']['keys']=['agreement']
+    assert literal_elapsed_categories(c,scope,incomplete,rules,{})==({},set())
+
+
+def test_native_elapsed_category_dispatch_must_select_actual_new_old_rate_columns():
+    from bonus_agent.adaptive_compiler import verify_progressive_amounts
+    from bonus_agent.commission_sources import ParameterTable
+    c=Catalog([])
+    c.tables['T1']=ParameterTable('T1','policy.pptx',1,1,'合同阶梯',[['销售额','新合同','老合同'],['100元以下','10%','5%'],['100元以上','20%','10%']])
+    metrics={'base':{'expr':100,'rules':[]},'source_elapsed_category:orders:dates:start':{
+        'label':'期限类别','expr':op('if',op('gt',key('age'),12),'老合同','新合同'),'rules':['r']}}
+    schedules={k:{'method':'progressive','layout':{'table':'T1','orientation':'rows','rows':[2,3],'band_column':1,'rate_column':i},'rules':['r']} for k,i in [('young',2),('old',3)]}
+    rules={'r':{'quote':'按类别对应超额累进阶梯比例计算'}}
+    metrics['amount']={'expr':{'tier':{'selectors':[key('other')],'cases':[{'values':['新合同'],'schedule':'young'},{'values':['老合同'],'schedule':'old'}],
+        'value':ref('base'),'output':'amount'}},'rules':['r']}
+    with pytest.raises(ProgramError,match='显式分类阶梯') as failure:
+        verify_progressive_amounts(metrics,schedules,rules,financial_ids={'amount'},catalog=c)
+    assert failure.value.details['dispatch_evidence'][0]['missing_classification_metrics']==['source_elapsed_category:orders:dates:start']
+    metrics['amount']['expr']['tier']['selectors']=[ref('source_elapsed_category:orders:dates:start')]
+    verify_progressive_amounts(metrics,schedules,rules,financial_ids={'amount'},catalog=c)
+    cases=metrics['amount']['expr']['tier']['cases']
+    cases[0]['schedule'],cases[1]['schedule']=cases[1]['schedule'],cases[0]['schedule']
+    with pytest.raises(ProgramError,match='显式分类阶梯') as failure:
+        verify_progressive_amounts(metrics,schedules,rules,financial_ids={'amount'},catalog=c)
+    assert len(failure.value.details['dispatch_evidence'][0]['incorrect_physical_rate_columns'])==2
+
+
 def test_binding_duplicate_grain_is_not_a_model_default():
     c,ds,params,plan,_=fixture()
     c.sheets['S3'].rows.append(('0007','80%'))
