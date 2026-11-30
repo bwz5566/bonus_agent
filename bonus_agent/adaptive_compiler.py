@@ -1200,6 +1200,17 @@ def _restore_obligations(catalog,saved):
     return units,obligations,decisions
 
 
+def canonicalize_reviewed_rule_proposals(catalog,units,proposals):
+    """Derive the same executable phase mapping from actual reviewed clauses."""
+    obligations,decisions=validate_clause_chunk(units,{'units':proposals})
+    normalize_calculation_phases(catalog,units,obligations)
+    canonical=deepcopy(proposals)
+    for rid,rule in obligations.items():
+        uid=rule['unit'];index=int(rid.rsplit(':',1)[1])-1
+        canonical[uid]['clauses'][index].update(phase=rule['phase'],level=rule['level'],operation=rule['operation'])
+    return canonical,obligations,decisions
+
+
 def replay_basis(catalog,saved,period):
     """Recompile only original, current-version bindings and actual rule units."""
     units,obligations,decisions=_restore_obligations(catalog,saved)
@@ -1467,14 +1478,9 @@ class AdaptiveCompiler:
                 lambda v,ch=chunk:validate_clause_chunk(ch,v))
             validate_clause_chunk(chunk,reply);proposals.update(reply['units'])
             for uid,unit in chunk.items():proofs[uid]={'digest':fingerprint(unit),'answer_key':answer_key,'task':task,'proposal':deepcopy(reply['units'][uid]),'receipt':deepcopy(self.state['receipts'][task])}
-        rules,decisions=validate_clause_chunk(units,{'units':proposals})
-        normalize_calculation_phases(cat,units,rules)
         # Save the program's canonical responsibility mapping separately
         # from the independently reviewed original proposals/proof digests.
-        proposals=deepcopy(proposals)
-        for rid,rule in rules.items():
-            uid=rule['unit'];index=int(rid.rsplit(':',1)[1])-1
-            proposals[uid]['clauses'][index].update(phase=rule['phase'],level=rule['level'],operation=rule['operation'])
+        proposals,rules,decisions=canonicalize_reviewed_rule_proposals(cat,units,proposals)
         self.state['adaptive_rule_decisions']={k:{'disposition':v['disposition'],'reason':v['reason'],'file':v['source']['file'],'where':v['source']['where']} for k,v in decisions.items()}
         profiles=_binding_context(cat,inventory,'basis');parts={}
         scope_rules=_clauses_for(rules,'scope_mapping')

@@ -130,6 +130,11 @@ def test_specific_feedback_must_have_actual_findings_and_literal_evidence():
     hydrated=cr.relevant_findings(catalog,'basis_review',{'feedback_findings':[row]},requests,{'R1'})
     assert hydrated[0]['evidence']==[{'id':'R1','quote':'毛利缺值系数为1'}]
     assert row['evidence']==[{'id':'R1'}]  # preserve the actual model response
+    row['evidence']=['R1']
+    assert cr.relevant_findings(catalog,'basis_review',{'feedback_findings':[row]},requests,{'R1'})==hydrated
+    row['evidence']=['invented-source']
+    with pytest.raises(cr.RevisionError,match='不是实际原文 ID'):
+        cr.relevant_findings(catalog,'basis_review',{'feedback_findings':[row]},requests,{'R1'})
 
 
 def test_global_revision_review_uses_bounded_examples_and_real_material_cells(tmp_path):

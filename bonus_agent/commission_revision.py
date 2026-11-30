@@ -1078,7 +1078,11 @@ def relevant_findings(catalog, node, reply, requests, allowed=None, required_evi
         refs = row.get('evidence') or []
         if not isinstance(refs, list) or not refs:
             raise RevisionError(f"财务反馈 {row['id']} 缺少可追溯实际原文。")
+        normalized=[]
         for ref in refs:
+            # An ID string and {"id": ID} are the same source selection.
+            # Normalize before validation; neither can introduce new text.
+            if isinstance(ref,str):ref={'id':ref}
             if not isinstance(ref, dict) or ref.get('id') not in catalog.blocks or (allowed is not None and ref.get('id') not in allowed):
                 raise RevisionError(f"财务反馈 {row['id']} 的依据不是实际原文 ID：{ref.get('id') if isinstance(ref,dict) else ref}。必须选用本次提供的 source_evidence ID。")
             if 'quote' not in ref:
@@ -1086,7 +1090,9 @@ def relevant_findings(catalog, node, reply, requests, allowed=None, required_evi
             norm = lambda s: re.sub(r'\s+', '', str(s))
             if not str(ref['quote'] or '').strip() or norm(ref['quote']) not in norm(catalog.blocks[ref['id']]['text']):
                 raise RevisionError(f"财务反馈 {row['id']} 引用的内容不在原文中。")
-        provided={ref['id'] for ref in refs}
+            normalized.append(ref)
+        row['evidence']=normalized
+        provided={ref['id'] for ref in normalized}
         for group in (required_evidence or {}).get(row['id'],[]):
             if not provided.intersection(group):
                 raise RevisionError(f"财务反馈 {row['id']} 缺少该事项的实际来源 ID：{group}；不能用其他规则或修订描述代替真实原件。")

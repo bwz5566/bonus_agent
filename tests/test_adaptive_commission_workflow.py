@@ -162,9 +162,17 @@ def test_adaptive_formal_entry_full_cold_run_with_local_repair(tmp_path):
     assert c.corrections==1 and D(state['basis_view']['pool'])==D('108.8')
     assert not (out/'result.xlsx').exists()
     token=rv.receipt_token(state);cs.confirm_totals(out,SCHEME,token,'测试财务（虚构用例）')
+    from bonus_agent.commission_chain import retained_complete_basis,replay_retained_basis
+    retained=retained_complete_basis(state,primary.checker_llm.name)
+    assert retained is not None
+    changed=deepcopy(state);changed['questions'].append({'id':'new-answer','answer':'新的业务决定','withdrawn':False})
+    assert replay_retained_basis(None,changed,retained,'2027-01',primary.checker_llm.name,None) is None
+    edited=deepcopy(state);edited['adaptive_basis_contract']['parts']['hold_policy']['metrics']['gross']['label']='被改动的结果'
+    assert retained_complete_basis(edited,primary.checker_llm.name) is None
     calls=len(primary.calls)
     ar=run_agent(primary,paths,out,scenario=scenario,period='2027-01',max_steps=250)
     assert ar.status=='OK',ar.error
+    assert any(e['node']=='adaptive/complete_basis_replay' and e['status']=='PASS' for e in rv.state_of(cs.load_case(out))['events'])
     assert len(primary.calls)-calls==3  # roster mapping, roster, report layout; basis contracts reused
     result=json.loads((out/'commission_details.json').read_text(encoding='utf8'))
     people={(x['destination'],x['id']):D(x['amount']) for x in result['settlement']['people']}

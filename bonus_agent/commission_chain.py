@@ -48,7 +48,7 @@ def execution_profile(mode=MODE):
            Path(__file__).with_name('commission_export.py'),Path(__file__).with_name('commission_report_sources.py'),Path(__file__).with_name('commission_revision.py'),Path(__file__).with_name('commission_history.py'),
            Path(__file__).parent/'parsing'/'docs.py',Path(__file__).parent.parent/'bonus_core'/'engine'/'commission.py',Path(__file__).parent.parent/'bonus_core'/'engine'/'intervals.py']
     if mode==ADAPTIVE_MODE:
-        files.extend(Path(__file__).with_name(n+'.py') for n in ('adaptive_compiler','adaptive_sources','adaptive_rules','adaptive_export'))
+        files.extend(Path(__file__).with_name(n+'.py') for n in ('adaptive_compiler','adaptive_sources','adaptive_rules','adaptive_funding','adaptive_export'))
         files.append(Path(__file__).with_name('llm.py'))
         files.append(Path(__file__).parent.parent/'bonus_core'/'engine'/'adaptive.py')
     return hashlib.sha256(b''.join(p.read_bytes() for p in files)).hexdigest()
@@ -417,6 +417,77 @@ def source_binding_epoch(state):
         'answers':[(q.get('id'),q.get('answer'),q.get('withdrawn')) for q in state.get('questions',[]) if q.get('answer')]})
 
 
+def retained_complete_basis(stored,reviewer):
+    """A finished model contract, never a cached amount or financial approval.
+
+    A failure in presentation/review protocol must not evaluate every prefix
+    of a large calculation graph again. Only a fully executed exact-version
+    contract with actual accepted source/model proofs can be replayed once.
+    """
+    saved=stored.get('adaptive_basis_contract');specs=stored.get('specs',{});receipts=stored.get('receipts',{});nodes=stored.get('node_receipts',{})
+    phases=NODE_ORDER[:5]
+    if not saved or any(nodes.get(k,{}).get('status')!='PASS' for k in (*phases,'basis')):return None
+    if any(stored.get('task_owners',{}).get(k,k) in phases for k in stored.get('feedback',{})):return None
+    if any(fingerprint(saved.get('parts',{}).get(k))!=fingerprint(specs.get(k)) or k not in specs for k in phases):return None
+    def proved(task):
+        proof=receipts.get(task,{})
+        return task in specs and proof.get('status')=='PASS' and proof.get('reviewer')==reviewer and proof.get('output')==fingerprint(specs[task])
+    if not all(proved(k) for k in ('adaptive/source_inventory','scope_mapping','reference_mapping')):return None
+    if fingerprint(saved.get('inventory'))!=fingerprint(specs['adaptive/source_inventory']):return None
+    proofs=stored.get('adaptive_rule_unit_proofs',{});raw={}
+    for uid,proposal in saved.get('clause_proposals',{}).items():
+        proof=proofs.get(uid)
+        if proof:
+            task=proof.get('task');r=proof.get('receipt',{})
+            if not proved(task) or r.get('output')!=fingerprint(specs[task]) or specs[task].get('units',{}).get(uid)!=proof.get('proposal'):return None
+            raw[uid]=copy.deepcopy(proof['proposal'])
+        elif proposal.get('disposition')=='context' and not proposal.get('clauses'):
+            # replay_retained_basis verifies that these are actual structural
+            # or superseded units; an unreviewed operative unit is forbidden.
+            raw[uid]=copy.deepcopy(proposal)
+        else:return None
+    owners=stored.get('task_owners',{})
+    tasks={k for k in specs if k in phases or owners.get(k) in phases}
+    # All model-produced local contracts must retain their actual accepted
+    # proof. The deterministic phase assemblies have separate graph receipts.
+    for k in tasks-set(phases):
+        if k not in receipts:return None
+        r=receipts[k]
+        if r.get('status')!='PASS' or r.get('output')!=fingerprint(specs[k]) or r.get('reviewer') not in (reviewer,'程序'):return None
+    return {'epoch':source_binding_epoch(stored),'digest':fingerprint(saved),'contract':copy.deepcopy(saved),'raw_proposals':raw,
+        'specs':{k:copy.deepcopy(specs[k]) for k in tasks},'receipts':{k:copy.deepcopy(receipts[k]) for k in tasks if k in receipts},
+        'task_owners':{k:owners[k] for k in tasks if k in owners},'rule_proofs':copy.deepcopy(proofs),
+        'rule_sources':copy.deepcopy(stored.get('adaptive_rule_sources',{})),'rule_decisions':copy.deepcopy(stored.get('adaptive_rule_decisions',{})),
+        'reviewer':reviewer,'previous_identity':stored.get('identity')}
+
+
+def replay_retained_basis(catalog,state,candidate,period,reviewer,event):
+    from bonus_agent.adaptive_compiler import replay_basis,canonicalize_reviewed_rule_proposals,_restore_obligations
+    from bonus_agent.adaptive_rules import rule_units
+    if not candidate or candidate.get('epoch')!=source_binding_epoch(state) or candidate.get('reviewer')!=reviewer:return None
+    saved=candidate['contract']
+    if candidate['digest']!=fingerprint(saved):return None
+    units=rule_units(catalog,saved['inventory']);raw=copy.deepcopy(candidate['raw_proposals'])
+    for uid in raw:
+        if uid not in candidate['rule_proofs'] and not (units.get(uid,{}).get('structural_header') or units.get(uid,{}).get('superseded_entirely')):return None
+        if uid in candidate['rule_proofs'] and candidate['rule_proofs'][uid].get('digest')!=fingerprint(units.get(uid)):return None
+    _,reviewed_rules,reviewed_decisions=canonicalize_reviewed_rule_proposals(catalog,units,raw)
+    _,stored_rules,stored_decisions=_restore_obligations(catalog,copy.deepcopy(saved))
+    # Stored phase annotations can predate a deterministic routing upgrade.
+    # Both sets must resolve to the same current business obligations and
+    # source dispositions; an actual text/meaning/formula change is rejected.
+    if fingerprint(reviewed_rules)!=fingerprint(stored_rules) or fingerprint(reviewed_decisions)!=fingerprint(stored_decisions):return None
+    # This is a complete fresh source/DSL/coverage/dual-path all-object replay.
+    # No old evaluated numbers or old independent final review is inherited.
+    result=replay_basis(catalog,saved,period)
+    state['specs'].update(candidate['specs']);state['receipts'].update(candidate['receipts']);state.setdefault('task_owners',{}).update(candidate['task_owners'])
+    state['adaptive_rule_unit_proofs']=candidate['rule_proofs'];state['adaptive_rule_sources']=candidate['rule_sources'];state['adaptive_rule_decisions']=candidate['rule_decisions']
+    state['adaptive_basis_contract']=saved
+    for phase in NODE_ORDER[:5]:event(phase,True,{'replayed_contract':fingerprint(saved['parts'][phase]),'reason':'原真实模型合同、来源和财务版本未变；完整计算图已重新核验'})
+    event('adaptive/complete_basis_replay',True,{'contract':candidate['digest'],'projects':len(result[1]['projects']),'previous_identity':candidate['previous_identity'],'reason':'一次完整逐对象重放替代重复前缀验证，独立总额复核及真实审批仍独立执行'})
+    return result
+
+
 def unchanged_rule_candidates(stored,files,reviewer):
     """A material correction invalidates the bindings, money and approvals.
 
@@ -593,6 +664,8 @@ def run_chain(llm,paths,out,*,scenario,period=None,answers=None,resume=True,max_
                     for k in ('revision_id','revision_owners','revision_affected'):
                         if k in stored:state[k]=copy.deepcopy(stored[k])
                     epoch=source_binding_epoch(stored);state['prior_binding_epoch']=epoch
+                    retained=retained_complete_basis(stored,getattr(getattr(llm,'checker_llm',None),'name',''))
+                    if retained:state['retained_complete_basis']=retained
                     # A later node may have stopped before revisiting an
                     # already reviewed upstream calculation group. Preserve
                     # its actual proof transitively across executable-only
@@ -617,6 +690,9 @@ def run_chain(llm,paths,out,*,scenario,period=None,answers=None,resume=True,max_
             elif cp.get('mode',MODE)==mode and cp.get('files')==hashes and cp.get('period')==label and not archive and last.get('model')==llm.name and (cp.get('source_order') or [x['name'] for x in last.get('source_inputs',[])])==source_order:
                 archive=copy.deepcopy(cp.get('candidate_archive',[])+cp.get('events',[]))
     if archive:state['candidate_archive']=archive
+    # Capture the source/answer epoch before applying any newly submitted
+    # answer or revision. A new decision must never reuse a prior contract.
+    retained_at_start=(state.pop('retained_complete_basis',None) or retained_complete_basis(state,getattr(getattr(llm,'checker_llm',None),'name',''))) if adaptive else None
     # Carry a real approval of a completed/current generation across an
     # executable-only upgrade; never carry a pre-rejection approval.
     approved_proof=state.get('prior_approved_basis')
@@ -994,7 +1070,7 @@ def run_chain(llm,paths,out,*,scenario,period=None,answers=None,resume=True,max_
         # enable deeper reasoning only for a specific unresolved dispute.
         requests=scoped.get('requests',[])
         if requests:
-            instructions+='\n逐一回应 financial_revision.requests。PASS 必须附 feedback_findings 数组，每条 {id,identified,checked,disposition:"corrected/retained/verified",conclusion,evidence:[{id:"实际提供的来源ID"}]}。证据ID只能从 source_evidence 的键选择；required_evidence_ids 中每个事项的每组至少选择一个ID。程序会逐字装入实际来源，无须抄写 quote；不要将反馈ID或条款子ID当成来源ID。材料更正核对实际文件版本及单元格，只能声称已提供的真实证据能证明的内容。全局规则核验基于真实合同、全对象程序检查及代表项目，不从样本推断总额。解释变化或保持原因，不用期望值选规则。仍缺口径返回已识别内容、缺项、影响及示例的 questions。'
+            instructions+='\n逐一回应 financial_revision.requests。PASS 必须附 feedback_findings 数组，每条 {id,identified,checked,disposition:"corrected/retained/verified",conclusion,evidence:["实际提供的来源ID"]}。证据ID只能从 source_evidence 的键选择；required_evidence_ids 中每个事项的每组至少选择一个ID。程序会逐字装入实际来源，无须抄写 quote；不要将反馈ID或条款子ID当成来源ID。材料更正核对实际文件版本及单元格，只能声称已提供的真实证据能证明的内容。全局规则核验基于真实合同、全对象程序检查及代表项目，不从样本推断总额。解释变化或保持原因，不用期望值选规则。仍缺口径返回已识别内容、缺项、影响及示例的 questions。'
         feedback='';protocol_retry=False
         for attempt in range(2):
             r=ask(checker,name,data,instructions,review=True,think=((bool(dispute) or bool(feedback)) and not protocol_retry) if adaptive else (name=='basis_review' or bool(dispute) or bool(feedback)),feedback=feedback)
@@ -1106,10 +1182,16 @@ def run_chain(llm,paths,out,*,scenario,period=None,answers=None,resume=True,max_
         pending=[q for q in ws.questions if q.blocking and not q.answer and not q.withdrawn]
         if pending:state['status']='NEEDS_CONFIRMATION';ws.done=True;raise _Waiting()
         compiler=AdaptiveCompiler(catalog,label,node,event,state) if adaptive else None
+        retained=retained_at_start
         while True:
             if adaptive:
                 try:
-                    active_node='scope_mapping';program,basis,obligations,datasets,fragment=compiler.build_basis()
+                    active_node='scope_mapping';replayed=None
+                    if retained:
+                        candidate=retained;retained=None
+                        try:replayed=replay_retained_basis(catalog,state,candidate,label,checker.name,event)
+                        except ProgramError as exc:event('adaptive/complete_basis_replay',False,{'identified':'原合同需要按当前规则重新绑定','diagnostic':exc.diagnostic()})
+                    program,basis,obligations,datasets,fragment=replayed if replayed is not None else compiler.build_basis()
                     specs=state['specs'];active_node='basis';guard()
                 except ProgramError as exc:
                     adaptive_repair(exc);continue
