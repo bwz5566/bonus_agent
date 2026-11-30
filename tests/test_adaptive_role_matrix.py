@@ -5,7 +5,7 @@ import pytest
 from hypothesis import given, strategies as st, settings
 
 from bonus_agent.commission_sources import Catalog, ParameterTable
-from bonus_agent.adaptive_role_matrix import recognize_role_matrix,compile_matrix_binding,validate_matrix_scope,contingent_candidate
+from bonus_agent.adaptive_role_matrix import recognize_role_matrix,compile_matrix_binding,validate_matrix_scope,normalize_matrix_scope,contingent_candidate
 from bonus_agent.adaptive_sources import read_parameters
 from bonus_core.engine.adaptive import ProgramError
 
@@ -76,3 +76,13 @@ def test_noncurrent_event_cannot_replace_current_assignment():
     bad=deepcopy(scope);bad['person_program_required']=True
     with pytest.raises(ProgramError,match='额外人员计奖'):
         validate_matrix_scope(matrix,rules,{'roster':{}},bad)
+    source_scope=deepcopy(scope)
+    source_scope['global_rules']=['assign','upstream','assign']
+    source_scope['deferred']['future']['checked_datasets']=['S9']
+    source_scope['deferred']['future'].pop('trigger_quote')
+    records=normalize_matrix_scope(matrix,rules,{'roster':{'sources':[{'sheet':'S9'}]}},source_scope,{'upstream'})
+    assert source_scope['global_rules']==['assign']
+    assert records[0]['checked_datasets']==['roster'] and records[0]['trigger_quote']==rules['future']['quote']
+    source_scope['deferred']['future']['checked_datasets']=['fake-sheet']
+    with pytest.raises(ProgramError,match='不存在的来源'):
+        normalize_matrix_scope(matrix,rules,{'roster':{'sources':[{'sheet':'S9'}]}},source_scope,{'upstream'})

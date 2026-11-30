@@ -19,7 +19,7 @@ from bonus_agent.adaptive_rules import (PHASES,coverage,rule_units,source_index,
 from bonus_agent.adaptive_sources import compile_inputs,read_datasets,read_parameters,read_schedules
 from bonus_agent.adaptive_funding import recognize_residual_funding,build_residual_funding,replay_residual_funding
 from bonus_agent.adaptive_role_matrix import (recognize_role_matrix,category_domains,compile_matrix_binding,
-    validate_matrix_scope,contingent_candidate)
+    validate_matrix_scope,normalize_matrix_scope,contingent_candidate)
 from bonus_agent.recovery import fingerprint
 from bonus_core.engine.adaptive import (CalculationProgram,Inputs,ProgramError,contract,names,OPERATORS,
     apply_person_program,CONTRIBUTION_DATASET,CONTRIBUTION_FIELDS,canonical_program,canonical_roster,canonical_expression,Context,Record)
@@ -1882,11 +1882,11 @@ class AdaptiveCompiler:
                     'conditional_event_candidates':[rid for rid,r in rules.items() if contingent_candidate(r)],'data_contracts':schema,
                     'approved_current_scope':scope_rules,'rules':{rid:{'quote':r['quote'],'meaning':r['meaning'],'operation':r['operation'],'level':r['level']} for rid,r in rules.items()}},
             '制度真实矩阵每个向量已恰好覆盖100%，本期只能使用这些真实角色行，不得为后续补发、新人奖励、历史扣抵等另行造角色。'
-            '分别给出每一实际角色的原文名称和有关名单/归属规则ID；共享匹配、舍入及当前人员汇总规则放global_rules。矩阵费率条款已由程序附上，其他条款必须完整处理。'
+            '只给出每一实际角色的原文名称；程序会自动构造当前全部角色、共享规则ID及来源，不要重抄规则ID列表。'
             'conditional_event_candidates 是明确另期条件/事件的候选，核对当前核算范围和实际材料：若属于以往暂扣的后续释放、人员更换、另行决策等、当前池没有独立触发事实，记录deferred，保留原文和缺少的实际事件凭证，不虚构本期金额。若当前业务明确要求该额外结算且缺证据，返回有例子的业务问题。'
             '人员累计后舍入属于正常分配，不是需要另编的人员计奖层；只有当前确有额外个人计奖/扣抵规则才person_program_required=true。'
-            '输出{"roles":{"实际角色行ID":{"label":"真实制度角色名称","rules":[实际条款ID]}},"global_rules":[实际规则ID],"deferred":{"实际条件规则ID":{"trigger_quote":"连续原文","missing_fact":"未提供的独立触发事实","checked_datasets":[实际数据集ID],"reason":"为何不属于本期已确认资金池"}},"person_program_required":false}。禁止添加新的角色ID。',
-            lambda v:validate_matrix_scope(matrix,rules,datasets,v))
+            '输出{"roles":{"实际角色行ID":{"label":"真实制度角色名称"}},"deferred":{"实际条件规则ID":{"missing_fact":"未提供的独立触发事实","reason":"为何不属于本期已确认资金池"}},"person_program_required":false}。程序将按ID装入原文和实际材料范围；禁止添加新的角色ID。',
+            lambda v:normalize_matrix_scope(matrix,rules,datasets,v,basis.get('rule_coverage',{})),archive_epoch='native-scope-reviewed-source-v1')
         deferred=validate_matrix_scope(matrix,rules,datasets,scope)
         domains=category_domains(basis)
         vectors={vid:{k:v[k] for k in ('table','title','column','category','branch','values')} for vid,v in matrix['vectors'].items()}
@@ -1895,7 +1895,7 @@ class AdaptiveCompiler:
             ids=names(v['selectors'],'实际已核验类别轴','roster',nonempty=len(vectors)>1)
             if len(ids)>4 or any(k not in domains for k in ids):raise ProgramError('只能选用已经实际计算的类别轴，不得发明费率指标或个人份额字段',owner='roster',kind='binding')
         selected=self.ask('adaptive/roster/native_selectors','roster',{'period':self.period,'actual_categories':domains,'matrix_vectors':vectors},
-            '只选择能区分真实制度表适用范围、项目类别列和单元格条件分支的最少实际类别轴；不要选择月份、姓名、份额或金额，除非确为制度轴。输出{"selectors":[actual_categories的完整键]}，不可写表达式或新指标。',valid_selectors)
+            '只选择能区分真实制度表适用范围、项目类别列和单元格条件分支的最少实际类别轴；不要选择月份、姓名、份额或金额，除非确为制度轴。输出{"selectors":[actual_categories的完整键]}，不可写表达式或新指标。',valid_selectors,archive_epoch='native-selectors:'+fingerprint({'vectors':vectors,'domains':domains}))
         exprs=[domains[s]['expression'] for s in selected['selectors']];combos=Counter(tuple(p['key_values' if 'key' in e else 'metrics'][next(iter(e.values()))] for e in exprs) for p in basis['projects'].values())
         def matrix_binding(v):return {**selected,**v}
         def valid_binding(v):
@@ -1903,7 +1903,7 @@ class AdaptiveCompiler:
             _,params=compile_matrix_binding(matrix,basis,matrix_binding(v));read_parameters(cat,params,owner='roster')
         routed=self.ask('adaptive/roster/native_matrix_binding','roster',{'selectors':selected['selectors'],'actual_combinations':[{'values':list(k),'projects':n} for k,n in combos.items()],
                     'matrix_vectors':vectors,'role_rows':matrix['rows']},
-            '逐一将每个 actual_combinations 的真实值组合对应到一个完整原生制度向量。核对真实制度标题、项目类别列和条件分支；不要抄写或计算比例，程序直接读对应单元格。每组合恰一个vector，不可默认，不得虚构类别。输出{"cases":[{"values":[实际组合原值],"vector":"matrix_vectors真实ID"}]}。',valid_binding)
+            '逐一将每个 actual_combinations 的真实值组合对应到一个完整原生制度向量。核对真实制度标题、项目类别列和条件分支；不要抄写或计算比例，程序直接读对应单元格。每组合恰一个vector，不可默认，不得虚构类别。输出{"cases":[{"values":[实际组合原值],"vector":"matrix_vectors真实ID"}]}。',valid_binding,archive_epoch='native-routing:'+fingerprint({'vectors':vectors,'selectors':selected['selectors'],'combos':[list(k) for k in combos]}))
         binding=matrix_binding(routed);rates,params=compile_matrix_binding(matrix,basis,binding)
         all_params=deepcopy(fragment['parameters']);_merge_map(all_params,params,'制度角色参数','roster')
         probe,_,_,_,_=replay_basis(cat,saved,self.period)
@@ -1937,11 +1937,11 @@ class AdaptiveCompiler:
                     'rules':{k:{'quote':v['quote'],'meaning':v['meaning']} for k,v in role_rules.items()}},
                 '只编制这一个真实角色的人员名单和个人份额。制度角色费率已经由程序从真实矩阵冻结，不得返回rate、参数或换算分母。'
                 '用实际项目键准确匹配名单，包括每个对象的所属月份（不是全期结束月）。比例型字段已经按其真实单位标准化。若同一角色的名单有明确姓名+百分比文本，选text_share并以该文字名单优先；文字为空才使用真实姓名/数值列。单一姓名缺比例按实际明确的100%规则处理。明确剩余/空名如何待分配，不能把缺名或NPD的份额丢掉。'
-                '输出{"recipients":{"kind":"rows/columns","dataset":"实际名单ID","match":{"实际名单字段":{"key":"实际项目键"}},"pairs":[{"name":"真实姓名字段","id":"可选唯一身份字段","share":"可选个人份额字段"}],"text_share":"可选明确姓名加百分比字段","missing_share":"single/equal/remaining_equal/error","default_share":仅single时的真实数值,"missing":"pending/error","pending_label":"需要时的真实待分配类别","duplicates":"error/identical/sum","rules":[实际规则ID]}}。无实际名单的角色用{"recipients":{"kind":"pending","label":"真实待分配类别","rules":[实际规则ID]}}。不要编制费率表达式。',valid_recipient)
+                '输出{"recipients":{"kind":"rows/columns","dataset":"实际名单ID","match":{"实际名单字段":{"key":"实际项目键"}},"pairs":[{"name":"真实姓名字段","id":"可选唯一身份字段","share":"可选个人份额字段"}],"text_share":"可选明确姓名加百分比字段","missing_share":"single/equal/remaining_equal/error","default_share":仅single时的真实数值,"missing":"pending/error","pending_label":"需要时的真实待分配类别","duplicates":"error/identical/sum","rules":[实际规则ID]}}。无实际名单的角色用{"recipients":{"kind":"pending","label":"真实待分配类别","rules":[实际规则ID]}}。不要编制费率表达式。',valid_recipient,archive_epoch='native-recipient:'+fingerprint({'role':base_role,'rules':role_rules,'schema':schema}))
             combined['roles'][rid]=assembled(recipient)
         def final_contract(v):
             contract(v,required=('rounding','rules','formula_bindings'),label='角色归属全局规则',owner='roster')
-            result=deepcopy(combined);result.update(rounding=v['rounding'],rules=v['rules'],formula_bindings=v['formula_bindings'],
+            result=deepcopy(combined);result.update(rounding=v['rounding'],rules=sorted(set(v['rules'])|set(scope['global_rules'])),formula_bindings=v['formula_bindings'],
                 distribution_kind='roles',person_program_required=scope['person_program_required'],native_matrix={'scope':scope,'binding':binding},deferred_rules=deferred)
             return result
         final=self.ask('roster','roster',{'period':self.period,'roles':{rid:v['label'] for rid,v in combined['roles'].items()},

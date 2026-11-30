@@ -211,6 +211,51 @@ def contingent_candidate(rule):
     )
 
 
+def normalize_matrix_scope(matrix,rules,datasets,scope,context_rule_ids=()):
+    """Canonicalize harmless representation differences without changing any
+    model judgment. The program owns the exact current clause set and maps
+    real physical sheet IDs to their bound logical datasets.
+    """
+    contract(scope,required=('roles','deferred','person_program_required'),optional=('global_rules',),label='角色事件适用范围',owner='roster')
+    if not isinstance(scope['roles'],dict) or not isinstance(scope['deferred'],dict):
+        raise ProgramError('角色和条件规则范围必须为对象',owner='roster')
+    allowed=set(rules)|set(context_rule_ids)
+    def actual_ids(values):
+        if not isinstance(values,list) or any(not isinstance(v,str) or v not in allowed for v in values):
+            raise ProgramError('角色范围引用了不存在的实际规则ID',owner='roster',kind='coverage')
+        return list(dict.fromkeys(v for v in values if v in rules))
+    # Old model candidates may have listed already-known upstream contextual
+    # rules. Those are not new personnel rules; compute the current set from
+    # actual obligations instead of asking the model to enumerate it twice.
+    if 'global_rules' in scope:actual_ids(scope['global_rules'])
+    for rid,value in list(scope['roles'].items()):
+        if isinstance(value,str):value={'label':value}
+        contract(value,required=('label',),optional=('rules',),label='实际角色标签',owner='roster')
+        scope['roles'][rid]={'label':value['label'],'rules':actual_ids(value.get('rules',[]))}
+    physical=defaultdict(set)
+    for name,dataset in datasets.items():
+        for source in dataset.get('sources',[]):
+            if source.get('sheet'):physical[source['sheet']].add(name)
+    for rid,item in scope['deferred'].items():
+        if rid not in rules or not isinstance(item,dict):raise ProgramError('条件规则ID不存在',owner='roster',kind='coverage',rules=[rid])
+        contract(item,required=('missing_fact','reason'),optional=('trigger_quote','checked_datasets'),label='条件规则判断',owner='roster')
+        item.setdefault('trigger_quote',rules[rid]['quote'])
+        # A source ID can identify an already validated sheet instead of its
+        # logical alias. Resolve only actual existing bindings, never guess.
+        checks=item.get('checked_datasets')
+        if checks is None:
+            checks=list(datasets)  # complete actual inventory was supplied
+        if not isinstance(checks,list) or not checks:raise ProgramError('条件规则缺少实际来源范围',owner='roster',rules=[rid])
+        resolved=set()
+        for name in checks:
+            if name in datasets:resolved.add(name)
+            elif name in physical:resolved.update(physical[name])
+            else:raise ProgramError(f'条件规则引用不存在的来源 {name!r}',owner='roster',rules=[rid])
+        item['checked_datasets']=sorted(resolved)
+    scope['global_rules']=sorted(set(rules)-set(matrix['rule_ids'])-set(scope['deferred']))
+    return validate_matrix_scope(matrix,rules,datasets,scope)
+
+
 def validate_matrix_scope(matrix,rules,datasets,scope):
     contract(scope,required=("roles","global_rules","deferred","person_program_required"),label="本期角色及条件规则适用范围",owner="roster")
     if not isinstance(scope["roles"],dict) or set(scope["roles"])!=set(matrix["rows"]) or type(scope["person_program_required"]) is not bool:
