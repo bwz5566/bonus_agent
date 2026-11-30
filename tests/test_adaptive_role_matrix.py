@@ -5,7 +5,7 @@ import pytest
 from hypothesis import given, strategies as st, settings
 
 from bonus_agent.commission_sources import Catalog, ParameterTable
-from bonus_agent.adaptive_role_matrix import recognize_role_matrix,compile_matrix_binding,validate_matrix_scope,normalize_matrix_scope,contingent_candidate
+from bonus_agent.adaptive_role_matrix import recognize_role_matrix,compile_matrix_binding,validate_matrix_scope,normalize_matrix_scope,contingent_candidate,infer_matrix_binding
 from bonus_agent.adaptive_sources import read_parameters
 from bonus_core.engine.adaptive import ProgramError
 
@@ -56,6 +56,10 @@ def test_native_matrix_exact_percent_and_route_property(a,b):
     broken=deepcopy(binding);broken['cases'].pop()
     with pytest.raises(ProgramError,match='未准确覆盖'):
         compile_matrix_binding(matrix,basis,broken)
+    inferred=infer_matrix_binding(matrix,basis);assert inferred is not None
+    wrong=deepcopy(binding);wrong['cases'][0]['vector']=vectors[('初始','西区')]
+    with pytest.raises(ProgramError,match='类别/分支原文不一致'):
+        compile_matrix_binding(matrix,basis,wrong)
     cat.tables['T7'].rows[2][2]='74.9%'
     assert recognize_role_matrix(cat,units,rules) is None
 

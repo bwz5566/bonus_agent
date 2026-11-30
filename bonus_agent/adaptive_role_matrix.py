@@ -192,6 +192,20 @@ def compile_matrix_binding(matrix,basis,binding):
     if set(routes)!=observed:
         raise ProgramError("角色矩阵未准确覆盖全部真实项目类别",owner="roster",kind="coverage",
                            details={"missing":[list(v) for v in sorted(observed-set(routes),key=str)],"extra":[list(v) for v in sorted(set(routes)-observed,key=str)]})
+    # Conserving 100% is necessary but not sufficient: a wrong table or
+    # missing conditional axis can also conserve every cent. Where the
+    # current source labels uniquely prove routing, validate every object.
+    inferred=infer_matrix_binding(matrix,basis)
+    if inferred is not None:
+        expected={tuple(c['values']):c['vector'] for c in inferred['cases']}
+        expected_exprs=[domains[k]['expression'] for k in inferred['selectors']]
+        def values(project,expressions):
+            return tuple(project['key_values' if 'key' in e else 'metrics'][next(iter(e.values()))] for e in expressions)
+        for key,project in basis['projects'].items():
+            actual=routes[values(project,exprs)];required=expected[values(project,expected_exprs)]
+            if actual!=required:
+                raise ProgramError('制度角色比例路由与真实类别/分支原文不一致',owner='roster',kind='coverage',key=key,
+                    details={'actual_vector':actual,'required_vector':required,'actual_categories':list(values(project,expected_exprs)),'required_selectors':inferred['selectors']})
     used=set();rates={}
     for rid,row in matrix["rows"].items():
         entries=[]
@@ -298,3 +312,197 @@ def validate_matrix_scope(matrix,rules,datasets,scope):
         if not actual_person_rules:
             raise ProgramError("本期没有额外人员计奖/扣抵公式；累计角色金额与人的舍入不是独立人员计奖层",owner="roster",kind="coverage")
     return records
+
+# Text equivalence is lexical only. These common Traditional/Simplified
+# financial-document variants do not identify any specific business or rate.
+_TRADITIONAL = str.maketrans("負責執務區業項員經銷類組國門發東廣灣臺體權額總計應歸屬", "负责执务区业项员经销类组国门发东广湾台体权额总计应归属")
+
+
+def semantic_label(value):
+    return _label(value).translate(_TRADITIONAL).casefold().rstrip("*＊")
+
+
+def _choose_domain(domains, projects, evaluator):
+    """Accept an axis only if every observed project has one source match.
+    Several exactly equivalent fields are safe; conflicting partitions are not.
+    """
+    matches=[]
+    for name,domain in domains.items():
+        expr=domain['expression'];kind,ident=next(iter(expr.items()))
+        values={k:p['key_values' if kind=='key' else 'metrics'][ident] for k,p in projects.items()}
+        result=evaluator(values)
+        if result is not None:matches.append((name,result))
+    if not matches:return None
+    base=matches[0][1]
+    if any(v!=base for _,v in matches[1:]):return None
+    return min(matches,key=lambda x:x[0])
+
+
+def infer_matrix_binding(matrix,basis):
+    """Prove exact table/header/complementary branch routing from the native
+    labels and actual evaluated category domains; no expected amounts or
+    business-specific field/value assumptions.
+    """
+    projects=basis['projects'];domains=category_domains(basis)
+    tables=defaultdict(list)
+    for vid,v in matrix['vectors'].items():tables[v['table']].append((vid,v))
+    selectors=[]
+    if len(tables)==1:table_map={k:next(iter(tables)) for k in projects}
+    else:
+        titles={tid:semantic_label(rows[0][1]['title']) for tid,rows in tables.items()}
+        def map_tables(values):
+            result={}
+            for key,raw in values.items():
+                label=semantic_label(raw)
+                if not isinstance(raw,str) or len(label)<2:return None
+                possible=[tid for tid,title in titles.items() if label in title]
+                if len(possible)!=1:return None
+                result[key]=possible[0]
+            return result if len(set(result.values()))>1 else None
+        selected=_choose_domain(domains,projects,map_tables)
+        if selected is None:return None
+        axis,table_map=selected;selectors.append(axis)
+    headers={tid:{semantic_label(v['category']) for _,v in rows} for tid,rows in tables.items()}
+    if all(len(v)==1 for v in headers.values()):
+        header_map={k:next(iter(headers[t])) for k,t in table_map.items()}
+    else:
+        def map_headers(values):
+            result={}
+            for k,raw in values.items():
+                if not isinstance(raw,str):return None
+                label=semantic_label(raw)
+                if label not in headers[table_map[k]]:return None
+                result[k]=label
+            return result
+        selected=_choose_domain(domains,projects,map_headers)
+        if selected is None:return None
+        axis,header_map=selected
+        if axis not in selectors:selectors.append(axis)
+    choices={k:[(vid,v) for vid,v in tables[table_map[k]] if semantic_label(v['category'])==header_map[k]] for k in projects}
+    if any(not v for v in choices.values()):return None
+    if all(len(v)==1 for v in choices.values()):
+        vector_map={k:v[0][0] for k,v in choices.items()}
+    else:
+        def branch_result(values):
+            result={};observed=defaultdict(set);branch_sets={}
+            for k,candidates in choices.items():
+                if len(candidates)==1:result[k]=candidates[0][0];continue
+                raw=values[k]
+                if not isinstance(raw,str):return None
+                actual=semantic_label(raw)
+                labels={semantic_label(v['branch']):vid for vid,v in candidates}
+                if len(labels)!=len(candidates) or any(not x for x in labels):return None
+                pair=next(((label,neg) for label in labels for neg in ('非'+label,'not'+label) if neg in labels),None)
+                if pair and len(labels)==2:
+                    label,negative=pair
+                    stem=re.sub(r'(?:区域|地区|区|组|部)$','',label)
+                    if len(stem)<2:return None
+                    target=label if stem in actual and negative not in actual else negative
+                else:
+                    possible=[label for label in labels if actual==label or len(label)>=2 and label in actual]
+                    if len(possible)!=1:return None
+                    target=possible[0]
+                result[k]=labels[target];group=(table_map[k],tuple(sorted(labels)))
+                observed[group].add(target);branch_sets[group]=set(labels)
+            # A complement lookup must actually discriminate the observed
+            # population; an unrelated field cannot prove absence of a branch.
+            if any(len(observed[group])<2 for group in observed):return None
+            return result
+        selected=_choose_domain(domains,projects,branch_result)
+        if selected is None:return None
+        axis,vector_map=selected
+        if axis not in selectors:selectors.append(axis)
+    if len(selectors)>4:return None
+    combinations={}
+    for key,p in projects.items():
+        values=[]
+        for axis in selectors:
+            kind,ident=next(iter(domains[axis]['expression'].items()))
+            values.append(p['key_values' if kind=='key' else 'metrics'][ident])
+        group=tuple(values)
+        if group in combinations and combinations[group]!=vector_map[key]:return None
+        combinations[group]=vector_map[key]
+    return {'selectors':selectors,'cases':[{'values':list(k),'vector':v} for k,v in combinations.items()]}
+
+
+def recognize_native_recipients(catalog,matrix,rules,datasets,basis):
+    """Strict wide-roster recognition using actual physical role-name headers
+    and adjacent share columns. No fixed dataset, column letters, person,
+    customer, percentage, or project IDs. Fall back when ambiguous.
+    """
+    from openpyxl.utils import column_index_from_string
+    def policy(r):
+        return semantic_label(r['quote'])
+    default_rules=[rid for rid,r in rules.items() if re.search(r'(?:比例|份额).*(?:空值|为空|缺失).*(?:100%|百分之百)',policy(r))]
+    pending_rules=[rid for rid,r in rules.items() if re.search(r'(?:角色|名单|姓名|人名).*(?:为空|空值|未提供|没分完|未分完).*(?:未分配|待分配)',policy(r))]
+    matching_rules=[rid for rid,r in rules.items() if re.search(r'(?:按项目|根据项目|核算月).*(?:名单|角色|匹配)|(?:名单|角色).*(?:匹配|核算月)',policy(r))]
+    if not default_rules or not pending_rules or not matching_rules:return None
+    result={};actual_keys=set(basis['key_fields'])
+    for role_id,row in matrix['rows'].items():
+        stem=semantic_label(row['source_label'])
+        candidates=[]
+        for name,ds in datasets.items():
+            if ds.get('grain',{}).get('kind')!='unique' or set(ds['grain']['keys'])!=actual_keys or not ds.get('sources'):continue
+            definitions=[];source_proofs=[]
+            for source in ds['sources']:
+                sheet=catalog.sheets.get(source.get('sheet'));header=source.get('header_row')
+                if sheet is None or type(header) is not int:definitions=[];break
+                fields=[]
+                for field,cell in source['columns'].items():
+                    col=cell.get('column') if isinstance(cell,dict) else cell
+                    try:
+                        index=column_index_from_string(col) if isinstance(col,str) else col
+                        heading=sheet.literal(header,index,display=True)
+                    except (ValueError,TypeError,IndexError):continue
+                    fields.append((index,field,_text(heading),ds['fields'][field]['kind']))
+                fields.sort()
+                named=[x for x in fields if x[3] in ('text','id') and re.fullmatch(re.escape(stem)+r'(?:\d+|姓名|人员|名称)?',semantic_label(x[2]))]
+                if not named:definitions=[];break
+                if len(named)>1 and [x[0] for x in named]!=list(range(named[0][0],named[-1][0]+1)):definitions=[];break
+                following=[x for x in fields if x[0]==named[-1][0]+1 and x[3] in ('ratio','text') and re.search(r'比例|份额|占比|权重|百分数',semantic_label(x[2]))]
+                if len(following)!=1:definitions=[];break
+                share=following[0]
+                if len(named)>1 and share[3]!='text':definitions=[];break
+                label=re.sub(r'(?:\d+|姓名|人员|名称)$','',named[0][2]).strip()
+                if not label:definitions=[];break
+                pairs=[{'name':x[1]} for x in named]
+                spec={'kind':'columns','dataset':name,'match':{f:{'key':f} for f in basis['key_fields']},'pairs':pairs,
+                      'missing_share':'single','default_share':1,'missing':'pending','pending_label':label+'未分配',
+                      'duplicates':ds['grain'].get('duplicates','error'),'rules':sorted(set(default_rules+pending_rules+matching_rules))}
+                if share[3]=='text':spec['text_share']=share[1]
+                else:pairs[0]['share']=share[1]
+                definitions.append((label,spec))
+                source_proofs.append({'sheet':source['sheet'],'header_row':header,'names':[{'column':x[0],'field':x[1],'header':x[2]} for x in named],
+                                      'share':{'column':share[0],'field':share[1],'header':share[2],'kind':share[3]}})
+            if definitions and all(v==definitions[0] for v in definitions):
+                label,spec=definitions[0];candidates.append({'label':label,'recipients':spec,'sources':source_proofs})
+        if len(candidates)>1:return None
+        if candidates:result[role_id]=candidates[0];continue
+        role_pending=[rid for rid,r in rules.items() if stem in policy(r) and re.search(r'未分配|待分配|单独挂',policy(r))]
+        if not role_pending:return None
+        # The explicit named pending category must appear in the actual rule,
+        # rather than creating a new recipient or a zero default.
+        label=row['source_label'];pending=label+'未分配'
+        if not any(semantic_label(pending) in policy(rules[rid]) for rid in role_pending):return None
+        result[role_id]={'label':label,'recipients':{'kind':'pending','label':pending,'rules':sorted(role_pending)},'sources':[]}
+    return result
+
+
+def infer_person_rounding(rules):
+    """Compile explicitly stated timing and precision only; conflicts remain
+    for an independent business decision rather than a guessed default.
+    """
+    decisions={};digits_map={'零':0,'一':1,'二':2,'两':2,'三':3,'四':4,'五':5,'六':6,'七':7,'八':8}
+    for rid,rule in rules.items():
+        q=semantic_label(rule['quote'])
+        if not re.search(r'四舍五入|保留到分|保留至分',q):continue
+        match=re.search(r'(?:到|至|保留)(?:小数点后)?([0-8零一二两三四五六七八])位',q)
+        digits=(int(match[1]) if match[1].isdigit() else digits_map[match[1]]) if match else 2 if re.search(r'保留(?:到|至)分',q) else None
+        if digits is None:continue
+        if re.search(r'(?:汇总|累计).*(?:四舍五入|保留(?:到|至)分)',q):when='after_sum'
+        elif re.search(r'(?:逐条|逐记录|逐笔|每条|每笔).*(?:四舍五入|保留(?:到|至)分)',q) and not re.search(r'不提前|不逐|没有|不得提前|无需',q):when='per_record'
+        else:continue
+        decisions[rid]=(when,digits)
+    if not decisions or len(set(decisions.values()))!=1:return None
+    when,digits=next(iter(decisions.values()))
+    return {'when':when,'digits':digits,'rules':sorted(decisions)}
