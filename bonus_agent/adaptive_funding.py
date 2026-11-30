@@ -59,6 +59,11 @@ def recognize_residual_funding(rules):
             freeze_rules.append(rid);classified.add(rid)
         elif re.fullmatch(r'汇总(?:各项目)?(?:提成|奖金)(?:总)?金额[。.]?',q):
             summary_rules.append(rid);classified.add(rid)
+        elif re.fullmatch(r'(?:其余|其他)(?:暂扣|扣减|冻结)(?:仍|继续)?按(?:现行|原有|原)(?:的)?规则(?:执行|计算)?[。.]?',q):
+            # A confirmed continuation does not specify an additional
+            # deduction. Retain it only when the rest of the actual
+            # original funding topology is completely classified below.
+            summary_rules.append(rid);classified.add(rid)
         elif '汇总' in q and any(form in q for form in balance_literals):
             balance.append(rid);classified.add(rid)
         # Exact prior-period release only: preserve the original condition

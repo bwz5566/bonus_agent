@@ -54,6 +54,7 @@ def test_explicit_balance_and_prior_release_rules_keep_current_funding_unchanged
     rules['past']={'quote':'当客户处理完质检问题, 会把之前暂时未发放的奖金发放。','formula':None,'kind':'policy'}
     rules['period']={'quote':'如果有奖金暂缓发放，以季度为单位依据回款情况做奖金补发。','formula':None,'kind':'policy'}
     rules['conditions']={'quote':'两类暂扣分开记，因为补发条件不同：结清后补发「欠付暂扣」，处理质检与滞留后补发「质检+滞留暂扣」。','formula':None,'kind':'validation'}
+    rules['carryover']={'quote':'其他暂扣仍按现行规则。','formula':None,'kind':'policy'}
     actual=recognize_residual_funding(rules);assert actual is not None
     assert actual['ids']==original['ids']
     assert actual['release_conditions']==[{'rule':'past','kind':'prior_period_release'},
@@ -65,7 +66,7 @@ def test_explicit_balance_and_prior_release_rules_keep_current_funding_unchanged
     assert {mid:m['expr'] for mid,m in old['metrics'].items()}=={mid:m['expr'] for mid,m in new['metrics'].items()}
     assert 'conditions' in new['metrics'][actual['ids']['risk']]['rules']
     assert 'conditions' in new['metrics'][actual['ids']['debt']]['rules']
-    assert {'past','period','conditions'}<=set(new['funding']['rules'])
+    assert {'past','period','conditions','carryover'}<=set(new['funding']['rules'])
     replay_residual_funding(actual,rules,upstream,new)
     rules['current']={'quote':'本期额外补发上月暂扣金额的50%。','formula':None,'kind':'policy'}
     assert recognize_residual_funding(rules) is None

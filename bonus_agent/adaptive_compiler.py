@@ -126,6 +126,8 @@ def normalize_calculation_phases(catalog,units,obligations):
         quote=rule['quote']
         if not rule.get('formula') and explicit_person_rounding_clause(quote):
             rule.update(phase='roster',level='person',operation='calculation');continue
+        if not rule.get('formula') and re.fullmatch(r'(?:其余|其他)(?:暂扣|扣减|冻结)(?:仍|继续)?按(?:现行|原有|原)(?:的)?规则(?:执行|计算)?[。.]?',normalized(quote)):
+            rule.update(phase='hold_policy',level='primary',operation='funding');continue
         if (not rule.get('formula') and re.search(r'(?:欠款|未回款|未付款).{0,30}(?:匹配|对应).{0,35}(?:标记[^。；]{0,10}(?:不发|冻结)|标识[^。；]{0,10}(?:不发|冻结))',quote)):
             rule.update(phase='coefficient_policy',level='primary',operation='calculation');continue
         if not rule.get('formula') and _elapsed_category_clause(quote):
@@ -828,13 +830,16 @@ def _explicit_group_budget_relation(catalog,scope,data,dimensions,rid):
     """
     pop=scope['population'];main=scope['datasets'][pop['dataset']]
     grain=data.get('grain',{});keys=grain.get('keys',[])
-    if grain.get('kind')!='unique' or '预算' not in normalized(data.get('label','')):return None
+    if grain.get('kind')!='unique':return None
     ref_names=_physical_field_names(catalog,data);main_names=_physical_field_names(catalog,main)
     amounts=[f for f,v in data['fields'].items() if v['kind']=='money']
     if len(amounts)!=1:return None
     cited=rid in set(data.get('rules',[])+grain.get('rules',[])+[r for rel in data.get('relationships',[]) for r in rel.get('rules',[])])
-    physical_budget=any('预算' in x for x in ref_names[amounts[0]])
-    if not cited and not (data.get('purpose')=='lookup' and physical_budget):return None
+    physical_budget=any('预算' in x or 'budget' in x.casefold() for x in ref_names[amounts[0]])
+    # Purpose and logical label are LLM annotations. The actual unique
+    # budget field, literal source dimensions and real physical headings
+    # are sufficient even if the LLM incorrectly labeled it "business".
+    if not cited and not physical_budget:return None
     month_keys=[k for k in pop['keys'] if main['fields'][k]['kind']=='month']
     def main_field(label):
         names={f for f,labels in main_names.items() if normalized(label) in labels}
@@ -966,7 +971,7 @@ def source_group_budget_coefficients(catalog,scope,datasets,units,obligations,at
         if not prefix or prefix==subject:continue
         candidates=[]
         for name,data in datasets.items():
-            if name==pop['dataset'] or '预算' not in normalized(data['label']) or data['grain']['kind']!='unique':continue
+            if name==pop['dataset'] or data['grain']['kind']!='unique':continue
             values=[k for k,v in data['fields'].items() if v['kind']=='money']
             if len(values)!=1:continue
             relationships=[rel for rel in data.get('relationships',[]) if rel['target']==pop['dataset']]
@@ -1039,6 +1044,104 @@ def _complete_object_match(catalog,scope,data):
     return {f:{'key':k} for f,k in pairs.items()} if set(pairs.values())==set(keys) else None
 
 
+def _reference_amount_definition(quote):
+    for text in _explicit_rule_texts(quote):
+        m=re.fullmatch(r'对应([^,，]+)[,，]([^/,，]+金额)/([^,，]+月平均(?:出货)?金额)[,，]查不到([^,，]+金额)时[,，]匹配系数指定(?:为)?([+-]?\d+(?:\.\d+)?)[。.]?',normalized(text))
+        if m and _source_term(m[2])==_source_term(m[4]):return m
+    return None
+
+
+def _reference_amount_binding(catalog,scope,datasets,definition):
+    pop=scope['population'];main=scope['datasets'][pop['dataset']];main_names=_physical_field_names(catalog,main)
+    group_title,numerator,denominator,_,_=definition.groups()
+    groups=[k for k in pop['keys'] if normalized(group_title) in main_names[k]]
+    if len(groups)!=1 or normalized(group_title) not in denominator:return None
+    subject=_source_term(numerator).removesuffix('金额')
+    if len(subject)<2:return None
+    matched=[]
+    for name,data in datasets.items():
+        if name==pop['dataset'] or subject not in _dataset_source_context(catalog,data):continue
+        grain=data.get('grain',{});keynames=grain.get('keys',[])
+        # The requested group need not be a reference-row unique key. A
+        # complete current snapshot may have multiple distinct account keys
+        # for one group; the literal amount is their monetary aggregate.
+        if grain.get('kind')!='unique' or any(data['fields'][k]['kind'] in ('month','date') for k in keynames):continue
+        names_=_physical_field_names(catalog,data)
+        fields=[f for f,v in data['fields'].items() if v['kind'] in ('text','id') and
+                (normalized(group_title) in names_[f] or re.sub(r'\d+$','',normalized(group_title)) in names_[f])]
+        vals=[f for f,v in data['fields'].items() if v['kind']=='money']
+        if len(vals)>1:vals=[f for f in vals if any(_source_term(numerator) in _source_term(x) for x in names_[f])]
+        if len(fields)==len(vals)==1:matched.append((name,fields[0],vals[0]))
+    return (groups[0],subject,*matched[0]) if len(matched)==1 else None
+
+
+def apply_actual_source_rule_links(catalog,scope,target_datasets,obligations):
+    """Record executable physical-source evidence in whichever node bound it.
+
+    The same source rule must not become 'missing' merely because the
+    reference dataset was already bound during population compilation.
+    """
+    all_data={**scope['datasets'],**target_datasets};main_id=scope['population']['dataset']
+    main=scope['datasets'][main_id];names_=_physical_field_names(catalog,main);changes=[]
+    def cite(obj,rid):
+        old=obj.get('rules',[])
+        if rid not in old:obj['rules']=[*old,rid];return True
+        return False
+    for rid,r in obligations.items():
+        if r['phase'] not in ('scope_mapping','reference_mapping'):continue
+        # Literal primary-source attribute, with a physical column heading.
+        hit=re.search(r'按(?:当月|本月|本期|所属月份|项目月)?(?:销售单|订单|交易明细|主表|原始明细)(?:的)?[「“"]([^」”"]+)[」”"]列取',r['quote'])
+        if hit and main_id in target_datasets:
+            fields=[f for f,labels in names_.items() if normalized(hit[1]) in labels]
+            if len(fields)==1:
+                f=fields[0]
+                if cite(main['fields'][f],rid):changes.append({'rule':rid,'dataset':main_id,'field':f,'physical_header':hit[1]})
+    closure=primary_population_invariants(obligations)
+    for rid,rule in obligations.items():
+        if rule['phase']!='coefficient_policy' or not (definition:=_reference_amount_definition(rule['quote'])):continue
+        if not (bound:=_reference_amount_binding(catalog,scope,all_data,definition)):continue
+        group,subject,name,field,value=bound
+        if name not in target_datasets:continue
+        data=target_datasets[name];headers=_physical_field_names(catalog,data)[field]
+        source_group=re.sub(r'\d+$','',normalized(definition[1]))
+        rules=[r for r,q in obligations.items() if q['phase'] in ('scope_mapping','reference_mapping') and
+               subject in _source_term(q['quote']) and re.search(r'匹配|关联|对应',q['quote']) and
+               re.search(r'销售单|订单|主集合|主对象|原始数据|明细',q['quote']) and
+               any(h in normalized(q['quote']) for h in headers) and source_group in normalized(q['quote'])]
+        if not rules:continue
+        if not closure:continue  # Do not invent optional reverse FK authority.
+        data['purpose']='lookup'
+        rels=data.setdefault('relationships',[])
+        same=[rel for rel in rels if rel.get('target')==main_id and rel.get('fields')==[field]]
+        if len(same)>1:raise ProgramError('同一实际参考分组字段已有多个互相冲突的来源关联',owner='reference_mapping',kind='binding',dataset=name,rules=rules)
+        if same:
+            relation=same[0]
+            existing_quotes=[obligations[r]['quote'] for r in relation.get('rules',[]) if r in obligations]
+            if any(re.search(r'(?:每条|每行|每个|所有|全部).{0,40}(?:必须|均须|都须|不得缺少).{0,35}(?:匹配|关联|对应)',q) for q in existing_quotes):
+                continue
+            if relation['target_fields']!=[group]:
+                relation['target_fields']=[group]
+                changes.append({'dataset':name,'field':field,'actual_target':group,'rules':rules})
+            relation['cardinality']='optional_many'
+        else:
+            relation={'fields':[field],'target':main_id,'target_fields':[group],'cardinality':'optional_many','rules':[]}
+            rels.append(relation);changes.append({'dataset':name,'field':field,'actual_target':group,'rules':rules})
+        for source_rule in [*rules,rid]:
+            if cite(relation,source_rule):changes.append({'dataset':name,'rule':source_rule,'actual_field':field,'actual_target':group})
+            cite(data['fields'][field],source_rule)
+    # Explicit reference-only graph: no physical reference-to-reference join.
+    for rid,r in obligations.items():
+        if r['phase'] not in ('scope_mapping','reference_mapping') or not (re.search(r'参考(?:数据|表|材料).{0,100}只跟(?:销售单|订单|主集合|原始数据)',r['quote']) and
+               re.search(r'参考表之间不(?:互相)?(?:匹配|关联)',r['quote'])):continue
+        for name,data in target_datasets.items():
+            if name==main_id:continue
+            if data.get('purpose')!='lookup' and not any(rel.get('target')==main_id for rel in data.get('relationships',[])):continue
+            bad=[rel for rel in data.get('relationships',[]) if rel.get('target')!=main_id]
+            if bad:raise ProgramError('原文明确参考表只与主业务数据匹配；实际关系存在参考表之间关联',owner='reference_mapping',kind='coverage',dataset=name,rules=[rid],details={'relationships':bad})
+            if cite(data,rid):changes.append({'dataset':name,'rule':rid,'actual_reference_graph':'only primary targets'})
+    return changes
+
+
 def source_reference_adjustments(catalog,scope,datasets,units,obligations,history,schedules):
     """Compile only complete literal source-ratio and list-membership rules.
 
@@ -1054,30 +1157,14 @@ def source_reference_adjustments(catalog,scope,datasets,units,obligations,histor
     defs={}
     for rid,r in obligations.items():
         if r['phase']!='coefficient_policy' or r.get('formula'):continue
-        for text in _explicit_rule_texts(r['quote']):
-            m=re.fullmatch(r'对应([^,，]+)[,，]([^/,，]+金额)/([^,，]+月平均(?:出货)?金额)[,，]查不到([^,，]+金额)时[,，]匹配系数指定(?:为)?([+-]?\d+(?:\.\d+)?)[。.]?',normalized(text))
-            if m and _source_term(m[2])==_source_term(m[4]):defs[rid]=m;break
+        if m:=_reference_amount_definition(r['quote']):defs[rid]=m
     for rid,m in defs.items():
         group_title,numerator,denominator,_,fallback=m.groups()
-        group=[k for k in pop['keys'] if normalized(group_title) in main_names[k]]
-        if len(group)!=1 or normalized(group_title) not in denominator:continue
-        group=group[0]
+        if not (bound:=_reference_amount_binding(catalog,scope,datasets,m)):continue
+        group,subject,name,field,value=bound
         denom=[mid for mid,v in history.items() if mid.startswith('source_period_average:') and
                any(q.get('query',{}).get('match')=={group:{'key':group}} for q in v['expr'].get('args',[]) if isinstance(q,dict))]
         if len(denom)!=1:continue
-        subject=_source_term(numerator).removesuffix('金额')
-        if len(subject)<2:continue
-        matched=[]
-        for name,data in datasets.items():
-            if name==pop['dataset'] or subject not in _dataset_source_context(catalog,data):continue
-            grain=data.get('grain',{});keynames=grain.get('keys',[])
-            if grain.get('kind')!='unique' or any(data['fields'][k]['kind'] in ('month','date') for k in keynames):continue
-            names_=_physical_field_names(catalog,data)
-            group_fields=[f for f in keynames if data['fields'][f]['kind'] in ('text','id') and
-                          (normalized(group_title) in names_[f] or re.sub(r'\d+$','',normalized(group_title)) in names_[f])]
-            vals=[f for f,v in data['fields'].items() if v['kind']=='money']
-            if len(vals)>1:vals=[f for f in vals if any(_source_term(numerator) in _source_term(x) for x in names_[f])]
-            if len(group_fields)==len(vals)==1:matched.append((name,group_fields[0],vals[0]))
         applicable=[]
         # A policy table may use the shorter original noun (e.g. a named
         # subtype's amount in the worksheet versus its parent amount in a
@@ -1089,8 +1176,8 @@ def source_reference_adjustments(catalog,scope,datasets,units,obligations,histor
                    (table:=tables.get(s.get('layout',{}).get('table'))) and table['percent_axis'] and
                    fragment+'金额' in _source_term(table['title'])]
             if found:applicable=found;break
-        if len(matched)!=1 or len(applicable)!=1:continue
-        name,field,value=matched[0];sid=applicable[0];suffix=f'{pop["dataset"]}:{name}:{group}'
+        if len(applicable)!=1:continue
+        sid=applicable[0];suffix=f'{pop["dataset"]}:{name}:{group}'
         amount,ratio,factor=[f'source_reference_{kind}:{suffix}' for kind in ('amount','ratio','factor')]
         result[amount]=metric(numerator+'（实际当前参考金额合计，缺失为空）',{'query':{'dataset':name,'aggregate':'sum','match':{field:{'key':group}},
             'value':{'field':value},'empty':'null','nulls':'ignore'}},'number',[rid])
@@ -1714,6 +1801,9 @@ def normalize_reference_relationships(scope,reference,obligations,*,catalog=None
                        if (derived:=_explicit_group_budget_relation(catalog,scope,ds,definition[1],rid))]
             if len(supported)!=1:continue  # Multiple real sources require a genuine binding decision.
             name,ds,derived=supported[0];mapping=dict(zip(derived['fields'],derived['target_fields']))
+            if ds.get('purpose')!='lookup':
+                changes.append({'dataset':name,'rule':rid,'old_purpose':ds.get('purpose'),'new_purpose':'lookup','actual_rule':r['quote']})
+                ds['purpose']='lookup'
             existing=[(i,rel) for i,rel in enumerate(ds.get('relationships',[])) if rel.get('target')==main and set(rel['fields'])==set(mapping)]
             if len(existing)!=1:continue  # No reverse relation is required to compile the explicit forward lookup.
             i,rel=existing[0]
@@ -1952,9 +2042,11 @@ def replay_basis(catalog,saved,period):
     parts=saved['parts'];scope=parts['scope_mapping'];reference=parts['reference_mapping']
     scope_rules=_clauses_for(obligations,'scope_mapping');rechecked=deepcopy(scope)
     apply_literal_source_exclusions(catalog,rechecked,scope_rules)
-    if rechecked!=scope:raise ProgramError('已保存主集合未包含当前原文明确的物理标记排除规则，需要重新绑定',owner='scope_mapping',kind='coverage')
-    ref_rechecked=deepcopy(reference);normalize_reference_relationships(scope,ref_rechecked,obligations,catalog=catalog);normalize_reference_checks(scope,ref_rechecked,obligations,catalog=catalog)
-    if ref_rechecked!=reference:raise ProgramError('已保存参考关联仍包含与明确主集合口径冲突的反向必存在外键，需要重新绑定',owner='reference_mapping',kind='coverage')
+    apply_actual_source_rule_links(catalog,rechecked,rechecked['datasets'],obligations)
+    if rechecked!=scope:raise ProgramError('已保存主集合的物理筛选或真实来源字段/参考关联未满足当前明示原文，需要重新绑定',owner='scope_mapping',kind='coverage')
+    ref_rechecked=deepcopy(reference);apply_actual_source_rule_links(catalog,scope,ref_rechecked['datasets'],obligations)
+    normalize_reference_relationships(scope,ref_rechecked,obligations,catalog=catalog);normalize_reference_checks(scope,ref_rechecked,obligations,catalog=catalog)
+    if ref_rechecked!=reference:raise ProgramError('已保存参考关联、字段规则或结构校验与当前明示原文不一致，需要重新绑定',owner='reference_mapping',kind='coverage')
     datasets=deepcopy(scope['datasets']);_merge_map(datasets,reference['datasets'],'数据集','reference_mapping')
     _validate_data_use(saved['inventory'],datasets)
     _validate_global_bindings(catalog,saved['inventory'],obligations,datasets,owner='reference_mapping',complete=True)
@@ -2398,6 +2490,7 @@ class AdaptiveCompiler:
         def validate_scope(v):
             contract(v,required=('datasets','population'),label='项目范围绑定',owner='scope_mapping')
             canonical_program(v,period)
+            apply_actual_source_rule_links(cat,v,v['datasets'],rules)
             _validate_data_use(inventory,v['datasets'])
             _validate_global_bindings(cat,inventory,rules,v['datasets'],owner='scope_mapping')
             main=v['datasets'].get(v['population'].get('dataset'),{})
@@ -2409,7 +2502,8 @@ class AdaptiveCompiler:
             v['population']['rules']=list(dict.fromkeys(v['population']['rules']+primary_population_invariants(scope_rules)))
             coverage(rules,{'scope_mapping':v},phases=['scope_mapping'],keys=p.keys)
         scope=self.ask('scope_mapping','scope_mapping',{'period':period,'physical_sheets':profiles,'rules':scope_rules,
-                'source_binding_requirements':_compact({k:v for k,v in rules.items() if v['phase']=='reference_mapping' and v['level']=='source'})},
+                'source_binding_requirements':{k:{'quote':v['quote'],'meaning':v['meaning']} for k,v in rules.items()
+                    if v['phase']=='reference_mapping' and (v['level']=='source' or re.search(r'物理|列取|匹配|关联|对应',v['quote']))}},
             '只建立真实项目主集合和项目级原始数据绑定，不预制派生数据表。项目键由本次制度指定，不预设月份/客户/产品。项目主集合来自真实业务明细；参考表不擅自新增项目。主集合where为逐明细布尔筛选：例如原文明确仅排除零值，应使用字段!=0，不能使用字段!=abs(字段)或只保留正数。'
             +DATASET_HELP+'\n'+EXPRESSION_HELP+'\n输出{"datasets":{...},"population":{"dataset":"主数据集ID","keys":[由原文决定的任意组合键字段],"where":真实明细筛选表达式（无则true）, "rules":[条款ID]}}。'
             '先覆盖范围、主对象属性和后续计算所需的真实主字段。参考/历史及其他粒度源可留给下一绑定节点；人员主表若是主对象外键目标、参数来源或全表校验对象，也必须在总额确认前绑定并核查实际数据，只有人员金额计算须留到确认后。',validate_scope)
@@ -2417,6 +2511,7 @@ class AdaptiveCompiler:
         ref_rules=_clauses_for(rules,'reference_mapping')
         def validate_ref(v):
             contract(v,required=('datasets','checks'),optional=('structural_checks',),label='参考源绑定',owner='reference_mapping')
+            apply_actual_source_rule_links(cat,scope,v['datasets'],rules)
             normalize_reference_relationships(scope,v,rules,catalog=cat)
             data=deepcopy(datasets);_merge_map(data,v['datasets'],'数据集','reference_mapping');_validate_data_use(inventory,data)
             _validate_global_bindings(cat,inventory,rules,data,owner='reference_mapping',complete=True)

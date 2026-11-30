@@ -1221,6 +1221,29 @@ def test_explicit_reference_amounts_use_known_group_scope_signed_ratio_missing_a
     unclear={**rules,'E':{'quote':'尾款未到期的订单不冻结。','phase':'hold_policy'}}
     no_flag=source_reference_adjustments(c,scope,ds,units,unclear,hist,schedules)[2]
     assert 'membership' not in no_flag
+    from bonus_agent.adaptive_compiler import apply_actual_source_rule_links
+    # The requested grouping field may differ from the unique row key. The
+    # source node that happens to bind the reference must own its evidence.
+    ds['snapshot']['grain']['keys']=['account']
+    linkrules={**rules,
+        'F':{'quote':'滞销库存金额按“客户”与销售单的客户匹配。','phase':'reference_mapping','operation':'binding'},
+        'C':{'quote':'参考表中有但订单中不存在的对象不参与核算。','phase':'scope_mapping','operation':'population'},
+        'P':{'quote':'项目的客户按当月销售单的「客户」列取。','phase':'reference_mapping','operation':'binding'},
+        'G':{'quote':'参考数据（库存等）只跟销售单匹配，参考表之间不互相匹配。','phase':'reference_mapping','operation':'binding'}}
+    early=deepcopy(scope);early['datasets']['snapshot']=deepcopy(ds['snapshot'])
+    assert apply_actual_source_rule_links(c,early,early['datasets'],linkrules)
+    rel=early['datasets']['snapshot']['relationships'][0]
+    assert rel['fields']==['client'] and rel['target_fields']==['customer'] and rel['cardinality']=='optional_many'
+    assert 'F' in rel['rules'] and 'P' in early['datasets']['sales']['fields']['customer']['rules']
+    assert 'G' in early['datasets']['snapshot']['rules']
+    assert apply_actual_source_rule_links(c,early,early['datasets'],linkrules)==[]
+    proof2=coverage(linkrules,{'scope_mapping':early,'reference_mapping':{'datasets':{}}},phases=['reference_mapping'],validate_literals=False)
+    assert set(proof2)=={'F','P','G'} and all(x['components'] for x in proof2.values())
+    later={'snapshot':deepcopy(ds['snapshot'])}
+    assert apply_actual_source_rule_links(c,scope,later,linkrules)
+    assert later['snapshot']['relationships']==early['datasets']['snapshot']['relationships']
+    native_metrics,_,native_proof=source_reference_adjustments(c,scope,ds,units,rules,hist,schedules)
+    assert native_proof['R1']['metrics']==proof['R1']['metrics'] and native_metrics[amount]==metrics[amount]
 
 
 def test_explicit_group_budget_uses_full_month_category_and_bound_reference_not_project_scope():
@@ -1255,12 +1278,18 @@ def test_explicit_group_budget_uses_full_month_category_and_bound_reference_not_
     assert inferred==metrics and covered2==covered
     assert proof2['R1']['derived_reference_relation']['target_fields']==['month','shop']
     unproved=deepcopy(missing);unproved['budget']['rules']=[];unproved['budget']['grain']['rules']=[]
+    # An actual uniquely matched budget column is source evidence even
+    # without a model purpose or redundant rule citation.
+    assert source_group_budget_coefficients(c,scope,unproved,units,whole_row,attrs,schedules,'2027-01',probe)[0]==metrics
+    old_header=c.sheets['S2'].rows[0]
+    c.sheets['S2'].rows[0]=('统计月份','计划门店','目标额')
     assert source_group_budget_coefficients(c,scope,unproved,units,whole_row,attrs,schedules,'2027-01',probe)==({},set(),{})
+    c.sheets['S2'].rows[0]=old_header
     # A reviewed generic relation can still use the wrong primary field.
     # The explicit original column pair and actual unique budget grain
     # repair the binding itself, even when the model omitted its rule ID.
     from bonus_agent.adaptive_compiler import normalize_reference_relationships
-    wrong=deepcopy(unproved);wrong['budget']['purpose']='lookup'
+    wrong=deepcopy(unproved);wrong['budget']['purpose']='business'
     wrong['budget']['relationships']=[{'fields':['plan_month','plan_store'],'target':'sales','target_fields':['month','order'],
         'cardinality':'optional_many','rules':['C']}]
     witnessed={**whole_row,'C':{'phase':'scope_mapping','operation':'population','quote':'参考表中有但订单中不存在的对象不参与核算。'}}
