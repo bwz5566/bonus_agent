@@ -644,6 +644,37 @@ def test_explicit_period_average_uses_activity_months_and_never_future_months():
     _compile_prefix(c,scope['datasets'],scope['population'],fragment,period)
 
 
+def test_explicit_group_budget_uses_full_month_category_and_bound_reference_not_project_scope():
+    from bonus_agent.commission_sources import ParameterTable
+    from bonus_agent.adaptive_compiler import source_group_budget_coefficients,source_attributes,_compile_prefix,_empty_fragment
+    c=Catalog([])
+    c.sheets['S1']=Sheet('S1','sales.xlsx','sales',[('日期','订单','门店','销售金额'),('202701','A','North',80),('202701','B','North',40),('202701','C','S',60),('202701','D','W',40)])
+    c.sheets['S2']=Sheet('S2','budget.xlsx','budget',[('统计月份','计划门店','预算金额'),('202701','north',200),('202701','S',0)])
+    c.tables['T1']=ParameterTable('T1','policy.pptx',1,1,'预算达成任务系数',[['','100%以下','100%以上'],['门店任务','0.5','1.2']])
+    def fields(**kinds):return {k:{'kind':v,'nullable':False} for k,v in kinds.items()}
+    sale={'label':'原始销售','fields':fields(month='month',order='id',shop='text',amount='money'),'sources':[{'sheet':'S1','header_row':1,'columns':{'month':'A','order':'B','shop':'C','amount':'D'}}],'grain':{'kind':'detail','keys':[],'duplicates':'error','rules':[]},'rules':[]}
+    budget={'label':'实际门店预算','fields':fields(plan_month='month',plan_store='text',plan_value='money'),'sources':[{'sheet':'S2','header_row':1,'columns':{'plan_month':'A','plan_store':'B','plan_value':'C'}}],'grain':{'kind':'unique','keys':['plan_month','plan_store'],'duplicates':'error','rules':['R1']},'rules':['R1'],'relationships':[{'fields':['plan_month','plan_store'],'target':'sales','target_fields':['month','shop'],'cardinality':'optional_many','rules':['R1']}]}
+    pop={'dataset':'sales','keys':['month','order'],'where':True,'rules':[]};scope={'datasets':{'sales':sale},'population':pop};ds={'sales':sale,'budget':budget}
+    quote='对应月份，门店与计划门店，求和销售额/预算数，查不到预算时，匹配系数指定1'
+    units={'S':{'text':'门店达成比例 | '+quote},'Z':{'text':'达成率查不到预算、当月预算为0时，该项系数指定为1。'}}
+    rules={'R1':{'unit':'S','phase':'coefficient_policy','quote':quote},'R2':{'unit':'Z','phase':'coefficient_policy','quote':units['Z']['text']}}
+    schedules={'s':{'layout':{'table':'T1','orientation':'columns','columns':[2,3],'band_row':1,'rate_row':2},'method':'whole','negative':'signed','below':'first','bound_unit':'percent','rate_unit':'raw','includes':[True,True],'rules':['R1']}}
+    probe=_compile_prefix(c,scope['datasets'],pop,_empty_fragment(),'2027-01',calculate=False,allow_unbound=True);attrs=source_attributes(scope,probe)
+    metrics,covered,proof=source_group_budget_coefficients(c,scope,ds,units,rules,attrs,schedules,'2027-01',probe)
+    assert covered=={'R1','R2'}
+    assert len(proof['R1']['casefold_evidence'])==1
+    total,denom,ratio,factor=proof['R1']['metrics']
+    f=_empty_fragment();f['metrics']={**attrs,**metrics};f['schedules']=schedules
+    p=_compile_prefix(c,ds,pop,f,'2027-01');b=p.basis()
+    actual={v['key_values']['order']:(v['metrics'][total],v['metrics'][denom],v['metrics'][ratio],v['metrics'][factor]) for v in b['projects'].values()}
+    assert actual=={'A':(D(120),D(200),D('.6'),D('.5')),'B':(D(120),D(200),D('.6'),D('.5')),'C':(D(60),D(0),None,D(1)),'D':(D(40),None,None,D(1))}
+    missing=deepcopy(ds);missing['budget']['relationships']=[]
+    assert source_group_budget_coefficients(c,scope,missing,units,rules,attrs,schedules,'2027-01',probe)==({},set(),{})
+    c.sheets['S2'].rows.append(('202701','NORTH',200))
+    with pytest.raises(ProgramError,match='不同实际关联键'):
+        source_group_budget_coefficients(c,scope,ds,units,rules,attrs,schedules,'2027-01',probe)
+
+
 def test_query_cache_preserves_exact_arithmetic_and_actual_trace_per_context():
     from bonus_core.engine.adaptive import Context
     c,ds,parameters,plan,_=fixture()

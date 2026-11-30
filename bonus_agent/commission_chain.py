@@ -600,7 +600,7 @@ def run_chain(llm,paths,out,*,scenario,period=None,answers=None,resume=True,max_
                     if stored.get('prior_binding_epoch')==epoch:
                         for task,record in stored.get('prior_accepted_specs',{}).items():
                             proof=record.get('receipt',{});spec=record.get('spec')
-                            if '/group/' in task and proof.get('status')=='PASS' and proof.get('reviewer')==getattr(getattr(llm,'checker_llm',None),'name','') and spec is not None and proof.get('output')==fingerprint(spec):
+                            if ('/group/' in task or '/schedule/' in task) and proof.get('status')=='PASS' and proof.get('reviewer')==getattr(getattr(llm,'checker_llm',None),'name','') and spec is not None and proof.get('output')==fingerprint(spec):
                                 accepted.setdefault(task,copy.deepcopy(record))
                     inherited=stored.get('prior_binding_events',[]) if stored.get('prior_binding_epoch')==epoch else []
                     state['prior_binding_events']=copy.deepcopy(inherited+[e for e in stored.get('events',[]) if e.get('node','').removesuffix('/解析').removesuffix('/独立复核') in SOURCE_BINDING_NODES])
@@ -816,7 +816,11 @@ def run_chain(llm,paths,out,*,scenario,period=None,answers=None,resume=True,max_
         # Re-examine previously received but rejected candidates after a
         # program-only repair or an interrupted request. This is not a saved
         # financial result or an invented confirmation.
-        same_source_binding=adaptive and name in SOURCE_BINDING_NODES and state.get('prior_binding_epoch')==source_binding_epoch(state)
+        # Independently reviewed native rate-table metadata is also tied to
+        # the exact physical source/financial revision. Re-read and validate
+        # its actual intervals instead of asking Pro again after an unrelated
+        # arithmetic compiler change.
+        same_source_binding=adaptive and (name in SOURCE_BINDING_NODES or re.fullmatch(r'adaptive/(?:project_policy|coefficient_policy)/schedule/[^/]+',name)) and state.get('prior_binding_epoch')==source_binding_epoch(state)
         if draft is None and not feedback and (same_source_binding or not scoped and owner not in state.get('revision_owners',[]) and not any(q.answer and not q.withdrawn for q in ws.questions if q.related==owner)):
             prior_candidate=state.get('prior_accepted_specs',{}).get(name)
             if prior_candidate and prior_candidate['receipt'].get('archive_epoch')==archive_epoch and (not same_source_binding or prior_candidate['receipt'].get('reviewer')==checker.name):
