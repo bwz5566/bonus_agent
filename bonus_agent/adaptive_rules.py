@@ -293,6 +293,9 @@ def _has_arithmetic(text):
 
 
 def _non_arithmetic_declaration(segment):
+    # A report heading followed by a colon-delimited list names output
+    # categories. A '+' within a category label is not a monetary formula.
+    if '=' not in segment and '|' in segment and re.fullmatch(r'[^|:：]+\|[^|:：]+[:：][^=]+',segment) and '、' in segment:return True
     if '=' not in segment:return False
     lhs,rhs=segment.split('=',1);lhs=lhs.rsplit('|',1)[-1]
     # Equality of a category/code in a conditional is not assignment to a

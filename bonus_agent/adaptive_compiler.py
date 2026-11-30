@@ -2131,6 +2131,7 @@ class AdaptiveCompiler:
 
     def build_report(self,basis,settlement,obligations):
         from bonus_agent.adaptive_export import default_layout,validate_layout,verify_explicit_output_fields
+        from bonus_agent.adaptive_report_layout import report_plan,normalize_aliases,build_report_layout,alias_norm
         rules=_clauses_for(obligations,'export');saved=self.state['adaptive_basis_contract']
         if not rules:
             layout=default_layout();self.state['adaptive_output_contract']=layout;self.state['adaptive_output_coverage']={};return layout
@@ -2144,6 +2145,33 @@ class AdaptiveCompiler:
             verify_explicit_output_fields(v,basis,settlement,obligations)
             coverage(obligations,{'export':v},phases=['export'],formula_bindings=v['formula_bindings'],metrics=fragment['metrics'],
                      parameters=parameter_ids,keys=basis['key_fields'],person_metrics=pm,person_keys=pk)
+        if plan:=report_plan(rules):
+            requested={alias_norm(x['label']):x['label'] for x in plan['base']};suggestions={}
+            # Prior genuine model layout proposals can suggest display aliases.
+            # They are not accepted outputs, and no role amount is taken from
+            # those proposals. The new scoped reviewer checks just these names.
+            for ev in reversed(self.state.get('candidate_archive',[])+self.state.get('events',[])):
+                if ev.get('node')!='adaptive/export/layout/解析' or not isinstance(ev.get('result'),dict):continue
+                for col in ev['result'].get('columns',[]):
+                    label=requested.get(alias_norm(col.get('label','')));source=col.get('source')
+                    if label and isinstance(source,dict) and len(source)==1:
+                        kind,ident=next(iter(source.items()))
+                        if (kind=='key' and ident in basis['key_fields']) or (kind=='ref' and ident in basis['metric_fields']):suggestions.setdefault(label,source)
+            def scoped_layout(v):return build_report_layout(plan,rules,normalize_aliases(v,plan,basis),basis,settlement)
+            reply=self.ask('adaptive/export/column_aliases','export',{'requested_columns':plan['base'],'project_keys':basis['key_fields'],
+                    'available_metrics':basis['metric_fields'],'actual_funding':basis['funding'],'previous_actual_model_suggestions':suggestions,
+                    'display_only_formulas':plan['derived'],'project_identity_columns':plan['identity'],
+                    'automatic_sections':{'roles':list(self.state['adaptive_roster_contract']['roles']),'real_role_rows':len(settlement['rows']),
+                        'named_and_pending_recipients':len(settlement['people']),'per_project_role_total_check':True}},
+                '只把requested_columns中的真实基础展示名称逐项绑定到已计算的项目key或ref；只输出{"aliases":{"真实要求列名":{"key":"实际项目键"}或{"ref":"实际指标ID"}}}。'
+                'display_only_formulas由程序从原文及已核验数据生成，不要求模型创建指标；project_identity_columns直接引用实际项目编号。角色人名、角色金额及实名/待分配汇总、末列资金核对已由实际结算和导出器自动生成，不是缺字段，不要返回它们或虚构人员指标。'
+                '核对实际资金去向与原文语义，区别项目毛额、暂扣后余额、实际可分配和真实冻结/欠款金额。不要变更计算或重复输出规则ID、公式、章节、missing_fields。',lambda v:validate(scoped_layout(v)),
+                archive_epoch='report-aliases:'+fingerprint({'plan':plan,'keys':basis['key_fields'],'metrics':basis['metric_fields']}))
+            layout=scoped_layout(reply);validate(layout)
+            self.state['adaptive_output_contract']=layout
+            self.state['adaptive_output_coverage']=coverage(obligations,{'export':layout},phases=['export'],formula_bindings=layout['formula_bindings'],
+                metrics=fragment['metrics'],parameters=parameter_ids,keys=basis['key_fields'],person_metrics=pm,person_keys=pk)
+            return layout
         layout=self.ask('adaptive/export/layout','export',{'rules':rules,'project_keys':basis['key_fields'],'available_metrics':basis['metric_fields'],
                 'funding':basis['funding'],'roles':{k:v['label'] for k,v in self.state['adaptive_roster_contract']['roles'].items()},
                 'person_keys':pk,'person_metrics':personal.get('metric_fields',{}),'person_funding':personal.get('funding')},

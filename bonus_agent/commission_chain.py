@@ -48,7 +48,7 @@ def execution_profile(mode=MODE):
            Path(__file__).with_name('commission_export.py'),Path(__file__).with_name('commission_report_sources.py'),Path(__file__).with_name('commission_revision.py'),Path(__file__).with_name('commission_history.py'),
            Path(__file__).parent/'parsing'/'docs.py',Path(__file__).parent.parent/'bonus_core'/'engine'/'commission.py',Path(__file__).parent.parent/'bonus_core'/'engine'/'intervals.py']
     if mode==ADAPTIVE_MODE:
-        files.extend(Path(__file__).with_name(n+'.py') for n in ('adaptive_compiler','adaptive_sources','adaptive_rules','adaptive_funding','adaptive_role_matrix','adaptive_export'))
+        files.extend(Path(__file__).with_name(n+'.py') for n in ('adaptive_compiler','adaptive_sources','adaptive_rules','adaptive_funding','adaptive_role_matrix','adaptive_report_layout','adaptive_export'))
         files.append(Path(__file__).with_name('llm.py'))
         files.append(Path(__file__).parent.parent/'bonus_core'/'engine'/'adaptive.py')
     return hashlib.sha256(b''.join(p.read_bytes() for p in files)).hexdigest()
@@ -510,7 +510,8 @@ def retained_complete_roster(stored,reviewer):
         if proof.get('reviewer')!=(reviewer if task in ('adaptive/roster/mapping','adaptive/roster/native_scope') else '程序'):return None
     return {'epoch':source_binding_epoch(stored),'basis_digest':stored['basis_digest'],'digest':fingerprint(contract),
             'contract':copy.deepcopy(contract),'specs':{k:copy.deepcopy(specs[k]) for k in expected},
-            'receipts':{k:copy.deepcopy(receipts[k]) for k in expected},'reviewer':reviewer,'previous_identity':stored['identity']}
+            'receipts':{k:copy.deepcopy(receipts[k]) for k in expected},'reviewer':reviewer,'previous_identity':stored['identity'],
+            'review':copy.deepcopy(receipts.get('settlement_review',{})),'revision_findings':copy.deepcopy(stored.get('revision_findings',{}).get('settlement_review',[]))}
 
 
 def replay_retained_roster(catalog,state,candidate,period,reviewer,event,prepared,overrides):
@@ -520,6 +521,8 @@ def replay_retained_roster(catalog,state,candidate,period,reviewer,event,prepare
     if fingerprint(roster)!=candidate['digest']:return None
     p,basis,settlement,_=replay_settlement(catalog,state['adaptive_basis_contract'],roster,period,basis=prepared[1],overrides=overrides,prepared=prepared)
     state['adaptive_roster_contract']=roster;state['specs'].update(candidate['specs']);state['receipts'].update(candidate['receipts'])
+    if candidate.get('review',{}).get('status')=='PASS':
+        state['prior_settlement_review']={k:copy.deepcopy(candidate[k]) for k in ('basis_digest','digest','review','revision_findings','previous_identity')}
     state.setdefault('task_owners',{}).update({k:'roster' for k in candidate['specs']})
     event('roster',True,{'contract':candidate['digest'],'reason':'当前实际制度费率、名单、人员舍入及另期条件证据完整重新核验'})
     event('adaptive/complete_roster_replay',True,{'contract':candidate['digest'],'roles':len(settlement['rows']),'people':len(settlement['people']),
@@ -1108,6 +1111,17 @@ def run_chain(llm,paths,out,*,scenario,period=None,answers=None,resume=True,max_
             else:
                 state['receipts'][name]={**prior_review,'inputs':inp,'semantic_inputs':semantic_inp,'revalidated_from':prior_basis['identity']}
                 event(name,True,{'reused':True,'reason':'原独立复核原件、规则绑定、逐项目金额及完整审核输入均未改变，实际修订证据重新校验'});return None
+        prior_people=state.get('prior_settlement_review') or {};old_people_review=prior_people.get('review',{})
+        if (name=='settlement_review' and old_people_review.get('status')=='PASS' and old_people_review.get('reviewer')==checker.name
+                and prior_people.get('basis_digest')==state.get('basis_digest') and prior_people.get('digest')==fingerprint(state.get('adaptive_roster_contract'))
+                and old_people_review.get('inputs')==fingerprint({'identity':prior_people.get('previous_identity'),'node':name,'data':data})):
+            try:
+                if scoped:
+                    state.setdefault('revision_findings',{})[name]=rv.relevant_findings(catalog,name,{'feedback_findings':prior_people.get('revision_findings')},scoped['requests'],set(scoped['source_evidence']),scoped.get('required_evidence_ids'))
+            except rv.RevisionError:pass
+            else:
+                state['receipts'][name]={**old_people_review,'inputs':inp,'semantic_inputs':semantic_inp,'revalidated_from':prior_people['previous_identity']}
+                event(name,True,{'reused':True,'reason':'实际人员合同、逐对象金额及完整独立审核输入完全不变，原真实人员审核和修订证据重新核验'});return None
         dispute=state.get('review_disputes',{}).get(name,{})
         if dispute and dispute.get('inputs')==inp and dispute.get('owner') in state['specs']:
             own=dispute['owner'];current=fingerprint(state['specs'][own])

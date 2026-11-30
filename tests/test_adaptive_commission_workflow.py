@@ -182,6 +182,7 @@ def test_adaptive_formal_entry_full_cold_run_with_local_repair(tmp_path):
     wb=load_workbook(out/'result.xlsx',data_only=False,read_only=True)
     try:
         labels=[x.value for x in next(wb['提成奖核算底稿'].iter_rows())];assert '合同号' in labels and '合作伙伴金额' in labels and '售后服务金额' in labels
+        assert labels[-1]=='各角色金额合计核对（差额）'
         assert wb['角色分配']['H2'].data_type=='f'
     finally:wb.close()
 

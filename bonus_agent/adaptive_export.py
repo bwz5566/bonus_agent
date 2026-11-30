@@ -11,6 +11,7 @@ from __future__ import annotations
 from collections import defaultdict
 from datetime import date,datetime
 from decimal import Decimal as D
+from fractions import Fraction
 import json
 import re
 from pathlib import Path
@@ -24,6 +25,7 @@ from openpyxl.utils.datetime import to_excel
 from bonus_agent.recovery import fingerprint
 from bonus_core.data.period import Period
 from bonus_core.engine.adaptive import ProgramError,contract,names
+from bonus_agent.adaptive_report_layout import validate_display_expr,display_value
 
 
 FORMAT='adaptive-commission-workpaper-v1'
@@ -42,9 +44,15 @@ def _shareable_query_value(expr):
 
 
 def validate_layout(layout,basis,settlement=None):
-    contract(layout,required=('columns','sections','rules','formula_bindings'),optional=('groups','person_columns','person_totals','project_totals'),label='输出布局',owner='export')
+    contract(layout,required=('columns','sections','rules','formula_bindings'),optional=('groups','person_columns','person_totals','project_totals','display_metrics'),label='输出布局',owner='export')
     keys=set(basis['key_fields']);metrics=set(basis['metric_fields']);labels=set();pb=(settlement or {}).get('person_basis') or {}
     person_keys=set(pb.get('key_fields',[]));person_metrics=set(pb.get('metric_fields',{}))
+    displays=layout.get('display_metrics',{})
+    if not isinstance(displays,dict):raise ProgramError('展示指标合同必须为对象',owner='export')
+    for mid,item in displays.items():
+        contract(item,required=('label','expr','formula','rules','definition'),label='只读展示公式',owner='export')
+        if not isinstance(mid,str) or mid in metrics:raise ProgramError('展示公式不能覆盖已核验计算指标',owner='export')
+        validate_display_expr(item['expr'],basis)
     def normalize_column(col):
         if isinstance(col,dict) and 'source' not in col:
             direct=[k for k in ('key','ref') if k in col]
@@ -60,7 +68,7 @@ def validate_layout(layout,basis,settlement=None):
         src=col['source']
         if not isinstance(src,dict) or len(src)!=1:raise ProgramError('报表列必须指向实际指标或项目键',owner='export')
         k,v=next(iter(src.items()))
-        if k not in ('key','ref') or v not in (keys if k=='key' else metrics):raise ProgramError(f'输出列 {col["label"]} 引用了未计算字段 {src}',owner='export')
+        if not ((k=='key' and v in keys) or (k=='ref' and v in metrics) or (k=='display' and v in displays) or (k=='identity' and v=='project')):raise ProgramError(f'输出列 {col["label"]} 引用了未计算字段 {src}',owner='export')
         if col['label'] in labels:raise ProgramError(f'报表列名称重复：{col["label"]}',owner='export')
         labels.add(col['label'])
     for name,section in layout['sections'].items():
@@ -266,7 +274,7 @@ def write_adaptive_workbook(path,basis,settlement,state,*,layout=None):
         for rid,r in roles.items():
             count=max((len(role_groups[(k,rid)]) for k in order),default=0)
             slots.extend((rid,i,r['label']+(str(i+1) if count>1 else '')) for i in range(count))
-    if 1+len(cols)+2*len(slots)>16384:raise ProgramError('报表列数超出Excel容量，不截断数据',owner='export')
+    if 1+len(cols)+2*len(slots)+bool(settlement)>16384:raise ProgramError('报表列数超出Excel容量，不截断数据',owner='export')
     formula_expected=[];project_rows={};person_rows=[];fallbacks=[];summary_checks={};inline_checks={};group_checks=[]
     try:
         with xlsxwriter.Workbook(str(target),{'strings_to_formulas':False,'strings_to_urls':False}) as book:
@@ -330,7 +338,7 @@ def write_adaptive_workbook(path,basis,settlement,state,*,layout=None):
                 if count+1>EXCEL_MAX_ROWS:raise ProgramError('单个真实查询的追溯行数超过Excel单表容量；不能截断来源',owner='export',kind='material',details={'rows':count})
                 if qr+count>EXCEL_MAX_ROWS:
                     query_page+=1;queries=book.add_worksheet(f'计算查询{query_page}');head(queries,query_headers);qr=1
-            headers=['项目编号']+[label for _,_,label in cols]+[label+suffix for _,_,label in slots for suffix in ('','金额')]
+            headers=['项目编号']+[label for _,_,label in cols]+[label+suffix for _,_,label in slots for suffix in ('','金额')]+(['各角色金额合计核对（差额）'] if settlement else [])
             # Distinct semantic IDs may have the same label; maintain a unique
             # visible header without changing the supplied first occurrence.
             used=set()
@@ -386,6 +394,10 @@ def write_adaptive_workbook(path,basis,settlement,state,*,layout=None):
                 ri=project_rows[key];p=projects[key];value(work,ri,0,key)
                 refs={name:_ref(work.name,ri,c) for name,c in canonical.items()};qs=render_queries(key,p,refs,basis.get('trace_pool',{}))
                 for ci,(kind,name,_) in enumerate(cols,1):
+                    if kind=='identity':formula(work,ri,ci,_ref(work.name,ri,0),key);continue
+                    if kind=='display':
+                        display=layout['display_metrics'][name];raw=display_value(display['expr'],p)
+                        formula(work,ri,ci,excel_expr(display['expr'],refs,p_refs,s_refs,qs,state['period']),raw,prec);continue
                     raw=p['key_values'][name] if kind=='key' else p['metrics'][name]
                     if kind=='key':value(work,ri,ci,raw);continue
                     metric_value(work,ri,ci,lambda name=name:excel_expr(metrics[name]['expr'],refs,p_refs,s_refs,qs,state['period']),raw,f'{key}/{name}',moneyfmt if name in money_ids else None)
@@ -406,11 +418,20 @@ def write_adaptive_workbook(path,basis,settlement,state,*,layout=None):
                     contribution_refs[loc]['rounded_record']=f'ROUND({_ref(role_sheet.name,i,7)},{rd})'
                 start=1+len(cols)
                 for key in order:
+                    check_refs=[];raw_values=[];ri=project_rows[key]
                     for j,(rid,i,label) in enumerate(slots):
                         rr=role_ref.get((key,rid,i));ri=project_rows[key]
                         if rr is None:continue
                         row=role_groups[(key,rid)][i];formula(work,ri,start+2*j,_ref(role_sheet.name,rr,4),row['name']);formula(work,ri,start+2*j+1,_ref(role_sheet.name,rr,7),row['raw'])
                         inline_checks[(ri,start+2*j)]=row['name'];inline_checks[(ri,start+2*j+1)]=row['raw']
+                        check_refs.append(_ref(work.name,ri,start+2*j+1))
+                        raw_values.append(Fraction(str(row['raw'])))
+                    alloc_ref=_ref(work.name,ri,canonical[('ref',funding['alloc'])]);check_col=start+2*len(slots)
+                    allocated=Fraction(str(projects[key]['alloc']));difference=sum(raw_values,Fraction(0))-allocated
+                    if abs(difference)>Fraction(1,10**24)*max(1,abs(allocated)):raise ProgramError(f'报表项目角色行金额未覆盖已确认可分配额：{key}',owner='export')
+                    cached_difference=D(difference.numerator)/D(difference.denominator)
+                    formula(work,ri,check_col,'SUM('+','.join(check_refs or ['0'])+')-'+alloc_ref,cached_difference,moneyfmt)
+                    inline_checks[(ri,check_col)]=cached_difference
             personal_cols=[];personal_canonical={};personal_rows={};person_id_rows={}
             if person_sheet:
                 plan=settlement['person_plan'];pmetrics=plan['program']['metrics'];pseen=set()
@@ -461,6 +482,7 @@ def write_adaptive_workbook(path,basis,settlement,state,*,layout=None):
                 value(summary,row,0,'实名人员合计');formula(summary,row,1,f'SUMIF({destination_span},"person",{amount_span})',settlement['allocated'],moneyfmt);row+=1;pending_row=row
                 value(summary,row,0,'待分配合计');formula(summary,row,1,f'SUMIF({destination_span},"pending",{amount_span})',settlement['pending'],moneyfmt);row+=1
                 summary_checks[named_row]=settlement['allocated'];summary_checks[pending_row]=settlement['pending']
+                value(summary,row,0,'人员及待分配合计');formula(summary,row,1,f'B{named_row+1}+B{pending_row+1}',settlement['allocated']+settlement['pending'],moneyfmt);summary_checks[row]=settlement['allocated']+settlement['pending'];row+=1
                 span=_range(work.name,1,len(order),canonical[('ref',funding['alloc'])]);deductions=[];adjust_ref=None
                 if person_sheet:
                     bridge=settlement['funding_bridge'];pf=personal['funding'];pn=len(personal_rows)
@@ -539,7 +561,7 @@ def write_adaptive_workbook(path,basis,settlement,state,*,layout=None):
             for row,key in zip(observed,order):
                 if row[0]!=key:raise ProgramError('Excel项目唯一键不一致',owner='export')
                 for i,(kind,name,_) in enumerate(cols,1):
-                    expected=projects[key]['key_values'][name] if kind=='key' else projects[key]['metrics'][name]
+                    expected=key if kind=='identity' else display_value(layout['display_metrics'][name]['expr'],projects[key]) if kind=='display' else projects[key]['key_values'][name] if kind=='key' else projects[key]['metrics'][name]
                     valid=_money_equal(row[i],expected,digits) if kind=='ref' and name in money_ids else _equal(row[i],expected)
                     if not valid:raise ProgramError(f'Excel {key}/{name} 回读不一致：{row[i]!r}/{expected!r}',owner='export')
             for (ri,ci),expected in inline_checks.items():
