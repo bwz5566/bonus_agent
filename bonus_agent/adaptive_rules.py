@@ -245,6 +245,39 @@ def administrative_preamble(text):
     return all(not re.search(r'[%％=＝]|四舍五入.{0,8}\d+位|计算公式|数值为',x) and any(re.fullmatch(p,x) for p in allowed) for x in clauses)
 
 
+def mark_contiguous_report_fields(units):
+    """Keep physical report-list continuation lines in their real section.
+
+    A bare list of column names is an output obligation when the adjoining
+    original report heading explicitly introduces those columns. It is not
+    a new arithmetic formula, and cannot be downgraded to context merely
+    because the model sees one list line without its preceding heading.
+    """
+    from bonus_agent.adaptive_report_layout import split_fields
+    headings=re.compile(r'^\s*(?:\d+[.、]\s*)?(?:原始列|计算列|备注列|项目列|输出列|项目字段|订单字段|合同字段)(?:\s*[（(][^）)\n]*[）)])?\s*[：:]')
+    active={};report_context=set()
+    def fields(text):
+        labels=split_fields(text)
+        return len(labels)>=2 and all(len(x)<=62 and not re.search(r'需要|应当|按照|根据|如果|必须|每个项目|一行|不能|不可以|[。；;]',x) for x in labels)
+    for uid,u in units.items():
+        if u.get('authority') or u.get('table') or u.get('superseded_entirely'):continue
+        where=str(u.get('where',''));line=re.fullmatch(r'第(\d+)行|(\d+)',where)
+        if not line:continue
+        n=int(line[1] or line[2]);file=u.get('file');raw=u.get('active_text',u['text']).strip()
+        if re.search(r'结果.{0,25}输出|输出.{0,25}(?:模块|报表|表格|列)|核算底稿|Excel|报表',raw,re.I):report_context.add(file)
+        if (head:=headings.match(raw)) and file in report_context:
+            context={'file':file,'where':where,'text':raw}
+            active[file]=(n,context)
+            tail=raw[head.end():].strip()
+            if fields(tail.rstrip('。')) or re.search(r'Excel.{0,25}公式|每列.{0,25}公式',raw,re.I):
+                u['report_field_list']=context
+            continue
+        current=active.get(file)
+        if current and n==current[0]+1 and not re.match(r'^\s*(?:\d+[.、]|[-*#])',raw) and fields(raw.rstrip('。')):
+            u['report_field_list']=current[1];active[file]=(n,current[1]);continue
+        active.pop(file,None)
+
+
 def rule_units(catalog,inventory):
     """Enumerate actual rule units, including spreadsheet and parameter rows.
 
@@ -296,6 +329,7 @@ def rule_units(catalog,inventory):
             if removed:
                 unit['active_text']=active;unit.setdefault('superseded_by',[]).append(revision['id'])
                 unit['superseded_entirely']=not re.sub(r'[\s|。；;,，:：()（）]+','',active)
+    mark_contiguous_report_fields(units)
     for uid,unit in units.items():
         if not unit.get('authority') and administrative_preamble(unit.get('active_text',unit['text'])):
             unit['administrative_preamble']=True
@@ -526,6 +560,19 @@ def explicit_closed_debt_membership(quote,source_text=''):
     return not tail or bool(re.fullmatch(r'(?:其余|其他)(?:暂扣|扣减|冻结)(?:仍|继续)?按(?:现行|原有|原)(?:的)?规则(?:执行|计算)?',tail))
 
 
+def explicit_primary_reference_authority(quote):
+    """An actual primary ledger is the object authority for coefficients."""
+    q=re.sub(r'^(?:[-*]|\d+[.、)])','',normalized(quote)).rstrip('。')
+    m=re.fullmatch(r'(?:所有|全部|各|各项)?(?:考核|业绩|調整|调整|任务|計獎|计奖)?(?:系数|系數|係数|係數)(?:都|均)?以(?P<source>[^,;。:]{1,75})为准',q)
+    if not m or not re.search(r'销售订单|销售单|銷售單|订单明细|订单表|业务订单|业务明细|主表|主数据|主业务',m['source']):return None
+    return m['source']
+
+
+def explicit_reference_coefficient_selection(quote):
+    q=re.sub(r'^(?:[-*]|\d+[.、)])','',normalized(quote)).rstrip('。')
+    return bool(re.fullmatch(r'(?:每个|逐个|逐)(?:项目|订单|合同|主对象|对象)(?:均|都)?(?:按|根据|依据)(?:实际|相应|当前|本次|本批)?规则(?:去)?(?:从|在)?参考(?:数据|表|资料)(?:里|中|内)?(?:取|获取|读取|匹配|查找)(?:相应|对应|实际|各项)?(?:的)?(?:考核|计奖|调整)?(?:系数|係数|系數)',q))
+
+
 def normalize_compound_source_clauses(source,selected):
     """Decompose complete recognized source sentences before model routing.
 
@@ -538,6 +585,11 @@ def normalize_compound_source_clauses(source,selected):
     raw=source.get('active_text',source['text']).strip()
     def clause(quote,level,operation,kind='policy'):
         return {'quote':quote,'meaning':quote,'kind':kind,'level':level,'operation':operation}
+    authority=re.fullmatch(r'(?:[-*]\s*)?(?P<base>[^：:]+)[：:]\s*(?P<lookup>[^：:]+)',raw)
+    if authority and explicit_primary_reference_authority(authority['base']) and explicit_reference_coefficient_selection(authority['lookup']):
+        selected.update(disposition='operative',reason='原文分别明确真实主业务来源权威和逐对象参考系数取值',
+            clauses=[clause(authority['base'],'source','binding'),clause(authority['lookup'],'primary','adjustment')])
+        return
     # A complete list-review paragraph has explicit binding and membership,
     # optionally preceded by the snapshot applicability statement and
     # followed by a separate reaffirmation of existing deduction rules.
@@ -597,8 +649,21 @@ def route_clause(clause,source,formula):
         level='person' if phase=='roster' else 'report' if phase=='export' else 'source' if phase in PHASES[:2] else 'primary'
         operation={'scope_mapping':'population','reference_mapping':'binding','project_policy':'calculation','coefficient_policy':'adjustment','hold_policy':'funding','roster':'calculation','export':'report'}[phase]
     quote=clause['quote'];kind=clause['kind'];lhs=_formula_lhs(quote,formula)
+    full_source=source.get('active_text',source['text'])
+    # A short exact clause can inherit its explicit input/output domain from
+    # the adjacent sentence in the same physical source unit. For example
+    # "all tables ...; amount units are yuan" remains a physical input
+    # assertion even when the model extracts just the unit phrase.
+    actual_assertions=[a for a in explicit_binding_assertions(full_source) if a['source'] in normalized(quote)]
+    if authority_owner not in PHASES and actual_assertions:
+        if phase not in PHASES[:2] or level!='source' or operation not in ('population','binding','validation'):
+            phase='reference_mapping';level='source';operation='binding'
     if authority_owner not in PHASES and kind!='output':
-        if explicit_closed_debt_membership(quote,source.get('active_text',source['text'])):
+        if explicit_primary_reference_authority(quote):
+            phase='reference_mapping';level='source';operation='binding'
+        elif explicit_reference_coefficient_selection(quote):
+            phase='coefficient_policy';level='primary';operation='adjustment'
+        elif explicit_closed_debt_membership(quote,source.get('active_text',source['text'])):
             phase='coefficient_policy';level='primary';operation='adjustment'
         elif explicit_role_amount_clause(quote):
             phase='roster';level='person';operation='calculation'
@@ -617,7 +682,7 @@ def route_clause(clause,source,formula):
     # An explicit native table's purpose is part of the source evidence, not
     # an arbitrary enum supplied independently for each numeric row. Keep
     # real rule parameters out of the physical-source mapping stage.
-    native_owner=_native_parameter_owner(source) if authority_owner not in PHASES and not formula and kind!='output' and not explicit_binding_assertions(quote) else None
+    native_owner=_native_parameter_owner(source) if authority_owner not in PHASES and not formula and kind!='output' and not actual_assertions else None
     if native_owner and phase!='export':
         phase=native_owner;level='person' if phase=='roster' else 'primary'
         operation='adjustment' if phase=='coefficient_policy' else 'parameter'
@@ -625,11 +690,11 @@ def route_clause(clause,source,formula):
     # obligation as binding physical ledger columns. Preserve explicit
     # computation/recipient semantics even if a model calls the action binding.
     if authority_owner not in PHASES and phase=='reference_mapping' and operation in ('binding','parameter','validation','calculation','adjustment','funding'):
-        physical=bool(explicit_binding_assertions(quote) or re.search(r'表头|列名|字段名|关联键|唯一键|物理列|原始列|第\d+列',quote))
+        physical=bool(actual_assertions or re.search(r'表头|列名|字段名|关联键|唯一键|物理列|原始列|第\d+列',quote))
         composition=(re.search(r'人[员員]|[员員]工|角色|岗位|崗位|个人|個人',quote) and re.search(r'包括|构成|構成|占|分配|分成|份[额額]|比例',quote)
                      and len(re.findall(r'\d+(?:\.\d+)?\s*[%％]',quote))>=2)
         allocation=bool(composition or re.search(r'总包分成比例|角色(?:份额|比例|分配|分成)|人员分配比例|个人分配比例',quote))
-        if allocation and not explicit_binding_assertions(quote) and (operation=='parameter' or not physical):
+        if allocation and not actual_assertions and (operation=='parameter' or not physical):
             phase='roster';level='person';operation='parameter'
         elif not physical:
             classification=(re.search(r'(?:新|老|旧|舊)(?:项目|項目|订单|訂單|合同|客户|客戶|产品|產品)',quote)
@@ -647,7 +712,7 @@ def route_clause(clause,source,formula):
     # Native parameter tables are evidence, not business ledgers. A numeric
     # interval/rate row cannot be satisfied by merely mapping a data source;
     # its actual project/person calculation grain must be selected explicitly.
-    if _native_parameter_row(source) and level=='source' and not explicit_binding_assertions(quote):
+    if _native_parameter_row(source) and level=='source' and not actual_assertions:
         first=normalized(source['text'].split('|',1)[0]);headers=' | '.join(map(str,source.get('table_header',[])))
         interval=bool(re.search(r'\d',first) and re.search(r'以上|以下|含|[<>≤≥\-]',first))
         interval_axis=bool(re.search(r'\d.*(?:%|以上|以下)',headers) and re.search(r'[<>≤≥\-]|以上|以下|含',headers))
@@ -655,9 +720,9 @@ def route_clause(clause,source,formula):
             raise ProgramError('制度区间及费率参数不能仅归source数据绑定层。请按真实表题、表头及适用对象选择level=primary或person，再以operation=parameter/adjustment等绑定实际运算，不得遗漏该档位。',owner='scope_mapping',kind='coverage',details={'actual_rate_row':source['text'],'table_header':source.get('table_header',[]),'table_title':source.get('title',''),'allowed_level':['primary','person']})
     if authority_owner not in PHASES and not native_owner and not formula and explicit_person_rounding_clause(quote):
         phase='roster';level='person';operation='calculation'
-    if authority_owner not in PHASES and not native_owner and phase!='export' and _primary_money_flow(quote,lhs,level=level,kind=kind):
+    if authority_owner not in PHASES and not native_owner and not actual_assertions and phase!='export' and _primary_money_flow(quote,lhs,level=level,kind=kind):
         phase='hold_policy';level='primary';operation='funding'
-    if authority_owner not in PHASES and level=='source' and phase in PHASES[:2] and operation not in ('population','binding','validation') and not explicit_binding_assertions(quote):
+    if authority_owner not in PHASES and level=='source' and phase in PHASES[:2] and operation not in ('population','binding','validation') and not actual_assertions:
         raise ProgramError('source层仅能声明主集合、物理绑定和真实数据校验；当前原文不是可证实的物理单位/布局定义，不应把计算、制度参数或资金归属留在参考源绑定。请按实际适用对象选择primary或person，不能仅通过引用条款假装完成运算。',
                            owner='scope_mapping',kind='coverage',details={'quote':quote,'received_level':level,'received_operation':operation,'allowed_source_operations':['population','binding','validation']})
     # Use only explicit layer language in original evidence. Do not select a
@@ -762,6 +827,10 @@ def _validate_unit(uid,source,selected):
     if source.get('administrative_preamble') and not source.get('authority'):
         selected['disposition']='context';selected['reason']='材料确认范围及版本优先级说明；真实核算条款仍逐项保留，不重复变成数据绑定或金额公式';selected['clauses']=[]
         disposition='context';clauses=[]
+    if source.get('report_field_list') and not source.get('authority') and not source.get('superseded_entirely'):
+        actual=source.get('active_text',source['text'])
+        selected.update(disposition='output',reason='实际原件的连续报表字段/公式说明，所属输出段落：'+source['report_field_list']['where'],
+            clauses=[{'quote':actual,'meaning':actual,'kind':'output','level':'report','operation':'report'}])
     normalize_compound_source_clauses(source,selected)
     disposition=selected['disposition'];clauses=selected['clauses']
     if disposition=='context' and clauses or disposition!='context' and not clauses:

@@ -38,3 +38,19 @@ def test_report_formula_and_identity_only_read_approved_values():
     bad={'aliases':{**aliases,'合同号':{'ref':'invented'}}}
     with pytest.raises(ProgramError,match='不存在'):
         normalize_aliases(bad,plan,basis)
+def test_contiguous_actual_report_field_lists_cannot_be_discarded_as_context():
+    from bonus_agent.adaptive_rules import mark_contiguous_report_fields,validate_clause_chunk
+    from bonus_agent.adaptive_report_layout import report_plan
+    units={f'R{i}':{'file':'output.md','where':f'第{i}行','text':text} for i,text in enumerate([
+        '结果固定输出项目核算底稿。',
+        '2. 计算列（每列都写成 Excel 公式）：',
+        '原始净额、达成比例、达成系数、',
+        '计奖金额、待分配金额。',
+        '3. 其他业务说明：',
+        '附注名称、背景类别'],1)}
+    mark_contiguous_report_fields(units)
+    assert {k for k,v in units.items() if v.get('report_field_list')}=={'R2','R3','R4'}
+    proposals={'units':{k:{'disposition':'context','reason':'模型未识别续行','clauses':[]} for k in units}}
+    obligations,_=validate_clause_chunk(units,proposals)
+    plan=report_plan(obligations)
+    assert {v['label'] for v in plan['base']}=={'原始净额','达成比例','达成系数','计奖金额','待分配金额'}

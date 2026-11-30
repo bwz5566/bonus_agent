@@ -433,6 +433,22 @@ def recognize_native_recipients(catalog,matrix,rules,datasets,basis):
     from openpyxl.utils import column_index_from_string
     def policy(r):
         return semantic_label(r['quote'])
+    def actual_share_shape(sheet,source,header,column):
+        kinds=set()
+        start=source.get('start_row',header+1);end=source.get('end_row',len(sheet.rows))
+        for n in range(start,end+1):
+            if n>len(sheet.rows) or column>len(sheet.rows[n-1]):continue
+            value=sheet.literal(n,column,display=True)
+            if value in (None,''):continue
+            text=_text(value)
+            if not text:continue
+            if not isinstance(value,bool) and re.fullmatch(r'[+-]?(?:\d+(?:\.\d+)?|\.\d+)(?:%)?',text):
+                kinds.add('scalar');continue
+            parts=re.split(r'[,，、;；\n]+',text)
+            if parts and all((m:=re.fullmatch(r'\s*(.+?)\s*(\d+(?:\.\d+)?)\s*%\s*',p)) and m[1].strip() for p in parts):
+                kinds.add('named');continue
+            return None
+        return kinds
     default_rules=[rid for rid,r in rules.items() if re.search(r'(?:比例|份额).*(?:空值|为空|缺失).*(?:100%|百分之百)',policy(r))]
     pending_rules=[rid for rid,r in rules.items() if re.search(r'(?:角色|名单|姓名|人名).*(?:为空|空值|未提供|没分完|未分完).*(?:未分配|待分配)',policy(r))]
     matching_rules=[rid for rid,r in rules.items() if re.search(r'(?:按项目|根据项目|核算月).*(?:名单|角色|匹配)|(?:名单|角色).*(?:匹配|核算月)',policy(r))]
@@ -463,14 +479,25 @@ def recognize_native_recipients(catalog,matrix,rules,datasets,basis):
                 if len(following)!=1:definitions=[];break
                 share=following[0]
                 if len(named)>1 and share[3]!='text':definitions=[];break
+                shape=actual_share_shape(sheet,source,header,share[0]) if share[3]=='text' else {'scalar'}
+                if shape is None or len(named)>1 and 'scalar' in shape:
+                    # A single scalar weight next to multiple named people
+                    # has no unambiguous recipient. Retain the actual source
+                    # for the ordinary binding/financial clarification path.
+                    definitions=[];break
                 label=re.sub(r'(?:\d+|姓名|人员|名称)$','',named[0][2]).strip()
                 if not label:definitions=[];break
                 pairs=[{'name':x[1]} for x in named]
                 spec={'kind':'columns','dataset':name,'match':{f:{'key':f} for f in basis['key_fields']},'pairs':pairs,
                       'missing_share':'single','default_share':1,'missing':'pending','pending_label':label+'未分配',
                       'duplicates':ds['grain'].get('duplicates','error'),'rules':sorted(set(default_rules+pending_rules+matching_rules))}
-                if share[3]=='text':spec['text_share']=share[1]
-                else:pairs[0]['share']=share[1]
+                # The model may conservatively declare an entire share
+                # column text. Actual scalar cells still belong to their
+                # adjacent single person; only actual name+percent content
+                # uses the composite parser. A mixed single-person column
+                # can explicitly use both modes without guessing weights.
+                if len(named)>1 or 'named' in shape:spec['text_share']=share[1]
+                if len(named)==1 and ('scalar' in shape or not shape):pairs[0]['share']=share[1]
                 definitions.append((label,spec))
                 source_proofs.append({'sheet':source['sheet'],'header_row':header,'names':[{'column':x[0],'field':x[1],'header':x[2]} for x in named],
                                       'share':{'column':share[0],'field':share[1],'header':share[2],'kind':share[3]}})

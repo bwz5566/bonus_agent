@@ -511,6 +511,17 @@ def test_report_display_unit_is_not_a_raw_amount_conversion():
     assert [a['value'] for c in ob.values() for a in c.get('binding_assertions',[])]==['raw']
 
 
+def test_input_unit_clause_inherits_actual_source_paragraph_domain():
+    text='所有业务表的第1行为表头，第2行起为数据；金额单位均为人民币元。'
+    units={'U':{'file':'layout.docx','where':'1','text':text}}
+    decision={'disposition':'operative','reason':'实际布局及金额单位','clauses':[
+        {'quote':'所有业务表的第1行为表头，第2行起为数据','meaning':'表头和数据行','kind':'validation','level':'source','operation':'validation'},
+        {'quote':'金额单位均为人民币元','meaning':'真实计量单位','kind':'policy','level':'source','operation':'parameter'}]}
+    ob,_=validate_clause_chunk(units,{'units':{'U':decision}})
+    assert ob['U:2']['phase']=='reference_mapping' and ob['U:2']['operation']=='binding'
+    assert ob['U:2']['binding_assertions']==[{'kind':'money_unit','value':'raw','source':'金额单位均为人民币元'}]
+
+
 def test_literal_formula_boundary_does_not_absorb_following_explanation():
     # Counterexample from the actual V5 independent model run, generalized
     # to any balanced function and trailing prose.
@@ -803,6 +814,26 @@ def test_reference_structural_single_key_and_redundant_count_use_actual_checks_o
     assert [x['id'] for x in v['checks']]==['unproven']
 
 
+def test_reference_not_null_and_unique_aliases_require_actual_typed_source_evidence():
+    from bonus_agent.adaptive_compiler import normalize_reference_checks
+    lookup={'fields':{'month':{'nullable':False},'customer':{'nullable':False},'rate':{'nullable':True}},
+            'grain':{'kind':'unique','keys':['month','customer'],'duplicates':'error','rules':['K']},'rules':['K']}
+    scope={'population':{'dataset':'main'},'datasets':{'main':{'fields':{},'grain':{'kind':'detail','keys':[]}}}}
+    def check(id,expr,rules):return {'id':id,'expr':expr,'message':id,'rules':rules}
+    refspec={'datasets':{'lookup':lookup},'checks':[
+        check('required',op('and',op('not_null',fld('lookup.month')),op('not_null',fld('lookup.customer'))),['K']),
+        check('unique',op('unique',{'dataset':'lookup','fields':['month','customer']}),['K']),
+        check('optional',op('not_null',fld('lookup.rate')),['K']),
+        check('partial',op('unique',{'dataset':'lookup','fields':['customer']}),['K']),
+        check('wrong_rule',op('not_null',fld('lookup.customer')),['X'])]}
+    ob={'K':{'quote':'实际唯一键'},'X':{'quote':'其他实际规则'}}
+    evidence=normalize_reference_checks(scope,refspec,ob)
+    assert {x['check']['id']:x['proof']['kind'] for x in evidence}=={'required':'physical_required_fields','unique':'physical_unique_grain'}
+    assert {x['id'] for x in refspec['checks']}=={'optional','partial','wrong_rule'}
+    frozen=deepcopy(refspec)
+    normalize_reference_checks(scope,refspec,ob);assert frozen==refspec
+
+
 def test_redundant_structural_check_normalization_requires_exact_typed_evidence():
     from bonus_agent.adaptive_compiler import normalize_reference_relationships,normalize_reference_checks
     scope={'population':{'dataset':'orders'},'datasets':{'orders':{'fields':{'id':{}},'grain':{'kind':'detail','keys':[]}}}}
@@ -896,6 +927,43 @@ def test_actual_detail_attribute_uniqueness_is_not_amount_aggregation():
     assert source_aggregates(c,scope,{'R1':{'phase':'scope_mapping','quote':'每个合同的金额从原件读取。'}})=={}
 
 
+def test_actual_roster_share_content_overrides_conservative_text_type():
+    from bonus_agent.adaptive_role_matrix import recognize_native_recipients
+    c=Catalog([]);c.sheets['S1']=Sheet('S1','orders.xlsx','orders',[
+        ('合同编号','金额'),('A',100),('B',100),('C',100),('D',100)])
+    c.sheets['S2']=Sheet('S2','roster.xlsx','roster',[
+        ('合同编号','设计组','角色分配比例'),('A','甲',.5),('B','乙','乙60%，丙40%'),('C','丁',None),('D',None,None)])
+    def dataset(sheet,fields,columns):
+        return {'label':sheet,'fields':fields,'sources':[{'sheet':sheet,'header_row':1,'columns':columns}],
+                'grain':{'kind':'unique','keys':['id'],'duplicates':'error','rules':[]},'rules':[]}
+    data={'orders':dataset('S1',{'id':{'kind':'id','nullable':False},'amount':{'kind':'money','nullable':False}},{'id':'A','amount':'B'}),
+          'roster':dataset('S2',{'id':{'kind':'id','nullable':False},'name':{'kind':'text','nullable':True},
+                               'share':{'kind':'text','nullable':True}},{'id':'A','name':'B','share':'C'})}
+    rules={'D':{'quote':'名单分配比例为空值时，指定该角色分配比例为100%'},
+           'P':{'quote':'角色为空时，记录为角色未分配。'},'M':{'quote':'按项目匹配角色名单。'}}
+    pop={'dataset':'orders','keys':['id'],'where':True,'rules':[]}
+    metrics={'base':{'label':'合计','expr':query('$project','sum',fld('amount')),'rules':[]}}
+    plan={'population':pop,'metrics':metrics,'funding':{'total':'base','payable':'base','alloc':'base','destinations':{},
+           'labels':{'total':'总额','alloc':'分配'},'summary_digits':2,'rules':[]}}
+    p=CalculationProgram(compile_inputs(c,data,{}, {},period='202701'),plan,'2027-01')
+    b=p.basis();matrix={'rows':{'design':{'source_label':'设计组'}}}
+    recognised=recognize_native_recipients(c,matrix,rules,data,b)
+    spec=recognised['design']['recipients'];assert spec['text_share']=='share' and spec['pairs']==[{'name':'name','share':'share'}]
+    roster={'roles':{'design':{'label':'设计组','rate':1,'rules':[],'recipients':spec}},
+            'rounding':{'when':'after_sum','digits':2,'rules':[]},'rules':[]}
+    result=p.settlement(roster,b)
+    assert {r['name']:r['amount'] for r in result['people']}=={'甲':D(50),'乙':D(60),'丙':D(40),'丁':D(100),'设计组未分配':D(150)}
+    c.sheets['S2'].rows[2]=('B','乙','80%')
+    scalar=recognize_native_recipients(c,matrix,rules,data,b)['design']['recipients']
+    assert 'text_share' not in scalar and scalar['pairs'][0]['share']=='share'
+    # A numeric share for a multi-person row is not assigned to the first
+    # person by guessing. The ordinary factual clarification path is needed.
+    c.sheets['S2'].rows=[('合同编号','设计组1','设计组2','角色分配比例'),('A','甲','乙',.5)]
+    data['roster']['fields']['other']={'kind':'text','nullable':True}
+    data['roster']['sources'][0]['columns']={'id':'A','name':'B','other':'C','share':'D'}
+    assert recognize_native_recipients(c,matrix,rules,data,b) is None
+
+
 def test_real_month_customer_product_sum_covers_source_without_recreating_amount():
     from bonus_agent.adaptive_compiler import (source_aggregates,source_primary_aggregate_contract,
         _empty_fragment,_compile_prefix)
@@ -961,16 +1029,19 @@ def test_mixed_source_compounds_are_canonical_independent_of_model_sentence_grou
     from bonus_agent.adaptive_compiler import canonicalize_reviewed_rule_proposals
     debt='1. 本批2027年上半年按财务完整清单累计回顾。以月份、客户号、商品编号三键匹配欠款清单；清单内订单冻结，未列订单不冻结。其他暂扣仍按现行规则。'
     report='保留逐合同分配金额的核算明细及按人员汇总的最终金额。未提供具体岗位人员名单的份额单列为“岗位待分配”，与实名人员实发区分。合同金额包含对应待分配份额，不能把扣除待分配后的人员池当成合同总金额。'
-    units={u:{'text':q,'file':'confirmed.md','where':u} for u,q in [('D',debt),('P',report)]}
+    authority='- 全部考核系数均以业务订单表为准：每个订单按规则从参考表中取对应的系数。'
+    units={u:{'text':q,'file':'confirmed.md','where':u} for u,q in [('D',debt),('P',report),('A',authority)]}
     def draft(q,level,operation,kind,disposition):
         return {'disposition':disposition,'reason':'模型合并段落',
                 'clauses':[{'quote':q,'meaning':q,'level':level,'operation':operation,'kind':kind}]}
     original={'D':draft(debt,'source','population','policy','operative'),
-              'P':draft(report,'report','report','output','output')}
+              'P':draft(report,'report','report','output','output'),
+              'A':draft(authority,'primary','parameter','policy','operative')}
     canonical,ob,_=canonicalize_reviewed_rule_proposals(Catalog([]),units,original)
     assert [(rid,r['phase']) for rid,r in ob.items()]==[
         ('D:1','reference_mapping'),('D:2','coefficient_policy'),('D:3','hold_policy'),
-        ('P:1','export'),('P:2','roster'),('P:3','roster')]
+        ('P:1','export'),('P:2','roster'),('P:3','roster'),
+        ('A:1','reference_mapping'),('A:2','coefficient_policy')]
     assert canonical['P']['disposition']=='operative'
     assert all(r['quote'] in units[r['unit']]['text'] for r in ob.values())
     assert explicit_closed_debt_membership(ob['D:2']['quote'],debt)
@@ -1412,6 +1483,8 @@ def test_explicit_reference_amounts_use_known_group_scope_signed_ratio_missing_a
         'bound_unit':'percent','rate_unit':'raw','method':'whole','negative':'signed','below':'first','includes':[True,True],'rules':['R4']}
     frag['schedules']['quality_schedule']=quality_schedule
     family=reference_ratio_families(c,rules,proof,frag['schedules'])[0]
+    related={**rules,'T':{'phase':'coefficient_policy','quote':'该类别的质量系数使用对应质量系数表。'}}
+    assert 'T' in reference_ratio_families(c,related,proof,frag['schedules'])[0]['rules']
     native=native_progressive_contract(c,family,frag,rules)
     assert native['required_base']==quality and native['output']=='rate'
     compiled=build_native_progressive_fragment(family,{'base_metric':quality,'selectors':[],'cases':[{'values':[],'schedule':'quality_schedule'}]},
@@ -1419,6 +1492,17 @@ def test_explicit_reference_amounts_use_known_group_scope_signed_ratio_missing_a
     md=next(iter(compiled['metrics']));frag['metrics'].update(compiled['metrics'])
     p=_compile_prefix(c,ds,scope['population'],frag,'2027-01')
     assert {v['key_values']['customer']:v['metrics'][md] for v in p.basis()['projects'].values()}=={'X':D('.4'),'Y':D(1),'Z':D('.9')}
+    from bonus_agent.adaptive_compiler import source_reference_selection_checks,apply_actual_source_rule_links
+    declaration={'A':{'phase':'reference_mapping','quote':'全部考核系数均以业务订单表为准'},
+                 'C':{'phase':'coefficient_policy','quote':'每个订单按规则从参考表中取对应的系数'}}
+    authority_scope=deepcopy(scope)
+    assert apply_actual_source_rule_links(c,authority_scope,authority_scope['datasets'],declaration)
+    assert 'A' in authority_scope['datasets']['sales']['rules']
+    checks,selection=source_reference_selection_checks(scope,ds,declaration,frag['metrics'])
+    assert set(selection['actual_factors'])=={factor,md}
+    frag['checks'].extend(checks)
+    assert len(_compile_prefix(c,ds,scope['population'],frag,'2027-01').basis()['projects'])==3
+    assert source_reference_selection_checks(scope,ds,declaration,{'fake':{'label':'系数','expr':1,'owner':'coefficient_policy','type':'number'}})==([], {})
     unclear={**rules,'E':{'quote':'尾款未到期的订单不冻结。','phase':'hold_policy'}}
     no_flag=source_reference_adjustments(c,scope,ds,units,unclear,hist,schedules)[2]
     assert 'membership' not in no_flag

@@ -760,7 +760,14 @@ class CalculationProgram:
         for row,_ in self.selected_rows(spec,ctx,exact=exact):
             raw=row.values
             text=raw.get(spec.get('text_share')) if spec.get('text_share') else None
-            if text not in (None,''):
+            scalar_share=False
+            # Explicit mixed representation for a single adjacent recipient:
+            # a true numeric value belongs to that named person, while
+            # name+percentage text supplies its own actual identities.
+            if text not in (None,'') and len(spec['pairs'])==1 and spec['pairs'][0].get('share')==spec.get('text_share'):
+                try:_decimal(text);scalar_share=True
+                except (TypeError,ValueError,ArithmeticError):pass
+            if text not in (None,'') and not scalar_share:
                 # Explicit name+percentage text is not mixed with fallback
                 # name columns. A malformed text value is a specific data error.
                 for part in re.split(r'[,，、;；\n]+',str(text)):
@@ -775,7 +782,12 @@ class CalculationProgram:
                     if idval not in (None,'') or share not in (None,'',0):raise ProgramError(f'{row.source} 有人员编号/份额但缺姓名',owner='roster',location=row.source,kind='data')
                     continue
                 if idval in (None,''):raise ProgramError(f'{row.source} 姓名 {name!r} 缺人员唯一编号',owner='roster',location=row.source,kind='data')
-                value=None if share in (None,'') else _native(self._num(share),exact)
+                if share in (None,''):value=None
+                else:
+                    try:parsed=_decimal(share) if isinstance(share,str) else self._num(share)
+                    except (ValueError,TypeError,ArithmeticError) as exc:
+                        raise ProgramError(f'{row.source} 实际单人份额不是有效数值 {share!r}',owner='roster',dataset=spec['dataset'],location=row.source,kind='data') from exc
+                    value=_native(parsed,exact)
                 entries.append((str(idval),str(name),value,row.source))
         # Identity and duplicate policy are explicit. Never normalize a role's
         # arbitrary weights to 100% or double-pay a retransmitted row.

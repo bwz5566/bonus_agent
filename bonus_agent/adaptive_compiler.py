@@ -17,7 +17,7 @@ from openpyxl.utils import get_column_letter,column_index_from_string
 from bonus_agent.adaptive_rules import (PHASES,LEVELS,OPERATIONS,coverage,rule_units,source_index,unit_chunks,source_lines,merge_rule_review,
     validate_clause_chunk,validate_source_inventory,validate_numeric_literals,verify_parameter_usage,normalized,primary_population_invariants,parse_literal_formula,
     explicit_person_rounding_clause,explicit_role_amount_clause,explicit_pending_conservation_clause,explicit_pending_assignment_clause,
-    explicit_closed_debt_membership,
+    explicit_closed_debt_membership,explicit_primary_reference_authority,explicit_reference_coefficient_selection,
     conditional_literal_definition,compile_conditional_literal,conditional_binding_symbols)
 from bonus_agent.adaptive_sources import compile_inputs,read_datasets,read_parameters,read_schedules
 from bonus_agent.adaptive_funding import recognize_residual_funding,build_residual_funding,replay_residual_funding
@@ -152,6 +152,10 @@ def normalize_calculation_phases(catalog,units,obligations):
         if source.get('table') in role_tables and source.get('row',0)>1:
             rule.update(phase='roster',level='person',operation='parameter');continue
         quote=rule['quote']
+        if explicit_primary_reference_authority(quote):
+            rule.update(phase='reference_mapping',level='source',operation='binding');continue
+        if explicit_reference_coefficient_selection(quote):
+            rule.update(phase='coefficient_policy',level='primary',operation='adjustment');continue
         if explicit_closed_debt_membership(quote,source.get('active_text',source['text'])):
             rule.update(phase='coefficient_policy',level='primary',operation='adjustment');continue
         if explicit_role_amount_clause(quote):
@@ -1004,6 +1008,46 @@ def normalize_unbacked_sign_checks(fragment,obligations):
     return removed,maybe_unused-set(metrics)
 
 
+def source_reference_selection_checks(scope,datasets,obligations,metrics):
+    """Prove a general per-object reference-factor obligation on the DAG.
+
+    Specific factor values/thresholds remain individually compiled and
+    reviewed. This source declaration is not a second coefficient; it links
+    the actual reference-derived factors and verifies that every applicable
+    object has a resolved value (including an explicitly sourced fallback).
+    """
+    rules=[rid for rid,r in obligations.items() if r['phase']=='coefficient_policy' and
+           explicit_reference_coefficient_selection(r['quote'])]
+    if not rules:return [],{}
+    main=scope['population']['dataset'];known=set(datasets)-{main}
+    def sources(expr,seen):
+        if isinstance(expr,dict):
+            if set(expr)=={'ref'}:
+                mid=expr['ref']
+                return sources(metrics[mid]['expr'],seen|{mid}) if isinstance(mid,str) and mid in metrics and mid not in seen else set()
+            result=set()
+            if isinstance(expr.get('query'),dict):
+                q=expr['query'];name=q.get('dataset')
+                if isinstance(name,str) and name in known and isinstance(q.get('match'),dict):result.add(name)
+            for v in expr.values():result.update(sources(v,seen))
+            return result
+        if isinstance(expr,list):return set().union(*(sources(v,seen) for v in expr))
+        return set()
+    actual={}
+    for mid,m in metrics.items():
+        if m.get('owner')!='coefficient_policy' or m.get('type') not in ('number',None):continue
+        if not (mid.startswith(('source_group_factor:','source_reference_factor:','source_project_factor:')) or
+            re.search(r'系数|系數|係数|係數|factor|coefficient',m.get('label',''),re.I)):continue
+        if origin:=sources(m['expr'],{mid}):actual[mid]={'datasets':sorted(origin),'rules':list(m.get('rules',[]))}
+    if not actual:return [],{}
+    predicates=[{'op':'not','args':[{'op':'is_missing','args':[{'ref':mid}]}]} for mid in sorted(actual)]
+    check={'id':'source_reference_selection:'+fingerprint({'rules':sorted(rules),'factors':sorted(actual)})[:20],
+        'expr':predicates[0] if len(predicates)==1 else {'op':'and','args':predicates},
+        'message':'原文要求逐实际对象取得相应参考系数；已执行的真实参考系数缺少对应取值或明示兜底',
+        'rules':rules,'owner':'coefficient_policy'}
+    return [check],{'rules':rules,'actual_factors':actual,'check':check}
+
+
 def source_period_averages(catalog,scope,obligations,period,program):
     """Compile explicit year-to-object-month averages at the actual grain.
 
@@ -1328,6 +1372,15 @@ def apply_actual_source_rule_links(catalog,scope,target_datasets,obligations):
         return False
     for rid,r in obligations.items():
         if r['phase'] not in ('scope_mapping','reference_mapping'):continue
+        authority=explicit_primary_reference_authority(r['quote'])
+        if authority and main_id in target_datasets:
+            actual_context=_dataset_source_context(catalog,main)
+            actual_headers=' '.join(h for headings in names_.values() for h in headings)
+            source_matches=(bool(re.search(r'主表|主数据|主业务|业务明细',authority)) or
+                (bool(re.search(r'销售|订单',authority)) and bool(re.search(r'销售|订单|交易',actual_context+' '+actual_headers))))
+            if source_matches and main.get('purpose')!='lookup':
+                if cite(main,rid):changes.append({'rule':rid,'dataset':main_id,'actual_population_authority':authority,
+                    'actual_keys':list(scope['population']['keys']),'source_context':actual_context})
         # Literal primary-source attribute, with a physical column heading.
         hit=re.search(r'按(?:当月|本月|本期|所属月份|项目月)?(?:销售单|订单|交易明细|主表|原始明细)(?:的)?[「“"]([^」”"]+)[」”"]列取',r['quote'])
         if hit and main_id in target_datasets:
@@ -1512,8 +1565,18 @@ def reference_ratio_families(catalog,phase_rules,adjustment_proof,schedules):
             form=next((f for f in table['forms'] if f['layout']==s['layout']),None)
             if form and label in _source_term(table['title']+' '+str(form['axis'])):selected.append(sid)
         if not selected:continue
-        actual=[r for r,v in phase_rules.items() if r==rid or not v.get('formula') and label in _source_term(v['quote']) and
-                re.search(r'查不到|空值|为空|最低档|系数|係数|係數|适用',v['quote'])]
+        # A measured ratio and the coefficient selected from its actual
+        # table are commonly referred to by different suffixes (质量率 /
+        # 质量系数). Keep an explicit table-applicability note with the
+        # same factor; do not ask for a second duplicate calculation.
+        topic=re.sub(r'(?:率|比例)$','',label)
+        factor_names={label+'系数',topic+'系数'}-{ '系数' }
+        def same_factor(v):
+            if v.get('formula'):return False
+            q=_source_term(v['quote'])
+            return bool(label in q and re.search(r'查不到|空值|为空|最低档|系数|係数|係數|适用',v['quote'])
+                or any(x in q for x in factor_names) and re.search(r'采用|使用|用|适用|对应|按',q) and '表' in q)
+        actual=[r for r,v in phase_rules.items() if r==rid or same_factor(v)]
         result.append({'kind':'reference_factor','subject':p['subject']+'系数','value_metric':p['metric'],
                        'fallback':p['fallback'],'rules':actual,'schedule_ids':sorted(selected)})
     return [f for f in result if not any(f is not g and set(f['rules'])&set(g['rules']) for g in result)]
@@ -2154,6 +2217,43 @@ def normalize_reference_checks(scope,reference,obligations,*,catalog=None):
         return None
     def proof(c):
         required=set(c.get('rules',[]))
+        if any(r not in obligations for r in required):return None
+        # An explicit dataset/field reference is a structural assertion, not
+        # a project-level expression. Match the actual typed source contract
+        # before accepting common declarative spellings of the same audit.
+        def field_target(x):
+            if not isinstance(x,dict):return None
+            name=x.get('dataset');field=x.get('field')
+            if set(x)=={'field'} and isinstance(field,str) and '.' in field:name,field=field.rsplit('.',1)
+            if isinstance(name,str) and isinstance(field,str) and field in datasets.get(name,{}).get('fields',{}):return name,field
+            return None
+        def nonnull_terms(expr):
+            if (terms:=args(expr,'and')) is not None:
+                nested=[nonnull_terms(t) for t in terms]
+                return [x for group in nested for x in group] if terms and all(nested) else None
+            unary=args(expr,'not_null',1) or args(expr,'is_not_null',1)
+            if unary is None:
+                neg=args(expr,'not',1);unary=args(neg[0],'is_missing',1) if neg else None
+            target=field_target(unary[0]) if unary else None
+            return [target] if target else None
+        nonnull=nonnull_terms(c.get('expr'))
+        if nonnull:
+            actual=[];cited=set()
+            for name,field in nonnull:
+                ds=datasets[name];spec=ds['fields'][field];grain=ds['grain']
+                if spec.get('nullable') is not False and field not in grain.get('keys',[]):break
+                actual.append({'dataset':name,'field':field,'nullable':spec.get('nullable'),'grain_key':field in grain.get('keys',[])})
+                cited.update(ds.get('rules',[])+grain.get('rules',[])+spec.get('rules',[]))
+            else:
+                if required<=cited:return {'kind':'physical_required_fields','fields':actual,'rules':sorted(required)}
+        unique=args(c.get('expr'),'unique',1) or args(c.get('expr'),'is_unique',1)
+        if unique and isinstance(unique[0],dict):
+            name=unique[0].get('dataset');keys=unique[0].get('fields')
+            if isinstance(name,str) and isinstance(keys,list) and all(isinstance(k,str) for k in keys) and name in datasets:
+                ds=datasets[name];grain=ds['grain']
+                cited=set(ds.get('rules',[])+grain.get('rules',[]))|{r for k in keys for r in ds['fields'].get(k,{}).get('rules',[])}
+                if grain.get('kind')=='unique' and grain.get('duplicates')=='error' and set(keys)==set(grain.get('keys',[])) and len(keys)==len(set(keys)) and required<=cited:
+                    return {'kind':'physical_unique_grain','dataset':name,'keys':keys,'rules':sorted(required)}
         # count(matched rows) >= 0 is not an independent check. It can be
         # removed only when every claimed rule is already checked by an
         # actual typed relationship; the proof is that relationship, not
@@ -2398,6 +2498,10 @@ def replay_basis(catalog,saved,period):
         'parameters':{k:ph for ph in METRIC_PHASES for k in parts[ph]['parameters']},'schedules':{k:ph for ph in METRIC_PHASES for k in parts[ph]['schedules']}}
     inputs=compile_inputs(catalog,datasets,fragment['parameters'],fragment['schedules'],period=period,owners=owners)
     p=CalculationProgram(inputs,plan,period)
+    source_checks,source_proof=source_reference_selection_checks(scope,datasets,obligations,fragment['metrics'])
+    if any(check not in parts['coefficient_policy']['checks'] for check in source_checks):
+        raise ProgramError('逐对象参考系数的原文依据未链接当前实际参考系数及可执行覆盖检查，需要重新编译系数阶段',
+            owner='coefficient_policy',kind='coverage',rules=source_proof.get('rules',[]))
     for m in p.metrics.values():validate_numeric_literals(m['expr'],m['rules'],obligations,owner=m.get('owner','project_policy'))
     verify_parameter_usage(fragment['parameters'],fragment['schedules'],{'metrics':p.metrics,'population':p.population,'checks':p.checks},obligations,owner='hold_policy')
     financial_ids=_financial_metrics(p)
@@ -2836,6 +2940,7 @@ class AdaptiveCompiler:
             if not isinstance(v['checks'],list):raise ProgramError('检查项须列表',owner='reference_mapping')
             removed,_=normalize_unbacked_sign_checks(v,rules)
             if removed:self.event('reference_mapping/source_check_normalization',True,{'removed_unbacked_checks':removed,'action':'保留已有真实粒度、字段、参考关联及全部原文校验义务；不增加无来源正负限制'})
+            normalize_reference_checks(scope,v,rules,catalog=cat)
             canonical_program(v,period)
             normalize_reference_checks(scope,v,rules,catalog=cat)
             for check in v['checks']:
@@ -3026,6 +3131,29 @@ class AdaptiveCompiler:
             source_adjustment_families=reference_ratio_families(self.catalog,{rid:r for rid,r in phase_rules.items() if rid not in table_covered},
                                                                adjustment_proof,prepared['schedules'])
         phase_rules={rid:r for rid,r in phase_rules.items() if rid not in table_covered}
+        reference_declarations={}
+        if phase=='coefficient_policy':
+            general={rid:r for rid,r in phase_rules.items() if explicit_reference_coefficient_selection(r['quote'])}
+            reference_declarations=general
+            if general and (set(phase_rules)-set(general) or prepared['metrics']):
+                phase_rules={rid:r for rid,r in phase_rules.items() if rid not in general}
+        def finish_reference_basis(fragment):
+            if not reference_declarations:return fragment
+            combined=deepcopy(previous);_merge_fragment(combined,fragment,phase)
+            checks,proof=source_reference_selection_checks(scope,datasets,reference_declarations,combined['metrics'])
+            if not checks:
+                raise ProgramError('原文要求按实际对象取参考系数，但当前系数合同没有连接任何可验证的实际参考查询；需要绑定真实参考来源',
+                    owner=phase,kind='coverage',rules=list(reference_declarations))
+            fragment['checks'].extend(checks);combined['checks'].extend(deepcopy(checks))
+            _compile_prefix(self.catalog,datasets,scope['population'],combined,self.period,owner=phase)
+            coverage(all_rules,{phase:fragment},phases=[phase],required_ids=reference_declarations,validate_literals=False)
+            task='adaptive/coefficient_policy/source_reference_selection'
+            receipt={'status':'PASS','inputs':fingerprint({'source':reference_declarations,'actual_factors':proof['actual_factors']}),
+                'output':fingerprint(proof),'reviewer':'程序','review':'逐实际对象核对已编译的真实参考系数、查询来源和明确缺值口径；不另造金额或系数',
+                'confidence':'deterministic_reference_selection_coverage'}
+            self.state.setdefault('specs',{})[task]=deepcopy(proof);self.state.setdefault('receipts',{})[task]=receipt;self.state.setdefault('task_owners',{})[task]=phase
+            self.event(task,True,{'receipt':receipt,'proof':proof})
+            return fragment
         if phase=='hold_policy':
             # These source obligations refer to the global funding relation;
             # compiling a separate per-object "sum of everybody" metric is
@@ -3034,7 +3162,7 @@ class AdaptiveCompiler:
             if summary_rules:
                 phase_rules={rid:r for rid,r in phase_rules.items() if rid not in summary_rules}
                 self.event('adaptive/hold_policy/summary_contract',True,{'rules':list(summary_rules),'reason':'由最终资金映射、逐对象与整体资金守恒执行；必须在最终资金合同覆盖，不重复创造项目层汇总指标'})
-        if not phase_rules:return prepared
+        if not phase_rules:return finish_reference_basis(prepared)
         # An original sentence can govern more than one node (e.g. separate
         # tier and coefficient table families). Keep one canonical obligation
         # but retain its full meaning as read-only downstream context.
@@ -3112,7 +3240,7 @@ class AdaptiveCompiler:
             if not progressed:break
             waiting=deferred
         phase_rules={rid:r for rid,r in phase_rules.items() if rid not in covered}
-        if not phase_rules:return merged
+        if not phase_rules:return finish_reference_basis(merged)
         # The outline carries only compact semantic obligations and existing
         # dependency names. Actual formulas and raw parameter cells are fetched
         # separately for each bounded group.
@@ -3285,7 +3413,7 @@ class AdaptiveCompiler:
                 except ProgramError as failed:
                     raise routing_counterexample(failed,revised)
             _merge_fragment(merged,reply,phase)
-        return merged
+        return finish_reference_basis(merged)
 
     def build_roster(self,basis,obligations,datasets,fragment,*,overrides=(),prepared=None):
         saved=self.state['adaptive_basis_contract'];units=rule_units(self.catalog,saved['inventory']);rules=_clauses_for(obligations,'roster')
@@ -3453,7 +3581,7 @@ class AdaptiveCompiler:
                     'project_keys':basis['key_fields'],'data_contracts':schema,'actual_roster_profiles':profiles,
                     'rules':{k:{'quote':v['quote'],'meaning':v['meaning']} for k,v in role_rules.items()}},
                 '只编制这一个真实角色的人员名单和个人份额。制度角色费率已经由程序从真实矩阵冻结，不得返回rate、参数或换算分母。'
-                '用实际项目键准确匹配名单，包括每个对象的所属月份（不是全期结束月）。比例型字段已经按其真实单位标准化。若同一角色的名单有明确姓名+百分比文本，选text_share并以该文字名单优先；文字为空才使用真实姓名/数值列。单一姓名缺比例按实际明确的100%规则处理。明确剩余/空名如何待分配，不能把缺名或NPD的份额丢掉。'
+                '用实际项目键准确匹配名单，包括每个对象的所属月份（不是全期结束月）。比例型字段已经按其真实单位标准化。若同一角色的名单有明确姓名+百分比文本，选text_share并以该文字名单优先；文字为空才使用真实姓名/数值列。真实单人份额列即使被保守声明为text，纯数值也用pairs.share；同一单人份额列确实混有纯数值与姓名百分比时，可同时绑定该真实列为pairs.share和text_share。多人名单仅有一个纯数值时不要猜对应人。单一姓名缺比例按实际明确的100%规则处理。明确剩余/空名如何待分配，不能把缺名或NPD的份额丢掉。'
                 '输出{"recipients":{"kind":"rows/columns","dataset":"实际名单ID","match":{"实际名单字段":{"key":"实际项目键"}},"pairs":[{"name":"真实姓名字段","id":"可选唯一身份字段","share":"可选个人份额字段"}],"text_share":"可选明确姓名加百分比字段","missing_share":"single/equal/remaining_equal/error","default_share":仅single时的真实数值,"missing":"pending/error","pending_label":"需要时的真实待分配类别","duplicates":"error/identical/sum","rules":[实际规则ID]}}。无实际名单的角色用{"recipients":{"kind":"pending","label":"真实待分配类别","rules":[实际规则ID]}}。不要编制费率表达式。',valid_recipient,archive_epoch='native-recipient:'+fingerprint({'role':base_role,'rules':role_rules,'schema':schema}))
             combined['roles'][rid]=assembled(recipient)
         if native_recipients is not None:
