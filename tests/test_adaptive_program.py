@@ -1171,6 +1171,78 @@ def test_standalone_literal_amount_cannot_gain_unstated_freeze_round_or_sign_con
     assert materialize_literal_group(v,group,rules,units) is None
 
 
+def test_complete_conditional_formula_compiles_actual_headers_and_both_branches():
+    from bonus_agent.adaptive_compiler import (source_attributes,source_aggregates,source_conditional_formulas,
+        _compile_prefix,_empty_fragment,_merge_fragment,materialize_literal_group)
+    from bonus_agent.adaptive_rules import conditional_literal_definition
+    c=Catalog([]);c.sheets['S1']=Sheet('S1','orders.xlsx','detail',[
+        ('订单','交易币别','牌价','净额(本位币)'),
+        ('A','EUR',4,100),('A','EUR',4,150),('B','CAD',None,-80)])
+    ds={'label':'真实明细','fields':{'id':{'kind':'id','nullable':False},'currency':{'kind':'text','nullable':False},
+        'rate':{'kind':'number','nullable':True},'amount':{'kind':'money','nullable':False}},
+        'sources':[{'sheet':'S1','header_row':1,'columns':{'id':'A','currency':'B','rate':'C','amount':'D'}}],
+        'grain':{'kind':'detail','keys':[],'duplicates':'error','rules':[]},'rules':[]}
+    scope={'datasets':{'detail':ds},'population':{'dataset':'detail','keys':['id'],'where':True,'rules':[]}}
+    quote='交易币属于EUR，计奖基数=净额/牌价*(牌价-0.12)，否则直接使用净额'
+    rules={'R1':{'phase':'scope_mapping','quote':'合计每个订单的净额。'},
+        'R2':{'unit':'U2','phase':'project_policy','kind':'formula','operation':'calculation',
+              'quote':quote,'formula':'净额/牌价*(牌价-0.12)'}}
+    p=_compile_prefix(c,scope['datasets'],scope['population'],_empty_fragment(),'2027-01',calculate=False)
+    available={**source_attributes(scope,p),**source_aggregates(c,scope,rules)}
+    f,proof=source_conditional_formulas(c,scope,rules,available)
+    assert set(proof)=={'R2'} and len(f['metrics'])==1
+    mid=next(iter(f['metrics']));assert f['formula_bindings']['R2']['symbols']=={
+        '交易币':ref('source:detail:currency'),'净额':ref('source_sum:detail:amount'),'牌价':ref('source:detail:rate')}
+    combined=_empty_fragment();combined['metrics']=available;_merge_fragment(combined,f,'project_policy')
+    b=_compile_prefix(c,scope['datasets'],scope['population'],combined,'2027-01').basis()
+    assert {x['key_values']['id']:x['metrics'][mid] for x in b['projects'].values()}=={'A':D('242.5'),'B':D('-80')}
+    binding=f['formula_bindings'];coverage(rules,{'project_policy':f},phases=['project_policy'],
+        formula_bindings=binding,metrics=combined['metrics'],keys=['id'])
+    # Accept a correctly stored old true-branch binding, but verify the
+    # entire original condition and otherwise branch rather than just its RHS.
+    legacy=deepcopy(binding);legacy['R2']['symbols'].pop('交易币');legacy['R2']['path']=['args',1]
+    coverage(rules,{'project_policy':f},phases=['project_policy'],formula_bindings=legacy,metrics=combined['metrics'],keys=['id'])
+    for wrong in (op('if',op('eq',ref('source:detail:currency'),'USD'),f['metrics'][mid]['expr']['args'][1],ref('source_sum:detail:amount')),
+                  op('if',f['metrics'][mid]['expr']['args'][0],f['metrics'][mid]['expr']['args'][1],0)):
+        bad=deepcopy(combined['metrics']);bad[mid]['expr']=wrong
+        with pytest.raises(ProgramError,match='公式覆盖失败'):
+            coverage(rules,{'project_policy':f},phases=['project_policy'],formula_bindings=binding,metrics=bad,keys=['id'])
+    v=deepcopy(f);v['parameters']['invented_fallback']={'source':{'block':'U2','quote':'牌价','value':1}}
+    v['metrics'][mid]['expr']['args'][1]=op('coalesce',v['metrics'][mid]['expr']['args'][1],param('invented_fallback'))
+    assert materialize_literal_group(v,{'rules':['R2'],'metrics':{mid:'基数'}},rules,{'U2':{'text':quote}})==mid
+    assert v['metrics'][mid]['expr']==f['metrics'][mid]['expr'] and not v['parameters']
+    assert conditional_literal_definition({**rules['R2'],'quote':quote+'，特殊订单另行处理'}) is None
+    assert source_conditional_formulas(c,scope,rules,{k:x for k,x in available.items() if not k.endswith(':rate')})==(_empty_fragment(),{})
+    # Removing a unit suffix is only an alias, never authority to pick one
+    # of two real columns with different currency units.
+    c.sheets['S1']=Sheet('S1','orders.xlsx','detail',[
+        ('订单','交易币别','牌价','净额(本位币)','净额(原币)'),
+        ('A','EUR',4,100,25),('A','EUR',4,150,37.5),('B','CAD',None,-80,-80)])
+    ds['fields']['other_amount']={'kind':'money','nullable':False}
+    ds['sources'][0]['columns']['other_amount']='E'
+    assert source_conditional_formulas(c,scope,rules,available)==(_empty_fragment(),{})
+
+
+@given(st.integers(-100000,100000),st.integers(1,1000),st.integers(0,100),st.booleans())
+@settings(max_examples=25,deadline=None)
+def test_conditional_formula_property_signed_amounts_and_source_constants(amount,rate,offset,convert):
+    from bonus_agent.adaptive_rules import conditional_literal_definition,compile_conditional_literal
+    quote=f'币种为ABC，计奖额=原始额/比值*(比值-{offset})，否则取原始额'
+    definition=conditional_literal_definition({'quote':quote,'formula':f'原始额/比值*(比值-{offset})'})
+    assert definition and definition['selector']=='币种'
+    expr=compile_conditional_literal(definition,{'币种':ref('currency'),'原始额':ref('amount'),'比值':ref('rate')})
+    c,ds,params,plan,_=fixture()
+    plan['metrics']={'currency':{'label':'币种','expr':'ABC' if convert else 'XYZ','rules':[]},
+        'amount':{'label':'原始额','expr':amount,'rules':[]},'rate':{'label':'比值','expr':rate,'rules':[]},
+        'out':{'label':'计算额','expr':expr,'rules':[]}}
+    plan['funding']={'total':'out','payable':'out','alloc':'out','destinations':{},
+        'labels':{'total':'总额','alloc':'可分配'},'summary_digits':2,'rules':[]}
+    b=CalculationProgram(compile_inputs(c,ds,{}, {},period='202701'),plan,'2027-01').basis()
+    expected=F(amount,rate)*(rate-offset) if convert else F(amount)
+    for project in b['projects'].values():
+        assert abs(F(project['metrics']['out'])-expected)<=F(1,10**21)*max(1,abs(expected))
+
+
 def test_explicit_period_average_uses_activity_months_and_never_future_months():
     from bonus_agent.adaptive_compiler import source_period_averages,_compile_prefix,_empty_fragment
     c=Catalog([]);c.sheets['S1']=Sheet('S1','detail.xlsx','detail',[('月份','客户','金额'),('202701','A',100),('202702','A',-20),('202703','A',0),('202703','B',50)])

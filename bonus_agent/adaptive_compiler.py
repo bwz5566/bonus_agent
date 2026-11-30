@@ -16,7 +16,7 @@ from openpyxl.utils import get_column_letter,column_index_from_string
 
 from bonus_agent.adaptive_rules import (PHASES,LEVELS,OPERATIONS,coverage,rule_units,source_index,unit_chunks,source_lines,merge_rule_review,
     validate_clause_chunk,validate_source_inventory,validate_numeric_literals,verify_parameter_usage,normalized,primary_population_invariants,parse_literal_formula,
-    explicit_person_rounding_clause)
+    explicit_person_rounding_clause,conditional_literal_definition,compile_conditional_literal,conditional_binding_symbols)
 from bonus_agent.adaptive_sources import compile_inputs,read_datasets,read_parameters,read_schedules
 from bonus_agent.adaptive_funding import recognize_residual_funding,build_residual_funding,replay_residual_funding
 from bonus_agent.adaptive_role_matrix import (recognize_role_matrix,category_domains,compile_matrix_binding,
@@ -158,6 +158,10 @@ def normalize_calculation_phases(catalog,units,obligations):
             rule.update(phase='coefficient_policy',level='primary',operation='calculation');continue
         if not rule.get('formula') and _elapsed_category_clause(quote):
             rule.update(phase='project_policy',level='primary',operation='calculation');continue
+        if rule['phase']=='project_policy' and rule.get('level')=='primary' and conditional_literal_definition(rule):
+            # An explicitly defined numeric RHS with an alternative branch
+            # is a calculation, not a source validation or parameter row.
+            rule.update(operation='calculation');continue
         # An explicit role remainder is a destination inside person/role
         # settlement, not a second project-level withholding. A named
         # pending bucket also has that meaning when its quoted label repeats
@@ -657,6 +661,81 @@ def _physical_field_names(catalog,data):
             i=column_index_from_string(col)-1;label=head[i]
             if label:result[field].add(label+str(head[:i+1].count(label)) if head.count(label)>1 else label)
     return result
+
+
+def source_conditional_formulas(catalog,scope,obligations,available):
+    """Materialize exact conditional source formulas from proven operands.
+
+    Only actual, unambiguous physical headings and existing project-level
+    source operands are eligible. In particular a monetary detail field must
+    have a proven summation (or an actually unique source row), and a scalar
+    category/exchange value must have true per-object attribute uniqueness.
+    No default value is inferred for missing or conflicting data.
+    """
+    pop=scope['population'];main=pop['dataset'];ds=scope['datasets'][main]
+    physical=_physical_field_names(catalog,ds);aliases=defaultdict(dict)
+    for field,labels in physical.items():
+        info=ds['fields'][field];s=f'source_sum:{main}:{field}';a=f'source:{main}:{field}'
+        if field in pop['keys']:operand={'key':field}
+        elif s in available:operand={'ref':s}
+        elif a in available:operand={'ref':a}
+        else:operand=None
+        kind=info['kind']
+        for label in labels:
+            choices={label}
+            if kind in ('money','number','ratio'):
+                choices.add(re.sub(r'\((?:人民币|RMB|CNY|USD|本位币|记账本位币|原币|本币|元|万元|亿元|%)\)$','',label,flags=re.I))
+            elif kind in ('text','id'):
+                # A qualified currency heading can end in 币/币别/币种.
+                # Retain the qualifier (结算/交易/本位 etc.); multiple
+                # physical matches still make automatic binding ineligible.
+                choices.add(re.sub(r'(币)(?:别|种)$',r'\1',label))
+            for x in choices:
+                if x:aliases[x][field]=(operand,kind)
+    def operand_names(expression):
+        number=r'(?:\d+(?:\.\d+)?|\.\d+)(?:%|万元|亿元|万|亿|元)?'
+        name=r'[A-Za-z_\u3400-\u9fff][A-Za-z0-9_\u3400-\u9fff]*'
+        result=set()
+        for token in re.finditer(number+'|'+name,expression):
+            value=token[0]
+            if re.fullmatch(number,value):continue
+            if value.upper() in ('ROUND','MIN','MAX','ABS','IF') and expression[token.end():].startswith('('):continue
+            result.add(value)
+        return result
+    proposed=defaultdict(list)
+    for rid,rule in obligations.items():
+        if rule['phase']!='project_policy' or rule.get('operation') not in ('calculation','adjustment'):continue
+        definition=conditional_literal_definition(rule)
+        if not definition:continue
+        proposed[definition['target']].append((rid,definition,rule))
+    fragment=_empty_fragment();proof={}
+    for target,items in proposed.items():
+        # The ordinary planner must resolve multiple competing definitions,
+        # rather than depending on document traversal order.
+        if len({fingerprint(d) for _,d,_ in items})!=1:continue
+        rid,definition,rule=items[0]
+        operands=operand_names(definition['formula'])|operand_names(definition['alternative'])
+        selector=definition['selector'];symbols={}
+        for name in sorted(operands|{selector}):
+            matches=aliases.get(name,{})
+            if len(matches)!=1:break
+            operand,kind=next(iter(matches.values()))
+            if operand is None:break
+            if name==selector and kind not in ('text','id'):break
+            if name in operands and kind not in ('money','number','ratio'):break
+            symbols[name]=operand
+        else:
+            try:expr=compile_conditional_literal(definition,symbols)
+            except ProgramError:continue
+            rule_ids=[r for r,_,_ in items]
+            mid='source_conditional:'+fingerprint({'target':target,'definition':definition,'symbols':symbols})[:20]
+            fragment['metrics'][mid]={'label':target+'（完整原文条件公式）','expr':expr,'type':'number',
+                'rules':rule_ids,'owner':'project_policy'}
+            for r,_,source_rule in items:
+                fragment['formula_bindings'][r]={'target':mid,'symbols':deepcopy(symbols)}
+                proof[r]={'quote':source_rule['quote'],'definition':definition,'symbols':deepcopy(symbols),
+                          'metric':mid,'physical_fields':{name:next(iter(aliases[name])) for name in symbols}}
+    return fragment,proof
 
 
 def literal_elapsed_categories(catalog,scope,datasets,obligations,attributes):
@@ -1465,6 +1544,7 @@ def single_literal_definition(group,obligations):
     if len(group['rules'])!=1:return None
     rid=group['rules'][0];r=obligations[rid]
     if not r.get('formula') or r.get('operation') not in ('calculation','funding','adjustment') or r.get('kind') in ('validation','output'):return None
+    if conditional_literal_definition(r):return rid
     if re.search(r'如果|否则|若|仅当|仅对|当[^月年日].{0,40}时|情况下|未回款|已回款|没有欠款的|有欠款的|前提|满足.{0,30}时|不得|必须|不低于|不高于|非负|封顶|保底|舍入|取整|校验|核验',r['quote']):return None
     # Require the quote to be the entire formula definition, not a formula
     # excerpt accompanied by additional prose that the compiler might erase.
@@ -1490,7 +1570,12 @@ def materialize_literal_group(fragment,group,obligations,units):
     if not isinstance(b,dict) or not isinstance(b.get('symbols'),dict) or b.get('target') not in fragment['metrics']:return None
     target=b['target']
     if group['metrics'] and set(group['metrics'])!={target}:return None
-    try:exact=parse_literal_formula(obligations[rid]['formula'],b['symbols'])
+    try:
+        conditional=conditional_literal_definition(obligations[rid])
+        if conditional:
+            b['symbols']=conditional_binding_symbols(conditional,b,fragment['metrics'][target]['expr'])
+            exact=compile_conditional_literal(conditional,b['symbols'])
+        else:exact=parse_literal_formula(obligations[rid]['formula'],b['symbols'])
     except ProgramError as exc:raise ProgramError(f'原文算式符号绑定未通过：{exc}',owner=obligations[rid]['phase'],kind='coverage',metric=target,rules=[rid]) from exc
     m=fragment['metrics'][target];m['expr']=exact;m['rules']=[rid]
     source=units[obligations[rid]['unit']]['text'];parts=source.split('|')
@@ -1506,6 +1591,19 @@ def materialize_literal_group(fragment,group,obligations,units):
     fragment['metrics']={k:v for k,v in fragment['metrics'].items() if k in needed}
     fragment['checks']=[]
     fragment['formula_bindings']={rid:b}
+    # Complete literal definitions have no extra fallback/deduction policy.
+    # Keep only parameters and schedules actually used by the exact compiled
+    # expression and its real source-read helpers. Do not validate or persist
+    # invented unused defaults generated during a model repair.
+    def named(expr,kind):
+        if isinstance(expr,dict):
+            found={expr[kind]} if isinstance(expr.get(kind),str) else set()
+            return found.union(*(named(v,kind) for v in expr.values()))
+        if isinstance(expr,list):return set().union(*(named(v,kind) for v in expr))
+        return set()
+    for key,kind in [('parameters','param'),('schedules','schedule')]:
+        used=named(fragment['metrics'],kind)
+        fragment[key]={k:v for k,v in fragment[key].items() if k in used}
     return target
 
 
@@ -2078,6 +2176,17 @@ def replay_basis(catalog,saved,period):
     _validate_global_bindings(catalog,saved['inventory'],obligations,datasets,owner='reference_mapping',complete=True)
     fragment=_empty_fragment();scope_probe=_compile_prefix(catalog,scope['datasets'],scope['population'],_empty_fragment(),period,calculate=False,allow_unbound=True)
     attrs={**source_attributes(scope,scope_probe),**source_aggregates(catalog,scope,obligations)}
+    expected_conditional,conditional_proof=source_conditional_formulas(catalog,scope,obligations,attrs)
+    for rid,source_proof in conditional_proof.items():
+        expected=expected_conditional['formula_bindings'][rid]
+        binding=parts['project_policy']['formula_bindings'].get(rid,{})
+        target=parts['project_policy']['metrics'].get(binding.get('target'),{})
+        try:actual_symbols=conditional_binding_symbols(source_proof['definition'],binding,target.get('expr'))
+        except (ProgramError,KeyError,TypeError) as exc:
+            raise ProgramError('已保存条件公式缺当前完整实际字段绑定，需要重新编译',owner='project_policy',kind='coverage',rules=[rid]) from exc
+        if {normalized(k):v for k,v in actual_symbols.items()}!=expected['symbols']:
+            raise ProgramError('已保存条件公式的实际字段、金额合计或项目属性与原文不一致，需要在阶梯选择前重新编译',
+                owner='project_policy',kind='coverage',rules=[rid])
     expected_categories,_=literal_category_rules(catalog,scope,obligations,attrs)
     if any(parts['project_policy']['metrics'].get(k)!=v for k,v in expected_categories.items()):
         raise ProgramError('已保存项目类别未执行原文明示的来源字段条件归类，需要从阶梯选择前重新编译',owner='project_policy',kind='coverage')
@@ -2653,6 +2762,24 @@ class AdaptiveCompiler:
         prepared,table_covered=self._compile_native_schedules(phase,phase_rules,units)
         source_adjustment_families=[]
         if phase=='project_policy':
+            conditional,condition_proof=source_conditional_formulas(self.catalog,scope,phase_rules,previous['metrics'])
+            if condition_proof:
+                _merge_fragment(prepared,conditional,phase)
+                table_covered.update(condition_proof)
+                # Validate actual field values and the complete original
+                # conditional before saving a deterministic source receipt.
+                check=deepcopy(previous);_merge_fragment(check,prepared,phase)
+                computed=_compile_prefix(self.catalog,datasets,scope['population'],check,self.period,owner=phase)
+                coverage(all_rules,{phase:conditional},phases=[phase],required_ids=condition_proof,
+                    formula_bindings=conditional['formula_bindings'],metrics=check['metrics'],
+                    parameters=computed.inputs.parameters,keys=scope['population']['keys'])
+                task='adaptive/project_policy/source_conditional_formulas'
+                proof={'fragment':conditional,'actual_source_proof':condition_proof}
+                receipt={'status':'PASS','inputs':fingerprint({'scope':scope,'rules':{r:all_rules[r] for r in condition_proof},'available':previous['metrics']}),
+                    'output':fingerprint(proof),'reviewer':'程序','review':'原文完整条件、两条实际算式、真实物理字段及主对象唯一/合计粒度已确定，全对象执行通过；无未授权缺值默认值',
+                    'confidence':'deterministic_source_conditional_formula'}
+                self.state.setdefault('specs',{})[task]=deepcopy(proof);self.state.setdefault('receipts',{})[task]=receipt;self.state.setdefault('task_owners',{})[task]=phase
+                self.event(task,True,{'receipt':receipt,'proof':proof})
             recoded,recoded_covered=literal_category_rules(self.catalog,scope,all_rules,previous['metrics'])
             if recoded:
                 prepared['metrics'].update(recoded);table_covered.update(recoded_covered)
@@ -2871,7 +2998,11 @@ class AdaptiveCompiler:
             reserved=[{'subject':f['subject'],'rules':f['rules']} for f in reserved_families if not set(f['rules'])<=set(group['rules'])]
             if reserved:data['reserved_native_bindings']=reserved
             literal_rid=single_literal_definition(group,all_rules)
-            if literal_rid:data['literal_definition_contract']={'rule':literal_rid,'formula':all_rules[literal_rid]['formula'],'policy':'程序根据实际符号声明编译完整原文算式；不增加未出现的分支、舍入、正负或校验约束'}
+            if literal_rid:
+                data['literal_definition_contract']={'rule':literal_rid,'formula':all_rules[literal_rid]['formula'],'policy':'程序根据实际符号声明编译完整原文算式；不增加未出现的分支、舍入、正负或校验约束'}
+                if condition:=conditional_literal_definition(all_rules[literal_rid]):
+                    data['literal_definition_contract']['actual_condition']=condition
+                    data['literal_definition_contract']['policy']+='；完整绑定实际条件字段、原文两分支全部符号，不提供原文未规定的默认参数。'
             open_metrics=direct or not group['metrics']
             native=native_groups.get(gid)
             native_proof=native_progressive_contract(self.catalog,native,available,all_rules) if native else None

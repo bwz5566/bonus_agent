@@ -797,7 +797,7 @@ def _same_literal_tree(actual,expected,parameters):
     return True
 
 
-def parse_literal_formula(formula,symbols):
+def parse_literal_formula(formula,symbols,*,require_all=True,used_symbols=None):
     """Compile every source symbol in a literal arithmetic/ROUND expression.
 
     Symbols must bind to real named metrics/parameters, not invented constants
@@ -830,7 +830,8 @@ def parse_literal_formula(formula,symbols):
         op=next((x for x in ('>=','<=','==','!=','<>','+','-','*','/','>','<','=','(',')',',') if text.startswith(x,i)),None)
         if op is None:raise ProgramError(f'原文公式仍有未绑定符号：{text[i:i+60]!r}',kind='coverage')
         tokens.append((op,op));i+=len(op)
-    if set(mapped)-used:raise ProgramError(f'公式绑定了原件中不存在的符号 {sorted(set(mapped)-used)}',kind='coverage')
+    if require_all and set(mapped)-used:raise ProgramError(f'公式绑定了原件中不存在的符号 {sorted(set(mapped)-used)}',kind='coverage')
+    if used_symbols is not None:used_symbols.update(used)
     cursor=0;precedence={'=':1,'==':1,'!=':1,'<>':1,'>':1,'>=':1,'<':1,'<=':1,'+':2,'-':2,'*':3,'/':3}
     op_names={'+':'add','-':'sub','*':'mul','/':'div','=':'eq','==':'eq','!=':'ne','<>':'ne','>':'gt','>=':'ge','<':'lt','<=':'le'}
     def take(kind=None):
@@ -856,6 +857,78 @@ def parse_literal_formula(formula,symbols):
     expr=parse()
     if cursor!=len(tokens):raise ProgramError('原文算式没有完整解析',kind='coverage')
     return expr
+
+
+def conditional_literal_definition(clause):
+    """Recognize a complete, explicitly written two-branch formula.
+
+    This grammar is deliberately limited to a single scalar category
+    comparison, an actual equality-defined arithmetic branch and an explicit
+    otherwise branch. A quoted category or a literal uppercase code is not
+    another data field. Additional conditions, exceptions and prose do not
+    match; they stay on the ordinary reviewed compilation path.
+    """
+    if not isinstance(clause.get('formula'),str):return None
+    literal=normalized(clause['formula']).rstrip('。')
+    quote=normalized(clause['quote']).rstrip('。')
+    if '|' in quote:
+        cells=quote.split('|')
+        if len(cells)!=2 or not cells[0] or re.search(r'示例|举例|旧规则|废止|作废|草案',cells[0]):return None
+        quote=cells[1]
+    name=r'[A-Za-z_\u3400-\u9fff][A-Za-z0-9_\u3400-\u9fff]*?'
+    code=r'(?:[A-Z][A-Z0-9_\-]{0,31}|"[^",;。]+"|“[^”,;。]+”|「[^」,;。]+」)'
+    pattern=(r'(?:(?:如果|若|当))?(?P<selector>'+name+r')'
+             r'(?P<operator>不等于|不属于|不为|等于|属于|为|!=|=)'
+             r'(?P<category>'+code+r')(?:时)?[,;](?:则)?'
+             r'(?P<target>'+name+r')='+re.escape(literal)+r'[,;]否则'
+             r'(?:直接)?(?:使用|采用|取值为|取|等于|为)?(?P<alternative>[^,;。|]+)')
+    match=re.fullmatch(pattern,quote)
+    if not match:return None
+    found=match.groupdict()
+    alternative=found['alternative']
+    if re.search(r'如果|否则|同时|并且|例外|另行|查不到|缺失|为空|舍入|不低于|不高于',alternative):return None
+    # Do not remove a meaningful alternative suffix or rewrite the source.
+    found.update(formula=literal,category=found['category'].strip('"“”「」'),
+                 op='ne' if found['operator'] in ('不等于','不属于','不为','!=') else 'eq')
+    return found
+
+
+def compile_conditional_literal(definition,symbols):
+    """Compile both exact original branches, including their selector."""
+    if not isinstance(symbols,dict):raise ProgramError('条件公式需要完整真实符号绑定',kind='coverage')
+    mapped={normalized(k):v for k,v in symbols.items()}
+    selector=definition['selector']
+    if len(mapped)!=len(symbols) or selector not in mapped:
+        raise ProgramError(f'条件公式未绑定原文条件字段 {selector!r}',kind='coverage')
+    used={selector}
+    yes=parse_literal_formula(definition['formula'],mapped,require_all=False,used_symbols=used)
+    no=parse_literal_formula(definition['alternative'],mapped,require_all=False,used_symbols=used)
+    if set(mapped)!=used:raise ProgramError(f'条件公式绑定了原文中不存在的符号 {sorted(set(mapped)-used)}',kind='coverage')
+    return {'op':'if','args':[{'op':definition['op'],'args':[mapped[selector],definition['category']]},yes,no]}
+
+
+def conditional_binding_symbols(definition,binding,actual):
+    """Read a full binding, or verify an older explicit true-branch binding.
+
+    Historical frozen contracts stored the arithmetic subtree path instead
+    of the complete conditional. Recover the selector only when the actual
+    expression already has the exact source predicate and an actual named
+    operand; the complete conditional is checked by the caller afterwards.
+    """
+    symbols=dict(binding['symbols'])
+    if definition['selector'] in {normalized(k) for k in symbols}:return symbols
+    if binding.get('path')!=['args',1]:
+        raise ProgramError(f"条件公式仍缺原文条件字段 {definition['selector']!r}",kind='coverage')
+    args=actual.get('args') if isinstance(actual,dict) and actual.get('op')=='if' else None
+    predicate=args[0] if isinstance(args,list) and len(args)==3 else None
+    pred=predicate.get('args') if isinstance(predicate,dict) and predicate.get('op')==definition['op'] else None
+    if not isinstance(pred,list) or len(pred)!=2 or pred[1]!=definition['category']:
+        raise ProgramError('历史公式的条件不等于原文条件',kind='coverage')
+    operand=pred[0]
+    if not isinstance(operand,dict) or len(operand)!=1 or next(iter(operand)) not in ('ref','key') or not isinstance(next(iter(operand.values())),str):
+        raise ProgramError('历史条件公式未读取实际具名字段',kind='coverage')
+    symbols[definition['selector']]=operand
+    return symbols
 
 
 def _walk(value,path=()):
@@ -977,17 +1050,26 @@ def coverage(obligations,components,*,phases,formula_bindings=None,metrics=None,
                     # engine, not a promise to execute a new formula.
                     actual={'op':'mul','args':[{'ref':'@alloc'},{'ref':'@role_rate'},{'ref':'@share'}]};symbol_metrics=metrics;symbol_keys=keys
                 else:raise ProgramError(f'原文公式目标 {target!r} 不存在')
-                for part in b.get('path',[]):actual=actual[part]
-                for sym,expr in b['symbols'].items():
+                path=b.get('path',[])
+                if not isinstance(path,list) or any(not isinstance(part,(str,int)) or isinstance(part,bool) for part in path):
+                    raise ProgramError('公式子树路径必须由实际字段名和数组索引组成，不能包含表达式')
+                conditional=conditional_literal_definition(clause)
+                if conditional:
+                    if path not in ([],['args',1]):raise ProgramError('条件公式必须对应整个原文条件及两个分支')
+                    symbols=conditional_binding_symbols(conditional,b,actual)
+                else:
+                    for part in path:actual=actual[part]
+                    symbols=b['symbols']
+                for sym,expr in symbols.items():
                     if not isinstance(expr,dict) or len(expr)!=1:raise ProgramError(f'{sym} 未绑定单一指标')
                     k,v=next(iter(expr.items()))
                     permitted={'ref':set(symbol_metrics)|({'@alloc','@role_rate','@share'} if target=='settlement_contribution' else set()),'param':set(parameters),'key':set(symbol_keys)}
-                    if k not in permitted or v not in permitted[k]:raise ProgramError(f'{sym} 引用了不存在的 {k} {v}')
+                    if k not in permitted or not isinstance(v,str) or v not in permitted[k]:raise ProgramError(f'{sym} 引用了不存在的 {k} {v}')
                 for sym,definition in clause.get('defined_formula_symbols',{}).items():
                     binding=formula_bindings.get(definition);bound={normalized(k):v for k,v in b['symbols'].items()}.get(sym)
                     if binding is None or bound!={'ref':binding.get('target')}:
                         raise ProgramError(f'原文已将「{sym}」定义为一个完整金额指标，必须引用 {definition} 的定义目标，不可拆成其他加减项')
-                expected=parse_literal_formula(literal,b['symbols'])
+                expected=compile_conditional_literal(conditional,symbols) if conditional else parse_literal_formula(literal,symbols)
                 if not _same_literal_tree(actual,expected,parameters):raise ProgramError(f'原文完整算式与实际计算树不同：原文 {literal!r} -> {expected!r}，执行 {actual!r}')
             except (ProgramError,KeyError,TypeError,IndexError,ValueError) as exc:
                 raise ProgramError(f'{rid} 公式覆盖失败：{exc}',owner=clause['phase'],kind='coverage',rules=[rid]) from exc
