@@ -221,6 +221,20 @@ def test_native_elapsed_category_dispatch_must_select_actual_new_old_rate_column
     assert len(failure.value.details['dispatch_evidence'][0]['incorrect_physical_rate_columns'])==2
 
 
+def test_same_page_age_rate_note_is_reviewed_with_actual_table_selection():
+    from bonus_agent.adaptive_compiler import progressive_binding_families
+    note='按新项目的奖励标准执行（新客户标准亦按首次交付12月为界限）'
+    rules={'base':{'unit':'U1','quote':'按区域对应超额累进阶梯比例计算'},
+           'note':{'unit':'U2','quote':note},
+           'unrelated':{'unit':'U3','quote':note}}
+    units={'U1':{'text':'阶梯金额 | 按区域对应超额累进阶梯比例计算'},
+           'U2':{'file':'rules.pptx','where':'第3页','text':note},
+           'U3':{'file':'rules.pptx','where':'第6页','text':note},
+           'Trow':{'file':'rules.pptx','where':'rules.pptx/P3.T1.R2.C1','table':'T7','text':'100以下 | 1%'}}
+    schedules={'rate':{'method':'progressive','rules':['base'],'layout':{'table':'T7'}}}
+    assert [r['rules'] for r in progressive_binding_families(rules,units,schedules)]==[['base','note']]
+
+
 def test_real_progressive_family_replans_split_category_and_amount_then_binds_physical_axes():
     from bonus_agent.adaptive_compiler import (progressive_binding_families,regroup_progressive_outline,
         native_progressive_contract,build_native_progressive_fragment,native_interval_layouts,
@@ -880,6 +894,66 @@ def test_actual_detail_attribute_uniqueness_is_not_amount_aggregation():
     sums=source_aggregates(c,scope,{'R1':{'phase':'scope_mapping','quote':'先合计每个合同的金额。'}})
     assert set(sums)=={'source_sum:detail:amount'} and sums['source_sum:detail:amount']['expr']['query']['aggregate']=='sum'
     assert source_aggregates(c,scope,{'R1':{'phase':'scope_mapping','quote':'每个合同的金额从原件读取。'}})=={}
+
+
+def test_real_month_customer_product_sum_covers_source_without_recreating_amount():
+    from bonus_agent.adaptive_compiler import (source_aggregates,source_primary_aggregate_contract,
+        _empty_fragment,_compile_prefix)
+    c=Catalog([]);c.sheets['S1']=Sheet('S1','orders.xlsx','detail',[
+        ('月份','客户号','商品编号','销售金额(本位币)','行号'),
+        ('202701','A','X',100,'1'),('202701','A','X',-180,'2'),('202702','A','X',20,'3')])
+    ds={'label':'明细','fields':{'month':{'kind':'month','nullable':False},'client':{'kind':'id','nullable':False},
+        'product':{'kind':'text','nullable':False},'amount':{'kind':'money','nullable':False},'line':{'kind':'id','nullable':False}},
+        'sources':[{'sheet':'S1','header_row':1,'columns':{'month':'A','client':'B','product':'C','amount':'D','line':'E'}}],
+        'grain':{'kind':'detail','keys':[],'duplicates':'error','rules':[]},'rules':[]}
+    scope={'datasets':{'orders':ds},'population':{'dataset':'orders','keys':['month','client','product'],'where':True,'rules':[]}}
+    rules={'R1':{'phase':'project_policy','quote':'先合计每个项目的销售额（计算基数）'},
+           'R2':{'phase':'project_policy','quote':'1、所有奖励点数确认，均以商品在单个客户产生的月销售额为依据。'},
+           'R3':{'phase':'project_policy','quote':'先合计每个项目的销售额，并且排除所有负数。'}}
+    src=source_aggregates(c,scope,rules)
+    metrics,proof=source_primary_aggregate_contract(c,scope,rules,src)
+    assert set(proof)=={'R1','R2'} and len(metrics)==1
+    mid=next(iter(metrics));assert metrics[mid]['expr']==ref('source_sum:orders:amount')
+    fragment=_empty_fragment();fragment['metrics']={**src,**metrics}
+    p=_compile_prefix(c,scope['datasets'],scope['population'],fragment,'2027-01~2027-02')
+    assert {r['key_values']['month']:r['metrics'][mid] for r in p.basis()['projects'].values()}=={'202701':D(-80),'202702':D(20)}
+    coverage(rules,{'project_policy':{'metrics':metrics}},phases=['project_policy'],required_ids=['R1','R2'])
+    wrong=deepcopy(scope);wrong['population']['keys'].append('line')
+    assert set(source_primary_aggregate_contract(c,wrong,rules,src)[1])=={'R1'}
+
+
+def test_check_normalization_keeps_actual_sign_rules_and_removes_invented_checks():
+    from bonus_agent.adaptive_compiler import normalize_unbacked_sign_checks
+    rules={'sum':{'quote':'先合计每个订单的金额。'},'signed':{'quote':'基数为负数时照算，不记为0。'},
+           'limit':{'quote':'有效交易的工时必须大于等于0。'},'range':{'quote':'成交比例不超过100%。'}}
+    metrics={'fake':{'expr':op('ge',ref('amount'),0),'rules':['sum']},
+             'actual':{'expr':op('ge',ref('hours'),0),'rules':['limit']}}
+    fragment={'metrics':metrics,'formula_bindings':{},'checks':[
+        {'id':'invented','expr':ref('fake'),'rules':['sum']},
+        {'id':'wrong_signed','expr':op('ge',ref('amount'),0),'rules':['signed']},
+        {'id':'real_limit','expr':ref('actual'),'rules':['limit']},
+        {'id':'other','expr':op('le',ref('ratio'),1),'rules':['range']}]}
+    removed,unused=normalize_unbacked_sign_checks(fragment,rules)
+    assert {x['id'] for x in removed}=={'invented','wrong_signed'} and unused=={'fake'}
+    assert [x['id'] for x in fragment['checks']]==['real_limit','other'] and set(metrics)=={'actual'}
+    assert normalize_unbacked_sign_checks(fragment,rules)==([],set())
+
+
+def test_allocation_formula_and_pending_pool_are_person_stage_even_if_model_routes_primary():
+    from bonus_agent.adaptive_rules import route_clause
+    from bonus_agent.adaptive_compiler import normalize_calculation_phases
+    q1='各岗位金额按已到分的合同分配金额乘制度岗位比例及个人份额，保留计算原值。'
+    q2='合同金额包含待分配份额，不能把扣除待分配后的人员池当成合同总金额。'
+    units={};ob={}
+    for uid,q,kind in [('U1',q1,'policy'),('U2',q2,'validation')]:
+        source={'text':q,'file':'policy.md','where':'line'};units[uid]=source
+        clause={'unit':uid,'quote':q,'kind':kind,'level':'primary','operation':'calculation','phase':'project_policy'}
+        assert route_clause(clause,source,None)=='roster'
+        assert clause['level']=='person'
+        ob[uid]={**clause,'level':'primary','phase':'project_policy','operation':'calculation'}
+    normalize_calculation_phases(Catalog([]),units,ob)
+    assert ob['U1']['phase']==ob['U2']['phase']=='roster'
+    assert ob['U1']['operation']=='calculation' and ob['U2']['operation']=='validation'
 
 
 def test_progressive_policy_rejects_whole_rate_times_base():

@@ -490,6 +490,23 @@ def explicit_person_rounding_clause(quote):
     return bool(re.search(r'(?:人员|个人|员工)(?:与|及|和)(?:各)?待分配(?:项|金额)?[^。；;]{0,30}(?:汇总|累计|合计)',q))
 
 
+def explicit_role_amount_clause(quote):
+    """A project amount multiplied by role rate and personal share is attribution."""
+    text=normalized(quote)
+    return bool(re.search(r'(?:角色|岗位|崗位)(?:金额|金額|奖金|獎金|提成|分配金额)',text)
+        and re.search(r'(?:角色|岗位|崗位)(?:比例|费率|費率|份额|份額|分成比例)',text)
+        and re.search(r'(?:个人|個人|人员|人員|员工|員工)(?:份额|份額|比例|分配比例)',text)
+        and re.search(r'乘|\*',text)
+        and re.search(r'(?:项目|項目|合同|订单|訂單|主对象).{0,12}(?:分配|可分配|应得|應得)(?:金额|金額|奖金|獎金)',text))
+
+
+def explicit_pending_conservation_clause(quote):
+    """Pending attribution is part of the confirmed project pool, not a deduction."""
+    text=normalized(quote)
+    return bool(re.search(r'(?:项目|項目|主对象|合同|订单|訂單)(?:正常|可分配|分配)?(?:金额|金額|总额|總額).{0,15}(?:包含|包括|含有).{0,15}(?:未分配|待分配)(?:份额|份額|金额|金額|部分)',text)
+        and re.search(r'(?:不能|不得|不可).{0,40}(?:待分配|未分配).{0,40}(?:人员池|人員池|实名人员|實名人員|已分配).{0,20}(?:当成|當成|作为|作為|等同|替代).{0,15}(?:项目|項目|订单|合同)(?:总金额|总额|總額|金额|金額)',text))
+
+
 def route_clause(clause,source,formula):
     """Business grain determines the stage; internal node spelling does not.
 
@@ -521,6 +538,11 @@ def route_clause(clause,source,formula):
         level='person' if phase=='roster' else 'report' if phase=='export' else 'source' if phase in PHASES[:2] else 'primary'
         operation={'scope_mapping':'population','reference_mapping':'binding','project_policy':'calculation','coefficient_policy':'adjustment','hold_policy':'funding','roster':'calculation','export':'report'}[phase]
     quote=clause['quote'];kind=clause['kind'];lhs=_formula_lhs(quote,formula)
+    if authority_owner not in PHASES and kind!='output':
+        if explicit_role_amount_clause(quote):
+            phase='roster';level='person';operation='calculation'
+        elif explicit_pending_conservation_clause(quote):
+            phase='roster';level='person';operation='validation'
     if authority_owner not in PHASES and not formula and kind!='output' and _reference_only_excluded(quote):
         phase='scope_mapping';level='source';operation='population'
     # "Population" is not synonymous with the sale/project master: a
