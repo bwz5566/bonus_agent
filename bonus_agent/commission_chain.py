@@ -407,6 +407,34 @@ def reviewed_candidate(name,draft,review,data,*,owner,adaptive):
     return copy.deepcopy(replacement)
 
 
+def validate_review_protocol(name,draft,review,data,*,owner):
+    """Validate the review envelope separately from its business findings.
+
+    REVISE is not a finding unless it produces a real change to this exact
+    candidate. The independent model must explicitly return PASS if no
+    counterexample exists. Never manufacture that verdict from empty patches.
+    """
+    def invalid(message):
+        return ProgramError('独立复核协议不完整：'+message,owner=owner,kind='contract',
+                            details={'review_protocol':True,'task':name})
+    if not isinstance(review,dict):raise invalid('响应必须是JSON对象')
+    if 'questions' in review and not isinstance(review['questions'],list):
+        raise invalid('questions必须是实际待确认问题的数组')
+    if unresolved_questions(review):return
+    status=review.get('status')
+    if status=='PASS':
+        if review.get('patches') or review.get('replacement'):
+            raise invalid('PASS不能同时提出修改；有反例须返回REVISE和实际非空补丁')
+        return
+    if status!='REVISE':raise invalid('必须明确PASS/REVISE或真实业务问题')
+    try:
+        merged=reviewed_candidate(name,draft,review,data,owner=owner,adaptive=True)
+    except (ProgramError,KeyError,TypeError,ValueError,IndexError) as exc:
+        raise invalid(str(exc)) from exc
+    if not merged or fingerprint(merged)==fingerprint(draft):
+        raise invalid('REVISE没有产生实际候选变更；无具体反例时请明确PASS')
+
+
 SOURCE_BINDING_NODES={'adaptive/source_inventory','scope_mapping','reference_mapping','adaptive/roster/mapping',
                       'adaptive/roster/native_scope','adaptive/roster/native_selectors','adaptive/roster/native_matrix_binding'}
 
@@ -840,7 +868,11 @@ def run_chain(llm,paths,out,*,scenario,period=None,answers=None,resume=True,max_
         # Mapping and simple validation do not need high reasoning. Complex
         # local policy and final review use the configured Pro reasoning route
         # at the segmented effort; avoid spending minutes on trivial schemas.
-        for protocol_attempt in range(2):
+        # Transport/JSON truncation and an incoherent independent verdict are
+        # distinct protocol failures. Each has one bounded retry on the SAME
+        # candidate; neither spends a Flash/business reconstruction attempt.
+        protocol_retries=set()
+        for protocol_attempt in range(3):
             tag=BASIS_PART_REASONING.set((model,'low')) if think else None
             # A scoped contract review must not consume the entire case window
             # in one 900-second request. The job budget still takes precedence;
@@ -848,14 +880,31 @@ def run_chain(llm,paths,out,*,scenario,period=None,answers=None,resume=True,max_
             limits=NODE_REQUEST_LIMITS.set((240 if think else 180,8192)) if adaptive else None
             try:
                 raw=model.chat_json([{'role':'system','content':system},{'role':'user','content':dump(payload)}],max_tokens=8192,think=think)
+                if adaptive and review and candidate is not None:
+                    validate_review_protocol(node,candidate,raw,data,owner=owner)
                 break
             except LLMError as exc:
                 # T19 and the first fixed cold run: a real response reached
                 # its output limit. Keep the model/source/step, not the long
                 # incomplete reply; use a compact no-thinking JSON retry.
-                if protocol_attempt or not re.search(r'finish_reason=length|没有 JSON 对象|JSON.*(?:解析|不完整)',str(exc),re.I) or budget.check(llm):raise
+                if 'json' in protocol_retries or not re.search(r'finish_reason=length|没有 JSON 对象|JSON.*(?:解析|不完整)',str(exc),re.I) or budget.check(llm):raise
+                protocol_retries.add('json')
                 event(node+'/协议恢复',False,{'error':str(exc),'action':'同一节点重新请求完整短JSON，关闭额外思考'},model=model,request=dict(model.last_call))
                 think=False;system+='\n上次响应截断/不是完整JSON。本次只输出所需短JSON，不输出长分析、解释或与当前节点无关内容。'
+                guard()
+            except ProgramError as exc:
+                if not exc.details.get('review_protocol'):raise
+                exhausted='review' in protocol_retries or bool(budget.check(llm))
+                event(node+'/协议恢复',False,{'error':str(exc),'response':raw,
+                    'action':'独立复核协议重试已耗尽，保留原候选' if exhausted else '保留原候选，仅要求独立复核给出明确判定或实际补丁'},
+                    model=model,request=dict(model.last_call),review_base=candidate)
+                if exhausted:
+                    exc.details={**exc.details,'local_attempts_exhausted':True,'candidate_digest':fingerprint(candidate)}
+                    raise
+                protocol_retries.add('review');think=False
+                payload['review_protocol_error']={'identified':str(exc),'received_status':raw.get('status') if isinstance(raw,dict) else None,
+                    'candidate_digest':fingerprint(candidate)}
+                system+='\n上次独立复核判定和修改协议冲突。原候选未变，仍须独立核对本节点实际证据及程序反例；未发现错误请明确PASS，有错误请返回REVISE及可实际改变候选的非空补丁或本节点允许的修订结构。不要给出空补丁、重复原候选或长篇论述。'
                 guard()
             finally:
                 if tag is not None:BASIS_PART_REASONING.reset(tag)

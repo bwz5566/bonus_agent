@@ -330,6 +330,63 @@ def test_bad_independent_replacement_rechecks_valid_candidate_without_restarting
     assert c.compiles==1 and c.reviews==2
 
 
+def test_review_protocol_recovers_truncation_then_empty_patch_on_same_candidate(tmp_path):
+    """A real-style transport error followed by REVISE with no changes.
+
+    Neither is a new business-rule proposal, so the independently reviewed
+    candidate must stay identical and no additional Flash compilation occurs.
+    """
+    from bonus_agent.llm import LLMError
+    class ProtocolRepair(Contracts):
+        def __init__(self):
+            super().__init__();self.bad_gross=False;self.compiles=0;self.reviews=[]
+        def reply(self,msg):
+            v=super().reply(msg)
+            if json.loads(msg[-1]['content'])['current_node']=='reference_mapping':self.compiles+=1
+            return v
+        def reviewer(self,msg):
+            data=json.loads(msg[-1]['content'])
+            if data['current_node']=='reference_mapping':
+                self.reviews.append(deepcopy(data['candidate']))
+                if len(self.reviews)==1:raise LLMError('独立审核输出未完成（finish_reason=length）')
+                if len(self.reviews)==2:return json.dumps({'status':'REVISE','reason':'逐字段检查均正确，没有发现反例','patches':[]},ensure_ascii=False)
+                assert data.get('review_protocol_error'),data
+                assert self.reviews[-1]==self.reviews[0]
+            return super().reviewer(msg)
+    paths=_write_sources(tmp_path/'materials');out=tmp_path/'case';c=ProtocolRepair()
+    primary=FakeLLM(c.primary,name='fixture-flash');primary.checker_llm=FakeLLM(c.reviewer,name='fixture-pro')
+    scenario=SimpleNamespace(execution=ADAPTIVE_MODE,files=[],rule_store=None)
+    ar=run_agent(primary,paths,out,scenario=scenario,period='2027-01',max_steps=250)
+    assert ar.status=='AWAITING_TOTAL_CONFIRMATION',ar.error
+    assert c.compiles==1 and len(c.reviews)==3
+    state=rv.state_of(cs.load_case(out))
+    assert sum(e['node']=='reference_mapping/协议恢复' for e in state['events'])==2
+    assert state['receipts']['reference_mapping']['status']=='PASS'
+
+
+def test_repeated_incoherent_review_does_not_become_pass_or_recompile(tmp_path):
+    class ProtocolStuck(Contracts):
+        def __init__(self):super().__init__();self.bad_gross=False;self.compiles=0;self.reviews=0
+        def reply(self,msg):
+            v=super().reply(msg)
+            if json.loads(msg[-1]['content'])['current_node']=='reference_mapping':self.compiles+=1
+            return v
+        def reviewer(self,msg):
+            data=json.loads(msg[-1]['content'])
+            if data['current_node']=='reference_mapping':
+                self.reviews+=1
+                return json.dumps({'status':'REVISE','reason':'未找到实际错误','patches':[]},ensure_ascii=False)
+            return super().reviewer(msg)
+    paths=_write_sources(tmp_path/'materials');out=tmp_path/'case';c=ProtocolStuck()
+    primary=FakeLLM(c.primary,name='fixture-flash');primary.checker_llm=FakeLLM(c.reviewer,name='fixture-pro')
+    scenario=SimpleNamespace(execution=ADAPTIVE_MODE,files=[],rule_store=None)
+    ar=run_agent(primary,paths,out,scenario=scenario,period='2027-01',max_steps=250)
+    assert ar.status=='FAILED' and '独立复核协议' in ar.error,ar.error
+    assert c.compiles==1 and c.reviews==2
+    state=rv.state_of(cs.load_case(out))
+    assert 'reference_mapping' not in state['receipts'] and not (out/'总额预核算.xlsx').exists()
+
+
 def test_adaptive_revision_new_formula_and_dynamic_identity_roundtrip(tmp_path):
     paths=_write_sources(tmp_path/'materials');out=tmp_path/'case';c=Contracts();c.bad_gross=False
     primary=FakeLLM(c.primary,name='fixture-flash');primary.checker_llm=FakeLLM(c.reviewer,name='fixture-pro')

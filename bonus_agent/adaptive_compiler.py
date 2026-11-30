@@ -51,6 +51,8 @@ DATASET_HELP+='\n若实际表存在不参与的非空物理行段，必须注明
 DATASET_HELP+='\n多来源的同一语义字段若在某一真实来源完全没有列，必须 fields 中声明 nullable:true，且该来源使用 absent_fields:{"该语义字段":{"reason":"实际表头缺少此字段的证据","rules":[相关原文条款ID]}}；程序填真实缺失null并保留缺列来源，不得绑定不相关列、填0或假设业务状态。非空字段与粒度键不能声明缺列；每个来源的columns/constants/absent_fields合计应恰好覆盖语义字段。'
 DATASET_HELP+='\n数据集只读真实物理字段或有明确来源的常量。求和、计数、是否满足出货/资格条件等派生指标应在后续公式节点编译，不能声明成所有来源均absent_fields的原始字段。原始明细可有多个相同项目键；population.keys定义主对象分组，不要把同一批明细重新声明为已经汇总的唯一项目数据集。'
 DATASET_HELP+='\nrelationships匹配数量还支持optional_many：若原文允许参考表存在主明细没有的对象，参考表到主明细的关联可匹配0行或多行并记录实际数量，不是必存在外键。真实要求每条业务记录都匹配目标时仍用exactly_one/at_least_one。'
+DATASET_HELP+='\ngrain.kind、实际keys、duplicates均必须明确并经全表校验。grain.rules仅为已有真实条款的引用元数据，未有对应条款可省或为空；不能因此推断或降低粒度、重复检查，也不能用空引用满足已有制度覆盖。'
+DATASET_HELP+='\n主键唯一、空值、原始键匹配由真实grain/fields/relationships自动检查，不要在checks里重复写count/distinct/tuple/all/in_range/matched等伪SQL运算。确有单独字段范围规则时绑定原始字段minimum/maximum；否则保留已验证粒度及关联，不新增无意义检查。'
 
 
 def _empty_fragment():return {'metrics':{},'parameters':{},'schedules':{},'checks':[],'formula_bindings':{}}
@@ -1024,9 +1026,15 @@ def normalize_reference_relationships(scope,reference,obligations,*,catalog=None
                 if exact and rel['target_fields'][n]!=exact['target_field']:
                     changes.append({'dataset':name,'field':field,'old_target':rel['target_fields'][n],**exact})
                     rel['target_fields'][n]=exact['target_field']
-            explicit=[obligations[r]['quote'] for r in rel.get('rules',[]) if r in obligations]
-            mandatory=any(re.search(r'(?:每条|每行|所有|全部)(?:参考|辅助|补充).{0,60}(?:必须|均须|都须|不得缺少)',q) for q in explicit)
-            allowed=bool(closure and ds.get('purpose')=='lookup' and rel.get('target')==main and not mandatory)
+            explicit=[obligations[r]['quote'] for r in dict.fromkeys(rel.get('rules',[])+ds.get('rules',[])) if r in obligations]
+            mandatory=any(re.search(r'(?:每条|每行|每笔|每个|所有|全部).{0,60}(?:必须|必須|均须|均須|都须|都須|不得缺少).{0,35}(?:匹配|对应|對應|关联|關聯|存在)|(?:每条|每行|所有|全部)(?:参考|辅助|补充).{0,60}(?:必须|均须|都须|不得缺少)',q) for q in explicit)
+            # A roster/auxiliary source may be legitimate business data at
+            # its own layer while still being a reference *to* the primary
+            # population. The model's incidental purpose label cannot turn
+            # an explicitly optional reverse match into a mandatory FK.
+            cited_reference=any(re.search(r'(?:参考|參考|辅助|輔助|补充|補充)(?:数据|數據|表|资料|資料)',q)
+                                and re.search(r'匹配|对应|對應|关联|關聯',q) for q in explicit)
+            allowed=bool(closure and (ds.get('purpose')=='lookup' or cited_reference) and rel.get('target')==main and not mandatory)
             if rel.get('cardinality')=='optional_many':
                 if not allowed:raise ProgramError(f'{name} 的optional_many关联缺少明确允许参考表存在主对象外记录的原文；不能用可选关联代替必须存在的真实外键',owner='reference_mapping',kind='coverage',rules=rel.get('rules',[]))
                 continue
@@ -1058,13 +1066,28 @@ def normalize_reference_checks(scope,reference,obligations,*,catalog=None):
         return None
     def dsid(x):return x.get('dataset') if isinstance(x,dict) else None
     def fields_of(x):
+        if isinstance(x,dict) and set(x)=={'field'}:return [x['field']]
         a=args(x,'tuple')
         if a is not None and all(isinstance(y,dict) and set(y)=={'field'} for y in a):return [y['field'] for y in a]
         return None
     def proof(c):
+        required=set(c.get('rules',[]))
+        # count(matched rows) >= 0 is not an independent check. It can be
+        # removed only when every claimed rule is already checked by an
+        # actual typed relationship; the proof is that relationship, not
+        # the tautological inequality.
+        nonnegative=args(c.get('expr'),'ge',2) or args(c.get('expr'),'gte',2)
+        if nonnegative and (nonnegative[1]==0 or nonnegative[1]=={'num':'0'} or nonnegative[1]=={'num':0} or nonnegative[1]=={'const':0}):
+            counted=args(nonnegative[0],'count',1)
+            matched=args(counted[0],'matched',1) if counted else None
+            name=dsid(matched[0]) if matched else None
+            ds=datasets.get(name,{})
+            proven=[r for r in ds.get('relationships',[]) if r.get('target') in datasets and required and required<=set(r.get('rules',[]))]
+            if proven:
+                return {'kind':'physical_relationship_supersedes_nonnegative_count','dataset':name,
+                        'relationships':deepcopy(proven),'rules':sorted(required)}
         eq=args(c.get('expr'),'eq',2)
         if eq is None:return None
-        required=set(c.get('rules',[]))
         for left,right in (eq,eq[::-1]):
             ca=args(left,'count',1)
             if ca is None:continue
@@ -1502,7 +1525,7 @@ class AdaptiveCompiler:
             reply=self.ask(task,'scope_mapping',{'period':period,'units':visible},
                 '只覆盖当前一小组原文，不构造公式合同或节点名称。逐个真实unit ID返回 {"disposition":"operative/context/output","reason":"实际理由","clauses":[{"quote":"unit.text 或 active_text 内真实连续原文，不许引用title上下文","meaning":"一个可验证业务义务","level":"source/primary/person/report","operation":"population/binding/calculation/adjustment/funding/assignment/validation/parameter/report","kind":"policy/formula/table/validation/output"}]}。\n'
                 '枚举严格分开：level只有source、primary、person、report；kind只有policy、formula、table、validation、output；parameter只属于operation。表格比例行通常是kind=table；实际适用到的主对象或人员决定level，而不是因为来源是参数表就归source。繁简混排的多行文字可用source_line（从1计的实际行号或连续行号列表）代替quote，程序直接取原件；不要改写引文。\n'
-                '若单元已包含真实财务authority.owner，它仅表示财务正式指定的责任节点；程序会按该节点确定phase和level，你只需提取实际原文义务及其操作，不需要另行更改内部路由。原始制度费率区间是待使用的计算参数，不是业务表绑定。\n'
+                '若单元已包含真实财务authority.owner，它仅表示财务正式指定的责任节点；程序会按该节点确定phase和level，你只需提取实际原文义务及其操作，不需要另行更改内部路由。原生制度表的table_header及title是实际上下文；区间表头仅表示结构，制度费率、角色份额、考核系数必须进入各自真实计算，而非原始业务表绑定。提成/奖金总额、可分配及暂扣资金公式在前置指标完成后归资金层；人员汇总另属人员层。\n'
                 '层级：source只表示原始表、关联键、主集合及数据完整性；primary是在订单/项目/实际主对象上计算金额、比率、汇总、舍入；person是确认上游归属后按实际员工/收款人汇总，计奖系数、预发抵扣、人员应得与实发、零人员覆盖和全部角色名单，也包含一单仅归属一个人的直接归属。report只表示输出要求。人员层运算不能放到项目层。实际逐对象求和不能只登记原始数据绑定。\n'
                 '动作按原文选择：population主集合、binding字段关联、calculation普通计算、adjustment系数、funding资金归属/总额、assignment人员归属、validation实际检查、parameter制度参数、report实际输出。程序根据level和operation负责内部路由。'
                 '标题、纯说明等context必须明示原因；带有效规则、费率或分支不能以context跳过。若来源有active_text仅它仍有效。一个条款只对应一个真实算式；程序直接读取原文算式，不要自行把自然语言改写成原文不存在的公式。跨项目与人员层的段落拆成各自实际原文条款。每个原文单元恰一项。输出{"units":{...}}。',
@@ -1546,6 +1569,15 @@ class AdaptiveCompiler:
             for check in v['checks']:
                 contract(check,required=('id','expr','message','rules'),optional=('owner',),label='补充源真实校验',owner='reference_mapping')
                 if not isinstance(check['expr'],dict):raise ProgramError(f'{check["id"]} 必须为可执行布尔表达式 JSON，不能用文字或常量伪造检查；已有实际relationships无需重复检查',owner='reference_mapping',kind='contract',rules=check['rules'])
+                def unknown_ops(expr):
+                    if isinstance(expr,dict):
+                        here={str(expr['op'])} if 'op' in expr and (not isinstance(expr['op'],str) or expr['op'] not in OPERATORS) else set()
+                        return here.union(*(unknown_ops(x) for x in expr.values()))
+                    if isinstance(expr,list):return set().union(*(unknown_ops(x) for x in expr))
+                    return set()
+                if bad:=unknown_ops(check['expr']):
+                    raise ProgramError(f'参考检查 {check["id"]} 使用未支持的运算 {sorted(bad)}；请核对该检查对应的原文义务，已有真实grain、fields或relationships验证的约束无需伪造第二次运算。仍存在实际独立义务时，用受支持表达式或真实字段约束实现。',
+                                       owner='reference_mapping',kind='contract',rules=check['rules'],details={'check':check,'supported_ops':list(OPERATORS)})
                 check['owner']='reference_mapping'
             coverage(rules,{'scope_mapping':scope,'reference_mapping':v},phases=['reference_mapping'])
             # Compile the actual merged data now: all explicit foreign-key

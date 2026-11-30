@@ -79,7 +79,7 @@ def structural_header(cells):
 
 
 def matrix_header(cells,following):
-    """A native matrix can have a blank corner and footnoted category names.
+    """A native matrix can have a blank corner and category or interval axes.
 
     Recognize the physical header only from its actual shape and following
     numeric cells, never from a particular product, role, or business title.
@@ -87,7 +87,11 @@ def matrix_header(cells,following):
     if len(cells)<3 or string(cells[0]).strip():return False
     labels=[normalized(string(c)) for c in cells[1:] if string(c).strip()]
     if len(labels)<2 or len(set(labels))!=len(labels):return False
-    if any(re.search(r'\d|%|=|[+/]',x) or _has_arithmetic(x) for x in labels):return False
+    categorical=not any(re.search(r'\d|%|=|[+/]',x) or _has_arithmetic(x) for x in labels)
+    # An interval axis is equally a structural header. Plain scalar values
+    # (e.g. 0.8, 1.0) are NOT an axis, even if the corner happens to be empty.
+    intervals=all(re.search(r'\d',x) and re.search(r'[<>≤≥~～]|\d-\d|以上|以下|以内|以內|含|\d%?\+$',x) for x in labels)
+    if not (categorical or intervals):return False
     for row in following[:4]:
         if len(row)>=len(cells) and string(row[0]).strip() and sum(bool(re.fullmatch(r'[+-]?[\d.,]+%?',normalized(string(c)))) for c in row[1:])>=2:
             return True
@@ -253,7 +257,8 @@ def rule_units(catalog,inventory):
         for row,cells in enumerate(t.rows,1):
             raw=' | '.join(map(string,cells)).strip()
             if raw:
-                unit={'file':t.file,'where':t.location(row,1),'text':raw,'table':tid,'row':row,'title':t.title}
+                unit={'file':t.file,'where':t.location(row,1),'text':raw,'table':tid,'row':row,'title':t.title,
+                      'table_header':[string(c) for c in t.rows[0]]}
                 # Header labels are preserved at the actual parameter cells,
                 # but are not meant to become standalone business equations.
                 if row==1 and len(t.rows)>1 and (structural_header(cells) or matrix_header(cells,t.rows[1:])):
@@ -372,8 +377,69 @@ def _formula_lhs(quote,formula):
     if not formula:return ''
     text=normalized(quote);at=text.find(formula)
     if at<0:return ''
-    prefix=text[:at].removesuffix('=')
+    # Native worksheets often separate the indicator label and expression
+    # with a literal column separator rather than '='.
+    prefix=text[:at].rstrip('=|')
     return re.split(r'[。；;，,|：:]',prefix)[-1]
+
+
+def _native_parameter_row(source):
+    """A literal native rule-table row, not an arbitrary financial-data row."""
+    if not source.get('table') or source.get('structural_header') or source.get('row',0)<2:return False
+    cells=source['text'].split('|')
+    return len(cells)>1 and bool(normalized(cells[0])) and any(
+        re.fullmatch(r'[+-]?(?:\d+(?:,\d{3})*(?:\.\d+)?|\.\d+)(?:%|‰)?',normalized(c)) for c in cells[1:])
+
+
+def _native_parameter_owner(source):
+    """Read explicit table purpose from original headers/title, not meaning.
+
+    Column context outranks surrounding slide prose. Mixed/unknown tables
+    still require an actual model classification; no rates, roles, dates or
+    dataset IDs are inferred from familiar business examples.
+    """
+    if not _native_parameter_row(source):return None
+    def purposes(text):
+        text=normalized(text).casefold();found=set()
+        if re.search(r'(?:角色|人[员員]|[员員]工|个人|個人|收款人|岗位|崗位)[^|；;]{0,14}(?:系[数數]|係[数數]|提成率|[费費]率|分成比例|分配比例|份[额額])',text):
+            return {'roster'}
+        if re.search(r'(?:分成|分配)(?:比例|比率|份[额額])|角色(?:份[额額]|比例|分成|分配)|(?:人[员員]|[员員]工|个人|個人)(?:分成|分配)比例|role(?:share|allocation)|allocationshare',text):found.add('roster')
+        if re.search(r'系[数數]|係[数數]|coefficient|factor',text):found.add('coefficient_policy')
+        if re.search(r'阶梯|階梯|提成率|[费費]率|[奖獎][励勵]点数|commissionrate|tierrate|tieredrate',text):found.add('project_policy')
+        return found
+    header=source.get('table_header') or []
+    found=set().union(*(purposes(x) for x in header))
+    if not found:found=purposes(source.get('title',''))
+    return next(iter(found)) if len(found)==1 else None
+
+
+def _primary_money_flow(quote,lhs,*,level,kind):
+    """Explicit monetary balance/hold/distribution is downstream of metrics.
+
+    Only use an actual money target or action in the original clause. A
+    physical lookup or a person's allocation is not a project funding rule.
+    """
+    if level in ('person','report') or kind=='output':return False
+    text=normalized(quote)
+    if re.search(r'角色|人[员員]|[员員]工|个人|個人|收款人|姓名|名单|名[冊册]|按人|每人|负责人|負責人|执行人|執行人',text):return False
+    target=r'(?:提成|奖金|獎金|佣金|奖励|獎勵)(?:奖)?(?:总金额|總金額|总额|總額|合计|合計|池)|(?:正常|实际|本次|本期)?(?:可分配|應發|应发|待发|待發|正常分配)|暂扣|暫扣|冻结|凍結|扣留'
+    if lhs and re.search(target,lhs):return True
+    if lhs and not re.search(r'整笔(?:记|計)|整筆(?:記|計)|记为.{0,20}(?:暂扣|冻结)|記為.{0,20}(?:暫扣|凍結)|(?:正常分配|可分配)(?:金额|金額)?为',text):return False
+    if explicit_binding_assertions(quote) or re.search(r'(?:关联|關聯|匹配)',text) and re.search(r'四键|字段|编码|編碼|主键|主鍵|编号|編號|列',text):
+        return False
+    # A label followed by a computation/decision in the adjacent rule cell
+    # is equivalent to a prose formula, even without an explicit equal sign.
+    first=text.split('|',1)[0]
+    if '|' in text and re.search(target,first) and re.search(r'金额|金額|提成|奖金|獎金|分配|扣|冻结|凍結',text.split('|',1)[1]):return True
+    return bool(re.search(target,text) and re.search(r'=|计算|計算|记为|記為|计入|計入|分开记|分開記|单列|單列|整笔|整筆|四舍五入|四捨五入|补发|補發|冻结(?:奖金|提成)|凍結(?:獎金|提成)|(?:可分配|正常分配|应发|應發)(?:金额|金額)?为',text))
+
+
+def _reference_only_excluded(text):
+    text=normalized(text)
+    reference=re.search(r'(?:参考|參考|辅助|輔助|补充|補充)(?:数据|數據|表|资料|資料)',text)
+    main_absent=re.search(r'(?:销售单|銷售單|销售明细|銷售明細|订单|訂單|主集合|主数据|主數據|主对象|主對象|主表)(?:里|裡|中|内|內)?(?:并|並)?(?:没有|沒有|不存在|未包含|无|無)',text)
+    excluded=re.search(r'不(?:参与|參與|纳入|納入)(?:核算|计算|計算|统计|統計)|不(?:影响|影響|新增)(?:结果|結果|项目|項目|对象|對象)',text)
+    return bool(reference and main_absent and excluded)
 
 
 def route_clause(clause,source,formula):
@@ -407,22 +473,37 @@ def route_clause(clause,source,formula):
         level='person' if phase=='roster' else 'report' if phase=='export' else 'source' if phase in PHASES[:2] else 'primary'
         operation={'scope_mapping':'population','reference_mapping':'binding','project_policy':'calculation','coefficient_policy':'adjustment','hold_policy':'funding','roster':'calculation','export':'report'}[phase]
     quote=clause['quote'];kind=clause['kind'];lhs=_formula_lhs(quote,formula)
+    if authority_owner not in PHASES and not formula and kind!='output' and _reference_only_excluded(quote):
+        phase='scope_mapping';level='source';operation='population'
     # "Population" is not synonymous with the sale/project master: a
     # source may explicitly limit the attribution roster's own rows. Such
     # a selection is a recipient-binding obligation, not a filter on sales.
     if authority_owner not in PHASES and phase=='scope_mapping' and operation=='population':
         if re.search(r'(?:分配|发放|归属|分成)(?:人员)?(?:名单|名册)|(?:人员|员工|个人)(?:名单|名册)',quote) and re.search(r'只取|仅取|只使用|仅使用|筛选|限定|按.+匹配|对应.+(?:行|记录)',quote):
             phase='roster';level='person';operation='binding'
+    # An explicit native table's purpose is part of the source evidence, not
+    # an arbitrary enum supplied independently for each numeric row. Keep
+    # real rule parameters out of the physical-source mapping stage.
+    native_owner=_native_parameter_owner(source) if authority_owner not in PHASES and not formula and kind!='output' and not explicit_binding_assertions(quote) else None
+    if native_owner and phase!='export':
+        phase=native_owner;level='person' if phase=='roster' else 'primary'
+        operation='adjustment' if phase=='coefficient_policy' else 'parameter'
     # Binding an original parameter *to a computed metric* is not the same
     # obligation as binding physical ledger columns. Preserve explicit
     # computation/recipient semantics even if a model calls the action binding.
-    if authority_owner not in PHASES and phase=='reference_mapping' and operation in ('binding','parameter'):
+    if authority_owner not in PHASES and phase=='reference_mapping' and operation in ('binding','parameter','validation'):
         physical=bool(explicit_binding_assertions(quote) or re.search(r'表头|列名|字段名|关联键|唯一键|物理列|原始列|第\d+列',quote))
         allocation=bool(re.search(r'总包分成比例|角色(?:份额|比例|分配|分成)|人员分配比例|个人分配比例',quote))
         if allocation and not explicit_binding_assertions(quote) and (operation=='parameter' or not physical):
             phase='roster';level='person';operation='parameter'
         elif not physical:
-            if re.search(r'系数',quote) and re.search(r'系数.{0,30}(?:用|采用|取|按)|(?:每个|逐个|逐)(?:项目|订单|合同).{0,80}(?:取|使用|计算).{0,25}系数',quote):
+            classification=(re.search(r'(?:新|老|旧|舊)(?:项目|項目|订单|訂單|合同|客户|客戶|产品|產品)',quote)
+                            and re.search(r'\d+(?:\.\d+)?\s*(?:个?月|年)|一年半|半年',quote)
+                            and re.search(r'首[发發]|首次|首批|量[产產]|投[产產]|交付|[发發][货貨]|签约|簽約|上线|上線|生效',quote)
+                            and re.search(r'转为|轉為|变为|變為|划分|劃分|界限|判定|认定|認定|标准|標準|定义|定義|视为|視為|分类|分類|区分|區分',quote))
+            if classification:
+                phase='project_policy';level='primary';operation='calculation'
+            elif re.search(r'系[数數]|係[数數]',quote) and re.search(r'(?:系[数數]|係[数數]).{0,30}(?:固定|指定|等于|等於|用|采用|採用|取|按|设为|設為)|(?:每个|逐个|逐)(?:项目|订单|合同).{0,80}(?:取|使用|计算).{0,25}系数|(?:参考|參考|依据|依據|根据|根據|使用|通过|通過).{0,60}(?:判定|确定|確定|计算|計算|取得|取|匹配)(?:各项|各項|对应|對應|实际|實際)?(?:系[数數]|係[数數])',quote):
                 phase='coefficient_policy';level='primary';operation='adjustment'
             elif re.search(r'阶梯提成|奖励点数|提成率|费率|奖金率',quote) and re.search(r'按.{0,60}(?:计算|算)|以.{0,90}为(?:计算)?依据|计算基数',quote):
                 phase='project_policy';level='primary';operation='calculation'
@@ -431,11 +512,14 @@ def route_clause(clause,source,formula):
     # Native parameter tables are evidence, not business ledgers. A numeric
     # interval/rate row cannot be satisfied by merely mapping a data source;
     # its actual project/person calculation grain must be selected explicitly.
-    if source.get('table') and kind=='table' and level=='source' and operation=='parameter' and not explicit_binding_assertions(quote):
-        first=normalized(quote.split('|',1)[0])
-        rest=quote.split('|')[1:]
-        if re.search(r'\d',first) and re.search(r'以上|以下|含|[<>≤≥\-]',first) and any(re.search(r'\d+(?:\.\d+)?\s*[%％]',x) for x in rest):
-            raise ProgramError('制度区间及费率参数不能仅归source数据绑定层。请按真实制度适用对象选择level=primary或person，再以operation=parameter/adjustment等绑定实际运算，不得遗漏该档位。',owner='scope_mapping',kind='coverage',details={'actual_rate_row':quote,'allowed_level':['primary','person']})
+    if _native_parameter_row(source) and level=='source' and not explicit_binding_assertions(quote):
+        first=normalized(source['text'].split('|',1)[0]);headers=' | '.join(map(str,source.get('table_header',[])))
+        interval=bool(re.search(r'\d',first) and re.search(r'以上|以下|含|[<>≤≥\-]',first))
+        interval_axis=bool(re.search(r'\d.*(?:%|以上|以下)',headers) and re.search(r'[<>≤≥\-]|以上|以下|含',headers))
+        if interval or interval_axis or operation=='parameter':
+            raise ProgramError('制度区间及费率参数不能仅归source数据绑定层。请按真实表题、表头及适用对象选择level=primary或person，再以operation=parameter/adjustment等绑定实际运算，不得遗漏该档位。',owner='scope_mapping',kind='coverage',details={'actual_rate_row':source['text'],'table_header':source.get('table_header',[]),'table_title':source.get('title',''),'allowed_level':['primary','person']})
+    if authority_owner not in PHASES and not native_owner and phase!='export' and _primary_money_flow(quote,lhs,level=level,kind=kind):
+        phase='hold_policy';level='primary';operation='funding'
     # Use only explicit layer language in original evidence. Do not select a
     # grain from a generic word like “员工” in a foreign-key description.
     person_scope=r'按(?:员工|人员|个人)(?:唯一)?(?:编号|ID|身份)?(?:进行)?(?:汇总|合计|发放|分配)|(?:该员工|每名员工|每位员工|每个员工|每人|人员层|个人层|员工层)[^。；;]{0,80}(?:汇总|合计|应得|实发|预发|计奖|奖金|提成)|(?:人员|个人|员工)(?:表)?(?:计奖系数|应得提成|应得金额|实发|主表全员)|(?:零奖金|无订单|无项目)人员'
@@ -464,11 +548,7 @@ def primary_population_invariants(obligations):
     covered=[]
     for rid,rule in obligations.items():
         if rule.get('phase')!='scope_mapping' or rule.get('operation')!='population':continue
-        text=normalized(rule['quote'])
-        reference=re.search(r'(?:参考|辅助|补充)(?:数据|表|资料)',text)
-        main_absent=re.search(r'(?:销售单|销售明细|订单|主集合|主数据|主对象)(?:里|中|内)?(?:并)?(?:没有|不存在|未包含|无)',text)
-        excluded=re.search(r'不(?:参与|纳入)(?:核算|计算|统计)|不(?:影响|新增)(?:结果|项目|对象)',text)
-        if reference and main_absent and excluded:covered.append(rid)
+        if _reference_only_excluded(rule['quote']):covered.append(rid)
     return covered
 
 

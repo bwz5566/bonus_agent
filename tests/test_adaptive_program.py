@@ -118,6 +118,20 @@ def test_binding_duplicate_grain_is_not_a_model_default():
     with pytest.raises(ProgramError,match='粒度键.*重复'):read_datasets(c,ds,period='202701')
 
 
+def test_omitted_grain_citation_is_empty_metadata_not_a_business_default():
+    c,ds,_,_,_=fixture()
+    grain=ds['collection']['grain'];grain.pop('rules')
+    records,diagnostics=read_datasets(c,ds,period='202701')
+    assert len(records['collection'].rows)==2
+    assert diagnostics['collection']['grain']['rules']==[]
+    # Omitting the metadata cannot invent coverage of a real requirement.
+    rule={'R1:1':{'phase':'reference_mapping','quote':'合同键必须唯一','formula':None}}
+    with pytest.raises(ProgramError,match='尚未进入'):
+        coverage(rule,{'reference_mapping':{'datasets':{'collection':ds['collection']}}},phases=['reference_mapping'],validate_literals=False)
+    c.sheets['S3'].rows.append(('0007','81%'))
+    with pytest.raises(ProgramError,match='粒度键.*重复'):read_datasets(c,ds,period='202701')
+
+
 def test_literal_formula_rule_cannot_be_satisfied_by_a_citation_only():
     c,ds,params,plan,_=fixture()
     chunk={'R17':{'file':'policy.md','where':'第1行','text':'奖金总额=净销售额×提成率×回款及时率系数'}}
@@ -380,6 +394,67 @@ def test_metric_parameter_and_role_share_policies_are_not_physical_bindings():
     assert ob['T1R1:1']['phase']=='project_policy'
 
 
+@settings(max_examples=45,deadline=None)
+@given(st.sampled_from(['role','factor','tier']), st.sampled_from(['policy','table','validation']),
+       st.sampled_from(['parameter','binding','validation']), st.sampled_from(['source','primary','person']),
+       st.integers(min_value=1,max_value=99))
+def test_native_parameter_row_owner_is_invariant_to_model_spelling_and_numeric_values(shape,kind,operation,level,amount):
+    """Physical table purpose, not a model's arbitrary enum, owns parameters."""
+    cases={
+        'role':('渠道角色分成比例',['','签约','续约'],f'区域代理 | {amount} | {100-amount}','roster'),
+        'factor':('年度激励',['质量区间','质量係數'],f'80%以上 | {amount/100:.2f}','coefficient_policy'),
+        'tier':('合同激励',['合同金额阶梯','首次费率','续约费率'],f'500万元以上 | {amount/100:.2f}% | 0.02%','project_policy'),
+    }
+    title,headers,text,phase=cases[shape]
+    unit={'file':'new_policy.docx','where':'P9.T2.R5','text':text,'table':'arbitrary','row':5,'title':title,'table_header':headers}
+    clause={'quote':text,'meaning':'实际原文制度参数','kind':kind,'level':level,'operation':operation}
+    proposal={'units':{'table-row':{'disposition':'operative','reason':'确有制度数值','clauses':[clause]}}}
+    ob,_=validate_clause_chunk({'table-row':unit},proposal)
+    assert ob['table-row:1']['phase']==phase
+    # Normalization must be idempotent across checkpoint revalidation.
+    again,_=validate_clause_chunk({'table-row':unit},proposal)
+    assert again==ob
+
+
+def test_interval_matrix_header_is_structure_not_a_parameter_obligation():
+    from bonus_agent.adaptive_rules import matrix_header
+    assert matrix_header(['','<70%','70-90%（含）','90%+'],[['每个区域','0.5','0.8','1.0']])
+    assert not matrix_header(['','0.5','0.8','1.0'],[['每个区域','0.7','0.9','1.2']])
+
+
+def test_calculated_classification_and_fixed_coefficient_are_not_reference_bindings():
+    for text,op,phase in [
+        ('首次交付满12个月的新合同转为老合同。','validation','project_policy'),
+        ('按照新客户奖励标准执行（首次发货9个月为界限）。','binding','project_policy'),
+        ('如合同未进入年度计划，该合同达成系数固定为1.25。','parameter','coefficient_policy'),
+        ('部分指标需要参考第三方质量数据确定系数。','binding','coefficient_policy'),
+        ('按原表字段名关联客户编码。','binding','reference_mapping'),
+    ]:
+        unit={'file':'rules','where':'1','text':text}
+        clause={'quote':text,'meaning':text,'kind':'policy','level':'source','operation':op}
+        ob,_=validate_clause_chunk({'R1':unit},{'units':{'R1':{'disposition':'operative','reason':'原文','clauses':[clause]}}})
+        assert ob['R1:1']['phase']==phase
+
+
+def test_money_flow_obligations_cannot_precede_coefficients_or_person_allocation():
+    for text,level,operation,phase in [
+        ('奖金总额 | 合同净收入×合同费率×质量系数','primary','calculation','hold_policy'),
+        ('履约暂扣=奖金总额×暂扣率','primary','calculation','hold_policy'),
+        ('正常可分配=奖金总额-履约暂扣','primary','calculation','hold_policy'),
+        ('存在欠款的合同剩余金额整笔记为客户欠款暂扣，正常分配为0。','primary','assignment','hold_policy'),
+        ('有欠款的合同剩余部分（奖金总额-质量暂扣）整笔记为欠款暂扣，正常分配为0。','primary','calculation','hold_policy'),
+        ('两类暂扣分开记；清偿后分别补发。','primary','assignment','hold_policy'),
+        ('每个合同正常可分配金额先四舍五入到两位。','primary','calculation','hold_policy'),
+        ('员工按编号汇总正常可分配份额后四舍五入到两位。','person','calculation','roster'),
+        ('合同金额=数量×单价','primary','calculation','project_policy'),
+        ('按原表字段名关联客户编码。','source','binding','reference_mapping'),
+    ]:
+        u={'R1':{'file':'rules','where':'1','text':text}}
+        clause={'quote':text,'meaning':text,'kind':'policy','level':level,'operation':operation}
+        ob,_=validate_clause_chunk(u,{'units':{'R1':{'disposition':'operative','reason':'原文','clauses':[clause]}}})
+        assert ob['R1:1']['phase']==phase,(text,ob)
+
+
 def test_reference_only_records_are_not_required_reverse_foreign_keys():
     from bonus_agent.adaptive_compiler import normalize_reference_relationships
     from bonus_agent.adaptive_sources import check_relationships
@@ -393,6 +468,40 @@ def test_reference_only_records_are_not_required_reverse_foreign_keys():
     proof=check_relationships(datasets,reference['datasets'])
     assert proof['budget:0']['matched']==1 and proof['budget:0']['optional_missing']==1
     with pytest.raises(ProgramError,match='缺少明确允许'):normalize_reference_relationships(scope,reference,{})
+
+
+def test_actual_reference_boundary_overrides_incidental_business_label_not_mandatory_foreign_key():
+    from bonus_agent.adaptive_compiler import normalize_reference_relationships
+    text='参考表中有但订单中不存在的记录不参与核算。'
+    unit={'file':'rules','where':'1','text':text}
+    ob,_=validate_clause_chunk({'R1':unit},{'units':{'R1':{'disposition':'operative','reason':'实际边界',
+        'clauses':[{'quote':text,'meaning':text,'kind':'validation','level':'primary','operation':'validation'}]}}})
+    assert ob['R1:1']['phase']=='scope_mapping'
+    ob.update({'R2':{'quote':'辅助参考数据只与订单明细匹配。'},'R3':{'quote':'每笔付款记录必须对应一个有效订单。'}})
+    scope={'population':{'dataset':'orders'}}
+    def ds(rules):
+        return {'purpose':'business','relationships':[{'fields':['contract'],'target':'orders','target_fields':['contract'],'cardinality':'exactly_one','rules':rules}]}
+    ref={'datasets':{'support_data':ds(['R2']),'payment_data':ds(['R2','R3'])}}
+    normalize_reference_relationships(scope,ref,ob)
+    assert ref['datasets']['support_data']['relationships'][0]['cardinality']=='optional_many'
+    assert ref['datasets']['payment_data']['relationships'][0]['cardinality']=='exactly_one'
+
+
+def test_reference_structural_single_key_and_redundant_count_use_actual_checks_only():
+    from bonus_agent.adaptive_compiler import normalize_reference_checks
+    scope={'population':{'dataset':'orders'},'datasets':{'orders':{'fields':{'customer':{}},'grain':{'kind':'detail','keys':[]}}}}
+    lookup={'purpose':'lookup','fields':{'customer':{}},
+        'grain':{'kind':'unique','keys':['customer'],'duplicates':'error','rules':['U']},'rules':[],
+        'relationships':[{'fields':['customer'],'target':'orders','target_fields':['customer'],'cardinality':'optional_many','rules':['M']}]}
+    unique=op('eq',op('count',op('distinct',fld('customer'))),op('count'))
+    weaker=op('ge',op('count',op('matched',{'dataset':'lookup'})),0)
+    v={'datasets':{'lookup':lookup},'checks':[
+        {'id':'single','expr':unique,'message':'唯一键','rules':['U']},
+        {'id':'repeat','expr':weaker,'message':'已关联的记录','rules':['M']},
+        {'id':'unproven','expr':weaker,'message':'另一个不存在的约束','rules':['X']}]}
+    proof=normalize_reference_checks(scope,v,{'U':{'quote':'实际唯一键'},'M':{'quote':'实际关联'},'X':{'quote':'另一约束'}})
+    assert {x['check']['id'] for x in proof}=={'single','repeat'}
+    assert [x['id'] for x in v['checks']]==['unproven']
 
 
 def test_redundant_structural_check_normalization_requires_exact_typed_evidence():
@@ -748,11 +857,15 @@ def test_review_patch_is_atomic_and_bound_to_exact_reviewed_candidate():
 
 def test_native_interval_rate_rules_cannot_be_only_data_binding():
     text='100-500万 | 0.2% | 0.3%'
-    u={'T1R2':{'file':'policy.pptx','where':'P2','text':text,'table':'T1','row':2,'title':'阶梯费率'}}
+    u={'T1R2':{'file':'policy.pptx','where':'P2','text':text,'table':'T1','row':2,'title':'制度参数'}}
     c={'quote':text,'meaning':'实际制度档费率','kind':'table','level':'source','operation':'parameter'}
     p={'units':{'T1R2':{'disposition':'operative','reason':'实际制度参数','clauses':[c]}}}
     with pytest.raises(ProgramError,match='不能仅归source'):validate_clause_chunk(u,p)
-    c['level']='primary';ob,_=validate_clause_chunk(u,p);assert ob['T1R2:1']['phase']=='project_policy'
+    # Ambiguous purpose still fails closed. A literal, unambiguous original
+    # title can now normalize the erroneous model enum without extra calls.
+    u['T1R2']['title']='阶梯费率'
+    ob,_=validate_clause_chunk(u,p);assert ob['T1R2:1']['phase']=='project_policy'
+    assert ob['T1R2:1']['level']=='primary'
 
 
 def test_actual_person_grain_cannot_route_to_primary_formula():

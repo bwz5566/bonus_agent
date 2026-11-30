@@ -83,7 +83,12 @@ def read_datasets(catalog: Catalog, specs: dict, *, period, owner='scope_mapping
             fields=ds['fields']
             if not isinstance(fields,dict) or not fields:raise ProgramError(f'{name} 缺少语义字段',owner=owner)
             for f,s in fields.items():_field_spec(s,f,owner)
-            grain=contract(ds['grain'],required=('kind','keys','duplicates','rules'),label=f'{name} 数据粒度',owner=owner)
+            # Missing citation metadata does not supply a business rule.
+            # The actual grain, keys and duplicate policy remain mandatory,
+            # and coverage() still rejects any unbound operative clause.
+            grain=contract(ds['grain'],required=('kind','keys','duplicates'),optional=('rules',),label=f'{name} 数据粒度',owner=owner)
+            grain={**grain,'rules':grain.get('rules',[])}
+            names(grain['rules'],f'{name} 粒度规则引用',owner,nonempty=False)
             if grain['kind'] not in ('detail','unique') or grain['duplicates'] not in ('error','identical'):
                 raise ProgramError(f'{name} 粒度必须声明明细或唯一对象，以及重复处理',owner=owner)
             keys=names(grain['keys'],f'{name} 粒度键',owner,nonempty=grain['kind']=='unique')
