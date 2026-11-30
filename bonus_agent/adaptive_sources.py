@@ -222,9 +222,17 @@ def read_literal(catalog,source):
     if not isinstance(source,dict):raise ProgramError('参数必须指向原始单元格或规则原文')
     try:
         if 'table' in source:
-            contract(source,required=('table','row','column'),label='参数表坐标')
+            contract(source,required=('table','row','column'),optional=('line',),label='参数表坐标')
             t=catalog.table(source['table']);r,c=source['row'],source['column']
-            return t.cell(r,c),t.location(r,c)
+            raw,location=t.cell(r,c),t.location(r,c)
+            if 'line' in source:
+                from bonus_agent.adaptive_role_matrix import numeric_rate_line
+                index=source['line'];lines=str(raw).splitlines()
+                if type(index) is not int or not 1<=index<=len(lines):raise ProgramError(f'{location} 不存在实际比例分支行 {index}')
+                part=numeric_rate_line(lines[index-1])
+                if not part or not part['branch']:raise ProgramError(f'{location} 第{index}行不是明确数值及适用分支')
+                return part['token'],f'{location}/第{index}行：{lines[index-1]}'
+            return raw,location
         if 'sheet' in source:
             contract(source,required=('sheet','row','column'),label='工作表参数坐标')
             s=catalog.sheet(source);r=source['row'];col=source['column']
