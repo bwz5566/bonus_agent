@@ -1269,9 +1269,15 @@ def replay_basis(catalog,saved,period):
     return p,basis,obligations,datasets,fragment
 
 
-def replay_settlement(catalog,saved,roster,period,*,basis=None,overrides=(),attribution_only=False):
-    p,current,obligations,datasets,fragment=replay_basis(catalog,saved,period)
-    if basis is not None and fingerprint(basis)!=fingerprint(current):raise ProgramError('分配前项目金额、规则及来源回执发生变化',owner='roster')
+def replay_settlement(catalog,saved,roster,period,*,basis=None,overrides=(),attribution_only=False,prepared=None):
+    # A prepared context exists only inside the same formal run, immediately
+    # after complete fresh source/DSL/dual-path basis verification. Do not
+    # recompute millions of identical trace rows for every roster candidate.
+    if prepared is None:p,current,obligations,datasets,fragment=replay_basis(catalog,saved,period)
+    else:
+        p,current,obligations,base_datasets,fragment=prepared;datasets=deepcopy(base_datasets)
+        if getattr(p,'_basis',None) is not current:raise ProgramError('人员续算上下文不是当前完整核验的项目快照',owner='roster')
+    if basis is not None and basis is not current and fingerprint(basis)!=fingerprint(current):raise ProgramError('分配前项目金额、规则及来源回执发生变化',owner='roster')
     _merge_map(datasets,roster['datasets'],'名单数据集','roster')
     _validate_data_use(saved['inventory'],datasets,complete=True)
     if native:=roster.get('native_matrix'):
@@ -1295,6 +1301,7 @@ def replay_settlement(catalog,saved,roster,period,*,basis=None,overrides=(),attr
     # The approved basis snapshot must stay unchanged when roster inputs are
     # added. The calculation program's original basis contexts are preserved.
     p.inputs=compile_inputs(catalog,datasets,parameters,schedules,period=period,owner='roster')
+    p._index.clear();p._query_cache.clear()
     roster_plan=canonical_roster({k:roster[k] for k in ('roles','rounding','rules')},period)
     p.validate_roster(roster_plan)
     for r in roster['roles'].values():validate_numeric_literals(r['rate'],r['rules'],obligations,owner='roster')
@@ -1805,7 +1812,7 @@ class AdaptiveCompiler:
             _merge_fragment(merged,reply,phase)
         return merged
 
-    def build_roster(self,basis,obligations,datasets,fragment,*,overrides=()):
+    def build_roster(self,basis,obligations,datasets,fragment,*,overrides=(),prepared=None):
         saved=self.state['adaptive_basis_contract'];units=rule_units(self.catalog,saved['inventory']);rules=_clauses_for(obligations,'roster')
         # When upstream direct assignment and a separate employee computation
         # are explicit, the role prompt must not contain the employee payment
@@ -1828,6 +1835,7 @@ class AdaptiveCompiler:
         mapping=self.ask('adaptive/roster/mapping','roster',{'period':self.period,'rules':_compact(rules),'physical_sheets':profile,'already_bound':_schema_summary(datasets),'project_keys':basis['key_fields']},
             '只绑定尚未登记的人员及份额真实来源。总额已经确认，不修改项目规则或人员金额。已有数据集中实际人员主表、参数和身份字段应直接复用，不重复绑定。可按人员唯一ID或明确的姓名口径，支持长表、宽表、多个名单源和各角色不同粒度。'+DATASET_HELP+'\n输出{"datasets":{...}}；已有全部所需数据或制度明确待分配，可返回空 datasets。',valid_map)
         data=deepcopy(datasets);_merge_map(data,mapping['datasets'],'人员数据集','roster')
+        validated={}
         # A role list is dynamic. The policy phase needs its own complete
         # evidence, but never the entire project-computation history.
         def valid_roster(v):
@@ -1845,13 +1853,15 @@ class AdaptiveCompiler:
                     if len(pairs)==1 and not pairs[0].get('share') and rec.get('missing')=='error' and role.get('rate')==1:
                         rec['missing_share']='single';rec['default_share']=1
                 coverage(obligations,{'roster':v},phases=['roster'],required_ids=set(attribution_rules),formula_bindings=v['formula_bindings'],roles=v['roles'],metrics=fragment['metrics'],parameters=fragment['parameters'],keys=basis['key_fields'])
-            replay_settlement(self.catalog,saved,{**v,'datasets':mapping['datasets']},self.period,basis=basis,overrides=overrides,attribution_only=v.get('person_program_required',False))
+            candidate={**v,'datasets':mapping['datasets']}
+            result=replay_settlement(self.catalog,saved,candidate,self.period,basis=basis,overrides=overrides,attribution_only=v.get('person_program_required',False),prepared=prepared)
+            if not v.get('person_program_required',False):validated.clear();validated[fingerprint(candidate)]=result
         role_context=_source_context(self.catalog,units,attribution_rules)
         matrix=recognize_role_matrix(self.catalog,units,attribution_rules) if not separate else None
         if matrix is not None:
-            roster=self._compile_native_matrix_roster(basis,attribution_rules,units,data,fragment,matrix,valid_roster)
+            roster=self._compile_native_matrix_roster(basis,attribution_rules,units,data,fragment,matrix,valid_roster,prepared=prepared)
         elif len(attribution_rules)>20 or len(str(role_context))>16000:
-            roster=self._compile_role_groups(basis,attribution_rules,units,data,fragment,valid_roster)
+            roster=self._compile_role_groups(basis,attribution_rules,units,data,fragment,valid_roster,prepared=prepared)
         else:roster=self.ask('roster','roster',{'period':self.period,'project_keys':basis['key_fields'],'metrics':basis['metric_fields'],'data_contracts':_schema_summary(data),
                 'existing_parameters':list(fragment['parameters']), 'existing_schedules':list(fragment['schedules']),
                 'stage_contract':{'separate_direct_person_calculation':separate,'remaining_person_rules':len(personal_rules) if separate else None,'total_confirmed':True},**role_context},
@@ -1861,7 +1871,7 @@ class AdaptiveCompiler:
             '若stage_contract.separate_direct_person_calculation=true，只编制当前实际单一归属，distribution_kind=direct、person_program_required=true，禁止把后续人员公式或全员汇总写进本节点。若归属源只有员工唯一编号，可将真实编号字段同时用作当前贡献记录的name/id，后续人员主表提供真实姓名。每个主对象须按实际键精准匹配其本人，不把全表当名单。无明示归属算式时formula_bindings={}；不要把已确定的后续步骤当业务问题。',valid_roster,**({'archive_epoch':'direct-attribution-stage-v2'} if separate else {}))
         full={**roster,'datasets':mapping['datasets']}
         if full.get('person_program_required'):
-            _,_,attribution,_=replay_settlement(self.catalog,saved,full,self.period,basis=basis,overrides=overrides,attribution_only=True)
+            _,_,attribution,_=replay_settlement(self.catalog,saved,full,self.period,basis=basis,overrides=overrides,attribution_only=True,prepared=prepared)
             def person_contract(v):
                 return canonical_person_candidate(v,data,obligations,self.period)
             def merge_person(v):
@@ -1869,7 +1879,9 @@ class AdaptiveCompiler:
                 for k in ('parameters','schedules','formula_bindings'):_merge_map(candidate[k],v[k],f'人员层{k}','roster')
                 candidate['person_plan']={k:deepcopy(v[k]) for k in ('program','identity_key','name_metric','attributed_metric','contribution_amount','rules')}
                 return candidate
-            def valid_person(v):replay_settlement(self.catalog,saved,merge_person(v),self.period,basis=basis,overrides=overrides)
+            def valid_person(v):
+                candidate=merge_person(v);result=replay_settlement(self.catalog,saved,candidate,self.period,basis=basis,overrides=overrides,prepared=prepared)
+                validated.clear();validated[fingerprint(candidate)]=result
             reply=self.ask('adaptive/roster/person_plan','roster',{'period':self.period,'rules':personal_rules if separate else rules,'data_contracts':_schema_summary(data),
                 'approved_contribution_relation':{'dataset':CONTRIBUTION_DATASET,'fields':CONTRIBUTION_FIELDS,'row_count':len(attribution['rows'])},
                 'base_funding':basis['funding'],'existing_parameters':list(fragment['parameters'])+list(full['parameters'])},
@@ -1878,10 +1890,10 @@ class AdaptiveCompiler:
                 '按本次规则完成汇总、个人系数、扣减及发放；原归属金额与人员应得差异由程序单独对账。为原文每个非数字符号建立实际具名指标；不可直接引用未绑定的上一层字段。若预发超出本次应得，先建立实际可抵扣金额和超预发指标，不将超发登记当回收款。资金去向必须闭合。',valid_person)
             full=merge_person(reply)
         self.state['adaptive_roster_contract']=deepcopy(full)
-        p,b,s,_=replay_settlement(self.catalog,saved,full,self.period,basis=basis,overrides=overrides)
+        p,b,s,_=validated.get(fingerprint(full)) or replay_settlement(self.catalog,saved,full,self.period,basis=basis,overrides=overrides,prepared=prepared)
         return p,b,s
 
-    def _compile_native_matrix_roster(self,basis,rules,units,datasets,fragment,matrix,validate_full):
+    def _compile_native_matrix_roster(self,basis,rules,units,datasets,fragment,matrix,validate_full,*,prepared=None):
         """Bind table applicability and recipient identities, never rates from
         a personal share column. Each role has a small independent request.
         """
@@ -1926,8 +1938,9 @@ class AdaptiveCompiler:
                 '逐一将每个 actual_combinations 的真实值组合对应到一个完整原生制度向量。核对真实制度标题、项目类别列和条件分支；不要抄写或计算比例，程序直接读对应单元格。每组合恰一个vector，不可默认，不得虚构类别。输出{"cases":[{"values":[实际组合原值],"vector":"matrix_vectors真实ID"}]}。',valid_binding,archive_epoch='native-routing:'+fingerprint({'vectors':vectors,'selectors':selected['selectors'],'combos':[list(k) for k in combos]}))
             binding=matrix_binding(routed);rates,params=compile_matrix_binding(matrix,basis,binding)
         all_params=deepcopy(fragment['parameters']);_merge_map(all_params,params,'制度角色参数','roster')
-        probe,_,_,_,_=replay_basis(cat,saved,self.period)
+        probe,_,_,_,_=prepared if prepared is not None else replay_basis(cat,saved,self.period)
         probe.inputs=compile_inputs(cat,datasets,all_params,fragment['schedules'],period=self.period,owner='roster')
+        probe._index.clear();probe._query_cache.clear()
         profiles={}
         for dsid,ds in probe.inputs.datasets.items():
             if not set(basis['key_fields'])<=set(ds.fields):continue
@@ -1989,7 +2002,7 @@ class AdaptiveCompiler:
             '所有制度费率及人员名单已逐角色通过全对象验证。只绑定当前全局分配、人员累计舍入及明示金额公式。不要重新定义角色、费率或新增另期事件人员。输出{"rounding":{"when":"after_sum/per_record/none","digits":整数,"rules":[实际舍入条款ID]},"rules":[全局规则ID],"formula_bindings":{实际公式绑定（若无明示公式则{}）}}。如原文明确分配金额乘角色率乘个人份额，公式目标settlement_contribution，符号分别用ref @alloc/@role_rate/@share。',lambda v:validate_full(final_contract(v)))
         return final_contract(final)
 
-    def _compile_role_groups(self,basis,rules,units,datasets,fragment,validate_full):
+    def _compile_role_groups(self,basis,rules,units,datasets,fragment,validate_full,*,prepared=None):
         """Large role policies use bounded role-specific requests.
 
         The threshold is a context budget, not a limit on business roles.
@@ -2023,8 +2036,9 @@ class AdaptiveCompiler:
                 params=deepcopy(fragment['parameters']);schedules=deepcopy(fragment['schedules']);roles=deepcopy(combined['roles'])
                 for k,old in [('parameters',params),('schedules',schedules),('roles',roles)]:
                     _merge_map(old,combined[k] if k!='roles' else {},k,'roster');_merge_map(old,v[k],k,'roster')
-                program,_,_,_,_=replay_basis(cat,saved,self.period)
+                program,_,_,_,_=prepared if prepared is not None else replay_basis(cat,saved,self.period)
                 program.inputs=compile_inputs(cat,datasets,params,schedules,period=self.period,owner='roster')
+                program._index.clear();program._query_cache.clear()
                 program.validate_roster({'roles':roles,'rounding':{'when':'none','digits':2,'rules':[]},'rules':[]})
                 # Validate actual identities and shares before moving to a
                 # different role. Do not demand the partial role group total

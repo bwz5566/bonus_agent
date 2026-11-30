@@ -493,6 +493,40 @@ def replay_retained_basis(catalog,state,candidate,period,reviewer,event):
     return result
 
 
+def retained_complete_roster(stored,reviewer):
+    """Retain a fully validated native roster contract, not old person money."""
+    contract=stored.get('adaptive_roster_contract');native=(contract or {}).get('native_matrix') or {}
+    records=stored.get('node_receipts',{});specs=stored.get('specs',{});receipts=stored.get('receipts',{})
+    if not native.get('recipient_sources') or not rv.approval_matches(stored) or any(records.get(k,{}).get('status')!='PASS' for k in ('roster','settlement')):return None
+    if any(stored.get('task_owners',{}).get(k,k) in ('roster','settlement','settlement_review') for k in stored.get('feedback',{})):return None
+    actual=next((e.get('result') for e in reversed(stored.get('events',[])) if e.get('node')=='settlement' and e.get('status')=='PASS'),None)
+    if actual is None or fingerprint(actual)!=records['settlement'].get('result_digest'):return None
+    expected={'adaptive/roster/mapping':{'datasets':contract['datasets']},'adaptive/roster/native_scope':native['scope'],
+              'adaptive/roster/native_matrix_binding':native['binding'],'adaptive/roster/native_recipient_sources':native['recipient_sources'],
+              'roster':{k:contract[k] for k in ('rounding','rules','formula_bindings')}}
+    for task,value in expected.items():
+        proof=receipts.get(task,{})
+        if fingerprint(specs.get(task))!=fingerprint(value) or proof.get('status')!='PASS' or proof.get('output')!=fingerprint(value):return None
+        if proof.get('reviewer')!=(reviewer if task in ('adaptive/roster/mapping','adaptive/roster/native_scope') else '程序'):return None
+    return {'epoch':source_binding_epoch(stored),'basis_digest':stored['basis_digest'],'digest':fingerprint(contract),
+            'contract':copy.deepcopy(contract),'specs':{k:copy.deepcopy(specs[k]) for k in expected},
+            'receipts':{k:copy.deepcopy(receipts[k]) for k in expected},'reviewer':reviewer,'previous_identity':stored['identity']}
+
+
+def replay_retained_roster(catalog,state,candidate,period,reviewer,event,prepared,overrides):
+    from bonus_agent.adaptive_compiler import replay_settlement
+    if not candidate or candidate.get('epoch')!=source_binding_epoch(state) or candidate.get('reviewer')!=reviewer or candidate.get('basis_digest')!=state.get('basis_digest') or not rv.approval_matches(state):return None
+    roster=copy.deepcopy(candidate['contract'])
+    if fingerprint(roster)!=candidate['digest']:return None
+    p,basis,settlement,_=replay_settlement(catalog,state['adaptive_basis_contract'],roster,period,basis=prepared[1],overrides=overrides,prepared=prepared)
+    state['adaptive_roster_contract']=roster;state['specs'].update(candidate['specs']);state['receipts'].update(candidate['receipts'])
+    state.setdefault('task_owners',{}).update({k:'roster' for k in candidate['specs']})
+    event('roster',True,{'contract':candidate['digest'],'reason':'当前实际制度费率、名单、人员舍入及另期条件证据完整重新核验'})
+    event('adaptive/complete_roster_replay',True,{'contract':candidate['digest'],'roles':len(settlement['rows']),'people':len(settlement['people']),
+        'previous_identity':candidate['previous_identity'],'reason':'同源完整人员合同在当前已核验项目上下文中重新计算，不继承旧金额或跳过独立人员复核'})
+    return p,basis,settlement
+
+
 def unchanged_rule_candidates(stored,files,reviewer):
     """A material correction invalidates the bindings, money and approvals.
 
@@ -671,6 +705,8 @@ def run_chain(llm,paths,out,*,scenario,period=None,answers=None,resume=True,max_
                     epoch=source_binding_epoch(stored);state['prior_binding_epoch']=epoch
                     retained=retained_complete_basis(stored,getattr(getattr(llm,'checker_llm',None),'name',''))
                     if retained:state['retained_complete_basis']=retained
+                    retained_roster=retained_complete_roster(stored,getattr(getattr(llm,'checker_llm',None),'name',''))
+                    if retained_roster:state['retained_complete_roster']=retained_roster
                     # A later node may have stopped before revisiting an
                     # already reviewed upstream calculation group. Preserve
                     # its actual proof transitively across executable-only
@@ -698,6 +734,7 @@ def run_chain(llm,paths,out,*,scenario,period=None,answers=None,resume=True,max_
     # Capture the source/answer epoch before applying any newly submitted
     # answer or revision. A new decision must never reuse a prior contract.
     retained_at_start=(state.pop('retained_complete_basis',None) or retained_complete_basis(state,getattr(getattr(llm,'checker_llm',None),'name',''))) if adaptive else None
+    retained_roster_at_start=(state.pop('retained_complete_roster',None) or retained_complete_roster(state,getattr(getattr(llm,'checker_llm',None),'name',''))) if adaptive else None
     # Carry a real approval of a completed/current generation across an
     # executable-only upgrade; never carry a pre-rejection approval.
     approved_proof=state.get('prior_approved_basis')
@@ -1259,10 +1296,17 @@ def run_chain(llm,paths,out,*,scenario,period=None,answers=None,resume=True,max_
                 state['status']='AWAITING_TOTAL_CONFIRMATION';ws.done=True;checkpoint();raise _Waiting()
             event('confirm_basis',True,{'digest':approval['digest'],'by':approval['by'],'at':approval['at']})
             break
+        prepared=(program,basis,obligations,datasets,fragment) if adaptive else None
         while True:
             active_node='roster'
             if adaptive:
-                try:program,checked_basis,settlement=compiler.build_roster(basis,obligations,datasets,fragment,overrides=overrides)
+                try:
+                    replayed_roster=None
+                    if retained_roster_at_start:
+                        candidate=retained_roster_at_start;retained_roster_at_start=None
+                        try:replayed_roster=replay_retained_roster(catalog,state,candidate,label,checker.name,event,prepared,overrides)
+                        except ProgramError as exc:event('adaptive/complete_roster_replay',False,{'identified':'原人员合同需要重新绑定','diagnostic':exc.diagnostic()})
+                    program,checked_basis,settlement=replayed_roster if replayed_roster is not None else compiler.build_roster(basis,obligations,datasets,fragment,overrides=overrides,prepared=prepared)
                 except ProgramError as exc:
                     if exc.owner!='roster':raise
                     adaptive_repair(exc);continue
