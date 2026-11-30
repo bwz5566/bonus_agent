@@ -320,7 +320,9 @@ def test_bad_independent_replacement_rechecks_valid_candidate_without_restarting
                 self.reviews+=1
                 if self.reviews==1:
                     return json.dumps({'status':'REVISE','reason':'错误跨层建议','patches':[{'op':'set','path':['total'],'value':'future_person_amount'}]},ensure_ascii=False)
-                assert 'future_person_amount' in data['specific_counterexample'] and data['candidate']['total']=='gross'
+                assert 'future_person_amount' in json.dumps(data['rejected_previous_review'],ensure_ascii=False)
+                assert data['candidate_validation']['status']=='PASS' and data['candidate']['total']=='gross'
+                assert 'specific_counterexample' not in data
             return super().reviewer(msg)
     paths=_write_sources(tmp_path/'materials');out=tmp_path/'case';c=ReviewFailsOnce()
     primary=FakeLLM(c.primary,name='fixture-flash');primary.checker_llm=FakeLLM(c.reviewer,name='fixture-pro')
@@ -362,6 +364,95 @@ def test_review_protocol_recovers_truncation_then_empty_patch_on_same_candidate(
     state=rv.state_of(cs.load_case(out))
     assert sum(e['node']=='reference_mapping/协议恢复' for e in state['events'])==2
     assert state['receipts']['reference_mapping']['status']=='PASS'
+
+
+def test_rejected_reviewer_metadata_is_not_a_defect_of_restored_valid_candidate(tmp_path):
+    """A rejected reviewer patch must never masquerade as the current error."""
+    class InventoryPatch(Contracts):
+        def __init__(self):super().__init__();self.bad_gross=False;self.compiles=0;self.reviews=0
+        def reply(self,msg):
+            v=super().reply(msg)
+            if json.loads(msg[-1]['content'])['current_node']=='adaptive/source_inventory':self.compiles+=1
+            return v
+        def reviewer(self,msg):
+            data=json.loads(msg[-1]['content'])
+            if data['current_node']=='adaptive/source_inventory':
+                self.reviews+=1
+                sheet=next(iter(data['candidate']['sheets']))
+                assert 'all_rows' not in data['candidate']['sheets'][sheet]
+                if self.reviews==1:
+                    return json.dumps({'status':'REVISE','reason':'把输入预览误认为候选字段',
+                        'patches':[{'op':'set','path':['sheets',sheet,'all_rows'],'value':[]}]},ensure_ascii=False)
+                assert data['candidate_validation']['status']=='PASS'
+                assert 'all_rows' in json.dumps(data['rejected_previous_review'],ensure_ascii=False)
+                assert 'specific_counterexample' not in data
+            return super().reviewer(msg)
+    paths=_write_sources(tmp_path/'materials');out=tmp_path/'case';c=InventoryPatch()
+    primary=FakeLLM(c.primary,name='fixture-flash');primary.checker_llm=FakeLLM(c.reviewer,name='fixture-pro')
+    scenario=SimpleNamespace(execution=ADAPTIVE_MODE,files=[],rule_store=None)
+    ar=run_agent(primary,paths,out,scenario=scenario,period='2027-01',max_steps=250)
+    assert ar.status=='AWAITING_TOTAL_CONFIRMATION',ar.error
+    assert c.compiles==1 and c.reviews==2
+
+
+def test_historical_patch_confusion_recovers_with_one_fresh_review_of_same_candidate(tmp_path):
+    class HistoricalConfusion(Contracts):
+        def __init__(self):super().__init__();self.bad_gross=False;self.reviews=[];self.compiles=0
+        def reply(self,msg):
+            v=super().reply(msg)
+            if json.loads(msg[-1]['content'])['current_node']=='adaptive/source_inventory':self.compiles+=1
+            return v
+        def reviewer(self,msg):
+            data=json.loads(msg[-1]['content'])
+            if data['current_node']=='adaptive/source_inventory':
+                candidate=deepcopy(data['candidate']);self.reviews.append(candidate)
+                sheet=next(iter(candidate['sheets']));n=len(self.reviews)
+                if n==1:
+                    return json.dumps({'status':'REVISE','reason':'误把输入观察值加进合同','patches':[
+                        {'op':'set','path':['sheets',sheet,'all_rows'],'value':[]}]},ensure_ascii=False)
+                assert candidate==self.reviews[0] and 'all_rows' not in candidate['sheets'][sheet]
+                if n in (2,3):
+                    assert data['rejected_previous_review']['status']=='REJECTED_NOT_APPLIED'
+                    if n==3:
+                        evidence=data['review_protocol_error']['actual_path_evidence']['details']
+                        assert 'all_rows' not in evidence['actual_available_fields_or_indices']
+                    return json.dumps({'status':'REVISE','reason':'仍误以为现合同有历史字段','patches':[
+                        {'op':'remove','path':['sheets',sheet,'all_rows']}]},ensure_ascii=False)
+                assert data['candidate_validation']['status']=='PASS'
+                assert 'rejected_previous_review' not in data and 'specific_counterexample' not in data
+            return super().reviewer(msg)
+    paths=_write_sources(tmp_path/'materials');out=tmp_path/'case';c=HistoricalConfusion()
+    primary=FakeLLM(c.primary,name='fixture-flash');primary.checker_llm=FakeLLM(c.reviewer,name='fixture-pro')
+    scenario=SimpleNamespace(execution=ADAPTIVE_MODE,files=[],rule_store=None)
+    ar=run_agent(primary,paths,out,scenario=scenario,period='2027-01',max_steps=250)
+    assert ar.status=='AWAITING_TOTAL_CONFIRMATION',ar.error
+    assert c.compiles==1 and len(c.reviews)==4
+
+
+def test_incoherent_review_of_actual_invalid_candidate_keeps_business_repair_available(tmp_path):
+    class InvalidAndBadReview(Contracts):
+        def __init__(self):super().__init__();self.bad_gross=False;self.compiles=0;self.reviews=0
+        def reply(self,msg):
+            v=super().reply(msg);data=json.loads(msg[-1]['content'])
+            if data['current_node']=='reference_mapping':
+                self.compiles+=1
+                if self.compiles==1:v['datasets']['collection']['grain']['keys']=['not_a_real_field']
+                else:assert '粒度键' in data['specific_counterexample']
+            return v
+        def reviewer(self,msg):
+            data=json.loads(msg[-1]['content'])
+            if data['current_node']=='reference_mapping':
+                self.reviews+=1
+                if self.reviews<=2:
+                    assert data.get('candidate_validation',{}).get('status')=='FAIL'
+                    return json.dumps({'status':'REVISE','reason':'缺少执行补丁','patches':[]},ensure_ascii=False)
+            return super().reviewer(msg)
+    paths=_write_sources(tmp_path/'materials');out=tmp_path/'case';c=InvalidAndBadReview()
+    primary=FakeLLM(c.primary,name='fixture-flash');primary.checker_llm=FakeLLM(c.reviewer,name='fixture-pro')
+    scenario=SimpleNamespace(execution=ADAPTIVE_MODE,files=[],rule_store=None)
+    ar=run_agent(primary,paths,out,scenario=scenario,period='2027-01',max_steps=250)
+    assert ar.status=='AWAITING_TOTAL_CONFIRMATION',ar.error
+    assert c.compiles==2 and c.reviews==3
 
 
 def test_repeated_incoherent_review_does_not_become_pass_or_recompile(tmp_path):
