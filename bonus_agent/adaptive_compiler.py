@@ -1381,9 +1381,12 @@ class AdaptiveCompiler:
         # but retain its full meaning as read-only downstream context.
         shared={rid:r for rid,r in all_rules.items() if phase=='coefficient_policy' and r['phase']=='project_policy' and re.search(r'阶梯提成率|阶梯费率',r['quote']) and re.search(r'系数|系數|其他指标',r['quote'])}
         merged=prepared
-        def validate_group(v,available,group,*,all_group_rules=False):
+        def validate_group(v,available,group,*,all_group_rules=False,open_metrics=False):
             _validate_fragment(v,phase,period=self.period)
-            required=set(group['metrics'])
+            # A bounded remainder can declare its actual new metric IDs in
+            # the executable candidate. A second model planning request is
+            # not needed merely to name the same outputs.
+            required=set(v['metrics']) if open_metrics else set(group['metrics'])
             if not required<=set(v['metrics']):raise ProgramError(f'指标组缺少规划指标：{sorted(required-set(v["metrics"]))}',owner=phase)
             bind_formula_atoms(v,available['metrics'],scope,all_rules,phase,self.period)
             used=set(required);todo=list(required)
@@ -1450,11 +1453,24 @@ class AdaptiveCompiler:
                 covered.update(r)
                 metrics=group['metrics']
                 if not isinstance(metrics,dict):raise ProgramError('指标组需要名称/用途映射',owner=phase)
+                # Exact existing IDs in a planning response are references
+                # to locked dependencies, never new declarations. Preserve
+                # every rule and validate the executable group separately.
+                existing=set(previous['metrics'])|set(prepared['metrics'])
+                group['metrics']=metrics={k:v for k,v in metrics.items() if k not in existing}
                 if metrics and not r:raise ProgramError('指标组有实际指标但无本阶段原文规则；不能创造无依据的指标',owner=phase,kind='coverage')
-                if declared&set(metrics) or set(metrics)&(set(previous['metrics'])|set(prepared['metrics'])):raise ProgramError('指标重复声明：已由实际来源编译的指标应直接复用',owner=phase)
+                if declared&set(metrics):raise ProgramError('不同未编译组重复声明新的指标',owner=phase)
                 declared.update(metrics)
             if covered!=set(phase_rules):raise ProgramError(f'指标组漏规则：{sorted(set(phase_rules)-covered)}',owner=phase,kind='coverage')
-        outline=self.ask(f'adaptive/{phase}/outline',phase,outline_data,
+        # Only plan a large unresolved stage. A small residual after real
+        # source compilation or accepted groups is already a bounded task.
+        # The rule set, not a case name or metric name, determines its ID.
+        direct=bool((covered or table_covered) and len(phase_rules)<=8 and len(str(_source_context(self.catalog,units,phase_rules)))<=16000)
+        if direct:
+            gid='remaining_'+fingerprint(sorted(phase_rules))[:12]
+            outline={'groups':[{'id':gid,'purpose':'直接编译已核验依赖后的剩余实际规则','rules':list(phase_rules),'metrics':{}}]}
+            self.event(f'adaptive/{phase}/remaining_contract',True,{'rules':list(phase_rules),'locked_metrics':list(outline_data['available_metrics']),'reason':'剩余原文规模有限，直接编译可执行合同并独立审核，不再次规划已通过指标'})
+        else:outline=self.ask(f'adaptive/{phase}/outline',phase,outline_data,
             '只规划本阶段需要的具名指标组和依赖顺序，不编制公式或复制参数。按先基础后依赖排组，每组只关注相关规则；将同一指标/费率表的规则放同组。'
             '新指标来自本次材料，不固定数量或名称。项目规则组负责基数及基本金额；系数组仅按材料需要编制调节指标；暂扣/总额组实现资金公式及舍入。已有指标可直接引用。available_schedule_sources中的每张真实阶梯表已独立编译，勿重复规划这些表格规则。'
             'actual_categories来自实际已筛选对象的取值及数量；按区域/类别适用阶梯时需使用原文归类后的类别指标，且需要显式分类阶梯选择，不能以制度标题代替源表值。shared_applicability_rules仅保留确实跨节点的适用范围，不另外规划其上游金额。已保留的实际指标组已通过求值；只规划剩余条款。一个金额算式及其档位选择规则归于同一个实际计算组，不重复规划其原文条款。'
@@ -1471,12 +1487,16 @@ class AdaptiveCompiler:
                   'actual_categories':getattr(self,'_actual_categories',{}),'shared_applicability_rules':{r:v['quote'] for r,v in shared.items()},
                   'dependency_digest':fingerprint({'datasets':datasets,'scope':scope,'available':available}),
                   **context}
-            def validate(v,available=available,group=group):validate_group(v,available,group)
+            open_metrics=direct or not group['metrics']
+            def validate(v,available=available,group=group,open_metrics=open_metrics):
+                validate_group(v,available,group,open_metrics=open_metrics,all_group_rules=open_metrics and phase!='hold_policy')
             reply=self.ask(f'adaptive/{phase}/group/{gid}',phase,data,
                 '只编制本指标组。实际公式必须包含原文全部因子、顺序和例外；不要计算最终金额。先定义一次实际来源参数/阶梯，再以具名指标引用。'+EXPRESSION_HELP+
                 '\n输出{"metrics":{"规划指标ID":{"label":"实际含义","expr":表达式,"type":"number/text/bool/date","rules":[对应条款ID]}},"parameters":{...},"schedules":{...},"checks":[{"id":"具名检查","expr":布尔表达式,"message":"不通过说明","rules":[条款ID]}],"formula_bindings":{"明示公式条款ID":{"target":"该公式真实指标ID","symbols":{"原文完整符号":{"ref":"指标ID"}或{"param":"参数ID"}或{"key":"项目键"}},"path":[]（可省，确为if分支时写实际args路径）}}}。'
                 '每个原文非数字符号都必须绑定，不能只引用算式而漏新因子。直接复用available_metrics中已经由真实唯一源行产生的底层属性；数值字面量不用登记符号。'
-                '已预编译的available_schedule_sources给出了真实制度表、轴和费率类别；按实际项目属性选择对应schedule ID，禁止重新抄写这些阶梯表或把累进金额改成整档费率乘基数。必须保留所有规划指标；可以增加被实际规划公式引用的、带本组证据的具名源查询辅助指标（如原始合同额、实际费率），并用ref绑定原文符号。不要额外创造未使用的指标。无法实现的业务语义给具体反例，不能改用旧公式。',validate)
+                '已预编译的available_schedule_sources给出了真实制度表、轴和费率类别；按实际项目属性选择对应schedule ID，禁止重新抄写这些阶梯表或把累进金额改成整档费率乘基数。所有available_metrics是只读依赖，使用ref或key引用，禁止重复声明。'
+                +('本组未预设指标ID；直接定义实现剩余全部原文所需的新指标、参数及公式。' if open_metrics else '必须保留所有本组规划的新指标。')+
+                '可以增加被实际公式引用的、带本组证据的具名源查询辅助指标，并用ref绑定原文符号。不要额外创造未使用的指标。无法实现的业务语义给具体反例，不能改用旧公式。',validate)
             _merge_fragment(merged,reply,phase)
         return merged
 

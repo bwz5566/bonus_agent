@@ -597,6 +597,30 @@ def test_retain_reviewed_metric_groups_only_on_exact_financial_version():
     assert retained_metric_groups(state,'project_policy',{'R1':{}})==[]
 
 
+def test_small_remaining_calculation_compiles_without_replanning_accepted_metrics():
+    from bonus_agent.adaptive_compiler import AdaptiveCompiler,_empty_fragment
+    from bonus_agent.recovery import fingerprint
+    c,ds,_,plan,_=fixture();scope={'datasets':{'orders':ds['orders']},'population':plan['population']}
+    units={'R1':{'text':'净销售额按合同合计','file':'policy.md','where':'第1行'},
+           'R2':{'text':'奖励基数使用净销售额','file':'policy.md','where':'第2行'}}
+    rules={rid:{'unit':rid,'quote':u['text'],'meaning':u['text'],'phase':'project_policy','kind':'policy','operation':'calculation'} for rid,u in units.items()}
+    old=_empty_fragment();old['metrics']['sales_net']={**plan['metrics']['sales_net'],'rules':['R1']}
+    task='adaptive/project_policy/group/base';state={'specs':{task:old},'receipts':{task:{'status':'PASS','reviewer':'independent','output':fingerprint(old)}}}
+    calls=[]
+    def request(name,data,prompt,validate,**kwargs):
+        calls.append(name)
+        assert '/group/remaining_' in name and '/outline' not in name
+        assert set(data['rules'])=={'R2'} and 'sales_net' in data['available_metrics']
+        v=_empty_fragment();v['metrics']['reward_basis']={'label':'奖励基数','expr':ref('sales_net'),'type':'number','rules':['R2']}
+        missing=deepcopy(v);missing['metrics']['reward_basis']['rules']=[]
+        with pytest.raises(ProgramError):validate(missing)
+        validate(v);return v
+    compiler=AdaptiveCompiler(c,'2027-01',request,lambda *args:None,state)
+    result=compiler._compile_phase('project_policy',rules,rules,units,scope['datasets'],scope,_empty_fragment())
+    assert len(calls)==1 and set(result['metrics'])=={'sales_net','reward_basis'}
+    assert result['metrics']['sales_net']==old['metrics']['sales_net']
+
+
 def test_explicit_period_average_uses_activity_months_and_never_future_months():
     from bonus_agent.adaptive_compiler import source_period_averages,_compile_prefix,_empty_fragment
     c=Catalog([]);c.sheets['S1']=Sheet('S1','detail.xlsx','detail',[('月份','客户','金额'),('202701','A',100),('202702','A',-20),('202703','A',0),('202703','B',50)])
