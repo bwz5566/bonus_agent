@@ -493,6 +493,7 @@ def explicit_person_rounding_clause(quote):
 def explicit_role_amount_clause(quote):
     """A project amount multiplied by role rate and personal share is attribution."""
     text=normalized(quote)
+    if '。' in text.rstrip('。'):return False
     return bool(re.search(r'(?:角色|岗位|崗位)(?:金额|金額|奖金|獎金|提成|分配金额)',text)
         and re.search(r'(?:角色|岗位|崗位)(?:比例|费率|費率|份额|份額|分成比例)',text)
         and re.search(r'(?:个人|個人|人员|人員|员工|員工)(?:份额|份額|比例|分配比例)',text)
@@ -503,8 +504,66 @@ def explicit_role_amount_clause(quote):
 def explicit_pending_conservation_clause(quote):
     """Pending attribution is part of the confirmed project pool, not a deduction."""
     text=normalized(quote)
-    return bool(re.search(r'(?:项目|項目|主对象|合同|订单|訂單)(?:正常|可分配|分配)?(?:金额|金額|总额|總額).{0,15}(?:包含|包括|含有).{0,15}(?:未分配|待分配)(?:份额|份額|金额|金額|部分)',text)
+    if '。' in text.rstrip('。'):return False
+    text=re.sub(r'^(?:[-*]|\d+[.、)])','',text)
+    return bool(re.match(r'(?:项目|項目|主对象|合同|订单|訂單)(?:正常|可分配|分配)?(?:金额|金額|总额|總額).{0,15}(?:包含|包括|含有).{0,15}(?:未分配|待分配)(?:份额|份額|金额|金額|部分)',text)
         and re.search(r'(?:不能|不得|不可).{0,40}(?:待分配|未分配).{0,40}(?:人员池|人員池|实名人员|實名人員|已分配).{0,20}(?:当成|當成|作为|作為|等同|替代).{0,15}(?:项目|項目|订单|合同)(?:总金额|总额|總額|金额|金額)',text))
+
+
+def explicit_pending_assignment_clause(quote):
+    text=normalized(quote)
+    if '。' in text.rstrip('。'):return False
+    return bool(re.match(r'(?:未提供|缺少|未明确|没有).{0,35}(?:名单|名單|姓名|人名).{0,25}(?:份额|份額|金额|金額|比例).{0,25}(?:单列|單列|记为|記為|列为|挂账|保留).{0,30}(?:待分配|未分配)',text))
+
+
+def explicit_closed_debt_membership(quote,source_text=''):
+    """A closed debt-list predicate controls withholding, not population."""
+    q=normalized(quote);source=normalized(source_text)
+    if not re.search(r'欠款|未回款|未付款',q+' '+source) or re.search(r'例外|豁免|除外|另行|部分.{0,12}不冻结',q):return False
+    match=re.search(r'(?:清单|名单)内.{0,16}冻结.{0,16}未列.{0,12}不冻结',q)
+    if not match:return False
+    tail=q[match.end():].strip('。.;；,')
+    return not tail or bool(re.fullmatch(r'(?:其余|其他)(?:暂扣|扣减|冻结)(?:仍|继续)?按(?:现行|原有|原)(?:的)?规则(?:执行|计算)?',tail))
+
+
+def normalize_compound_source_clauses(source,selected):
+    """Decompose complete recognized source sentences before model routing.
+
+    Only fully recognized compositions are changed, and every emitted quote
+    is an actual contiguous substring. Scope and reference binding, a
+    withholding predicate, allocation conservation and output layout are
+    distinct actions even when a financial document puts them in one row.
+    """
+    if source.get('authority') or source.get('superseded_entirely') or source.get('structural_header') or source.get('administrative_preamble'):return
+    raw=source.get('active_text',source['text']).strip()
+    def clause(quote,level,operation,kind='policy'):
+        return {'quote':quote,'meaning':quote,'kind':kind,'level':level,'operation':operation}
+    # A complete list-review paragraph has explicit binding and membership,
+    # optionally preceded by the snapshot applicability statement and
+    # followed by a separate reaffirmation of existing deduction rules.
+    m=re.fullmatch(r'(?:\d+[.、]\s*)?'
+        r'(?P<period>(?:本批|本次|本期)[^。；;]{1,120}(?:累计回顾|回顾核算|累计核算)[。]\s*)?'
+        r'(?P<binding>(?:以|按)[^。；;]{1,160}(?:匹配|关联)(?:欠款|未回款|未付款)(?:清单|名单))[；;]\s*'
+        r'(?P<member>(?:清单|名单)内[^，,；;。]{0,18}冻结[，,]\s*未列[^。；;]{0,18}不冻结)[。.]?\s*'
+        r'(?P<carry>(?:其余|其他)(?:暂扣|扣减|冻结)(?:仍|继续)?按(?:现行|原有|原)(?:的)?规则(?:执行|计算)?[。.]?)?',raw)
+    if m:
+        binding=raw[m.start('period') if m['period'] else m.start('binding'):m.end('binding')]
+        parts=[clause(binding,'source','binding'),clause(m['member'],'primary','adjustment')]
+        if m['carry']:parts.append(clause(m['carry'],'primary','funding'))
+        selected.update(disposition='operative',reason='实际原文明确区分清单/键绑定、项目冻结条件与原有资金规则',clauses=parts)
+        return
+    sentences=[p.strip() for p in re.findall(r'[^。]+(?:。|$)',raw) if p.strip()]
+    if len(sentences)<2:return
+    parts=[]
+    for q in sentences:
+        n=normalized(q)
+        if explicit_pending_conservation_clause(q):parts.append(clause(q,'person','validation','validation'))
+        elif explicit_pending_assignment_clause(q):parts.append(clause(q,'person','assignment'))
+        elif re.fullmatch(r'(?:保留|输出|展示|列示)[^。；;]{0,80}(?:核算|计算|分配)明细(?:及|和|与)[^。；;]{0,40}(?:人员|个人|员工)[^。；;]{0,35}(?:汇总|合计)[^。；;]{0,15}金额[。.]?',n):
+            parts.append(clause(q,'report','report','output'))
+        else:return
+    if {p['level'] for p in parts}=={'person','report'}:
+        selected.update(disposition='operative',reason='原文同时含输出要求、待分配人员归属和资金守恒；按真实独立句义拆分',clauses=parts)
 
 
 def route_clause(clause,source,formula):
@@ -539,10 +598,14 @@ def route_clause(clause,source,formula):
         operation={'scope_mapping':'population','reference_mapping':'binding','project_policy':'calculation','coefficient_policy':'adjustment','hold_policy':'funding','roster':'calculation','export':'report'}[phase]
     quote=clause['quote'];kind=clause['kind'];lhs=_formula_lhs(quote,formula)
     if authority_owner not in PHASES and kind!='output':
-        if explicit_role_amount_clause(quote):
+        if explicit_closed_debt_membership(quote,source.get('active_text',source['text'])):
+            phase='coefficient_policy';level='primary';operation='adjustment'
+        elif explicit_role_amount_clause(quote):
             phase='roster';level='person';operation='calculation'
         elif explicit_pending_conservation_clause(quote):
             phase='roster';level='person';operation='validation'
+        elif explicit_pending_assignment_clause(quote):
+            phase='roster';level='person';operation='assignment'
     if authority_owner not in PHASES and not formula and kind!='output' and _reference_only_excluded(quote):
         phase='scope_mapping';level='source';operation='population'
     # "Population" is not synonymous with the sale/project master: a
@@ -699,6 +762,8 @@ def _validate_unit(uid,source,selected):
     if source.get('administrative_preamble') and not source.get('authority'):
         selected['disposition']='context';selected['reason']='材料确认范围及版本优先级说明；真实核算条款仍逐项保留，不重复变成数据绑定或金额公式';selected['clauses']=[]
         disposition='context';clauses=[]
+    normalize_compound_source_clauses(source,selected)
+    disposition=selected['disposition'];clauses=selected['clauses']
     if disposition=='context' and clauses or disposition!='context' and not clauses:
         raise ProgramError(f'{uid} 规则性质与条款清单矛盾',owner='scope_mapping',kind='coverage')
     if source.get('authority') and disposition!='operative':

@@ -108,3 +108,16 @@ def test_same_case_approval_requires_original_human_record_and_review():
     proof=prior_approved_basis(state,{'total_confirmations':[approval]})
     assert proof['contract']==basis_contract_digest(state) and proof['approval']==approval
     assert prior_approved_basis(dict(state,basis_digest='changed'),{'total_confirmations':[approval]}) is None
+def test_adaptive_feedback_is_never_inherited_by_unrelated_child_or_valid_review():
+    import json
+    from bonus_agent.commission_chain import scoped_node_feedback
+    old=json.dumps({'owner':'scope_mapping','rules':['U4'],'metric':'unrelated','identified':'旧反例'})
+    state={'feedback':{'scope_mapping':old}}
+    ownership='adaptive/rule_ownership/example'
+    assert scoped_node_feedback(state,ownership,'scope_mapping',{'missing_rules':{'U8:1':{}}},adaptive=True)==''
+    assert scoped_node_feedback(state,'adaptive/rules/other','scope_mapping',{'units':{'U8':{}}},adaptive=True)==''
+    assert scoped_node_feedback(state,'adaptive/rules/matching','scope_mapping',{'units':{'U4':{}}},adaptive=True)==old
+    assert scoped_node_feedback(state,'scope_mapping','scope_mapping',{},adaptive=True)==old
+    assert scoped_node_feedback(state,'legacy_child','scope_mapping',{},adaptive=False)==old
+    state['feedback'][ownership]='当前具体失败'
+    assert scoped_node_feedback(state,ownership,'scope_mapping',{},adaptive=True)=='当前具体失败'

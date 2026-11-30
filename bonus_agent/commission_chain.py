@@ -488,6 +488,37 @@ def source_binding_task(name):
     return name in SOURCE_BINDING_NODES or name.startswith('adaptive/roster/recipient/')
 
 
+def scoped_node_feedback(state,name,owner,data,*,adaptive):
+    """Use actual local failures, not every historical failure of a phase."""
+    feedback=state.get('feedback',{})
+    if feedback.get(name):return feedback[name]
+    inherited=feedback.get(owner,'')
+    if not inherited or not adaptive or name==owner:return inherited
+    # This task already receives the explicit current failure and its exact
+    # missing_rules. An unrelated extraction/coverage diagnostic can neither
+    # add another assignment nor become a reviewer counterexample.
+    if name.startswith('adaptive/rule_ownership/'):return ''
+    try:diagnostic=json.loads(inherited) if isinstance(inherited,str) else inherited
+    except (TypeError,ValueError):return ''
+    if not isinstance(diagnostic,dict):return ''
+    actual_ids=set()
+    for key in ('rules','obligations','units','missing_rules','role_rules','global_rules'):
+        value=data.get(key)
+        if isinstance(value,dict):actual_ids.update(value)
+        elif isinstance(value,list):actual_ids.update(x for x in value if isinstance(x,str))
+    group=data.get('group',{})
+    if isinstance(group,dict):actual_ids.update(x for x in group.get('rules',[]) if isinstance(x,str))
+    referenced=diagnostic.get('rules') or []
+    if isinstance(referenced,list):
+        for rid in referenced:
+            if isinstance(rid,str) and any(rid==actual or (':' not in rid and actual.split(':',1)[0]==rid)
+                    or (':' not in actual and rid.split(':',1)[0]==actual) for actual in actual_ids if isinstance(actual,str)):
+                return inherited
+    metric=diagnostic.get('metric')
+    if isinstance(group,dict) and isinstance(metric,str) and metric in group.get('metrics',{}):return inherited
+    return ''
+
+
 def source_binding_epoch(state):
     """Identity of physical sources and real financial decisions, not code."""
     return fingerprint({'files':state.get('files',{}),'source_order':state.get('source_order',[]),'period':state.get('period'),
@@ -1014,7 +1045,7 @@ def run_chain(llm,paths,out,*,scenario,period=None,answers=None,resume=True,max_
                     'evidence':exc.evidence,'next':'新绑定必须由独立模型复核，不继承错误来源的旧回执'})
                 return repaired
             return None
-        draft=None; feedback=state.get('feedback',{}).get(name,'') or state.get('feedback',{}).get(owner,'');last_program_error=None
+        draft=None; feedback=scoped_node_feedback(state,name,owner,data,adaptive=adaptive);last_program_error=None
         seen_invalid=set();seen_review_failures=set()
         prior=state['receipts'].get(name,{})
         if prior.get('status')=='PASS' and (prior.get('inputs')==inputs or not scoped and prior.get('semantic_inputs',prior.get('inputs'))==semantic_inputs) and name in state['specs'] and prior.get('output')==fingerprint(state['specs'][name]):
@@ -1139,7 +1170,7 @@ def run_chain(llm,paths,out,*,scenario,period=None,answers=None,resume=True,max_
                 semantic_error=last_program_error is None or last_program_error.kind in ('coverage','binding','data','duplicate','material')
                 deep_review=(attempt>0 and bool(invalid or feedback) and semantic_error) if adaptive else (owner in ('project_policy','coefficient_policy','hold_policy') or bool(invalid))
                 review=ask(checker,name,review_data,instructions+('\n已授权规则必须按版本记录解释，不可用被明确替代的原口径否定新版本。' if rules else ''),candidate=draft,
-                           feedback=invalid or (feedback if rejected_previous_review is None else ''),review=True,think=deep_review,owner=owner,
+                           feedback=invalid if adaptive else invalid or (feedback if rejected_previous_review is None else ''),review=True,think=deep_review,owner=owner,
                            candidate_validation={'status':'FAIL' if invalid else 'PASS','candidate_digest':fingerprint(draft)},
                            rejected_previous_review=rejected_previous_review)
                 if unresolved_questions(review):

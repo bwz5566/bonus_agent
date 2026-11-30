@@ -956,6 +956,29 @@ def test_allocation_formula_and_pending_pool_are_person_stage_even_if_model_rout
     assert ob['U1']['operation']=='calculation' and ob['U2']['operation']=='validation'
 
 
+def test_mixed_source_compounds_are_canonical_independent_of_model_sentence_grouping():
+    from bonus_agent.adaptive_rules import explicit_closed_debt_membership
+    from bonus_agent.adaptive_compiler import canonicalize_reviewed_rule_proposals
+    debt='1. 本批2027年上半年按财务完整清单累计回顾。以月份、客户号、商品编号三键匹配欠款清单；清单内订单冻结，未列订单不冻结。其他暂扣仍按现行规则。'
+    report='保留逐合同分配金额的核算明细及按人员汇总的最终金额。未提供具体岗位人员名单的份额单列为“岗位待分配”，与实名人员实发区分。合同金额包含对应待分配份额，不能把扣除待分配后的人员池当成合同总金额。'
+    units={u:{'text':q,'file':'confirmed.md','where':u} for u,q in [('D',debt),('P',report)]}
+    def draft(q,level,operation,kind,disposition):
+        return {'disposition':disposition,'reason':'模型合并段落',
+                'clauses':[{'quote':q,'meaning':q,'level':level,'operation':operation,'kind':kind}]}
+    original={'D':draft(debt,'source','population','policy','operative'),
+              'P':draft(report,'report','report','output','output')}
+    canonical,ob,_=canonicalize_reviewed_rule_proposals(Catalog([]),units,original)
+    assert [(rid,r['phase']) for rid,r in ob.items()]==[
+        ('D:1','reference_mapping'),('D:2','coefficient_policy'),('D:3','hold_policy'),
+        ('P:1','export'),('P:2','roster'),('P:3','roster')]
+    assert canonical['P']['disposition']=='operative'
+    assert all(r['quote'] in units[r['unit']]['text'] for r in ob.values())
+    assert explicit_closed_debt_membership(ob['D:2']['quote'],debt)
+    assert not explicit_closed_debt_membership(ob['D:2']['quote']+'，未到期豁免',debt)
+    again,again_ob,_=canonicalize_reviewed_rule_proposals(Catalog([]),units,deepcopy(canonical))
+    assert again==canonical and again_ob==ob
+
+
 def test_progressive_policy_rejects_whole_rate_times_base():
     from bonus_agent.adaptive_compiler import verify_progressive_amounts
     rules={'R1':{'quote':'实际阶梯金额按超额累进计算。'}}
@@ -1345,7 +1368,7 @@ def test_explicit_reference_amounts_use_known_group_scope_signed_ratio_missing_a
     from bonus_agent.adaptive_compiler import (source_reference_adjustments,_compile_prefix,_empty_fragment,
         reference_ratio_families,native_progressive_contract,build_native_progressive_fragment)
     c=Catalog([])
-    c.sheets['S1']=Sheet('S1','sales.xlsx','sales',[('月份','客户','订单','销售金额'),
+    c.sheets['S1']=Sheet('S1','sales.xlsx','sales',[('日期','客户','订单','销售金额'),
         ('202701','X','a',100),('202701','Y','b',50),('202701','Z','c',25)])
     c.sheets['S2']=Sheet('S2','滞销库存金额.xlsx','snapshot',[('客户','账户','库存金额'),
         ('X','x1',100),('X','x2',50),('Y','y1',0)])
@@ -1400,6 +1423,12 @@ def test_explicit_reference_amounts_use_known_group_scope_signed_ratio_missing_a
     no_flag=source_reference_adjustments(c,scope,ds,units,unclear,hist,schedules)[2]
     assert 'membership' not in no_flag
     from bonus_agent.adaptive_compiler import apply_actual_source_rule_links
+    split_rules={**rules,'R3':{**rules['R3'],'phase':'coefficient_policy','quote':'清单内订单冻结，未列订单不冻结'},
+                 'B':{'phase':'reference_mapping','quote':'以月份、客户、订单三键匹配欠款清单'}}
+    split_metrics,split_covered,split_proof=source_reference_adjustments(c,scope,ds,units,split_rules,hist,schedules)
+    assert 'R3' in split_covered and split_proof['membership']['match']==proof['membership']['match']
+    assert apply_actual_source_rule_links(c,scope,{'freeze':ds['freeze']},split_rules)
+    assert 'B' in ds['freeze']['rules']
     # The requested grouping field may differ from the unique row key. The
     # source node that happens to bind the reference must own its evidence.
     ds['snapshot']['grain']['keys']=['account']
