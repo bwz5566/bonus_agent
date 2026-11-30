@@ -15,7 +15,7 @@ import re
 from openpyxl.utils import get_column_letter,column_index_from_string
 
 from bonus_agent.adaptive_rules import (PHASES,coverage,rule_units,source_index,unit_chunks,source_lines,merge_rule_review,
-    validate_clause_chunk,validate_source_inventory,validate_numeric_literals,verify_parameter_usage,normalized,primary_population_invariants)
+    validate_clause_chunk,validate_source_inventory,validate_numeric_literals,verify_parameter_usage,normalized,primary_population_invariants,parse_literal_formula)
 from bonus_agent.adaptive_sources import compile_inputs,read_datasets,read_parameters,read_schedules
 from bonus_agent.recovery import fingerprint
 from bonus_core.engine.adaptive import (CalculationProgram,Inputs,ProgramError,contract,names,OPERATORS,
@@ -648,6 +648,59 @@ def _metric_refs(expr):
         return set().union(*(_metric_refs(v) for v in expr.values()))
     if isinstance(expr,list):return set().union(*(_metric_refs(v) for v in expr))
     return set()
+
+
+def single_literal_definition(group,obligations):
+    """A standalone unconditional source equation is an arithmetic task.
+
+    Conditions, exceptions and validation clauses need their own contracts;
+    they cannot be inferred from the meaning of a money-field name.
+    """
+    if len(group['rules'])!=1:return None
+    rid=group['rules'][0];r=obligations[rid]
+    if not r.get('formula') or r.get('operation') not in ('calculation','funding','adjustment') or r.get('kind') in ('validation','output'):return None
+    if re.search(r'如果|否则|若|仅当|仅对|当[^月年日].{0,40}时|情况下|未回款|已回款|没有欠款的|有欠款的|前提|满足.{0,30}时|不得|必须|不低于|不高于|非负|封顶|保底|舍入|取整|校验|核验',r['quote']):return None
+    # Require the quote to be the entire formula definition, not a formula
+    # excerpt accompanied by additional prose that the compiler might erase.
+    q=normalized(r['quote']).rstrip('。');literal=normalized(r['formula']).rstrip('。')
+    if q!=literal:
+        sep='|' if '|' in q else '=' if '=' in q else None
+        if sep is None:return None
+        lhs,rhs=q.split(sep,1)
+        if not lhs or rhs!=literal or re.search(r'[,，;；:：]|至少|至多|超过|不足|为零',lhs):return None
+    return rid
+
+
+def materialize_literal_group(fragment,group,obligations,units):
+    """Compile actual symbol bindings into the exact original arithmetic.
+
+    A formula-only group cannot add sign restrictions, payment conditions,
+    rounding, or unrelated checks. Their actual rules belong to later nodes.
+    The independent model still reviews the resulting executable contract.
+    """
+    rid=single_literal_definition(group,obligations)
+    if rid is None:return None
+    b=fragment['formula_bindings'].get(rid)
+    if not isinstance(b,dict) or not isinstance(b.get('symbols'),dict) or b.get('target') not in fragment['metrics']:return None
+    target=b['target']
+    if group['metrics'] and set(group['metrics'])!={target}:return None
+    try:exact=parse_literal_formula(obligations[rid]['formula'],b['symbols'])
+    except ProgramError as exc:raise ProgramError(f'原文算式符号绑定未通过：{exc}',owner=obligations[rid]['phase'],kind='coverage',metric=target,rules=[rid]) from exc
+    m=fragment['metrics'][target];m['expr']=exact;m['rules']=[rid]
+    source=units[obligations[rid]['unit']]['text'];parts=source.split('|')
+    if len(parts)==2 and parts[0].strip():m['label']=parts[0].strip()
+    if 'path' in b:b['path']=[]
+    # Keep only the actual operands needed to execute this original formula.
+    # These include query/tier helpers that bind_formula_atoms just created.
+    needed={target};todo=[target]
+    while todo:
+        mid=todo.pop()
+        for dep in _metric_refs(fragment['metrics'][mid]['expr'])&set(fragment['metrics']):
+            if dep not in needed:needed.add(dep);todo.append(dep)
+    fragment['metrics']={k:v for k,v in fragment['metrics'].items() if k in needed}
+    fragment['checks']=[]
+    fragment['formula_bindings']={rid:b}
+    return target
 
 
 def _component_rule_ids(value):
@@ -1539,11 +1592,20 @@ class AdaptiveCompiler:
                 self.state.setdefault('specs',{})[task]=deepcopy(proof);self.state.setdefault('receipts',{})[task]=receipt;self.state.setdefault('task_owners',{})[task]=phase
                 self.event(task,True,{'receipt':receipt,'proof':proof})
         phase_rules={rid:r for rid,r in phase_rules.items() if rid not in table_covered}
+        if phase=='hold_policy':
+            # These source obligations refer to the global funding relation;
+            # compiling a separate per-object "sum of everybody" metric is
+            # neither necessary nor the same business grain.
+            summary_rules={rid:r for rid,r in phase_rules.items() if not r.get('formula') and (re.fullmatch(r'汇总(?:各项目)?(?:提成|奖金)(?:总)?金额[。.]?',normalized(r['quote'])) or (r.get('kind')=='validation' and re.search(r'汇总.{0,20}[:：].+(?:暂扣|分配).+?=.+合计',normalized(r['quote']))))}
+            if summary_rules:
+                phase_rules={rid:r for rid,r in phase_rules.items() if rid not in summary_rules}
+                self.event('adaptive/hold_policy/summary_contract',True,{'rules':list(summary_rules),'reason':'由最终资金映射、逐对象与整体资金守恒执行；必须在最终资金合同覆盖，不重复创造项目层汇总指标'})
         if not phase_rules:return prepared
         # An original sentence can govern more than one node (e.g. separate
         # tier and coefficient table families). Keep one canonical obligation
         # but retain its full meaning as read-only downstream context.
         shared={rid:r for rid,r in all_rules.items() if phase=='coefficient_policy' and r['phase']=='project_policy' and re.search(r'阶梯提成率|阶梯费率',r['quote']) and re.search(r'系数|系數|其他指标',r['quote'])}
+        if phase=='hold_policy':shared.update({rid:r for rid,r in all_rules.items() if r['phase']=='project_policy' and re.search(r'负数|负基数|负的提成',r['quote']) and re.search(r'照算|按阶梯|不记为\s*0|负的提成',r['quote'])})
         merged=prepared
         def validate_group(v,available,group,*,all_group_rules=False,open_metrics=False):
             _validate_fragment(v,phase,period=self.period)
@@ -1553,6 +1615,8 @@ class AdaptiveCompiler:
             required=set(v['metrics']) if open_metrics else set(group['metrics'])
             if not required<=set(v['metrics']):raise ProgramError(f'指标组缺少规划指标：{sorted(required-set(v["metrics"]))}',owner=phase)
             bind_formula_atoms(v,available['metrics'],scope,all_rules,phase,self.period)
+            target=materialize_literal_group(v,group,all_rules,units)
+            if target is not None:required={target}
             used=set(required);todo=list(required)
             while todo:
                 mid=todo.pop()
@@ -1563,7 +1627,9 @@ class AdaptiveCompiler:
             if any(not set(v['metrics'][k]['rules'])&set(group['rules']) for k in extras):raise ProgramError('新增辅助指标缺本组真实原文来源',owner=phase,kind='coverage')
             combined=deepcopy(available);_merge_fragment(combined,v,phase)
             for m in v['metrics'].values():validate_numeric_literals(m['expr'],m['rules'],all_rules,owner=phase)
-            verify_progressive_amounts(combined['metrics'],combined['schedules'],all_rules,required_ids=group['rules'],owner=phase)
+            # A correct earlier amount does not validate a different new
+            # amount in the current group. Start at the actual candidate.
+            verify_progressive_amounts(combined['metrics'],combined['schedules'],all_rules,required_ids=group['rules'],financial_ids=set(v['metrics']),owner=phase)
             probe_program=_compile_prefix(self.catalog,datasets,scope['population'],combined,self.period,owner=phase)
             formula_ids=set(group['rules']) if all_group_rules else {r for r in group['rules'] if all_rules[r].get('formula')}
             if formula_ids:
@@ -1576,6 +1642,7 @@ class AdaptiveCompiler:
         while waiting:
             progressed=False;deferred=[]
             for task,group,candidate,proof in waiting:
+                if set(group['rules'])<=covered:continue
                 available=deepcopy(previous);_merge_fragment(available,merged,phase)
                 refs=_metric_refs(candidate)-set(candidate['metrics'])
                 if refs-set(available['metrics']):deferred.append((task,group,candidate,proof));continue
@@ -1651,6 +1718,8 @@ class AdaptiveCompiler:
                   'actual_categories':getattr(self,'_actual_categories',{}),'shared_applicability_rules':{r:v['quote'] for r,v in shared.items()},
                   'dependency_digest':fingerprint({'datasets':datasets,'scope':scope,'available':available}),
                   **context}
+            literal_rid=single_literal_definition(group,all_rules)
+            if literal_rid:data['literal_definition_contract']={'rule':literal_rid,'formula':all_rules[literal_rid]['formula'],'policy':'程序根据实际符号声明编译完整原文算式；不增加未出现的分支、舍入、正负或校验约束'}
             open_metrics=direct or not group['metrics']
             def validate(v,available=available,group=group,open_metrics=open_metrics):
                 validate_group(v,available,group,open_metrics=open_metrics,all_group_rules=open_metrics and phase!='hold_policy')
@@ -1660,6 +1729,7 @@ class AdaptiveCompiler:
                 '每个原文非数字符号都必须绑定，不能只引用算式而漏新因子。直接复用available_metrics中已经由真实唯一源行产生的底层属性；数值字面量不用登记符号。'
                 '已预编译的available_schedule_sources给出了真实制度表、轴和费率类别；按实际项目属性选择对应schedule ID，禁止重新抄写这些阶梯表或把累进金额改成整档费率乘基数。所有available_metrics是只读依赖，使用ref或key引用，禁止重复声明。'
                 +('本组未预设指标ID；直接定义实现剩余全部原文所需的新指标、参数及公式。' if open_metrics else '必须保留所有本组规划的新指标。')+
+                ('本组是单一原文无条件算式：只绑定其真实完整符号与目标；程序按原文重建算式，checks留空。不得把下游暂扣、发放、舍入提前到本指标；负值照原文算。' if literal_rid else '')+
                 '可以增加被实际公式引用的、带本组证据的具名源查询辅助指标，并用ref绑定原文符号。不要额外创造未使用的指标。无法实现的业务语义给具体反例，不能改用旧公式。',validate)
             _merge_fragment(merged,reply,phase)
         return merged

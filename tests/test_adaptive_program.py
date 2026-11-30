@@ -606,6 +606,8 @@ def test_small_remaining_calculation_compiles_without_replanning_accepted_metric
     rules={rid:{'unit':rid,'quote':u['text'],'meaning':u['text'],'phase':'project_policy','kind':'policy','operation':'calculation'} for rid,u in units.items()}
     old=_empty_fragment();old['metrics']['sales_net']={**plan['metrics']['sales_net'],'rules':['R1']}
     task='adaptive/project_policy/group/base';state={'specs':{task:old},'receipts':{task:{'status':'PASS','reviewer':'independent','output':fingerprint(old)}}}
+    obsolete=_empty_fragment();obsolete['metrics']['old_sales']={**old['metrics']['sales_net'],'expr':0}
+    stale='adaptive/project_policy/group/obsolete_base';state['specs'][stale]=obsolete;state['receipts'][stale]={'status':'PASS','reviewer':'independent','output':fingerprint(obsolete)}
     calls=[]
     def request(name,data,prompt,validate,**kwargs):
         calls.append(name)
@@ -619,6 +621,20 @@ def test_small_remaining_calculation_compiles_without_replanning_accepted_metric
     result=compiler._compile_phase('project_policy',rules,rules,units,scope['datasets'],scope,_empty_fragment())
     assert len(calls)==1 and set(result['metrics'])=={'sales_net','reward_basis'}
     assert result['metrics']['sales_net']==old['metrics']['sales_net']
+
+
+def test_standalone_literal_amount_cannot_gain_unstated_freeze_round_or_sign_constraint():
+    from bonus_agent.adaptive_compiler import materialize_literal_group,_empty_fragment
+    quote='奖励总额 | 净额*费率';rules={'R':{'unit':'U','phase':'hold_policy','kind':'formula','operation':'funding','quote':quote,'formula':'净额*费率'}}
+    units={'U':{'text':quote}};group={'rules':['R'],'metrics':{'total':'总额'}}
+    v=_empty_fragment();v['metrics']={'total':{'label':'错误冻结金额','expr':op('if',ref('blocked'),0,op('round',op('mul',ref('net'),param('rate')),2)),'rules':['R'],'type':'number'},'fake_check':{'label':'非负','expr':op('ge',ref('total'),0),'type':'bool','rules':['R']}}
+    v['formula_bindings']={'R':{'target':'total','symbols':{'净额':ref('net'),'费率':param('rate')},'path':['args',2,'args',0]}}
+    v['checks']=[{'id':'nonnegative','expr':ref('fake_check'),'rules':['R'],'message':'无原文的检查'}]
+    assert materialize_literal_group(v,group,rules,units)=='total'
+    assert v['metrics']=={'total':{'label':'奖励总额','expr':op('mul',ref('net'),param('rate')),'rules':['R'],'type':'number'}} and v['checks']==[]
+    assert v['formula_bindings']['R']['path']==[]
+    rules['R']['quote']='如果未收款，奖励为0；否则净额*费率'
+    assert materialize_literal_group(v,group,rules,units) is None
 
 
 def test_explicit_period_average_uses_activity_months_and_never_future_months():
