@@ -15,7 +15,8 @@ import re
 from openpyxl.utils import get_column_letter,column_index_from_string
 
 from bonus_agent.adaptive_rules import (PHASES,LEVELS,OPERATIONS,coverage,rule_units,source_index,unit_chunks,source_lines,merge_rule_review,
-    validate_clause_chunk,validate_source_inventory,validate_numeric_literals,verify_parameter_usage,normalized,primary_population_invariants,parse_literal_formula)
+    validate_clause_chunk,validate_source_inventory,validate_numeric_literals,verify_parameter_usage,normalized,primary_population_invariants,parse_literal_formula,
+    explicit_person_rounding_clause)
 from bonus_agent.adaptive_sources import compile_inputs,read_datasets,read_parameters,read_schedules
 from bonus_agent.adaptive_funding import recognize_residual_funding,build_residual_funding,replay_residual_funding
 from bonus_agent.adaptive_role_matrix import (recognize_role_matrix,category_domains,compile_matrix_binding,
@@ -123,6 +124,10 @@ def normalize_calculation_phases(catalog,units,obligations):
         if source.get('table') in role_tables and source.get('row',0)>1:
             rule.update(phase='roster',level='person',operation='parameter');continue
         quote=rule['quote']
+        if not rule.get('formula') and explicit_person_rounding_clause(quote):
+            rule.update(phase='roster',level='person',operation='calculation');continue
+        if (not rule.get('formula') and re.search(r'(?:欠款|未回款|未付款).{0,30}(?:匹配|对应).{0,35}(?:标记[^。；]{0,10}(?:不发|冻结)|标识[^。；]{0,10}(?:不发|冻结))',quote)):
+            rule.update(phase='coefficient_policy',level='primary',operation='calculation');continue
         if not rule.get('formula') and _elapsed_category_clause(quote):
             rule.update(phase='project_policy',level='primary',operation='calculation');continue
         # An explicit role remainder is a destination inside person/role
@@ -313,6 +318,8 @@ def progressive_binding_families(phase_rules,units,schedules):
             q=normalized(r['quote'])
             if not r.get('formula') and target in q and re.search(r'按|采用|使用|用|取自|以',q) and re.search(r'算|比例|费率|表|阶梯',q):
                 family['rules'].add(rid)
+            if not r.get('formula') and re.search(r'负(?:数|基数).{0,35}(?:照算|按阶梯|按原)|负的提成',r['quote']) and all(rid in schedules[sid].get('rules',[]) for sid in family['schedule_ids']):
+                family['rules'].add(rid)
         family['rules']=[rid for rid in phase_rules if rid in family['rules']]
         result.append(family)
     # Overlapping semantic families are ambiguous. Keep those obligations
@@ -327,7 +334,7 @@ def regroup_progressive_outline(outline,families):
         required=set(family['rules'])
         indexes=[i for i,g in enumerate(groups) if required&set(g['rules'])]
         if not indexes or set().union(*(set(groups[i]['rules']) for i in indexes))&required!=required:continue
-        gid='progressive_'+fingerprint(sorted(required))[:14]
+        gid=('reference_factor_' if family.get('kind')=='reference_factor' else 'progressive_')+fingerprint(sorted(required))[:14]
         rebuilt=[]
         for i,g in enumerate(groups):
             if i in indexes:
@@ -338,7 +345,7 @@ def regroup_progressive_outline(outline,families):
                     rebuilt.append({'id':'remaining_'+fingerprint({'group':g['id'],'rules':rest})[:14],
                         'purpose':'原组剩余独立义务；已经迁移同一阶梯金额的适用范围和基数规则','rules':rest,'metrics':{}})
                 if i==indexes[-1]:
-                    rebuilt.append({'id':gid,'purpose':family['subject']+'：同一原文金额、真实费率表及基数绑定',
+                    rebuilt.append({'id':gid,'purpose':family['subject']+'：同一原文指标、真实制度表及输入值绑定',
                         'rules':family['rules'],'metrics':{}})
             else:rebuilt.append(g)
         changes.append({'new_group':gid,'old_groups':[groups[i]['id'] for i in indexes],
@@ -362,6 +369,11 @@ def native_progressive_contract(catalog,family,available,obligations):
         form=next((f for f in actual[table]['forms'] if f['layout']==s['layout']),None)
         if not form:return None
         rate_sources[sid]={'table':table,'title':actual[table]['title'],'rate_label':form['rate_label'],'axis':form['axis']}
+    if family.get('kind')=='reference_factor':
+        raw=family['value_metric']
+        if raw not in numeric:return None
+        return {'mode':'schedule_cases','schedules':rate_sources,'base_candidates':[raw],'required_base':raw,
+                'output':'rate','fallback':family['fallback']}
     mentions={term for rid in family['rules'] for term in ('计算基数','计提基数','阶梯基数','计奖基数','计佣基数','奖金基数') if term in normalized(obligations[rid]['quote'])}
     base_candidates=[mid for mid,label in numeric.items() if any(term in normalized(label) for term in mentions)]
     if mentions and not base_candidates:
@@ -421,13 +433,16 @@ def build_native_progressive_fragment(family,binding,available,domains,proof,*,o
     if targets!=selected:raise ProgramError('原文所需制度表分支尚未完整绑定；未匹配当前对象的真实制度分支也不能无证据删除',owner=owner,kind='coverage',
         details={'missing_targets':sorted(targets-selected),'actual_targets':sorted(targets)})
     if table_mode:exprs.append({'ref':proof['age_metric']})
-    tier={'value':{'ref':base},'output':'amount'}
+    tier={'value':{'ref':base},'output':proof.get('output','amount')}
     if exprs:tier.update(selectors=exprs,cases=expanded)
     elif len(expanded)==1:tier['schedule']=expanded[0]['schedule']
     else:raise ProgramError('多张制度表需要真实类别选择器，不能默认取一张表',owner=owner,kind='coverage')
-    ident='source_progressive_amount:'+fingerprint({'rules':sorted(family['rules']),'schedules':family['schedule_ids']})[:14]
+    is_factor=family.get('kind')=='reference_factor'
+    ident=('source_project_factor:' if is_factor else 'source_progressive_amount:')+fingerprint({'rules':sorted(family['rules']),'schedules':family['schedule_ids']})[:14]
     result=_empty_fragment()
-    result['metrics'][ident]={'label':family['subject']+'（原文超额累进）','expr':{'tier':tier},'type':'number','rules':family['rules'],'owner':owner}
+    expr={'op':'if','args':[{'op':'is_missing','args':[{'ref':base}]},{'num':proof['fallback']},{'tier':tier}]} if is_factor else {'tier':tier}
+    result['metrics'][ident]={'label':family['subject']+('（原文缺值及分类整档系数）' if is_factor else '（原文超额累进）'),
+                              'expr':expr,'type':'number','rules':family['rules'],'owner':owner}
     return result
 
 
@@ -998,6 +1013,160 @@ def source_group_budget_coefficients(catalog,scope,datasets,units,obligations,at
                     if rid not in metrics[v['metrics'][3]]['rules']:metrics[v['metrics'][3]]['rules'].append(rid)
                     covered.add(rid)
     return metrics,covered,{rid:{**v,'fallback':str(v['fallback'])} for rid,v in compiled.items()}
+
+
+def _source_term(value):
+    """Only for finding semantic column/table labels, never business IDs."""
+    return normalized(value).translate(str.maketrans({'滯':'滞','庫':'库','應':'应','額':'额','係':'系','數':'数','項':'项','發':'发','凍':'冻'})).replace('的','').replace('款','')
+
+
+def _dataset_source_context(catalog,data):
+    return _source_term(' '.join([data.get('label',''),*[catalog.sheet(src).file+' '+catalog.sheet(src).name for src in data.get('sources',[])]]))
+
+
+def _complete_object_match(catalog,scope,data):
+    pop=scope['population'];main=scope['datasets'][pop['dataset']];keys=pop['keys'];grain=data.get('grain',{})
+    ownkeys=grain.get('keys',[])
+    if grain.get('kind')!='unique' or len(ownkeys)!=len(keys):return None
+    left=_physical_field_names(catalog,data);right=_physical_field_names(catalog,main);pairs={}
+    for f in ownkeys:
+        kind=data['fields'][f]['kind']
+        candidates={k for k in keys if (kind==main['fields'][k]['kind'] or {kind,main['fields'][k]['kind']}<={'text','id'})
+                    and left[f]&right[k]}
+        if not candidates and kind=='month':candidates={k for k in keys if main['fields'][k]['kind']=='month'}
+        if len(candidates)!=1:return None
+        pairs[f]=next(iter(candidates))
+    return {f:{'key':k} for f,k in pairs.items()} if set(pairs.values())==set(keys) else None
+
+
+def source_reference_adjustments(catalog,scope,datasets,units,obligations,history,schedules):
+    """Compile only complete literal source-ratio and list-membership rules.
+
+    The current snapshot's additive monetary rows, original group column,
+    independently compiled historical denominator and actual coefficient
+    table prove the ratio. No missing amount is converted into zero.
+    """
+    pop=scope['population'];main=scope['datasets'][pop['dataset']];main_names=_physical_field_names(catalog,main)
+    result={};covered=set();proof={};tables=native_interval_layouts(catalog)
+    def metric(label,expr,kind,rs):return {'label':label,'expr':expr,'type':kind,'rules':list(dict.fromkeys(rs)),'owner':'coefficient_policy'}
+    def ref(mid):return {'ref':mid}
+    def op(name,*args):return {'op':name,'args':list(args)}
+    defs={}
+    for rid,r in obligations.items():
+        if r['phase']!='coefficient_policy' or r.get('formula'):continue
+        for text in _explicit_rule_texts(r['quote']):
+            m=re.fullmatch(r'对应([^,，]+)[,，]([^/,，]+金额)/([^,，]+月平均(?:出货)?金额)[,，]查不到([^,，]+金额)时[,，]匹配系数指定(?:为)?([+-]?\d+(?:\.\d+)?)[。.]?',normalized(text))
+            if m and _source_term(m[2])==_source_term(m[4]):defs[rid]=m;break
+    for rid,m in defs.items():
+        group_title,numerator,denominator,_,fallback=m.groups()
+        group=[k for k in pop['keys'] if normalized(group_title) in main_names[k]]
+        if len(group)!=1 or normalized(group_title) not in denominator:continue
+        group=group[0]
+        denom=[mid for mid,v in history.items() if mid.startswith('source_period_average:') and
+               any(q.get('query',{}).get('match')=={group:{'key':group}} for q in v['expr'].get('args',[]) if isinstance(q,dict))]
+        if len(denom)!=1:continue
+        subject=_source_term(numerator).removesuffix('金额')
+        if len(subject)<2:continue
+        matched=[]
+        for name,data in datasets.items():
+            if name==pop['dataset'] or subject not in _dataset_source_context(catalog,data):continue
+            grain=data.get('grain',{});keynames=grain.get('keys',[])
+            if grain.get('kind')!='unique' or any(data['fields'][k]['kind'] in ('month','date') for k in keynames):continue
+            names_=_physical_field_names(catalog,data)
+            group_fields=[f for f in keynames if data['fields'][f]['kind'] in ('text','id') and
+                          (normalized(group_title) in names_[f] or re.sub(r'\d+$','',normalized(group_title)) in names_[f])]
+            vals=[f for f,v in data['fields'].items() if v['kind']=='money']
+            if len(vals)>1:vals=[f for f in vals if any(_source_term(numerator) in _source_term(x) for x in names_[f])]
+            if len(group_fields)==len(vals)==1:matched.append((name,group_fields[0],vals[0]))
+        applicable=[]
+        # A policy table may use the shorter original noun (e.g. a named
+        # subtype's amount in the worksheet versus its parent amount in a
+        # slide title). Only a unique, longest physical amount-name suffix
+        # with the same amount unit is acceptable.
+        for i in range(len(subject)-1):
+            fragment=subject[i:]
+            found=[sid for sid,s in schedules.items() if s.get('method')=='whole' and
+                   (table:=tables.get(s.get('layout',{}).get('table'))) and table['percent_axis'] and
+                   fragment+'金额' in _source_term(table['title'])]
+            if found:applicable=found;break
+        if len(matched)!=1 or len(applicable)!=1:continue
+        name,field,value=matched[0];sid=applicable[0];suffix=f'{pop["dataset"]}:{name}:{group}'
+        amount,ratio,factor=[f'source_reference_{kind}:{suffix}' for kind in ('amount','ratio','factor')]
+        result[amount]=metric(numerator+'（实际当前参考金额合计，缺失为空）',{'query':{'dataset':name,'aggregate':'sum','match':{field:{'key':group}},
+            'value':{'field':value},'empty':'null','nulls':'ignore'}},'number',[rid])
+        result[ratio]=metric(units[rules_unit]['text'].split('|',1)[0].strip() if (rules_unit:=obligations[rid]['unit']) in units else numerator+'比例',
+            op('if',op('is_missing',ref(amount)),None,op('div',ref(amount),ref(denom[0]))),'number',[rid,*history[denom[0]]['rules']])
+        result[factor]=metric(numerator.removesuffix('金额')+'系数',op('if',op('is_missing',ref(amount)),{'num':fallback},
+            {'tier':{'schedule':sid,'value':ref(ratio),'output':'rate'}}),'number',[rid,*schedules[sid].get('rules',[])])
+        covered.add(rid);proof[rid]={'subject':subject,'metrics':[amount,ratio,factor],'source':name,'group':group,'denominator':denom[0],'schedule':sid,'fallback':fallback}
+    # A current snapshot used across all object months is implemented by the
+    # non-periodic reference query plus the already proven per-period average.
+    if proof and set(proof)==set(defs):
+        hist_rules={r for m in history.values() for r in m['rules']}
+        for rid,r in obligations.items():
+            q=_source_term(r['quote'])
+            if rid in hist_rules and re.search(r'快照.{0,35}(?:用于|适用于).{0,35}(?:全部|所有)项目',q) and all(p['subject'] in q for p in proof.values()):
+                for item in result.values():
+                    if rid not in item['rules']:item['rules'].append(rid)
+                covered.add(rid)
+    flags=[rid for rid,r in obligations.items() if r['phase']=='coefficient_policy' and
+           re.search(r'(?:欠款|未回款|未付款).{0,30}(?:匹配|对应).{0,35}(?:标记[^。；]{0,10}(?:不发|冻结)|标识[^。；]{0,10}(?:不发|冻结))',r['quote'])]
+    membership=[rid for rid,r in obligations.items() if re.search(r'(?:欠款|未回款|未付款)',r['quote']) and
+                re.search(r'(?:清单|名单)内.{0,16}冻结.{0,16}未列.{0,12}不冻结',r['quote'])]
+    possible_exception=any(rid not in membership and re.search(r'欠款|未回款|未付款|尾款|清单',r['quote']) and
+                           re.search(r'不冻结|不暂扣|照常发|仍发放|豁免',r['quote']) and
+                           not re.search(r'未列.{0,12}不冻结|不在.{0,12}清单',r['quote']) for rid,r in obligations.items())
+    if flags and membership and not possible_exception:
+        candidates=[(name,match) for name,d in datasets.items() if name!=pop['dataset'] and
+                    re.search(r'欠|未回|未付',_dataset_source_context(catalog,d)) and re.search(r'清单|名单',_dataset_source_context(catalog,d))
+                    and (match:=_complete_object_match(catalog,scope,d))]
+        if len(candidates)==1:
+            name,match=candidates[0];mid=f'source_freeze_list:{pop["dataset"]}:{name}'
+            result[mid]=metric('欠款清单实际完整项目键冻结标记',
+                op('gt',{'query':{'dataset':name,'aggregate':'count','match':match,'empty':'zero','nulls':'ignore'}},0),'bool',[*flags,*membership])
+            covered.update(flags);proof['membership']={'metric':mid,'dataset':name,'match':match,'rules':[*flags,*membership]}
+    # Exact unique project ratio lookup is an upstream value, not yet the
+    # complete categorized coefficient. Leave its rule live for factor selection.
+    for rid,r in obligations.items():
+        if r['phase']!='coefficient_policy' or r.get('formula'):continue
+        hit=None
+        for text in _explicit_rule_texts(r['quote']):
+            hit=re.fullmatch(r'按(?:项目|订单|合同)(?:准确|精确|唯一)?匹配([^,，]+率)[,，]查不到([^,，]+率)时[,，]匹配系数指定(?:为)?([+-]?\d+(?:\.\d+)?)[。.]?',normalized(text))
+            if hit:break
+        if not hit or _source_term(hit[1])!=_source_term(hit[2]):continue
+        label=_source_term(hit[1]);choices=[]
+        for name,d in datasets.items():
+            if name==pop['dataset'] or label not in _dataset_source_context(catalog,d) or not (match:=_complete_object_match(catalog,scope,d)):continue
+            fs=[f for f,s in d['fields'].items() if s['kind']=='ratio' and any(label in _source_term(h) for h in _physical_field_names(catalog,d)[f])]
+            if len(fs)==1:choices.append((name,fs[0],match))
+        if len(choices)!=1:continue
+        name,value,match=choices[0];mid=f'source_project_ratio:{pop["dataset"]}:{name}:{value}'
+        result[mid]=metric(hit[1]+'（实际完整唯一项目匹配，缺失或空单元格保留为空）',
+            {'query':{'dataset':name,'aggregate':'unique','match':match,'value':{'field':value},'empty':'null','nulls':'ignore','duplicates':'error'}},'number',[rid])
+        proof['project_ratio:'+rid]={'metric':mid,'dataset':name,'match':match,'fallback':hit[3],'subject':hit[1]}
+    return result,covered,proof
+
+
+def reference_ratio_families(catalog,phase_rules,adjustment_proof,schedules):
+    """A known actual ratio plus its own categorized rate tables."""
+    tables=native_interval_layouts(catalog);result=[]
+    for name,p in adjustment_proof.items():
+        if not name.startswith('project_ratio:'):continue
+        rid=name[len('project_ratio:'):]
+        if rid not in phase_rules:continue
+        label=_source_term(p['subject'])
+        selected=[]
+        for sid,s in schedules.items():
+            table=tables.get(s.get('layout',{}).get('table'))
+            if s.get('method')!='whole' or not table or not table['percent_axis']:continue
+            form=next((f for f in table['forms'] if f['layout']==s['layout']),None)
+            if form and label in _source_term(table['title']+' '+str(form['axis'])):selected.append(sid)
+        if not selected:continue
+        actual=[r for r,v in phase_rules.items() if r==rid or not v.get('formula') and label in _source_term(v['quote']) and
+                re.search(r'查不到|空值|为空|最低档|系数|係数|係數|适用',v['quote'])]
+        result.append({'kind':'reference_factor','subject':p['subject']+'系数','value_metric':p['metric'],
+                       'fallback':p['fallback'],'rules':actual,'schedule_ids':sorted(selected)})
+    return [f for f in result if not any(f is not g and set(f['rules'])&set(g['rules']) for g in result)]
 
 
 def _project_source_expr(expr,scope,attributes,*,row=False):
@@ -1803,6 +1972,9 @@ def replay_basis(catalog,saved,period):
     grouped,_,grouped_proof=source_group_budget_coefficients(catalog,scope,datasets,units,obligations,attrs,parts['coefficient_policy']['schedules'],period,scope_probe)
     if any(parts['coefficient_policy']['metrics'].get(k)!=v for k,v in grouped.items()):
         raise ProgramError('已保存分组销售及预算系数未使用实际原文分组和唯一参考关系',owner='coefficient_policy',kind='coverage')
+    adjustments,_,_=source_reference_adjustments(catalog,scope,datasets,units,obligations,expected_history,parts['coefficient_policy']['schedules'])
+    if any(parts['coefficient_policy']['metrics'].get(k)!=v for k,v in adjustments.items()):
+        raise ProgramError('已保存参考系数或冻结标记未执行真实原文匹配、当前快照金额及明确缺值口径，需要重新编译',owner='coefficient_policy',kind='coverage')
     if 'source_attributes' in parts and parts['source_attributes'].get('metrics')!=attrs:
         raise ProgramError('底层原始属性与实际唯一粒度合同不一致',owner='scope_mapping',kind='binding')
     fragment['metrics'].update(attrs);source_plan=None
@@ -1825,6 +1997,17 @@ def replay_basis(catalog,saved,period):
     verify_progressive_amounts(p.metrics,fragment['schedules'],obligations,financial_ids=financial_ids,catalog=catalog)
     unused=[v['metrics'][3] for v in grouped_proof.values() if v['metrics'][3] not in financial_ids]
     if unused:raise ProgramError(f'原文明示的分组达成系数未进入实际资金计算：{unused}',owner='hold_policy',kind='coverage')
+    required_adjustments=[mid for mid in adjustments if mid.startswith(('source_project_ratio:','source_reference_factor:','source_freeze_list:'))]
+    missing_adjustments=[mid for mid in required_adjustments if mid not in financial_ids]
+    if missing_adjustments:
+        coefficient_refs=_metric_refs({k:m['expr'] for k,m in parts['coefficient_policy']['metrics'].items()})
+        binding_owner='coefficient_policy' if any(mid.startswith('source_project_ratio:') and mid not in coefficient_refs for mid in missing_adjustments) else 'hold_policy'
+        raise ProgramError('原文明示的参考值、系数或冻结标记未进入实际资金计算',owner=binding_owner,kind='coverage',
+            rules=sorted({rid for mid in missing_adjustments for rid in adjustments[mid]['rules']}),
+            details={'unused_actual_metrics':missing_adjustments})
+    unused_native=[mid for mid in p.metrics if mid.startswith(('source_progressive_amount:','source_project_factor:')) and mid not in financial_ids]
+    if unused_native:raise ProgramError('已独立绑定且由程序生成的实际金额/分类系数未进入最终资金图，不能改用重复替代指标',
+        owner='hold_policy',kind='coverage',details={'unused_actual_metrics':unused_native})
     proof=coverage(obligations,{ph:parts[ph] for ph in BASIS_PHASES},phases=BASIS_PHASES,
                    formula_bindings=fragment['formula_bindings'],metrics=fragment['metrics'],parameters=inputs.parameters,
                    keys=p.keys,financial_metrics=_financial_metrics(p))
@@ -1953,8 +2136,10 @@ class AdaptiveCompiler:
         revision, inferred formula, bypass of coverage, or human approval.
         """
         context=getattr(self,'_rule_ownership_context',None)
-        if exc.kind!='coverage' or exc.owner not in BASIS_PHASES or context is None:return {}
-        missing=exc.details.get('missing')
+        if exc.owner not in BASIS_PHASES or context is None:return {}
+        missing=exc.details.get('missing') if exc.kind=='coverage' else None
+        if not missing and exc.kind in ('contract','coverage','binding') and exc.details.get('local_attempts_exhausted'):
+            missing=exc.details.get('ownership_candidates')
         if not isinstance(missing,list) or not missing:return {}
         units,proposals,obligations,answer_key=context
         targets={rid:obligations[rid] for rid in missing if rid in obligations and obligations[rid]['phase']==exc.owner
@@ -2011,7 +2196,7 @@ class AdaptiveCompiler:
                                   'person':'人员/角色实际归属、个体金额与人员汇总','report':'仅显示输出'}}
         try:
             response=self.ask(task,'scope_mapping',data,
-                '当前节点已有资料但缺失下列真实条款的执行覆盖。只独立确认每条原文究竟属于哪个真实层级和动作；如果实际仍是当前节点义务，应保留原归属，不得为了通过而迁移。不能改原文、公式、业务含义、费率、分配对象，不能删条款或标背景。'
+                '当前节点缺失下列真实条款覆盖，或同一指标组已经用不同可执行路线仍无法完成；必须依据concrete_failure和原文本身检查是否缺了其他阶段依赖。只独立确认每条原文究竟属于哪个真实层级和动作；如果实际仍是当前节点义务，应保留原归属，不得为了通过而迁移。不能改原文、公式、业务含义、费率、分配对象，不能删条款或标背景。'
                 '每条实际ID返回 assignments:{ID:{"level":"source/primary/person/report","operation":"population/binding/calculation/adjustment/funding/assignment/validation/parameter/report","reason":"按原文实际核对的责任依据"}}。程序决定阶段、核验所有原文并重新编译。仅财务实际疑义返回questions。',
                 lambda v:reassign(v))
         except ProgramError:
@@ -2049,7 +2234,11 @@ class AdaptiveCompiler:
                 'progressive' if not table['percent_axis'] and any(re.search(r'超额累进|超額累進|累进阶梯',r['quote']) for r in policy.values()) else None)
             signed=positive_method=='progressive' and any(re.search(r'负(?:数|基数).{0,30}(?:照算|按阶梯|按原)|负的提成',r['quote']) for r in policy.values())
             method_rules=[rid for rid,r in policy.items() if positive_method=='progressive' and re.search(r'超额累进|超額累進|累进阶梯',r['quote']) or signed and re.search(r'负(?:数|基数).{0,30}(?:照算|按阶梯|按原)|负的提成',r['quote'])]
-            def validate(v,forms=forms,rids=rids,method=positive_method,signed=signed,method_rules=method_rules):
+            physical_topic=_source_term(table['title']+' '+' '.join(str(f['axis']) for f in forms.values()))
+            low_rules=[rid for rid,r in policy.items() if positive_method=='whole' and re.search(r'低于最低档.{0,40}(?:取|采用)(?:最低档|第一档)',r['quote'])
+                       and (topic:=re.match(r'\s*(?:\d+[.、]\s*)?([^，。；:：]{2,20})[：:]',r['quote'])) and _source_term(topic[1]) in physical_topic]
+            method_rules=list(dict.fromkeys([*method_rules,*low_rules]))
+            def validate(v,forms=forms,rids=rids,method=positive_method,signed=signed,method_rules=method_rules,low_rules=low_rules):
                 contract(v,required=('schedules',),label='独立物理阶梯表元数据',owner=phase)
                 if not isinstance(v['schedules'],dict) or set(v['schedules'])!=set(forms):
                     raise ProgramError(f'必须为每个实际费率轴提供独立阶梯元数据，实际需要 {sorted(forms)}',owner=phase,kind='coverage')
@@ -2060,6 +2249,7 @@ class AdaptiveCompiler:
                     elif all(re.search(r'万|亿|元|萬|億',str(x)) for x in form['labels']):s['bound_unit']='raw'
                     if method:s['method']=method
                     if signed:s['negative']='signed'
+                    if low_rules:s['below']='first'
                     if all('%' in normalized(x) for x in form['rates']):s['rate_unit']='percent'
                     elif phase=='coefficient_policy' and table['percent_axis'] and any(re.search(r'系数|系數',phase_rules[rid]['quote']+phase_rules[rid]['meaning']) for rid in rids):
                         s['rate_unit']='raw'
@@ -2099,7 +2289,7 @@ class AdaptiveCompiler:
                 self.event(task,True,{'receipt':receipt,'proof':proof})
             else:reply=self.ask(task,phase,
                 {'period':self.period,'actual_table':table,'required_schedule_ids':list(forms),'table_rules':_compact({r:phase_rules[r] for r in rids}),
-                 'method_evidence':{rid:{'quote':r['quote'],'meaning':r['meaning']} for rid,r in policy.items()},'program_contract':{'method':positive_method,'negative':'signed' if signed else None}},
+                 'method_evidence':{rid:{'quote':r['quote'],'meaning':r['meaning']} for rid,r in policy.items()},'program_contract':{'method':positive_method,'negative':'signed' if signed else None,'below':'first' if low_rules else None}},
                 '只处理当前一张原生制度区间表的计算口径，不生成奖金公式，不复制任何档位数值或坐标。程序已确定各费率轴和完整原始单元格。'
                 '每个required_schedule_id返回 {"bound_unit":"raw/percent/wan/yi","rate_unit":"raw/percent","method":"whole/progressive","negative":"signed/zero/error","below":"first/zero/error","includes":[按区间下界从低到高的布尔值],"rules":[实际口径条款ID，可空]}。'
                 '原始区间明确包含/不含端点时必须遵照实际文字。程序明确的端点归属和超额累进统一共享端点约定由程序负责，无需重复争论。程序确定method或negative时不得另改；区间为百分数时bound_unit=percent。累进金额和整档系数是不同模式。若实际规则确有影响金额而原件未明确的端点/算法，请提供具体业务问题和例子。'
@@ -2337,6 +2527,7 @@ class AdaptiveCompiler:
         # from other phases or invent a coefficient/deduction just to fill it.
         if not phase_rules:return _empty_fragment()
         prepared,table_covered=self._compile_native_schedules(phase,phase_rules,units)
+        source_adjustment_families=[]
         if phase=='project_policy':
             recoded,recoded_covered=literal_category_rules(self.catalog,scope,all_rules,previous['metrics'])
             if recoded:
@@ -2378,6 +2569,18 @@ class AdaptiveCompiler:
                 receipt={'status':'PASS','inputs':fingerprint({'scope':scope,'datasets':datasets,'rules':{r:all_rules[r] for r in grouped_covered},'schedules':prepared['schedules']}),'output':fingerprint(proof),'reviewer':'程序','review':'按实际物理字段、已审核唯一预算关联、原文分组/缺值口径和真实系数轴编译','confidence':'deterministic_group_budget'}
                 self.state.setdefault('specs',{})[task]=deepcopy(proof);self.state.setdefault('receipts',{})[task]=receipt;self.state.setdefault('task_owners',{})[task]=phase
                 self.event(task,True,{'receipt':receipt,'proof':proof})
+            adjustments,adjusted_covered,adjustment_proof=source_reference_adjustments(self.catalog,scope,datasets,units,all_rules,history,prepared['schedules'])
+            if adjustments:
+                _merge_map(prepared['metrics'],adjustments,'真实参考金额及冻结标记',phase);table_covered.update(adjusted_covered)
+                task='adaptive/coefficient_policy/source_reference_adjustments'
+                proof={'metrics':adjustments,'actual_source_proof':adjustment_proof,'covered_rules':sorted(adjusted_covered)}
+                receipt={'status':'PASS','inputs':fingerprint({'scope':scope,'datasets':datasets,'history':history,'schedules':prepared['schedules']}),
+                    'output':fingerprint(proof),'reviewer':'程序','review':'原文明示参考源分组、完整项目键、实际快照金额、缺值及系数档位已经绑定；需要分类的参考比率保留后续实际系数任务',
+                    'confidence':'deterministic_source_reference_adjustments'}
+                self.state.setdefault('specs',{})[task]=deepcopy(proof);self.state.setdefault('receipts',{})[task]=receipt;self.state.setdefault('task_owners',{})[task]=phase
+                self.event(task,True,{'receipt':receipt,'proof':proof})
+            source_adjustment_families=reference_ratio_families(self.catalog,{rid:r for rid,r in phase_rules.items() if rid not in table_covered},
+                                                               adjustment_proof,prepared['schedules'])
         phase_rules={rid:r for rid,r in phase_rules.items() if rid not in table_covered}
         if phase=='hold_policy':
             # These source obligations refer to the global funding relation;
@@ -2393,7 +2596,7 @@ class AdaptiveCompiler:
         # but retain its full meaning as read-only downstream context.
         shared={rid:r for rid,r in all_rules.items() if phase=='coefficient_policy' and r['phase']=='project_policy' and re.search(r'阶梯提成率|阶梯费率',r['quote']) and re.search(r'系数|系數|其他指标',r['quote'])}
         if phase=='hold_policy':shared.update({rid:r for rid,r in all_rules.items() if r['phase']=='project_policy' and re.search(r'负数|负基数|负的提成',r['quote']) and re.search(r'照算|按阶梯|不记为\s*0|负的提成',r['quote'])})
-        merged=prepared
+        merged=prepared;reserved_families=[]
         def validate_group(v,available,group,*,all_group_rules=False,open_metrics=False):
             _validate_fragment(v,phase,period=self.period)
             # A bounded remainder can declare its actual new metric IDs in
@@ -2404,6 +2607,22 @@ class AdaptiveCompiler:
             bind_formula_atoms(v,available['metrics'],scope,all_rules,phase,self.period)
             target=materialize_literal_group(v,group,all_rules,units)
             validate_elapsed_month_direction(self.catalog,scope,datasets,v['metrics'],available['metrics'],all_rules,owner=phase)
+            def tiers(expr):
+                if isinstance(expr,dict):
+                    if set(expr)=={'tier'}:yield expr['tier']
+                    for inner in expr.values():yield from tiers(inner)
+                elif isinstance(expr,list):
+                    for inner in expr:yield from tiers(inner)
+            for mid,m in v['metrics'].items():
+                for family in reserved_families:
+                    outside=set(family['rules'])-set(group['rules'])
+                    if not outside&set(m['rules']):continue
+                    if any(({t['schedule']} if 'schedule' in t and isinstance(t['schedule'],str) else
+                             {x.get('schedule') for x in t.get('cases',[]) if isinstance(x,dict)})&set(family['schedule_ids'])
+                           for t in tiers(m['expr']) if isinstance(t,dict)):
+                        raise ProgramError('本组提前重复计算了已保留给独立制度绑定组的金额或系数；请只生成本组真实前置指标',
+                            owner=phase,kind='coverage',metric=mid,rules=sorted(outside&set(m['rules'])),
+                            details={'reserved_actual_subject':family['subject'],'reserved_rules':family['rules'],'current_group_rules':group['rules']})
             if target is not None:required={target}
             used=set(required);todo=list(required)
             while todo:
@@ -2450,6 +2669,8 @@ class AdaptiveCompiler:
         # dependency names. Actual formulas and raw parameter cells are fetched
         # separately for each bounded group.
         progressive_families=progressive_binding_families(phase_rules,units,{**previous['schedules'],**merged['schedules']})
+        progressive_families.extend(f for f in source_adjustment_families if set(f['rules'])<=set(phase_rules))
+        reserved_families=progressive_families
         outline_data={'period':self.period,'phase':phase,'obligations':_compact(phase_rules),'available_metrics':_metric_summary({**previous['metrics'],**merged['metrics']}),
                       'available_schedule_sources':self._schedule_sources({**previous['schedules'],**merged['schedules']}),
                       'data_contracts':_schema_summary(datasets),'project_keys':scope['population']['keys'],
@@ -2501,6 +2722,16 @@ class AdaptiveCompiler:
         if regrouped:self.event(f'adaptive/{phase}/outline/replan',True,{'changes':regrouped,
             'reason':'按原文同一实际金额及真实制度表重组，解除只允许文字类别等不完整规划输出；保留其他义务及已经核验的上游指标'})
         plan_groups=list(outline['groups']);deferred_bindings=set()
+        def routing_counterexample(exc,failed_group):
+            # When exact source obligations still cannot be compiled after
+            # a local route change, retrying a different formula is not the
+            # only available recovery. Reconsider just those actual rule
+            # owners with independent review. Never treat real materials
+            # or user confirmations as technical ownership failures.
+            if exc.owner==phase and exc.kind in ('contract','coverage','binding') and exc.details.get('local_attempts_exhausted'):
+                exc.details={**exc.details,'ownership_candidates':list(failed_group['rules']),
+                    'failed_group':failed_group,'route_reassessment':'实际源条款及当前责任有可能不匹配；须独立核对，原文与计算口径不变'}
+            return exc
         for group in plan_groups:
             gid=group['id'];clauses={r:phase_rules[r] for r in group['rules']}
             available=deepcopy(previous);_merge_fragment(available,merged,phase)
@@ -2513,6 +2744,8 @@ class AdaptiveCompiler:
                   'actual_categories':getattr(self,'_actual_categories',{}),'shared_applicability_rules':{r:v['quote'] for r,v in shared.items()},
                   'dependency_digest':fingerprint({'datasets':datasets,'scope':scope,'available':available}),
                   **context}
+            reserved=[{'subject':f['subject'],'rules':f['rules']} for f in reserved_families if not set(f['rules'])<=set(group['rules'])]
+            if reserved:data['reserved_native_bindings']=reserved
             literal_rid=single_literal_definition(group,all_rules)
             if literal_rid:data['literal_definition_contract']={'rule':literal_rid,'formula':all_rules[literal_rid]['formula'],'policy':'程序根据实际符号声明编译完整原文算式；不增加未出现的分支、舍入、正负或校验约束'}
             open_metrics=direct or not group['metrics']
@@ -2532,6 +2765,7 @@ class AdaptiveCompiler:
                     compiled[fingerprint(v)]=candidate
                 try:
                     mode=native_proof['mode'];case_field='table' if mode=='table_age' else 'schedule'
+                    is_factor=native.get('kind')=='reference_factor'
                     binding=self.ask(binding_task,phase,{'period':self.period,'actual_amount':native['subject'],
                         'rules':{rid:{'quote':r['quote'],'meaning':r['meaning'],'source':r.get('source',{})} for rid,r in clauses.items()},
                         'base_metrics':{mid:{**{k:available['metrics'][mid][k] for k in ('label','type','expr','rules')},
@@ -2539,8 +2773,10 @@ class AdaptiveCompiler:
                             for mid in native_proof['base_candidates']},
                         'source_category_evidence':{mid:{'label':m['label'],'actual_rule_sources':{r:all_rules[r]['quote'] for r in m['rules'] if r in all_rules}}
                             for mid,m in available['metrics'].items() if mid in domains and mid.startswith(('source_category:','source_elapsed_category:'))},
-                        'actual_categories':domains,'source_binding_proof':native_proof},
-                        '只绑定此一个累进金额的真实基数和制度适用类别，不生成计算表达式、不复制费率、不改变原文。'
+                        'actual_categories':domains,'source_binding_proof':native_proof,
+                        'shared_applicability_rules':{rid:r['quote'] for rid,r in shared.items()}},
+                        ('只绑定此一个参考比率的分类整档系数。程序已证明原始比率、缺值回退和费率轴，不再编制这些算式。' if is_factor else
+                         '只绑定此一个累进金额的真实基数和制度适用类别，不生成计算表达式、不复制费率、不改变原文。')+
                         'base_metric选actual base_metrics中的实际数值指标，source_binding_proof.required_base非空则必须使用它。'
                         'selectors为actual_categories中的实际类别ID，原文明确归类时必须直接使用source_category，不改字面值。'
                         +('程序已证明每张物理制度表的两类月龄费率列，自动展开age_metric；只绑定其余类别到表ID，禁止把age_metric再列为selector。' if mode=='table_age' else
@@ -2551,8 +2787,8 @@ class AdaptiveCompiler:
                     ap=self.state['receipts'][binding_task]
                     proof={'actual_binding':binding,'binding_review':ap,'physical_source_proof':native_proof,'rules':native['rules']}
                     receipt={'status':'PASS','inputs':fingerprint(proof),'output':fingerprint(candidate),'reviewer':'程序',
-                        'review':'真实模型分类/来源绑定经独立复核；程序从物理费率列构建实际金额并验证全部对象',
-                        'confidence':'deterministic_native_progressive_binding'}
+                        'review':'真实模型分类/来源绑定经独立复核；程序从物理费率列构建实际系数或金额并验证全部对象',
+                        'confidence':'deterministic_native_reference_factor_binding' if is_factor else 'deterministic_native_progressive_binding'}
                     self.state.setdefault('specs',{})[group_task]=deepcopy(candidate);self.state.setdefault('receipts',{})[group_task]=receipt
                     self.state.setdefault('task_owners',{})[group_task]=phase
                     self.event(group_task,True,{'receipt':receipt,'proof':proof})
@@ -2570,6 +2806,8 @@ class AdaptiveCompiler:
                 '\n输出{"metrics":{"规划指标ID":{"label":"实际含义","expr":表达式,"type":"number/text/bool/date/month","rules":[对应条款ID]}},"parameters":{...},"schedules":{...},"checks":[{"id":"具名检查","expr":布尔表达式,"message":"不通过说明","rules":[条款ID]}],"formula_bindings":{"明示公式条款ID":{"target":"该公式真实指标ID","symbols":{"原文完整符号":{"ref":"指标ID"}或{"param":"参数ID"}或{"key":"项目键"}},"path":[]（可省，确为if分支时写实际args路径）}}}。'
                 '每个原文非数字符号都必须绑定，不能只引用算式而漏新因子。直接复用available_metrics中已经由真实唯一源行产生的底层属性；数值字面量不用登记符号。'
                 '已预编译的available_schedule_sources给出了真实制度表、轴和费率类别；按实际项目属性选择对应schedule ID，禁止重新抄写这些阶梯表或把累进金额改成整档费率乘基数。所有available_metrics是只读依赖，使用ref或key引用，禁止重复声明。'
+                'source_project_ratio是实际完整项目键、保留空值的参考比率值；相应系数必须直接使用此值，查不到与真实0/负值区别处理，勿重新查表。'
+                'reserved_native_bindings中的金额或系数由独立实际绑定组生成，本组不得提前复制相同阶梯金额/系数或重新声明制度表。'
                 +('本组未预设指标ID；直接定义实现剩余全部原文所需的新指标、参数及公式。' if open_metrics else '必须保留所有本组规划的新指标。')+
                 ('本组是单一原文无条件算式：只绑定其真实完整符号与目标；程序按原文重建算式，checks留空。不得把下游暂扣、发放、舍入提前到本指标；负值照原文算。' if literal_rid else '')+
                 '可以增加被实际公式引用的、带本组证据的具名源查询辅助指标，并用ref绑定原文符号。不要额外创造未使用的指标。无法实现的业务语义给具体反例，不能改用旧公式。')
@@ -2580,14 +2818,20 @@ class AdaptiveCompiler:
                 # IDs, recompile ONLY its same original obligations with
                 # open outputs and frozen dependencies, once. A real missing
                 # material or user question is not treated as a plan error.
-                if open_metrics or exc.owner!=phase or exc.kind not in ('contract','coverage','binding') or not exc.details.get('local_attempts_exhausted'):raise
+                if open_metrics or exc.owner!=phase or exc.kind not in ('contract','coverage','binding') or not exc.details.get('local_attempts_exhausted'):
+                    raise routing_counterexample(exc,group)
+                if exc.details.get('ownership_candidates'):
+                    raise routing_counterexample(exc,group)
                 revised={**group,'id':'replan_'+fingerprint({'group':gid,'rules':group['rules']})[:14],'metrics':{}}
                 evidence={'identified':exc.diagnostic(),'old_group':group,'revised_group':revised,
                     'action':'保留全部原文及已复核依赖，仅解除模型规划的输出名称限制，生成可执行合同并重新独立复核'}
                 self.event(f'adaptive/{phase}/outline/local_replan',True,evidence)
                 def valid_replan(v):validate_group(v,available,revised,open_metrics=True,all_group_rules=phase!='hold_policy')
-                reply=self.ask(f'adaptive/{phase}/group/{revised["id"]}',phase,{**data,'group':revised,'replan_evidence':evidence},
-                    instructions(True),valid_replan)
+                try:
+                    reply=self.ask(f'adaptive/{phase}/group/{revised["id"]}',phase,{**data,'group':revised,'replan_evidence':evidence},
+                        instructions(True),valid_replan)
+                except ProgramError as failed:
+                    raise routing_counterexample(failed,revised)
             _merge_fragment(merged,reply,phase)
         return merged
 

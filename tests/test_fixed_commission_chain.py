@@ -55,6 +55,25 @@ def test_known_question_with_no_missing_evidence_does_not_stop_verified_candidat
     assert archived_candidate(events,'a')==({'x':2},None)
 
 
+def test_independent_real_question_is_preserved_across_model_envelope_shapes():
+    from bonus_agent.commission_chain import canonical_business_question,validate_review_protocol
+    from bonus_core.engine.adaptive import ProgramError
+    raw='R7:1规定按实际员工身份统计，名单中两条同名记录没有唯一编号；请确认两人是否为同一人员。'
+    data={'rules':{'R7:1':{'unit':'R7','quote':'按实际员工身份统计'}}}
+    review={'status':'questions','questions':[raw]}
+    validate_review_protocol('adaptive/roster/example',{},review,data,owner='roster')
+    question=review['questions'][0]
+    assert question['text']==raw and question['missing'].startswith('请确认')
+    assert '两条同名记录' in question['identified']
+    assert question['source']==[{'id':'R7','quote':'按实际员工身份统计'}]
+    q=canonical_business_question({'question':'空份额按哪一种规则？','identified':'同一名单空份额','missing':'实际分配口径',
+        'options':['不分配','均分'],'example':'两人共100元'})
+    assert q['text']=='空份额按哪一种规则？' and q['example']=='两人共100元' and q['options']==['不分配','均分']
+    with pytest.raises(ProgramError,match='业务疑义没有具体') as exc:
+        validate_review_protocol('adaptive/roster/example',{}, {'status':'questions','questions':['无法判断']},data,owner='roster')
+    assert exc.value.details['review_protocol']
+
+
 def test_optional_coordinate_shape_normalizes_before_real_column_validation():
     class C:
         table=Sheet('S','s.xlsx','sheet',[('编号','判断'),('x','剔除')])

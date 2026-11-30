@@ -966,6 +966,24 @@ def test_explicit_unassigned_role_funds_are_not_project_withholding():
     assert roles['U3:1']['phase']=='export' and roles['U4:1']['phase']=='hold_policy'
 
 
+@pytest.mark.parametrize('initial_level,initial_operation,kind',[
+    ('primary','validation','validation'),('primary','calculation','policy'),
+    ('source','validation','validation'),('report','report','output')])
+def test_person_rounding_reconciliation_never_requires_unconfirmed_person_inputs_in_project_stage(initial_level,initial_operation,kind):
+    from bonus_agent.adaptive_rules import explicit_person_rounding_clause
+    from bonus_agent.adaptive_compiler import normalize_calculation_phases
+    text='若逐人舍入后合计与理论分配总额存在差额，单列舍入对账，不擅自转加到人员。'
+    unit={'file':'policy.md','where':'line','text':text}
+    assert explicit_person_rounding_clause(text)
+    proposal={'units':{'U':{'disposition':'operative','reason':'实际舍入差额规则',
+        'clauses':[{'quote':text,'meaning':text,'level':initial_level,'operation':initial_operation,'kind':kind}]}}}
+    rules,_=validate_clause_chunk({'U':unit},proposal)
+    normalize_calculation_phases(Catalog([]),{'U':unit},rules)
+    assert rules['U:1']['phase']=='roster' and rules['U:1']['level']=='person'
+    assert not explicit_person_rounding_clause('每个项目的正常可分配金额先保留到分，之后才进行角色分配。')
+    assert explicit_person_rounding_clause('按实际人员身份累计原值再四舍五入到两位。')
+
+
 def test_compound_source_amount_name_and_literal_citation_are_not_new_operands():
     from bonus_agent.adaptive_compiler import normalize_calculation_phases
     units={'R1':{'text':'每个项目都先算「减值+返还」=基数×(1−比率)（补充规则说明第13行）'},
@@ -1039,7 +1057,7 @@ def test_small_remaining_calculation_compiles_without_replanning_accepted_metric
     assert result['metrics']['sales_net']==old['metrics']['sales_net']
 
 
-@pytest.mark.parametrize('failure_kind',['coverage','material'])
+@pytest.mark.parametrize('failure_kind',['coverage','material','contract_after_replan'])
 def test_actual_failed_metric_plan_reopens_only_local_output_contract_not_business_material(failure_kind):
     from bonus_agent.adaptive_compiler import AdaptiveCompiler,_empty_fragment
     c,ds,_,plan,_=fixture();scope={'datasets':{'orders':ds['orders']},'population':plan['population']}
@@ -1056,12 +1074,14 @@ def test_actual_failed_metric_plan_reopens_only_local_output_contract_not_busine
             v=_empty_fragment();v['metrics']['sales_net']={**plan['metrics']['sales_net'],'rules':['R1']}
         elif name.endswith('/group/mistaken_plan'):
             raise ProgramError('计划输出不能表达实际金额' if failure_kind=='coverage' else '实际原始证明材料缺少',
-                owner='project_policy',kind=failure_kind,rules=['R2'],details={'local_attempts_exhausted':True})
+                owner='project_policy',kind='material' if failure_kind=='material' else 'coverage',rules=['R2'],details={'local_attempts_exhausted':True})
         else:
             assert '/group/replan_' in name
             assert data['group']['metrics']=={} and data['group']['rules']==['R2']
             assert 'sales_net' in data['available_metrics']
             assert data['replan_evidence']['old_group']['metrics']=={'category_only':'类别'}
+            if failure_kind=='contract_after_replan':
+                raise ProgramError('实际合同仍不可能满足错误层级',owner='project_policy',kind='contract',details={'local_attempts_exhausted':True})
             v=_empty_fragment();v['metrics']['actual_reward']={'label':'实际奖励金额','type':'number','expr':ref('sales_net'),'rules':['R2']}
         validate(v);return v
     compiler=AdaptiveCompiler(c,'2027-01',request,lambda *args:events.append(args),{'specs':{},'receipts':{}})
@@ -1069,12 +1089,40 @@ def test_actual_failed_metric_plan_reopens_only_local_output_contract_not_busine
         with pytest.raises(ProgramError,match='材料缺少'):
             compiler._compile_phase('project_policy',rules,rules,units,scope['datasets'],scope,_empty_fragment())
         assert not any('replan' in x for x in calls)
+    elif failure_kind=='contract_after_replan':
+        with pytest.raises(ProgramError) as failed:
+            compiler._compile_phase('project_policy',rules,rules,units,scope['datasets'],scope,_empty_fragment())
+        assert failed.value.details['ownership_candidates']==['R2']
+        assert failed.value.details['failed_group']['rules']==['R2']
+        assert calls.count('adaptive/project_policy/group/base')==1
     else:
         result=compiler._compile_phase('project_policy',rules,rules,units,scope['datasets'],scope,_empty_fragment())
         assert set(result['metrics'])=={'sales_net','actual_reward'}
         assert calls.count('adaptive/project_policy/group/base')==1
         assert len([x for x in calls if '/group/replan_' in x])==1
         assert any('local_replan' in x[0] and x[1] for x in events)
+
+
+def test_exhausted_actual_metric_group_can_reassess_rule_responsibility_without_changing_source():
+    from bonus_agent.adaptive_compiler import AdaptiveCompiler,canonicalize_reviewed_rule_proposals
+    from bonus_agent.recovery import fingerprint
+    units={'U1':{'file':'policy.md','where':'1','text':'净销售额等于逐合同明细之和。'}}
+    proposals={'U1':{'disposition':'operative','reason':'实际指标',
+        'clauses':[{'quote':units['U1']['text'],'meaning':'实际净额','level':'primary','operation':'binding','kind':'policy'}]}}
+    c=Catalog([]);canonical,obligations,_=canonicalize_reviewed_rule_proposals(c,units,proposals)
+    rid='U1:1';old=obligations[rid]['phase'];assert old=='reference_mapping'
+    calls=[];state={'identity':'test','specs':{},'receipts':{}}
+    def request(name,data,prompt,validate,**kwargs):
+        calls.append(name);assert set(data['missing_rules'])=={rid}
+        v={'assignments':{rid:{'level':'primary','operation':'calculation','reason':'原文实际合同金额运算'}}}
+        validate(v);state['specs'][name]=v;state['receipts'][name]={'status':'PASS','reviewer':'test-independent','output':fingerprint(v)}
+        return v
+    compiler=AdaptiveCompiler(c,'2027-01',request,lambda *a:None,state)
+    compiler._rule_ownership_context=(units,canonical,obligations,'answers')
+    err=ProgramError('真实合同编译耗尽',owner=old,kind='contract',details={'local_attempts_exhausted':True,'ownership_candidates':[rid]})
+    moved=compiler.repair_rule_ownership(err)
+    assert moved[rid]['new_phase']=='project_policy'
+    assert compiler.repair_rule_ownership(err)=={} and len(calls)==1
 
 
 def test_standalone_literal_amount_cannot_gain_unstated_freeze_round_or_sign_constraint():
@@ -1112,6 +1160,67 @@ def test_explicit_period_average_uses_activity_months_and_never_future_months():
     # A real typed month field accepts the aligned period-date anchor.
     fragment['metrics']['count']={'label':'活动月份数','expr':{'query':{'dataset':'$population','aggregate':'count_distinct','match':{'customer':key('customer')},'where':op('ge',fld('month'),{'period':'year_start'}),'value':fld('month'),'empty':'zero','nulls':'error'}},'rules':[]}
     _compile_prefix(c,scope['datasets'],scope['population'],fragment,period)
+
+
+def test_explicit_reference_amounts_use_known_group_scope_signed_ratio_missing_and_complete_identity():
+    from bonus_agent.commission_sources import ParameterTable
+    from bonus_agent.adaptive_compiler import (source_reference_adjustments,_compile_prefix,_empty_fragment,
+        reference_ratio_families,native_progressive_contract,build_native_progressive_fragment)
+    c=Catalog([])
+    c.sheets['S1']=Sheet('S1','sales.xlsx','sales',[('月份','客户','订单','销售金额'),
+        ('202701','X','a',100),('202701','Y','b',50),('202701','Z','c',25)])
+    c.sheets['S2']=Sheet('S2','滞销库存金额.xlsx','snapshot',[('客户','账户','库存金额'),
+        ('X','x1',100),('X','x2',50),('Y','y1',0)])
+    c.sheets['S3']=Sheet('S3','欠款冻结清单.xlsx','list',[('月份','客户','订单'),('202701','X','a')])
+    c.sheets['S4']=Sheet('S4','质量率.xlsx','ratio',[('月份','客户','订单','实际质量率'),
+        ('202701','X','a',0),('202701','Y','b',None),('202701','Z','c','25%')])
+    c.tables['T1']=ParameterTable('T1','policy.pptx',1,1,'库存金额VS客户月平均金额',
+        [['比例','库存系数'],['100%以下','0.5'],['100%以上','0.8']])
+    c.tables['T2']=ParameterTable('T2','policy.pptx',2,1,'质量参考系数',
+        [['实际质量率范围','质量系数'],['10%以下','0.4'],['10%以上','0.9']])
+    def dataset(label,sheet,kinds,keys=()):
+        fields={k:{'kind':v,'nullable':k=='quality'} for k,v in kinds.items()}
+        return {'label':label,'purpose':'lookup' if keys else 'business','fields':fields,
+            'sources':[{'sheet':sheet,'header_row':1,'columns':{k:chr(65+i) for i,k in enumerate(kinds)}}],
+            'grain':{'kind':'unique' if keys else 'detail','keys':list(keys),'duplicates':'error','rules':[]},'rules':[]}
+    ds={'sales':dataset('销售明细','S1',{'month':'month','customer':'text','order':'id','amount':'money'}),
+        'snapshot':dataset('滞销库存金额','S2',{'client':'text','account':'id','inventory':'money'},('client','account')),
+        'freeze':dataset('欠款冻结清单','S3',{'m':'month','client':'text','id':'id'},('m','client','id')),
+        'quality':dataset('实际质量率','S4',{'m':'month','client':'text','id':'id','quality':'ratio'},('m','client','id'))}
+    scope={'datasets':{'sales':ds['sales']},'population':{'dataset':'sales','keys':['month','customer','order'],'where':True,'rules':[]}}
+    shared=dict(dataset='$population',match={'customer':key('customer')},empty='zero',nulls='error')
+    hm='source_period_average:sales:customer:month:amount'
+    hist={hm:{'label':'按客户实际月平均金额','expr':op('div',{'query':{**shared,'aggregate':'sum','value':fld('amount')}},
+        {'query':{**shared,'aggregate':'count_distinct','value':fld('month')}}),'type':'number','owner':'coefficient_policy','rules':['H']}}
+    rules={'R1':{'unit':'U1','phase':'coefficient_policy','quote':'对应客户，滞销库存金额/客户的月平均金额，查不到滞销库存金额时，匹配系数指定1'},
+        'R2':{'unit':'U2','phase':'coefficient_policy','quote':'欠款订单匹配到底稿，做标记不发'},
+        'R3':{'unit':'U3','phase':'hold_policy','quote':'以完整订单键匹配欠款清单；清单内订单冻结，未列订单不冻结。'},
+        'R4':{'unit':'U4','phase':'coefficient_policy','quote':'按订单准确匹配质量率，查不到质量率时，匹配系数指定1'}}
+    units={r['unit']:{'text':r['quote']} for r in rules.values()};units['U1']['text']='库存比例 | '+rules['R1']['quote']
+    schedules={'s':{'layout':{'table':'T1','orientation':'rows','rows':[2,3],'band_column':1,'rate_column':2},
+                   'bound_unit':'percent','rate_unit':'raw','method':'whole','negative':'signed','below':'first','includes':[True,True],'rules':['R1']}}
+    metrics,covered,proof=source_reference_adjustments(c,scope,ds,units,rules,hist,schedules)
+    assert covered=={'R1','R2'} and len(metrics)==5 and 'project_ratio:R4' in proof
+    amount,ratio,factor=proof['R1']['metrics'];flag=proof['membership']['metric'];quality=proof['project_ratio:R4']['metric']
+    frag=_empty_fragment();frag['metrics']={**hist,**metrics};frag['schedules']=schedules
+    p=_compile_prefix(c,ds,scope['population'],frag,'2027-01')
+    values={v['key_values']['customer']:tuple(v['metrics'][mid] for mid in (amount,ratio,factor,flag,quality)) for v in p.basis()['projects'].values()}
+    assert values=={'X':(D(150),D('1.5'),D('.8'),True,D(0)),
+        'Y':(D(0),D(0),D('.5'),False,None),'Z':(None,None,D(1),False,D('.25'))}
+    quality_schedule={'layout':{'table':'T2','orientation':'rows','rows':[2,3],'band_column':1,'rate_column':2},
+        'bound_unit':'percent','rate_unit':'raw','method':'whole','negative':'signed','below':'first','includes':[True,True],'rules':['R4']}
+    frag['schedules']['quality_schedule']=quality_schedule
+    family=reference_ratio_families(c,rules,proof,frag['schedules'])[0]
+    native=native_progressive_contract(c,family,frag,rules)
+    assert native['required_base']==quality and native['output']=='rate'
+    compiled=build_native_progressive_fragment(family,{'base_metric':quality,'selectors':[],'cases':[{'values':[],'schedule':'quality_schedule'}]},
+        frag,{},native,owner='coefficient_policy')
+    md=next(iter(compiled['metrics']));frag['metrics'].update(compiled['metrics'])
+    p=_compile_prefix(c,ds,scope['population'],frag,'2027-01')
+    assert {v['key_values']['customer']:v['metrics'][md] for v in p.basis()['projects'].values()}=={'X':D('.4'),'Y':D(1),'Z':D('.9')}
+    unclear={**rules,'E':{'quote':'尾款未到期的订单不冻结。','phase':'hold_policy'}}
+    no_flag=source_reference_adjustments(c,scope,ds,units,unclear,hist,schedules)[2]
+    assert 'membership' not in no_flag
 
 
 def test_explicit_group_budget_uses_full_month_category_and_bound_reference_not_project_scope():

@@ -324,6 +324,40 @@ def unresolved_questions(candidate):
             or (isinstance(q,dict) and not re.fullmatch(r'\s*(?:无|没有|无需确认|已明确|已确认|无缺失)(?:[（(][^）)]*[）)]|[。！.\s])*',str(q.get('missing',''))))]
 
 
+def canonical_business_question(value,data=None):
+    """Preserve a real independent review question across envelope spellings.
+
+    Do not invent a business ambiguity or an answer. A substantive source-
+    specific question written as a string is displayable; a vague '无法判断'
+    remains a protocol error and must be clarified by the reviewer.
+    """
+    if isinstance(value,dict):
+        result=copy.deepcopy(value);text=result.get('text') or result.get('question')
+    elif isinstance(value,str):
+        text=value;result={}
+    else:raise ValueError('业务疑义须含实际问题文字')
+    if not isinstance(text,str) or not text.strip() or re.fullmatch(r'(?:无法判断|无法确定|不清楚|不明确|待确认)[。？?\s]*',text.strip()):
+        raise ValueError('业务疑义没有具体原文、缺项或待用户确定的问题')
+    text=text.strip()
+    if not isinstance(value,dict) and not re.search(r'[？?]|请(?:补充|提供|确认|明确|选择)|是否|如何|哪(?:个|项|种)|缺少|需要确认',text):
+        raise ValueError('业务疑义只是说明，未指出需要用户确定的内容')
+    result['text']=text;result.pop('question',None)
+    request=re.search(r'请(?:补充|提供|确认|明确|选择).+|是否.+|如何.+',text)
+    if not result.get('identified'):result['identified']=text[:request.start()].rstrip('；;。 ，,') if request and request.start()>0 else text
+    if not result.get('missing'):result['missing']=request.group() if request else text
+    if isinstance(result.get('options'),str):result['options']=[result['options']]
+    # Attach only actual source clauses explicitly named by the question.
+    # The normal catalog verifier still validates each quotation.
+    if not (result.get('source') or result.get('evidence')) and isinstance(data,dict):
+        rules=data.get('rules',{});claims=[]
+        if isinstance(rules,dict):
+            for rid,r in rules.items():
+                if isinstance(r,dict) and r.get('quote') and re.search(r'(?<![A-Za-z0-9_:])'+re.escape(rid)+r'(?![A-Za-z0-9_:])',text):
+                    claims.append({'id':r.get('unit',rid.rsplit(':',1)[0]),'quote':r['quote']})
+        if claims:result['source']=claims
+    return result
+
+
 def archived_candidate(events,name):
     """Return the most recent real model proposal and its own review, if any."""
     pairs=archived_candidates(events,name)
@@ -428,7 +462,10 @@ def validate_review_protocol(name,draft,review,data,*,owner):
     if not isinstance(review,dict):raise invalid('响应必须是JSON对象')
     if 'questions' in review and not isinstance(review['questions'],list):
         raise invalid('questions必须是实际待确认问题的数组')
-    if unresolved_questions(review):return
+    if pending:=unresolved_questions(review):
+        try:review['questions']=[canonical_business_question(q,data) for q in pending]
+        except ValueError as exc:raise invalid(str(exc),{'received_questions':pending}) from exc
+        return
     status=review.get('status')
     if status=='PASS':
         if review.get('patches') or review.get('replacement'):
@@ -833,7 +870,8 @@ def run_chain(llm,paths,out,*,scenario,period=None,answers=None,resume=True,max_
         if len(steps)>=max_steps:raise ChainError(f'达到最大步数 {max_steps} 仍未完成')
 
     def question(node,q):
-        if not isinstance(q,dict) or not str(q.get('text','')).strip():raise ChainError(f'{node} 业务问题没有具体内容')
+        try:q=canonical_business_question(q)
+        except ValueError as exc:raise ChainError(f'{node} {exc}') from exc
         text=str(q['text']);qid='q-'+fingerprint((node,text))[:12]
         if any(x.id==qid and x.withdrawn for x in ws.questions):qid='q-'+fingerprint((node,text,state.get('revision_id','')))[:12]
         existing=next((x for x in ws.questions if x.id==qid and not x.withdrawn),None)
@@ -920,7 +958,7 @@ def run_chain(llm,paths,out,*,scenario,period=None,answers=None,resume=True,max_
                 protocol_retries.add('review');think=False
                 payload['review_protocol_error']={'identified':str(exc),'received_status':raw.get('status') if isinstance(raw,dict) else None,
                     'candidate_digest':fingerprint(candidate),'actual_path_evidence':exc.details.get('cause')}
-                system+='\n上次独立复核判定和修改协议冲突。原候选未变，仍须独立核对本节点实际证据及程序反例；未发现错误请明确PASS，有错误请返回REVISE及可实际改变候选的非空补丁或本节点允许的修订结构。不要给出空补丁、重复原候选或长篇论述。'
+                system+='\n上次独立复核判定和修改/提问协议冲突。原候选未变，仍须独立核对本节点实际证据及程序反例；未发现错误请明确PASS，有错误请返回REVISE及实际非空补丁或本节点允许的修订结构。确有业务疑义可返回questions对象数组，每项text、identified、missing、impact、可选options/source/examples；需有真实规则、实际缺项及一个具体对象或口径示例，不要只说无法判断。不要给出空补丁、重复原候选或长篇论述。'
                 guard()
             finally:
                 if tag is not None:BASIS_PART_REASONING.reset(tag)
@@ -1107,6 +1145,13 @@ def run_chain(llm,paths,out,*,scenario,period=None,answers=None,resume=True,max_
                 if unresolved_questions(review):
                     # A separately sourced reviewer has identified a real
                     # unresolved rule, not a guessed default or technical bug.
+                    if adaptive and owner in ('project_policy','coefficient_policy','hold_policy'):
+                        from bonus_agent.adaptive_rules import explicit_person_rounding_clause
+                        group_rules=data.get('group',{}).get('rules',[]);clauses=data.get('rules',{})
+                        cross=[rid for rid in group_rules if isinstance(clauses.get(rid),dict) and explicit_person_rounding_clause(clauses[rid].get('quote',''))]
+                        if cross:raise ProgramError('实际规则需要人员汇总后的金额，当前总额确认前节点不能满足；这是责任路由，不是缺少业务材料',
+                            owner=owner,kind='coverage',rules=cross,details={'ownership_candidates':cross,'local_attempts_exhausted':True,
+                            'review_questions':unresolved_questions(review),'group':data.get('group',{})})
                     question(owner,unresolved_questions(review)[0])
                 if review.get('status')=='REVISE':
                     if not adaptive and isinstance(review.get('replacement'),dict):rv.check_reviewed_rule_values(review['replacement'],name,current_rules)
@@ -1306,7 +1351,9 @@ def run_chain(llm,paths,out,*,scenario,period=None,answers=None,resume=True,max_
             original=exc.owner;target='scope_mapping' if exc.dataset in ('$project','$population') else 'reference_mapping'
             exc=ProgramError(str(exc),owner=target,kind='binding',dataset=exc.dataset,metric=exc.metric,rules=exc.rules,
                 details={k:v for k,v in exc.details.items() if k!='local_attempts_exhausted'}|{'required_by':original,'action':'补全确实存在的真实数据绑定；不改业务公式迁就缺字段'})
-        if adaptive and exc.kind=='coverage' and exc.owner in NODE_ORDER[:5] and exc.details.get('missing'):
+        if adaptive and exc.owner in NODE_ORDER[:5] and (
+            (exc.kind=='coverage' and exc.details.get('missing')) or
+            (exc.kind in ('contract','coverage','binding') and exc.details.get('local_attempts_exhausted') and exc.details.get('ownership_candidates'))):
             # A valid downstream binding cannot satisfy an upstream rule
             # erroneously owned by this stage. Reopen only those real source
             # obligations, with a new independent responsibility review.

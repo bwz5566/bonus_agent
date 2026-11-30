@@ -474,6 +474,22 @@ def _reference_only_excluded(text):
     return bool(reference and main_absent and excluded)
 
 
+def explicit_person_rounding_clause(quote):
+    """Rounding/reconciliation of actual recipients requires their amounts.
+
+    A reconciliation against the theoretical allocation total does not turn
+    a per-person rounding obligation into project-level arithmetic. Do not
+    infer a person stage merely from a future role distribution mentioned
+    after a project's own rounding rule.
+    """
+    q=normalized(quote)
+    if not re.search(r'舍入|四舍五入|保留到分|保留至分|到分',q):return False
+    if re.search(r'逐(?:人|员工|人员|个人)(?:分别)?(?:舍入|四舍五入|保留到分|保留至分)',q):return True
+    if re.search(r'按(?:实际)?(?:人员|员工|个人|收款人|姓名)(?:唯一)?(?:身份|编号|ID)?[^。；;]{0,25}(?:汇总|累计|合计)',q):
+        return not bool(re.search(r'(?:每个|逐个|逐笔|每笔)项目[^。；;]{0,35}(?:四舍五入|保留到分|舍入)',q))
+    return bool(re.search(r'(?:人员|个人|员工)(?:与|及|和)(?:各)?待分配(?:项|金额)?[^。；;]{0,30}(?:汇总|累计|合计)',q))
+
+
 def route_clause(clause,source,formula):
     """Business grain determines the stage; internal node spelling does not.
 
@@ -552,6 +568,8 @@ def route_clause(clause,source,formula):
         interval_axis=bool(re.search(r'\d.*(?:%|以上|以下)',headers) and re.search(r'[<>≤≥\-]|以上|以下|含',headers))
         if interval or interval_axis or operation=='parameter':
             raise ProgramError('制度区间及费率参数不能仅归source数据绑定层。请按真实表题、表头及适用对象选择level=primary或person，再以operation=parameter/adjustment等绑定实际运算，不得遗漏该档位。',owner='scope_mapping',kind='coverage',details={'actual_rate_row':source['text'],'table_header':source.get('table_header',[]),'table_title':source.get('title',''),'allowed_level':['primary','person']})
+    if authority_owner not in PHASES and not native_owner and not formula and explicit_person_rounding_clause(quote):
+        phase='roster';level='person';operation='calculation'
     if authority_owner not in PHASES and not native_owner and phase!='export' and _primary_money_flow(quote,lhs,level=level,kind=kind):
         phase='hold_policy';level='primary';operation='funding'
     if authority_owner not in PHASES and level=='source' and phase in PHASES[:2] and operation not in ('population','binding','validation') and not explicit_binding_assertions(quote):
