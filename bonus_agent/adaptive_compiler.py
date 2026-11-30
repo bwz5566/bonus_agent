@@ -17,6 +17,7 @@ from openpyxl.utils import get_column_letter,column_index_from_string
 from bonus_agent.adaptive_rules import (PHASES,coverage,rule_units,source_index,unit_chunks,source_lines,merge_rule_review,
     validate_clause_chunk,validate_source_inventory,validate_numeric_literals,verify_parameter_usage,normalized,primary_population_invariants,parse_literal_formula)
 from bonus_agent.adaptive_sources import compile_inputs,read_datasets,read_parameters,read_schedules
+from bonus_agent.adaptive_funding import recognize_residual_funding,build_residual_funding,replay_residual_funding
 from bonus_agent.recovery import fingerprint
 from bonus_core.engine.adaptive import (CalculationProgram,Inputs,ProgramError,contract,names,OPERATORS,
     apply_person_program,CONTRIBUTION_DATASET,CONTRIBUTION_FIELDS,canonical_program,canonical_roster,canonical_expression,Context,Record)
@@ -1096,7 +1097,7 @@ def normalize_reference_checks(scope,reference,obligations,*,catalog=None):
                         actual=set(zip(rel['fields'],rel['target_fields']));overrides=[]
                         if pairs!=actual:
                             if {a for a,b in pairs}!={a for a,b in actual}:continue
-                            for a,b in actual-pairs:
+                            for a,b in sorted(actual-pairs):
                                 exact=literal_pairs.get((name,i,a))
                                 if not exact or exact['target_field']!=b:break
                                 overrides.append(exact)
@@ -1108,7 +1109,7 @@ def normalize_reference_checks(scope,reference,obligations,*,catalog=None):
                                 pass
                             if len(overrides)!=len(actual-pairs):continue
                         if rel['cardinality'] in ('exactly_one','at_least_one') or rel['cardinality']=='optional_many' and primary_population_invariants(obligations):
-                            return {'kind':'physical_relationship','dataset':name,'target':target,'cardinality':rel['cardinality'],'field_pairs':sorted(actual),'original_field_pairs':sorted(pairs),'literal_overrides':overrides,'rules':sorted(required)}
+                            return {'kind':'physical_relationship','dataset':name,'target':target,'cardinality':rel['cardinality'],'field_pairs':[list(p) for p in sorted(actual)],'original_field_pairs':[list(p) for p in sorted(pairs)],'literal_overrides':overrides,'rules':sorted(required)}
             # A model's count(null)==count(null) is not an independent check.
             # Only replace it when actual source rules and typed readers prove
             # the exact field is read unchanged and its nulls are preserved.
@@ -1225,7 +1226,12 @@ def replay_basis(catalog,saved,period):
     if 'source_attributes' in parts and parts['source_attributes'].get('metrics')!=attrs:
         raise ProgramError('底层原始属性与实际唯一粒度合同不一致',owner='scope_mapping',kind='binding')
     fragment['metrics'].update(attrs)
-    for phase in METRIC_PHASES:_merge_fragment(fragment,_validate_fragment(deepcopy(parts[phase]),phase,funding=phase=='hold_policy',period=period),phase)
+    for phase in METRIC_PHASES:
+        if phase=='hold_policy' and str(parts[phase]['funding']['total']).startswith('source_funding:'):
+            source_plan=recognize_residual_funding(_clauses_for(obligations,phase))
+            if source_plan is None:raise ProgramError('当前原文不再支持已保存的剩余余额暂扣资金图',owner=phase,kind='coverage')
+            replay_residual_funding(source_plan,obligations,fragment,parts[phase])
+        _merge_fragment(fragment,_validate_fragment(deepcopy(parts[phase]),phase,funding=phase=='hold_policy',period=period),phase)
     fragment['checks'][:0]=deepcopy(reference.get('checks',[]))
     plan={'population':scope['population'],'metrics':fragment['metrics'],'checks':fragment['checks'],'funding':parts['hold_policy']['funding']}
     owners={'datasets':{**{k:'scope_mapping' for k in scope['datasets']},**{k:'reference_mapping' for k in reference['datasets']}},
@@ -1523,10 +1529,40 @@ class AdaptiveCompiler:
         if attrs:
             parts['source_attributes']={'metrics':attrs};aggregate['metrics'].update(deepcopy(attrs))
             self.event('adaptive/source_attributes',True,{'metrics':list(attrs),'reason':'实际主集合粒度保证每对象唯一源行，保留原始字段及其真实查询'})
+        validated_basis=None
         for phase in METRIC_PHASES:
             phase_rules=_clauses_for(rules,phase)
-            merged=self._compile_phase(phase,phase_rules,rules,units,datasets,scope,aggregate)
-            if phase=='hold_policy':
+            source_funding=recognize_residual_funding(phase_rules) if phase=='hold_policy' else None
+            if source_funding is not None:
+                # The original policy proves a complete residual-withholding
+                # topology. Do not ask a model to generate several mutually
+                # dependent arithmetic groups or a second funding selection.
+                compiled={}
+                def valid_binding(v):
+                    sig=fingerprint(v)
+                    if sig in compiled:return
+                    candidate=build_residual_funding(source_funding,rules,aggregate,v)
+                    proof_contract={'inventory':inventory,'clause_proposals':proposals,'parts':{**parts,phase:candidate}}
+                    result=replay_basis(cat,proof_contract,period)
+                    compiled.clear();compiled[sig]=(candidate,fingerprint(proof_contract),result)
+                binding=self.ask('adaptive/hold_policy/residual_bindings',phase,
+                    {'period':period,'source_structure':source_funding,'gross_formula':rules[source_funding['gross']]['formula'],
+                     'unconditional_hold_formula':rules[source_funding['risk']]['formula'],
+                     'verified_metrics':{k:{'label':m['label'],'type':m.get('type'),'rules':m['rules'],'expr':m['expr']} for k,m in aggregate['metrics'].items() if m.get('type') in ('number','bool')},
+                     **_source_context(cat,units,phase_rules)},
+                    '仅绑定真实原文两个金额算式的完整符号，以及已核验的冻结条件布尔指标。程序已从原文证明总额、每项目无条件暂扣、命中冻结条件时的剩余余额、资金守恒及项目舍入的明确拓扑。'
+                    '不要编制额外金额公式、检查、参数或分支；冻结影响发放而非提成总额，正负全部按原文照算。'
+                    'gross_symbols中每个原文非数字符号指向verified_metrics的实际数值ID；risk_symbols中的总额符号必须引用source_structure.ids.gross，其余为已核验实际系数。freeze_flag引用真实条件布尔指标。'
+                    '输出{"gross_symbols":{"原文符号":{"ref":"实际指标ID"}},"risk_symbols":{"原文符号":{"ref":"实际指标ID"}},"freeze_flag":"实际布尔指标ID"}。独立复核只核对实际来源和符号绑定，不将总额改成应发金额。',valid_binding)
+                valid_binding(binding)
+                merged,validated_digest,validated_result=compiled[fingerprint(binding)]
+                validated_basis=(validated_digest,validated_result)
+                task='adaptive/hold_policy/funding';proof={'source_structure':source_funding,'actual_symbol_binding':binding,'funding':merged['funding']}
+                receipt={'status':'PASS','inputs':fingerprint(proof),'output':fingerprint(merged['funding']),'reviewer':'程序','review':'原文资金结构已证明，真实模型符号绑定独立复核，逐对象完整资金去向与两条运算路径一致','confidence':'deterministic_residual_funding'}
+                self.state.setdefault('specs',{})[task]=deepcopy(merged['funding']);self.state.setdefault('receipts',{})[task]=receipt;self.state.setdefault('task_owners',{})[task]=phase
+                self.event(task,True,{'receipt':receipt,'proof':proof})
+            else:merged=self._compile_phase(phase,phase_rules,rules,units,datasets,scope,aggregate)
+            if phase=='hold_policy' and source_funding is None:
                 combined=deepcopy(aggregate);_merge_fragment(combined,merged,phase)
                 def valid_funding(v):
                     probe_parts={**parts,phase:{**merged,'funding':v}}
@@ -1550,7 +1586,12 @@ class AdaptiveCompiler:
             self.state['specs'][phase]=deepcopy(merged)
             self.event(phase,True,{'metrics':list(merged['metrics']),'rule_count':len(phase_rules),'groups_validated':True})
         saved={'inventory':inventory,'clause_proposals':proposals,'parts':parts}
-        p,basis,obligations,ds,fragment=replay_basis(cat,saved,period)
+        # The identical source contract has already been fully evaluated
+        # before independent review of its symbol mapping. Reuse that exact
+        # proof within this build rather than performing the same large DAG
+        # and trace replay a second time. The final file/authority fingerprint
+        # check and confirmation-time replay are still required.
+        p,basis,obligations,ds,fragment=validated_basis[1] if validated_basis and validated_basis[0]==fingerprint(saved) else replay_basis(cat,saved,period)
         self.state['adaptive_basis_contract']=saved
         return p,basis,obligations,ds,fragment
 

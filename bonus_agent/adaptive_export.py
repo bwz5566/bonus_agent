@@ -28,6 +28,17 @@ from bonus_core.engine.adaptive import ProgramError,contract,names
 
 FORMAT='adaptive-commission-workpaper-v1'
 SECTIONS={'project','summary','roles','person','parameters','trace','coverage','approvals'}
+EXCEL_MAX_ROWS=1048576
+
+
+def _shareable_query_value(expr):
+    """A frozen selection can share row-value formulas across objects only
+    when those formulas do not depend on another object's cells."""
+    if isinstance(expr,dict):
+        if set(expr) in ({'ref'},{'key'},{'query'}):return False
+        return all(_shareable_query_value(v) for v in expr.values())
+    if isinstance(expr,list):return all(_shareable_query_value(v) for v in expr)
+    return True
 
 
 def validate_layout(layout,basis,settlement=None):
@@ -301,15 +312,24 @@ def write_adaptive_workbook(path,basis,settlement,state,*,layout=None):
                     s_refs[name]={**item,'bands':b}
                 else:
                     parameters.write_row(pr,0,[name,item.get('raw','')]);value(parameters,pr,2,item['value']);value(parameters,pr,5,item['source']);value(parameters,pr,6,_json(item['rules']));p_refs[name]=_ref(parameters.name,pr,2);pr+=1
-            head(sources,['实际源坐标','语义字段','原始标准化值','用途/说明']);src_refs={};sr=1
+            source_headers=['实际源坐标','语义字段','原始标准化值','用途/说明']
+            head(sources,source_headers);src_refs={};sr=1;source_page=1
             def source_cell(location,field,raw,why=''):
-                nonlocal sr
+                nonlocal sr,sources,source_page
                 k=(location,field,fingerprint(raw))
                 if k not in src_refs:
+                    if sr>=EXCEL_MAX_ROWS:
+                        source_page+=1;sources=book.add_worksheet(f'数据追溯{source_page}');head(sources,source_headers);sr=1
                     sources.write_row(sr,0,[str(location),str(field)]);value(sources,sr,2,raw);value(sources,sr,3,why)
                     src_refs[k]=_ref(sources.name,sr,2);sr+=1
                 return src_refs[k]
-            head(queries,['项目编号','指标ID','真实来源/查询表达式','查询值','首次出现标记','核验说明']);qr=1
+            query_headers=['项目编号','指标ID','真实来源/查询表达式','查询值','首次出现标记','核验说明']
+            head(queries,query_headers);qr=1;query_page=1;shared_query_refs={}
+            def reserve_query_rows(count):
+                nonlocal queries,qr,query_page
+                if count+1>EXCEL_MAX_ROWS:raise ProgramError('单个真实查询的追溯行数超过Excel单表容量；不能截断来源',owner='export',kind='material',details={'rows':count})
+                if qr+count>EXCEL_MAX_ROWS:
+                    query_page+=1;queries=book.add_worksheet(f'计算查询{query_page}');head(queries,query_headers);qr=1
             headers=['项目编号']+[label for _,_,label in cols]+[label+suffix for _,_,label in slots for suffix in ('','金额')]
             # Distinct semantic IDs may have the same label; maintain a unique
             # visible header without changing the supplied first occurrence.
@@ -322,14 +342,23 @@ def write_adaptive_workbook(path,basis,settlement,state,*,layout=None):
             for ri,key in enumerate(order,1):project_rows[key]=ri
             contribution_refs={}
             def render_queries(key,p,refs,pool):
-                nonlocal qr
+                nonlocal qr,queries
                 qs={}
                 for name,traces in p['traces'].items():
                     for t in traces:
-                        if t['kind']=='query_ref':t=pool[t['id']]
+                        query_sig=t.get('id') if t['kind']=='query_ref' else None
+                        if t['kind']=='query_ref':t=pool[query_sig]
                         if t['kind']=='cell':source_cell(t['source'],t['field'],t['value'],f'{key}/{name}')
                         if t['kind']!='query':continue
-                        q=t['query'];first=qr;distinct=set()
+                        q=t['query'];shared=bool(query_sig and _shareable_query_value(q.get('value')))
+                        if shared and query_sig in shared_query_refs:
+                            reserve_query_rows(1)
+                            queries.write_row(qr,0,[key,name,'共享真实查询 '+query_sig[:16]])
+                            formula(queries,qr,3,shared_query_refs[query_sig],t['result'])
+                            value(queries,qr,5,f'匹配同一批 {t["selected"]} 行；完整物理行证据见所引用查询')
+                            qs[fingerprint(q)]=_ref(queries.name,qr,3);qr+=1;continue
+                        reserve_query_rows(len(t['items'])+1)
+                        first=qr;distinct=set()
                         for item in t['items']:
                             queries.write_row(qr,0,[key,name,item['source']]);row_fields={}
                             for f,v in item['fields'].items():
@@ -349,7 +378,9 @@ def write_adaptive_workbook(path,basis,settlement,state,*,layout=None):
                             elif agg=='count_distinct':e=f'SUM({_range(queries.name,first,qr-1,4)})'
                             elif agg=='unique':e=_ref(queries.name,first,3)
                             else:e=f'{agg.upper() if agg!="avg" else "AVERAGE"}({span})'
-                        formula(queries,qr,3,e,result);qs[fingerprint(q)]=_ref(queries.name,qr,3);qr+=1
+                        formula(queries,qr,3,e,result);qs[fingerprint(q)]=_ref(queries.name,qr,3)
+                        if shared:shared_query_refs[query_sig]=qs[fingerprint(q)]
+                        qr+=1
                 return qs
             for key in order:
                 ri=project_rows[key];p=projects[key];value(work,ri,0,key)
@@ -405,6 +436,10 @@ def write_adaptive_workbook(path,basis,settlement,state,*,layout=None):
             total_ids={funding['labels']['alloc']:funding['alloc'],funding['labels']['total']:funding['total'],**{v:k for k,v in funding['destinations'].items()}}
             for label,amount in basis['totals'].items():
                 mid=total_ids[label];value(summary,row,0,label);span=_range(work.name,1,len(order),canonical[('ref',mid)]);formula(summary,row,1,f'ROUND(SUM({span}),{digits})',amount,moneyfmt);summary_rows[label]=row;row+=1
+            if funding['alloc']!=funding['payable']:
+                delta=sum((p['round_delta'] for p in projects.values()),D(0));value(summary,row,0,'项目舍入对账差额（分配−未舍入）')
+                a=_range(work.name,1,len(order),canonical[('ref',funding['alloc'])]);b=_range(work.name,1,len(order),canonical[('ref',funding['payable'])])
+                formula(summary,row,1,f'SUM({a})-SUM({b})',delta,moneyfmt);summary_checks[row]=delta;row+=1
             for item in layout.get('project_totals',[]):
                 mid=item['metric'];vals=[p['metrics'][mid] for p in projects.values()]
                 if not all(isinstance(x,D) for x in vals):raise ProgramError(f'项目汇总 {mid} 不是金额/数值',owner='export')

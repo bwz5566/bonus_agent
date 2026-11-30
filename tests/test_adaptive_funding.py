@@ -1,0 +1,66 @@
+from copy import deepcopy
+from decimal import Decimal as D
+
+import pytest
+from openpyxl import load_workbook
+from bonus_agent.adaptive_funding import recognize_residual_funding,build_residual_funding,replay_residual_funding
+from bonus_agent.recovery import fingerprint
+from bonus_core.engine.adaptive import CalculationProgram,Dataset,Inputs,Record,ProgramError
+
+
+def ref(mid):return {'ref':mid}
+def metric(label,expr,kind='number'):return {'label':label,'expr':expr,'type':kind,'rules':[],'owner':'project_policy'}
+def unique(field):return {'query':{'dataset':'$project','aggregate':'unique','match':{},'value':{'field':field},'empty':'error','nulls':'error','duplicates':'error'}}
+
+
+def source_rules():
+    def rule(quote,formula=None,kind='policy',**extra):return {'quote':quote,'formula':formula,'kind':kind,'phase':'hold_policy',**extra}
+    risk='奖金总额*(1-质检系数)+奖金总额*(1-滞留系数)'
+    return {'g':rule('奖金总金额 | 基数*费率','基数*费率','formula'),
+            'r':rule('每个项目都先算「质检+滞留暂扣」='+risk+'，欠付项目也一样要算。',risk,'formula'),
+            'n':rule('没有欠付的项目：正常分配=奖金总额-质检+滞留暂扣。','奖金总额-质检+滞留暂扣','formula',defined_formula_symbols={'质检+滞留暂扣':'r'}),
+            'd':rule('有欠付的项目：剩下的部分（奖金总额-质检+滞留暂扣）整笔记为「欠付暂扣」，正常分配为0。'),
+            'f':rule('项目存在未回款，冻结金额=项目奖金总金额；全部已回款，冻结金额=奖金总金额*(1-质检系数)+奖金总金额*(1-滞留系数)','奖金总金额*(1-质检系数)+奖金总金额*(1-滞留系数)','formula'),
+            'p':rule('本次可分配奖金 | 奖金总金额-冻结奖金','奖金总金额-冻结奖金','formula'),
+            'q':rule('每个项目正常可分配奖金先四舍五入到两位。项目舍入产生的资金对账差额单列。'),
+            's':rule('欠付清单内项目冻结，未列项目不冻结。'),
+            't':rule('汇总奖金金额'),
+            'b':rule('汇总核算里：欠付暂扣+质检+滞留暂扣+正常分配=奖金总额合计。',kind='validation')}
+
+
+def test_explicit_residual_funding_preserves_signed_total_and_two_destinations():
+    rules=source_rules();p=recognize_residual_funding(rules);assert p is not None
+    upstream={'metrics':{'amount':metric('实际基数',unique('amount')),'rate':metric('费率',.1),'qc':metric('质检系数',.9),'storage':metric('滞留系数',.8),'blocked':metric('欠付冻结标记',unique('blocked'),'bool')}}
+    binding={'gross_symbols':{'基数':ref('amount'),'费率':ref('rate')},'risk_symbols':{'奖金总额':ref(p['ids']['gross']),'质检系数':ref('qc'),'滞留系数':ref('storage')},'freeze_flag':'blocked'}
+    f=build_residual_funding(p,rules,upstream,binding);replay_residual_funding(p,rules,upstream,f)
+    data=Dataset({'id':{'kind':'id','nullable':False},'amount':{'kind':'money','nullable':False},'blocked':{'kind':'bool','nullable':False}},(Record({'id':'A','amount':D(100),'blocked':False},'one'),Record({'id':'B','amount':D(-100),'blocked':True},'two')))
+    engine=CalculationProgram(Inputs({'sales':data}),{'population':{'dataset':'sales','keys':['id'],'where':True,'rules':[]},'metrics':{**upstream['metrics'],**f['metrics']},'funding':f['funding']},'2027-01')
+    rows={r['key_values']['id']:r for r in engine.basis()['projects'].values()}
+    assert rows['A']['total']==D(10) and rows['A']['alloc']==D(7)
+    assert rows['B']['total']==D(-10) and rows['B']['alloc']==0
+    assert rows['B']['destinations']=={p['ids']['risk']:D(-3),p['ids']['debt']:D(-7)}
+    bad=deepcopy(f);bad['metrics'][p['ids']['debt']]['expr']['args'][1]=ref(p['ids']['gross'])
+    with pytest.raises(ProgramError,match='原文条件'):
+        replay_residual_funding(p,rules,upstream,bad)
+    rules['extra']={'quote':'另扣手续费','formula':None,'kind':'policy'}
+    assert recognize_residual_funding(rules) is None
+
+
+def test_shared_query_export_paginates_and_retains_every_project(tmp_path,monkeypatch):
+    import bonus_agent.adaptive_export as exp
+    monkeypatch.setattr(exp,'EXCEL_MAX_ROWS',8)
+    fields={k:{'kind':t,'nullable':False} for k,t in [('id','id'),('group','text'),('amount','money')]}
+    data=Dataset(fields,tuple(Record({'id':str(i),'group':'N','amount':D(i)},f'row{i}') for i in (1,2,3)))
+    ms={'amount':metric('金额',unique('amount')),'group_sum':metric('分组合计',{'query':{'dataset':'$population','aggregate':'sum','match':{'group':{'key':'group'}},'value':{'field':'amount'},'empty':'error','nulls':'error'}})}
+    funding={'total':'amount','payable':'amount','alloc':'amount','destinations':{},'labels':{'total':'奖金总额','alloc':'可分配金额'},'summary_digits':2,'rules':[]}
+    program=CalculationProgram(Inputs({'sales':data}),{'population':{'dataset':'sales','keys':['group','id'],'where':True,'rules':[]},'metrics':ms,'funding':funding},'2027-01')
+    b=program.basis();s={'adaptive_basis_contract':{'parts':{'project_policy':{'metrics':ms}}},'period':'2027-01','profile':'test','basis_digest':fingerprint(b),'identity':'test','receipts':{},'specs':{},'basis_revision':'','revision_id':''}
+    path=tmp_path/'test.xlsx';exp.write_adaptive_workbook(path,b,None,s)
+    book=load_workbook(path,read_only=True,data_only=True)
+    try:
+        pages=[n for n in book.sheetnames if n.startswith('计算查询')]
+        assert len(pages)>1
+        links=[row for n in pages for row in list(book[n].values)[1:] if isinstance(row[2],str) and row[2].startswith('共享真实查询')]
+        assert len(links)==2 and all(row[3]==6 for row in links)
+        assert len(list(book['提成奖核算底稿'].values))==4
+    finally:book.close()
