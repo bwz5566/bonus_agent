@@ -53,6 +53,7 @@ DATASET_HELP+='\n数据集只读真实物理字段或有明确来源的常量。
 DATASET_HELP+='\nrelationships匹配数量还支持optional_many：若原文允许参考表存在主明细没有的对象，参考表到主明细的关联可匹配0行或多行并记录实际数量，不是必存在外键。真实要求每条业务记录都匹配目标时仍用exactly_one/at_least_one。'
 DATASET_HELP+='\ngrain.kind、实际keys、duplicates均必须明确并经全表校验。grain.rules仅为已有真实条款的引用元数据，未有对应条款可省或为空；不能因此推断或降低粒度、重复检查，也不能用空引用满足已有制度覆盖。'
 DATASET_HELP+='\n主键唯一、空值、原始键匹配由真实grain/fields/relationships自动检查，不要在checks里重复写count/distinct/tuple/all/in_range/matched等伪SQL运算。确有单独字段范围规则时绑定原始字段minimum/maximum；否则保留已验证粒度及关联，不新增无意义检查。'
+DATASET_HELP+='\ntext/id字段读取原始字符串，也能保留数字和文字混合的实际状态值（例如原始0保留为"0"，不等于已付款或缺失）；列名不同或单元格内容类型混合不构成物理缺列。只有实际没有对应列才允许absent_fields，原材料明确提供的原始列不得因复核改名而丢失，可另绑定真实原始字段。'
 
 
 def _empty_fragment():return {'metrics':{},'parameters':{},'schedules':{},'checks':[],'formula_bindings':{}}

@@ -72,6 +72,71 @@ def _check_value(value,spec,location,owner):
             raise ProgramError(f'{location} 原值 {value!r} 不在授权值域 {spec["allowed"]}',owner=owner,kind='data',location=location,rules=spec.get('rules',[]))
 
 
+def _explicit_column_mentions(catalog,heading):
+    """Literal source evidence that names a physical column, not a guessed alias."""
+    label=normalized(heading);result=[]
+    if not label:return result
+    forms=(f'「{label}」',f'“{label}”',f'"{label}"',f'『{label}』',label+'列',label+'字段')
+    for sid,block in catalog.blocks.items():
+        for segment in re.split(r'[\n。；;]',block.get('active_text',block['text'])):
+            text=normalized(segment)
+            for form in forms:
+                at=text.find(form)
+                if at<0:continue
+                prefix=text[max(0,at-22):at];suffix=text[at+len(form):at+len(form)+12]
+                # Negative or excluded column references are not positive
+                # evidence for retaining a binding.
+                if re.search(r'未提供|没有|沒有|缺少|不存在|不使用|不用|无需读取|无须读取|忽略|不要使用|不得使用',prefix[-14:]):continue
+                if not (form.endswith(('列','字段')) or re.search(r'列|字段',suffix) or re.search(r'(?:文件|表|明细|資料|数据).{0,14}(?:有|为|為|包含|提供|读取|讀取)',prefix)):continue
+                result.append({'source_id':sid,'file':block['file'],'where':block['where'],'quote':segment.strip()[:350]})
+                break
+            if len(result)>=4:return result
+    return result
+
+
+def preserve_explicit_source_columns(catalog,before,after,*,owner):
+    """A reviewer cannot erase real, explicitly named input by declaring absence.
+
+    Semantic field names may be corrected. The actual named physical column
+    must remain bound (possibly under a different semantic field), unless
+    actual materials exclude it. This is checked only for a locally validated
+    original binding and a revision turning that binding into physical absence.
+    """
+    if not isinstance(before,dict) or not isinstance(after,dict):return
+    prior=before.get('datasets',{});current=after.get('datasets',{})
+    if not isinstance(prior,dict) or not isinstance(current,dict):return
+    def col(binding):return binding.get('column') if isinstance(binding,dict) else binding
+    for name,old_ds in prior.items():
+        new_ds=current.get(name)
+        if not isinstance(old_ds,dict) or not isinstance(new_ds,dict):continue
+        for old in old_ds.get('sources',[]):
+            if not isinstance(old,dict):continue
+            new_sources=[s for s in new_ds.get('sources',[]) if isinstance(s,dict) and (s.get('sheet'),s.get('header_row'))==(old.get('sheet'),old.get('header_row'))]
+            if len(new_sources)!=1:continue
+            new=new_sources[0];absent=new.get('absent_fields',{});new_cols=new.get('columns',{})
+            if not isinstance(absent,dict) or not isinstance(new_cols,dict):continue
+            retained={col(x) for x in new_cols.values() if isinstance(col(x),str)}
+            for field,binding in old.get('columns',{}).items():
+                physical=col(binding)
+                if field not in absent or not isinstance(physical,str) or physical in retained:continue
+                sheet=catalog.sheet(old);h=old['header_row'];index=column_index_from_string(physical)
+                heading=string(sheet.literal(h,index,display=True))
+                evidence=_explicit_column_mentions(catalog,heading)
+                if not evidence:continue
+                samples=[];seen=set()
+                for row in range(h+1,len(sheet.rows)+1):
+                    value=sheet.rows[row-1][index-1] if index<=len(sheet.rows[row-1]) else None
+                    if value is None or value=='':continue
+                    marker=(type(value).__name__,string(value))
+                    if marker in seen:continue
+                    seen.add(marker);samples.append({'row':row,'type':marker[0],'value':marker[1][:120]})
+                    if len(samples)>=4:break
+                proof=absent[field];rules=proof.get('rules',[]) if isinstance(proof,dict) else []
+                raise ProgramError(f'{name}/{sheet.id}：复核把实际存在的原始列「{heading}」({physical}{h})改成缺列；原材料明确引用该列，新候选又未保留其物理值。混合文字和数字可用text保留原值，真实空单元格仍为空；不要将整列原始证据当成不存在。若需更正语义字段，请保留该实际列或提供原件明确排除依据。',
+                                   owner=owner,kind='binding',dataset=name,location=f'{sheet.file}/{sheet.name}!{physical}{h}',rules=rules,
+                                   details={'field':field,'physical_header':heading,'source_evidence':evidence,'actual_values':samples,'rejected_absence':proof})
+
+
 def read_datasets(catalog: Catalog, specs: dict, *, period, owner='scope_mapping'):
     """Build datasets and an exhaustive physical-row coverage report."""
     if not isinstance(specs,dict):raise ProgramError('数据集合同须为对象',owner=owner)

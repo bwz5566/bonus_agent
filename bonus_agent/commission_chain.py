@@ -352,8 +352,10 @@ def archived_candidates(events,name):
 def apply_review_patches(candidate,patches,*,owner):
     """Apply only the reviewer's explicit JSON field changes, atomically.
 
-    Paths use actual object keys or zero-based list indices. No model code is
-    executed. The untouched candidate is preserved if any patch is invalid.
+    Paths use actual object keys or zero-based list indices. An explicit set
+    may create a missing nested dictionary below a known existing root; it
+    cannot infer an array, overwrite a scalar, or guess an unknown root.
+    No model code is executed. The untouched candidate is preserved if any patch is invalid.
     The caller revalidates the complete merged contract against real sources.
     """
     if not isinstance(candidate,dict) or not isinstance(patches,list) or not patches:
@@ -373,8 +375,12 @@ def apply_review_patches(candidate,patches,*,owner):
             if len(parents)==1:path=[parents[0],*path]
         cursor=result
         try:
-            for key in path[:-1]:
-                if isinstance(cursor,dict) and isinstance(key,str) and key in cursor:cursor=cursor[key]
+            for depth,key in enumerate(path[:-1]):
+                if isinstance(cursor,dict) and isinstance(key,str):
+                    if key in cursor:cursor=cursor[key]
+                    elif op=='set' and depth>0 and isinstance(path[depth+1],str):
+                        cursor[key]={};cursor=cursor[key]
+                    else:raise KeyError(key)
                 elif isinstance(cursor,list) and type(key) is int and key<len(cursor):cursor=cursor[key]
                 else:raise KeyError(key)
             key=path[-1]
@@ -868,7 +874,7 @@ def run_chain(llm,paths,out,*,scenario,period=None,answers=None,resume=True,max_
             if adaptive and node.startswith('adaptive/rules/'):
                 verdict+=' 本规则抽取节点的候选可能含程序依据原文派生的phase、formula、quote，不是输出协议错误；不得仅因已有这些派生字段改写有效候选。请严格遵守level、operation、kind的独立枚举，先解决具体反例。REVISE时核对全部本组原文后，replacement可只给出units中实际需修改的完整单元，程序保留其他单元、合并并重新校验全部。不要重抄已经正确的原文。'
             elif adaptive:
-                verdict='从原始证据独立核对候选，尤其真实列、期间、单位、端点、缺省、适用范围以及具体反例。正确只回复 {"status":"PASS","reason":"明确核对点"}。修订只回复 {"status":"REVISE","reason":"具体反例","patches":[{"op":"set","path":["实际对象键",0,"实际字段"],"value":修正值}]}；path为candidate中的真实键和从0开始的数组下标，set设置现有/新增字段，remove删除指定字段且不写value。补丁按顺序执行，保留其他全部已核对字段，完整合同由程序重新校验。不得重抄全部候选、改写无关数据集或虚构物理表ID。有真实业务疑问返回questions。'
+                verdict='从原始证据独立核对候选，尤其真实列、期间、单位、端点、缺省、适用范围以及具体反例。正确只回复 {"status":"PASS","reason":"明确核对点"}。修订只回复 {"status":"REVISE","reason":"具体反例","patches":[{"op":"set","path":["实际对象键",0,"实际字段"],"value":修正值}]}；path为candidate中的真实键和从0开始的数组下标，set设置现有/新增字段，并可在已存在对象内明确创建所需可选字典；remove删除真实存在的指定字段且不写value。补丁按顺序原子执行，保留其他全部已核对字段，完整合同由程序重新校验。不得重抄全部候选、改写无关数据集或虚构物理表ID。有真实业务疑问返回questions。'
             system='你是独立财务规则复核者。'+verdict+'\n以下是候选合同的验收标准（其输出格式不是本轮回复格式）：\n'+instructions+'\n【本轮唯一输出协议】'+verdict
             if adaptive:
                 system+='\n只审查candidate中的当前合同。candidate_validation表示当前合同的程序校验状态（PASS仅说明程序检查通过，不替代独立业务复核）；specific_counterexample若存在才是当前待处理证据。rejected_previous_review只记录此前被拒绝、未应用的另一版本，不能把该历史字段或公式当成现候选错误；先确认实际路径和当前值。若当前候选已正确，请明确PASS。'
@@ -1033,6 +1039,15 @@ def run_chain(llm,paths,out,*,scenario,period=None,answers=None,resume=True,max_
                 try:
                     recovered=reviewed_candidate(name,prior_draft,prior_review,data,owner=owner,adaptive=adaptive)
                     if prior_review.get('status') in ('PASS','REVISE') and isinstance(recovered,dict):
+                        if adaptive and source_binding_task(name) and prior_review.get('status')=='REVISE':
+                            # A previously rejected review cannot be recovered
+                            # by a compiler fix if it erases explicitly named
+                            # data from an otherwise valid original binding.
+                            try:validator(copy.deepcopy(prior_draft))
+                            except (ChainError,KeyError,TypeError,ValueError,IndexError):pass
+                            else:
+                                from bonus_agent.adaptive_sources import preserve_explicit_source_columns
+                                preserve_explicit_source_columns(catalog,prior_draft,recovered,owner=owner)
                         recovered.pop('questions',None);validator(recovered)
                         state['specs'][name]=jsonable(recovered)
                         state['receipts'][name]={'status':'PASS','inputs':inputs,'semantic_inputs':semantic_inputs,'output':fingerprint(recovered),'reviewer':checker.name,
@@ -1096,7 +1111,11 @@ def run_chain(llm,paths,out,*,scenario,period=None,answers=None,resume=True,max_
                 if review.get('status')=='REVISE':
                     if not adaptive and isinstance(review.get('replacement'),dict):rv.check_reviewed_rule_values(review['replacement'],name,current_rules)
                     draft=reviewed_candidate(name,draft,review,data,owner=owner,adaptive=adaptive)
-                    replacement_applied=True;validator(draft)
+                    replacement_applied=True
+                    if adaptive and reviewed_original is not None and source_binding_task(name):
+                        from bonus_agent.adaptive_sources import preserve_explicit_source_columns
+                        preserve_explicit_source_columns(catalog,reviewed_original,draft,owner=owner)
+                    validator(draft)
                 elif review.get('status')=='PASS' and not invalid:
                     validator(draft)
                 else:

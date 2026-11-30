@@ -132,6 +132,25 @@ def test_omitted_grain_citation_is_empty_metadata_not_a_business_default():
     with pytest.raises(ProgramError,match='粒度键.*重复'):read_datasets(c,ds,period='202701')
 
 
+def test_review_cannot_replace_explicitly_present_mixed_source_column_with_absence():
+    from bonus_agent.adaptive_sources import preserve_explicit_source_columns
+    c=Catalog([])
+    c.sheets['S1']=Sheet('S1','transactions.xlsx','Orders',[('编号','原始状态'),('A',0),('B','未结清')],{})
+    c._block('rules.md','第2行','本次交易表有「原始状态」列，原始数值与文字均保留。')
+    base={'datasets':{'transactions':{'fields':{'status':{'kind':'text','nullable':True}},
+        'sources':[{'sheet':'S1','header_row':1,'columns':{'status':'B'}}]}}}
+    revised=deepcopy(base)
+    src=revised['datasets']['transactions']['sources'][0];src['columns'].pop('status')
+    src['absent_fields']={'status':{'reason':'混合数字和文本，不作为状态列','rules':[]}}
+    with pytest.raises(ProgramError,match='实际存在的原始列'):
+        preserve_explicit_source_columns(c,base,revised,owner='scope_mapping')
+    # Correcting semantic names is permitted if the actual physical value is
+    # still retained, rather than disappearing into a fabricated null.
+    revised['datasets']['transactions']['fields']['raw_original']={'kind':'text','nullable':True}
+    src['columns']['raw_original']='B'
+    preserve_explicit_source_columns(c,base,revised,owner='scope_mapping')
+
+
 def test_literal_formula_rule_cannot_be_satisfied_by_a_citation_only():
     c,ds,params,plan,_=fixture()
     chunk={'R17':{'file':'policy.md','where':'第1行','text':'奖金总额=净销售额×提成率×回款及时率系数'}}
@@ -866,6 +885,21 @@ def test_native_interval_rate_rules_cannot_be_only_data_binding():
     u['T1R2']['title']='阶梯费率'
     ob,_=validate_clause_chunk(u,p);assert ob['T1R2:1']['phase']=='project_policy'
     assert ob['T1R2:1']['level']=='primary'
+
+
+def test_explicit_patch_can_create_optional_nested_dict_but_not_invent_array_or_root():
+    from bonus_agent.commission_chain import apply_review_patches
+    base={'datasets':{'orders':{'sources':[{'columns':{'status':'B','amount':'C'}}]}}}
+    path=['datasets','orders','sources',0]
+    patches=[{'op':'remove','path':path+['columns','status']},
+             {'op':'set','path':path+['absent_fields','status'],'value':{'reason':'真实证据','rules':[]}}]
+    result=apply_review_patches(base,patches,owner='scope_mapping')
+    assert result['datasets']['orders']['sources'][0]['absent_fields']['status']['reason']=='真实证据'
+    assert base['datasets']['orders']['sources'][0]['columns']['status']=='B'
+    with pytest.raises(ProgramError,match='无法定位'):
+        apply_review_patches(base,[{'op':'set','path':path+['new_list',2,'value'],'value':1}],owner='scope_mapping')
+    with pytest.raises(ProgramError,match='无法定位'):
+        apply_review_patches(base,[{'op':'set','path':['unknown_root','field'],'value':1}],owner='scope_mapping')
 
 
 def test_actual_person_grain_cannot_route_to_primary_formula():
