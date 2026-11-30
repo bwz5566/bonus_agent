@@ -1306,6 +1306,30 @@ def run_chain(llm,paths,out,*,scenario,period=None,answers=None,resume=True,max_
             original=exc.owner;target='scope_mapping' if exc.dataset in ('$project','$population') else 'reference_mapping'
             exc=ProgramError(str(exc),owner=target,kind='binding',dataset=exc.dataset,metric=exc.metric,rules=exc.rules,
                 details={k:v for k,v in exc.details.items() if k!='local_attempts_exhausted'}|{'required_by':original,'action':'补全确实存在的真实数据绑定；不改业务公式迁就缺字段'})
+        if adaptive and exc.kind=='coverage' and exc.owner in NODE_ORDER[:5] and exc.details.get('missing'):
+            # A valid downstream binding cannot satisfy an upstream rule
+            # erroneously owned by this stage. Reopen only those real source
+            # obligations, with a new independent responsibility review.
+            # The compiler will replay exact unaffected receipts; all
+            # affected input fingerprints and final approval are rechecked.
+            moved=compiler.repair_rule_ownership(exc)
+            if moved:
+                owners={p for x in moved.values() for p in (x['old_phase'],x['new_phase'])}|{exc.owner}
+                affected=set(owners)
+                while True:
+                    expanded=affected|{k for k,deps in graph.items() if affected.intersection(deps)}
+                    if expanded==affected:break
+                    affected=expanded
+                for k in affected:
+                    state.get('node_receipts',{}).pop(k,None)
+                    if k in ('basis_review','settlement_review'):state['receipts'].pop(k,None)
+                state['receipts'].pop(exc.owner,None);state.get('prior_accepted_specs',{}).pop(exc.owner,None)
+                state.get('feedback',{}).pop(exc.owner,None)
+                for key in ('approval','prior_approved_basis','basis_view','basis_digest','adaptive_basis_contract','adaptive_roster_contract','prior_settlement_review'):
+                    state.pop(key,None)
+                event(exc.owner+'/规则责任反馈',True,{'moved':moved,'affected':sorted(affected),
+                    'action':'已独立复核真实规则责任，所有原文义务保留；重建受影响节点，不通过遗漏规则降低校验'})
+                return
         if not adaptive or exc.owner not in (*NODE_ORDER[:5],'roster','export') or exc.details.get('local_attempts_exhausted'):
             raise exc
         owner=exc.owner;diagnostic=exc.diagnostic()

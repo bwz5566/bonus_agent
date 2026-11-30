@@ -307,6 +307,49 @@ def test_reference_rules_reuse_real_scope_contract_without_duplicate_datasets(tm
     assert D(state['basis_view']['pool'])==D('108.8')
 
 
+def test_missing_coverage_reassigns_actual_rule_and_recompiles_dependents_without_human(tmp_path):
+    """A misclassified real calculation rule cannot be repaired by inventing
+    another source binding. The formal runner must revisit only its owner."""
+    class WrongOwner(Contracts):
+        def __init__(self,move=True):super().__init__();self.bad_gross=False;self.move=move;self.route_calls=0
+        def handle_units(self,data):
+            v=super().handle_units(data)
+            for uid,unit in data['units'].items():
+                if unit['text'].startswith('净销售额等于'):
+                    v['units'][uid]['clauses'][0].update(phase='reference_mapping',level='primary',operation='binding')
+            return v
+        def reply(self,msg):
+            data=json.loads(msg[-1]['content']);node=data['current_node']
+            if node.startswith('adaptive/rule_ownership/'):
+                self.route_calls+=1
+                missing=data['input']['missing_rules']
+                assert set(missing)=={self.rid('sales')}
+                assert '净销售额' in missing[self.rid('sales')]['quote']
+                return {'assignments':{rid:{'level':'primary','operation':'calculation' if self.move else 'binding',
+                    'reason':'这是实际主对象的计算指标' if self.move else '仍认为是原始字段关联'} for rid in missing}}
+            return super().reply(msg)
+    paths=_write_sources(tmp_path/'materials');scenario=SimpleNamespace(execution=ADAPTIVE_MODE,files=[],rule_store=None)
+    c=WrongOwner();out=tmp_path/'case'
+    primary=FakeLLM(c.primary,name='fixture-flash');primary.checker_llm=FakeLLM(c.reviewer,name='fixture-pro')
+    ar=run_agent(primary,paths,out,scenario=scenario,period='2027-01',max_steps=250)
+    assert ar.status=='AWAITING_TOTAL_CONFIRMATION',ar.error
+    state=rv.state_of(cs.load_case(out))
+    assert c.route_calls==1
+    override=state['adaptive_rule_route_overrides'][c.rid('sales')]
+    assert override['new_phase']=='project_policy'
+    assert state['receipts'][override['task']]['status']=='PASS'
+    assert D(state['basis_view']['pool'])==D('108.8')
+    cs.confirm_totals(out,SCHEME,rv.receipt_token(state),'测试财务')
+    ar=run_agent(primary,paths,out,scenario=scenario,period='2027-01',max_steps=250)
+    assert ar.status=='OK',ar.error
+    assert c.route_calls==1  # no duplicate repair or hand-supplied financial data
+    c=WrongOwner(move=False);out=tmp_path/'unchanged-wrong-owner'
+    primary=FakeLLM(c.primary,name='fixture-flash');primary.checker_llm=FakeLLM(c.reviewer,name='fixture-pro')
+    failed=run_agent(primary,paths,out,scenario=scenario,period='2027-01',max_steps=250)
+    assert failed.status=='FAILED' and c.route_calls==1
+    assert not (out/'总额预核算.xlsx').exists()
+
+
 def test_bad_independent_replacement_rechecks_valid_candidate_without_restarting_flash(tmp_path):
     class ReviewFailsOnce(Contracts):
         def __init__(self):super().__init__();self.bad_gross=False;self.compiles=0;self.reviews=0

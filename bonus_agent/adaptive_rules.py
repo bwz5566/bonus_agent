@@ -226,6 +226,25 @@ def validate_source_inventory(catalog,proposal):
     return proposal
 
 
+def administrative_preamble(text):
+    """Recognize a document's authority/scope preamble, not a business rule.
+
+    Every constituent sentence must be demonstrably administrative. A
+    preamble containing an actual rate, formula, rounding operation or
+    other substantive obligation is deliberately not classified here.
+    """
+    clauses=[normalized(x) for x in re.split(r'[。；;\n]',str(text)) if normalized(x)]
+    if not clauses or not re.match(r'^(?:本|该|此)(?:文件|说明|文档|附件|记录).{0,45}(?:记录|汇总|整理|说明).{0,65}(?:确认|答复|决议|口径|规则)',clauses[0]):return False
+    allowed=[
+        r'^(?:本|该|此)(?:文件|说明|文档|附件|记录).{0,45}(?:记录|汇总|整理|说明).{0,65}(?:确认|答复|决议|口径|规则)$',
+        r'^适用(?:范围)?(?:于)?[:：]?(?:本批|本期|\d{4}[-年]\d{1,2}(?:月)?(?:[~～至到-]\d{4}[-年]\d{1,2}(?:月)?)?)$',
+        r'^.{0,45}(?:待确认事项|待澄清事项|口径冲突|规则冲突).{0,45}(?:以下|下列|本说明|本文件).{0,30}(?:为准|执行)$',
+        r'^(?:原|旧|此前|之前).{0,45}(?:说明|口径).{0,45}(?:确认|修订|扩展|替代).{0,35}(?:下列|以下|本批|本期|全期).{0,15}(?:口径|规则)$',
+        r'^(?:其他|其余|剩余).{0,24}规则.{0,16}(?:按|沿用).{0,12}(?:原材料|原制度|原规则)(?:处理|执行|核算)?$',
+    ]
+    return all(not re.search(r'[%％=＝]|四舍五入.{0,8}\d+位|计算公式|数值为',x) and any(re.fullmatch(p,x) for p in allowed) for x in clauses)
+
+
 def rule_units(catalog,inventory):
     """Enumerate actual rule units, including spreadsheet and parameter rows.
 
@@ -277,7 +296,10 @@ def rule_units(catalog,inventory):
             if removed:
                 unit['active_text']=active;unit.setdefault('superseded_by',[]).append(revision['id'])
                 unit['superseded_entirely']=not re.sub(r'[\s|。；;,，:：()（）]+','',active)
-    for uid,unit in units.items():catalog.blocks[uid]=unit
+    for uid,unit in units.items():
+        if not unit.get('authority') and administrative_preamble(unit.get('active_text',unit['text'])):
+            unit['administrative_preamble']=True
+        catalog.blocks[uid]=unit
     return units
 
 
@@ -491,9 +513,11 @@ def route_clause(clause,source,formula):
     # Binding an original parameter *to a computed metric* is not the same
     # obligation as binding physical ledger columns. Preserve explicit
     # computation/recipient semantics even if a model calls the action binding.
-    if authority_owner not in PHASES and phase=='reference_mapping' and operation in ('binding','parameter','validation'):
+    if authority_owner not in PHASES and phase=='reference_mapping' and operation in ('binding','parameter','validation','calculation','adjustment','funding'):
         physical=bool(explicit_binding_assertions(quote) or re.search(r'表头|列名|字段名|关联键|唯一键|物理列|原始列|第\d+列',quote))
-        allocation=bool(re.search(r'总包分成比例|角色(?:份额|比例|分配|分成)|人员分配比例|个人分配比例',quote))
+        composition=(re.search(r'人[员員]|[员員]工|角色|岗位|崗位|个人|個人',quote) and re.search(r'包括|构成|構成|占|分配|分成|份[额額]|比例',quote)
+                     and len(re.findall(r'\d+(?:\.\d+)?\s*[%％]',quote))>=2)
+        allocation=bool(composition or re.search(r'总包分成比例|角色(?:份额|比例|分配|分成)|人员分配比例|个人分配比例',quote))
         if allocation and not explicit_binding_assertions(quote) and (operation=='parameter' or not physical):
             phase='roster';level='person';operation='parameter'
         elif not physical:
@@ -520,6 +544,9 @@ def route_clause(clause,source,formula):
             raise ProgramError('制度区间及费率参数不能仅归source数据绑定层。请按真实表题、表头及适用对象选择level=primary或person，再以operation=parameter/adjustment等绑定实际运算，不得遗漏该档位。',owner='scope_mapping',kind='coverage',details={'actual_rate_row':source['text'],'table_header':source.get('table_header',[]),'table_title':source.get('title',''),'allowed_level':['primary','person']})
     if authority_owner not in PHASES and not native_owner and phase!='export' and _primary_money_flow(quote,lhs,level=level,kind=kind):
         phase='hold_policy';level='primary';operation='funding'
+    if authority_owner not in PHASES and level=='source' and phase in PHASES[:2] and operation not in ('population','binding','validation') and not explicit_binding_assertions(quote):
+        raise ProgramError('source层仅能声明主集合、物理绑定和真实数据校验；当前原文不是可证实的物理单位/布局定义，不应把计算、制度参数或资金归属留在参考源绑定。请按实际适用对象选择primary或person，不能仅通过引用条款假装完成运算。',
+                           owner='scope_mapping',kind='coverage',details={'quote':quote,'received_level':level,'received_operation':operation,'allowed_source_operations':['population','binding','validation']})
     # Use only explicit layer language in original evidence. Do not select a
     # grain from a generic word like “员工” in a foreign-key description.
     person_scope=r'按(?:员工|人员|个人)(?:唯一)?(?:编号|ID|身份)?(?:进行)?(?:汇总|合计|发放|分配)|(?:该员工|每名员工|每位员工|每个员工|每人|人员层|个人层|员工层)[^。；;]{0,80}(?:汇总|合计|应得|实发|预发|计奖|奖金|提成)|(?:人员|个人|员工)(?:表)?(?:计奖系数|应得提成|应得金额|实发|主表全员)|(?:零奖金|无订单|无项目)人员'
@@ -618,6 +645,9 @@ def _validate_unit(uid,source,selected):
         raise ProgramError(f'{uid} 缺来源性质说明',owner='scope_mapping',kind='coverage')
     if source.get('structural_header') and not source.get('authority'):
         selected['disposition']='context';selected['reason']='原生表结构标题；保留实际列名和单元格，不作为单独运算义务';selected['clauses']=[]
+        disposition='context';clauses=[]
+    if source.get('administrative_preamble') and not source.get('authority'):
+        selected['disposition']='context';selected['reason']='材料确认范围及版本优先级说明；真实核算条款仍逐项保留，不重复变成数据绑定或金额公式';selected['clauses']=[]
         disposition='context';clauses=[]
     if disposition=='context' and clauses or disposition!='context' and not clauses:
         raise ProgramError(f'{uid} 规则性质与条款清单矛盾',owner='scope_mapping',kind='coverage')

@@ -14,7 +14,7 @@ import re
 
 from openpyxl.utils import get_column_letter,column_index_from_string
 
-from bonus_agent.adaptive_rules import (PHASES,coverage,rule_units,source_index,unit_chunks,source_lines,merge_rule_review,
+from bonus_agent.adaptive_rules import (PHASES,LEVELS,OPERATIONS,coverage,rule_units,source_index,unit_chunks,source_lines,merge_rule_review,
     validate_clause_chunk,validate_source_inventory,validate_numeric_literals,verify_parameter_usage,normalized,primary_population_invariants,parse_literal_formula)
 from bonus_agent.adaptive_sources import compile_inputs,read_datasets,read_parameters,read_schedules
 from bonus_agent.adaptive_funding import recognize_residual_funding,build_residual_funding,replay_residual_funding
@@ -1370,6 +1370,119 @@ class AdaptiveCompiler:
     def ask(self,name,owner,data,prompt,validate,**options):
         return self.request(name,data,prompt,validate,owner=owner,**options)
 
+    @staticmethod
+    def _ownership_clause_identity(clause):
+        # An ownership correction is not permission to change the actual
+        # wording, quantity, formula, or business meaning of a source rule.
+        return fingerprint({k:clause.get(k) for k in ('quote','meaning','kind','formula')})
+
+    def _apply_rule_ownership_overrides(self,units,proposals,answer_key):
+        result=deepcopy(proposals)
+        for rid,record in self.state.get('adaptive_rule_route_overrides',{}).items():
+            uid,_,ordinal=rid.rpartition(':')
+            unit=units.get(uid);selected=result.get(uid)
+            if not unit or unit.get('authority') or not selected or not ordinal.isdigit():continue
+            if record.get('identity')!=self.state.get('identity') or record.get('answer_key')!=answer_key or record.get('source_digest')!=fingerprint(unit):continue
+            task=record.get('task');receipt=self.state.get('receipts',{}).get(task,{})
+            actual=self.state.get('specs',{}).get(task,{})
+            assignment=actual.get('assignments',{}).get(rid) if isinstance(actual,dict) else None
+            if receipt.get('status')!='PASS' or receipt.get('reviewer') in (None,'程序') or receipt.get('output')!=fingerprint(actual) or assignment!=record.get('assignment'):continue
+            index=int(ordinal)-1
+            clauses=selected.get('clauses',[])
+            if not 0<=index<len(clauses) or self._ownership_clause_identity(clauses[index])!=record.get('clause_digest'):continue
+            clauses[index].update(level=assignment['level'],operation=assignment['operation'])
+            clauses[index].pop('phase',None)
+        return result
+
+    def repair_rule_ownership(self,exc):
+        """A missing execution link can reveal an upstream ownership error.
+
+        The normal node repair cannot fix a calculation assigned to physical
+        binding. Revisit only the actual missing rules, obtain independent
+        source-backed routing decisions, and preserve every original clause.
+        This is an automatic case-local technical repair, not a financial
+        revision, inferred formula, bypass of coverage, or human approval.
+        """
+        context=getattr(self,'_rule_ownership_context',None)
+        if exc.kind!='coverage' or exc.owner not in BASIS_PHASES or context is None:return {}
+        missing=exc.details.get('missing')
+        if not isinstance(missing,list) or not missing:return {}
+        units,proposals,obligations,answer_key=context
+        targets={rid:obligations[rid] for rid in missing if rid in obligations and obligations[rid]['phase']==exc.owner
+                 and not units[obligations[rid]['unit']].get('authority')}
+        if not targets:return {}
+        history=self.state.setdefault('adaptive_rule_route_attempts',[])
+        signature=fingerprint({'phase':exc.owner,'rules':targets,'sources':{r:fingerprint(units[x['unit']]) for r,x in targets.items()},'answers':answer_key})
+        previous=next((x for x in history if x['signature']==signature),None)
+        if previous and previous.get('status')!='REVIEWING':return {}
+        # A clause may be independently re-routed at most twice; never chase
+        # the same obligation around stages to make a coverage error vanish.
+        if any(sum(rid in x.get('moved',{}) for x in history)>=2 for rid in targets):return {}
+        task='adaptive/rule_ownership/'+signature[:16]
+        attempt=previous or {'signature':signature,'task':task,'failed_phase':exc.owner,'missing':list(targets),'status':'REVIEWING'}
+        if not previous:history.append(attempt)
+        def explicitly_physical(r):
+            q=r['quote']
+            return bool(r.get('binding_assertions') or r['operation'] in ('binding','validation') and
+                        (re.search(r'表头|列名|字段名|外键|主键|关联键|唯一键|物理列|原始列|第\d+列',q) or
+                         re.search(r'匹配|关联',q) and re.search(r'按.{0,40}(?:键|编码|编号|字段|列)',q)))
+        def reassign(v):
+            contract(v,required=('assignments',),label='缺失规则实际责任复核',owner='scope_mapping')
+            if not isinstance(v['assignments'],dict) or set(v['assignments'])!=set(targets):
+                raise ProgramError('规则责任复核必须逐一覆盖本次真实缺失条款ID，不得新增或删除',owner='scope_mapping',kind='coverage',details={'expected':list(targets)})
+            revised=deepcopy(proposals)
+            for rid,a in v['assignments'].items():
+                contract(a,required=('level','operation','reason'),label=f'{rid} 责任归属',owner='scope_mapping')
+                if a['level'] not in LEVELS or a['operation'] not in OPERATIONS or not isinstance(a['reason'],str) or not a['reason'].strip():
+                    raise ProgramError(f'{rid} 责任归属枚举/依据无效',owner='scope_mapping',kind='contract')
+                rule=targets[rid];uid=rule['unit'];index=int(rid.rsplit(':',1)[1])-1
+                clause=revised[uid]['clauses'][index]
+                clause.update(level=a['level'],operation=a['operation']);clause.pop('phase',None)
+            canonical,new_rules,_=canonicalize_reviewed_rule_proposals(self.catalog,units,revised)
+            if set(new_rules)!=set(obligations):raise ProgramError('责任修订必须保留全部原始业务义务，不允许把未执行规则变成背景',owner='scope_mapping',kind='coverage')
+            moved={}
+            for rid,before in obligations.items():
+                after=new_rules[rid]
+                if self._ownership_clause_identity(before)!=self._ownership_clause_identity(after):
+                    raise ProgramError(f'{rid} 责任修订改变了真实原文或计算口径',owner='scope_mapping',kind='coverage')
+                if before['phase']==after['phase']:continue
+                if rid not in targets:raise ProgramError(f'{rid} 不属于当前缺失规则，不能一并改写',owner='scope_mapping',kind='coverage')
+                if explicitly_physical(before) and after['phase'] not in PHASES[:2]:
+                    raise ProgramError(f'{rid} 实际物理字段/外键义务不能通过移到金额阶段来规避',owner='scope_mapping',kind='coverage',rules=[rid])
+                quote=before['quote']
+                if after['phase']=='export' and before['kind']!='output' and (before.get('formula') or not re.search(r'输出|报表|展示|列示',quote)):
+                    raise ProgramError(f'{rid} 实际计算/绑定不能改成仅报表展示',owner='scope_mapping',kind='coverage',rules=[rid])
+                if after['phase']=='roster' and before['level']!='person' and not re.search(r'人[员員]|[员員]工|个人|個人|角色|份[额額]|人名|名单|岗位|负责人|收款人',quote):
+                    raise ProgramError(f'{rid} 缺少实际人员归属依据，不能跨越总额确认边界',owner='scope_mapping',kind='coverage',rules=[rid])
+                moved[rid]={'old_phase':before['phase'],'new_phase':after['phase']}
+            return canonical,new_rules,moved
+        data={'failed_phase':exc.owner,'concrete_failure':exc.diagnostic(),
+              'missing_rules':{rid:{**r,'actual_source_unit':units[r['unit']]} for rid,r in targets.items()},
+              'phase_boundaries':{'source':'主集合、真实列/期间/数据完整性、物理关联','primary':'主对象计算基数、费率、指标、系数、资金去向',
+                                  'person':'人员/角色实际归属、个体金额与人员汇总','report':'仅显示输出'}}
+        try:
+            response=self.ask(task,'scope_mapping',data,
+                '当前节点已有资料但缺失下列真实条款的执行覆盖。只独立确认每条原文究竟属于哪个真实层级和动作；如果实际仍是当前节点义务，应保留原归属，不得为了通过而迁移。不能改原文、公式、业务含义、费率、分配对象，不能删条款或标背景。'
+                '每条实际ID返回 assignments:{ID:{"level":"source/primary/person/report","operation":"population/binding/calculation/adjustment/funding/assignment/validation/parameter/report","reason":"按原文实际核对的责任依据"}}。程序决定阶段、核验所有原文并重新编译。仅财务实际疑义返回questions。',
+                lambda v:reassign(v))
+        except ProgramError:
+            attempt['status']='FAILED'
+            raise
+        _,new_rules,moved=reassign(response)
+        if not moved:
+            attempt['status']='NO_CHANGE'
+            self.event(task+'/outcome',False,{'identified':'独立责任审查没有改变真实责任阶段','missing':list(targets),'impact':'不能通过迁移条款规避当前覆盖错误'})
+            return {}
+        stores=self.state.setdefault('adaptive_rule_route_overrides',{})
+        for rid,move in moved.items():
+            rule=targets[rid];uid=rule['unit'];index=int(rid.rsplit(':',1)[1])-1
+            stores[rid]={**move,'task':task,'assignment':deepcopy(response['assignments'][rid]),'identity':self.state.get('identity'),
+                         'answer_key':answer_key,'source_digest':fingerprint(units[uid]),
+                         'clause_digest':self._ownership_clause_identity(proposals[uid]['clauses'][index])}
+        attempt['status']='MOVED';attempt['moved']=deepcopy(moved)
+        self.event(task+'/outcome',True,{'moved':moved,'reason':'保留全部实际原文及规则值，只修复真实责任阶段；将重新编译并检查每条规则覆盖'})
+        return moved
+
     def _compile_native_schedules(self,phase,phase_rules,units):
         fragment=_empty_fragment();covered=set()
         if phase not in ('project_policy','coefficient_policy'):return fragment,covered
@@ -1474,6 +1587,8 @@ class AdaptiveCompiler:
                 proposals[uid]={'disposition':'context','reason':'已由真实财务规则版本替代：'+','.join(unit['superseded_by']),'clauses':[]}
             elif unit.get('structural_header'):
                 proposals[uid]={'disposition':'context','reason':'原生表结构标题；保留实际列名和单元格，不作为单独运算义务','clauses':[]}
+            elif unit.get('administrative_preamble'):
+                proposals[uid]={'disposition':'context','reason':'材料确认范围及版本优先级说明；真实核算条款仍逐项保留，不重复变成数据绑定或金额公式','clauses':[]}
             elif uid in proofs and proofs[uid].get('digest')==fingerprint(unit) and proofs[uid].get('answer_key')==answer_key and proofs[uid].get('receipt',{}).get('status')=='PASS' and (candidate:=self.state['specs'].get(proofs[uid].get('task'),{})) and fingerprint(candidate)==proofs[uid]['receipt'].get('output') and candidate.get('units',{}).get(uid)==proofs[uid]['proposal']:
                 proposals[uid]=deepcopy(proofs[uid]['proposal'])
             else:pending[uid]=unit
@@ -1535,7 +1650,9 @@ class AdaptiveCompiler:
             for uid,unit in chunk.items():proofs[uid]={'digest':fingerprint(unit),'answer_key':answer_key,'task':task,'proposal':deepcopy(reply['units'][uid]),'receipt':deepcopy(self.state['receipts'][task])}
         # Save the program's canonical responsibility mapping separately
         # from the independently reviewed original proposals/proof digests.
+        proposals=self._apply_rule_ownership_overrides(units,proposals,answer_key)
         proposals,rules,decisions=canonicalize_reviewed_rule_proposals(cat,units,proposals)
+        self._rule_ownership_context=(units,deepcopy(proposals),deepcopy(rules),answer_key)
         self.state['adaptive_rule_decisions']={k:{'disposition':v['disposition'],'reason':v['reason'],'file':v['source']['file'],'where':v['source']['where']} for k,v in decisions.items()}
         profiles=_binding_context(cat,inventory,'basis');parts={}
         scope_rules=_clauses_for(rules,'scope_mapping')

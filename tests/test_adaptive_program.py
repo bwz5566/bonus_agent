@@ -455,6 +455,31 @@ def test_calculated_classification_and_fixed_coefficient_are_not_reference_bindi
         assert ob['R1:1']['phase']==phase
 
 
+def test_source_level_cannot_own_actual_calculation_or_recipient_percentages():
+    examples=[
+        ('所有奖励点数以各合同当月销售额为依据。','calculation','project_policy'),
+        ('技术团队人员包括设计(30%)、支持(70%)。','parameter','roster'),
+    ]
+    for text,operation,phase in examples:
+        u={'R1':{'file':'policy','where':'1','text':text}}
+        c={'quote':text,'meaning':'实际条例','kind':'policy','level':'source','operation':operation}
+        ob,_=validate_clause_chunk(u,{'units':{'R1':{'disposition':'operative','reason':'实际规则','clauses':[c]}}})
+        assert ob['R1:1']['phase']==phase
+
+
+def test_authority_document_preamble_is_context_but_actual_formula_never_is():
+    c=Catalog([])
+    c._block('confirmations.md','第1行','本文件记录本批已取得的真实财务确认。适用于2027-01~2027-03。材料说明中的待确认事项，以下列已经确认的内容为准；原仅适用1月的舍入说明，现已由财务确认扩展为下列全期口径。其他制度规则继续按原材料处理。')
+    c._block('confirmations.md','第2行','正常可分配=奖金总额-履约暂扣')
+    u=rule_units(c,{'sheets':{},'unreadable':{}})
+    assert u['R1']['administrative_preamble'] is True
+    assert not u['R2'].get('administrative_preamble')
+    p={'units':{'R1':{'disposition':'operative','reason':'错误转成执行义务','clauses':[{'quote':u['R1']['text'],'meaning':'资料元数据','kind':'policy','level':'source','operation':'parameter'}]},
+                'R2':{'disposition':'operative','reason':'实际金额公式','clauses':[{'quote':u['R2']['text'],'meaning':'实际公式','kind':'formula','level':'primary','operation':'funding'}]}}}
+    ob,dec=validate_clause_chunk(u,p)
+    assert set(ob)=={'R2:1'} and dec['R1']['disposition']=='context'
+
+
 def test_money_flow_obligations_cannot_precede_coefficients_or_person_allocation():
     for text,level,operation,phase in [
         ('奖金总额 | 合同净收入×合同费率×质量系数','primary','calculation','hold_policy'),
