@@ -62,6 +62,32 @@ DATASET_HELP+='\ntext/id字段读取原始字符串，也能保留数字和文�
 def _empty_fragment():return {'metrics':{},'parameters':{},'schedules':{},'checks':[],'formula_bindings':{}}
 
 
+def reviewed_rule_batches(units,compile_chunk,event):
+    """Bounded actual-source subdivision after rule response failures.
+
+    Smaller source groups are a new route, not another identical full
+    prompt. No previously accepted unit is recompiled, no malformed
+    candidate is accepted, and a single irreducible unit still surfaces
+    its real error. Transport uncertainty/budget/business questions are
+    not treated as permission to issue more requests.
+    """
+    from bonus_agent.llm import LLMError
+    pending=list(unit_chunks(units))
+    while pending:
+        chunk=pending.pop(0)
+        try:result=compile_chunk(chunk)
+        except (LLMError,ProgramError) as exc:
+            protocol=(isinstance(exc,LLMError) and bool(re.search(r'finish_reason=length|JSON.*(?:不完整|解析|截断)|没有 JSON 对象',str(exc),re.I)) or
+                isinstance(exc,ProgramError) and exc.owner=='scope_mapping' and exc.kind in ('contract','coverage') and bool(exc.details.get('local_attempts_exhausted')))
+            if not protocol or len(chunk)<=1:raise
+            members=list(chunk.items());mid=len(members)//2
+            left,right=dict(members[:mid]),dict(members[mid:])
+            event('adaptive/rules/source_batch_split',True,{'actual_units':list(chunk),'new_batches':[list(left),list(right)],
+                'identified':str(exc),'reason':'原文小组协议/合同无法完整返回，按真实原文单元拆小；每个子组重新独立复核，不接受截断响应'})
+            pending[:0]=[left,right];continue
+        yield chunk,result
+
+
 def native_interval_layouts(catalog):
     """Discover unambiguous native interval axes; retain actual coordinates.
 
@@ -2466,7 +2492,7 @@ class AdaptiveCompiler:
                     proposals[uid]=actual['units'][uid];proofs[uid]={'digest':fingerprint(pending.pop(uid)),'answer_key':answer_key,'task':task,'proposal':deepcopy(proposals[uid]),'receipt':proof}
             if recovered:= [k for k in proposals if k in proofs and proofs[k].get('receipt',{}).get('recovered')]:
                 self.event('adaptive/rules/历史原文逐条重验',True,{'reused_units':recovered,'note':'仅复用同源真实独立复核响应中现程序能完整验证的条款；错误层级或引用重新编制'})
-        for chunk in unit_chunks(pending):
+        def compile_rule_chunk(chunk):
             task='adaptive/rules/'+fingerprint(chunk)[:16]
             visible={uid:{**unit,**({'source_lines':source_lines(unit)} if len(source_lines(unit))>1 else {})} for uid,unit in chunk.items()}
             reply=self.ask(task,'scope_mapping',{'period':period,'units':visible},
@@ -2477,7 +2503,10 @@ class AdaptiveCompiler:
                 '动作按原文选择：population主集合、binding字段关联、calculation普通计算、adjustment系数、funding资金归属/总额、assignment人员归属、validation实际检查、parameter制度参数、report实际输出。程序根据level和operation负责内部路由。'
                 '标题、纯说明等context必须明示原因；带有效规则、费率或分支不能以context跳过。若来源有active_text仅它仍有效。一个条款只对应一个真实算式；程序直接读取原文算式，不要自行把自然语言改写成原文不存在的公式。跨项目与人员层的段落拆成各自实际原文条款。每个原文单元恰一项。输出{"units":{...}}。',
                 lambda v,ch=chunk:validate_clause_chunk(ch,v))
-            validate_clause_chunk(chunk,reply);proposals.update(reply['units'])
+            validate_clause_chunk(chunk,reply)
+            return task,reply
+        for chunk,(task,reply) in reviewed_rule_batches(pending,compile_rule_chunk,self.event):
+            proposals.update(reply['units'])
             for uid,unit in chunk.items():proofs[uid]={'digest':fingerprint(unit),'answer_key':answer_key,'task':task,'proposal':deepcopy(reply['units'][uid]),'receipt':deepcopy(self.state['receipts'][task])}
         # Save the program's canonical responsibility mapping separately
         # from the independently reviewed original proposals/proof digests.

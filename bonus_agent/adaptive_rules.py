@@ -691,6 +691,16 @@ def _validate_unit(uid,source,selected):
     assertions=[] if source.get('superseded_entirely') else explicit_binding_assertions(source.get('active_text',source['text']))
     covered_assertions=set()
     for i,c in enumerate(clauses,1):
+        # The prompt's source_lines evidence map is sometimes echoed as the
+        # plural name for an actual row citation. Accept only the equivalent
+        # integer/continuous-integer-list representation; the exact original
+        # source and quote are still verified below without fuzzy matching.
+        if isinstance(c,dict) and 'source_lines' in c:
+            supplied=c.pop('source_lines')
+            canonical=c.get('source_line')
+            if canonical is not None and (canonical if isinstance(canonical,list) else [canonical])!=(supplied if isinstance(supplied,list) else [supplied]):
+                raise ProgramError(f'{uid} source_line/source_lines同时给出不同实际行号',owner='scope_mapping',kind='coverage')
+            if canonical is None:c['source_line']=supplied
         contract(c,required=('meaning','kind'),optional=('quote','source_line','phase','formula','level','operation'),label=f'{uid} 条款',owner='scope_mapping')
         if c['kind'] not in KINDS:raise ProgramError(f'{uid} 条款kind={c["kind"]!r} 无效，只能 {sorted(KINDS)}；制度参数的kind为table或实际policy，parameter只属于operation',owner='scope_mapping',kind='contract',details={'received_kind':c['kind'],'allowed_kind':sorted(KINDS)})
         if not c['meaning']:raise ProgramError(f'{uid} 条款缺少实际业务含义',owner='scope_mapping',kind='coverage')

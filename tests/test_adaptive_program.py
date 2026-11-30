@@ -546,6 +546,38 @@ def test_source_line_recovers_verbatim_mixed_script_without_fuzzy_inference():
     with pytest.raises(ProgramError,match='kind=.*parameter'):validate_clause_chunk(u,proposal)
 
 
+def test_source_lines_alias_uses_only_actual_continuous_lines_and_rejects_conflict():
+    text='说明\n如負責人直接负责的客户，分配40%。\n其他条件使用60%。'
+    units={'U1':{'file':'rules.pptx','where':'1','text':text}}
+    clause={'source_lines':[2],'meaning':'人员归属','level':'person','operation':'assignment','kind':'policy'}
+    q={'units':{'U1':{'disposition':'operative','reason':'真实制度','clauses':[clause]}}}
+    ob,_=validate_clause_chunk(units,q)
+    assert ob['U1:1']['quote']==text.splitlines()[1] and clause['source_line']==[2] and 'source_lines' not in clause
+    conflict=deepcopy(q);conflict['units']['U1']['clauses'][0]['source_lines']=[3]
+    with pytest.raises(ProgramError,match='不同实际行号'):validate_clause_chunk(units,conflict)
+    wrong=deepcopy(q);wrong['units']['U1']['clauses'][0].pop('source_line');wrong['units']['U1']['clauses'][0]['source_lines']=[1,3]
+    with pytest.raises(ProgramError,match='有效行号'):validate_clause_chunk(units,wrong)
+
+
+def test_failed_rule_response_splits_actual_source_batches_without_repeating_accepted_units():
+    from bonus_agent.adaptive_compiler import reviewed_rule_batches
+    from bonus_agent.llm import LLMError
+    units={f'U{i}':{'file':'policy.md','where':str(i),'text':f'标题 {i}'} for i in range(8)}
+    accepted=[];calls=[];events=[]
+    def batch(chunk):
+        calls.append(list(chunk))
+        if len(chunk)>2:raise LLMError('模型输出的 JSON 不完整或解析失败（位置 1844）')
+        proposal={'units':{k:{'disposition':'context','reason':'实际标题','clauses':[]} for k in chunk}}
+        validate_clause_chunk(chunk,proposal);accepted.extend(chunk);return proposal
+    result=list(reviewed_rule_batches(units,batch,lambda *a:events.append(a)))
+    assert accepted==list(units) and len(set(accepted))==8
+    assert len(result)==4 and len(events)==3 and len(calls)==7
+    assert all(e[0]=='adaptive/rules/source_batch_split' for e in events)
+    def material(chunk):raise ProgramError('真实材料缺失',owner='scope_mapping',kind='material')
+    with pytest.raises(ProgramError,match='材料缺失'):list(reviewed_rule_batches(units,material,lambda *a:pytest.fail('material must not split')))
+    with pytest.raises(LLMError):list(reviewed_rule_batches({'U0':units['U0']},lambda ch:(_ for _ in ()).throw(LLMError('finish_reason=length')),lambda *a:pytest.fail('single unit must not loop')))
+
+
 def test_merged_sources_explicitly_preserve_physically_missing_nullable_fields():
     cat=Catalog([])
     cat.sheets={'S1':Sheet('S1','early.xlsx','data',[('单号','金额'),('001',100)]),
