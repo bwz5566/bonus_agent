@@ -99,6 +99,20 @@ def _settlement_counterexample_issue(data,review):
     return ''
 
 
+def _basis_counterexample_issue(data,review):
+    """A final basis rejection must cite a real current source and value."""
+    c=review.get('counterexample');required=('rule_id','quote','object','target','actual','expected')
+    if not isinstance(c,dict) or any(k not in c or c[k] is None or c[k]=='' for k in required):
+        return '总额复核反例缺实际条款、连续原文、对象/合同、指标和实际/正确值；请重新核对真实证据，或明确PASS。'
+    from bonus_agent.adaptive_rules import normalized
+    rule=data.get('rule_coverage',{}).get(c['rule_id']) if isinstance(c['rule_id'],str) else None
+    if not rule or not isinstance(c['quote'],str) or not c['quote'].strip() or normalized(c['quote']) not in normalized(rule.get('quote','')):
+        return '总额复核引用的条款或连续原文不属于当前实际合同。不能以无来源意见撤销已执行金额。'
+    if fingerprint(c['actual'])==fingerprint(c['expected']):
+        return '实际值与正确值相同；不是可定位的实际反例。'
+    return ''
+
+
 def jsonable(x):
     return json.loads(json.dumps(x,ensure_ascii=False,default=str))
 
@@ -1321,9 +1335,9 @@ def run_chain(llm,paths,out,*,scenario,period=None,answers=None,resume=True,max_
         for attempt in range(2):
             r=ask(checker,name,data,instructions,review=True,think=((bool(dispute) or bool(feedback)) and not protocol_retry) if adaptive else (name=='basis_review' or bool(dispute) or bool(feedback)),feedback=feedback)
             if unresolved_questions(r):question(name,unresolved_questions(r)[0])
-            if adaptive and name=='settlement_review' and r.get('status')=='REVISE' and (issue:=_settlement_counterexample_issue(data,r)):
-                feedback=issue+' 已提供实际 review_scope、identity_source_rules 和 identity_checks；只核对真实对象及其原文，不因抽样或允许的同名而重做名单。'
-                event(name+'/复核反例证据',False,{'identified':r.get('reason',''),'missing':issue,'impact':'未撤销已通过的人员合同；只重新核实本次复核意见'})
+            if adaptive and name in ('basis_review','settlement_review') and r.get('status')=='REVISE' and (issue:=(_basis_counterexample_issue(data,r) if name=='basis_review' else _settlement_counterexample_issue(data,r))):
+                feedback=issue+(' 已提供真实资金图、rule_coverage、全对象校验与代表项目；核对实际证据而非假定遗漏。' if name=='basis_review' else ' 已提供实际 review_scope、identity_source_rules 和 identity_checks；只核对真实对象及其原文，不因抽样或允许的同名而重做名单。')
+                event(name+'/复核反例证据',False,{'identified':r.get('reason',''),'missing':issue,'impact':'未撤销已通过的责任合同；只重新核实本次复核意见'})
                 protocol_retry=True
                 if attempt:raise ChainError(feedback)
                 continue

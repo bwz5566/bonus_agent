@@ -488,6 +488,36 @@ def test_final_review_sees_full_small_population_and_real_identity_rule():
     assert _settlement_counterexample_issue(payload,bad)
 
 
+def test_large_final_basis_review_keeps_actual_totals_sources_and_bounded_examples():
+    from bonus_agent.adaptive_compiler import AdaptiveCompiler
+    from bonus_agent.commission_chain import _basis_counterexample_issue
+    from bonus_agent.context import estimate_tokens
+    rule={'quote':'每个订单原值按制度计算，允许负值。','source':{'file':'rules.md','where':'1'},'phase':'hold_policy'}
+    metrics={'amount':{'label':'实际金额','expr':100,'type':'number','rules':['R']}}
+    projects={str(i):{'key':str(i),'key_values':{'id':str(i)},'metrics':{'amount':D(i-10)},'total':D(i-10),
+        'payable':D(i-10),'alloc':D(i-10),'destinations':{},'round_delta':D(0),'sources':['raw.xlsx!'+str(i)]} for i in range(500)}
+    basis={'funding':{'total':'amount','payable':'amount','alloc':'amount','destinations':{}},'projects':projects,
+        'totals':{'实际金额':sum(x['total'] for x in projects.values())},
+        'sums':{'alloc':sum(x['alloc'] for x in projects.values())},
+        'checks':{'projects':500,'funding_checks':500,'arithmetic_checks':500,'excluded':['raw.xlsx!'+str(i) for i in range(10000)]},
+        'rule_coverage':{'R':{'clause':rule,'components':[{'phase':'hold_policy','path':['metrics',str(i)]} for i in range(1000)]}},
+        'data_bindings':{'orders':{'included':500,'grain':{'kind':'detail'}}},
+        'indicator_confidence':{'amount':{'min_score':70,'risk_projects':1,'examples':[{'project':'12','score':70,'reasons':['实际空值证据']}]}}}
+    state={'adaptive_basis_contract':{'parts':{'hold_policy':{'metrics':metrics}},'clause_proposals':{}}}
+    payload,prompt=AdaptiveCompiler(None,'2027-01',None,None,state).basis_review(basis)
+    assert len(payload['project_examples'])<=8 and not payload['review_scope']['full_project_population_in_payload']
+    assert {'0','499','12'}<={p['key'] for p in payload['project_examples']}
+    assert payload['totals']==basis['totals'] and payload['checks']['excluded']['count']==10000
+    assert payload['rule_coverage']['R']['component_count']==1000 and len(payload['rule_coverage']['R'].get('components',[]))<=2
+    assert payload['rule_coverage']['R']['quote']==rule['quote']
+    assert all(p['metric_values']==[projects[p['key']]['metrics'][payload['metric_directory'][mid]] for mid in payload['example_metric_ids']] for p in payload['project_examples'])
+    assert estimate_tokens(payload)<15000 and len(basis['checks']['excluded'])==10000
+    assert _basis_counterexample_issue(payload,{'status':'REVISE','reason':'通常不允许负数'})
+    valid={'counterexample':{'rule_id':'R','quote':rule['quote'],'object':'0','target':'amount','actual':-10,'expected':-9}}
+    assert not _basis_counterexample_issue(payload,valid)
+    assert _basis_counterexample_issue(payload,{'counterexample':{**valid['counterexample'],'quote':'原文不存在'}})
+
+
 def test_explicit_global_layout_and_unit_are_not_optional_context():
     raw='各数据表第 3 行为表头，第 4 行起为数据；金额单位统一为万元。'
     units={'R1':{'file':'new-layout.md','where':'第2行','text':raw}}

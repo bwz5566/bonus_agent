@@ -559,6 +559,46 @@ def _schema_summary(data,*,physical=False):
 def _metric_summary(metrics):return {k:{'label':v['label'],'type':v.get('type'),'owner':v.get('owner')} for k,v in metrics.items()}
 
 
+def compact_review_coverage(records,*,nested=False,source_files=None):
+    """Keep every real rule ID and quote; summarize redundant component paths."""
+    result={}
+    for rid,item in records.items():
+        clause=item['clause'];links=item.get('components',[])
+        phases=sorted({str(link.get('phase')) for link in links})
+        # Literal money definitions retain a direct execution path. For the
+        # rest, the original quote and verified component count/phases are
+        # sufficient in this final review; the full graph addresses remain
+        # in the immutable actual financial contract and workbook.
+        selected=links[:1] if clause.get('formula') else []
+        source={k:clause[k] for k in ('quote','source','phase') if k in clause}
+        if source_files is not None and isinstance(source.get('source'),dict):
+            location=source['source'];file=location.get('file');where=location.get('where','')
+            if file:
+                code=source_files.setdefault(file,'D'+str(len(source_files)+1))
+                if isinstance(where,str) and where.startswith(file+'/'):where=where[len(file)+1:]
+                source['source']={'file':code,'where':where}
+        evidence={'component_count':len(links)}
+        if selected:evidence['components']=selected
+        if phases and phases!=[clause.get('phase')]:evidence['component_phases']=phases
+        result[rid]={'clause':source,**evidence} if nested else {**source,**evidence}
+        if item.get('applicability'):result[rid]['applicability']=item['applicability']
+    return result
+
+
+def compact_review_checks(checks):
+    return {k:({'count':len(v),'source_examples':v[:3],'full_rows_retained_locally':True}
+               if isinstance(v,list) and len(v)>8 else v) for k,v in checks.items()}
+
+
+def compact_review_role_proof(proof):
+    if not isinstance(proof,dict):return proof
+    result={'binding':proof.get('binding')}
+    result['vectors']={k:{f:v[f] for f in ('table','title','column','category','branch','values') if f in v} for k,v in proof.get('vectors',{}).items()}
+    result['role_rows']={k:{f:v[f] for f in ('source_label','label','rules','row') if f in v} for k,v in proof.get('role_rows',{}).items()}
+    result['recipient_sources']=proof.get('recipient_sources')
+    return result
+
+
 def source_attributes(scope,program=None):
     """Expose scalar raw attributes backed by true per-object uniqueness.
 
@@ -3673,8 +3713,7 @@ class AdaptiveCompiler:
         # All executed expressions/coverage are already audited per group;
         # the final reviewer receives contract composition and actual funding
         # examples, not an accumulation of model reasoning history.
-        projects=list(basis['projects'].values());examples=projects[:3]+projects[-3:]
-        fields=('key','key_values','metrics','total','payable','alloc','destinations')
+        projects=list(basis['projects'].values())
         metrics={}
         for part in parts.values():metrics.update(part.get('metrics',{}))
         f=basis['funding'];todo=[f[k] for k in ('total','payable','alloc')]+list(f['destinations']);needed=set()
@@ -3682,15 +3721,64 @@ class AdaptiveCompiler:
             mid=todo.pop()
             if mid in needed or mid not in metrics:continue
             needed.add(mid);todo.extend(_metric_refs(metrics[mid]['expr']))
+        # Actual monetary extrema and every observed withholding pattern are
+        # more informative than the first/last rows of a large ledger.
+        limit=6;examples=[];seen=set()
+        def take(p):
+            if p and p['key'] not in seen and len(examples)<limit:examples.append(p);seen.add(p['key'])
+        if len(projects)<=limit:
+            for p in projects:take(p)
+        elif projects:
+            take(min(projects,key=lambda p:p['total']));take(max(projects,key=lambda p:p['total']))
+            for dest in f['destinations']:take(next((p for p in projects if p['destinations'].get(dest)),None))
+            take(next((p for p in projects if not any(p['destinations'].values())),None))
+            take(min(projects,key=lambda p:p['alloc']));take(max(projects,key=lambda p:p['alloc']))
+            groups={}
+            for p in projects:
+                feature=(p['total']<0,p['alloc']==0,tuple(sorted(k for k,v in p['destinations'].items() if v)))
+                groups.setdefault(feature,p)
+            for p in groups.values():take(p)
+        # Shared metric column IDs avoid repeating long DAG references for
+        # every example; sample values remain exact and ordered.
+        example_ids=[mid for mid in metrics if mid in needed]
+        aliases={mid:'m'+str(i+1) for i,mid in enumerate(example_ids)}
+        def short_refs(expr):
+            if isinstance(expr,dict):
+                if set(expr)=={'ref'} and isinstance(expr['ref'],str) and expr['ref'] in aliases:return {'ref':aliases[expr['ref']]}
+                return {k:short_refs(v) for k,v in expr.items()}
+            if isinstance(expr,list):return [short_refs(v) for v in expr]
+            return expr
+        ranked=sorted(basis.get('indicator_confidence',{}).items(),key=lambda x:(x[1]['min_score'],x[0]))
+        confidence=[]
+        for i,(mid,info) in enumerate(ranked):
+            item={'metric':aliases.get(mid,mid),'min_score':info['min_score'],'risk_projects':info['risk_projects']}
+            if i<12 and info.get('examples'):
+                x=info['examples'][0];item['example']={k:x[k] for k in ('project','score','reasons') if k in x}
+            confidence.append(item)
+        if len(projects)>limit and ranked:
+            low=next((x for _,v in ranked for x in v.get('examples',[]) if x.get('project') in basis['projects']),None)
+            if low and low['project'] not in seen:
+                p=basis['projects'][low['project']]
+                if len(examples)==limit:examples[-1]=p
+                else:take(p)
         handoff=[{'quote':c['quote'],'meaning':c['meaning']} for u in saved['clause_proposals'].values() for c in u.get('clauses',[]) if c.get('phase')=='roster' and c.get('operation')=='assignment']
-        return {'funding':basis['funding'],'checks':basis['checks'],'rule_coverage':{k:{'quote':v['clause']['quote'],'components':v['components']} for k,v in basis['rule_coverage'].items()},
-                'funding_expressions':{k:metrics[k] for k in metrics if k in needed},'actual_handoff_rules':handoff,
+        file_index={};review_rules=compact_review_coverage(basis['rule_coverage'],source_files=file_index)
+        return {'funding':basis['funding'],'totals':basis['totals'],'funding_sums':basis['sums'],
+                'checks':compact_review_checks(basis['checks']),'rule_coverage':review_rules,'source_files':{v:k for k,v in file_index.items()},
+                'metric_directory':{short:mid for mid,short in aliases.items()},
+                'funding_expressions':{aliases[k]:{a:(short_refs(metrics[k][a]) if a=='expr' else metrics[k][a]) for a in ('label','expr','rules','owner','type') if a in metrics[k]} for k in example_ids},'actual_handoff_rules':handoff,
                 'source_counts':{k:{'included':v['included'],'grain':v['grain'],'relationships':v.get('relationships',[])} for k,v in basis['data_bindings'].items()},
-                'confidence_priority':sorted(basis.get('indicator_confidence',{}).items(),key=lambda x:(x[1]['min_score'],x[0])),
-                'project_examples':[{k:v[k] for k in fields} for v in examples]},(
-            '独立核对规则完整性、数据粒度、所有资金去向和实际对象。程序已逐项目以两种数值路径计算。不要根据手算总数或期望答案重选规则。若有错误给责任节点、条款ID、指标ID、对象及具体原文反例。'
+                'confidence_priority':confidence,'example_metric_ids':[aliases[mid] for mid in example_ids],
+                'review_scope':{'full_project_population_in_payload':len(examples)==len(projects),'total_projects':len(projects),'included_projects':len(examples),
+                    'all_objects_program_checked':True,'actual_rule_count':len(basis['rule_coverage']),
+                    'note':'完整原文、公式、全部对象、物理查表记录及可信度明细留在本地；这里只传资金图的完整指标值与代表项目。'},
+                'project_examples':[{'key':p['key'],'key_values':p['key_values'],'metric_values':[p['metrics'][mid] for mid in example_ids],
+                    'total':p['total'],'payable':p['payable'],'alloc':p['alloc'],'destinations':p['destinations'],
+                    'round_delta':p['round_delta'],'source_rows':len(p.get('sources',[])),'source_examples':p.get('sources',[])[:2]} for p in examples]},(
+            '独立核对当前资金图、实际规则和全量程序校验。metric_directory把资金图和example_metric_ids的短ID还原为真实指标ID；source_files还原真实文件名。example_metric_ids 是每个 project_examples.metric_values 的准确列顺序。'
+            'review_scope若不是全体，代表项目涵盖金额极值、暂扣及低可信度证据；不能把样本之和当全体。totals及funding_sums是所有实际对象的程序双路径复算。规则组件只列代表路径与真实总数，未省略任何实际规则ID或原文。不要按期望答案重选规则。'
             '优先核查confidence_priority中的低证据分指标、实际缺失或同值记录；低分本身不是算错，必须用实际规则证据裁决。'
-            '输出{"status":"PASS","reason":"真实核验点"}或{"status":"REVISE","owner":"scope_mapping/reference_mapping/project_policy/coefficient_policy/hold_policy","reason":"实际证据"}或questions。')
+            '输出{"status":"PASS","reason":"真实核验点"}或{"status":"REVISE","owner":"scope_mapping/reference_mapping/project_policy/coefficient_policy/hold_policy","reason":"实际证据","counterexample":{"rule_id":"实际条款ID","quote":"实际连续原文","object":"真实项目或全局合同","target":"实际指标/字段","actual":"当前值","expected":"按原文正确值"}}或questions。')
 
     def settlement_review(self,basis,settlement):
         by_project=defaultdict(list)
@@ -3702,17 +3790,23 @@ class AdaptiveCompiler:
         # Give the reviewer a genuinely complete small batch. For large
         # batches explicitly distinguish representative complete groups from
         # the whole population, which the deterministic engine checks in full.
-        complete=len(by_project)<=24 and len(settlement['rows'])<=200
-        selected=list(by_project) if complete else list(chosen.values())[:24]
+        complete=len(by_project)<=12 and len(settlement['rows'])<=120
+        selected=list(by_project) if complete else list(chosen.values())[:8]
         identity_rules={rid:{'quote':v['clause']['quote'],'source':v['clause']['source']} for rid,v in basis.get('rule_coverage',{}).items()
                         if re.search(r'姓名|重名|人员编号|员工编号|唯一身份|唯一编号|身份键|同名|关联键',v['clause']['quote'])}
         named=[r for r in settlement['people'] if r['destination']=='person'];same_names=defaultdict(list)
         for row in named:same_names[row['name']].append(row['id'])
         duplicate_names={name:ids for name,ids in same_names.items() if len(ids)>1}
-        payload={'funding':basis['funding'],'rounding':settlement['rounding'],'coverage':settlement['rule_coverage'],'checks':settlement['checks'],
+        person_summary=[{k:r[k] for k in ('id','name','destination','raw','amount','attributed','entitled','destinations') if k in r} for r in settlement['people']]
+        file_index={};review_rules=compact_review_coverage(settlement['rule_coverage'],nested=True,source_files=file_index)
+        role_fields=('role_id','role','person_id','name','destination','role_rate','share','raw','source')
+        payload={'funding':basis['funding'],'rounding':settlement['rounding'],'coverage':review_rules,'source_files':{v:k for k,v in file_index.items()},'checks':compact_review_checks(settlement['checks']),
+                 'global_settlement_totals':{k:settlement[k] for k in ('allocated','pending','residual') if k in settlement},
+                 'recipient_amount_examples':person_summary if len(person_summary)<=40 else person_summary[:12],
                  'separate_event_rules':settlement.get('deferred_rules',[]),
-                 'native_role_source_proof':settlement.get('native_role_proof'),
-                 'complete_projects':[{'key':k,'alloc':basis['projects'][k]['alloc'],'rows':by_project[k]} for k in selected],
+                 'native_role_source_proof':compact_review_role_proof(settlement.get('native_role_proof')),
+                 'role_row_fields':list(role_fields),
+                 'complete_projects':[{'key':k,'alloc':basis['projects'][k]['alloc'],'rows':[[row.get(f) for f in role_fields] for row in by_project[k]]} for k in selected],
                  'review_scope':{'full_project_population_in_payload':complete,'total_projects':len(by_project),'included_projects':len(selected),'total_role_rows':len(settlement['rows']),
                                  'included_role_rows':sum(len(by_project[k]) for k in selected),'all_objects_program_checked':True,
                                  'note':'此处每个项目的行完整。若full_project_population_in_payload=false，仅提供代表性分组，不能用样本和解释全体总额。'},
@@ -3724,10 +3818,11 @@ class AdaptiveCompiler:
                 if row['destination']!='person':continue
                 feature=(row['attributed']==0,row['entitled']!=row['attributed'],row['amount']==0,row['amount']!=row['entitled'],tuple(sorted(k for k,v in row['destinations'].items() if v)))
                 examples.setdefault(feature,row)
-            payload.update(personal_funding=personal['funding'],personal_examples=named if len(named)<=40 else list(examples.values()),funding_bridge=settlement['funding_bridge'])
+            personal_rows=named if len(named)<=40 else list(examples.values())[:12]
+            payload.update(personal_funding=personal['funding'],personal_examples=[{k:r[k] for k in ('id','name','destination','raw','amount','attributed','entitled','destinations') if k in r} for r in personal_rows],funding_bridge=settlement['funding_bridge'])
             payload['review_scope'].update(full_person_population_in_payload=len(named)<=40,total_people=len(named),included_people=len(payload['personal_examples']))
         return payload,(
-            '独立核对实际角色比例、名单唯一身份、所有分配去向及舍入。先看review_scope，若全体标志为false，complete_projects是有明确采样范围的完整项目例子，不可把样本之和与全体总额比较；程序已逐对象精确复核。若全体标志为true，逐项核对全部项目。'
+            '独立核对实际角色比例、名单唯一身份、所有分配去向及舍入。role_row_fields是每个complete_projects.rows数组的准确列顺序；source_files还原真实文件名。先看review_scope，若全体标志为false，complete_projects是有明确采样范围的完整项目例子，不可把样本之和与全体总额比较；程序已逐对象精确复核。若全体标志为true，逐项核对全部项目。'
             '必须按identity_source_rules实际原文和identity_checks的人员身份字段核对；若原文允许姓名重名，则同名但不同唯一编号的人员不是冲突，不能合并。每项目只归一人是按该项目的实际身份数判断，不是要求不同员工的姓名不同。'
             '若有独立人员核算层，基础归属不是应得或最终实发；核对人员全集、汇总、计奖调整、实际抵扣及全过程资金去向。若有native_role_source_proof，重点独立核查物理制度表的类别列/条件分支、实际项目类别路由及同角色姓名与相邻份额字段；制度角色率和个人份额绝不可互换。核对separate_event_rules的实际条件证据；另期释放、赔付或单独决策政策不因存在文字就创造本期份额。若当前材料明确触发则给出实际来源反例。'
             '输出{"status":"PASS","reason":"具体来源和核验点"}或{"status":"REVISE","owner":"roster","reason":"实际错误","counterexample":{"rule_id":"实际提供的条款ID","quote":"实际连续原文","object":"有错的实际项目或人员编号","target":"确有错误的指标/字段","actual":"当前事实","expected":"按原文正确事实"}}或questions。')
