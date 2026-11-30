@@ -41,6 +41,7 @@ EXPRESSION_HELP='''表达式是JSON数据，禁止生成Python。形式：数字
 阶梯定义：{"bands":[{"label":实际格坐标,"rate":实际格坐标}],"bound_unit":"raw/percent/wan/yi","rate_unit":"raw/percent","method":"whole/progressive","negative":"signed/zero/error","below":"first/zero/error","includes":[从低到高逐档布尔值],"rules":[条款ID]}；原文为纯数值下限表才可设 interpretation="thresholds"。
 所有业务运算必须有所在阶段条款ID。未知算子不得省略；用questions说明确切缺口及影响。'''
 EXPRESSION_HELP+='\n支持的op：'+', '.join(OPERATORS)
+EXPRESSION_HELP+='\n成员资格写 {"op":"in","args":[待判断值,"类别A","类别B"]}，等价于第二项为成员列表的写法。months_between参数严格为[起始实际日期/年月,结束实际日期/年月]，返回结束减起始的月数，例如202411到202601为14个月。month()只返回1–12；需完整年月用year_month()或指标type="month"（YYYYMM），日期可直接进入months_between。'
 EXPRESSION_HELP+='\n同一物理阶梯表可用紧凑 layout 替代 bands：纵向 {"orientation":"rows","table":"T编号","rows":[实际行号],"band_column":实际区间列整数,"rate_column":实际费率列整数}；横向 {"orientation":"columns","table":"T编号","columns":[实际列号],"band_row":实际行号,"rate_row":实际行号}。也可用sheet与实际列字母。不能省略真实档位。'
 
 EXPRESSION_HELP+='\n按类别选择不同制度阶梯：{"tier":{"selectors":[{"ref":"已编译实际类别指标"},{"ref":"另一类别指标"}],"cases":[{"values":["实际源类别值","实际另一类别值"],"schedule":"实际阶梯ID"}],"value":{"ref":"计算基数"},"output":"amount/rate"}}。每个实际取值组合必须精确命中一项；禁止默认阶梯。制度标题与实际源类别不是同一字段，须用actual_categories的实际值和原文适用范围逐项对应；不可用标题猜源表值。'
@@ -595,6 +596,73 @@ def _replace_formula_atom(expr,atom,ref):
             out,count=_replace_formula_atom(item,atom,ref);args.append(out);n+=count
         return {'op':expr['op'],'args':args},n
     return expr,0
+
+
+def validate_elapsed_month_direction(catalog,scope,datasets,metrics,available,obligations,*,owner):
+    """Verify explicit source-defined elapsed-month direction using bindings.
+
+    A valid numerical DAG can still subtract the project's month from its
+    starting date. Only when actual original prose and the two physical
+    date operands prove their roles do we enforce start -> current object.
+    Ambiguous date pairs remain normal independent-review questions.
+    """
+    main=scope['population']['dataset'];all_metrics={**available,**metrics}
+    date_kinds=('month','date')
+    date_keys={k for k in scope['population']['keys'] if datasets[main]['fields'].get(k,{}).get('kind') in date_kinds}
+    start_pat=r'首[发發]|首次(?:[发發][货貨]|交付|签约|簽約|投[产產]|量[产產])|首批(?:交付|出货|出貨)|量[产產]日期|投[产產]日期|生效日期|起始日期|开始日期|開始日期'
+    def origin(expr,seen=()):
+        if not isinstance(expr,dict):return None
+        if set(expr)=={'ref'} and expr['ref'] in all_metrics and expr['ref'] not in seen:
+            return origin(all_metrics[expr['ref']]['expr'],(*seen,expr['ref']))
+        if set(expr)=={'key'} and expr['key'] in date_keys:return (main,expr['key'])
+        if expr.get('op') in ('month','year_month') and isinstance(expr.get('args'),list) and len(expr['args'])==1:
+            return origin(expr['args'][0],seen)
+        q=expr.get('query')
+        if isinstance(q,dict) and q.get('aggregate') in ('unique','min','max') and isinstance(q.get('value'),dict) and set(q['value'])=={'field'}:
+            ds=main if q.get('dataset')=='$project' else q.get('dataset');f=q['value']['field']
+            if ds in datasets and datasets[ds]['fields'].get(f,{}).get('kind') in date_kinds:return (ds,f)
+        return None
+    def headers(operand):
+        if not operand:return []
+        ds,field=operand;result=[]
+        for src in datasets[ds].get('sources',[]):
+            col=src.get('columns',{}).get(field)
+            if isinstance(col,dict):col=col.get('column')
+            if not isinstance(col,str):continue
+            try:
+                sheet=catalog.sheet(src);name=normalized(sheet.literal(src['header_row'],column_index_from_string(col),display=True))
+                if name:result.append(name)
+            except (ValueError,TypeError,KeyError,IndexError):continue
+        return result
+    def elapsed_nodes(expr):
+        if isinstance(expr,dict):
+            if expr.get('op')=='months_between' and isinstance(expr.get('args'),list) and len(expr['args'])==2:yield expr
+            for value in expr.values():yield from elapsed_nodes(value)
+        elif isinstance(expr,list):
+            for value in expr:yield from elapsed_nodes(value)
+    for mid,m in metrics.items():
+        related={rid:obligations[rid]['quote'] for rid in m.get('rules',[]) if rid in obligations}
+        witnesses={rid:q for rid,q in related.items() if re.search(start_pat,q) and
+                   re.search(r'相差.{0,12}月|月(?:数|數|份).{0,12}(?:差|间隔|間隔)|月龄|月齡|经过.{0,12}月|經過.{0,12}月|时间差|時間差',q)}
+        if not witnesses:continue
+        tokens={normalized(t) for q in witnesses.values() for t in re.findall(start_pat,q)}
+        for expr in elapsed_nodes(m.get('expr')):
+            args=expr['args'];operands=[origin(a) for a in args]
+            if any(x is None for x in operands):continue
+            labels=[headers(o) for o in operands]
+            roles=[]
+            for operand,names_ in zip(operands,labels):
+                if any(t in h for t in tokens for h in names_):roles.append('start')
+                elif operand[0]==main and operand[1] in date_keys and len(date_keys)==1:roles.append('current')
+                else:roles.append(None)
+            if roles==['current','start']:
+                raise ProgramError(f'{mid} 的原文明确计算自起始日期至本对象月份经过的月数；months_between必须起始日期在前、对象月份在后，反向将颠倒新老/月龄判断。',
+                                   owner=owner,kind='coverage',metric=mid,rules=list(witnesses),
+                                   details={'actual_expression':expr,'expected_direction':{'op':'months_between','args':[args[1],args[0]]},
+                                            'actual_physical_headers':labels,'original_rules':witnesses})
+            if roles==['start','current'] and any(isinstance(a,dict) and a.get('op')=='month' for a in args):
+                raise ProgramError(f'{mid} 的month()只返回1–12，不能作为跨年月龄的日期；请用实际日期/完整YYYYMM或year_month()。',
+                                   owner=owner,kind='contract',metric=mid,rules=list(witnesses),details={'actual_expression':expr,'original_rules':witnesses})
 
 
 def bind_formula_atoms(fragment,available,scope,obligations,phase,period):
@@ -1269,6 +1337,7 @@ def replay_basis(catalog,saved,period):
             if source_plan is None:raise ProgramError('当前原文不再支持已保存的剩余余额暂扣资金图',owner=phase,kind='coverage')
             replay_residual_funding(source_plan,obligations,fragment,parts[phase])
         _merge_fragment(fragment,_validate_fragment(deepcopy(parts[phase]),phase,funding=phase=='hold_policy',period=period),phase)
+    validate_elapsed_month_direction(catalog,scope,datasets,fragment['metrics'],{},obligations,owner='project_policy')
     fragment['checks'][:0]=deepcopy(reference.get('checks',[]))
     plan={'population':scope['population'],'metrics':fragment['metrics'],'checks':fragment['checks'],'funding':parts['hold_policy']['funding']}
     owners={'datasets':{**{k:'scope_mapping' for k in scope['datasets']},**{k:'reference_mapping' for k in reference['datasets']}},
@@ -1844,6 +1913,7 @@ class AdaptiveCompiler:
             if not required<=set(v['metrics']):raise ProgramError(f'指标组缺少规划指标：{sorted(required-set(v["metrics"]))}',owner=phase)
             bind_formula_atoms(v,available['metrics'],scope,all_rules,phase,self.period)
             target=materialize_literal_group(v,group,all_rules,units)
+            validate_elapsed_month_direction(self.catalog,scope,datasets,v['metrics'],available['metrics'],all_rules,owner=phase)
             if target is not None:required={target}
             used=set(required);todo=list(required)
             while todo:
@@ -1953,7 +2023,7 @@ class AdaptiveCompiler:
                 validate_group(v,available,group,open_metrics=open_metrics,all_group_rules=open_metrics and phase!='hold_policy')
             reply=self.ask(f'adaptive/{phase}/group/{gid}',phase,data,
                 '只编制本指标组。实际公式必须包含原文全部因子、顺序和例外；不要计算最终金额。先定义一次实际来源参数/阶梯，再以具名指标引用。'+EXPRESSION_HELP+
-                '\n输出{"metrics":{"规划指标ID":{"label":"实际含义","expr":表达式,"type":"number/text/bool/date","rules":[对应条款ID]}},"parameters":{...},"schedules":{...},"checks":[{"id":"具名检查","expr":布尔表达式,"message":"不通过说明","rules":[条款ID]}],"formula_bindings":{"明示公式条款ID":{"target":"该公式真实指标ID","symbols":{"原文完整符号":{"ref":"指标ID"}或{"param":"参数ID"}或{"key":"项目键"}},"path":[]（可省，确为if分支时写实际args路径）}}}。'
+                '\n输出{"metrics":{"规划指标ID":{"label":"实际含义","expr":表达式,"type":"number/text/bool/date/month","rules":[对应条款ID]}},"parameters":{...},"schedules":{...},"checks":[{"id":"具名检查","expr":布尔表达式,"message":"不通过说明","rules":[条款ID]}],"formula_bindings":{"明示公式条款ID":{"target":"该公式真实指标ID","symbols":{"原文完整符号":{"ref":"指标ID"}或{"param":"参数ID"}或{"key":"项目键"}},"path":[]（可省，确为if分支时写实际args路径）}}}。'
                 '每个原文非数字符号都必须绑定，不能只引用算式而漏新因子。直接复用available_metrics中已经由真实唯一源行产生的底层属性；数值字面量不用登记符号。'
                 '已预编译的available_schedule_sources给出了真实制度表、轴和费率类别；按实际项目属性选择对应schedule ID，禁止重新抄写这些阶梯表或把累进金额改成整档费率乘基数。所有available_metrics是只读依赖，使用ref或key引用，禁止重复声明。'
                 +('本组未预设指标ID；直接定义实现剩余全部原文所需的新指标、参数及公式。' if open_metrics else '必须保留所有本组规划的新指标。')+
@@ -2036,7 +2106,7 @@ class AdaptiveCompiler:
                 'approved_contribution_relation':{'dataset':CONTRIBUTION_DATASET,'fields':CONTRIBUTION_FIELDS,'row_count':len(attribution['rows'])},
                 'base_funding':basis['funding'],'existing_parameters':list(fragment['parameters'])+list(full['parameters'])},
                 '独立编制人员层。使用实际人员主表建立人员全集，包括无项目人员（若制度要求），按照真实人员唯一编号关联程序生成的approved_contributions明细。它的raw为已确认项目实际归属原值，rounded_record仅在实际归属逐条舍入时是舍入值，否则等于raw；不要读取期望结果。'+EXPRESSION_HELP+
-                '\n输出{"program":{"population":{"dataset":"真实人员主数据集","keys":[人员唯一编号字段],"where":真实筛选,"rules":[条款ID]},"metrics":{"指标ID":{"label":"名称","expr":表达式,"type":"number/text/bool/date","rules":[条款ID]}},"checks":[...],"funding":{"total":"实际人员应得指标","payable":"未最终舍入实发指标","alloc":"实际最终实发指标","destinations":{"从人员应得扣除的实际金额指标":"类别"},"labels":{"total":"应得总额","alloc":"本次实发"},"summary_digits":整数,"rules":[条款ID]}},"identity_key":"人员键","name_metric":"姓名指标","attributed_metric":"实际汇总上游归属金额指标","contribution_amount":"raw/rounded_record","rules":[条款ID],"parameters":{},"schedules":{},"formula_bindings":{"公式规则ID":{"target":"person:该实际人员指标ID","symbols":{原文符号:实际人员指标引用}}}}。'
+                '\n输出{"program":{"population":{"dataset":"真实人员主数据集","keys":[人员唯一编号字段],"where":真实筛选,"rules":[条款ID]},"metrics":{"指标ID":{"label":"名称","expr":表达式,"type":"number/text/bool/date/month","rules":[条款ID]}},"checks":[...],"funding":{"total":"实际人员应得指标","payable":"未最终舍入实发指标","alloc":"实际最终实发指标","destinations":{"从人员应得扣除的实际金额指标":"类别"},"labels":{"total":"应得总额","alloc":"本次实发"},"summary_digits":整数,"rules":[条款ID]}},"identity_key":"人员键","name_metric":"姓名指标","attributed_metric":"实际汇总上游归属金额指标","contribution_amount":"raw/rounded_record","rules":[条款ID],"parameters":{},"schedules":{},"formula_bindings":{"公式规则ID":{"target":"person:该实际人员指标ID","symbols":{原文符号:实际人员指标引用}}}}。'
                 '按本次规则完成汇总、个人系数、扣减及发放；原归属金额与人员应得差异由程序单独对账。为原文每个非数字符号建立实际具名指标；不可直接引用未绑定的上一层字段。若预发超出本次应得，先建立实际可抵扣金额和超预发指标，不将超发登记当回收款。资金去向必须闭合。',valid_person)
             full=merge_person(reply)
         self.state['adaptive_roster_contract']=deepcopy(full)

@@ -105,6 +105,49 @@ def test_unambiguous_model_expression_aliases_preserve_financial_semantics():
         CalculationProgram(compile_inputs(c,ds,params,{},period='2027Q1'),candidate,'2027Q1')
 
 
+@settings(max_examples=45,deadline=None)
+@given(st.one_of(st.none(),st.booleans(),st.integers(-30,30),st.text(max_size=8)),
+       st.lists(st.one_of(st.none(),st.booleans(),st.integers(-30,30),st.text(max_size=8)),max_size=10))
+def test_nested_membership_list_is_a_semantic_alias_not_an_untyped_expression(value,members):
+    from bonus_core.engine.adaptive import canonical_expression,Context
+    c,ds,params,plan,_=fixture()
+    program=CalculationProgram(compile_inputs(c,ds,params,{},period='202701'),plan,'2027-01')
+    expr=canonical_expression(op('in',value,members),'2027-01')
+    assert program.eval(expr,Context())==any(type(value)==type(x) and value==x for x in members)
+    assert canonical_expression(expr,'2027-01')==expr
+
+
+def test_calendar_month_type_is_full_year_month_not_month_ordinal():
+    c,ds,params,plan,_=fixture()
+    plan['metrics']['launch_month']={'label':'日期对应实际年月','expr':op('month','2025-11-09'),'type':'month','rules':[]}
+    plan['metrics']['age']={'label':'实际经过月数','expr':op('months_between',ref('launch_month'),'202701'),'type':'number','rules':[]}
+    p=CalculationProgram(compile_inputs(c,ds,params,{},period='202701'),plan,'2027-01')
+    for data in p.basis()['projects'].values():
+        assert data['metrics']['launch_month']=='202511' and data['metrics']['age']==14
+    from bonus_agent.adaptive_export import excel_expr
+    display=excel_expr(op('months_between',ref('launch_month'),key('month')),
+                       {('ref','launch_month'):'A2',('key','month'):'B2'},{},{},{},'2027-01')
+    assert 'DATE(VALUE(LEFT(A2,4)),VALUE(RIGHT(A2,2)),1)' in display
+    assert 'DATE(VALUE(LEFT(B2,4)),VALUE(RIGHT(B2,2)),1)' in display
+
+
+def test_elapsed_month_source_direction_rejects_reversed_project_date_even_if_arithmetic_runs():
+    from bonus_agent.adaptive_compiler import validate_elapsed_month_direction
+    c=Catalog([])
+    c.sheets['S1']=Sheet('S1','orders.xlsx','Orders',[('月份','合同号'),('202701','A')],{})
+    c.sheets['S2']=Sheet('S2','start.xlsx','Start',[('合同号','首次交付日期'),('A','2025-11-09')],{})
+    scope={'population':{'dataset':'orders','keys':['month','contract']},'datasets':{
+        'orders':{'fields':{'month':{'kind':'month'},'contract':{'kind':'id'}},'sources':[{'sheet':'S1','header_row':1,'columns':{'month':'A','contract':'B'}}]}}}
+    datasets={**scope['datasets'],'launch':{'fields':{'contract':{'kind':'id'},'started':{'kind':'date'}},'sources':[{'sheet':'S2','header_row':1,'columns':{'contract':'A','started':'B'}}]}}
+    available={'start':{'label':'实际首交','expr':query('launch','unique',fld('started'),match={'contract':key('contract')})}}
+    rules={'R1:1':{'quote':'合同月份与首次交付日期的月份进行比较，相差月数大于12个月为老合同，否则为新合同。','phase':'project_policy'}}
+    metrics={'age':{'label':'合同月份差','expr':op('months_between',key('month'),ref('start')),'rules':['R1:1']}}
+    with pytest.raises(ProgramError,match='起始日期在前'):
+        validate_elapsed_month_direction(c,scope,datasets,metrics,available,rules,owner='project_policy')
+    metrics['age']['expr']=op('months_between',ref('start'),key('month'))
+    validate_elapsed_month_direction(c,scope,datasets,metrics,available,rules,owner='project_policy')
+
+
 def test_binding_duplicate_grain_is_not_a_model_default():
     c,ds,params,plan,_=fixture()
     c.sheets['S3'].rows.append(('0007','80%'))

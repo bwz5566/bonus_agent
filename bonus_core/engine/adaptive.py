@@ -163,8 +163,8 @@ OPERATORS={
     'abs':(1,1),'min':(1,None),'max':(1,None),'round':(2,2),
     'eq':(2,2),'ne':(2,2),'lt':(2,2),'le':(2,2),'gt':(2,2),'ge':(2,2),
     'and':(2,None),'or':(2,None),'not':(1,1),'if':(3,3),'coalesce':(2,None),
-    'is_missing':(1,1),'in':(2,None),'months_between':(2,2),'days_between':(2,2),
-    'month':(1,1),'year':(1,1),'quarter':(1,1),'concat':(1,None),'casefold':(1,1),'in_period':(1,1),
+    'is_missing':(1,1),'in':(1,None),'months_between':(2,2),'days_between':(2,2),
+    'month':(1,1),'year_month':(1,1),'year':(1,1),'quarter':(1,1),'concat':(1,None),'casefold':(1,1),'in_period':(1,1),
 }
 AGGREGATES={'sum','avg','count','count_distinct','unique','min','max','exists'}
 PERIOD_VALUES={'month','start','end','year_start','month_number','year'}
@@ -184,6 +184,11 @@ def canonical_expression(expr,period,*,depth=0):
     if set(expr) in ({'value'},{'const'}) and _scalar(next(iter(expr.values()))):return next(iter(expr.values()))
     if set(expr)=={'op','args'} and isinstance(expr['args'],list):
         op=expr['op'];args=[norm(x) for x in expr['args']]
+        # Membership has an unambiguous JSON-list spelling as well as
+        # variadic arguments. Preserve the tested value, even for an empty
+        # member list, so actual field dependencies are still validated.
+        if op=='in' and len(args)==2 and isinstance(args[1],list):
+            args=[args[0],*(norm(x) for x in args[1])]
         if op=='in_period' and len(args)==2 and args[1]=={'period':'month'}:
             selected=period if isinstance(period,Period) else Period.parse(period) if period is not None else None
             if (selected is not None and selected.months==1 and selected.start.day==1
@@ -221,7 +226,12 @@ def canonical_program(plan,period):
     metrics=plan.get('metrics')
     if isinstance(metrics,dict):
         for m in metrics.values():
-            if isinstance(m,dict) and 'expr' in m:m['expr']=canonical_expression(m['expr'],period)
+            if isinstance(m,dict) and 'expr' in m:
+                m['expr']=canonical_expression(m['expr'],period)
+                # Explicit month type denotes a complete year-month. The
+                # month() operator itself still returns the ordinal 1..12.
+                if m.get('type')=='month' and isinstance(m['expr'],dict) and m['expr'].get('op')=='month' and isinstance(m['expr'].get('args'),list) and len(m['expr']['args'])==1:
+                    m['expr']['op']='year_month'
     checks=plan.get('checks')
     if isinstance(checks,list):
         for check in checks:
@@ -437,10 +447,11 @@ class CalculationProgram:
                 found=self.period.contains(a[0])
                 if found is None:raise ProgramError(f'实际日期/月 {a[0]!r} 不能唯一判断是否属于 {self.period.label}',kind='data')
                 return found
-            if op in ('months_between','days_between','month','year','quarter'):
+            if op in ('months_between','days_between','month','year_month','year','quarter'):
                 dates=[to_date(x) for x in a]
                 if op=='months_between':n=(dates[1].year-dates[0].year)*12+dates[1].month-dates[0].month
                 elif op=='days_between':n=(dates[1]-dates[0]).days
+                elif op=='year_month':return dates[0].strftime('%Y%m')
                 elif op=='month':n=dates[0].month
                 elif op=='year':n=dates[0].year
                 else:n=(dates[0].month-1)//3+1
@@ -632,8 +643,16 @@ class CalculationProgram:
                         d=self.eval(expr,dctx);f=self.eval(expr,fctx,exact=True)
                         if not _same(d,f):raise ProgramError(f'Decimal与有理数独立运算不一致：{d!r} / {f!r}',kind='arithmetic')
                         dtype=metric.get('type')
+                        if dtype=='month' and d is not None:
+                            def calendar_month(value):
+                                if _number(value):
+                                    if value!=int(value) or len(str(int(value)))!=6:raise ProgramError(f'年月指标必须含年份和月份，不能使用月份序号：{value!r}')
+                                    value=str(int(value))
+                                if not isinstance(value,(str,date)):raise ProgramError(f'年月指标需要实际日期或YYYYMM：{value!r}')
+                                return to_date(value).strftime('%Y%m')
+                            d,f=calendar_month(d),calendar_month(f)
                         if dtype and d is not None:
-                            ok={'number':_number(d),'text':isinstance(d,str),'bool':isinstance(d,bool),'date':isinstance(d,date)}.get(dtype,False)
+                            ok={'number':_number(d),'text':isinstance(d,str),'bool':isinstance(d,bool),'date':isinstance(d,date),'month':isinstance(d,str) and len(d)==6 and d.isdigit()}.get(dtype,False)
                             if not ok:raise ProgramError(f'指标 {name} 类型应为 {dtype}，实际 {d!r}')
                     except Exception as exc:raise self._context_error(exc,name,identity,metric) from exc
                     dctx.metrics[name]=d;fctx.metrics[name]=f;cross_checks+=1

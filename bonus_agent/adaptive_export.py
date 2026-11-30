@@ -178,19 +178,28 @@ def excel_expr(expr,refs,params,schedules,queries,period,fields=None):
     if not isinstance(expr,dict):return literal(expr)
     if 'op' in expr:
         op=expr['op'];a=[go(x) for x in expr['args']]
+        # Calendar-month keys are written as YYYYMM text; Excel's YEAR or
+        # MONTH on that text is not the same as the engine's date parser.
+        def calendar(x):return f'IF(AND(ISTEXT({x}),LEN({x})=6),DATE(VALUE(LEFT({x},4)),VALUE(RIGHT({x},2)),1),{x})'
         binary={'add':'+','sub':'-','mul':'*','div':'/','eq':'=','ne':'<>','lt':'<','le':'<=','gt':'>','ge':'>='}
         if op in binary:return '('+binary[op].join(a)+')'
         if op=='neg':return '(-'+a[0]+')'
-        if op in ('abs','min','max','round','if','and','or','not','year','month'):return op.upper()+'('+','.join(a)+')'
+        if op in ('abs','min','max','round','if','and','or','not'):return op.upper()+'('+','.join(a)+')'
+        if op in ('year','month'):return op.upper()+'('+calendar(a[0])+')'
+        if op=='year_month':return f'TEXT({calendar(a[0])},"yyyymm")'
         if op=='coalesce':
             out=a[-1]
             for x in reversed(a[:-1]):out=f'IF({x}="",{out},{x})'
             return out
         if op=='is_missing':return f'({a[0]}="")'
-        if op=='in':return 'OR('+','.join(f'EXACT({a[0]},{x})' for x in a[1:])+')'
-        if op=='months_between':return f'((YEAR({a[1]})-YEAR({a[0]}))*12+MONTH({a[1]})-MONTH({a[0]}))'
-        if op=='days_between':return f'({a[1]}-{a[0]})'
-        if op=='quarter':return f'ROUNDUP(MONTH({a[0]})/3,0)'
+        if op=='in':
+            if len(a)==1:return 'FALSE'
+            return 'OR('+','.join(f'AND(TYPE({a[0]})=TYPE({x}),IF(ISTEXT({a[0]}),EXACT({a[0]},{x}),{a[0]}={x}))' for x in a[1:])+')'
+        if op=='months_between':
+            start,end=map(calendar,a)
+            return f'((YEAR({end})-YEAR({start}))*12+MONTH({end})-MONTH({start}))'
+        if op=='days_between':return f'({calendar(a[1])}-{calendar(a[0])})'
+        if op=='quarter':return f'ROUNDUP(MONTH({calendar(a[0])})/3,0)'
         if op=='concat':return '('+'&'.join(a)+')'
         raise _NotExcel(f'Excel没有与 {op} 完全一致的运算')
     kind,x=next(iter(expr.items()))
