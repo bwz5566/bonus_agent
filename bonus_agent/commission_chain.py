@@ -407,7 +407,7 @@ def reviewed_candidate(name,draft,review,data,*,owner,adaptive):
     return copy.deepcopy(replacement)
 
 
-SOURCE_BINDING_NODES={'adaptive/source_inventory','scope_mapping','reference_mapping'}
+SOURCE_BINDING_NODES={'adaptive/source_inventory','scope_mapping','reference_mapping','adaptive/roster/mapping'}
 
 
 def source_binding_epoch(state):
@@ -563,7 +563,7 @@ def prior_approved_basis(stored,case):
     review=stored.get('receipts',{}).get('basis_review',{})
     if not match or review.get('status')!='PASS':return None
     return {'approval':a,'contract':basis_contract_digest(stored),'identity':stored['identity'],'review':review,'digest':a['digest'],
-            'basis_revision':stored.get('basis_revision','')}
+            'basis_revision':stored.get('basis_revision',''),'revision_findings':copy.deepcopy(stored.get('revision_findings',{}).get('basis_review',[]))}
 
 
 def run_chain(llm,paths,out,*,scenario,period=None,answers=None,resume=True,max_tokens=None,
@@ -673,7 +673,7 @@ def run_chain(llm,paths,out,*,scenario,period=None,answers=None,resume=True,max_
                     if stored.get('prior_binding_epoch')==epoch:
                         for task,record in stored.get('prior_accepted_specs',{}).items():
                             proof=record.get('receipt',{});spec=record.get('spec')
-                            if ('/group/' in task or '/schedule/' in task) and proof.get('status')=='PASS' and proof.get('reviewer')==getattr(getattr(llm,'checker_llm',None),'name','') and spec is not None and proof.get('output')==fingerprint(spec):
+                            if (task in SOURCE_BINDING_NODES or '/group/' in task or '/schedule/' in task) and proof.get('status')=='PASS' and proof.get('reviewer')==getattr(getattr(llm,'checker_llm',None),'name','') and spec is not None and proof.get('output')==fingerprint(spec):
                                 accepted.setdefault(task,copy.deepcopy(record))
                     inherited=stored.get('prior_binding_events',[]) if stored.get('prior_binding_epoch')==epoch else []
                     state['prior_binding_events']=copy.deepcopy(inherited+[e for e in stored.get('events',[]) if e.get('node','').removesuffix('/解析').removesuffix('/独立复核') in SOURCE_BINDING_NODES])
@@ -1047,14 +1047,25 @@ def run_chain(llm,paths,out,*,scenario,period=None,answers=None,resume=True,max_
         if name=='basis_review' and not scoped and prev.get('status')=='PASS' and prev.get('semantic_inputs',prev.get('inputs'))==semantic_inp and rv.approval_matches(state):
             event(name,True,{'reused':True,'reason':'本次仅修订人员/报表，已确认项目合同及实际审核输入未改变'});return None
         prior_basis=state.get('prior_approved_basis') or {}
-        if (name=='basis_review' and not scoped and basis is not None and prior_basis.get('digest')==fingerprint(basis)
+        prior_review=prior_basis.get('review',{})
+        exact_full_input=prior_review.get('inputs')==fingerprint({'identity':prior_basis.get('identity'),'node':name,'data':data})
+        same_unscoped_input=not scoped and prior_review.get('semantic_inputs',prior_review.get('inputs'))==fingerprint({'identity':prior_basis.get('identity'),'node':name,'data':semantic_data})
+        if (name=='basis_review' and prior_review.get('reviewer')==checker.name and basis is not None and prior_basis.get('digest')==fingerprint(basis)
                 and prior_basis.get('contract')==basis_contract_digest(state)
                 and prior_basis.get('basis_revision','')==state.get('basis_revision','')
-                and prior_basis.get('review',{}).get('semantic_inputs',prior_basis.get('review',{}).get('inputs'))==fingerprint({'identity':prior_basis.get('identity'),'node':name,'data':semantic_data})):
+                and (exact_full_input or same_unscoped_input)):
             # The current review input is byte-for-byte equivalent apart from
-            # technical profile identity. The independent model really ran.
-            state['receipts'][name]={**prior_basis['review'],'inputs':inp,'semantic_inputs':semantic_inp,'revalidated_from':prior_basis['identity']}
-            event(name,True,{'reused':True,'reason':'原独立复核原件、规则绑定、逐项目金额及完整审核输入均未改变'});return None
+            # technical profile identity. Revalidate every actual revision
+            # finding even when this is a scoped financial-review input.
+            try:
+                if scoped:
+                    findings=rv.relevant_findings(catalog,name,{'feedback_findings':prior_basis.get('revision_findings')},scoped['requests'],set(scoped['source_evidence']),scoped.get('required_evidence_ids'))
+                    state.setdefault('revision_findings',{})[name]=findings
+            except rv.RevisionError:
+                pass  # A changed/missing source proof requires a real review.
+            else:
+                state['receipts'][name]={**prior_review,'inputs':inp,'semantic_inputs':semantic_inp,'revalidated_from':prior_basis['identity']}
+                event(name,True,{'reused':True,'reason':'原独立复核原件、规则绑定、逐项目金额及完整审核输入均未改变，实际修订证据重新校验'});return None
         dispute=state.get('review_disputes',{}).get(name,{})
         if dispute and dispute.get('inputs')==inp and dispute.get('owner') in state['specs']:
             own=dispute['owner'];current=fingerprint(state['specs'][own])

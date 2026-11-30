@@ -1807,9 +1807,14 @@ class AdaptiveCompiler:
         attribution_rules=assignment_rules if separate else rules
         profile=_binding_context(self.catalog,saved['inventory'],'roster')
         def valid_map(v):
+            # Non-executable explanatory text is not a new dataset field.
+            if isinstance(v,dict) and isinstance(v.get('notes'),str):v.pop('notes')
             contract(v,required=('datasets',),label='人员源绑定',owner='roster')
-            data=deepcopy(datasets);_merge_map(data,v['datasets'],'人员数据集','roster');_validate_data_use(saved['inventory'],data,complete=True)
-            read_datasets(self.catalog,v['datasets'],period=self.period,owner='roster')
+            try:
+                data=deepcopy(datasets);_merge_map(data,v['datasets'],'人员数据集','roster');_validate_data_use(saved['inventory'],data,complete=True)
+                read_datasets(self.catalog,v['datasets'],period=self.period,owner='roster')
+            except ProgramError as exc:
+                exc.owner='roster';raise
         mapping=self.ask('adaptive/roster/mapping','roster',{'period':self.period,'rules':_compact(rules),'physical_sheets':profile,'already_bound':_schema_summary(datasets),'project_keys':basis['key_fields']},
             '只绑定尚未登记的人员及份额真实来源。总额已经确认，不修改项目规则或人员金额。已有数据集中实际人员主表、参数和身份字段应直接复用，不重复绑定。可按人员唯一ID或明确的姓名口径，支持长表、宽表、多个名单源和各角色不同粒度。'+DATASET_HELP+'\n输出{"datasets":{...}}；已有全部所需数据或制度明确待分配，可返回空 datasets。',valid_map)
         data=deepcopy(datasets);_merge_map(data,mapping['datasets'],'人员数据集','roster')
