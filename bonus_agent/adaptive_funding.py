@@ -8,6 +8,7 @@ policies remain on the general adaptive contract path.
 from __future__ import annotations
 
 from copy import deepcopy
+from itertools import permutations
 import re
 
 from bonus_agent.adaptive_rules import normalized,parse_literal_formula
@@ -42,8 +43,11 @@ def recognize_residual_funding(rules):
     number=re.search(r'四舍五入到([一二两三四五六七八0-9]+)位',rules[rounding]['quote'])[1]
     digits=int(number) if number.isdigit() else {'一':1,'二':2,'两':2,'三':3,'四':4,'五':5,'六':6,'七':7,'八':8}.get(number,-1)
     if not 0<=digits<=8:return None
-    rounding_rules=[rounding];freeze_rules=[];summary_rules=[];balance=[];alloc_label=pipe_label(rules[net])
+    rounding_rules=[rounding];freeze_rules=[];summary_rules=[];balance=[];releases=[];alloc_label=pipe_label(rules[net])
     classified={gross,risk,normal,debt,legacy,net,rounding}
+    destinations=(normalized(debt_label),normalized(risk_label),normalized(normal_label))
+    gross_labels={normalized(gross_label),normalized(gross_label).replace('总金额','总额')}
+    balance_literals={'+'.join(order)+'='+name+'合计' for order in permutations(destinations) for name in gross_labels}
     for rid,r in rules.items():
         if rid in classified or r.get('formula'):continue
         q=normalized(r['quote'])
@@ -55,12 +59,26 @@ def recognize_residual_funding(rules):
             freeze_rules.append(rid);classified.add(rid)
         elif re.fullmatch(r'汇总(?:各项目)?(?:提成|奖金)(?:总)?金额[。.]?',q):
             summary_rules.append(rid);classified.add(rid)
-        elif r.get('kind')=='validation' and '汇总' in q and all(normalized(x) in q for x in (debt_label,risk_label,normal_label)) and re.search(r'=.+合计',q):
+        elif '汇总' in q and any(form in q for form in balance_literals):
             balance.append(rid);classified.add(rid)
+        # Exact prior-period release only: preserve the original condition
+        # without adding a second current-period amount or deduction. Do
+        # not recognize a new formula, current payment or unproven exception.
+        elif not re.search(r'本次|本期|当前|当期|本月|另扣|加发|补发金额[=：:]',q) and (
+              re.fullmatch(r'当[^。；;]{1,100},?(?:会)?把(?:之前|此前|往期)暂(?:时)?未发放的(?:提成|奖金)(?:发放|补发)[。.]?',q) or
+              re.fullmatch(r'如果有(?:奖金|提成)暂缓发放[,，]以[^。；;]{1,20}为单位依据[^。；;]{1,30}情况做(?:奖金|提成)补发[。.]?',q)):
+            releases.append({'rule':rid,'kind':'prior_period_release'});classified.add(rid)
+        elif (re.match(r'^(?:两类|两种|分别).{0,16}(?:分开记|分开列|分别记录)',q) and
+              '补发条件' in q and q.count('补发')>=3 and all(normalized(x) in q for x in (debt_label,risk_label)) and
+              not re.search(r'本次|本期|当前|当期|加发|另扣|补发金额[=：:]',q)):
+            releases.append({'rule':rid,'kind':'separate_release_conditions'});classified.add(rid)
     # Never silently consume a new deduction, exception or different policy.
-    if classified!=set(rules) or not freeze_rules or not summary_rules or not balance:return None
+    # A proven explicit aggregate equality also supplies the total-summary
+    # obligation when the source's separate "sum total and each person"
+    # sentence was correctly kept in the downstream person stage.
+    if classified!=set(rules) or not freeze_rules or not balance:return None
     ids={name:'source_funding:'+name+':'+fingerprint({'gross':rules[gross]['quote'],'risk':rules[risk]['quote'],'debt':rules[debt]['quote'],'role':name})[:12] for name in ('gross','risk','remainder','debt','freeze','payable','alloc','round_delta')}
-    return {'gross':gross,'risk':risk,'normal':normal,'debt':debt,'legacy':legacy,'net':net,'rounding_rules':rounding_rules,'freeze_rules':freeze_rules,'summary_rules':summary_rules+balance,'digits':digits,'condition':condition,'ids':ids,'labels':{'gross':gross_label,'risk':risk_label,'debt':debt_label,'normal':normal_label,'net':pipe_label(rules[net]),'alloc':alloc_label},'rules':list(rules)}
+    return {'gross':gross,'risk':risk,'normal':normal,'debt':debt,'legacy':legacy,'net':net,'rounding_rules':rounding_rules,'freeze_rules':freeze_rules,'summary_rules':summary_rules+balance,'release_conditions':releases,'digits':digits,'condition':condition,'ids':ids,'labels':{'gross':gross_label,'risk':risk_label,'debt':debt_label,'normal':normal_label,'net':pipe_label(rules[net]),'alloc':alloc_label},'rules':list(rules)}
 
 
 def build_residual_funding(plan,rules,available,binding):
@@ -101,10 +119,11 @@ def build_residual_funding(plan,rules,available,binding):
     ps={net_parts[0]:ref(ids['gross']),net_parts[1]:ref(ids['freeze'])};payable=parse(plan['net'],ps,{ids['gross'],ids['freeze']})
     if set(ids.values())&set(known):raise ProgramError('来源资金指标与上游指标ID冲突',owner=owner)
     def metric(label,expr,rids):return {'label':label,'expr':expr,'type':'number','rules':list(dict.fromkeys(rids)),'owner':owner}
+    separation=[r['rule'] for r in plan.get('release_conditions',[]) if r['kind']=='separate_release_conditions']
     metrics={ids['gross']:metric(labels['gross'],gross_expr,[plan['gross']]),
-             ids['risk']:metric(labels['risk'],risk_expr,[plan['risk']]),
+             ids['risk']:metric(labels['risk'],risk_expr,[plan['risk'],*separation]),
              ids['remainder']:metric('无条件暂扣后余额',remainder,[plan['normal']]),
-             ids['debt']:metric(labels['debt'],operation('if',ref(flag),ref(ids['remainder']),0),[plan['debt'],*plan['freeze_rules']]),
+             ids['debt']:metric(labels['debt'],operation('if',ref(flag),ref(ids['remainder']),0),[plan['debt'],*plan['freeze_rules'],*separation]),
              ids['freeze']:metric('全部冻结提成',operation('if',ref(flag),ref(ids['gross']),legacy),[plan['legacy'],*plan['freeze_rules']]),
              ids['payable']:metric(labels['net']+'（未舍入）',payable,[plan['net'],plan['debt']]),
              ids['alloc']:metric(labels['alloc'],operation('round',ref(ids['payable']),plan['digits']),plan['rounding_rules']),

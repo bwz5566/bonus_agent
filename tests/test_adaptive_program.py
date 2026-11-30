@@ -726,9 +726,23 @@ def test_regional_progressive_policy_requires_explicit_dispatch_not_fallback():
         verify_progressive_amounts(bad,schedules,rules,financial_ids={'amount','base'})
     good=deepcopy(bad);good['amount']['expr']={'tier':{'selectors':[key('office')],'cases':[{'values':['N'],'schedule':'A'},{'values':['S'],'schedule':'B'}],'value':ref('base'),'output':'amount'}}
     verify_progressive_amounts(good,schedules,rules,financial_ids={'amount','base'})
+    missing=deepcopy(good);missing['amount']['expr']['tier']['cases'].pop()
+    with pytest.raises(ProgramError,match='显式分类阶梯') as failure:
+        verify_progressive_amounts(missing,schedules,rules,financial_ids={'amount','base'})
+    assert failure.value.details['dispatch_evidence']==[{'metric':'amount','selected_tables':['A'],
+        'missing_tables':['B'],'explicit_selectors':True,'missing_classification_metrics':[]}]
+    rules['R1']['quote']='按区域对应超额累进阶梯比例计算'
+    recoded=deepcopy(good)
+    recoded['source_category:orders:office']={'label':'区域（原文归类）','expr':key('office'),'rules':[]}
+    with pytest.raises(ProgramError,match='显式分类阶梯') as failure:
+        verify_progressive_amounts(recoded,schedules,rules,financial_ids={'amount','base'})
+    assert failure.value.details['dispatch_evidence'][0]['missing_classification_metrics']==['source_category:orders:office']
+    recoded['amount']['expr']['tier']['selectors']=[ref('source_category:orders:office')]
+    verify_progressive_amounts(recoded,schedules,rules,financial_ids={'amount','base'})
 
 
-def test_literal_category_reassignment_uses_physical_field_and_exact_literal():
+@pytest.mark.parametrize('quote_form',['{rule}','分组规定 | {rule}','3. {rule}','分类政策 | 2、 {rule}'])
+def test_literal_category_reassignment_uses_physical_field_and_exact_literal(quote_form):
     from bonus_agent.adaptive_compiler import literal_category_rules,_compile_prefix,_empty_fragment
     c,ds,params,plan,_=fixture()
     # Actual field names differ from the semantic IDs of the contract.
@@ -736,7 +750,7 @@ def test_literal_category_reassignment_uses_physical_field_and_exact_literal():
         src=c.sheets[sheet];i=0 if sheet=='S1' else 1
         src.rows[i]=tuple({'Office':'部门','Agreement':'客户','Contract':'客户'}.get(x,x) for x in src.rows[i])
     scope={'datasets':{'orders':ds['orders']},'population':plan['population']}
-    rules={'R1':{'phase':'project_policy','quote':'当部门=N，客户不等于0008，归类部门为A'}}
+    rules={'R1':{'phase':'project_policy','quote':quote_form.format(rule='当部门=N，客户不等于0008，归类部门为A')}}
     metrics,covered=literal_category_rules(c,scope,rules,{})
     assert covered=={'R1'}
     f=_empty_fragment();f['metrics'].update(metrics)
@@ -744,6 +758,46 @@ def test_literal_category_reassignment_uses_physical_field_and_exact_literal():
     assert {v['key_values']['agreement']:v['metrics']['source_category:orders:office'] for v in p.basis()['projects'].values()}=={'0007':'A','0008':'S'}
     rules['R2']={'phase':'project_policy','quote':'当部门=N，归类部门为B'}
     assert literal_category_rules(c,scope,rules,{})==({},set())
+
+
+@given(label=st.text(alphabet='归类指定适用范围区域部门合同分组政策0123456789',min_size=1,max_size=25),
+       delimiter=st.sampled_from(['，',',','、']),identifier=st.text(alphabet='ABC012(）',min_size=1,max_size=20))
+@settings(max_examples=40)
+def test_category_rule_quote_granularity_preserves_exact_business_values(label,delimiter,identifier):
+    from bonus_agent.adaptive_compiler import _literal_category_clause
+    rule=f'当部门=N{delimiter}客户不等于{identifier}，归类部门为A'
+    expected=(f'部门=N{delimiter}客户不等于{identifier}','部门','A')
+    assert _literal_category_clause(rule)==expected
+    assert _literal_category_clause(f'{label} | {rule}')==expected
+    assert _literal_category_clause(f'示例 | {rule}') is None
+    assert _literal_category_clause(f'{label} | {rule} | 另有规定') is None
+
+
+def test_explicit_category_uses_original_identifier_punctuation_not_model_transcription():
+    from bonus_agent.adaptive_compiler import literal_category_rules,_compile_prefix,_empty_fragment
+    c,ds,_,plan,_=fixture()
+    c.sheets['S1'].rows=[('客户','部门','Period','Net'),('合同(甲）','N','202701',100),('合同(甲)','N','202701',200)]
+    c.sheets['S2'].rows=[('January transactions',),('Revenue','Period','部门','客户'),(50,'202701','N','合同(甲）')]
+    scope={'datasets':{'orders':ds['orders']},'population':plan['population']}
+    r={'R8':{'phase':'project_policy','quote':'所属类别 | 当部门=N，客户不等于合同(甲），归类部门为A'}}
+    metrics,covered=literal_category_rules(c,scope,r,{})
+    assert covered=={'R8'}
+    f=_empty_fragment();f['metrics'].update(metrics)
+    p=_compile_prefix(c,scope['datasets'],scope['population'],f,'2027-01')
+    assert {x['key_values']['agreement']:x['metrics']['source_category:orders:office'] for x in p.basis()['projects'].values()}=={'合同(甲）':'N','合同(甲)':'A'}
+
+
+def test_explicit_unassigned_role_funds_are_not_project_withholding():
+    from bonus_agent.adaptive_compiler import normalize_calculation_phases
+    units={'U1':{'text':'角色没分完的金额归入事业奖金池，按角色单独列出未分配金额。'},
+        'U2':{'text':'服务支持 部分单独列出金额，记为“服务支持未分配”单独保留；'},
+        'U3':{'text':'报表显示各角色分配金额。'},
+        'U4':{'text':'每项目扣减后正常分配金额。'}}
+    roles={f'{uid}:1':{'unit':uid,'quote':u['text'],'phase':'hold_policy','level':'primary','operation':'funding','formula':None} for uid,u in units.items()}
+    roles['U3:1'].update(phase='export',level='report',operation='report')
+    normalize_calculation_phases(Catalog([]),units,roles)
+    assert [(roles[f'U{i}:1']['phase'],roles[f'U{i}:1']['level']) for i in (1,2)]==[('roster','person'),('roster','person')]
+    assert roles['U3:1']['phase']=='export' and roles['U4:1']['phase']=='hold_policy'
 
 
 def test_compound_source_amount_name_and_literal_citation_are_not_new_operands():
@@ -881,7 +935,17 @@ def test_explicit_group_budget_uses_full_month_category_and_bound_reference_not_
     actual={v['key_values']['order']:(v['metrics'][total],v['metrics'][denom],v['metrics'][ratio],v['metrics'][factor]) for v in b['projects'].values()}
     assert actual=={'A':(D(120),D(200),D('.6'),D('.5')),'B':(D(120),D(200),D('.6'),D('.5')),'C':(D(60),D(0),None,D(1)),'D':(D(40),None,None,D(1))}
     missing=deepcopy(ds);missing['budget']['relationships']=[]
-    assert source_group_budget_coefficients(c,scope,missing,units,rules,attrs,schedules,'2027-01',probe)==({},set(),{})
+    # A missing reverse FK does not mean the explicitly described optional
+    # lookup is ambiguous. Its witnessed unique physical grain is sufficient.
+    whole_row=deepcopy(rules);whole_row['R1']['quote']=units['S']['text']
+    inferred,covered2,proof2=source_group_budget_coefficients(c,scope,missing,units,whole_row,attrs,schedules,'2027-01',probe)
+    assert inferred==metrics and covered2==covered
+    assert proof2['R1']['derived_reference_relation']['target_fields']==['month','shop']
+    unproved=deepcopy(missing);unproved['budget']['rules']=[];unproved['budget']['grain']['rules']=[]
+    assert source_group_budget_coefficients(c,scope,unproved,units,whole_row,attrs,schedules,'2027-01',probe)==({},set(),{})
+    ambiguous=deepcopy(missing);ambiguous['budget']['grain']['keys'].append('extra')
+    ambiguous['budget']['fields']['extra']={'kind':'month','nullable':False}
+    assert source_group_budget_coefficients(c,scope,ambiguous,units,whole_row,attrs,schedules,'2027-01',probe)==({},set(),{})
     c.sheets['S2'].rows.append(('202701','NORTH',200))
     with pytest.raises(ProgramError,match='不同实际关联键'):
         source_group_budget_coefficients(c,scope,ds,units,rules,attrs,schedules,'2027-01',probe)

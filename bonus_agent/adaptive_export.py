@@ -547,7 +547,9 @@ def write_adaptive_workbook(path,basis,settlement,state,*,layout=None):
             for rid,record in all_coverage.items():
                 clause=record['clause'];applicability=record.get('applicability')
                 detail={'components':record['components'],'applicability':applicability} if applicability else record['components']
-                ledger.write_row(lr,0,[rid,clause['phase'],clause['quote'][:32760],_json(detail)[:32760],'另期条件规则：本期未提供独立触发凭证' if applicability else '已进入执行合同']);lr+=1
+                scope_note=('当前暂扣已分列；另期补发需实际触发凭证' if applicability and applicability.get('kind')=='separate_release_conditions'
+                            else '另期条件规则：本期未提供独立触发凭证' if applicability else '已进入执行合同')
+                ledger.write_row(lr,0,[rid,clause['phase'],clause['quote'][:32760],_json(detail)[:32760],scope_note]);lr+=1
             for uid,item in state.get('adaptive_rule_decisions',basis.get('rule_unit_decisions',{})).items():
                 ledger.write_row(lr,0,[uid,item['disposition'],item['reason'],item['file']+'/'+item['where'],'来源已覆盖']);lr+=1
             for fallback in fallbacks:

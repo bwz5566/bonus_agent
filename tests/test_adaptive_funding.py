@@ -46,6 +46,30 @@ def test_explicit_residual_funding_preserves_signed_total_and_two_destinations()
     assert recognize_residual_funding(rules) is None
 
 
+def test_explicit_balance_and_prior_release_rules_keep_current_funding_unchanged():
+    rules=source_rules()
+    original=recognize_residual_funding(rules)
+    rules.pop('t')  # The aggregate balance proves the current totals itself.
+    rules['b']['kind']='policy'
+    rules['past']={'quote':'当客户处理完质检问题, 会把之前暂时未发放的奖金发放。','formula':None,'kind':'policy'}
+    rules['period']={'quote':'如果有奖金暂缓发放，以季度为单位依据回款情况做奖金补发。','formula':None,'kind':'policy'}
+    rules['conditions']={'quote':'两类暂扣分开记，因为补发条件不同：结清后补发「欠付暂扣」，处理质检与滞留后补发「质检+滞留暂扣」。','formula':None,'kind':'validation'}
+    actual=recognize_residual_funding(rules);assert actual is not None
+    assert actual['ids']==original['ids']
+    assert actual['release_conditions']==[{'rule':'past','kind':'prior_period_release'},
+        {'rule':'period','kind':'prior_period_release'},{'rule':'conditions','kind':'separate_release_conditions'}]
+    upstream={'metrics':{'amount':metric('实际基数',100),'rate':metric('费率',.1),'qc':metric('质检系数',.9),'storage':metric('滞留系数',.8),'blocked':metric('欠付冻结标记',True,'bool')}}
+    binding={'gross_symbols':{'基数':ref('amount'),'费率':ref('rate')},'risk_symbols':{'奖金总额':ref(actual['ids']['gross']),'质检系数':ref('qc'),'滞留系数':ref('storage')},'freeze_flag':'blocked'}
+    old=build_residual_funding(original,source_rules(),upstream,binding)
+    new=build_residual_funding(actual,rules,upstream,binding)
+    assert {mid:m['expr'] for mid,m in old['metrics'].items()}=={mid:m['expr'] for mid,m in new['metrics'].items()}
+    assert 'conditions' in new['metrics'][actual['ids']['risk']]['rules']
+    assert 'conditions' in new['metrics'][actual['ids']['debt']]['rules']
+    assert {'past','period','conditions'}<=set(new['funding']['rules'])
+    replay_residual_funding(actual,rules,upstream,new)
+    rules['current']={'quote':'本期额外补发上月暂扣金额的50%。','formula':None,'kind':'policy'}
+    assert recognize_residual_funding(rules) is None
+
 def test_shared_query_export_paginates_and_retains_every_project(tmp_path,monkeypatch):
     import bonus_agent.adaptive_export as exp
     monkeypatch.setattr(exp,'EXCEL_MAX_ROWS',8)

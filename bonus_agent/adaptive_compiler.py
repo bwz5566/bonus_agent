@@ -44,7 +44,7 @@ EXPRESSION_HELP+='\n支持的op：'+', '.join(OPERATORS)
 EXPRESSION_HELP+='\n成员资格写 {"op":"in","args":[待判断值,"类别A","类别B"]}，等价于第二项为成员列表的写法。months_between参数严格为[起始实际日期/年月,结束实际日期/年月]，返回结束减起始的月数，例如202411到202601为14个月。month()只返回1–12；需完整年月用year_month()或指标type="month"（YYYYMM），日期可直接进入months_between。'
 EXPRESSION_HELP+='\n同一物理阶梯表可用紧凑 layout 替代 bands：纵向 {"orientation":"rows","table":"T编号","rows":[实际行号],"band_column":实际区间列整数,"rate_column":实际费率列整数}；横向 {"orientation":"columns","table":"T编号","columns":[实际列号],"band_row":实际行号,"rate_row":实际行号}。也可用sheet与实际列字母。不能省略真实档位。'
 
-EXPRESSION_HELP+='\n按类别选择不同制度阶梯：{"tier":{"selectors":[{"ref":"已编译实际类别指标"},{"ref":"另一类别指标"}],"cases":[{"values":["实际源类别值","实际另一类别值"],"schedule":"实际阶梯ID"}],"value":{"ref":"计算基数"},"output":"amount/rate"}}。每个实际取值组合必须精确命中一项；禁止默认阶梯。制度标题与实际源类别不是同一字段，须用actual_categories的实际值和原文适用范围逐项对应；不可用标题猜源表值。'
+EXPRESSION_HELP+='\n按类别选择不同制度阶梯：{"tier":{"selectors":[{"ref":"已编译实际类别指标"},{"ref":"另一类别指标"}],"cases":[{"values":["实际源类别值","实际另一类别值"],"schedule":"实际阶梯ID"}],"value":{"ref":"计算基数"},"output":"amount/rate"}}。每个实际取值组合必须精确命中一项；禁止默认阶梯。制度标题与实际源类别不是同一字段，须用actual_categories的实际值和原文适用范围逐项对应；不可用标题猜源表值。使用原文归类时须直接复用已经从物理字段及原字面值编译的source_category指标，不能用近似文字重新归类；按原类别计算的其他指标仍遵守其原文适用范围。actual_categories是当前对象的观测域而非全制度定义：本期没有对象不等于有原文依据的政策分支无效；不得仅为消除观测域外的分支而重复取值或遗漏原文要求的阶梯表。'
 
 DATASET_HELP='''数据集合同：datasets={"语义ID":{"label":"用途","fields":{"语义字段":{"kind":"id/text/number/money/ratio/month/date/bool","nullable":false,"unit":"raw/percent/wan/yi（可省默认raw）","normalize":"trim/casefold（可省）","minimum":明确下界（可省）, "maximum":明确上界（可省）, "allowed":[明确允许原值]（可省）, "rules":[字段校验条款ID]（可省）}},"sources":[{"sheet":"实际S编号","header_row":实际行号,"columns":{"语义字段":"列字母"},"start_row":首数据行（可省）, "end_row":末行（可省）, "skip":[{"column":"实际判断列","values":[实际排除原值],"reason":"排除理由","rules":[条款ID]}]（可省）}],"grain":{"kind":"detail/unique","keys":[行身份字段，如预算唯一对象或明细单号；明细无唯一号可空],"duplicates":"error/identical","rules":[条款ID]},"relationships":[{"fields":[外键字段],"target":"已定义的目标数据集ID","target_fields":[真实目标键],"cardinality":"exactly_one/at_least_one/optional_unique","rules":[条款ID]}]（可省）,"rules":[条款ID]}}。
 同一语义数据集可绑定多源，每个来源单独列位置/表头；不同来源单位时 columns字段值可为{"column":"实际列","unit":"raw/percent/wan/yi"}。实际标题提供月度的宽表可用 constants:{"月份字段":{"period":"month"}}；不能把不知月份的表当本月。同一语义列恰有一个来源；缺值保持null，0不是缺失。先明确原始明细还是已汇总唯一对象，再定义去重/加总；不要根据金额猜。'''
@@ -104,10 +104,19 @@ def normalize_calculation_phases(catalog,units,obligations):
     for rid,rule in obligations.items():
         source=units[rule['unit']]
         if source.get('authority'):continue
+        quote=rule['quote']
+        # An explicit role remainder is a destination inside person/role
+        # settlement, not a second project-level withholding. A named
+        # pending bucket also has that meaning when its quoted label repeats
+        # the exact named part being left unassigned.
+        pending_named=re.search(r'(?:^|[。；;\n])\s*[-*]?\s*([^\s，,。；;：:]{1,30})\s*(?:部分|角色)[^。；;]{0,50}记为[“「"]([^”」"]+)未分配[”」"][^。；;]{0,20}(?:挂着|待分配|单独保留)',quote)
+        if ((re.search(r'角色.{0,25}(?:没分完|未分完|未分配|分配剩余)',quote) and re.search(r'算进|归入|记为|保留|单独列出',quote)) or
+            (pending_named and normalized(pending_named[1])==normalized(pending_named[2]))):
+            rule.update(phase='roster',level='person',operation='assignment');continue
         # A field list or report requirement cannot become a new financial
         # indicator just because it contains a coefficient name.
         if rule['phase']=='export' or rule.get('level')=='report':continue
-        quote=rule['quote'];text=source['text'];subject=normalized(text.split('|',1)[0]) if '|' in text else normalized(quote)
+        text=source['text'];subject=normalized(text.split('|',1)[0]) if '|' in text else normalized(quote)
         if re.search(r'计算基数|计提基数|阶梯基数',quote) and re.search(r'负数|负基数|负的提成',quote) and re.search(r'阶梯|累进',quote) and not re.search(r'个人|人员|员工|每人',quote):
             rule.update(phase='project_policy',level='primary',operation='calculation');continue
         # Classification must precede the financial schedule it selects.
@@ -175,7 +184,7 @@ def verify_progressive_amounts(metrics,schedules,obligations,*,required_ids=None
         return []
     available=set(metrics) if financial_ids is None else set(financial_ids)
     for rid in explicit:
-        found=False;dispatch_ok=False
+        found=False;dispatch_ok=False;dispatch_evidence=[]
         linked_tables={s.get('layout',{}).get('table') for s in schedules.values() if s.get('method')=='progressive' and rid in s.get('rules',[])}-{None}
         requires_dispatch=len(linked_tables)>1 and bool(re.search(r'按.{0,8}(?:区域|地区|类别|类型).{0,12}(?:对应|分别|适用).{0,16}(?:阶梯|累进)',obligations[rid]['quote']))
         recoded={mid for mid,m in metrics.items() if mid.startswith('source_category:') and m['label'].split('（',1)[0] in obligations[rid]['quote']}
@@ -183,15 +192,23 @@ def verify_progressive_amounts(metrics,schedules,obligations,*,required_ids=None
             seen=set() if seen is None else seen
             refs=_metric_refs(expr)-seen
             return refs|set().union(*(depends(metrics[x]['expr'],seen|refs) for x in refs if x in metrics))
-        for mid in available:
+        for mid in sorted(available):
             m=metrics[mid];nodes=tier_amount_nodes(m['expr'],{mid});used=set().union(*(ids for _,ids in nodes))
             if used and (rid in m['rules'] or any(rid in schedules[s].get('rules',[]) for s in used)):
                 found=True
                 tables={schedules[s].get('layout',{}).get('table') for s in used}-{None}
-                if linked_tables<=tables and all('selectors' in t and 'cases' in t and recoded<=depends(t['selectors']) for t,_ in nodes):dispatch_ok=True
+                explicit_selectors=all('selectors' in t and 'cases' in t for t,_ in nodes)
+                missing_categories=set().union(*(recoded-depends(t.get('selectors',[])) for t,_ in nodes))
+                dispatch_evidence.append({'metric':mid,'selected_tables':sorted(tables),
+                    'missing_tables':sorted(linked_tables-tables),'explicit_selectors':explicit_selectors,
+                    'missing_classification_metrics':sorted(missing_categories)})
+                if linked_tables<=tables and explicit_selectors and not missing_categories:dispatch_ok=True
                 if not requires_dispatch or dispatch_ok:break
         if not found:raise ProgramError('原文明确超额累进阶梯金额；实际可达金额指标未使用method=progressive的tier output=amount，不能仅取整档费率乘全部基数',owner=owner,kind='coverage',rules=[rid],details={'actual_rule':obligations[rid]['quote']})
-        if requires_dispatch and not dispatch_ok:raise ProgramError('原文要求按实际类别对应多张阶梯表；必须使用显式分类阶梯 selectors/cases 覆盖实际源类别和对应费率表，并使用原文归类后的类别，禁止嵌套IF落入默认阶梯',owner=owner,kind='coverage',rules=[rid],details={'actual_rule':obligations[rid]['quote'],'required_tables':sorted(linked_tables),'required_classification_metrics':sorted(recoded)})
+        if requires_dispatch and not dispatch_ok:
+            raise ProgramError('原文要求按实际类别对应多张阶梯表；显式分类阶梯的实际选择器、制度表或原文归类指标覆盖不足。请核对dispatch_evidence的缺项，保留有制度证据的分支，不得用重复类别或默认阶梯代替。',owner=owner,kind='coverage',rules=[rid],
+                details={'actual_rule':obligations[rid]['quote'],'required_tables':sorted(linked_tables),'required_classification_metrics':sorted(recoded),
+                         'dispatch_evidence':dispatch_evidence})
 
 
 def _merge_map(target,incoming,label,owner):
@@ -272,6 +289,32 @@ def source_attributes(scope,program=None):
     return result
 
 
+def _explicit_rule_texts(quote):
+    """Candidates for literal grammars without changing the source citation.
+
+    Verified rule quotes may cite either the operative cell or the complete
+    two-cell row ("label | rule"). Ignore descriptions of example/obsolete
+    rules and do not interpret ambiguous multi-cell rows as one instruction.
+    """
+    raw=quote.strip()
+    candidates=[raw]
+    cells=re.split(r'\s+\|\s+',raw)
+    if len(cells)==2:
+        label,body=cells
+        if (label.strip() and len(label)<=80 and not re.search(r'[。；;！？!?\n]|示例|例如|举例|废止|作废|旧规则|草案|暂不适用',label)):
+            candidates.append(body.strip())
+    return [text for text in candidates if not re.search(r'\s+\|\s+',text)]
+
+
+def _literal_category_clause(quote):
+    """Recognize a complete explicit reassignment with exact source values."""
+    for text in _explicit_rule_texts(quote):
+        text=re.sub(r'^\d+[.．、)]\s*','',text)
+        if matched:=re.fullmatch(r'当\s*(.+?)[,，、;；]\s*(?:将)?归类\s*(.+?)\s*为\s*(.+?)[。.]?',text):
+            return matched.groups()
+    return None
+
+
 def literal_category_rules(catalog,scope,obligations,attributes):
     """Compile only explicit, fully bound text-category reassignment rules.
 
@@ -294,9 +337,9 @@ def literal_category_rules(catalog,scope,obligations,attributes):
     candidates=defaultdict(list)
     for rid,r in obligations.items():
         if r['phase']!='project_policy':continue
-        found=re.fullmatch(r'当\s*(.+?)[,，、;；]\s*(?:将)?归类\s*(.+?)\s*为\s*(.+?)[。.]?',r['quote'].strip())
+        found=_literal_category_clause(r['quote'])
         if not found:continue
-        condition,target,value=found.groups();dest=resolve(target)
+        condition,target,value=found;dest=resolve(target)
         if dest is None or not value.strip() or re.search(r'[，,；;]',value):continue
         predicates=[]
         for item in re.split(r'[,，、]|且|并且',condition):
@@ -402,7 +445,7 @@ def source_period_averages(catalog,scope,obligations,period,program):
                             {'query':{**shared,'aggregate':'count_distinct','value':{'field':month}}}]}
     ident=f'source_period_average:{pop["dataset"]}:{group}:{month}:{amount}'
     result={ident:{'label':f'{group} 本年累计至对象月的实际出货月份平均金额','expr':expr,'type':'number','rules':list(definitions),'owner':'coefficient_policy'}}
-    pure={rid for rid,r in definitions.items() if re.match(r'^(?:\d+[.、]\s*)?月平均出货',r['quote']) and not re.search(r'快照|暂扣|冻结',r['quote'])}
+    pure={rid for rid,r in definitions.items() if any(re.match(r'^(?:\d+[.、]\s*)?月平均出货',text) for text in _explicit_rule_texts(r['quote'])) and not re.search(r'快照|暂扣|冻结',r['quote'])}
     return result,pure
 
 
@@ -452,6 +495,39 @@ def source_group_budget_coefficients(catalog,scope,datasets,units,obligations,at
             if None in resolved:return None
             result.extend(resolved)
         return result if len(result)==len(set(result)) and set(relation['target_fields'])<=set(result) else None
+    def explicit_budget_relation(text,data,rid):
+        """A witnessed optional budget lookup is not a mandatory reverse FK.
+
+        When the compiler has already reviewed the unique physical budget
+        grain but did not declare a reverse relationship, derive the mapping
+        ONLY from the complete explicit source dimension clause. Every key
+        must resolve exactly once; competing declarations stay unresolved.
+        """
+        keys=data['grain']['keys']
+        if rid not in set(data.get('rules',[])+data['grain'].get('rules',[])):return None
+        ref_aliases=physical_aliases(data);pairs=[]
+        def ref_fields(label):
+            matches=set(ref_aliases.get(normalized(label),()))&set(keys)
+            if not matches and normalized(label) in ('月','月份','所属月份','核算月份','当月'):
+                matches={k for k in keys if data['fields'][k]['kind']=='month'}
+            return matches
+        def equal_kind(reference,source):
+            a=data['fields'][reference]['kind'];b=ds['fields'][source]['kind']
+            return a==b or {a,b}<={'text','id'}
+        for clause in re.split(r'[,，、]',text):
+            labels=re.split(r'与|及|和',clause)
+            if len(labels)==1:directions=[(labels[0],labels[0])]
+            elif len(labels)==2:directions=[(labels[0],labels[1]),(labels[1],labels[0])]
+            else:return None
+            choices={(reference,source) for slabel,rlabel in directions
+                     if (source:=raw_field(slabel)) is not None
+                     for reference in ref_fields(rlabel) if equal_kind(reference,source)}
+            if len(choices)!=1:return None
+            pairs.append(next(iter(choices)))
+        mapping=dict(pairs)
+        if len(mapping)!=len(pairs) or set(mapping)!=set(keys) or len(set(mapping.values()))!=len(pairs):return None
+        return {'fields':list(keys),'target':pop['dataset'],'target_fields':[mapping[k] for k in keys],
+                'cardinality':'optional_many','rules':[rid],'derived_from_explicit_dimensions':True}
     def node(label,expr,rids):return {'label':label,'expr':expr,'type':'number','rules':list(dict.fromkeys(rids)),'owner':'coefficient_policy'}
     def ref(mid):return {'ref':mid}
     def operation(op,*args):return {'op':op,'args':list(args)}
@@ -495,7 +571,8 @@ def source_group_budget_coefficients(catalog,scope,datasets,units,obligations,at
     for rid,r in obligations.items():
         if r['phase']!='coefficient_policy' or r.get('formula'):continue
         quote=normalized(r['quote'])
-        m=re.fullmatch(r'对应(.+?)[,，、](?:求和|汇总|合计)([^/,，]+)/([^,，]+)[,，]查不到(.+?)时[,，]匹配系数指定(?:为)?([+-]?\d+(?:\.\d+)?)[。.]?',quote)
+        m=next((matched for text in _explicit_rule_texts(r['quote']) if (matched:=re.fullmatch(
+            r'对应(.+?)[,，、](?:求和|汇总|合计)([^/,，]+)/([^,，]+)[,，]查不到(.+?)时[,，]匹配系数指定(?:为)?([+-]?\d+(?:\.\d+)?)[。.]?',normalized(text)))),None)
         if m and '预算' in m[3] and '预算' in m[4]:definitions[rid]=m
         if re.search(r'达成(?:率|比例).*查不到预算',quote) and re.search(r'预算(?:为|等于|=)0',quote):
             z=re.search(r'系数(?:指定|固定|取)(?:为)?([+-]?\d+(?:\.\d+)?)',quote)
@@ -511,7 +588,9 @@ def source_group_budget_coefficients(catalog,scope,datasets,units,obligations,at
             if name==pop['dataset'] or '预算' not in normalized(data['label']) or data['grain']['kind']!='unique':continue
             values=[k for k,v in data['fields'].items() if v['kind']=='money']
             if len(values)!=1:continue
-            for relation in data.get('relationships',[]):
+            relationships=[rel for rel in data.get('relationships',[]) if rel['target']==pop['dataset']]
+            if not relationships and (derived:=explicit_budget_relation(m[1],data,rid)):relationships=[derived]
+            for relation in relationships:
                 if relation['target']!=pop['dataset'] or rid not in relation.get('rules',[]) or set(relation['fields'])!=set(data['grain']['keys']):continue
                 dims=dimensions(m[1],data,relation)
                 if dims and any(ds['fields'][x]['kind']=='month' for x in dims):candidates.append((name,values[0],dict(zip(relation['fields'],map(operand,relation['target_fields']))),dims,relation))
@@ -528,7 +607,9 @@ def source_group_budget_coefficients(catalog,scope,datasets,units,obligations,at
         if zero:missing=operation('or',missing,operation('eq',ref(denom),0))
         metrics[ratio]=node(subject,operation('if',missing,None,operation('div',ref(total),ref(denom))),[rid,*zero])
         metrics[factor]=node(f'{prefix}达成系数',operation('if',operation('is_missing',ref(ratio)),{'num':str(fallback)},{'tier':{'schedule':sid,'value':ref(ratio),'output':'rate'}}),[rid,*zero,*schedules[sid].get('rules',[])])
-        compiled[rid]={'prefix':prefix,'metrics':(total,denom,ratio,factor),'fallback':fallback,'schedule':sid,'dimensions':dims,'budget_dataset':name,'budget_match':original_match,'casefold_evidence':casefold_evidence,'amount_field':amount};covered.add(rid)
+        compiled[rid]={'prefix':prefix,'metrics':(total,denom,ratio,factor),'fallback':fallback,'schedule':sid,'dimensions':dims,'budget_dataset':name,'budget_match':original_match,'casefold_evidence':casefold_evidence,'amount_field':amount}
+        if relation.get('derived_from_explicit_dimensions'):compiled[rid]['derived_reference_relation']=relation
+        covered.add(rid)
     # Shared definitions are covered only when all of their explicit grouped
     # ratio implementations have been materialized. Do not silently consume
     # a partially implemented policy.
@@ -1330,7 +1411,7 @@ def replay_basis(catalog,saved,period):
         raise ProgramError('已保存分组销售及预算系数未使用实际原文分组和唯一参考关系',owner='coefficient_policy',kind='coverage')
     if 'source_attributes' in parts and parts['source_attributes'].get('metrics')!=attrs:
         raise ProgramError('底层原始属性与实际唯一粒度合同不一致',owner='scope_mapping',kind='binding')
-    fragment['metrics'].update(attrs)
+    fragment['metrics'].update(attrs);source_plan=None
     for phase in METRIC_PHASES:
         if phase=='hold_policy' and str(parts[phase]['funding']['total']).startswith('source_funding:'):
             source_plan=recognize_residual_funding(_clauses_for(obligations,phase))
@@ -1353,6 +1434,11 @@ def replay_basis(catalog,saved,period):
     proof=coverage(obligations,{ph:parts[ph] for ph in BASIS_PHASES},phases=BASIS_PHASES,
                    formula_bindings=fragment['formula_bindings'],metrics=fragment['metrics'],parameters=inputs.parameters,
                    keys=p.keys,financial_metrics=_financial_metrics(p))
+    if source_plan:
+        for rule in source_plan.get('release_conditions',[]):
+            rid=rule['rule']
+            proof[rid]['applicability']={'kind':rule['kind'],'actual_rule':obligations[rid]['quote'],
+                'current_scope':'仅计算当前主对象及两个已明确的暂扣去向；往期补发须按另期实际触发凭证核算'}
     basis=p.basis();validate_explicit_zero_exclusion(catalog,scope,scope_rules,p)
     basis['rule_coverage']=proof;basis['data_bindings']=inputs.diagnostics
     # Roster/output rule decisions are not part of the monetary basis. They
