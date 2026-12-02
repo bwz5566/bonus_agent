@@ -70,7 +70,35 @@ def describe_adaptive_failure(diagnostic):
     cause='当前步骤产生了不符合验收条件的结果或定义。'
     problem=text or '该步骤尚未取得通过回执。'
     steps=['先核对当前实际原文、字段及计算依赖。','只修改有实际反例的责任合同，再运行全部受影响对象的检查。']
-    if code.startswith('segment_'):
+    if code=='population_period_scope':
+        category='program';title='选择了多个月份，但程序的当前筛选只保留了最后一个月。'
+        cause=f"实际核算期间是 {d.get('actual_period','多月')}，当前公式却按 {d.get('last_month','最后一月')} 过滤主明细。"
+        problem='即使后面的公式全部正确，前面漏掉的月份也不会参与奖金核算，导致总额少算。'
+        if d.get('required_full_period_witness'):facts.append('材料的实际全期范围原文：'+_show(d['required_full_period_witness'],480)+'。')
+        if d.get('explicit_last_month_witness'):facts.append('材料的实际末月范围原文：'+_show(d['explicit_last_month_witness'],480)+'。')
+        steps=['先按当前实际材料核对纳入计算的期间；原文明确所有所选月份时，由程序改为完整期间筛选，其他剔除条件不变。','若原文确实只计算最后一个月或有冲突，再请财务确认范围；不要为了通过检查删掉其他真实业务条件。']
+    elif code=='segment_history_source_conflict':
+        category='program';title='多个制度区间计算历史平均时，使用的实际历史来源或筛选条件不一致。';cause=text
+        problem='不能把新费率生效当作历史出货从零开始，也不能用现在的排除条件随意改写以前月份的实际范围。'
+        facts.append('其他区间筛选：'+_show(d.get('other_filter'),360)+'；当前筛选：'+_show(d.get('actual_filter'),360)+'。')
+        facts.append(f"当前读到历史明细 {d.get('actual_history_rows','未知')} 条，其他区间 {d.get('other_history_rows','未知')} 条。")
+        steps=['先由程序核对同一份实际明细和适用月份、所有真实排除条件；属于相同历史规则时统一历史来源。','若制度确实改变以前/之后历史口径，请确认历史应该用原日期有效规则还是统一回顾口径，再重验受影响指标。不要反复点击重试原错误。']
+    elif code in ('segment_person_program','segment_person_contract_conflict','segment_person_source_conflict'):
+        category='program';title='各制度期间的项目金额已分开核算，人员最终发放还需要一次全期核对。'
+        cause=text
+        if code=='segment_person_source_conflict':
+            problem='不同期间人员公式读到的人员名单、考核或预发来源不一致。直接选一份可能多扣或漏扣。'
+            if d.get('actual_input_conflicts'):facts.append('实际不同的来源/字段：'+_show(d['actual_input_conflicts'],600)+'。')
+        elif code=='segment_person_contract_conflict':
+            problem='不同期间生成的人员计算合同或有效人员规则不是同一份，不能按其中任意一份累计计算。'
+            if d.get('contract_difference'):facts.append('实际计算字段差异：'+_show(d['contract_difference'],520)+'。')
+            if d.get('source_rule_difference'):facts.append('实际规则原文差异：'+_show(d['source_rule_difference'],520)+'。')
+        else:
+            problem='还不能从真实规则证明先按人员累计全部项目，再统一计算个人系数、抵扣和实发，还是需要各月分别计算。'
+            if d.get('conflicting_scope'):facts.append('实际可能冲突的规则：'+_show(d['conflicting_scope'],600)+'。')
+            if d.get('scope_evidence'):facts.append('已识别的全期累计原文：'+_show(d['scope_evidence'],600)+'。')
+        steps=['不用反复重试项目总额；保留已经复核的各期间项目和归属明细。','如果实际原文已明确全期一次计算，程序只需统一人员计算合同和真实完整来源；不应要求财务编技术公式。','如果材料确实没有说明或互相冲突，请通过本期规则修订明确人员系数、封顶、预发抵扣是全期一次还是各月分别执行。例如两段归属分别100和80，同一笔预发30只应全期抵扣一次时为150元，分别抵扣会错误少发30元。']
+    elif code.startswith('segment_'):
         category='program';title='多个制度生效期间已被分开核算，但存在需要全期统一处理的实际规则。'
         cause=text
         problem='不能用各区间已经舍入或抵扣的人员金额直接相加，也不能让某一版制度覆盖不适用的月份。'

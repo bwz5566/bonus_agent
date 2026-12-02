@@ -1011,6 +1011,26 @@ CONTRIBUTION_DATASET='approved_contributions'
 CONTRIBUTION_FIELDS={'project':'id','role_id':'id','person_id':'id','name':'text','name_is_identity':'bool','raw':'money','rounded_record':'money','destination':'text'}
 
 
+def exact_contribution(row):
+    """Read the verified rational contribution, not its Decimal display.
+
+    Old callers can pass a terminating Decimal when there is no rational
+    receipt. Formal multi-layer settlement always supplies the receipt from
+    the original project evaluator so a repeating share cannot change a tie.
+    """
+    raw=row['raw'];value=row.get('exact_raw')
+    try:display=_decimal(raw)
+    except (ValueError,TypeError,ArithmeticError) as exc:raise ProgramError('逐角色原值不是有效金额',owner='roster',kind='arithmetic',key=row.get('project')) from exc
+    if not display.is_finite():raise ProgramError('逐角色原值不是有限金额',owner='roster',kind='arithmetic',key=row.get('project'))
+    if value is None:return raw if isinstance(raw,F) else F(display)
+    if not isinstance(value,(list,tuple)) or len(value)!=2 or any(type(v) is not int for v in value) or value[1]<=0:
+        raise ProgramError('精确归属金额回执无效',owner='roster',kind='arithmetic',key=row.get('project'))
+    exact=F(*value)
+    if not _same(display,exact):
+        raise ProgramError('精确归属金额与实际逐角色原值不一致',owner='roster',kind='arithmetic',key=row.get('project'),details={'actual_raw':raw,'exact_raw':value})
+    return exact
+
+
 def personal_program_inputs(inputs,settlement):
     """An immutable standard data relation derived from confirmed project money.
 
@@ -1021,9 +1041,9 @@ def personal_program_inputs(inputs,settlement):
     digits=settlement['rounding']['digits'];rows=[]
     for i,r in enumerate(settlement['rows'],1):
         if r['destination']!='person':continue
-        raw=r['raw'];values={'project':r['project'],'role_id':r['role_id'],'person_id':r['person_id'],'name':r.get('original_identity_display',r['name']),
+        raw=exact_contribution(r);values={'project':r['project'],'role_id':r['role_id'],'person_id':r['person_id'],'name':r.get('original_identity_display',r['name']),
             'name_is_identity':bool(r.get('name_is_identity')),
-            'raw':raw,'rounded_record':_round(raw,digits,False) if settlement['rounding']['when']=='per_record' else raw,'destination':'person'}
+            'raw':raw,'rounded_record':_round(raw,digits,True) if settlement['rounding']['when']=='per_record' else raw,'destination':'person'}
         where=f'已确认项目归属/{r["project"]}/{r["role_id"]}/{i}'
         rows.append(Record(values,where,{k:where+'/'+k for k in values}))
     return Inputs({**inputs.datasets,CONTRIBUTION_DATASET:Dataset({k:{'kind':v,'nullable':False} for k,v in CONTRIBUTION_FIELDS.items()},tuple(rows))},
@@ -1052,7 +1072,7 @@ def apply_person_program(inputs,basis,settlement,spec,period,*,program_validator
     # rather than disappearing with the group-by on the contribution table.
     try:result=p.basis()
     except ProgramError as exc:exc.owner='roster';raise
-    people=[];attrib_by_id=defaultdict(lambda:D(0));names_by_id={}
+    people=[];attrib_by_id=defaultdict(F);names_by_id={}
     with localcontext() as ctx:
         ctx.prec=40
         for row in p.inputs.datasets[CONTRIBUTION_DATASET].rows:
@@ -1070,13 +1090,16 @@ def apply_person_program(inputs,basis,settlement,spec,period,*,program_validator
             seen.add(pid)
             if pid in names_by_id and names_by_id[pid]!=name:raise ProgramError(f'人员层主数据 {pid}/{name} 与项目归属姓名 {names_by_id[pid]} 不一致',owner='roster',kind='data')
             actual=p._num(metrics[spec['attributed_metric']]);expected=attrib_by_id[pid]
-            if not _same(actual,expected):raise ProgramError(f'人员 {pid} 已确认项目归属金额 {expected} 与人员公式取数 {actual} 不一致',owner='roster',key=pid,metric=spec['attributed_metric'],kind='balance')
+            exact_actual=p._num(p._contexts[project][1].metrics[spec['attributed_metric']])
+            if F(exact_actual)!=expected or not _same(actual,expected):raise ProgramError(f'人员 {pid} 已确认项目归属金额 {_decimal(expected)} 与人员公式取数 {actual} 不一致',owner='roster',key=pid,metric=spec['attributed_metric'],kind='balance')
             people.append({'id':pid,'name':name,'raw':person['total'],'amount':person['alloc'],'destination':'person','attributed':actual,
                            'entitled':person['total'],'payable':person['payable'],'destinations':person['destinations'],'metrics':metrics,'person_project':project})
         absent=set(attrib_by_id)-seen
         if absent:raise ProgramError(f'已确认项目归属 {sorted(absent)} 未进入人员主集合',owner='roster',kind='data')
-        named_raw=sum((r['raw'] for r in settlement['rows'] if r['destination']=='person'),D(0))
-        pending_raw=sum((r['raw'] for r in settlement['rows'] if r['destination']=='pending'),D(0))
+        named_raw=sum((exact_contribution(r) for r in settlement['rows'] if r['destination']=='person'),F(0))
+        pending_raw=sum((exact_contribution(r) for r in settlement['rows'] if r['destination']=='pending'),F(0))
+        exact_pool=basis.get('exact_sums',{}).get('alloc')
+        if exact_pool is not None and named_raw+pending_raw!=F(*exact_pool):raise ProgramError('人员层输入精确归属原值与全期已确认金额不闭合',owner='roster',kind='balance')
         attrib=sum((r['attributed'] for r in people),D(0));entitled=result['sums']['total'];paid=result['sums']['alloc']
         pending_items=[r for r in settlement['people'] if r['destination']=='pending'];pending=sum((r['amount'] for r in pending_items),D(0))
         destinations={k:result['sums'].get(k,D(0)) for k in p.funding['destinations']}

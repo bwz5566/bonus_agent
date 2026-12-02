@@ -2130,6 +2130,54 @@ def test_person_layer_preserves_zero_employee_and_applies_offset_after_aggregati
         check_relationships(inputs.datasets,{'orphan':{'relationships':[{'fields':['id'],'target':'employees','target_fields':['id'],'cardinality':'exactly_one','rules':[]}]}})
 
 
+def test_person_layer_uses_exact_source_contribution_instead_of_decimal_display():
+    # A pool of 0.14 is divided into 28 equal contributions. The Decimal
+    # display of 0.14 * (1/28) can lie below 0.005; its actual value is exactly
+    # 0.005. Reconstructing the rational path from that display loses a cent
+    # per person when the next independent layer rounds.
+    fields=lambda *ids:{k:{} for k in ids}
+    identities=[str(i) for i in range(28)]
+    staff=Dataset(fields('id','name'),tuple(Record({'id':i,'name':i},'staff!'+i) for i in identities))
+    inputs=Inputs({'work':Dataset(fields('id','amount'),(Record({'id':'X','amount':D('.14')},'work!2'),)), 'staff':staff})
+    def metric(expr):return {'label':'test','expr':expr,'rules':[]}
+    main={'population':{'dataset':'work','keys':['id'],'where':True,'rules':[]},
+          'metrics':{'amount':metric(query('$project','sum',fld('amount')))},
+          'funding':{'total':'amount','payable':'amount','alloc':'amount','destinations':{},'labels':{'total':'总额','alloc':'归属'},'summary_digits':2,'rules':[]}}
+    p=CalculationProgram(inputs,main,'2027-01');b=p.basis()
+    roster={'roles':{'team':{'label':'成员','rate':1,'rules':[],'recipients':{'kind':'rows','dataset':'staff','match':{},'pairs':[{'id':'id','name':'name'}],
+              'missing_share':'equal','missing':'error','duplicates':'error','rules':[]}}},'rounding':{'when':'none','digits':2,'rules':[]},'rules':[]}
+    allocation=p.settlement(roster,b,exact_records=True)
+    assert [r['exact_raw'] for r in allocation['rows']]==[[1,200]]*28
+    assert all(r['raw']<D('.005') for r in allocation['rows'])
+    person={'program':{'population':{'dataset':'staff','keys':['id'],'where':True,'rules':[]},'metrics':{
+                'name':metric(query('$project','unique',fld('name'))),
+                'attributed':metric(query('approved_contributions','sum',fld('raw'),match={'person_id':key('id')})),
+                'paid':metric(op('round',ref('attributed'),2))},
+             'funding':{'total':'attributed','payable':'attributed','alloc':'paid','destinations':{},'labels':{'total':'应得','alloc':'实发'},'summary_digits':2,'rules':[]}},
+            'identity_key':'id','name_metric':'name','attributed_metric':'attributed','contribution_amount':'raw','rules':[]}
+    result=apply_person_program(inputs,b,allocation,person,'2027-01')
+    assert {r['id']:r['amount'] for r in result['people']}=={ident:D('.01') for ident in identities}
+    assert result['funding_bridge']['personal_round_delta']==D('.14')
+    damaged=deepcopy(allocation);damaged['rows'][0]['exact_raw']=[1,100]
+    with pytest.raises(ProgramError,match='精确归属'):apply_person_program(inputs,b,damaged,person,'2027-01')
+
+
+@settings(max_examples=100,deadline=None)
+@given(numerator=st.integers(-10**8,10**8),denominator=st.integers(1,10000),digits=st.integers(0,8),mode=st.sampled_from(['none','after_sum','per_record']))
+def test_person_contribution_relation_retains_rational_and_rounds_only_actual_record_policy(numerator,denominator,digits,mode):
+    from decimal import localcontext
+    from bonus_core.engine.adaptive import personal_program_inputs
+    value=F(numerator,denominator)
+    with localcontext() as ctx:
+        ctx.prec=40;raw=D(value.numerator)/D(value.denominator)
+    row={'project':'X','role_id':'group','person_id':'A','name':'A','destination':'person','raw':raw,'exact_raw':[value.numerator,value.denominator]}
+    ds=personal_program_inputs(Inputs({}),{'rows':[row],'rounding':{'when':mode,'digits':digits}}).datasets['approved_contributions']
+    r=ds.rows[0].values;assert r['raw']==value
+    q,remainder=divmod(abs(value.numerator)*10**digits,value.denominator)
+    expected=F((-1 if numerator<0 else 1)*(q+int(2*remainder>=value.denominator)),10**digits)
+    assert r['rounded_record']==(expected if mode=='per_record' else value)
+
+
 @settings(max_examples=60,deadline=None)
 @given(cents=st.integers(min_value=-10000000,max_value=10000000),share=st.integers(min_value=0,max_value=100))
 def test_parameterized_money_and_split_agree_with_independent_fraction(cents,share):

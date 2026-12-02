@@ -105,3 +105,16 @@ def test_request_budget_unknown_and_time_admission_are_distinct():
     time=explain('作业请求时间事前拦截：剩余 22.0 秒，模型 pro 要求至少 240 秒；未发出请求')
     assert '可能已经收到' in unknown['title'] and '不要反复重发' in unknown['advice']
     assert '没有发送' in time['title'] and '无须更改材料' in time['advice']
+
+
+def test_cross_period_failures_explain_real_scope_and_avoid_repeated_deductions():
+    d={'identified':'实际多月被过滤为最后一月','owner':'scope_mapping','kind':'coverage','details':{
+        'failure_code':'population_period_scope','actual_period':'2027Q1','last_month':'202703','required_full_period_witness':{'R1':'仅本核算期交易参与。'}}}
+    g=describe_adaptive_failure(d)
+    assert '2027Q1' in g['cause'] and '202703' in g['cause'] and '漏掉' in g['problem']
+    assert any('仅本核算期交易参与' in f for f in g['facts'])
+    d={'identified':'两区间预发源不同','owner':'roster','kind':'coverage','details':{'failure_code':'segment_person_source_conflict',
+        'actual_input_conflicts':[{'dataset':'advances','previous_source':'原件!A2','current_source':'原件!A3'}]}}
+    g=describe_adaptive_failure(d)
+    assert '多扣或漏扣' in g['problem'] and any('原件!A2' in f for f in g['facts'])
+    assert any('150元' in s and '少发30元' in s for s in g['repair_steps'])

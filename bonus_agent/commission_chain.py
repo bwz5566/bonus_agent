@@ -813,6 +813,7 @@ def basis_contract_digest(state):
         contract['adaptive_basis_contract']={'inventory':{k:{'kind':v['kind'],'rule_ranges':v['rule_ranges'],'rule_cells':v.get('rule_cells',[])} for k,v in inventory.get('sheets',{}).items()},'parts':saved.get('parts'),
             'basis_clauses':{uid:[c for c in v.get('clauses',[]) if c.get('phase') in NODE_ORDER[:5]]
                 for uid,v in saved.get('clause_proposals',{}).items() if any(c.get('phase') in NODE_ORDER[:5] for c in v.get('clauses',[]))}}
+        if saved.get('partition_parent_period'):contract['adaptive_basis_contract']['partition_parent_period']=saved['partition_parent_period']
     else:contract['specs']={k:state.get('specs',{}).get(k) for k in NODE_ORDER[:5]}
     if rules:=rv.basis_rules(state.get('active_rules',[])):contract['rule_versions']=rules
     return fingerprint(contract)
@@ -926,17 +927,21 @@ def run_chain(llm,paths,out,*,scenario,period=None,answers=None,resume=True,max_
     ws=Workspace(llm,build_inventory(files));ws.period=Period.parse(label);ws.round=rnd['n'];ws.report_required=True
     ws.summary=f'{label} '+('自适应提成核算链路（规则覆盖、动态计算计划、双路径计算）' if adaptive else '固定提成核算链路（模型绑定、程序计算）')
     route_profile=fingerprint(model_route_profile(llm))
-    identity=fingerprint({'files':hashes,'source_order':source_order,'period':label,'profile':ph,'model_route':route_profile})
+    identity=fingerprint({'files':hashes,'source_order':source_order,'period':label,'profile':ph,'model_route':route_profile,
+        **({'partition_parent_period':parent_period} if parent_period else {})})
     manifest=workflow_manifest(mode)
     graph={n['id']:tuple(n.get('needs',())) for n in manifest['nodes']}
     from graphlib import TopologicalSorter
     list(TopologicalSorter(graph).static_order())
     state=dict(mode=mode,identity=identity,profile=ph,model_route_fingerprint=route_profile,period=label,files=hashes,specs={},receipts={},status='RUNNING',events=[],questions=[],revisions={},node_receipts={})
+    if parent_period:
+        state['partition_parent_period']=parent_period
+        ws.summary+='；内部制度区间，人员局部试算不能代替父案卷全期发放'
     archive=[]
     if resume:
         stored=(old or {}).get('workspace',{}).get('workflow',{}).get('fixed_commission')
         if stored and stored.get('identity')==identity:state=copy.deepcopy(stored)
-        elif stored and stored.get('mode',MODE)==mode and stored.get('files')==hashes and stored.get('period')==label and last.get('model')==llm.name and stored.get('model_route_fingerprint') in (None,route_profile) and (stored.get('source_order') or [x['name'] for x in last.get('source_inputs',[])])==source_order:
+        elif stored and stored.get('mode',MODE)==mode and stored.get('files')==hashes and stored.get('period')==label and stored.get('partition_parent_period')==parent_period and last.get('model')==llm.name and stored.get('model_route_fingerprint') in (None,route_profile) and (stored.get('source_order') or [x['name'] for x in last.get('source_inputs',[])])==source_order:
             # On a technical upgrade, revalidate the actual previous model
             # proposals against the unchanged source. Never inherit money or
             # approval receipts from a different executable version.
@@ -1132,7 +1137,10 @@ def run_chain(llm,paths,out,*,scenario,period=None,answers=None,resume=True,max_
         # Node-specific answers only. No conversation history, other phases'
         # prompts, reference workbook, old GPT generated draft or answer.
         payload={'current_node':node,'responsible_phase':owner,'input':data,'financial_answers':[{'question':q.text,'answer':q.answer} for q in ws.questions if question_owner(q)==owner and q.answer and not q.withdrawn]}
-        if parent_period:payload['period_partition']={'parent_accounting_period':parent_period,'own_effective_rule_period':label,'instruction':'本节点只编制本段有效规则与真实月份对象。原文若要求跨期全集/人员层累计，必须保留真实依赖，不得改成仅本段分母或实发合计。'}
+        if parent_period:
+            payload['period_partition']={'parent_accounting_period':parent_period,'own_effective_rule_period':label,'instruction':'本节点只编制本段有效规则与真实月份对象。原文若要求跨期全集/人员层累计，必须保留真实依赖，不得改成仅本段分母或实发合计。'}
+            if owner=='roster' or node=='settlement_review':
+                payload['period_partition']['person_contract']='若原文明示整个核算期间全部项目按员工累计后统一计奖、抵扣或封顶，本段人员运算仅为内部合同校验，不是每月独立发放。保留全期人员主表、实际完整预发/绩效来源、人员唯一身份和真实共同公式；不为本段补改公式/先减后加。父案卷只有核对共同原文、人员合同和源数据一致，才会对全期精确归属执行一次相同人员合同。'
         if feedback:
             payload['specific_counterexample']=feedback
             if adaptive:

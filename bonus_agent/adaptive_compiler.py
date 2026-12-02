@@ -1273,7 +1273,7 @@ def _standalone_year_to_object_average(quote):
                 and all(_history_window_prohibition(x) for x in parts[1:]))
 
 
-def source_period_averages(catalog,scope,obligations,period,program):
+def source_period_averages(catalog,scope,obligations,period,program,*,history_period=None):
     """Compile explicit year-to-object-month averages at the actual grain.
 
     Only an original definition with a real distinct-activity-month
@@ -1282,7 +1282,7 @@ def source_period_averages(catalog,scope,obligations,period,program):
     Partial historical inputs or ambiguous dimensions stay on the normal
     binding/clarification path.
     """
-    window=Period.parse(period);pop=scope['population'];ds=scope['datasets'][pop['dataset']]
+    window=Period.parse(history_period or period);pop=scope['population'];ds=scope['datasets'][pop['dataset']]
     if window is None or (window.start.month,window.start.day)!=(1,1) or window.end.day!=monthrange(window.end.year,window.end.month)[1]:return {},set()
     months=[k for k in pop['keys'] if ds['fields'][k]['kind']=='month']
     if len(months)!=1:return {},set()
@@ -1306,10 +1306,25 @@ def source_period_averages(catalog,scope,obligations,period,program):
     groups={field for field,labels in aliases.items() if any(re.search(r'月平均|月均',r['quote']) and
             any(label and label in normalized(r['quote']) for label in labels) for r in obligations.values() if r['phase']=='coefficient_policy')}
     if len(groups)!=1:return {},set()
-    group=next(iter(groups));where={'op':'and','args':[
+    group=next(iter(groups));conditions=[
         {'op':'eq','args':[{'op':'year','args':[{'field':month}]},{'op':'year','args':[{'key':month}]}]},
-        {'op':'le','args':[{'field':month},{'key':month}]}]}
-    shared={'dataset':'$population','match':{group:{'key':group}},'where':where,'empty':'zero','nulls':'error'}
+        {'op':'le','args':[{'field':month},{'key':month}]}]
+    dataset='$population'
+    if history_period:
+        # An effective-rule segment is not the accounting history. Read the
+        # actual full raw relation with its same real eligibility exclusions,
+        # plus the rule's own year and cutoff at the object's month. The
+        # parent independently checks identical source/eligibility across all
+        # actual intervals before any aggregate can be approved.
+        own=Period.parse(period)
+        if own is None or not window.start<=own.start<=own.end<=window.end:return {},set()
+        from bonus_agent.commission_segments import partition_history_where
+        eligibility=partition_history_where(pop,ds['fields'],period)
+        if eligibility is None:return {},set()
+        if eligibility is not True:conditions.insert(0,eligibility)
+        dataset=pop['dataset']
+    where={'op':'and','args':conditions}
+    shared={'dataset':dataset,'match':{group:{'key':group}},'where':where,'empty':'zero','nulls':'error'}
     expr={'op':'div','args':[{'query':{**shared,'aggregate':'sum','value':{'field':amount}}},
                             {'query':{**shared,'aggregate':'count_distinct','value':{'field':month}}}]}
     ident=f'source_period_average:{pop["dataset"]}:{group}:{month}:{amount}'
@@ -2396,6 +2411,51 @@ def validate_primary_source_month_partitions(catalog,scope,obligations):
     return result
 
 
+def normalize_full_period_population(scope,rules,period):
+    """A selected multi-month period is not an alias for its final month.
+
+    Repair only the exact wrong relative-month comparison on the physical
+    primary month, with an actual full-period source witness. Never widen a
+    real 'last month only' business filter or guess a missing time policy.
+    """
+    window=Period.parse(period);population=scope['population']
+    if window is None or window.months<=1:return []
+    if not isinstance(population,dict) or 'where' not in population or not isinstance(population.get('keys'),list):return []
+    fields=scope['datasets'].get(population.get('dataset'),{}).get('fields',{})
+    month_keys=[k for k in population['keys'] if fields.get(k,{}).get('kind')=='month']
+    if len(month_keys)!=1:return []
+    field=month_keys[0];old={'op':'eq','args':[{'field':field},{'period':'month'}]};guard={'op':'in_period','args':[{'field':field}]}
+    reverse={'op':'eq','args':list(reversed(old['args']))}
+    def wrong_terms(node):
+        if node==old or node==reverse:return True
+        return isinstance(node,dict) and node.get('op')=='and' and isinstance(node.get('args'),list) and any(wrong_terms(x) for x in node['args'])
+    if not wrong_terms(population['where']):return []
+    full={};last={}
+    for rid,r in rules.items():
+        quote=r.get('quote','');q=normalized(quote)
+        if (re.search(r'(?:仅|只)(?:在)?(?:本|本次|当前|所选|整个)核算(?:期间|期)(?:内|的)?[^。；;]{0,25}(?:交易|订单|项目|记录|明细|业务)[^。；;]{0,20}(?:参与|纳入|计入|核算)',q)
+                or re.search(r'(?:本次|整个|所选|完整)核算(?:期间|期)(?:内|的)?(?:全部|所有|全量)[^。；;]{0,22}(?:交易|订单|项目|记录|明细|业务)',q)):
+            full[rid]=quote
+        if re.search(r'(?:仅|只)(?:计入|核算|纳入|保留|计算|取)?(?:核算期间的?|本期的?)?(?:最后(?:一个)?月|末月|期末月份|核算期末月)',q):last[rid]=quote
+    if last and not full:return []
+    if not full or last:
+        raise ProgramError(f'本案实际选择多个核算月份 {window.label}，但主集合按最后一个月 {window.end:%Y%m} 过滤，其他月份会被遗漏。需要用实际制度确认是完整所选期间还是明确只计算末月。',owner='scope_mapping',kind='coverage',rules=list(full)+list(last),
+            details={'failure_code':'population_period_scope','actual_period':window.label,'last_month':window.end.strftime('%Y%m'),'actual_expression':population['where'],
+                     'required_full_period_witness':full,'explicit_last_month_witness':last,'month_field':field})
+    def replace(node):
+        if node==old or node==reverse:return deepcopy(guard)
+        if isinstance(node,dict) and node.get('op')=='and' and isinstance(node.get('args'),list):
+            args=[]
+            for v in node['args']:
+                item=replace(v)
+                if item not in args:args.append(item)
+            return args[0] if len(args)==1 else {'op':'and','args':args}
+        return node
+    population['where']=replace(population['where'])
+    population['rules']=list(dict.fromkeys(population['rules']+list(full)))
+    return [{'actual_period':window.label,'old_predicate':old,'correct_predicate':guard,'source_rules':full}]
+
+
 def validate_explicit_zero_exclusion(catalog,scope,rules,program):
     """Check explicit zero-only exclusions using source labels and actual DSL.
 
@@ -2949,6 +3009,7 @@ def replay_basis(catalog,saved,period):
     from bonus_agent.adaptive_rules import attach_empty_population_policy
     attach_empty_population_policy(rechecked['population'],scope_rules)
     normalize_primary_key_occurrences(catalog,rechecked,obligations)
+    normalize_full_period_population(rechecked,scope_rules,period)
     apply_literal_source_exclusions(catalog,rechecked,scope_rules)
     apply_actual_source_rule_links(catalog,rechecked,rechecked['datasets'],obligations)
     partition_proof=validate_primary_source_month_partitions(catalog,rechecked,obligations)
@@ -2998,7 +3059,7 @@ def replay_basis(catalog,saved,period):
     expected_elapsed,_=literal_elapsed_categories(catalog,scope,datasets,obligations,attrs)
     if any(parts['project_policy']['metrics'].get(k)!=v for k,v in expected_elapsed.items()):
         raise ProgramError('已保存日期分类未采用当前真实唯一完整键、原文月差方向与阈值，需要在阶梯选择前重编译',owner='project_policy',kind='coverage')
-    expected_history,_=source_period_averages(catalog,scope,obligations,period,scope_probe)
+    expected_history,_=source_period_averages(catalog,scope,obligations,period,scope_probe,history_period=saved.get('partition_parent_period'))
     if any(parts['coefficient_policy']['metrics'].get(k)!=v for k,v in expected_history.items()):
         raise ProgramError('已保存客户/主对象历史平均指标与实际原文明示窗口、金额及活动月份定义不一致',owner='coefficient_policy',kind='coverage')
     grouped,_,grouped_proof=source_group_budget_coefficients(catalog,scope,datasets,units,obligations,attrs,parts['coefficient_policy']['schedules'],period,scope_probe)
@@ -3022,6 +3083,9 @@ def replay_basis(catalog,saved,period):
     validate_elapsed_month_direction(catalog,scope,datasets,fragment['metrics'],{},obligations,owner='project_policy')
     fragment['checks'][:0]=deepcopy(reference.get('checks',[]))
     plan={'population':scope['population'],'metrics':fragment['metrics'],'checks':fragment['checks'],'funding':parts['hold_policy']['funding']}
+    if saved.get('partition_parent_period'):
+        from bonus_agent.commission_segments import validate_segment_metrics
+        validate_segment_metrics(scope,period,fragment['metrics'],owner='project_policy')
     owners={'datasets':{**{k:'scope_mapping' for k in scope['datasets']},**{k:'reference_mapping' for k in reference['datasets']}},
         'parameters':{k:ph for ph in METRIC_PHASES for k in parts[ph]['parameters']},'schedules':{k:ph for ph in METRIC_PHASES for k in parts[ph]['schedules']}}
     inputs=compile_inputs(catalog,datasets,fragment['parameters'],fragment['schedules'],period=period,owners=owners)
@@ -3104,13 +3168,22 @@ def replay_settlement(catalog,saved,roster,period,*,basis=None,overrides=(),attr
     p._index.clear();p._query_cache.clear()
     roster_plan=canonical_roster({k:roster[k] for k in ('roles','rounding','rules')},period)
     p.validate_roster(roster_plan)
+    if saved.get('partition_parent_period'):
+        from bonus_agent.commission_segments import validate_partition_attribution
+        from bonus_agent.commission_revision import period_months
+        validate_partition_attribution({'period':period,'months':period_months(period)},
+            {'adaptive_basis_contract':saved,'adaptive_roster_contract':roster},current)
     if not roster.get('person_program_required',False):
         explicit_rounding=infer_person_rounding(_clauses_for(obligations,'roster'))
         if explicit_rounding and any(roster_plan['rounding'][k]!=explicit_rounding[k] for k in ('when','digits')):
             raise ProgramError('实际人员归属合同没有落实原文明确的人员舍入时点或位数',owner='roster',kind='coverage',rules=explicit_rounding['rules'],
                 details={'failure_code':'funding_rounding_source','actual_rounding':roster_plan['rounding'],'required_rounding':explicit_rounding})
     for r in roster['roles'].values():validate_numeric_literals(r['rate'],r['rules'],obligations,owner='roster')
-    settlement=p.settlement(roster_plan,current,overrides=overrides,exact_records=exact_records)
+    # Preserve the real rational contributions across a distinct employee
+    # calculation. Reconstructing exact inputs from their Decimal display
+    # can move a half-cent across its rounding boundary in both evaluators.
+    exact_attribution=exact_records or bool(roster.get('person_plan') or roster.get('person_program_required'))
+    settlement=p.settlement(roster_plan,current,overrides=overrides,exact_records=exact_attribution)
     if current.get('primary_grain_proof'):
         from bonus_agent.adaptive_primary import direct_settlement_check
         direct_settlement_check(current['primary_grain_proof'],p,current,settlement,roster)
@@ -3504,7 +3577,12 @@ class AdaptiveCompiler:
             main=v['datasets'].get(v['population'].get('dataset'),{})
             if main.get('purpose')=='lookup' or any(inventory['sheets'][s['sheet']]['kind']=='rule' for s in main.get('sources',[])):
                 raise ProgramError('实际项目主集合不能由制度/费率参数表生成',owner='scope_mapping',kind='coverage')
+            if repaired:=normalize_full_period_population(v,scope_rules,period):
+                self.event('scope_mapping/selected_period_normalization',True,{'changes':repaired,'reason':'实际原文明示完整所选核算期交易参与；纠正误把期间结束月当全期的筛选，保留其他业务排除条件'})
             enforce_population_period(v['population'],main.get('fields',{}))
+            if self.state.get('partition_parent_period'):
+                from bonus_agent.commission_segments import validate_segment_metrics
+                validate_segment_metrics(v,period,{},owner='scope_mapping')
             apply_literal_source_exclusions(cat,v,scope_rules)
             from bonus_agent.adaptive_rules import attach_empty_population_policy
             attach_empty_population_policy(v['population'],scope_rules)
@@ -3612,7 +3690,7 @@ class AdaptiveCompiler:
                 combined=deepcopy(aggregate);_merge_fragment(combined,merged,phase)
                 def valid_funding(v):
                     probe_parts={**parts,phase:{**merged,'funding':v}}
-                    replay_basis(cat,{'inventory':inventory,'clause_proposals':proposals,'parts':probe_parts},period)
+                    replay_basis(cat,{'inventory':inventory,'clause_proposals':proposals,'parts':probe_parts,**({'partition_parent_period':self.state['partition_parent_period']} if self.state.get('partition_parent_period') else {})},period)
                 source_formulae={rid:{'quote':rules[rid]['quote'],'target':b['target'],'symbols':b['symbols']} for rid,b in combined['formula_bindings'].items() if rid in rules and rules[rid].get('formula')}
                 handoff={rid:{'quote':r['quote'],'meaning':r['meaning']} for rid,r in rules.items() if r['phase']=='roster' and (r.get('operation') in ('assignment','funding') or re.search(r'舍入|四舍五入|不设|不计算',r['quote']))}
                 if direct:=direct_funding_contract(phase_rules,rules,combined):
@@ -3632,7 +3710,7 @@ class AdaptiveCompiler:
             parts[phase]=merged;_merge_fragment(aggregate,merged,phase)
             self.state['specs'][phase]=deepcopy(merged)
             self.event(phase,True,{'metrics':list(merged['metrics']),'rule_count':len(phase_rules),'groups_validated':True})
-        saved={'inventory':inventory,'clause_proposals':proposals,'parts':parts}
+        saved={'inventory':inventory,'clause_proposals':proposals,'parts':parts,**({'partition_parent_period':self.state['partition_parent_period']} if self.state.get('partition_parent_period') else {})}
         # The identical source contract has already been fully evaluated
         # before independent review of its symbol mapping. Reuse that exact
         # proof within this build rather than performing the same large DAG
@@ -3703,7 +3781,7 @@ class AdaptiveCompiler:
             self._actual_categories=observed_category_domains(_compile_prefix(self.catalog,datasets,scope['population'],probe,self.period,owner=phase))
         if phase=='coefficient_policy':
             scope_probe=_compile_prefix(self.catalog,scope['datasets'],scope['population'],_empty_fragment(),self.period,calculate=False,allow_unbound=True)
-            history,history_covered=source_period_averages(self.catalog,scope,all_rules,self.period,scope_probe)
+            history,history_covered=source_period_averages(self.catalog,scope,all_rules,self.period,scope_probe,history_period=self.state.get('partition_parent_period'))
             if history:
                 prepared['metrics'].update(history);table_covered.update(history_covered)
                 task='adaptive/coefficient_policy/source_period_average'
@@ -3811,6 +3889,9 @@ class AdaptiveCompiler:
             if any(not set(v['metrics'][k]['rules'])&set(group['rules']) for k in extras):raise ProgramError('新增辅助指标缺本组真实原文来源',owner=phase,kind='coverage')
             combined=deepcopy(available);_merge_fragment(combined,v,phase)
             for m in v['metrics'].values():validate_numeric_literals(m['expr'],m['rules'],all_rules,owner=phase)
+            if self.state.get('partition_parent_period'):
+                from bonus_agent.commission_segments import validate_segment_metrics
+                validate_segment_metrics(scope,self.period,v['metrics'],owner=phase)
             # A correct earlier amount does not validate a different new
             # amount in the current group. Start at the actual candidate.
             verify_progressive_amounts(combined['metrics'],combined['schedules'],all_rules,required_ids=group['rules'],financial_ids=set(v['metrics']),owner=phase,catalog=self.catalog)

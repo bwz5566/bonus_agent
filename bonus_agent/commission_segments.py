@@ -10,12 +10,14 @@ from __future__ import annotations
 
 from collections import defaultdict
 from copy import deepcopy
+from dataclasses import asdict
 from decimal import Decimal as D, localcontext
 from fractions import Fraction as F
 from pathlib import Path
 import json
+import re
 
-from bonus_core.engine.adaptive import ProgramError,_decimal,_round,_same
+from bonus_core.engine.adaptive import ProgramError,Inputs,PERIOD_VALUES,apply_person_program,exact_contribution,_decimal,_round,_same
 from bonus_agent.recovery import fingerprint
 
 
@@ -25,6 +27,71 @@ def _items(value):
         for v in value.values():yield from _items(v)
     elif isinstance(value,list):
         for v in value:yield from _items(v)
+
+
+def _same_month_query(query,fields,month_key):
+    key={'key':month_key}
+    def month_field(expr):return isinstance(expr,dict) and set(expr)=={'field'} and fields.get(expr['field'],{}).get('kind')=='month'
+    if any(v==key and fields.get(k,{}).get('kind')=='month' for k,v in (query.get('match') or {}).items()):return True
+    def predicate(node):
+        if not isinstance(node,dict) or set(node)!={'op','args'} or not isinstance(node['args'],list):return False
+        if node['op']=='and':return any(predicate(x) for x in node['args'])
+        if node['op']!='eq' or len(node['args'])!=2:return False
+        a,b=node['args'];return (a==key and month_field(b)) or (b==key and month_field(a))
+    return predicate(query.get('where'))
+
+
+def partition_history_where(population,fields,period):
+    """Physical eligibility with ONLY the selected object-month guard removed.
+
+    A native historical rule has its own explicit as-of-object-month window.
+    Keep all actual exclusions. Any additional relative-period/ambiguous
+    filter is not a common history contract and cannot be widened here.
+    """
+    from bonus_core.data.period import Period
+    from bonus_core.engine.adaptive import enforce_population_period
+    pop=deepcopy(population);window=Period.parse(period)
+    months=[k for k in pop['keys'] if fields.get(k,{}).get('kind')=='month']
+    if window is None or len(months)!=1:return None
+    month=months[0];enforce_population_period(pop,fields);field={'field':month}
+    guard={'op':'in_period','args':[field]};eq={'op':'eq','args':[field,{'period':'month'}]};reverse={'op':'eq','args':list(reversed(eq['args']))}
+    def terms(expr):
+        if isinstance(expr,dict) and expr.get('op')=='and':
+            for item in expr['args']:yield from terms(item)
+        else:yield expr
+    keep=[];removed=False
+    for item in terms(pop['where']):
+        if item==guard or window.months==1 and (item==eq or item==reverse):removed=True;continue
+        if any(n.get('op')=='in_period' or (set(n)=={'period'} and isinstance(n['period'],str) and n['period'] in PERIOD_VALUES) for n in _items(item)):return None
+        if item is not True and item not in keep:keep.append(item)
+    if not removed:return None
+    return (keep[0] if len(keep)==1 else {'op':'and','args':keep}) if keep else True
+
+
+def _validate_segment_expression(segment,fields,month_key,expression,*,label,metric,rules,owner):
+    for node in _items(expression):
+        q=node.get('query')
+        if isinstance(q,dict) and q.get('dataset')=='$population' and not _same_month_query(q,fields,month_key):
+            raise ProgramError(f'{segment["period"]} 的指标 {label} 读取跨项目/月份全集，需要明确全期历史范围与各版本适用关系后才能分段；不能缩小分母。',
+                owner=owner,kind='coverage',metric=metric,rules=rules,details={'failure_code':'segment_global_dependency','actual_query':q,'segment':segment['period']})
+        # A real column named "period" in a match mapping is NOT a period
+        # expression. Only the typed relative-period operand is one.
+        if node.get('op')=='in_period' or (set(node)=={'period'} and isinstance(node['period'],str) and node['period'] in PERIOD_VALUES):
+            raise ProgramError(f'{segment["period"]} 的指标 {label} 使用相对核算期，尚不能证明应取本段还是全期；需明确该指标实际期间。',
+                owner=owner,kind='coverage',metric=metric,rules=rules,details={'failure_code':'segment_global_dependency','segment':segment['period'],'actual_expression':node})
+
+
+def validate_segment_metrics(scope,period,metrics,*,owner):
+    """Early candidate-side check; the root repeats it after actual replay."""
+    pop=scope['population'];fields=scope['datasets'].get(pop.get('dataset'),{}).get('fields',{})
+    keys=pop.get('keys',[]);months=[k for k in keys if isinstance(k,str) and fields.get(k,{}).get('kind')=='month'] if isinstance(keys,list) else []
+    if len(months)!=1:raise ProgramError('不同制度生效期间必须存在唯一真实主对象月份字段，才能确认每一笔业务实际适用规则',owner='scope_mapping',kind='coverage',details={'failure_code':'segment_scope','month_keys':months,'actual_keys':keys})
+    for mid,m in metrics.items():
+        try:_validate_segment_expression({'period':period},fields,months[0],m.get('expr'),label=m.get('label',mid),metric=mid,rules=m.get('rules',[]),owner=m.get('owner',owner))
+        except ProgramError as exc:
+            exc.details.update(actual_primary_dataset=pop['dataset'],actual_eligibility_filter=deepcopy(pop['where']),actual_month_key=months[0],
+                repair_scope='同月汇总须真实匹配对象月；历史累计按实际原文使用完整物理历史及原排除条件和对象月截止，不随意改为全表或本段。真实不明确时提问。')
+            raise
 
 
 def validate_partition_contract(segment,state,basis):
@@ -43,20 +110,54 @@ def validate_partition_contract(segment,state,basis):
     for part_name,part in saved['parts'].items():
         if part_name in ('scope_mapping','reference_mapping'):continue
         for metric,m in part.get('metrics',{}).items():
-            for node in _items(m.get('expr')):
-                q=node.get('query')
-                if isinstance(q,dict) and q.get('dataset')=='$population' and not any(v=={'key':month_key} and main['fields'].get(k,{}).get('kind')=='month' for k,v in (q.get('match') or {}).items()):
-                    raise ProgramError(f'{segment["period"]} 的指标 {m.get("label",metric)} 读取跨项目/月份全集，需要明确全期历史范围与各版本适用关系后才能分段；不能缩小分母。',
-                        owner='project_policy',kind='coverage',metric=metric,rules=m.get('rules',[]),details={'failure_code':'segment_global_dependency','actual_query':q,'segment':segment['period']})
-                if node.get('op')=='in_period' or 'period' in node:
-                    raise ProgramError(f'{segment["period"]} 的指标 {m.get("label",metric)} 使用相对核算期，尚不能证明应取本段还是全期；需明确该指标实际期间。',
-                        owner='project_policy',kind='coverage',metric=metric,rules=m.get('rules',[]),details={'failure_code':'segment_global_dependency','segment':segment['period']})
+            _validate_segment_expression(segment,main['fields'],month_key,m.get('expr'),label=m.get('label',metric),metric=metric,rules=m.get('rules',[]),owner=m.get('owner','project_policy'))
     return month_key
+
+
+def validate_partition_attribution(segment,state,basis):
+    # A personnel-only error must not invalidate already verified basis.
+    month_key=validate_partition_contract(segment,state,basis)
+    scope=state['adaptive_basis_contract']['parts']['scope_mapping'];main=scope['datasets'][scope['population']['dataset']]
+    for rid,role in (state.get('adaptive_roster_contract') or {}).get('roles',{}).items():
+        rec=role.get('recipients',{});exprs=[role.get('rate'),rec.get('where'),rec.get('match'),rec.get('default_share')]
+        for expr in exprs:_validate_segment_expression(segment,main['fields'],month_key,expr,label=role.get('label',rid),metric=rid,rules=role.get('rules',[]),owner='roster')
+
+
+def _common_history_proof(branches):
+    """A shared actual source history is valid only under common eligibility.
+
+    A rule-version change to e.g. the rate need not truncate earlier sales.
+    If source inclusion itself changed, no branch may silently use its own
+    eligibility rule for dates governed by another version.
+    """
+    active=[]
+    for segment,state,program,basis in branches:
+        saved=state['adaptive_basis_contract'];scope=saved['parts']['scope_mapping']
+        for mid,m in saved['parts'].get('coefficient_policy',{}).get('metrics',{}).items():
+            if mid.startswith('source_period_average:') and any(isinstance(n.get('query'),dict) and n['query'].get('dataset')==scope['population']['dataset'] for n in _items(m.get('expr'))):
+                active.append({'period':segment['period'],'metric':mid,'rules':m.get('rules',[])})
+    if not active:return None
+    common=None
+    for segment,state,program,basis in branches:
+        saved=state['adaptive_basis_contract'];scope=saved['parts']['scope_mapping'];pop=scope['population'];ds=scope['datasets'][pop['dataset']]
+        where=partition_history_where(pop,ds['fields'],segment['period'])
+        parent=saved.get('partition_parent_period')
+        if where is None or not parent:
+            raise ProgramError(f'{segment["period"]} 未能证明完整历史与当前制度区间适用范围不同，不能把本段筛选直接扩成历史范围。',owner='coefficient_policy',kind='coverage',details={'failure_code':'segment_global_dependency','actual_filter':pop['where'],'segment':segment['period'],'history_metrics':active})
+        candidate=(parent,where,program.sales)
+        if common is None:common=candidate
+        if candidate!=common:
+            raise ProgramError(f'{segment["period"]} 的实际历史明细绑定、排除条件或父核算期间与其他区间不同。历史平均不能任选一版规则覆盖以前月份。',owner='coefficient_policy',kind='coverage',
+                details={'failure_code':'segment_history_source_conflict','segment':segment['period'],'other_filter':common[1],'actual_filter':where,'actual_history_rows':len(program.sales.rows),'other_history_rows':len(common[2].rows),'history_metrics':active})
+    parent,where,source=common
+    return {'parent_period':parent,'history_metrics':active,'eligibility_filter':where,'source_rows':len(source.rows),'source_digest':fingerprint(asdict(source)),
+            'proof':'完整物理历史及实际排除条件一致，按每个对象的实际月份截断，不按规则区间截断'}
 
 
 def combine_basis(branches):
     """Merge actual branch program values, using exact funding arithmetic."""
     if not branches:raise ProgramError('没有完整已验收的规则区间',owner='scope_mapping',kind='coverage')
+    history_proof=_common_history_proof(branches)
     projects={};objects={};evidence=[];exact=defaultdict(F);labels={};metric_fields={};checks={'projects':0,'population_rows':0,'arithmetic_checks':0,'funding_checks':0,'excluded':[]}
     digits=None;key_fields=None;covered=set();physical_sources={};risk={}
     with localcontext() as ctx:
@@ -100,15 +201,167 @@ def combine_basis(branches):
         return {'projects':projects,'objects':objects,'key_fields':key_fields,'pool':sums['alloc'],'sums':sums,'totals':totals,
             'funding':{'total':'total','payable':'payable','alloc':'alloc','destinations':labels,'labels':{'total':'提成总额','alloc':'可分配金额'},'summary_digits':digits},
             'checks':checks,'metric_fields':metric_fields,'indicator_confidence':risk,'segment_evidence':evidence,
-            'exact_sums':{k:[v.numerator,v.denominator] for k,v in exact.items()}}
+            'exact_sums':{k:[v.numerator,v.denominator] for k,v in exact.items()},**({'full_history_proof':history_proof} if history_proof else {})}
 
 
-def combine_settlements(branches,basis):
+def _person_rule_facts(clause):
+    # Exact original meaning is represented by the source, actual wording,
+    # parsed formula and executable responsibility, not a model paraphrase.
+    return {k:clause[k] for k in ('id','unit','source','quote','formula','kind','phase','level','operation','binding_assertions','defined_formula_symbols') if k in clause}
+
+
+def _whole_person_scope(s):
+    """Only actual independently reviewed, explicitly full-period clauses.
+
+    '汇总人员' alone is not enough: some policies apply caps, adjustments or
+    rounding monthly before a later cumulative report. Require the actual
+    accounting period and accumulation grain in the same source witness,
+    reject a contradictory independently monthly settlement rule.
+    """
+    full=r'(?:全期|整个(?:本次)?核算(?:期间|期)|完整核算(?:期间|期)|本次核算期间(?:内)?(?:全部|所有|全量))'
+    per_month=r'(?:按月|逐月|每月|各月|各区间)[^,，。；;]{0,24}(?:计奖|实发|抵扣|封顶|舍入|结算|发放|个人系数|人员系数|员工系数)'
+    proof=[];conflicts=[]
+    for rid,v in s.get('rule_coverage',{}).items():
+        clause=_person_rule_facts(v.get('clause',{}));quote=clause.get('quote','');text=re.sub(r'\s+','',quote)
+        if any(not re.search(r'(?:不得|不应|不允许|禁止|无需|不能|不)$',text[:m.start()]) for m in re.finditer(per_month,text)):
+            conflicts.append({'rule_id':rid,'clause':clause})
+        if (any(c.get('path',[])[:1]==['person_plan'] for c in v.get('components',[]))
+                and re.search(full,text) and re.search(r'(?:按|以)(?:实际)?(?:人员|员工|个人)(?:编号|编码|ID|唯一身份|身份|唯一编号)',text,re.I)
+                and re.search(r'累计|汇总|合计|合并',text)
+                and re.search(r'项目|订单|归属|业务明细|交易明细',text)
+                and not re.search(r'(?:累计|汇总|合计|合并)(?:各月|每月|已计算的)?(?:实发|发放|已发)(?:金额|奖金)?',text)):
+            proof.append({'rule_id':rid,'clause':clause})
+    if not proof or conflicts:
+        raise ProgramError('各区间已有独立人员计奖公式，但原文尚不能证明全期只执行一次，或与按月分别计奖的规则冲突。需要明确人员累计、系数和抵扣的实际适用期间，不能将单月实发相加。',owner='roster',kind='coverage',
+                           details={'failure_code':'segment_person_program','scope_evidence':proof,'conflicting_scope':conflicts,'missing':'原文明确全期按唯一人员身份累计后统一执行人员规则'})
+    return proof
+
+
+def _person_rule_set(s):
+    return {rid:_person_rule_facts(v['clause']) for rid,v in s.get('rule_coverage',{}).items()
+            if any(c.get('path',[])[:1]==['person_plan'] for c in v.get('components',[]))}
+
+
+def _person_semantic_digest(spec):
+    """Prove harmless generated metric-ID/label changes, not guessed algebra.
+
+    References are replaced by hashes of their actual expression DAG. All
+    source/parameter names, operand order, identity, precision, funding
+    destinations and rule bindings are preserved. Different formulas or
+    missing metrics can never be merged on coincidentally equal payouts.
+    """
+    program=spec['program'];metrics=program['metrics'];cache={};visiting=set()
+    def expr(x):
+        if isinstance(x,dict):
+            if set(x)=={'ref'}:return {'verified_metric':metric(x['ref'])}
+            return {k:expr(v) for k,v in x.items()}
+        if isinstance(x,list):return [expr(v) for v in x]
+        return x
+    def metric(mid):
+        if mid in cache:return cache[mid]
+        if mid in visiting or mid not in metrics:raise ProgramError('全期人员合同存在循环或不完整的指标引用',owner='roster',kind='contract',metric=mid)
+        visiting.add(mid);m=metrics[mid]
+        result=fingerprint({'expr':expr(m['expr']),'type':m.get('type'),'rules':sorted(m.get('rules',[])),'owner':m.get('owner','roster')})
+        visiting.remove(mid);cache[mid]=result;return result
+    f=deepcopy(program['funding']);f['rules']=sorted(f['rules'])
+    for k in ('total','payable','alloc'):f[k]=metric(f[k])
+    f['destinations']=sorted((metric(mid),label) for mid,label in f['destinations'].items())
+    pop=deepcopy(program['population']);pop['rules']=sorted(pop['rules'])
+    if pop.get('empty_policy'):pop['empty_policy']['rules']=sorted(pop['empty_policy']['rules'])
+    checks=sorted(fingerprint({'expr':expr(c['expr']),'rules':sorted(c['rules']),'owner':c.get('owner','roster')}) for c in program.get('checks',[]))
+    return fingerprint({'population':pop,'metrics':sorted(metric(mid) for mid in metrics),'checks':checks,'funding':f,
+        'identity_key':spec['identity_key'],'name_metric':metric(spec['name_metric']),'attributed_metric':metric(spec['attributed_metric']),
+        'contribution_amount':spec['contribution_amount'],'rules':sorted(spec['rules'])})
+
+
+def _first_difference(left,right,path=()):
+    if left==right:return None
+    if isinstance(left,dict) and isinstance(right,dict):
+        for key in sorted(set(left)|set(right)):
+            if key not in left or key not in right:return {'path':list(path+(key,)),'previous':left.get(key),'current':right.get(key)}
+            if diff:=_first_difference(left[key],right[key],path+(key,)):return diff
+    if isinstance(left,list) and isinstance(right,list) and len(left)==len(right):
+        for i,(a,b) in enumerate(zip(left,right)):
+            if diff:=_first_difference(a,b,path+(i,)):return diff
+    return {'path':list(path),'previous':left,'current':right}
+
+
+def _input_conflicts(left,right):
+    result=[]
+    for name in sorted(set(left.datasets)|set(right.datasets)):
+        a=left.datasets.get(name);b=right.datasets.get(name)
+        if a==b:continue
+        entry={'dataset':name,'previous_rows':len(a.rows) if a else None,'current_rows':len(b.rows) if b else None}
+        if a and b:
+            if a.fields!=b.fields:entry['field_difference']=_first_difference(a.fields,b.fields)
+            for x,y in zip(a.rows,b.rows):
+                if x!=y:
+                    entry.update(previous_source=x.source,current_source=y.source,value_difference=_first_difference(x.values,y.values));break
+        result.append(entry)
+        if len(result)>=3:break
+    for key in ('parameters','schedules','parameter_evidence'):
+        a=getattr(left,key);b=getattr(right,key)
+        if a!=b:result.append({'input_kind':key,'difference':_first_difference(a,b)})
+    return result
+
+
+def _person_inputs(inputs,spec):
+    """Only source data and parameters actually read by the personnel DAG."""
+    program=spec['program'];datasets={program['population']['dataset']};params=set();schedules=set()
+    for obj in _items(program):
+        if set(obj)=={'query'}:datasets.add(obj['query']['dataset'])
+        if set(obj)=={'param'}:params.add(obj['param'])
+        if isinstance(obj.get('schedule'),str):schedules.add(obj['schedule'])
+    datasets-={'$project','$population','approved_contributions'}
+    return Inputs({k:inputs.datasets[k] for k in sorted(datasets)},
+                  {k:inputs.parameters[k] for k in sorted(params)},
+                  {k:inputs.schedules[k] for k in sorted(schedules)},
+                  {k:inputs.parameter_evidence[k] for k in sorted(params|schedules) if k in inputs.parameter_evidence},
+                  {k:inputs.diagnostics[k] for k in sorted(datasets) if k in inputs.diagnostics})
+
+
+def _global_person_contract(branches,inputs_by_period,period):
+    """Merge only a single coherent, actual source-backed employee contract.
+
+    Each branch independently reviewed its executable person DAG. We never
+    sum its partial payouts or silently choose one of two different policies.
+    Re-read the same physical source data, compare every used relation and
+    parameter, then run the same DAG once on the exact cumulative input.
+    """
+    if not period or not inputs_by_period:raise ProgramError('缺少实际全期核算期间或独立核验的人员源数据',owner='roster',kind='coverage',details={'failure_code':'segment_person_program'})
+    common=None;common_inputs=None;witness=None;common_rules=None;semantic=None;receipts=[]
+    for segment,state,s in branches:
+        label=segment['period'];spec=(state.get('adaptive_roster_contract') or {}).get('person_plan')
+        if not spec or s.get('person_plan')!=spec or not s.get('person_basis') or not s.get('funding_bridge'):
+            raise ProgramError(f'{label} 的独立人员程序或复算证据不完整，不能与其他区间合并。',owner='roster',kind='coverage',details={'failure_code':'segment_person_program','segment':label})
+        if state.get('receipts',{}).get('settlement_review',{}).get('status')!='PASS':
+            raise ProgramError(f'{label} 人员合同尚未通过独立核验',owner='roster',kind='coverage',details={'failure_code':'segment_person_program','segment':label})
+        proof=_whole_person_scope(s);rules=_person_rule_set(s);actual_inputs=inputs_by_period.get(label)
+        if actual_inputs is None:raise ProgramError(f'{label} 缺少当前复算的实际人员源数据',owner='roster',kind='coverage')
+        try:used=_person_inputs(actual_inputs,spec)
+        except KeyError as exc:raise ProgramError(f'{label} 人员层实际引用来源 {exc} 不完整',owner='roster',kind='binding') from exc
+        actual_semantic=_person_semantic_digest(spec)
+        if common is None:common=deepcopy(spec);common_inputs=used;witness=proof;common_rules=rules;semantic=actual_semantic
+        if actual_semantic!=semantic or proof!=witness or rules!=common_rules:
+            raise ProgramError(f'{label} 的人员规则、实际运算结构或全期原文依据与其他区间不一致，需要明确共同全期合同；不会按金额相同推断规则相同。',owner='roster',kind='coverage',
+                details={'failure_code':'segment_person_contract_conflict','segment':label,'other_contract_digest':fingerprint(common),'current_contract_digest':fingerprint(spec),'actual_scope':proof,'other_scope':witness,
+                         'contract_difference':_first_difference(common,spec),'source_rule_difference':_first_difference(common_rules,rules)})
+        if used!=common_inputs:
+            differences=[k for k in ('datasets','parameters','schedules','parameter_evidence','diagnostics') if getattr(used,k)!=getattr(common_inputs,k)]
+            raise ProgramError(f'{label} 与其他区间读取的实际人员基础数据或参数不同（{", ".join(differences)}），无法证明是同一份全期合同。需要先统一源人员数据、预发/绩效范围和适用单位。',owner='roster',kind='coverage',
+                details={'failure_code':'segment_person_source_conflict','segment':label,'different_inputs':differences,'actual_input_conflicts':_input_conflicts(common_inputs,used)})
+        receipts.append({'period':label,'contract':fingerprint(spec),'semantic_contract':actual_semantic,'review':state['receipts']['settlement_review']})
+    return common,common_inputs,{'period':period,'scope_witnesses':witness,'segment_reviews':receipts,'program_digest':fingerprint(common),
+        'rules_digest':fingerprint(common_rules),'person_source_digest':fingerprint(asdict(common_inputs)),'semantic_contract':semantic,
+        'basis':'精确归属明细全期按真实人员身份汇总后执行一次共同人员程序'}
+
+
+def combine_settlements(branches,basis,*,period=None,inputs_by_period=None):
     """Aggregate exact contributions before the single global rounding step."""
     rows=[];names={};raw=defaultdict(F);amounts=defaultdict(F);project_raw=defaultdict(F);rounding=None;proof=[]
+    personal=any(state.get('adaptive_roster_contract',{}).get('person_plan') or s.get('person_basis') or s.get('funding_bridge') for _,state,s in branches)
+    full_contract=_global_person_contract(branches,inputs_by_period,period) if personal else None
     for segment,state,s in branches:
-        if state.get('adaptive_roster_contract',{}).get('person_plan') or s.get('person_basis') or s.get('funding_bridge'):
-            raise ProgramError(f'{segment["period"]} 存在独立人员层系数、抵扣或封顶等计算，需要全期人员程序，而不是累加各段实发。',owner='roster',kind='coverage',details={'failure_code':'segment_person_program'})
         r=s['rounding'];policy=(r['when'],r['digits'])
         if rounding is None:rounding=policy
         if rounding!=policy:raise ProgramError('各有效区间的人员舍入时点/位数不同，需要明确本次跨期汇总的财务口径',owner='roster',kind='coverage',details={'failure_code':'segment_person_rounding','previous':rounding,'current':policy})
@@ -118,7 +371,7 @@ def combine_settlements(branches,basis):
                 raise ProgramError('角色记录不属于本次已确认的实际规则期间',owner='roster',kind='balance')
             exact=row.get('exact_raw')
             if not isinstance(exact,list) or len(exact)!=2:raise ProgramError('缺少逐角色独立精确贡献，不允许按已经舍入的月人员金额累计',owner='roster',kind='arithmetic')
-            value=F(*exact);ident=(row['destination'],row['person_id'])
+            value=exact_contribution(row);ident=(row['destination'],row['person_id'])
             if ident in names and names[ident]!=row['name']:raise ProgramError(f'同一人员身份 {ident[1]} 跨期对应不同姓名：{names[ident]} / {row["name"]}',owner='roster',kind='data')
             names[ident]=row['name'];raw[ident]+=value;amounts[ident]+=_round(value,digits,True) if when=='per_record' else value
             project_raw[row['project']]+=value;rows.append({**row,'segment':segment['period']})
@@ -132,9 +385,14 @@ def combine_settlements(branches,basis):
         people=[{'id':pid,'name':names[(dest,pid)],'destination':dest,'raw':_decimal(raw[(dest,pid)]),
                  'amount':_decimal(v if when=='none' else _round(v,digits,True))} for (dest,pid),v in sorted(amounts.items())]
         allocated=sum((p['amount'] for p in people if p['destination']=='person'),D(0));pending=sum((p['amount'] for p in people if p['destination']=='pending'),D(0))
-        return {'rows':rows,'people':people,'allocated':allocated,'pending':pending,'residual':basis['sums']['alloc']-allocated-pending,
+        result={'rows':rows,'people':people,'allocated':allocated,'pending':pending,'residual':basis['sums']['alloc']-allocated-pending,
                 'rounding':{'when':when,'digits':digits,'rules_by_segment':proof},'checks':{'projects':len(basis['projects']),'role_rows':len(rows),
                 'people':sum(p['destination']=='person' for p in people),'pending_categories':sum(p['destination']=='pending' for p in people)}}
+        if full_contract:
+            spec,inputs,scope=full_contract
+            result=apply_person_program(inputs,basis,result,spec,period)
+            result['person_window_proof']=scope
+        return result
 
 
 def _branch(out,record):
@@ -154,6 +412,8 @@ def replay_branch(out,record,*,settlement=False):
     child=_branch(out,record);case=cs.load_case(child);state=rv.state_of(case) or {}
     if not state or state.get('period') not in (record['period'],record['period'].replace('-','')) or state.get('profile')!=execution_profile(ADAPTIVE_MODE):
         raise ProgramError(f"{record['period']} 区间需要当前版本重验",owner='scope_mapping',kind='coverage')
+    if record.get('parent_period') and (state.get('partition_parent_period')!=record['parent_period'] or state.get('adaptive_basis_contract',{}).get('partition_parent_period')!=record['parent_period']):
+        raise ProgramError('区间全期历史合同不属于本次已选父案卷核算期间',owner='scope_mapping',kind='coverage',details={'failure_code':'segment_global_dependency','segment':record['period']})
     rv.validate_current(child,case,final=settlement)
     if state.get('active_rules',[])!=record['rules'] or state.get('receipts',{}).get('basis_review',{}).get('status')!='PASS':
         raise ProgramError('区间有效规则或独立总额复核凭据不完整',owner='basis_review',kind='coverage')
@@ -162,13 +422,16 @@ def replay_branch(out,record,*,settlement=False):
     cat=Catalog(paths);attach_authorized_rules(cat,state.get('active_rules',[]));attach_image_authority(cat,state.get('questions',[]))
     attach_question_authority(cat,state.get('questions',[]),state.get('question_scope'));attach_reviewed_images(cat,state)
     if settlement:
-        if state.get('adaptive_roster_contract',{}).get('person_plan'):raise ProgramError('区间存在独立人员层程序，需要明确全期人员运算合同，不能按月实发相加',owner='roster',kind='coverage',details={'failure_code':'segment_person_program','period':record['period']})
         _,rnd,outputs=cs._checked_round(child)
         overrides=rv.recipient_overrides(rv.load(child),state['period'])
         p,b,s,_=replay_settlement(cat,deepcopy(state['adaptive_basis_contract']),deepcopy(state['adaptive_roster_contract']),state['period'],overrides=overrides,exact_records=True)
+        validate_partition_attribution(record,state,b)
         actual=json.loads((child/outputs['details'][0]).read_text(encoding='utf8'))['settlement']
-        stripped={**s,'rows':[{k:v for k,v in row.items() if k!='exact_raw'} for row in s['rows']]}
-        if fingerprint(stripped)!=fingerprint(actual):raise ProgramError('区间个人结果的精确复算与正式结果不一致',owner='roster',kind='arithmetic')
+        # Non-person historical contracts did not publish rational records;
+        # a distinct person program now does. Compare the exact published
+        # representation, without dropping any existing rational proof.
+        comparable=s if any('exact_raw' in row for row in actual['rows']) else {**s,'rows':[{k:v for k,v in row.items() if k!='exact_raw'} for row in s['rows']]}
+        if fingerprint(comparable)!=fingerprint(actual):raise ProgramError('区间个人结果的精确复算与正式结果不一致',owner='roster',kind='arithmetic')
         return state,p,b,s
     p,b,*_=replay_basis(cat,deepcopy(state['adaptive_basis_contract']),state['period'])
     if fingerprint(b)!=state.get('basis_digest') or (record.get('basis_digest') and record['basis_digest']!=state['basis_digest']) or (record.get('contract_digest') and record['contract_digest']!=basis_contract_digest(state)):
@@ -181,7 +444,7 @@ def write_combined(path,basis,settlement=None):
     import xlsxwriter
     from openpyxl import load_workbook
     from tempfile import NamedTemporaryFile
-    import os
+    import os,math
     path=Path(path)
     with NamedTemporaryFile(dir=path.parent,suffix='.xlsx',delete=False) as temp:target=Path(temp.name)
     try:
@@ -190,9 +453,26 @@ def write_combined(path,basis,settlement=None):
             def sheet(name,fields):
                 ws=book.add_worksheet(name);ws.write_row(0,0,fields,header);ws.freeze_panes(1,0);ws.set_column(0,len(fields)-1,20);return ws
             def cell(v):return float(v) if isinstance(v,D) else (json.dumps(v,ensure_ascii=False,default=str) if isinstance(v,(dict,list)) else v)
+            def exact_detail_cell(v):
+                # Preserve usable numeric Excel cells whenever their exact
+                # value fits Excel's 15-digit representation. For higher
+                # precision auxiliary metrics retain the exact decimal text.
+                if isinstance(v,D):
+                    n=float(v)
+                    return n if math.isfinite(n) and D(format(n,'.15g'))==v else str(v)
+                return v if v is None or isinstance(v,(str,bool,int)) else str(v)
             summary=sheet('核算汇总',['实际金额项目','本期金额'])
             totals=dict(basis['totals'])
-            if settlement:totals.update({'人员已归属':settlement['allocated'],'待分配':settlement['pending'],'人员汇总尾差':settlement['residual']})
+            personal=(settlement or {}).get('person_basis')
+            bridge_rows=[];person_detail_rows=[]
+            if settlement:
+                totals.update({('人员本期实发' if personal else '人员已归属'):settlement['allocated'],'待分配':settlement['pending'],'人员汇总尾差':settlement['residual']})
+                if personal:
+                    bridge=settlement['funding_bridge']
+                    bridge_rows=[('项目已确认可分配',bridge['approved_basis']),('人员累计实际归属',bridge['named_attributed']),('待分配',bridge['pending']),
+                        ('人员应得',bridge['entitled']),('人员规则调整',bridge['rule_adjustment'])]
+                    bridge_rows.extend(('人员扣减：'+bridge['destination_labels'][mid],amount) for mid,amount in bridge['deductions'].items())
+                    bridge_rows.extend([('人员本期实发',bridge['paid']),('归属舍入差',bridge['attribution_residual']),('人员实发舍入差',bridge['personal_round_delta']),('全过程尾差',bridge['residual'])])
             for i,(k,v) in enumerate(totals.items(),1):summary.write_row(i,0,[k,cell(v)])
             dest=basis['funding']['destinations'];metric_columns=list(basis['metric_fields'])
             project=sheet('项目核算底稿',['实际项目键','适用规则期间','提成总额','未舍入可分配','项目可分配金额','项目舍入差']+list(dest.values())+[basis['metric_fields'][k]+' ['+k.split('/',1)[0]+']' for k in metric_columns])
@@ -205,8 +485,18 @@ def write_combined(path,basis,settlement=None):
             if settlement:
                 roles=sheet('角色分配',['实际项目键','规则期间','角色','人员唯一ID','姓名或去向','角色比例','个人份额','精确原始金额','去向','来源'])
                 for i,r in enumerate(settlement['rows'],1):roles.write_row(i,0,[cell(v) for v in (r['project'],r['segment'],r['role'],r['person_id'],r['name'],r['role_rate'],r['share'],str(F(*r['exact_raw'])),r['destination'],r['source'])])
-                people=sheet('人员汇总',['人员唯一ID','姓名或去向','去向','全期累计原值','本期金额'])
-                for i,r in enumerate(settlement['people'],1):people.write_row(i,0,[r['id'],r['name'],r['destination'],str(r['raw']),cell(r['amount'])])
+                people=sheet('人员汇总',['人员唯一ID','姓名或去向','去向','累计实际归属' if personal else '全期累计原值','本期金额'])
+                for i,r in enumerate(settlement['people'],1):people.write_row(i,0,[r['id'],r['name'],r['destination'],str(r.get('attributed',r['raw'])),cell(r['amount'])])
+                if personal:
+                    bridge_sheet=sheet('人员资金衔接',['实际资金项目','全期金额'])
+                    for i,(label,value) in enumerate(bridge_rows,1):bridge_sheet.write_row(i,0,[label,cell(value)])
+                    fields=list(personal['metric_fields'])
+                    detail=sheet('人员核算底稿',['人员唯一ID','姓名','累计实际归属','人员应得','未舍入实发','本期实发']+[personal['metric_fields'][mid]+' ['+mid+']' for mid in fields])
+                    for r in settlement['people']:
+                        if r['destination']!='person':continue
+                        values=[r['id'],r['name'],r['attributed'],r['entitled'],r['payable'],r['amount']]
+                        values.extend(exact_detail_cell(r['metrics'][mid]) for mid in fields)
+                        person_detail_rows.append(values);detail.write_row(len(person_detail_rows),0,[cell(v) for v in values])
         # Compare every published monetary row, not just file existence.
         wb=load_workbook(target,read_only=True,data_only=True)
         try:
@@ -216,10 +506,18 @@ def write_combined(path,basis,settlement=None):
             for row,(key,p) in zip(got,basis['projects'].items()):
                 if row[0]!=key or row[1]!=p['segment'] or any(not _money_equal(row[i],p[field],digits) for i,field in ((2,'total'),(3,'payable'),(4,'alloc'))):raise ProgramError('跨期报表实际项目金额回读不一致',owner='export',kind='check',key=key)
             got=list(wb['核算汇总'].iter_rows(min_row=2,values_only=True))
-            if len(got)!=len(totals) or any(row[0]!=key or not _money_equal(row[1],value,max(digits,settlement['rounding']['digits'] if settlement else digits)) for row,(key,value) in zip(got,totals.items())):raise ProgramError('跨期报表总额回读不一致',owner='export',kind='check')
+            report_digits=max(digits,settlement['rounding']['digits'] if settlement else digits,personal['funding']['summary_digits'] if personal else digits)
+            if len(got)!=len(totals) or any(row[0]!=key or not _money_equal(row[1],value,report_digits) for row,(key,value) in zip(got,totals.items())):raise ProgramError('跨期报表总额回读不一致',owner='export',kind='check')
             if settlement:
                 got=list(wb['人员汇总'].iter_rows(min_row=2,values_only=True))
-                if len(got)!=len(settlement['people']) or any(tuple(row[:3])!=(p['id'],p['name'],p['destination']) or not _money_equal(row[4],p['amount'],settlement['rounding']['digits']) for row,p in zip(got,settlement['people'])):raise ProgramError('全期人员金额回读不一致',owner='export',kind='check')
+                digits=personal['funding']['summary_digits'] if personal else settlement['rounding']['digits']
+                if len(got)!=len(settlement['people']) or any(tuple(row[:3])!=(p['id'],p['name'],p['destination']) or not _money_equal(row[4],p['amount'],digits) for row,p in zip(got,settlement['people'])):raise ProgramError('全期人员金额回读不一致',owner='export',kind='check')
+                if personal:
+                    got=list(wb['人员资金衔接'].iter_rows(min_row=2,values_only=True))
+                    if len(got)!=len(bridge_rows) or any(row[0]!=label or not _money_equal(row[1],value,digits) for row,(label,value) in zip(got,bridge_rows)):raise ProgramError('全期人员实际资金去向回读不一致',owner='export',kind='check')
+                    got=list(wb['人员核算底稿'].iter_rows(min_row=2,values_only=True))
+                    if len(got)!=len(person_detail_rows) or any(tuple(row[:2])!=tuple(v[:2]) or any(not _money_equal(row[j],v[j],digits) for j in range(2,6)) or tuple(row[6:])!=tuple(v[6:]) for row,v in zip(got,person_detail_rows)):
+                        raise ProgramError('全期人员逐指标核算底稿回读不一致',owner='export',kind='check')
         finally:wb.close()
         os.replace(target,path)
     finally:target.unlink(missing_ok=True)
@@ -279,7 +577,7 @@ def run_segmented(llm,files,material_files,out,*,scenario,period,segments,ledger
             'active_rules':list({v['id']:v for seg in segments for v in seg['rules']}.values()),'revision_id':rv.active_id(ledger),
             'specs':{},'receipts':{},'node_receipts':{},'events':[],'confirmation_version':2}
         for segment in segments:
-            sid=fingerprint([identity,segment])[:20];state['segment_records'].append({**deepcopy(segment),'id':sid,'relative':f'segments/{sid}'})
+            sid=fingerprint([identity,segment])[:20];state['segment_records'].append({**deepcopy(segment),'id':sid,'relative':f'segments/{sid}','parent_period':period})
     ws=Workspace(llm,build_inventory(files));ws.workflow={'fixed_commission':state};ws.round=rnd['n'];ws.summary=f'{period} 按实际制度生效区间分段、全期人员原值累计核算';ws.report_required=True
     approved=bool(prior_approved_basis(state,old) and rv.approval_matches(state));state['status']='RUNNING'
     questions={q['id']:Question.model_validate(q) for q in state.get('questions',[])}
@@ -342,7 +640,7 @@ def run_segmented(llm,files,material_files,out,*,scenario,period,segments,ledger
             outputs['basis']=out/'总额预核算.xlsx';write_combined(outputs['basis'],basis)
             if not approved:state['status']='AWAITING_TOTAL_CONFIRMATION';ws.done=True
             else:
-                settled=[]
+                settled=[];person_inputs={}
                 for record in state['segment_records']:
                     child=_branch(out,record);child_case=cs.load_case(child);child_state=rv.state_of(child_case)
                     if not rv.approval_matches(child_state):
@@ -356,10 +654,13 @@ def run_segmented(llm,files,material_files,out,*,scenario,period,segments,ledger
                         if result.status!='OK':state['status']=result.status;error=result.error;diagnosis=result.failure_context;break
                     child_state,p,b,s=replay_branch(out,record,settlement=True)
                     if fingerprint(b)!=record['basis_digest']:raise ProgramError('人员阶段改变已经确认的规则区间总额',owner='roster',kind='balance')
-                    settled.append((record,child_state,s));record['status']='OK';checkpoint()
+                    settled.append((record,child_state,s));person_inputs[record['period']]=p.inputs;record['status']='OK';checkpoint()
                 if len(settled)==len(segments):
-                    settlement=combine_settlements(settled,basis)
+                    settlement=combine_settlements(settled,basis,period=period,inputs_by_period=person_inputs)
                     state['receipts']['settlement_review']={'status':'PASS','reviewer':'各规则区间独立复核+精确归属累计','review':'逐项目原值归属守恒，实际身份和共同舍入口径经全期累计重验'}
+                    if scope:=settlement.get('person_window_proof'):
+                        state['receipts']['settlement_review'].update(reviewer='各区间独立复核同一人员合同+全期人员程序双路径精确复算',
+                            review='按实际原文全期累计归属后执行一次共同人员计奖、抵扣和舍入合同；不累计任何区间人员实发',person_window_proof=scope,final_digest=fingerprint(settlement))
                     outputs['excel']=out/'result.xlsx';write_combined(outputs['excel'],basis,settlement)
                     final=result_object(basis,settlement,state);results={SCHEME:{'R0':final}}
                     outputs['details']=out/'commission_details.json';write_text(outputs['details'],json.dumps({'basis':basis,'settlement':settlement},ensure_ascii=False,default=str,separators=(',',':')))
