@@ -9,6 +9,24 @@ from bonus_core.engine.adaptive import CalculationProgram,Dataset,Inputs,Record,
 from test_adaptive_program import fld,query,key,ref,op
 
 
+def test_direct_primary_calculation_prerequisites_share_one_dependency_graph():
+    source={'primary_grain':DIRECT}
+    for quote,phase,level,operation,formula in [
+        ('计奖资格须同时满足出勤和用工系数。','coefficient_policy','primary','adjustment',None),
+        ('类别系数 | 1.25','coefficient_policy','primary','parameter',None),
+        ('无资格人员最终应发为0，其明细不计件。','hold_policy','primary','funding',None),
+        ('质检仅计入本周期内已复核的记录。','scope_mapping','source','population',None),
+        ('质量事件按检测日期归期，不要求关联交易在当月完成。','reference_mapping','primary','binding',None),
+    ]:
+        routed=direct_phase({'quote':quote,'kind':'policy'},source,phase,level,operation,formula)
+        assert routed[0:2]==('project_policy','primary'),(quote,routed)
+    assert direct_phase({'quote':'员工编号唯一','kind':'validation'},source,'reference_mapping','source','validation',None)==('reference_mapping','source','validation')
+    assert direct_phase({'quote':'最终应发=ROUND(原值,2)','kind':'formula'},source,'project_policy','primary','calculation','ROUND(原值,2)')==('hold_policy','primary','funding')
+    for quote in ('上限作用于折算后的最终金额，不折算上限。','先以完整精度计算原值，再归零、封顶，最后保留到分。','只在基础奖和最终应发两\n处保留2位小数，其余不提前舍入。'):
+        assert direct_phase({'quote':quote,'kind':'policy'},source,'project_policy','primary','calculation',None)==('hold_policy','primary','funding')
+    assert direct_phase({'quote':'逐人核对最终金额至0.01元。','kind':'validation'},source,'project_policy','primary','validation',None)==('hold_policy','primary','validation')
+
+
 def source_units():
     return {'R1':{'file':'policy.md','where':'1','text':'每名员工独立计算，整批合计在个人金额确定后求和。'},
             'R2':{'file':'policy.md','where':'2','text':'本制度不设奖金池、不跨员工分配。'},

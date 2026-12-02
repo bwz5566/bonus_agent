@@ -105,3 +105,24 @@ def test_financial_answer_becomes_executable_source_in_formal_runner(tmp_path):
     assert any(k.startswith('Rans_') for k in state['adaptive_rule_sources'])
     cs.confirm_totals(out,SCHEME,rv.receipt_token(state),'虚构测试财务')
     final=run();assert final.status=='OK',final.error
+def test_missing_entire_parameter_table_claim_is_contradicted_only_by_actual_table():
+    from bonus_agent.adaptive_questions import contradicted_missing_parameter_table
+    from bonus_agent.commission_sources import Catalog,ParameterTable
+    c=Catalog([])
+    c.tables={'T1':ParameterTable('T1','standards.pdf',1,1,'用工标准',[['用工性质','用工系数'],['全职','1.00'],['兼职','0.50']])}
+    q={'text':'用工系数表未随材料提供，无法判断资格。','decision_type':'material','missing':'standards.pdf 中用工系数具体数值表'}
+    proof=contradicted_missing_parameter_table(c,q)
+    assert proof and proof['table']=='T1' and proof['file']=='standards.pdf' and proof['rows']==2
+    assert not contradicted_missing_parameter_table(c,{**q,'text':'用工系数表缺少临时用工的费率。'})
+    assert not contradicted_missing_parameter_table(c,{**q,'missing':'unavailable.pdf 中用工系数表'})
+    assert not contradicted_missing_parameter_table(c,{**q,'decision_type':'policy'})
+
+
+def test_finance_question_card_shows_actual_locations_conflict_and_example():
+    from bonus_agent.web import render_business_question_details
+    q={'text':'本期返工扣款按哪套规定？','decision_type':'policy','options':['按早期规则','按本期规则'],
+       'evidence':[{'file':'规则甲.docx / 第4行','quote':'每次扣3元','ok':True},{'file':'规则乙.pdf / 第2页','quote':'每次扣5元','ok':True},{'file':'没有核对的文件','quote':'另一说法','ok':False}],
+       'diagnosis':{'identified':'两份原件对同一扣款的数值不同。','missing':'哪份文件是本期生效版本？','impact':'影响每张记录的扣款。','example':'例如一次返工，按甲扣3元，按乙扣5元。'}}
+    html=render_business_question_details(q)
+    assert all(x in html for x in ('规则甲.docx / 第4行','规则乙.pdf / 第2页','每次扣3元','每次扣5元','系统已经识别到','现在还不能确定','举个例子','一次返工','不作为决定依据'))
+    assert '运行下一轮' not in html and 'JSON' not in html

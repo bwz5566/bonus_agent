@@ -19,9 +19,13 @@ class Interval:
     upper: D | None
     include_lower: bool | None = None
     include_upper: bool | None = None
+    symbol: str | None = None
 
 
 _NUM = r'[+-]?(?:\d+(?:\.\d+)?|\.\d+)(?:%|万元|亿元|万|亿|元)?'
+_SYMBOL = r'(?:[^\W\d]|_)\w*'
+_CMP = r'(?:<=|>=|<|>)'
+_REVERSE_CMP = {'<': '>', '<=': '>=', '>': '<', '>=': '<='}
 _MARK = r'\((?:不?含)(?:' + _NUM + r')?\)'
 _PART = re.compile(r'([+-]?(?:\d+(?:\.\d+)?|\.\d+))(%|万元|亿元|万|亿|元)?\Z')
 _SCALE = {'%': D('.01'), '元': D(1), '万': D(10000), '万元': D(10000),
@@ -90,6 +94,31 @@ def parse_interval(label, *, percent=False, unit=None) -> Interval:
         bv = _value(b, percent, _parts(a)[1] or unit)
         return Interval(str(label), av, bv, bracket[1]=='[', bracket[4]==']')
     text = re.sub(r'(?<=\d),(?=\d{3}(?!\d))', '', text)
+    # Actual source tables also express intervals around a named axis, e.g.
+    # 85 <= Q < 95, Q >= 95, or 95 > Q >= 85. Preserve the literal symbol
+    # and the explicit endpoint flags, rather than removing arbitrary text or
+    # guessing inclusivity. A compound expression is not a single axis.
+    chain = re.fullmatch(r'(' + _NUM + r')(' + _CMP + r')(' + _SYMBOL + r')(' + _CMP + r')(' + _NUM + r')', text)
+    if chain:
+        a, left, symbol, right, b = chain.groups()
+        first, second = _REVERSE_CMP[left], right
+        if first[0] == second[0]:
+            raise ValueError(f'区间 {label!r} 没有分别约束同一指标的下界与上界')
+        av, bv = _value(a, percent, _parts(b)[1] or unit), _value(b, percent, _parts(a)[1] or unit)
+        lo, hi, il, iu = (av,bv,'=' in first,'=' in second) if first[0]=='>' else (bv,av,'=' in second,'=' in first)
+        if lo >= hi:
+            raise ValueError(f'区间 {label!r} 的上界必须大于下界 {lo}')
+        return Interval(str(label),lo,hi,il,iu,symbol)
+    right_bound = re.fullmatch(r'(' + _SYMBOL + r')(' + _CMP + r')(' + _NUM + r')',text)
+    left_bound = re.fullmatch(r'(' + _NUM + r')(' + _CMP + r')(' + _SYMBOL + r')',text)
+    if right_bound or left_bound:
+        if right_bound:
+            symbol, op, raw = right_bound.groups()
+        else:
+            raw, op, symbol = left_bound.groups();op = _REVERSE_CMP[op]
+        end = _value(raw,percent,unit)
+        return (Interval(str(label),None,end,None,'=' in op,symbol) if op[0]=='<'
+                else Interval(str(label),end,None,'=' in op,None,symbol))
     band = re.fullmatch(r'(' + _NUM + r')(' + _MARK + r')?[-~](' + _NUM + r')(' + _MARK + r')?', text)
     if band:
         a, b = band[1], band[3]
@@ -129,6 +158,9 @@ def ordered_intervals(intervals, includes, *, start=D(0), require_unbounded=True
     The first below-zero band is handled separately by the amount/rate policy.
     Returns the sorted source indices and their mathematical lower bounds.
     """
+    symbols = {interval.symbol for interval in intervals if interval.symbol is not None}
+    if len(symbols)>1:
+        raise ValueError(f'同一阶梯表使用了不同区间指标 {sorted(symbols)}，不能拼成单一阶梯')
     order = sorted(range(len(intervals)), key=lambda i: (intervals[i].lower is not None,
                     intervals[i].lower if intervals[i].lower is not None else D(0)))
     if not order:

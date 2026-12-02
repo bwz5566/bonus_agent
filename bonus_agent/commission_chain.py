@@ -84,7 +84,7 @@ def _adaptive_failure_context(diagnostic,state,manifest,*,catalog=None):
     owner=diagnostic.get('owner','');details=diagnostic.get('details') or {}
     label=next((n['name'] for n in manifest['nodes'] if n['id']==owner),owner)
     where=diagnostic.get('location');rules=diagnostic.get('rules') or []
-    sources=state.get('adaptive_rule_sources',{});original=details.get('actual_source')
+    sources=state.get('adaptive_rule_sources',{});original=details.get('actual_source_quote') or details.get('actual_source');source_evidence=[]
     if not rules:
         # A low-level expression/schema error can lack its own rule IDs.
         # The failing metric group still has the original approved clauses.
@@ -92,10 +92,28 @@ def _adaptive_failure_context(diagnostic,state,manifest,*,catalog=None):
         candidates=group.get('rules') or details.get('ownership_candidates') or []
         rules=[rid for rid in candidates if isinstance(rid,str) and rid.split(':')[0] in sources]
     if not original:
-        matched=[sources[uid] for uid in dict.fromkeys(r.split(':')[0] for r in rules if isinstance(r,str)) if uid in sources]
+        matched=[];seen=set()
+        for rid in rules:
+            if not isinstance(rid,str):continue
+            uid,_,index=rid.partition(':');source=sources.get(uid)
+            if not source:continue
+            raw=source['text'];quote=raw
+            try:
+                selected=state.get('adaptive_rule_unit_proofs',{})[uid]['proposal']['clauses'][int(index)-1]['quote']
+                from bonus_agent.adaptive_rules import normalized
+                if normalized(selected) in normalized(raw):quote=selected
+            except (KeyError,ValueError,TypeError,IndexError):pass
+            marker=(source['file'],source['where'],quote)
+            if marker not in seen:seen.add(marker);matched.append({'file':source['file'],'where':source['where'],'text':quote})
         if matched:
-            original='；'.join(f'《{x["file"]}》{x["where"]}：{x["text"]}' for x in matched)
+            source_evidence=matched
+            def excerpt(t):return t if len(t)<=300 else t[:300]+'…'
+            original='；'.join(f'《{x["file"]}》{x["where"]}：{excerpt(x["text"])}' for x in matched[:3])
+            if len(matched)>3:original+=f'；另有{len(matched)-3}处相关原文保留在详细证据中。'
             where=where or f'{matched[0]["file"]} / {matched[0]["where"]}'
+    elif len(str(original))>500:
+        source_evidence=[{'file':str(where or '已核对原件'),'where':'','text':str(original)}]
+        original=str(original)[:500]+'…（完整原文见详细证据）'
     dataset=diagnostic.get('dataset');metric=diagnostic.get('metric');specs=state.get('specs',{})
     datasets={}
     for task in ('scope_mapping','reference_mapping','adaptive/roster/mapping'):
@@ -152,6 +170,7 @@ def _adaptive_failure_context(diagnostic,state,manifest,*,catalog=None):
             '正式报表的来源/回读未通过，不能作为本版最终交付。' if owner=='export' else
             '本版主对象及总额的计算或复核尚未通过，不能确认总额或进入正式人员核算。')
     return {'item':item,'identified':identified,'cause':guidance['cause'],'missing':guidance['problem'],'repair':guidance['repair'],'impact':impact,
+            **({'example':guidance['example']} if guidance.get('example') else {}),**({'source_evidence':source_evidence} if source_evidence else {}),
             'category':guidance['category'],'failure_kind':diagnostic.get('kind',''),'failure_code':guidance['failure_code'],
             'guidance_version':1,'title':guidance['title'],'advice':guidance['advice'],'retry_blocked':bool(details.get('blocked_without_request')),
             **({'attempts':(f'同一材料、规则、答复和计算任务已在 {details.get("repeat_count",2)} 轮中遇到同一反例。本环节在发送请求前停止；只有实际输入、规则、答复或程序版本有变化才重新核验。'
@@ -672,8 +691,8 @@ def retained_complete_basis(stored,reviewer):
             if not proved(task) or r.get('output')!=fingerprint(specs[task]) or specs[task].get('units',{}).get(uid)!=proof.get('proposal'):return None
             raw[uid]=copy.deepcopy(proof['proposal'])
         elif proposal.get('disposition')=='context' and not proposal.get('clauses'):
-            # replay_retained_basis verifies that these are actual structural
-            # or superseded units; an unreviewed operative unit is forbidden.
+            # replay_retained_basis verifies that these are actual structural,
+            # administrative or superseded units; no unreviewed operative unit.
             raw[uid]=copy.deepcopy(proposal)
         else:return None
     owners=stored.get('task_owners',{})
@@ -699,7 +718,7 @@ def replay_retained_basis(catalog,state,candidate,period,reviewer,event):
     if candidate['digest']!=fingerprint(saved):return None
     units=rule_units(catalog,saved['inventory']);raw=copy.deepcopy(candidate['raw_proposals'])
     for uid in raw:
-        if uid not in candidate['rule_proofs'] and not (units.get(uid,{}).get('structural_header') or units.get(uid,{}).get('superseded_entirely')):return None
+        if uid not in candidate['rule_proofs'] and not any(units.get(uid,{}).get(k) for k in ('structural_header','administrative_preamble','superseded_entirely')):return None
         if uid in candidate['rule_proofs'] and candidate['rule_proofs'][uid].get('digest')!=fingerprint(units.get(uid)):return None
     _,reviewed_rules,reviewed_decisions=canonicalize_reviewed_rule_proposals(catalog,units,raw)
     _,stored_rules,stored_decisions=_restore_obligations(catalog,copy.deepcopy(saved))
@@ -924,6 +943,7 @@ def run_chain(llm,paths,out,*,scenario,period=None,answers=None,resume=True,max_
     rnd=cs.new_round(old,hashes);start=time.monotonic();u0=vars(llm.usage).copy()
     budget=run_budget or RunBudget(llm.usage.prompt_tokens+llm.usage.completion_tokens,max_tokens)
     budget.tighten(max_tokens);budget.bind(llm)
+    if adaptive:budget.start_model_step_window(max_steps)
     ws=Workspace(llm,build_inventory(files));ws.period=Period.parse(label);ws.round=rnd['n'];ws.report_required=True
     ws.summary=f'{label} '+('自适应提成核算链路（规则覆盖、动态计算计划、双路径计算）' if adaptive else '固定提成核算链路（模型绑定、程序计算）')
     route_profile=fingerprint(model_route_profile(llm))
@@ -1040,7 +1060,7 @@ def run_chain(llm,paths,out,*,scenario,period=None,answers=None,resume=True,max_
     if state.get('approval') and not state['approval'].get('contract'):
         state['approval']['contract']=basis_contract_digest(state)
     state['questions']=[q.model_dump(mode='json') for q in ws.questions]
-    steps=[]; outputs={};results={}; error='';basis=None;settlement=None
+    steps=[]; outputs={};results={}; error='';basis=None;settlement=None;execution_stop_context={}
     active_node='scope_mapping'
     checker=getattr(llm,'checker_llm',None)
     catalog=None
@@ -1059,7 +1079,8 @@ def run_chain(llm,paths,out,*,scenario,period=None,answers=None,resume=True,max_
 
     def event(node,ok,result,*,model=None,thought='',request=None,usage_delta=None,review_base=None):
         u=usage_delta or {}
-        s=Step(node,{'node':node,'checkpoint':identity[:12]},dump(result) if not isinstance(result,str) else result,ok,
+        progress=budget.model_step_status(max(0,llm.usage.calls-u0.get('calls',0))) if adaptive else None
+        s=Step(node,{'node':node,'checkpoint':identity[:12],**({'model_request_progress':progress} if progress is not None else {})},dump(result) if not isinstance(result,str) else result,ok,
                thought=thought,deep=bool(request and request.get('thinking')),at=datetime.now().strftime('%H:%M:%S'),request=request or {},
                tokens_in=u.get('prompt_tokens',0),tokens_out=u.get('completion_tokens',0),model_secs=u.get('latency_s',0))
         steps.append(s)
@@ -1083,10 +1104,14 @@ def run_chain(llm,paths,out,*,scenario,period=None,answers=None,resume=True,max_
         if on_step:on_step(len(steps),s)
         checkpoint()
 
-    def guard():
-        if should_stop and should_stop():raise ChainError('已手动停止，保存已验收节点')
+    def guard(*,model_request=False):
+        # A request/cancellation allowance is not a bad business candidate.
+        # Keep this exception out of all local formula/binding repair loops.
+        if should_stop and should_stop():raise RunBudgetError('已手动停止，保存已验收节点')
         if problem:=budget.check(llm):raise RunBudgetError(problem)
-        if len(steps)>=max_steps:raise ChainError(f'达到最大步数 {max_steps} 仍未完成')
+        if adaptive:
+            if model_request:budget.ensure_model_step(max(0,llm.usage.calls-u0.get('calls',0)))
+        elif len(steps)>=max_steps:raise RunBudgetError(f'达到最大步数 {max_steps} 仍未完成')
 
     def question_owner(q):
         return state.get('question_owner_overrides',{}).get(q.id,q.decision_owner or q.related) if adaptive else q.related
@@ -1097,7 +1122,7 @@ def run_chain(llm,paths,out,*,scenario,period=None,answers=None,resume=True,max_
         text=str(q['text']);evidence=[];decision_key='';decision_scope=''
         business_owner=node
         if adaptive:
-            from bonus_agent.adaptive_questions import verified_question_evidence,question_scope,decision_identity,same_business_decision,decision_owner
+            from bonus_agent.adaptive_questions import verified_question_evidence,question_scope,decision_identity,same_business_decision,decision_owner,contradicted_missing_parameter_table
             evidence=verified_question_evidence(catalog,q.get('evidence') or q.get('source') or [])
             # Only the program, not a model-supplied envelope, may add a
             # verified inventory observation for an unreadable source.
@@ -1107,6 +1132,9 @@ def run_chain(llm,paths,out,*,scenario,period=None,answers=None,resume=True,max_
             if not evidence:raise ChainError(f'{node} 财务问题没有可核对的实际规则引文、单元格或程序确认的材料缺项；先补齐证据，不把程序疑问交给财务')
             decision_scope=question_scope(hashes,label,current_rules,state.get('revision_id',''))
             business_owner=decision_owner(node,q,state) or node
+            if proof:=contradicted_missing_parameter_table(catalog,q):
+                raise ProgramError('原问题所称整张参数表未提供，与实际材料相矛盾。文件和数值表均已读到；应由计算节点编制真实参数及其前置依赖，不需要财务再提供同一材料。',
+                    owner=business_owner,kind='binding',location=proof['file'],details={'failure_code':'false_parameter_table_absence','actual_parameter_table':proof,'original_claim':text})
             decision_key=decision_identity(business_owner,decision_scope,q,evidence);qid='q-'+decision_key[:12]
             if any(x.id==qid and x.withdrawn for x in ws.questions):qid='q-'+fingerprint((decision_key,rnd['n']))[:12]
             existing=next((x for x in ws.questions if same_business_decision(x,q,owner=business_owner,scope=decision_scope,evidence=evidence)),None)
@@ -1117,8 +1145,8 @@ def run_chain(llm,paths,out,*,scenario,period=None,answers=None,resume=True,max_
         if existing and existing.answer:
             raise ChainError(f'{node} 已有该问题答复但模型仍提同一问题，需按答复修正节点')
         if not existing:
-            example=q.get('examples') or q.get('example') or ''
-            impact=str(q.get('impact',''))+('；示例：'+str(example) if example else '')
+            from bonus_agent.adaptive_questions import question_example
+            example=question_example(q);impact=str(q.get('impact',''))
             if not adaptive:
                 from bonus_agent.adaptive_questions import verified_question_evidence
                 evidence=verified_question_evidence(catalog,q.get('evidence') or q.get('source') or [])
@@ -1126,7 +1154,7 @@ def run_chain(llm,paths,out,*,scenario,period=None,answers=None,resume=True,max_
                 decision_key=decision_key,scope_fingerprint=decision_scope,decision_type=q.get('decision_type',''),
                 decision_owner=business_owner if adaptive else '',
                 evidence=evidence,diagnosis={'item': '；'.join(dict.fromkeys(x['file'] for x in evidence)),
-                    'identified':str(q.get('identified','')),'missing':str(q.get('missing','')),'impact':impact}))
+                    'identified':str(q.get('identified','')),'missing':str(q.get('missing','')),'impact':impact,**({'example':example} if example else {})}))
         state['pending_node']=node;state['status']='NEEDS_CONFIRMATION';ws.done=True;checkpoint()
         raise _Waiting()
 
@@ -1166,7 +1194,7 @@ def run_chain(llm,paths,out,*,scenario,period=None,answers=None,resume=True,max_
             if adaptive and node=='adaptive/source_inventory':
                 system+='\n材料预览all_rows、header_candidates等属于input而非候选字段。完整规则表的候选用kind=rule、rule_ranges=[]、rule_cells=[]；不要向候选新增all_rows，也不要删除不存在的输入字段。'
         if adaptive:
-            system+='\n若确需财务答复，用普通财务语言提出当前节点实际可回答的问题：指出缺哪个材料/字段、哪个对象，或分别引用两处具体冲突原文及文件和页/行/单元格位置；说明为什么已有材料不能唯一决定，给出可选择的具体口径及影响示例（不虚构实算金额）。questions每项必须写text、identified、missing、impact、decision_type（policy/binding/identity/material）及实际source；source用{id:真实原文ID,quote:连续原文}或{sheet:真实S编号,row:实际行,column:真实列,value:实际值}。有具体口径时给options。真实缺材料也应引用要求该材料的文字或实际相关表格；不是提供公式写法、JSON或软件操作。程序内部错误自行修正；不在问题里描述点击按钮。'
+            system+='\n若确需财务答复，用普通财务人员能直接回答的大白话，一次只问一个实际选择：先说是哪份材料的哪一页/行/列、哪句话或哪个实际对象；分别说明已经识别到什么、两个材料或历史真实答复与本批原文在哪点冲突、还缺什么、为什么不能自行决定、选不同口径会影响哪部分金额或人员。每个问题用一个简明例子（明确是例子，不虚构本批实算金额），选项就是可执行业务口径，不能只写“无法判断”。若历史候选与当前明确原文不同，拒绝历史候选并按当前原文重验，历史候选不是财务授权；只有实际口径确有冲突/歧义时才让用户决定。questions每项必须写text、identified、missing、impact、decision_type（policy/binding/identity/material）、example及实际source；source用{id:真实原文ID,quote:连续原文}或{sheet:真实S编号,row:实际行,column:真实列,value:实际值}。有具体口径时给options。真实缺材料也应引用要求该材料的文字或实际相关表格；不是提供公式写法、JSON或软件操作。程序内部错误自行修正；不在问题里描述点击按钮。'
             if state.get('adaptive_primary_grain'):
                 system+='\n【本批实际层级覆盖】原件明确每个收款人员独立计奖、没有共享奖金池。通用提示中的项目/主对象在本批实际是人员本人；所有资格、工单/其它业务记录汇总、中间扣减及最终金额在确认总额前按同一人员编号计算。保留原文要求的零金额人员。总额是已算的最终人员金额之和；确认后只按同一实际人员唯一ID直接归属和展示，不能再乘系数、扣款、舍入或重分。'
         before=vars(model.usage).copy()
@@ -1188,6 +1216,7 @@ def run_chain(llm,paths,out,*,scenario,period=None,answers=None,resume=True,max_
                 from bonus_agent.context import ContextBudgetError,guard_packet
                 messages=[{'role':'system','content':system},{'role':'user','content':dump(payload)}]
                 guard_packet({'messages':messages},target,output_tokens=8192 if adaptive else max(8192,getattr(target,'think_max_tokens',8192) if think else 8192))
+                guard(model_request=True)
                 raw=model.chat_json(messages,max_tokens=8192,think=think)
                 if adaptive and review and candidate is not None:
                     validate_review_protocol(node,candidate,raw,data,owner=owner)
@@ -1251,7 +1280,7 @@ def run_chain(llm,paths,out,*,scenario,period=None,answers=None,resume=True,max_
         old_error['details']={**old_details,'prior_failed_round':handoff.get('round'),'repeat_count':count}
         return handoff,old_error
 
-    def node(name,data,instructions,validator,*,owner=None,archive_epoch=None,structure_only=False,initial_candidate=None,memory_proof=None):
+    def node(name,data,instructions,validator,*,owner=None,archive_epoch=None,structure_only=False,initial_candidate=None,memory_proof=None,case_archive_draft=None):
         # Reuse only exact current node execution+sources, not mere successful
         # status from a previous amount or unverified candidate.
         owner=owner or name
@@ -1462,6 +1491,24 @@ def run_chain(llm,paths,out,*,scenario,period=None,answers=None,resume=True,max_
                 except (ChainError,KeyError,TypeError,ValueError,IndexError) as exc:
                     if same_source_binding:state.setdefault('binding_recovery_diagnostics',[]).append({'node':name,'error':str(exc),'review':prior_review.get('reason','')})
             if old_draft and not old_review:draft=old_draft
+        if adaptive and draft is None and not feedback and case_archive_draft and not scoped:
+            # This is a raw, previously received same-case model response,
+            # not an externally supplied candidate or scenario memory. Its
+            # old verdict is not reused. Validate the actual recorded bytes
+            # and current financial/source epoch, then obtain fresh review.
+            epoch=source_binding_epoch(state)
+            if state.get('prior_binding_epoch')==epoch==case_archive_draft.get('source_epoch') and owner not in state.get('revision_owners',[]):
+                archived=next((e for e in state.get('candidate_archive',[]) if e.get('node')==case_archive_draft.get('node') and e.get('round')==case_archive_draft.get('round')
+                    and e.get('status')=='PASS' and e.get('model')==llm.name and isinstance(e.get('result'),dict) and fingerprint(e['result'])==case_archive_draft.get('digest')),None)
+                if archived is not None and not unresolved_questions(archived['result']):
+                    try:
+                        recovered=copy.deepcopy(archived['result']);recovered.pop('questions',None)
+                        if recovered.get('type')=='json_object':recovered.pop('type')
+                        validator(recovered);draft=recovered
+                        event(name+'/same_case_draft_revalidation',True,{'actual_archived_response':case_archive_draft,'candidate_digest':fingerprint(recovered),
+                            'action':'真实同案卷草稿现已通过当前执行和来源校验；仍发给独立Pro复核，不重复Flash编制、不复用旧批准'})
+                    except (ProgramError,ChainError,ValueError,TypeError,KeyError,IndexError) as exc:
+                        feedback=dump(exc.diagnostic()) if isinstance(exc,ProgramError) else str(exc)
         if adaptive and draft is None and not feedback and initial_candidate is not None and memory_proof and memory is not None:
             try:
                 remembered=copy.deepcopy(initial_candidate);validator(remembered)
@@ -1488,6 +1535,7 @@ def run_chain(llm,paths,out,*,scenario,period=None,answers=None,resume=True,max_
                     else:invalid=feedback
                 except ProgramError as exc:
                     if not adaptive or exc.owner!=owner:raise
+                    if exc.details.get('uncompiled_plan_dependencies') or exc.details.get('record_scope_replan'):raise
                     validation_error=last_program_error=exc;invalid=dump(exc.diagnostic())
                 except (ChainError,KeyError,TypeError,ValueError,IndexError) as exc:invalid=str(exc)
                 if adaptive and invalid:
@@ -1571,6 +1619,9 @@ def run_chain(llm,paths,out,*,scenario,period=None,answers=None,resume=True,max_
                 event(name,False,{'identified':name,'missing':feedback,'impact':'独立复核未接受实际历史覆盖；只修复本节点','attempt':attempt+1})
             except ProgramError as exc:
                 if not adaptive or exc.owner!=owner:raise
+                if exc.details.get('uncompiled_plan_dependencies') or exc.details.get('record_scope_replan'):
+                    event(name,False,{'diagnostic':exc.diagnostic(),'action':'实际前置依赖或子记录粒度已有程序证据，交由程序重新调度；不再次请求模型或提问财务'})
+                    raise
                 if exc.details.get('local_attempts_exhausted'):
                     if exc.details.get('review_protocol') and attempt<2:
                         if invalid and reviewed_original is None:
@@ -1910,13 +1961,20 @@ def run_chain(llm,paths,out,*,scenario,period=None,answers=None,resume=True,max_
             state['source_formula_evidence']=catalog.formula_evidence
         event('inventory',True,{'files':len(files),'sheets':len(catalog.sheets),'parameter_tables':len(catalog.tables),'source_blocks':len(catalog.blocks),'period':label,
             **({'source_formulas':len(catalog.formula_evidence),'recomputed_from_original':sum(x['status']=='RECOMPUTED_FROM_ORIGINAL_FORMULA' for x in catalog.formula_evidence)} if catalog.formula_evidence else {})})
+        if adaptive:
+            from bonus_agent.adaptive_questions import contradicted_missing_parameter_table
+            for q in ws.questions:
+                if q.answer or q.withdrawn or not q.blocking:continue
+                if proof:=contradicted_missing_parameter_table(catalog,q.model_dump()):
+                    q.withdrawn=f'程序核对：实际文件《{proof["file"]}》中的「{proof["header"]}」表已读取，有{proof["rows"]}条真实参数行。原问题将尚未编译参数误报为缺材料，撤回；没有填写或推定财务答复。'
+                    event('adaptive/questions/false_missing_material_withdrawn',True,{'question_id':q.id,'actual_source_proof':proof,'action':q.withdrawn})
         pending=[q for q in ws.questions if q.blocking and not q.answer and not q.withdrawn]
         if pending:state['status']='NEEDS_CONFIRMATION';ws.done=True;raise _Waiting()
         if adaptive and catalog.unreadable_blocks:
             from bonus_agent.adaptive_images import observe_image,confirmation_question,location,attach_reviewed_images,CONFIRM
             for image in list(catalog.unreadable_blocks):
                 if any(location(image) in v['sources'] for v in catalog.authorized_image_exclusions.values()):continue
-                guard();reading=observe_image(catalog,image,state,llm,checker,budget,event)
+                guard(model_request=True);reading=observe_image(catalog,image,state,llm,checker,budget,event)
                 if reading is None:continue  # exact material question below, with real coordinates
                 if attach_reviewed_images(catalog,state):
                     state['source_manifest']=rv.source_manifest(catalog)
@@ -2069,7 +2127,17 @@ def run_chain(llm,paths,out,*,scenario,period=None,answers=None,resume=True,max_
         else:error=str(exc)
     except (LLMError,RunBudgetError,rv.RevisionError) as exc:
         error=str(exc)
-        if adaptive:repairs.record_stop(state,epoch=source_binding_epoch(state),profile=ph,round_number=rnd['n'],category='budget' if isinstance(exc,RunBudgetError) else 'provider' if isinstance(exc,LLMError) else 'financial_revision',owner=active_node,message=error,details=budget.snapshot() if isinstance(exc,(LLMError,RunBudgetError)) else {})
+        if adaptive:
+            details=budget.snapshot() if isinstance(exc,(LLMError,RunBudgetError)) else {}
+            if isinstance(exc,RunBudgetError) and error.startswith('达到最大步数'):
+                p=budget.model_step_status(max(0,llm.usage.calls-u0.get('calls',0)));details={**details,'model_request_progress':p,'audit_events':len(steps)}
+                execution_stop_context={'guidance_version':1,'category':'budget','failure_code':'step_budget',
+                    'title':'本轮模型请求次数达到设定上限，已保存进度；不是材料或公式判断失败。','item':next((n['name'] for n in manifest['nodes'] if n['id']==active_node),active_node),
+                    'identified':f"实际模型请求 {p['used']} / {p['limit']} 次；已记录 {len(steps)} 条审计事件，后者不占请求额度。已通过 {len(state.get('receipts',{}))} 项实际合同回执。",
+                    'cause':'本次运行的请求次数保护生效，下一次模型请求尚未发出。','missing':'需要继续处理尚未通过的节点；之前已通过的原文、绑定和核验记录不会丢失。',
+                    'impact':'尚未完成的结果不予发布。累计 token、时间限制以及原业务反例的纠错次数均保留。',
+                    'advice':'可以从同一个案卷继续。程序在共享费用和时间仍有余量时有限接续；如果相同反例没有变化，仍会停止。'}
+            repairs.record_stop(state,epoch=source_binding_epoch(state),profile=ph,round_number=rnd['n'],category='budget' if isinstance(exc,RunBudgetError) else 'provider' if isinstance(exc,LLMError) else 'financial_revision',owner=active_node,message=error,details=details)
     except Exception as exc:
         error=f'固定链路程序错误 {type(exc).__name__}: {exc}'
         state['technical_traceback']=traceback.format_exc()
@@ -2077,7 +2145,8 @@ def run_chain(llm,paths,out,*,scenario,period=None,answers=None,resume=True,max_
     failure_context={}
     if error:
         state['status']='FAILED';state['error']=error
-        if diagnostic:=state.get('adaptive_diagnostic'):
+        if execution_stop_context:failure_context=execution_stop_context
+        elif diagnostic:=state.get('adaptive_diagnostic'):
             failure_context=_adaptive_failure_context(diagnostic,state,manifest,catalog=catalog)
         else:
             from bonus_agent.failure import stop_diagnosis
@@ -2087,6 +2156,7 @@ def run_chain(llm,paths,out,*,scenario,period=None,answers=None,resume=True,max_
     checkpoint()
     usage={k:max(0,getattr(llm.usage,k,0)-u0.get(k,0)) for k in ('calls','prompt_tokens','completion_tokens','cached_tokens')}
     usage.update(secs=round(time.monotonic()-start),steps=len(steps),deep_steps=sum(s.deep for s in steps),budget=budget.snapshot())
+    if adaptive:usage['model_request_progress']=budget.model_step_status(usage['calls'])
     ar=AgentResult(ws,steps,None,next(iter(results.values()))['R0'] if results else None,error,results=results)
     ar.failure_context=failure_context
     ar.round=rnd['n'];ar.usage=usage;ar.deep_steps=usage['deep_steps'];ar.pending=[q.model_dump() for q in ws.questions if q.blocking and not q.answer and not q.withdrawn];ar.recheck='逐项目、角色独立算术及Excel回读' if results else ''

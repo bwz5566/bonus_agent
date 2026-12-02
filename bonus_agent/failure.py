@@ -42,14 +42,15 @@ def question_diagnosis(value) -> dict[str, str] | None:
     return {key: value[key].strip() for key in DIAGNOSIS_FIELDS}
 
 
-def diagnosis_items(value):
+def diagnosis_items(value, *, include_repair=True):
     if isinstance(value, dict):
         if value.get('cause') or value.get('repair'):
             labels={'item':'发生位置','identified':'实际材料和检查事实','cause':'为什么会出现问题',
-                    'missing':'具体问题','repair':'程序应如何处理','impact':'当前影响','attempts':'自动纠错状态'}
+                    'missing':'具体还要解决什么','example':'举个例子','repair':'程序应如何处理','impact':'对本次结果的影响','attempts':'自动纠错状态'}
+            if not include_repair:labels.pop('repair',None)
             return [(label,value[key]) for key,label in labels.items() if value.get(key)]
         labels = ({'item': '发生位置', 'identified': '材料原文或已核对的事实', 'missing': '程序没有处理好的内容', 'impact': '当前影响'}
-                  if value.get('category') == 'program' else DIAGNOSIS_FIELDS)
+                  if value.get('category') == 'program' else {**DIAGNOSIS_FIELDS,'example':'举个例子'})
         return [(label, value[key]) for key, label in labels.items() if value.get(key)]
     return []
 

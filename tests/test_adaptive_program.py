@@ -350,6 +350,69 @@ def test_outline_normalizes_only_proven_completed_dependencies():
     assert exc.value.details['proposed_metric_ids']==['unknown']
 
 
+def test_restated_source_clauses_review_existing_formula_without_recompiling_it():
+    from bonus_agent.adaptive_compiler import (validate_metric_outline,existing_metric_source_contract,
+                                               validate_existing_metric_source_bindings)
+    rules={'old':{'phase':'project_policy','quote':'订单奖A=基础额×系数','formula':'基础额*系数'},
+           'base':{'phase':'project_policy','quote':'基础额按实际订单汇总'},
+           'new':{'phase':'project_policy','quote':'按订单汇总基础额，乘实际系数，得到订单奖A。'},
+           'exception':{'phase':'project_policy','quote':'订单奖A另须按特殊身份加发。'}}
+    fragment={'metrics':{'base':{'label':'基础额','expr':2,'rules':['base']},
+                         'award':{'label':'订单奖A','expr':op('mul',ref('base'),param('rate')),'rules':['old']}},
+              'parameters':{'rate':{'source':{'table':'T1','row':2,'column':2},'rules':['old']}},'schedules':{},'checks':[],
+              'formula_bindings':{'old':{'target':'award','symbols':{'基础额':ref('base'),'系数':param('rate')}}}}
+    plan={'groups':[{'id':'restated','purpose':'复核已有金额','rules':['new','exception'],'metrics':{'award':'订单奖A'}}]}
+    validate_metric_outline(plan,{k:rules[k] for k in ('new','exception')},rules,owner='project_policy',existing_metrics=fragment['metrics'])
+    group=plan['groups'][0];assert group['metrics']=={} and group['existing_metric_refs']==['award']
+    proof=existing_metric_source_contract(group,fragment,rules);assert set(proof['existing_metrics'])=={'award','base'}
+    assert set(proof['existing_parameters'])=={'rate'} and proof['root_formulas']=={'award':['old']}
+    reply={'bindings':{'new':{'target':'award','subject_quote':'订单奖A','prior_rules':['old','base'],'reason':'同一原始公式和基础额汇总'}},'remaining':{'exception':'尚未实现额外身份加发'}}
+    before=deepcopy(fragment);assert validate_existing_metric_source_bindings(reply,group,proof,rules,owner='project_policy')==reply and fragment==before
+    for key,value in [('target','nonexistent'),('prior_rules',['base']),('subject_quote','其他奖项')]:
+        bad=deepcopy(reply);bad['bindings']['new'][key]=value
+        with pytest.raises(ProgramError):validate_existing_metric_source_bindings(bad,group,proof,rules,owner='project_policy')
+    incomplete=deepcopy(reply);incomplete['remaining']={}
+    with pytest.raises(ProgramError):validate_existing_metric_source_bindings(incomplete,group,proof,rules,owner='project_policy')
+    assert existing_metric_source_contract(group,fragment,{**rules,'exception':{**rules['exception'],'formula':'A+10'}}) is None
+    # A planner may list the output alongside its actual inputs. Only the
+    # maximal formula root is a possible restated result.
+    assert existing_metric_source_contract({**group,'existing_metric_refs':['base','award']},fragment,rules)['targets']==['award']
+
+
+def test_outline_existing_reference_to_planned_output_orders_actual_producer_and_keeps_rule_coverage():
+    from bonus_agent.adaptive_compiler import validate_metric_outline
+    rules={rid:{'phase':'project_policy','quote':text} for rid,text in [('r1','新金额A'),('r2','核对A'),('old','原有金额B')]}
+    plan={'groups':[{'id':'verify','purpose':'核对','rules':['r2'],'metrics':{},'existing_metric_refs':['new_amount']},
+                    {'id':'calculate','purpose':'计算','rules':['r1'],'metrics':{'new_amount':'新金额A'}},
+                    {'id':'completed','purpose':'已通过','rules':['old'],'metrics':{'old_amount':'原有金额B'}}]}
+    changes=validate_metric_outline(plan,{k:rules[k] for k in ('r1','r2')},rules,owner='project_policy',locked_rules=['old'],existing_metrics=['old_amount'],reused_tasks=['adaptive/project_policy/group/completed'])
+    assert [g['id'] for g in plan['groups']]==['calculate','verify'] and plan['groups'][1]['depends_on']==['calculate']
+    assert any(x.get('actual_forward_refs')=={'new_amount':'calculate'} for x in changes)
+    bad=deepcopy(plan);bad['groups'][1]['existing_metric_refs']=['invented_amount']
+    with pytest.raises(ProgramError,match='既没有已核验结果'):validate_metric_outline(bad,{k:rules[k] for k in ('r1','r2')},rules,owner='project_policy')
+
+
+def test_restated_source_with_multiple_actual_outputs_requires_all_and_full_precision_is_structural():
+    from bonus_agent.adaptive_compiler import actual_summary_source_groups,existing_metric_source_contract,validate_existing_metric_source_bindings,existing_full_precision_tier_evidence
+    rules={'a':{'quote':'按完整精度平均值查表得到系数K。','operation':'adjustment'},
+           'b':{'quote':'实际记录逐条汇总计算扣减D。','operation':'calculation'},
+           'summary':{'quote':'按完整精度查表得到K，另按真实记录计算扣减D。','operation':'calculation'},
+           'precision':{'quote':'判档仍使用完整计算值','operation':'validation'}}
+    calc={'metrics':{'avg':{'label':'平均值','type':'number','expr':op('div',95,3),'rules':[]},
+                     'k':{'label':'质量系数K：完整精度','type':'number','expr':{'tier':{'schedule':'s','value':ref('avg'),'output':'rate'}},'rules':['a']},
+                     'd':{'label':'扣减D=实际明细求和','type':'number','expr':query('events','sum',fld('fee')),'rules':['b']}},
+          'parameters':{},'schedules':{'s':{'rules':['a']}},'checks':[],'formula_bindings':{}}
+    groups=actual_summary_source_groups({'summary':rules['summary']},calc,rules);group,=groups
+    proof=existing_metric_source_contract(group,calc,rules);assert proof['targets']==['d','k']
+    k={'target':'k','subject_quote':'K','prior_rules':['a'],'reason':'同一实际完整精度系数查表'};d={'target':'d','subject_quote':'扣减D','prior_rules':['b'],'reason':'实际记录求和'}
+    incomplete={'bindings':{'summary':{'components':[k]}},'remaining':{}}
+    with pytest.raises(ProgramError,match='多个已计算结果'):validate_existing_metric_source_bindings(incomplete,group,proof,rules,owner='project_policy')
+    assert validate_existing_metric_source_bindings({'bindings':{'summary':{'components':[k,d]}},'remaining':{}},group,proof,rules,owner='project_policy')
+    assert existing_full_precision_tier_evidence({'precision':rules['precision']},calc,rules)['precision']['metric']=='k'
+    calc['metrics']['avg']['expr']=op('round',calc['metrics']['avg']['expr'],2)
+    assert existing_full_precision_tier_evidence({'precision':rules['precision']},calc,rules)=={}
+
+
 def test_binding_duplicate_grain_is_not_a_model_default():
     c,ds,params,plan,_=fixture()
     c.sheets['S3'].rows.append(('0007','80%'))
@@ -809,6 +872,395 @@ def test_authority_document_preamble_is_context_but_actual_formula_never_is():
     assert set(ob)=={'R2:1'} and dec['R1']['disposition']=='context'
 
 
+def test_document_title_and_denomination_are_not_computation_parameters():
+    from bonus_agent.adaptive_rules import independent_source_units
+    c=Catalog([])
+    c._block('new_policy.docx','1','2027年5月服务部门月度奖金制度')
+    c._block('new_policy.docx','2','RULE-202705-B | 测试专用虚构材料 | 金额单位均为人民币元、税前')
+    c._block('new_policy.docx','3','计奖周期为2027年5月1日至5月31日，包含首尾两天。')
+    c._block('new_policy.docx','4','原始输入表金额单位为万元。')
+    units=rule_units(c,{'sheets':{},'unreadable':{}})
+    def proposal(uid,disposition,operation):
+        return {'disposition':disposition,'reason':'按原文说明','clauses':[{'quote':units[uid]['text'],'meaning':'实际来源','kind':'policy','level':'source','operation':operation}]}
+    # Both response variants were previously capable of blocking extraction:
+    # a redundant context clause, and a document declaration as a parameter.
+    p={'units':{'R1':proposal('R1','context','population'),
+                'R2':proposal('R2','context','parameter'),
+                'R3':proposal('R3','operative','parameter'),
+                'R4':proposal('R4','operative','parameter')}}
+    ob,dec=validate_clause_chunk(units,p)
+    assert dec['R1']['disposition']=='context' and 'R1:1' not in ob
+    assert dec['R2']['disposition']=='output' and ob['R2:1']['phase']=='export'
+    assert ob['R2:1']['quote']=='金额单位均为人民币元、税前'
+    assert ob['R3:1']['phase']=='scope_mapping' and ob['R3:1']['operation']=='population'
+    assert ob['R4:1']['phase']=='reference_mapping'
+    assert ob['R4:1']['binding_assertions'][0]['value']=='wan'
+    assert set(independent_source_units(units))=={'R3','R4'}
+
+
+def test_document_metadata_routing_never_discards_mixed_business_rules():
+    c=Catalog([])
+    c._block('new_policy.docx','1','奖金一律按收入的百分之十计奖制度')
+    c._block('new_policy.docx','2','金额单位为人民币元、税前。最终奖金=收入×0.1')
+    c._block('new_policy.docx','3','RULE-202705-B | 金额单位为万元')
+    units=rule_units(c,{'sheets':{},'unreadable':{}})
+    assert not any(units['R1'].get(k) for k in ('document_title','structural_header','administrative_preamble'))
+    assert not units['R2'].get('report_declaration') and not units['R3'].get('report_declaration')
+    p={'units':{'R2':{'disposition':'operative','reason':'分别识别口径和计算','clauses':[
+        {'quote':'金额单位为人民币元、税前。','meaning':'实际金额口径','kind':'policy','level':'source','operation':'parameter'},
+        {'quote':'最终奖金=收入×0.1','meaning':'实际计算','kind':'formula','level':'primary','operation':'funding'}]}}}
+    ob,_=validate_clause_chunk({'R2':units['R2']},p)
+    assert ob['R2:1']['phase']=='export'
+    assert ob['R2:2']['phase']=='hold_policy' and ob['R2:2']['formula']
+
+
+def test_verified_material_index_heading_and_cross_reference_are_not_rate_rules():
+    from pathlib import Path
+    from bonus_agent.adaptive_rules import independent_source_units
+    c=Catalog([])
+    # Catalog.paths denotes the actual loaded inputs, not filenames guessed
+    # from the model response. No answers or expected amounts are involved.
+    c.paths=[Path('policy.docx'),Path('standards.pdf'),Path('transactions.xlsx')]
+    c._block('policy.docx','1','# 一 员工与数据关系')
+    c._block('policy.docx','2','| 必备输入 | 所载必要内容 |\n| --- | --- |\n| standards.pdf | 难度系数、岗位标准 |\n| transactions.xlsx | 人员与业务明细 |')
+    c._block('policy.docx','3','人员须满足出勤天数大于0。两项参数见PDF。无资格人员应发金额为0。')
+    units=rule_units(c,{'sheets':{},'unreadable':{}})
+    p={'units':{'R1':{'disposition':'context','reason':'标题','clauses':[{'quote':units['R1']['text'],'meaning':'标题','kind':'policy','level':'source','operation':'population'}]},
+                'R2':{'disposition':'operative','reason':'材料清单','clauses':[{'quote':'| standards.pdf | 难度系数、岗位标准 |','meaning':'来源目录','kind':'policy','level':'source','operation':'parameter'}]},
+                'R3':{'disposition':'operative','reason':'实际条件','clauses':[{'quote':'人员须满足出勤天数大于0。','meaning':'真实资格条件','kind':'policy','level':'primary','operation':'validation'},
+                    {'quote':'两项参数见PDF。','meaning':'参数来源','kind':'policy','level':'source','operation':'parameter'},
+                    {'quote':'无资格人员应发金额为0。','meaning':'真实发放要求','kind':'policy','level':'person','operation':'funding'}]}}}
+    ob,dec=validate_clause_chunk(units,p)
+    assert set(ob)=={'R3:1','R3:2','R3:3'}
+    assert ob['R3:2']['phase']=='export' and ob['R3:2']['kind']=='output'
+    assert dec['R1']['disposition']==dec['R2']['disposition']=='context'
+    assert dec['R2']['source']['verified_material_index']==['standards.pdf','transactions.xlsx']
+    assert dec['R3']['source']['document_citations']==[{'quote':'两项参数见PDF。','file':'standards.pdf'}]
+    assert set(independent_source_units(units))=={'R3'}
+
+
+def test_material_metadata_never_hides_unverified_sources_or_actual_directives():
+    from pathlib import Path
+    c=Catalog([]);c.paths=[Path('policy.docx'),Path('actual.pdf'),Path('another.pdf')]
+    c._block('policy.docx','1','# 一  每笔奖金按10%计算')
+    c._block('policy.docx','2','| 必备输入 | 所载必要内容 |\n| --- | --- |\n| absent.pdf | 计奖参数 |')
+    c._block('policy.docx','3','| 必备输入 | 所载必要内容 |\n| --- | --- |\n| actual.pdf | 奖金=收入×0.2 |')
+    c._block('policy.docx','4','参数见PDF。')
+    c._block('policy.docx','5','按PDF规则将奖金乘0.5。')
+    u=rule_units(c,{'sheets':{},'unreadable':{}})
+    assert not u['R1'].get('structural_header')
+    assert not u['R2'].get('verified_material_index') and not u['R3'].get('verified_material_index')
+    assert not u['R4'].get('document_citations') and not u['R5'].get('document_citations')
+
+
+def test_source_role_dictionary_workflow_preparation_and_amount_basis_have_distinct_owners():
+    from bonus_agent.adaptive_rules import administrative_preamble,explicit_role_dictionary_line,explicit_reward_aggregate_basis,explicit_roster_collection,validate_clause_chunk
+    duty='客户经理（客户沟通、业务协调）';raw='业务团队结构\n'+duty+'\n销售代表（订单跟进）'
+    assert explicit_role_dictionary_line(duty,raw)
+    assert not explicit_role_dictionary_line(duty,raw+'\n团队主管（奖金10%）')
+    assert administrative_preamble('1. 获取奖金核算规则文件，了解计算规则')
+    assert not administrative_preamble('1. 获取奖金核算规则文件，了解计算规则。每人奖金乘0.5。')
+    base='各项奖金计算，均以合同在单个部门产生的月收入为依据。';collect='根据已核算底稿，按区域收集订单奖金分配名单'
+    assert explicit_reward_aggregate_basis(base) and explicit_roster_collection(collect)
+    actual={'R1':{'file':'policy.pdf','where':'1','text':raw},'R2':{'file':'policy.pdf','where':'2','text':base},'R3':{'file':'guide.md','where':'3','text':collect}}
+    def clause(quote):return {'quote':quote,'meaning':quote,'kind':'policy','level':'source','operation':'population'}
+    proposals={'units':{rid:{'disposition':'operative','reason':'模型误把全部规则放入主集合','clauses':cs} for rid,cs in [('R1',[clause(duty),clause('销售代表（订单跟进）')]),('R2',[clause(base)]),('R3',[clause(collect)])]}}
+    ob,_=validate_clause_chunk(actual,proposals)
+    assert {rid:v['phase'] for rid,v in ob.items()}=={'R1:1':'roster','R1:2':'roster','R2:1':'project_policy','R3:1':'roster'}
+
+
+def test_renamed_material_index_requires_actual_sheet_bijection_and_excluded_reference(tmp_path):
+    from pathlib import Path
+    from openpyxl import Workbook
+    from bonus_agent.adaptive_rules import verified_material_index,verified_material_version_declaration
+    workbook=tmp_path/'transactions-new.xlsx'
+    wb=Workbook();wb.active.title='订单明细';wb.active.append(['订单号']);sh=wb.create_sheet('回款记录');sh.append(['回款编号']);wb.save(workbook);wb.close()
+    c=Catalog([workbook]);c.paths.append(Path('policy.docx'))
+    index={'file':'policy.docx','text':'| 必备输入 | 所载必要内容 |\n| --- | --- |\n| policy.docx | 核算口径 |\n| transactions.xlsx | 订单与回款两张业务表 |'}
+    evidence=verified_material_index(index,c,with_evidence=True)
+    assert evidence[1]['file']==workbook.name and evidence[1]['actual_sheet_subjects']=={'订单':'订单明细','回款':'回款记录'}
+    declaration={'file':'policy.docx','text':'两份材料共同构成完整且唯一的生效版本，均适用本周期；没有后续补充或待定参数。expected.xlsx仅供验收人员核对，不能作为智能体的输入。'}
+    names_=[e['file'] for e in evidence]
+    assert verified_material_version_declaration(declaration,c,names_)['confirmed_absent_reference_files']==['expected.xlsx']
+    assert verified_material_index({**index,'text':index['text'].replace('订单与回款','订单与发货')},c) is None
+    assert verified_material_index({**index,'text':index['text'].replace('两张','三张')},c) is None
+    assert verified_material_version_declaration({**declaration,'text':declaration['text']+'奖金乘0.5。'},c,names_) is None
+    c.paths.append(Path('transactions-other.xlsx'))
+    assert verified_material_index(index,c) is None
+    c.paths.pop();c.paths.append(Path('expected.xlsx'))
+    assert verified_material_version_declaration(declaration,c,names_+['expected.xlsx']) is None
+
+
+def test_metric_outline_resolves_exact_precompiled_schedule_not_fake_metrics():
+    from bonus_agent.adaptive_compiler import validate_metric_outline
+    rules={'old_header':{'phase':'project_policy','quote':'区间与费率'},'old_rate':{'phase':'project_policy','quote':'0至10: 0.1'},
+           'new':{'phase':'project_policy','quote':'按实际指标查表取得奖金系数'},'base':{'phase':'project_policy','quote':'计算基础指标'}}
+    remaining={k:rules[k] for k in ('new','base')};old=['old_header','old_rate']
+    schedules={'verified_rate':{'rules':old,'table':'actual_table'}}
+    plan={'groups':[{'id':'base','purpose':'实际基础指标','rules':['base'],'metrics':{'x':'基数'}},
+                    {'id':'lookup','purpose':'实际查表','rules':['new'],'metrics':{'k':'系数'},'depends_on':['base','old_rate'],'existing_metric_refs':old}]}
+    changes=validate_metric_outline(plan,remaining,rules,owner='project_policy',locked_rules=old,existing_schedules=schedules)
+    assert plan['groups'][1]['existing_metric_refs']==[] and plan['groups'][1]['existing_schedule_refs']==['verified_rate']
+    assert plan['groups'][1]['depends_on']==['base'] and plan['groups'][1]['rules']==['new']
+    assert any(c.get('actual_schedule_refs') for c in changes)
+    broken=deepcopy(plan);broken['groups'][1]['existing_metric_refs']=['not_compiled']
+    with pytest.raises(ProgramError,match='既没有已核验结果'):validate_metric_outline(broken,remaining,rules,owner='project_policy',existing_schedules=schedules)
+    ambiguous=deepcopy(plan);ambiguous['groups'][1]['existing_metric_refs']=['old_rate']
+    with pytest.raises(ProgramError,match='既没有已核验结果'):validate_metric_outline(ambiguous,remaining,rules,owner='project_policy',existing_schedules={**schedules,'another_rate':{'rules':['old_rate']}})
+
+
+def test_multi_record_row_predicates_reopen_only_false_scalar_outputs():
+    from bonus_agent.adaptive_compiler import MetricDependencyQueue,inline_actual_row_metrics
+    datasets={'people':{'fields':{'id':{}}},'jobs':{'fields':{'job_status':{}}},'quality':{'fields':{'review_completed':{}}}}
+    rules={k:{'phase':'project_policy','quote':k} for k in ('a','b','c','d')}
+    pred=op('eq',fld('job_status'),'完成');qc=op('eq',fld('review_completed'),True)
+    fragment={'metrics':{'job_flag':{'expr':pred,'rules':['a']},'qc_flag':{'expr':qc,'rules':['b']},
+                         'n':{'expr':query('jobs','count',where=deepcopy(pred)),'rules':['c']},
+                         'q':{'expr':query('quality','count',where=deepcopy(qc)),'rules':['d']}},
+              'checks':[],'formula_bindings':{},'parameters':{},'schedules':{}}
+    group={'id':'actual','purpose':'真实记录筛选和数量','rules':list(rules),'metrics':{k:k for k in fragment['metrics']},'depends_on':[]}
+    later={'id':'later','purpose':'后续金额','rules':[],'metrics':{},'depends_on':['actual']}
+    queue=MetricDependencyQueue([group,later],'project_policy');assert queue.next()==group
+    proof=queue.record_scope_conflict(group,fragment,datasets,'people');assert proof['producer']==proof['consumer']=='actual'
+    merged=queue.merge_record_scope(group,proof);assert set(merged['metrics'])=={'n','q'} and set(merged['rules'])==set(rules)
+    assert queue.dependencies['later']=={merged['id']};assert queue.next()==merged
+    exact=deepcopy(fragment);changes=inline_actual_row_metrics(exact,datasets,'people',set(merged['metrics']),rules)
+    assert len(changes)==2 and set(exact['metrics'])=={'n','q'}
+    assert set(exact['metrics']['n']['rules'])=={'a','c'} and set(exact['metrics']['q']['rules'])=={'b','d'}
+    unused=deepcopy(fragment);unused['metrics']['q']['expr']['query'].pop('where')
+    assert inline_actual_row_metrics(unused,datasets,'people',set(merged['metrics']),rules)==[]
+    assert 'qc_flag' in unused['metrics']
+
+
+def test_direct_primary_parameter_and_eligible_missing_record_routing():
+    from bonus_agent.adaptive_primary import DIRECT
+    examples=[
+        ('符合计奖资格的员工若缺本期有效审核记录，必须报缺失，不得自动填0。','validation','project_policy'),
+        ('本制度明确规定的岗位标准和质量系数是必需参数，不能从原始业务数据推测。','validation','project_policy'),
+        ('每条有效审核记录的差错扣款为30元。','parameter','project_policy'),
+        ('原始输入表金额单位为万元。','parameter','reference_mapping'),
+        ('员工编号必须唯一。','validation','reference_mapping'),
+    ]
+    for text,operation,phase in examples:
+        u={'R1':{'file':'rules.docx','where':'3','text':text,'primary_grain':DIRECT}}
+        clause={'quote':text,'meaning':text,'kind':'policy','level':'source','operation':operation}
+        ob,_=validate_clause_chunk(u,{'units':{'R1':{'disposition':'operative','reason':'原文','clauses':[clause]}}})
+        assert ob['R1:1']['phase']==phase,(text,ob)
+
+
+def test_source_alias_and_unmodified_raw_records_have_real_binding_receipts():
+    from copy import deepcopy
+    from bonus_agent.adaptive_compiler import apply_actual_source_rule_links
+    c=Catalog([]);c.sheets={'S1':Sheet('S1','transactions.xlsx','记录表',[('编号','金额'),('A',2),('B',0)])}
+    def quote(text,source='rules.docx'):
+        return {'quote':text,'source':{'file':source,'where':'2'},'phase':'reference_mapping','level':'source','operation':'binding'}
+    rules={'R1:1':quote('| 记录表 | 编号唯一 | 金额 |'),
+           'T1R2:1':quote('记录表 | 编号唯一 | 金额'),
+           'R2:1':{**quote('原始数据不应被删除或补造；本批含正常排除记录。'),'operation':'validation'},
+           'R3:1':quote('记录表 | 编号唯一 | 金额','different.docx')}
+    dataset={'label':'实际记录','fields':{'record_id':{'kind':'id','nullable':False,'rules':['R1:1']},'amount':{'kind':'money','nullable':False,'rules':['R1:1']}},
+             'sources':[{'sheet':'S1','header_row':1,'columns':{'record_id':'A','amount':'B'}}],
+             'grain':{'kind':'unique','keys':['record_id'],'duplicates':'error','rules':['R1:1']},'rules':['R1:1']}
+    scope={'datasets':{'transactions':deepcopy(dataset)},'population':{'dataset':'transactions','keys':['record_id'],'where':True,'rules':[]}}
+    ds=scope['datasets']['transactions']
+    changes=apply_actual_source_rule_links(c,scope,scope['datasets'],rules)
+    assert changes and 'T1R2:1' in ds['fields']['record_id']['rules'] and 'T1R2:1' in ds['grain']['rules']
+    assert 'R2:1' in ds['rules'] and 'R3:1' not in ds['rules']
+    assert apply_actual_source_rule_links(c,scope,scope['datasets'],rules)==[]
+    # No automatic preservation receipt if binding actually drops physical rows.
+    scope['datasets']['transactions']=deepcopy(dataset)
+    scope['datasets']['transactions']['sources'][0]['skip']=[{'column':'A','values':['B'],'reason':'excluded','rules':[]}]
+    apply_actual_source_rule_links(c,scope,scope['datasets'],rules)
+    assert 'R2:1' not in scope['datasets']['transactions']['rules']
+
+
+def test_pure_worked_example_is_not_an_executable_policy():
+    c=Catalog([])
+    c._block('rules.docx','2','例如4单的阶梯额为2×10+2×20=60元。此例仅说明阶梯，尚未计算质量扣减。')
+    c._block('rules.docx','3','例如4单金额为60元。所有人员必须按实际有效单量计件。')
+    u=rule_units(c,{'sheets':{},'unreadable':{}})
+    v={'units':{'R1':{'disposition':'operative','reason':'模型误将例子当金额规则','clauses':[{'quote':u['R1']['text'],'meaning':'示例','kind':'policy','level':'primary','operation':'calculation'}]}}}
+    ob,d=validate_clause_chunk({'R1':u['R1']},v)
+    assert ob=={} and d['R1']['disposition']=='context' and d['R1']['source']['illustrative_example']
+    assert not u['R2'].get('illustrative_example')
+
+
+def test_single_month_in_period_protocol_variants_preserve_actual_window():
+    from bonus_core.engine.adaptive import canonical_expression
+    field={'field':'event_date'};expected=op('in_period',field)
+    variants=[op('in_period',field,'month'),op('in_period',field,'month',{'period':'month'})]
+    for v in variants:
+        assert canonical_expression(v,'2027-05')==expected
+        assert canonical_expression(v,'2027-04~2027-05')==v
+
+
+def test_formula_coverage_supports_real_row_subtrees_not_invented_primary_metrics():
+    from bonus_agent.adaptive_rules import coverage
+    factor=op('if',op('eq',fld('category'),'A'),param('factor_a'),param('factor_b'))
+    expr=query('records','sum',op('mul',factor,fld('points')),match={'employee_id':key('employee_id')},empty='zero')
+    rules={'R1':{'id':'R1','quote':'逐条积分=类别系数×原始积分','phase':'project_policy','formula':'类别系数*原始积分'}}
+    metric={'label':'实际积分合计','expr':expr,'type':'number','rules':['R1']}
+    binding={'target':'points_sum','path':['query','value'],'symbols':{'类别系数':{'path':['args',0]},'原始积分':{'path':['args',1]}}}
+    components={'project_policy':{'metrics':{'points_sum':metric}}}
+    params={'factor_a':D('1.25'),'factor_b':D('0.75')}
+    assert coverage(rules,components,phases=['project_policy'],metrics={'points_sum':metric},parameters=params,keys=['employee_id'],formula_bindings={'R1':binding})
+    absolute={'target':'points_sum','path':['query','value'],'symbols':{'类别系数':{'path':['query','value','args',0]},'原始积分':{'path':['query','value','args',1]}}}
+    assert coverage(rules,components,phases=['project_policy'],metrics={'points_sum':metric},parameters=params,keys=['employee_id'],formula_bindings={'R1':absolute})
+    people=Dataset({'employee_id':{'kind':'id','nullable':False}},(Record({'employee_id':'E1'},'people!2'),Record({'employee_id':'E2'},'people!3')))
+    fields={k:{'kind':t,'nullable':False} for k,t in {'employee_id':'id','category':'text','points':'number'}.items()}
+    records=Dataset(fields,tuple(Record({'employee_id':e,'category':c,'points':D(n)},f'rows!{i}') for i,(e,c,n) in enumerate([('E1','A',2),('E1','B',4),('E2','B',8)],2)))
+    program=CalculationProgram(Inputs({'people':people,'records':records},params),{'population':{'dataset':'people','keys':['employee_id'],'where':True,'rules':[]},
+        'metrics':{'points_sum':metric},'funding':{'total':'points_sum','payable':'points_sum','alloc':'points_sum','destinations':{},'labels':{'total':'总额','alloc':'应发'},'summary_digits':2,'rules':['R1']}},'2027-05')
+    basis=program.basis()
+    assert sorted(p['metrics']['points_sum'] for p in basis['projects'].values())==[D('5.50'),D('6.00')] and basis['pool']==D('11.50')
+    # A symbol cannot point to the entire formula, or use a record path
+    # outside the actual query value, or make both factors the same source.
+    from copy import deepcopy
+    for change in ('whole','wrong_scope','same_factor'):
+        b=deepcopy(binding)
+        if change=='whole':b['symbols']['类别系数']={'path':[]}
+        elif change=='wrong_scope':b['path']=[]
+        else:b['symbols']['原始积分']={'path':['args',0]}
+        with pytest.raises(ProgramError):coverage(rules,components,phases=['project_policy'],metrics={'points_sum':metric},parameters=params,keys=['employee_id'],formula_bindings={'R1':b})
+
+
+def test_metric_outline_declared_dependency_order_and_cycle_detection():
+    from bonus_agent.adaptive_compiler import validate_metric_outline
+    from copy import deepcopy
+    rules={k:{'quote':k,'phase':'project_policy'} for k in ('a','b')}
+    plan={'groups':[{'id':'derived','purpose':'汇总','rules':['b'],'metrics':{'sum':'汇总'},'depends_on':['base']},
+                    {'id':'base','purpose':'基础因素','rules':['a'],'metrics':{'base':'基础'},'depends_on':[]}]}
+    assert validate_metric_outline(plan,rules,rules,owner='project_policy')
+    assert [g['id'] for g in plan['groups']]==['base','derived']
+    cycle=deepcopy(plan);cycle['groups'][0]['depends_on']=['derived']
+    with pytest.raises(ProgramError,match='循环依赖'):validate_metric_outline(cycle,rules,rules,owner='project_policy')
+
+
+def test_actual_forward_metric_reference_defers_only_its_uncompiled_group():
+    from bonus_agent.adaptive_compiler import MetricDependencyQueue
+    groups=[{'id':'eligibility','metrics':{'eligible':'资格'},'depends_on':[]},
+            {'id':'records','metrics':{'number':'数量'},'depends_on':['eligibility']},
+            {'id':'factor','metrics':{'employment_factor':'用工系数'},'depends_on':[]}]
+    q=MetricDependencyQueue(groups,'project_policy')
+    first=q.next();assert first['id']=='eligibility'
+    draft={'metrics':{'eligible':{'expr':op('gt',ref('employment_factor'),0)}},'checks':[]}
+    deps=q.missing_dependencies(draft,{'metrics':{}})
+    assert deps=={'employment_factor':'factor'}
+    draft['metrics']['employment_factor']={'expr':1}
+    assert q.missing_dependencies(draft,{'metrics':{}})==deps
+    q.defer(first,deps);assert q.next()['id']=='factor'
+    assert q.next()['id']=='eligibility' and q.next()['id']=='records' and not q.pending
+    q=MetricDependencyQueue(groups,'project_policy');first=q.next();q.defer(first,deps);factor=q.next()
+    q.defer(factor,{'eligible':'eligibility'})
+    with pytest.raises(ProgramError,match='循环依赖'):q.next()
+
+
+def test_record_local_factor_group_is_merged_with_its_actual_aggregate_consumer():
+    from bonus_agent.adaptive_compiler import MetricDependencyQueue
+    groups=[{'id':'record_factors','rules':['r1','r2'],'purpose':'明细系数','metrics':{'factor':'逐条系数','limit':'每条上限'},'depends_on':[]},
+            {'id':'sum_records','rules':['r3','r4'],'purpose':'人员汇总','metrics':{'row_points':'每条记录积分','total_points':'人员积分合计'},'depends_on':['record_factors']},
+            {'id':'amount','rules':['r5'],'purpose':'金额','metrics':{'amount':'奖金'},'depends_on':['sum_records']}]
+    q=MetricDependencyQueue(groups,'project_policy');producer=q.next()
+    fragment={'metrics':{'factor':{'expr':op('if',op('eq',fld('category'),'A'),param('a'),param('b'))},'limit':{'expr':fld('duration')}},'checks':[]}
+    data={'people':{'fields':{'id':{}}},'events':{'fields':{'id':{},'category':{},'duration':{}}}}
+    proof=q.record_scope_conflict(producer,fragment,data,'people')
+    assert proof and proof['dataset']=='events' and proof['consumer']=='sum_records'
+    merged=q.merge_record_scope(producer,proof)
+    assert set(merged['rules'])=={'r1','r2','r3','r4'} and set(merged['metrics'])=={'total_points'}
+    assert q.next()['id']==merged['id'] and q.next()['id']=='amount'
+    # Actual row fields cannot be guessed when more than one real dataset matches.
+    q=MetricDependencyQueue(groups,'project_policy');producer=q.next();data['other']=data['events']
+    assert q.record_scope_conflict(producer,fragment,data,'people') is None
+
+
+def test_independent_record_field_is_routed_to_its_real_calculation_not_unique_scalar():
+    from bonus_agent.adaptive_compiler import MetricDependencyQueue,bind_actual_record_field_consumers
+    cat=Catalog([]);cat.sheets={'S1':Sheet('S1','events.xlsx','events',[('记录号','人员','测量值','处理类别'),('e1','p1',95,'A'),('e2','p1',95,'B')])}
+    datasets={'people':{'fields':{'person':{}},'grain':{'keys':['person']}},
+              'events':{'fields':{'record':{},'person':{},'score':{},'category':{}},'grain':{'kind':'unique','keys':['record']},
+                        'sources':[{'sheet':'S1','header_row':1,'columns':{'record':'A','person':'B','score':'C','category':'D'}}]}}
+    rules={'r1':{'quote':'按记录号逐条计入。'},'r2':{'quote':'测量值与处理类别是两个独立字段，不能按测量值推断或改写处理类别。'},
+           'r3':{'quote':'测量值按实际记录数量计算平均。'},'r4':{'quote':'每条记录按处理类别查表计算扣款并汇总。'},'r5':{'quote':'按月合成奖金。'}}
+    groups=[{'id':'records','purpose':'记录口径','rules':['r1','r2'],'metrics':{'n':{'label':'逐条计数'},'s':{'label':'逐条记录的测量值合计'},'category':{'label':'逐条记录处理类别原值'}},'depends_on':[]},
+            {'id':'average','purpose':'平均值','rules':['r3'],'metrics':{'avg':'测量平均'},'depends_on':['records']},
+            {'id':'deduction','purpose':'扣款','rules':['r4'],'metrics':{'d':'各条记录扣款合计'},'depends_on':['records']},
+            {'id':'final','purpose':'金额','rules':['r5'],'metrics':{'pay':'应发'},'depends_on':['average','deduction']}]
+    queue=MetricDependencyQueue(deepcopy(groups),'project_policy');producer=queue.next()
+    proof=queue.planned_record_field_conflict(producer,cat,datasets,'people',rules)
+    assert proof['consumer']=='deduction' and proof['actual_fields']==['category']
+    merged=queue.merge_record_scope(producer,proof)
+    assert set(merged['metrics'])=={'n','s','d'} and set(merged['rules'])=={'r1','r2','r4'}
+    assert queue.next()['id']==merged['id'] and queue.next()['id']=='average' and queue.next()['id']=='final'
+    metric=lambda expr,rids:{'expr':expr,'rules':rids}
+    match={'person':key('person')}
+    fragment={'metrics':{'n':metric(query('events','count',match=match),['r1']),
+                         's':metric(query('events','sum',fld('score'),match=match),['r1']),
+                         'category':metric(query('events','unique',fld('category'),match=match),['r1','r2']),
+                         'd':metric(query('events','sum',op('if',op('eq',fld('category'),'A'),0,20),match=match),['r4'])},
+              'checks':[],'formula_bindings':{}}
+    bad=deepcopy(fragment);bad['metrics']['d']['expr']=query('events','sum',op('if',op('ge',fld('score'),90),0,20),match=match)
+    with pytest.raises(ProgramError,match='没有在实际明细查询中使用该字段'):bind_actual_record_field_consumers(bad,merged)
+    assert bind_actual_record_field_consumers(fragment,merged)[0]['consuming_metrics']==['d']
+    assert 'category' not in fragment['metrics'] and 'r2' in fragment['metrics']['d']['rules']
+    # A genuine person-level value, an ambiguous consuming rule, and absence
+    # of source authority must not be silently transformed.
+    for change in ('not_record','ambiguous','not_authorized'):
+        gs=deepcopy(groups);rs=deepcopy(rules)
+        if change=='not_record':gs[0]['metrics']['category']['label']='人员唯一处理类别'
+        if change=='ambiguous':rs['r3']['quote']='按处理类别汇总测量值。'
+        if change=='not_authorized':rs['r2']['quote']='处理类别请参阅原表。'
+        q=MetricDependencyQueue(gs,'project_policy');g=q.next()
+        assert q.planned_record_field_conflict(g,cat,datasets,'people',rs) is None
+
+
+def test_row_helpers_are_inlined_only_inside_matching_actual_query_and_keep_formula_paths():
+    from bonus_agent.adaptive_compiler import inline_actual_row_metrics
+    from copy import deepcopy
+    data={'people':{'fields':{'id':{}}},'events':{'fields':{'id':{},'category':{},'duration':{}}}}
+    f={'metrics':{'limit':{'expr':op('if',op('eq',fld('category'),'A'),param('la'),param('lb')),'rules':['r1']},
+                  'factor':{'expr':op('if',op('le',fld('duration'),ref('limit')),param('fast'),param('slow')),'rules':['r2']},
+                  'points':{'expr':query('events','sum',op('mul',ref('factor'),fld('duration')),match={'id':key('id')},empty='zero'),'rules':['r3']}},
+       'parameters':{},'schedules':{},'checks':[],
+       'formula_bindings':{'r3':{'target':'points','path':['query','value'],'symbols':{'系数':ref('factor'),'时长':{'path':['args',1]}}}}}
+    rules={'r1':{'quote':'按实际类别取标准','phase':'project_policy'},'r2':{'quote':'按实耗时比较标准取系数','phase':'project_policy'},'r3':{'formula':'系数*时长','quote':'每条积分=系数×时长','phase':'project_policy'}}
+    bad=deepcopy(f);bad['metrics']['points']['expr']=ref('factor')
+    assert inline_actual_row_metrics(bad,data,'people',{'points'},rules)==[] and 'factor' in bad['metrics']
+    evidence=inline_actual_row_metrics(f,data,'people',{'points'},rules)
+    assert len(evidence)==2 and set(f['metrics'])=={'points'} and set(f['metrics']['points']['rules'])=={'r1','r2','r3'}
+    assert f['formula_bindings']['r3']['symbols']['系数']=={'path':['args',0]}
+    assert coverage(rules,{'project_policy':f},phases=['project_policy'],required_ids=['r3'],metrics=f['metrics'],parameters={'la':2,'lb':3,'fast':1,'slow':D('.5')},keys=['id'],formula_bindings=f['formula_bindings'])
+
+
+def test_explicit_same_record_mean_inherits_verified_missing_predicates_and_zero_denominator():
+    from bonus_agent.adaptive_compiler import inherit_explicit_same_record_membership
+    rule={'formula':'S/N','quote':'设N为合格记录数，S为合格记录积分合计，A=S/N；N为0时A取0。','phase':'project_policy'}
+    rules={'R1':rule};status=op('eq',fld('status'),'有效');period=op('in_period',fld('day'))
+    count=query('events','count_distinct',fld('event_id'),where=op('and',status,period),match={'id':key('id')},empty='zero')
+    available={'metrics':{'n':{'expr':count}}};summed=query('events','sum',fld('points'),where=status,match={'id':key('id')},empty='zero')
+    f={'metrics':{'s':{'expr':summed,'rules':[]},'mean':{'expr':op('if',op('eq',ref('n'),0),0,op('div',ref('s'),ref('n'))),'rules':['R1']}},
+       'formula_bindings':{'R1':{'target':'mean','symbols':{'S':ref('s'),'N':ref('n')}}}}
+    datasets={'events':{'grain':{'kind':'unique','keys':['event_id'],'duplicates':'error'}}}
+    proof=inherit_explicit_same_record_membership(f,available,rules,datasets)
+    assert proof and f['metrics']['s']['expr']['query']['where']==count['query']['where']
+    assert coverage(rules,{'project_policy':f},phases=['project_policy'],metrics={**available['metrics'],**f['metrics']},keys=['id'],formula_bindings=f['formula_bindings'])
+    f['metrics']['mean']['expr']=op('div',ref('s'),ref('n'))
+    with pytest.raises(ProgramError,match='零|为0'):coverage(rules,{'project_policy':f},phases=['project_policy'],metrics={**available['metrics'],**f['metrics']},keys=['id'],formula_bindings=f['formula_bindings'])
+
+
+def test_parameter_provenance_requires_actual_used_source_not_unrelated_check():
+    from bonus_agent.adaptive_compiler import bind_actual_parameter_provenance
+    from bonus_agent.commission_sources import ParameterTable
+    c=Catalog([]);c.tables={'T1':ParameterTable('T1','policy.pptx',1,1,'参数表',[['类别','系数'],['A','1.2']])}
+    rules={'R1':{'quote':'本页系数是明确标准，不能从业务数据推测。','phase':'project_policy','source':{'file':'policy.pptx','where':'第1页'},'parameter_provenance':True}}
+    f={'metrics':{'actual':{'expr':param('factor'),'rules':[]}},'parameters':{'factor':{'source':{'table':'T1','row':2,'column':2},'kind':'number','unit':'raw','rules':[]}},'schedules':{},'checks':[{'expr':True,'rules':['R1']}]}
+    with pytest.raises(ProgramError,match='尚未进入'):coverage(rules,{'project_policy':f},phases=['project_policy'],validate_literals=False)
+    proof=bind_actual_parameter_provenance(c,f,rules)
+    assert proof['R1'][0]['id']=='factor' and f['parameters']['factor']['rules']==['R1']
+    assert coverage(rules,{'project_policy':f},phases=['project_policy'],validate_literals=False)
+    f['metrics']['actual']['expr']=1
+    with pytest.raises(ProgramError,match='没有与该来源匹配'):bind_actual_parameter_provenance(c,f,rules)
+
+
 def test_money_flow_obligations_cannot_precede_coefficients_or_person_allocation():
     for text,level,operation,phase in [
         ('奖金总额 | 合同净收入×合同费率×质量系数','primary','calculation','hold_policy'),
@@ -1067,6 +1519,25 @@ def test_native_interval_schedules_are_compiled_by_actual_axis_not_copied_rates(
     assert all(s.method=='progressive' and s.negative=='signed' for s in schedules.values())
     assert schedules['interval_T1_c2'].steps==((D(0),D('.01'),True),(D(100),D('.02'),True))
     assert compiler.state['receipts']['adaptive/project_policy/schedule/T1']['reviewer']=='程序'
+
+
+def test_named_factor_table_is_whole_lookup_even_inside_a_progressive_amount_phase():
+    from bonus_agent.commission_sources import ParameterTable
+    from bonus_agent.adaptive_compiler import AdaptiveCompiler
+    from bonus_agent.adaptive_sources import read_schedules
+    c=Catalog([]);c.tables['T1']=ParameterTable('T1','factors.docx',None,1,'检测系数按完整精度判档',
+        [['检测分数','检测系数'],['X≥95','1.2'],['80≤X<95','1.0'],['X<80','0.5']])
+    units={'U':{'table':'T1','text':'X≥95 | 1.2'},'P':{'text':'任务金额按超额累进方式计算。'}}
+    rules={'r1':{'unit':'U','quote':units['U']['text'],'meaning':'系数','kind':'table','phase':'project_policy'},
+           'r2':{'unit':'P','quote':units['P']['text'],'meaning':'累进金额','kind':'policy','phase':'project_policy'}}
+    def request(task,data,prompt,validate,**kw):
+        assert data['program_contract']['method']=='whole'
+        sid,=data['required_schedule_ids'];value={'schedules':{sid:{'bound_unit':'raw','rate_unit':'percent','method':'progressive','negative':'error','below':'first','includes':[True]*3,'rules':[]}}}
+        validate(value);return value
+    fragment,covered=AdaptiveCompiler(c,'2027-01',request,lambda *a:None,{})._compile_native_schedules('project_policy',rules,units)
+    schedules,_=read_schedules(c,fragment['schedules'])
+    schedule,=schedules.values();assert covered=={'r1'} and schedule.method=='whole'
+    assert schedule.steps==((D(0),D('.5'),True),(D(80),D(1),True),(D(95),D('1.2'),True))
 
 
 def test_actual_detail_attribute_uniqueness_is_not_amount_aggregation():
@@ -1426,6 +1897,81 @@ def test_compound_source_amount_name_and_literal_citation_are_not_new_operands()
         coverage(ob,{'hold_policy':{'metrics':metrics}},phases=['hold_policy'],formula_bindings=bindings,metrics=metrics)
 
 
+def test_named_intermediate_cannot_hide_inside_later_cap_and_round_or_bypass_eligibility():
+    from bonus_agent.adaptive_rules import annotate_named_formula_dependencies
+    rules={'a':{'unit':'U1','phase':'project_policy','quote':'| 1 | 折算后Y=X×E。 |','formula':'X*E'},
+           'duplicate':{'unit':'U2','phase':'project_policy','quote':'1 | 折算后Y=X×E。','formula':'X*E'},
+           'final':{'unit':'U3','phase':'hold_policy','quote':'有资格者最终应发=ROUND(min(max(Y,0),C),2)。无资格者最终应发直接为0。','formula':'ROUND(min(max(Y,0),C),2)'},
+           'qualify':{'unit':'U4','phase':'project_policy','quote':'满足实际计奖条件才具有计奖资格。'}}
+    annotate_named_formula_dependencies(rules)
+    assert rules['a']['named_intermediate']['source_condition'] is False and rules['final']['defined_formula_symbols']=={'Y':'a'}
+    mid=op('mul',ref('x'),ref('e'));exact_final=op('round',op('min',op('max',ref('y'),0),ref('cap')),2)
+    metrics={k:{'label':k,'expr':v,'rules':r,'type':t} for k,v,r,t in [('x',1234,[],'number'),('e',1,[],'number'),('cap',1000,[],'number'),('eligible',True,['qualify'],'bool'),('y',mid,['a','duplicate'],'number'),('pay',op('if',ref('eligible'),exact_final,0),['final'],'number')]}
+    bindings={rid:{'target':'y','symbols':{'X':ref('x'),'E':ref('e')}} for rid in ('a','duplicate')}
+    bindings['final']={'target':'pay','symbols':{'Y':ref('y'),'C':ref('cap')}}
+    def verify(m,b):return coverage(rules,{'project_policy':{'metrics':{k:v for k,v in m.items() if k!='pay'}},'hold_policy':{'metrics':{'pay':m['pay']}}},phases=['project_policy','hold_policy'],formula_bindings=b,metrics=m)
+    assert verify(metrics,bindings)
+    bad=deepcopy(metrics);wrong=deepcopy(bindings)
+    bad['y']['expr']=op('round',op('min',op('max',mid,0),ref('cap')),2)
+    for rid in ('a','duplicate'):wrong[rid]['path']=['args',0,'args',0,'args',0]
+    with pytest.raises(ProgramError,match='完整中间值'):verify(bad,wrong)
+    bad=deepcopy(metrics);bad['pay']['expr']=exact_final
+    with pytest.raises(ProgramError,match='无资格者为0'):verify(bad,deepcopy(bindings))
+    bad=deepcopy(metrics);wrong=deepcopy(bindings);bad['another_y']=deepcopy(bad['y']);wrong['duplicate']['target']='another_y'
+    with pytest.raises(ProgramError,match='同一实际中间量'):verify(bad,wrong)
+
+
+def test_native_final_only_binds_actual_symbols_and_compiles_original_literal_constants():
+    from bonus_agent.adaptive_compiler import native_eligible_final_source,build_native_eligible_final
+    from bonus_agent.adaptive_rules import annotate_named_formula_dependencies
+    quote='有资格者最终应发=ROUND(min(max(Y,0),C),2)。无资格者最终应发直接为0。'
+    rules={'q':{'quote':'满足实际计奖条件才具有计奖资格。'},'y':{'quote':'中间Y=X×E。','formula':'X*E','unit':'U1'},
+           'f1':{'quote':quote,'formula':'ROUND(min(max(Y,0),C),2)','unit':'U2'},'f2':{'quote':quote,'formula':'ROUND(min(max(Y,0),C),2)','unit':'U3'}}
+    annotate_named_formula_dependencies(rules);source=native_eligible_final_source({k:rules[k] for k in ('f1','f2')});assert source and len(source['rules'])==2
+    available={'metrics':{'eligible':{'type':'bool','rules':['q']},'y':{'type':'number','rules':['y']},'cap':{'type':'number','rules':[]}},'parameters':{}}
+    b={'symbols':{'Y':ref('y'),'C':ref('cap'),'0':param('fabricated_zero'),'2':param('fabricated_digits')},'eligibility':ref('eligible')}
+    fragment=build_native_eligible_final(source,b,available,rules);target=source['target']
+    assert fragment['parameters']=={} and set(b['symbols'])=={'Y','C'}
+    assert fragment['metrics'][target]['expr']==op('if',ref('eligible'),op('round',op('min',op('max',ref('y'),{'num':'0'}),ref('cap')),{'num':'2'}),{'num':'0'})
+    assert all(v['target']==target for v in fragment['formula_bindings'].values())
+    with pytest.raises(ProgramError,match='资格'):build_native_eligible_final(source,{'symbols':b['symbols'],'eligibility':'cap'},available,rules)
+    assert native_eligible_final_source({'f':{'quote':'有资格者最终应发=Y。','formula':'Y'}}) is None
+
+
+def test_native_terminal_policy_requires_actual_unscaled_cap_and_all_object_checks():
+    from types import SimpleNamespace
+    from bonus_agent.adaptive_compiler import native_final_policy_evidence,native_direct_final_funding
+    source={'target':'final','rules':['f'],'literal':'ROUND(min(max(Y,0),C),2)'}
+    rules={'f':{'quote':'最终应发按实际公式。','formula':source['literal']},'cap':{'quote':'实际岗位上限1000元。'},
+           'limit':{'quote':'上限作用于折算后的最终金额，不按出勤再次折算上限。'},
+           'verify':{'quote':'不允许仅凭整批合计相等判定通过。','operation':'validation'}}
+    m={'y':{'expr':1234,'rules':[]},'cap':{'expr':1000,'rules':['cap']},'eligible':{'expr':True,'rules':[]},
+       'final':{'expr':op('if',ref('eligible'),op('round',op('min',op('max',ref('y'),0),ref('cap')),2),0),'rules':['f','limit','verify']}}
+    compiled={'metrics':m,'parameters':{},'schedules':{},'formula_bindings':{'f':{'target':'final'}}}
+    program=SimpleNamespace(_basis={'checks':{'projects':2,'arithmetic_checks':8}},inputs=SimpleNamespace(parameters={}),metrics=m)
+    direct={'no_pool':[{'quote':'不设奖金池。'}]};selected={k:rules[k] for k in ('limit','verify')}
+    proof=native_final_policy_evidence(source,compiled,program,selected,rules,direct)
+    assert set(proof)=={'limit','verify'} and proof['verify']['proof']['arithmetic_checks']==8
+    funding,_=native_direct_final_funding(source,compiled,{'f':rules['f'],**selected},direct);assert funding['alloc']==funding['total']=='final'
+    assert native_direct_final_funding(source,compiled,{'f':rules['f'],'unproved':{}},direct) is None
+    m['cap']['expr']=op('mul',1000,{'num':'.5'});program._basis['checks']['arithmetic_checks']=1
+    assert native_final_policy_evidence(source,compiled,program,selected,rules,direct)=={}
+
+
+def test_excel_readback_empty_text_is_blank_but_missing_money_is_not_zero(tmp_path):
+    import xlsxwriter
+    from openpyxl import load_workbook
+    from bonus_agent.adaptive_export import _equal,_money_equal
+    file=tmp_path/'report.xlsx'
+    with xlsxwriter.Workbook(file) as book:
+        sheet=book.add_worksheet();sheet.write(0,0,'');sheet.write(0,1,0);sheet.write(0,2,'reason')
+    wb=load_workbook(file,read_only=True,data_only=True)
+    try:a,zero,reason=next(wb.active.values)
+    finally:wb.close()
+    assert _equal(a,'') and _equal(a,None) and _equal(reason,'reason')
+    assert not _equal(a,D(0)) and not _money_equal(a,D(0),2) and not _equal(zero,'')
+
+
 def test_project_scope_query_alias_does_not_infer_whole_external_table():
     c,ds,params,plan,_=fixture()
     q=query('$project','sum',fld('revenue'))
@@ -1453,6 +1999,20 @@ def test_retain_reviewed_metric_groups_only_on_exact_financial_version():
     assert retained_metric_groups(state,'project_policy',{'R1':{}})==[]
     state['revision_id']='v1';state['prior_accepted_specs'][task]['spec']['metrics']['qty']['expr']=2
     assert retained_metric_groups(state,'project_policy',{'R1':{}})==[]
+
+
+def test_retained_group_does_not_keep_old_metrics_whose_actual_rule_moved_to_final_stage():
+    from bonus_agent.adaptive_compiler import retained_metric_groups,_empty_fragment
+    from bonus_agent.recovery import fingerprint
+    fragment=_empty_fragment();fragment['metrics']={'factor':{'label':'实际系数','expr':1,'rules':['r1']},'premature_final':{'label':'旧封顶值','expr':ref('factor'),'rules':['r2']}}
+    task='adaptive/project_policy/group/factor';receipt={'status':'PASS','reviewer':'fixture-pro','output':fingerprint(fragment)}
+    state={'specs':{task:fragment},'receipts':{task:receipt}}
+    rules={'r1':{'phase':'project_policy'},'r2':{'phase':'hold_policy'}}
+    retained=retained_metric_groups(state,'project_policy',{'r1':rules['r1']},rules)
+    assert len(retained)==1 and set(retained[0][2]['metrics'])=={'factor'}
+    assert retained[0][1]['reassigned_components']['metrics']==['premature_final'] and 'premature_final' in fragment['metrics']
+    fragment['metrics']['factor']['expr']=ref('premature_final');receipt['output']=fingerprint(fragment)
+    assert retained_metric_groups(state,'project_policy',{'r1':rules['r1']},rules)==[]
 
 
 def test_small_remaining_calculation_compiles_without_replanning_accepted_metrics():
@@ -2051,6 +2611,42 @@ def test_source_parameter_usage_and_exact_percent_literal():
     obligations={'R1:1':{'phase':'project_policy'}};params={'rate':{'rules':['R1:1']}}
     with pytest.raises(ProgramError,match='没有进入实际计算'):verify_parameter_usage(params,{},ref('base'),obligations,owner='project_policy')
     verify_parameter_usage(params,{},op('mul',ref('base'),param('rate')),obligations,owner='project_policy')
+
+
+def test_source_decimal_trailing_zero_equivalence_never_strips_percent_or_magnitudes():
+    from bonus_agent.adaptive_sources import read_literal
+    c=Catalog([]);c._block('rules.docx','1','每次扣8.00元。系数为8.00%。')
+    assert read_literal(c,{'block':'R1','quote':'每次扣8.00元','value':8})[0]==8
+    assert read_literal(c,{'block':'R1','quote':'系数为8.00%','value':'8%'})[0]=='8%'
+    for val in (80,D('.8'),'8%','8万'):
+        with pytest.raises(ProgramError):read_literal(c,{'block':'R1','quote':'每次扣8.00元','value':val})
+    with pytest.raises(ProgramError):read_literal(c,{'block':'R1','quote':'系数为8.00%','value':8})
+
+
+def test_duplicate_local_parameter_names_are_scoped_without_reusing_unrelated_sources():
+    from bonus_agent.adaptive_compiler import namespace_local_parameter_collisions
+    from copy import deepcopy
+    old={'source':{'table':'T1','row':2,'column':2},'kind':'number','unit':'raw','rules':['r1']}
+    local={'source':{'table':'T2','row':3,'column':2},'kind':'number','unit':'raw','rules':['r2']}
+    available={'parameters':{'rate':deepcopy(old)},'schedules':{}}
+    fragment={'parameters':{'rate':deepcopy(local)},'schedules':{},'metrics':{'amount':{'expr':op('mul',ref('base'),param('rate'))}},'checks':[],'formula_bindings':{'r2':{'target':'amount','symbols':{'率':param('rate')}}}}
+    proof=namespace_local_parameter_collisions(fragment,available);new=proof[0]['actual_scoped_id']
+    assert set(fragment['parameters'])=={new} and fragment['parameters'][new]==local and available['parameters']['rate']==old
+    assert fragment['metrics']['amount']['expr']['args'][1]==param(new) and fragment['formula_bindings']['r2']['symbols']['率']==param(new)
+
+
+def test_literal_function_token_precedes_single_letter_symbol_and_exact_guarded_path_recovers():
+    from bonus_agent.adaptive_rules import parse_literal_formula
+    symbols={'B':ref('base'),'A':ref('factor'),'R':ref('deduction')}
+    expected=parse_literal_formula('max(ROUND(B*A-R*8,2),0)',symbols)
+    assert expected['op']=='max' and expected['args'][0]['op']=='round'
+    expr=op('if',op('eq',ref('count'),0),0,op('max',op('round',op('sub',op('mul',ref('base'),ref('factor')),op('mul',ref('deduction'),8)),2),0))
+    rules={'R1:1':{'unit':'R1','formula':'max(ROUND(B*A-R*8,2),0)','quote':'奖金P=max(ROUND(B×A−R×8,2),0)。','phase':'project_policy'},
+           'R1:2':{'unit':'R1','quote':'N=0时P=0。','phase':'project_policy'}}
+    metrics={k:{'expr':0,'rules':[]} for k in ('base','factor','deduction','count')};metrics['pay']={'expr':expr,'rules':['R1:1','R1:2']}
+    binding={'target':'pay','symbols':symbols,'path':['args',1,'args',0]}
+    assert coverage(rules,{'project_policy':{'metrics':metrics}},phases=['project_policy'],metrics=metrics,formula_bindings={'R1:1':binding})
+    assert binding['path']==['args',2]
 
 
 def test_truncated_nonempty_source_range_cannot_silently_pass():

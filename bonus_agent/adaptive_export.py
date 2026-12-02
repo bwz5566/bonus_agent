@@ -273,7 +273,10 @@ def excel_expr(expr,refs,params,schedules,queries,period,fields=None):
 
 
 def _equal(a,b):
-    if b is None:return a in (None,'')
+    # Excel encodes a truly empty text cell as blank; openpyxl may return
+    # None for an explicitly stored empty string. This equivalence exists
+    # only at report readback, never between a missing numeric value and 0.
+    if b is None or b=='':return a in (None,'')
     if isinstance(b,D):
         if a is None or isinstance(a,bool):return False
         try:return abs(D(str(a))-b)<=D('0.000000000001')*max(D(1),abs(b))

@@ -131,6 +131,31 @@ def test_interval_gap_is_not_silently_filled(a, gap):
         _steps([(x, D('.01'), {}) for x in labels], percent=False, includes=[True, True], where='generated')
 
 
+@given(a=st.integers(min_value=1,max_value=10000), width=st.integers(min_value=1,max_value=10000),
+       axis=st.sampled_from(['X','score','测量值']), include_lower=st.booleans(), include_upper=st.booleans())
+def test_named_axis_inequalities_preserve_exact_boundaries_and_direction(a,width,axis,include_lower,include_upper):
+    from bonus_core.engine.intervals import parse_interval,ordered_intervals
+    b=a+width;lo='≤' if include_lower else '<';hi='≤' if include_upper else '<'
+    direct=parse_interval(f'{a} {lo} {axis} {hi} {b}')
+    reverse=parse_interval(f'{b} {"≥" if include_upper else ">"} {axis} {"≥" if include_lower else ">"} {a}')
+    expected=(D(a),D(b),include_lower,include_upper,axis)
+    for value in (direct,reverse):assert (value.lower,value.upper,value.include_lower,value.include_upper,value.symbol)==expected
+    low=parse_interval(f'{axis}{"<" if include_lower else "≤"}{a}')
+    high=parse_interval(f'{b}{"<" if include_upper else "≤"}{axis}')
+    order,bounds=ordered_intervals([high,direct,low],[True,include_lower,not include_upper])
+    assert order==[2,1,0] and bounds==[D(0),D(a),D(b)]
+
+
+def test_named_axis_parser_never_combines_different_variables_or_compound_expressions():
+    from bonus_core.engine.intervals import parse_interval,ordered_intervals
+    with pytest.raises(ValueError,match='不同区间指标'):
+        ordered_intervals([parse_interval('X<75'),parse_interval('Y≥75')],[True,True])
+    for ambiguous in ('50<X>100','X+Y≥75','100≤X<50'):
+        with pytest.raises(ValueError):parse_interval(ambiguous)
+    v=parse_interval('5% ≤ rate < 12%',percent=True)
+    assert (v.lower,v.upper,v.include_lower,v.include_upper)==(D('.05'),D('.12'),True,False)
+
+
 def test_v1_unrepresented_factor_must_not_compile():
     cat = Catalog([])
     texts = {'total':'提成总额=阶梯提成×区域系数×客户系数×毛利系数×回款及时率系数',

@@ -47,6 +47,23 @@ def transport(monkeypatch, responses=None):
     return client
 
 
+def test_adaptive_model_request_window_stops_before_transport_and_keeps_case_budget(monkeypatch):
+    client=transport(monkeypatch);llm=model();budget=RunBudget(0,100_000,0).bind(llm)
+    budget.start_model_step_window(1)
+    messages=[{'role':'user','content':'Return a JSON object.'}]
+    assert llm.chat_json(messages,max_tokens=100)=={}
+    with pytest.raises(RunBudgetError,match='达到最大步数 1') as stopped:
+        llm.chat_json(messages,max_tokens=100)
+    assert stopped.value.request_not_sent and len(client.requests)==1
+    assert budget.model_step_status()=={'used':1,'limit':1}
+    used=budget.snapshot()['actual_used_tokens'];assert used==150
+    budget.start_model_step_window(2)
+    assert budget.model_step_status()=={'used':0,'limit':2}
+    assert budget.snapshot()['actual_used_tokens']==used and budget.snapshot()['max_tokens']==100_000
+    assert llm.chat_json(messages,max_tokens=100)=={}
+    assert len(client.requests)==2 and budget.snapshot()['actual_used_tokens']==2*used
+
+
 def test_json_object_request_always_carries_provider_required_json_word(monkeypatch):
     client=transport(monkeypatch);llm=model()
     messages=[{'role':'system','content':'独立核对候选，正确只返回状态对象。'},{'role':'user','content':'核对字段。'}]

@@ -213,6 +213,29 @@ def test_constant_match_filter_explains_actual_rejection_and_missing_primary_que
     with pytest.raises(ProgramError,match='多个实际主对象'):build_record_details(broad,bb,spec,record_output_rules(rules),catalog=cat)
 
 
+def test_record_inclusion_does_not_use_validation_query_even_when_all_values_zero(tmp_path):
+    from bonus_agent.adaptive_record_detail import record_output_rules,query_catalog,build_record_details,verify_record_details
+    from bonus_core.engine.adaptive import CalculationProgram
+    cat,p,_,plan=_record_fixture(tmp_path)
+    match={'employee':key('id')}
+    # This query checks a forbidden status; it may correctly select no rows.
+    # It is not the set of valid monthly records or a monetary calculation.
+    plan['metrics']['check_status']={'label':'状态合法性','expr':op('eq',query('jobs','count',match=match,where=op('eq',fld('status'),'非法'),empty='zero'),0),'type':'bool','rules':[]}
+    plan['metrics']['total']['expr']=op('add',ref('points'),ref('jobs_n'),ref('qc_n'))
+    program=CalculationProgram(p.inputs,plan,'2027-01');basis=program.basis()
+    entries={e['metric']:e for e in query_catalog(program).values()}
+    rules=record_output_rules({'R':{'phase':'export','quote':'逐条输出工单明细是否计入及排除原因'}})
+    specs=[{'id':'jobs','label':'真实工单明细','dataset':'jobs','record_keys':['record'],'anchor':{'query':entries['check_status']['id'],'mode':'selected'},
+            'columns':[{'label':'实际积分','query':entries['points']['id'],'component':'value'}],'rules':['R']}]
+    details=build_record_details(program,basis,specs,rules,catalog=cat)
+    assert specs[0]['anchor']=={'query':entries['jobs_n']['id'],'mode':'selected'}
+    verify_record_details(details,specs)
+    rows={r['fields']['record']:r for r in details['views'][0]['rows']}
+    assert {k:r['included'] for k,r in rows.items()}=={'J1':True,'J2':False,'J3':False,'J4':True,'J5':False}
+    assert rows['J4']['values']['实际积分']==0
+    assert rows['J1']['values']['实际积分']==4
+
+
 def test_actual_outcome_reasons_use_branch_and_terminal_cap_without_changing_money():
     from bonus_agent.adaptive_outcome import requested_outcome_fields,build_outcome_explanations,verify_outcome_explanations
     from bonus_agent.adaptive_primary import direct_witness

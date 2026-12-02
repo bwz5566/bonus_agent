@@ -188,12 +188,13 @@ def canonical_expression(expr,period,*,depth=0):
     if set(expr)=={'op','args'} and isinstance(expr['args'],list):
         op=expr['op'];args=[norm(x) for x in expr['args']]
         if isinstance(op,str):op={'gte':'ge','lte':'le'}.get(op,op)
+        if op=='const' and len(args)==1 and _scalar(args[0]):return args[0]
         # Membership has an unambiguous JSON-list spelling as well as
         # variadic arguments. Preserve the tested value, even for an empty
         # member list, so actual field dependencies are still validated.
         if op=='in' and len(args)==2 and isinstance(args[1],list):
             args=[args[0],*(norm(x) for x in args[1])]
-        if op=='in_period' and len(args)==2 and args[1]=={'period':'month'}:
+        if op=='in_period' and args[1:] in (['month'],[{'period':'month'}],['month',{'period':'month'}]):
             selected=period if isinstance(period,Period) else Period.parse(period) if period is not None else None
             if (selected is not None and selected.months==1 and selected.start.day==1
                     and selected.end.day==monthrange(selected.end.year,selected.end.month)[1]):args=args[:1]
@@ -397,7 +398,11 @@ class CalculationProgram:
             op,args=expr['op'],expr['args']
             if op not in OPERATORS or not isinstance(args,list):raise ProgramError(f'未支持的运算 {op!r}；需要扩展算子或澄清规则',owner=owner,kind='unsupported')
             low,high=OPERATORS[op]
-            if len(args)<low or high is not None and len(args)>high:raise ProgramError(f'运算 {op} 参数数量不符',owner=owner)
+            if len(args)<low or high is not None and len(args)>high:
+                expected=str(low) if low==high else f'{low}–{high}' if high is not None else f'至少{low}'
+                hint='；in_period仅接受一个实际日期或年月表达式，自动使用当前核算期' if op=='in_period' else ''
+                raise ProgramError(f'运算 {op} 参数数量不符：需要{expected}个，收到{len(args)}个{hint}',owner=owner,kind='contract',
+                    details={'operator':op,'minimum_arguments':low,'maximum_arguments':high,'received_arguments':len(args),'actual_expression':expr})
             # A typed YYYYMM field compared with a full-month-aligned
             # period date is a month-grain comparison, not an arbitrary
             # text/date comparison. Normalize the actual static anchor.

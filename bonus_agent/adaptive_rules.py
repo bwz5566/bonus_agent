@@ -10,6 +10,7 @@ from __future__ import annotations
 from collections import defaultdict
 from copy import deepcopy
 from decimal import Decimal as D
+from pathlib import Path
 import re
 import unicodedata
 from openpyxl.utils import get_column_letter, column_index_from_string
@@ -128,7 +129,7 @@ def explicit_binding_assertions(text):
             ):
                 for m in re.finditer(pattern,segment):result.append({'kind':kind,'value':int(m[1]),'source':m[0]})
         units=r'(万元|亿元|元)'
-        pattern=r'(?:(?:所有|全部|各)金额(?:列)?(?:的)?单位(?:均|统一|皆)?|金额(?:列)?(?:的)?单位(?:均|统一|皆))(?:为|是|[:：])(?:人民币)?'+units
+        pattern=r'(?:(?:所有|全部|各)金额(?:列)?(?:的)?单位(?:均|统一|皆)?|金额(?:列)?(?:的)?单位(?:均|统一|皆)?)(?:为|是|[:：])(?:人民币)?'+units
         matches=list(re.finditer(pattern,segment))
         if all_tables and not matches:
             matches=list(re.finditer(r'金额(?:列)?(?:的)?单位(?:为|是|[:：])(?:人民币)?'+units,segment))
@@ -235,6 +236,12 @@ def administrative_preamble(text):
     preamble containing an actual rate, formula, rounding operation or
     other substantive obligation is deliberately not classified here.
     """
+    raw=normalized(text).rstrip('。.;；')
+    raw=re.sub(r'^(?:[-*]|\d+[.、)])','',raw)
+    # A procedural instruction to read the attached rules creates no new
+    # source field or financial formula. Full-match only; never hide the
+    # adjacent substantive rules or any explicit calculation/selection.
+    if re.fullmatch(r'(?:获取|收集|读取|查阅|阅读)(?:激励|奖励|奖金|提成|计奖|计佣)?(?:核算|计算)?(?:规则|制度|政策)(?:文件|材料|文档),?(?:清楚|了解|熟悉|明确|理解)(?:激励|奖励|奖金|提成|计奖|计佣)?(?:核算|计算)?(?:规则|口径|制度)',raw):return True
     clauses=[normalized(x) for x in re.split(r'[。；;\n]',str(text)) if normalized(x)]
     if not clauses or not re.match(r'^(?:本|该|此)(?:文件|说明|文档|附件|记录).{0,45}(?:记录|汇总|整理|说明).{0,65}(?:确认|答复|决议|口径|规则)',clauses[0]):return False
     allowed=[
@@ -245,6 +252,212 @@ def administrative_preamble(text):
         r'^(?:其他|其余|剩余).{0,24}规则.{0,16}(?:按|沿用).{0,12}(?:原材料|原制度|原规则)(?:处理|执行|核算)?$',
     ]
     return all(not re.search(r'[%％=＝]|四舍五入.{0,8}\d+位|计算公式|数值为',x) and any(re.fullmatch(p,x) for p in allowed) for x in clauses)
+
+
+def _non_directive_label(text):
+    q=normalized(text)
+    return bool(re.fullmatch(r'[A-Za-z\u3400-\u9fff、，,与及和·_\-]{1,85}',q)
+                and not re.search(r'一律|必须|须|不得|不计|不发|不予|禁止|只能|仅|只取|全部|所有|全员|停止|取消|按照|按|依据|根据|百分之|等于|大于|小于|至少|至多|超过|到期|为准|归零|计为|记为|每(?:名|人|个|笔|单)',q))
+
+
+def document_title(unit):
+    """Only an unambiguous, actual opening document title is structural.
+
+    A first paragraph can instead be a substantive rule. Never discard
+    directives, numeric rates, comparisons or formulas on the basis of its
+    position, a style name, or the mere presence of the word '制度'.
+    """
+    if any(unit.get(k) for k in ('authority','table','active_text','superseded_entirely')):return False
+    if not re.search(r'\.(?:docx?|md|txt)$',str(unit.get('file','')),re.I):return False
+    if str(unit.get('where','')) not in ('1','第1行'):return False
+    raw=str(unit.get('text','')).strip()
+    if '\n' in raw:return False
+    q=normalized(raw)
+    title=re.sub(r'^\d{4}年(?:\d{1,2}月)?','',q)
+    return bool(re.fullmatch(r'[\u3400-\u9fff]{2,45}(?:制度|规定|辦法|办法|规则|規則|细则|標準|标准|指引|说明)',title)
+                and re.search(r'奖金|獎金|奖励|獎勵|薪酬|绩效|提成|佣金|补贴|考核|计奖',q)
+                and not re.search(r'上限|下限',q) and _non_directive_label(title))
+
+
+def document_section_heading(unit):
+    if any(unit.get(k) for k in ('authority','table','active_text','superseded_entirely')):return False
+    raw=str(unit.get('text','')).strip()
+    # A physically marked, numbered topic heading is not itself a formula.
+    # No numeric policy, imperative or comparison is accepted as a heading.
+    m=re.fullmatch(r'#{1,6}\s+(?:[一二三四五六七八九十]+|\d+)[、.．\s]+([^\n]+)',raw)
+    return bool(m and _non_directive_label(m[1]))
+
+
+def pure_worked_example(unit):
+    """A worked arithmetic illustration is not a new global equation.
+
+    Keep its original text/position as evidence; only classify the whole
+    unit this way when all continuation sentences explicitly refer to the
+    same example, not to actual eligibility, rates or other general rules.
+    """
+    if any(unit.get(k) for k in ('authority','table','active_text','superseded_entirely')):return False
+    clauses=[x.strip() for x in re.split(r'[。；;\n]+',unit['text']) if x.strip()]
+    return bool(clauses and re.match(r'^(?:例如|举例|示例|譬如|比如|计算示例)',clauses[0]) and re.search(r'\d',clauses[0])
+                and not re.search(r'(?:必须|不得|一律|所有|全部|均须|适用于|实际应)',unit['text'])
+                and all(re.match(r'^(?:此例|本例|该示例|以上示例|此示例)(?:仅|只)?(?:说明|演示|用于|展示|不代表)',x) for x in clauses[1:]))
+
+
+def explicit_eligible_missing_check(quote):
+    q=normalized(quote)
+    return bool(re.search(r'(?:有|具备|符合|满足)(?:本月|本期|本批)?(?:计奖|计佣|奖励|核算|发放)?(?:资格|条件)(?:的)?(?:员工|人员|个人|对象)[^。；;]{0,65}(?:若|如|当)(?:缺|缺少|没有|无|未有)',q)
+                and re.search(r'报(?:缺失|异常|错误)|不得(?:自动|直接)?(?:填|补)|不能(?:自动|直接)?(?:填|补)',q))
+
+
+def explicit_parameter_authority(quote):
+    q=normalized(quote)
+    return bool(re.search(r'(?:参数|系数|标准|费率|比例|上限)[^。；;]{0,120}(?:不能|不得|不应|不可)[^。；;]{0,75}(?:推测|推断|猜测|估算|反推)',q))
+
+
+def _material_count(value):
+    return int(value) if str(value).isdigit() else {'一':1,'二':2,'两':2,'三':3,'四':4,'五':5,'六':6,'七':7,'八':8,'九':9,'十':10}.get(value)
+
+
+def _verified_material_file(declared,description,catalog):
+    """Resolve an exact name, or a uniquely evidenced spreadsheet rename.
+
+    A suffix on a workbook is not sufficient evidence in itself. The stated
+    sheet count and all stated sheet subjects must bijectively match the
+    actual physical sheets. Multiple candidate versions remain ambiguous.
+    """
+    paths=list(catalog.paths);exact=[p for p in paths if p.name.casefold()==declared.casefold()]
+    if len(exact)==1:return {'declared':declared,'file':exact[0].name}
+    if exact:return None
+    wanted=Path(declared);ext=wanted.suffix.casefold();stem=wanted.stem.casefold()
+    if ext not in ('.xlsx','.xlsm','.xls'):return None
+    aliases=[p for p in paths if p.suffix.casefold()==ext and re.match(re.escape(stem)+r'[_\-（( ][^\r\n]+$',p.stem.casefold())]
+    if len(aliases)!=1:return None
+    match=re.fullmatch(r'(?P<topics>.+?)(?P<count>[一二两三四五六七八九十]|\d+)张(?:原始)?(?:业务|数据)?(?:工作)?表',normalized(description))
+    if not match:return None
+    topics=[x for x in re.split(r'[、,，及与和]',match['topics']) if x];count=_material_count(match['count'])
+    actual=[s.name for s in catalog.sheets.values() if s.file==aliases[0].name]
+    if not count or len(topics)!=count or len(set(topics))!=count or len(actual)!=count:return None
+    matches={t:[name for name in actual if re.fullmatch(re.escape(t)+r'(?:档案|确认|明细|记录|数据|台账|名单|信息|清单|表|工作表)?',normalized(name))] for t in topics}
+    if any(len(v)!=1 for v in matches.values()) or len({v[0] for v in matches.values()})!=count:return None
+    return {'declared':declared,'file':aliases[0].name,'actual_sheet_count':count,'actual_sheet_subjects':{k:v[0] for k,v in matches.items()}}
+
+
+def verified_material_index(unit,catalog,*,with_evidence=False):
+    """A document inventory is verified against real uploaded filenames.
+
+    This only recognizes explicit required-input/content tables consisting of
+    descriptive labels. Missing files or operative words/numbers leave the
+    source for normal rule extraction and material-question processing.
+    """
+    if any(unit.get(k) for k in ('authority','active_text','superseded_entirely')):return None
+    def header(cells):
+        h=[normalized(x) for x in cells]
+        return (len(h)==2 and h[0] in ('必备输入','必需输入','必备材料','必需材料','所需文件','必备文件')
+                and h[1] in ('所载必要内容','所载内容','必要内容','材料内容','文件内容'))
+    def cells(line):return [x.strip() for x in line.strip().strip('|').split('|')]
+    raw=unit['text']
+    if unit.get('table'):
+        if not header(unit.get('table_header',[])):return None
+        if unit.get('row')==1:return []
+        rows=[cells(raw)]
+    else:
+        lines=[x.strip() for x in raw.splitlines() if x.strip()]
+        if len(lines)<3 or not all(x.startswith('|') and x.endswith('|') for x in lines) or not header(cells(lines[0])):return None
+        if not all(re.fullmatch(r':?-{3,}:?',x) for x in cells(lines[1])):return None
+        rows=[cells(x) for x in lines[2:]]
+    result=[]
+    for row in rows:
+        if len(row)!=2 or not _non_directive_label(row[1]):return None
+        evidence=_verified_material_file(row[0],row[1],catalog)
+        if not evidence:return None
+        result.append(evidence)
+    if len({r['file'] for r in result})!=len(result):return None
+    return result if with_evidence else [r['file'] for r in result]
+
+
+def verified_material_version_declaration(unit,catalog,complete_sources):
+    """Discharge source-pack metadata by actual file evidence, not a dummy query.
+
+    No statement about data values or formula completeness is inferred from a
+    manifest. Only a fully recognized, non-arithmetic version/scope document
+    declaration whose named reference files are absent is handled here.
+    """
+    if any(unit.get(k) for k in ('authority','table','active_text','superseded_entirely')):return None
+    actual={p.name.casefold() for p in catalog.paths}
+    if not complete_sources or actual!={name.casefold() for name in complete_sources}:return None
+    statements=[normalized(t) for t in re.split(r'[。；;\n]+',unit['text']) if normalized(t)];count=None;excluded=[]
+    for text in statements:
+        m=re.fullmatch(r'([一二两三四五六七八九十]|\d+)份(?:输入|材料|文件)共同构成(?:完整且)?唯一的?生效版本(?:,均适用本周期)?',text)
+        if m and count is None:count=_material_count(m[1]);continue
+        if re.fullmatch(r'(?:没有|无)后续补充或待定参数',text):continue
+        m=re.fullmatch(r'([^,;。]+\.(?:xlsx|xlsm|xls|csv|pdf|docx|pptx))仅供(?:验收人员|财务人员|核验人员|验收|核验)(?:核对|比对|验证),?(?:不能|不得|禁止)(?:作为(?:待验收智能体|智能体|模型|程序)?的?输入|上传为输入)',text,re.I)
+        if m and m[1].casefold() not in actual:excluded.append(m[1]);continue
+        return None
+    if count!=len(actual):return None
+    return {'actual_files':sorted(complete_sources),'declared_count':count,'confirmed_absent_reference_files':excluded}
+
+
+def administrative_context_reason(source):
+    if source.get('illustrative_example'):return '原文为明确计算示例，保留真实示例及位置，不将示例金额变成全局公式'
+    if aliases:=source.get('verified_material_aliases'):
+        return '已核对真实文件目录；'+ '；'.join(f"《{a['declared']}》对应实际《{a['file']}》，原文列出的全部 {a['actual_sheet_count']} 张表均逐一匹配" for a in aliases)+'。实际规则及业务数据仍分别逐项校验。'
+    if source.get('verified_material_index'):return '原文所列实际输入文件均已核对存在；正文、规则表及业务材料分别逐项校验'
+    if proof:=source.get('verified_material_version'):
+        return f"已核对原文声明的 {proof['declared_count']} 份实际生效材料"+('，仅供验收的'+ '、'.join(proof['confirmed_absent_reference_files'])+'不在输入内' if proof['confirmed_absent_reference_files'] else '')+'；实际参数、规则和数据仍须分别核验，不凭完整性声明推断金额。'
+    return '材料确认范围及版本优先级说明；真实核算条款仍逐项保留，不重复变成数据绑定或金额公式'
+
+
+def verified_document_citations(unit,catalog):
+    """Preserve pure actual cross-references without inventing parameters.
+
+    Resolve a bare file-format pointer only when exactly one corresponding
+    uploaded document exists. A formula, operative source-selection rule or
+    unresolved/ambiguous pointer stays in normal semantic extraction.
+    """
+    if any(unit.get(k) for k in ('authority','table','active_text','superseded_entirely')):return []
+    formats={'pdf':{'.pdf'},'ppt':{'.ppt','.pptx'},'pptx':{'.pptx'},'word':{'.doc','.docx'},'docx':{'.docx'}}
+    result=[]
+    for sentence in re.findall(r'[^。；;\n]+(?:[。；;]|$|(?=\n))',unit['text']):
+        sentence=sentence.strip();q=normalized(sentence).rstrip('。.;；')
+        m=re.fullmatch(r'([\u3400-\u9fff]{1,26})(?:详见|参见|见)(PDF|PPTX?|WORD|DOCX)',q,re.I)
+        if not m or not _non_directive_label(m[1]) or not re.search(r'(?:参数|标准|规则|条件|系数|边界|公式|口径|筛选)$',m[1]):continue
+        candidates=[p.name for p in catalog.paths if p.suffix.casefold() in formats[m[2].casefold()]]
+        if len(candidates)==1:result.append({'quote':sentence,'file':candidates[0]})
+    return result
+
+
+def base_amount_declaration(quote):
+    """A plain denomination/tax label, not an input scaling instruction.
+
+    Scaled units, currency conversion, tax calculation, and conditional
+    amounts are deliberately not matched by this declaration classifier.
+    Explicit physical-input assertions take precedence at the call site.
+    """
+    q=normalized(quote).rstrip('。.;；')
+    return bool(re.fullmatch(r'金额(?:的)?单位(?:均|统一|皆)?(?:为|是|:)(?:人民币元|美元|港元|欧元|日元|英镑|CNY|USD|HKD|EUR|JPY|GBP|RMB元|元)(?:[,、]?(?:税前|税后)(?:金额)?)?',q,re.I))
+
+
+def document_report_declaration(unit):
+    """Return the exact denomination span of a metadata-only source unit."""
+    if any(unit.get(k) for k in ('authority','table','active_text','superseded_entirely')):return None
+    raw=str(unit.get('text','')).strip()
+    parts=[p.strip() for p in raw.split('|') if p.strip()]
+    declared=[p for p in parts if base_amount_declaration(p)]
+    if len(declared)!=1:return None
+    for p in parts:
+        if p==declared[0]:continue
+        q=normalized(p)
+        if not (re.fullmatch(r'[A-Z]{1,16}(?:[-_]\d{2,12})+(?:[-_][A-Z\d]{1,12})*',q)
+                or re.fullmatch(r'\d{4}年\d{1,2}月',q)
+                or re.fullmatch(r'(?:验收|测试|演示|教学)?(?:专用|用)?(?:虚构|模拟|示例)(?:制度|材料|数据|样例|文件)',q)):
+            return None
+    return declared[0]
+
+
+def explicit_period_population(quote):
+    """Route an actual stated date range to population, never a rate."""
+    q=normalized(quote).rstrip('。.;；')
+    date=r'(?:(?:\d{4}年)?\d{1,2}月\d{1,2}日|\d{4}-\d{1,2}-\d{1,2})'
+    return bool(re.fullmatch(r'(?:本)?(?:核算|统计|计奖|计佣|奖励|计提)(?:周期|期间|范围)(?:为|是|:)'+date+r'(?:至|到|~|—|-)'+date+r'(?:[,、]?(?:包含|含|包括)(?:首尾|起止|两端)(?:两天|日期|日)?)?',q))
 
 
 def mark_contiguous_report_fields(units):
@@ -355,7 +568,35 @@ def rule_units(catalog,inventory):
     for uid,unit in units.items():
         if not unit.get('authority') and administrative_preamble(unit.get('active_text',unit['text'])):
             unit['administrative_preamble']=True
+        if document_title(unit) or document_section_heading(unit):
+            unit.update(document_title=True,structural_header=True)
+        if (materials:=verified_material_index(unit,catalog,with_evidence=True)) is not None:
+            if materials:
+                unit.update(verified_material_index=[m['file'] for m in materials],administrative_preamble=True)
+                aliases=[m for m in materials if m['declared'].casefold()!=m['file'].casefold()]
+                if aliases:unit['verified_material_aliases']=aliases
+            elif unit.get('table') and unit.get('row')==1:unit['structural_header']=True
+        if pure_worked_example(unit):
+            unit.update(illustrative_example=True,administrative_preamble=True)
+        if declaration:=document_report_declaration(unit):
+            unit['report_declaration']=declaration
+        if citations:=verified_document_citations(unit,catalog):
+            unit['document_citations']=citations
         catalog.blocks[uid]=unit
+    # Version/exclusion statements refer to the actual source pack, not a
+    # financial calculation or fictional spreadsheet. Obtain completeness
+    # from one real manifest (including its physical native table rows), not
+    # by mixing different documents' unrelated partial lists.
+    actual={p.name for p in catalog.paths};complete=set();native=defaultdict(set)
+    for unit in units.values():
+        names_=set(unit.get('verified_material_index',[]))
+        if names_==actual and actual:complete.add(unit['file'])
+        if names_ and unit.get('table'):native[(unit['file'],unit['table'])].update(names_)
+    complete.update(file for (file,_),names_ in native.items() if names_==actual and actual)
+    for uid,unit in units.items():
+        if unit['file'] in complete and (proof:=verified_material_version_declaration(unit,catalog,actual)):
+            unit.update(verified_material_version=proof,administrative_preamble=True)
+            catalog.blocks[uid]=unit
     return units
 
 
@@ -497,7 +738,7 @@ def _native_parameter_row(source):
     if not source.get('table') or source.get('structural_header') or source.get('row',0)<2:return False
     cells=source['text'].split('|')
     if len(cells)<2 or not normalized(cells[0]):return False
-    numeric=r'[+-]?(?:\d+(?:,\d{3})*(?:\.\d+)?|\.\d+)(?:%|‰)?'
+    numeric=r'[+-]?(?:\d+(?:,\d{3})*(?:\.\d+)?|\.\d+)(?:%|‰|人民币元|万元|亿元|元|美元|港元|欧元|日元|英镑)?'
     if any(re.fullmatch(numeric,normalized(c)) for c in cells[1:]):return True
     # Native allocation matrices can use multiple conditional rate lines
     # in one cell (e.g. coefficient followed by its applicable branch).
@@ -528,6 +769,8 @@ def _native_parameter_owner(source):
         return found
     header=source.get('table_header') or []
     found=set().union(*(purposes(x) for x in header))
+    if not found and source.get('primary_grain')=='direct_recipient_primary' and re.search(r'每(?:单|笔|条|件)[^|]{0,25}(?:金额|扣款|扣减)|单价|保障标准|(?:个人|员工)[^|]{0,12}(?:上限|封顶)',normalized('|'.join(header))):
+        found={'project_policy'}
     if not found:found=purposes(source.get('title',''))
     return next(iter(found)) if len(found)==1 else None
 
@@ -703,6 +946,35 @@ def explicit_reference_coefficient_selection(quote):
     return bool(re.fullmatch(r'(?:每个|逐个|逐)(?:项目|订单|合同|主对象|对象)(?:均|都)?(?:按|根据|依据)(?:实际|相应|当前|本次|本批)?规则(?:去)?(?:从|在)?参考(?:数据|表|资料)(?:里|中|内)?(?:取|获取|读取|匹配|查找)(?:相应|对应|实际|各项)?(?:的)?(?:考核|计奖|调整)?(?:系数|係数|系數)',q))
 
 
+def explicit_role_dictionary_line(quote,source):
+    """An actual role/duties declaration belongs to recipient attribution.
+
+    Require a real multi-line role structure heading and a complete labeled
+    description; don't infer a role from an incidental person field or name.
+    Preserve all the description and don't derive a rate or eligibility.
+    """
+    lines=[normalized(x) for x in str(source).splitlines() if normalized(x)]
+    if len(lines)<2 or not re.fullmatch(r'[\u3400-\u9fffA-Za-z]{0,24}(?:团队结构|團隊結構|角色职责|角色職責|岗位职责|崗位職責|角色定义|角色定義)',lines[0]):return False
+    target=normalized(quote).rstrip('。.;；')
+    def role(line):
+        m=re.fullmatch(r'([^():,;。]{1,32})\(([^()]{2,220})\)',line)
+        return bool(m and re.search(r'负责人|負責人|执行人|執行人|经理|經理|主管|代表|专员|專員|人员|人員|员工|員工|工程师|工程師|顾问|顧問|岗位|崗位',m[1])
+                    and not re.search(r'\d|[%=]|奖金|獎金|提成|计奖|計獎|分配|分成|比例|扣减|扣減|发放|發放|资格|資格|必须|必須|不得|仅限|僅限|不得',m[2]))
+    return target in lines[1:] and all(role(line) for line in lines[1:])
+
+
+def explicit_roster_collection(quote):
+    q=re.sub(r'^(?:[-*]|\d+[.、)])','',normalized(quote)).rstrip('。.;；')
+    return bool(re.search(r'(?:收取|收集|获取|取得|提供)[^。；;]{0,70}(?:项目|订单|合同|业务|任务)[^。；;]{0,32}(?:提成|奖金|奖励|发放|归属|分配)[^。；;]{0,20}(?:名单|名册)$',q)
+                and not re.search(r'[%=]|除以|乘以|扣除|系数',q))
+
+
+def explicit_reward_aggregate_basis(quote):
+    """A rate/award based on an object-period amount needs a computed base."""
+    q=re.sub(r'^(?:[-*]|\d+[.、)])','',normalized(quote)).rstrip('。.;；')
+    return bool(re.fullmatch(r'(?:所有|全部|各项|各类)?(?:奖励|计奖|提成|计佣|奖金)(?:点数|点|金额|费率|系数)?(?:确认|计算|核算|确定)?[,]?(?:均|都)?以[^,;。]{2,100}(?:月|本期|当期|周期|季度)(?:的)?(?:销售额|销售金额|收入|净收入|回款金额|交易金额|业务金额|订单金额|业务数量)(?:为依据|为基础|为计算基数|作为计算基数|作为依据)',q))
+
+
 def normalize_compound_source_clauses(source,selected):
     """Decompose complete recognized source sentences before model routing.
 
@@ -711,7 +983,7 @@ def normalize_compound_source_clauses(source,selected):
     withholding predicate, allocation conservation and output layout are
     distinct actions even when a financial document puts them in one row.
     """
-    if source.get('authority') or source.get('superseded_entirely') or source.get('structural_header') or source.get('administrative_preamble'):return
+    if source.get('authority') or source.get('superseded_entirely') or source.get('structural_header') or source.get('administrative_preamble') or source.get('report_declaration'):return
     raw=source.get('active_text',source['text']).strip()
     def clause(quote,level,operation,kind='policy'):
         return {'quote':quote,'meaning':quote,'kind':kind,'level':level,'operation':operation}
@@ -822,8 +1094,22 @@ def route_clause(clause,source,formula):
     if authority_owner not in PHASES and actual_assertions:
         if phase not in PHASES[:2] or level!='source' or operation not in ('population','binding','validation'):
             phase='reference_mapping';level='source';operation='binding'
+    if authority_owner not in PHASES and not formula and not actual_assertions:
+        if base_amount_declaration(quote):
+            phase='export';level='report';operation='report';kind=clause['kind']='output'
+        elif any(normalized(x['quote']).rstrip('。.;；')==normalized(quote).rstrip('。.;；') for x in source.get('document_citations',[])):
+            # The actual referenced document is loaded. Its effective rates
+            # and formulas have their own source units and checks. This span
+            # remains an auditable provenance record, not a second operation.
+            phase='export';level='report';operation='report';kind=clause['kind']='output'
+        elif explicit_period_population(quote):
+            phase='scope_mapping';level='source';operation='population'
     if authority_owner not in PHASES and kind!='output':
-        if explicit_primary_reference_authority(quote):
+        if not formula and (explicit_role_dictionary_line(quote,full_source) or explicit_roster_collection(quote)):
+            phase='roster';level='person';operation='assignment'
+        elif not formula and explicit_reward_aggregate_basis(quote):
+            phase='project_policy';level='primary';operation='calculation'
+        elif explicit_primary_reference_authority(quote):
             phase='reference_mapping';level='source';operation='binding'
         elif explicit_reference_coefficient_selection(quote):
             phase='coefficient_policy';level='primary';operation='adjustment'
@@ -893,6 +1179,23 @@ def route_clause(clause,source,formula):
     if not formula and zero_business_clause(quote) and not authority_owner:
         phase='scope_mapping';level='source';operation='population'
     from bonus_agent.adaptive_primary import direct_phase,DIRECT
+    if authority_owner not in PHASES and source.get('primary_grain')==DIRECT and not actual_assertions and kind!='output' and not formula:
+        # A required-record check conditioned on a calculated eligibility
+        # flag cannot execute before the eligibility/filter metrics exist.
+        # The actual policy (not a model enum) establishes this dependency.
+        if explicit_eligible_missing_check(quote):
+            phase='project_policy';level='primary';operation='validation'
+        elif explicit_parameter_authority(quote):
+            phase='project_policy';level='primary';operation='parameter'
+        elif level=='source' and operation in ('parameter','calculation','adjustment','funding'):
+            actual_context=quote+' | '+' | '.join(map(str,source.get('table_header',[])))
+            if full_source.lstrip().startswith('|'):actual_context+=' | '+full_source.splitlines()[0]
+            physical=re.search(r'原始(?:列|数据|表)|输入(?:列|数据|表)|表头|列名|字段名|关联键|唯一键|物理列|金额单位',quote)
+            if not physical and (_native_parameter_row(source) or re.search(r'参数|系数|费率|标准|比例|阶梯|计件|积分|金额|扣款|扣减|上限|保障|计算|求和|汇总|封顶',actual_context)):
+                # All actual calculations in this witnessed grain apply to
+                # the primary recipient. Only correct the route; the rule,
+                # original numbers and actual execution checks remain intact.
+                level='primary';phase={'parameter':'project_policy','calculation':'project_policy','adjustment':'coefficient_policy','funding':'hold_policy'}[operation]
     phase,level,operation=direct_phase(clause,source,phase,level,operation,formula)
     if authority_owner not in PHASES and level=='source' and phase in PHASES[:2] and operation not in ('population','binding','validation') and not actual_assertions:
         raise ProgramError('source层仅能声明主集合、物理绑定和真实数据校验；当前原文不是可证实的物理单位/布局定义，不应把计算、制度参数或资金归属留在参考源绑定。请按实际适用对象选择primary或person，不能仅通过引用条款假装完成运算。',
@@ -998,7 +1301,7 @@ def explicit_operational_spans(source):
     or numbers. Descriptive headings, actual examples and replaced text are
     not converted into calculations by this check.
     """
-    if any(source.get(k) for k in ('structural_header','administrative_preamble','superseded_entirely','report_field_list')):return []
+    if any(source.get(k) for k in ('structural_header','administrative_preamble','superseded_entirely','report_field_list','report_declaration')):return []
     raw=str(source.get('active_text',source.get('text','')))
     zh_domain=r'核算|计算|提成|佣金|奖金|奖励|基数|金额|销售额|收入|成本|订单|项目|交易|分配|发放|份额|人员|员工|汇总|统计'
     zh_action=(r'(?:不(?:得|应|可|予)?|禁止)(?:再|直接|重复|额外)?(?:计入|納入|纳入|參與|参与|计算|汇总|扣减|扣除|冻结|发放|分配|合并)'
@@ -1043,8 +1346,8 @@ def source_spans_missing(source,clauses,required):
 
 def independent_source_units(units):
     """Scope a source-first audit to prose with financial or binding meaning."""
-    domain=r'提成|佣金|奖金|奖励|核算|计算|分配|份额|比例|费率|系数|销售额|基数|金额|订单|项目|交易|姓名|员工|人员|匹配|关联|期间|月份|扣款|扣减|冻结|暂扣|舍入|排除|剔除|commission|bonus|award|allocation|payout|eligible|revenue|amount|employee|rounding|deduction|order|transaction|join|period'
-    return {uid:u for uid,u in units.items() if not any(u.get(k) for k in ('structural_header','administrative_preamble','superseded_entirely','report_field_list'))
+    domain=r'提成|佣金|奖金|奖励|核算|计算|分配|份额|比例|费率|系数|销售额|基数|金额|订单|项目|交易|姓名|员工|人员|匹配|关联|期间|周期|月份|计奖|计佣|扣款|扣减|冻结|暂扣|舍入|排除|剔除|commission|bonus|award|allocation|payout|eligible|revenue|amount|employee|rounding|deduction|order|transaction|join|period'
+    return {uid:u for uid,u in units.items() if not any(u.get(k) for k in ('structural_header','administrative_preamble','superseded_entirely','report_field_list','report_declaration'))
             and not u.get('table') and re.search(domain,str(u.get('active_text',u['text'])),re.I)}
 
 
@@ -1076,14 +1379,18 @@ def _validate_unit(uid,source,selected):
             clauses.append({'quote':handoff,'meaning':'实际个人最终应得直接归属本人，不另行跨员工分配','level':'person','operation':'assignment','kind':'policy'})
         if disposition!='operative':selected['disposition']=disposition='operative'
     if source.get('structural_header') and not source.get('authority'):
-        selected['disposition']='context';selected['reason']='原生表结构标题；保留实际列名和单元格，不作为单独运算义务';selected['clauses']=[]
+        selected['disposition']='context';selected['reason']='原件文档标题；保留实际来源，不作为单独运算义务' if source.get('document_title') else '原生表结构标题；保留实际列名和单元格，不作为单独运算义务';selected['clauses']=[]
         disposition='context';clauses=[]
     if source.get('administrative_preamble') and not source.get('authority'):
-        selected['disposition']='context';selected['reason']='材料确认范围及版本优先级说明；真实核算条款仍逐项保留，不重复变成数据绑定或金额公式';selected['clauses']=[]
+        selected['disposition']='context';selected['reason']=administrative_context_reason(source);selected['clauses']=[]
         disposition='context';clauses=[]
     if source.get('report_field_list') and not source.get('authority') and not source.get('superseded_entirely'):
         actual=source.get('active_text',source['text'])
         selected.update(disposition='output',reason='实际原件的连续报表字段/公式说明，所属输出段落：'+source['report_field_list']['where'],
+            clauses=[{'quote':actual,'meaning':actual,'kind':'output','level':'report','operation':'report'}])
+    if source.get('report_declaration') and not source.get('authority') and not source.get('superseded_entirely'):
+        actual=source['report_declaration']
+        selected.update(disposition='output',reason='原文明确声明金额基本币种和税务展示口径；保留原文，不推断原始数据缩放、汇率或额外税费计算',
             clauses=[{'quote':actual,'meaning':actual,'kind':'output','level':'report','operation':'report'}])
     normalize_compound_source_clauses(source,selected)
     disposition=selected['disposition'];clauses=selected['clauses']
@@ -1138,6 +1445,8 @@ def _validate_unit(uid,source,selected):
         if disposition=='output' and phase!='export':raise ProgramError(f'{uid} 输出材料不应当成为计算参数',owner='scope_mapping',kind='coverage')
         rid=f'{uid}:{i}'
         obligations[rid]={**c,'id':rid,'unit':uid,'source':{'file':source['file'],'where':source['where']},'formula':formula}
+        if not formula and source.get('primary_grain')=='direct_recipient_primary' and explicit_parameter_authority(c['quote']):
+            obligations[rid]['parameter_provenance']=True
         bound=[(j,a) for j,a in enumerate(assertions) if a['source'] in normalized(c['quote'])]
         if bound:
             if phase not in PHASES[:2]:raise ProgramError(f'{uid} 原文物理绑定不能放到计算或报告层，请登记实际表头、数据范围及单位',owner='scope_mapping',kind='coverage')
@@ -1172,7 +1481,13 @@ def _signature(expr):
         return (op,*args)
     if isinstance(expr,dict) and len(expr)==1:
         k,v=next(iter(expr.items()))
-        if k in ('ref','param','key'):return (k,v)
+        if k in ('ref','param','key','field','period'):return (k,v)
+        if k in ('tier','query'):
+            # A typed actual row expression can contain a table lookup or a
+            # nested bounded query. Match its complete structure, not a
+            # rounded output or a guessed scalar equivalence.
+            from bonus_agent.recovery import fingerprint
+            return (k,fingerprint(v))
     if isinstance(expr,(str,bool)) or expr is None:return ('literal',expr)
     raise ProgramError(f'明示公式须对应计算表达式，不可用原文引用替代运算：{expr!r}',kind='coverage')
 
@@ -1234,10 +1549,12 @@ def parse_literal_formula(formula,symbols,*,require_all=True,used_symbols=None):
     tokens=[];i=0;used=set()
     keys=sorted(mapped,key=len,reverse=True)
     while i<len(text):
-        symbol=next((k for k in keys if text.startswith(k,i)),None)
-        if symbol is not None:tokens.append(('value',mapped[symbol]));used.add(symbol);i+=len(symbol);continue
+        # Function tokens are lexical units. A genuine variable such as R
+        # must not consume the first letter of the actual ROUND(...) call.
         fn=re.match(r'(ROUND|MIN|MAX|ABS|IF)\(',text[i:],re.I)
         if fn:tokens.append(('fn',fn[1].lower()));i+=len(fn[1]);continue
+        symbol=next((k for k in keys if text.startswith(k,i)),None)
+        if symbol is not None:tokens.append(('value',mapped[symbol]));used.add(symbol);i+=len(symbol);continue
         num=re.match(r'(?:\d+(?:\.\d+)?|\.\d+)(?:%|万元|亿元|万|亿|元)?',text[i:])
         if num:tokens.append(('value',{'num':str(to_decimal(num[0].removesuffix('元')))}));i+=len(num[0]);continue
         op=next((x for x in ('>=','<=','==','!=','<>','+','-','*','/','>','<','=','(',')',',') if text.startswith(x,i)),None)
@@ -1270,6 +1587,55 @@ def parse_literal_formula(formula,symbols,*,require_all=True,used_symbols=None):
     expr=parse()
     if cursor!=len(tokens):raise ProgramError('原文算式没有完整解析',kind='coverage')
     return expr
+
+
+def explicit_zero_denominator_definition(clause):
+    """Recognize only an original, explicit zero-denominator-to-zero rule."""
+    literal=normalized(clause.get('formula') or '')
+    symbol=r'(?:[A-Za-z][A-Za-z0-9_]*|[\u3400-\u9fff]{1,40})'
+    division=re.fullmatch(r'(?P<num>'+symbol+r')/(?P<den>'+symbol+r')',literal)
+    if not division:return None
+    raw=normalized(clause.get('quote',''))
+    zero=re.search(r'(?<![A-Za-z0-9_])'+re.escape(division['den'])+r'(?:=|为|等于)0时(?P<target>'+symbol+r')(?:=|取|为)0(?:[。;,]|$)',raw)
+    if not zero or not re.search(re.escape(zero['target'])+r'='+re.escape(literal)+r'(?:[。;,]|$)',raw):return None
+    return division['den']
+
+
+def annotate_named_formula_dependencies(obligations):
+    """A separately defined symbolic intermediate is a real output, not a
+    subexpression of a later capped/rounded amount.
+
+    Only literal equality definitions in actual quotes qualify. Repeated
+    extraction of the very same source definition can share one target;
+    different definitions of a symbol are not silently unified.
+    """
+    definitions={}
+    for rid,r in obligations.items():
+        literal=normalized(r.get('formula') or '')
+        if not literal:continue
+        quote=normalized(r['quote']);match=re.search(r'(?<![A-Za-z0-9_])([A-Z][A-Za-z0-9_]{0,15})='+re.escape(literal)+r'(?=[。;,|]|$)',quote)
+        if match:definitions.setdefault(match[1],[]).append(rid)
+    for symbol,rids in definitions.items():
+        source_shapes={re.sub(r'^\|?\d+\|','',normalized(obligations[rid]['quote'])).rstrip('|') for rid in rids}
+        if len(rids)>1 and len(source_shapes)!=1:continue
+        consumers=[rid for rid,r in obligations.items() if rid not in rids and r.get('formula') and re.search(r'(?<![A-Za-z0-9_])'+re.escape(symbol)+r'(?![A-Za-z0-9_])',normalized(r['formula']))]
+        if not consumers:continue
+        for rid in consumers:
+            obligations[rid].setdefault('defined_formula_symbols',{})[symbol]=rids[0]
+        same_units={obligations[rid].get('unit') for rid in rids}
+        condition=any(r.get('unit') in same_units and re.search(r'(?:时|否则|情况下)[,，:]?[^。;,|]{0,30}'+re.escape(symbol)+r'(?:=|取|为)',normalized(r['quote'])) for r in obligations.values())
+        for rid in rids:obligations[rid]['named_intermediate']={'symbol':symbol,'definitions':rids,'consumers':consumers,'source_condition':bool(condition)}
+
+
+def explicit_eligibility_zero_definition(clause):
+    """The literal formula applies to eligible objects; the source explicitly
+    requires zero for ineligible objects. Do not rely on upstream coincidence.
+    """
+    literal=normalized(clause.get('formula') or '');quote=normalized(clause.get('quote',''))
+    if not literal:return False
+    qualified=re.search(r'有(?:计奖|发放|计发)?资格(?:者|人员|时)[^。;|]{0,35}='+re.escape(literal),quote)
+    if not qualified:return False
+    return bool(re.search(r'无(?:计奖|发放|计发)?资格(?:者|人员|时)[^。;|]{0,35}(?:=|直接为|为|取)0(?:\.0+)?(?:[。;,|]|$)',quote[qualified.end():]))
 
 
 def conditional_literal_definition(clause):
@@ -1431,6 +1797,10 @@ def coverage(obligations,components,*,phases,formula_bindings=None,metrics=None,
                 # or a redundant synthetic check. Calculations/roster/report
                 # still have separate responsibility and are not transferable.
                 responsible=obligations[rid]['phase']
+                if obligations[rid].get('parameter_provenance') and (not path or path[0] not in ('parameters','schedules')):
+                    # Checking an unrelated raw status/amount is not proof
+                    # of the actual policy parameter's source.
+                    continue
                 source_binding=phase in PHASES[:2] and responsible in PHASES[:2] and path and path[0]=='datasets'
                 if responsible==phase or source_binding:links[rid].append({'phase':phase,'path':list(path)})
     missing=wanted-set(links)
@@ -1466,26 +1836,140 @@ def coverage(obligations,components,*,phases,formula_bindings=None,metrics=None,
                     # engine, not a promise to execute a new formula.
                     actual={'op':'mul','args':[{'ref':'@alloc'},{'ref':'@role_rate'},{'ref':'@share'}]};symbol_metrics=metrics;symbol_keys=keys
                 else:raise ProgramError(f'原文公式目标 {target!r} 不存在')
+                full_actual=actual;named=clause.get('named_intermediate')
+                if named:
+                    targets={formula_bindings[x]['target'] for x in named['definitions'] if x in formula_bindings}
+                    if len(targets)>1:raise ProgramError(f'原文中同一实际中间量「{named["symbol"]}」被编成多个不同输出，必须共用一个独立指标')
                 path=b.get('path',[])
                 if not isinstance(path,list) or any(not isinstance(part,(str,int)) or isinstance(part,bool) for part in path):
                     raise ProgramError('公式子树路径必须由实际字段名和数组索引组成，不能包含表达式')
                 conditional=conditional_literal_definition(clause)
+                row_value_scope=False
+                zero_denominator=None if conditional else explicit_zero_denominator_definition(clause)
+                eligibility_zero=not conditional and not zero_denominator and explicit_eligibility_zero_definition(clause)
                 if conditional:
                     if path not in ([],['args',1]):raise ProgramError('条件公式必须对应整个原文条件及两个分支')
                     symbols=conditional_binding_symbols(conditional,b,actual)
-                else:
-                    for part in path:actual=actual[part]
+                elif zero_denominator or eligibility_zero:
+                    # The original source explicitly specifies the whole
+                    # conditional. Verifying a division hidden in one branch
+                    # alone would not prove the required zero result.
                     symbols=b['symbols']
+                else:
+                    # Fix a locator, not a formula. For a normal named
+                    # literal expression, an exact structural match at the
+                    # root or a real source-authorized conditional branch
+                    # can prove the intended actual subpath. Never search
+                    # arbitrary arithmetic/check subtrees or match amounts.
+                    if isinstance(b.get('symbols'),dict) and all(isinstance(v,dict) and len(v)==1 and next(iter(v)) in ('ref','param','key') for v in b['symbols'].values()):
+                        expected_path_expr=parse_literal_formula(literal,b['symbols']);whole=actual
+                        def verified_path(node,parts=()):
+                            try:
+                                if _same_literal_tree(node,expected_path_expr,parameters):yield list(parts)
+                            except ProgramError:pass
+                            if isinstance(node,dict) and node.get('op')=='if' and isinstance(node.get('args'),list) and len(node['args'])==3 and known_conditional:
+                                yield from verified_path(node['args'][1],(*parts,'args',1))
+                                yield from verified_path(node['args'][2],(*parts,'args',2))
+                        known_conditional=(named['source_condition'] if named else any(r.get('unit')==clause.get('unit') and r.get('unit') and re.search(r'若|如果|否则|为0时|=0时|等于0时|满足.{0,16}时',r['quote']) for r in obligations.values()))
+                        located=None
+                        try:
+                            located=whole
+                            for part in path:located=located[part]
+                            if not _same_literal_tree(located,expected_path_expr,parameters):located=None
+                        except (ProgramError,KeyError,TypeError,IndexError):located=None
+                        if located is None:
+                            matches=list(verified_path(whole))
+                            if len(matches)==1:path=matches[0];b['path']=path
+                    for index,part in enumerate(path):
+                        if (part=='query' and isinstance(actual,dict) and set(actual)=={'query'} and index+1<len(path) and path[index+1]=='value'):
+                            row_value_scope=True
+                        actual=actual[part]
+                    symbols=b['symbols']
+                    if named and path and not row_value_scope:
+                        # An original named intermediate is consumed later as
+                        # the *whole* value. Finding its multiplication buried
+                        # inside ROUND/MIN/MAX is not proof of the named value.
+                        # The only scalar exception is an actual source-backed
+                        # conditional on that same output, with a pure branch
+                        # path (not arbitrary arithmetic inside that branch).
+                        node=full_actual;rest=list(path);allowed=bool(named['source_condition'])
+                        while allowed and rest:
+                            if len(rest)<2 or rest[0]!='args' or rest[1] not in (1,2) or not isinstance(node,dict) or node.get('op')!='if' or len(node.get('args',[]))!=3:allowed=False;break
+                            node=node['args'][rest[1]];rest=rest[2:]
+                        if not allowed:raise ProgramError(f'原文将「{named["symbol"]}」定义为后续单独引用的完整中间值。当前只在较大金额的子表达式中出现，已提前增加了计算、扣减、封顶或舍入；必须独立输出原文完整公式，后续公式再引用该值')
+                # The primary calculation engine has already validated the
+                # actual query and its row fields. For a literal formula
+                # executed *inside* that query's value, the factors can be
+                # actual record-local subtrees rather than nonexistent
+                # employee-level metrics. A relative proper path is proof
+                # of the very expression that executes, not arbitrary code.
+                row_symbols={};parser_symbols={};resolved_symbols={}
                 for sym,expr in symbols.items():
                     if not isinstance(expr,dict) or len(expr)!=1:raise ProgramError(f'{sym} 未绑定单一指标')
                     k,v=next(iter(expr.items()))
+                    if k=='path':
+                        if conditional or not row_value_scope or not isinstance(v,list) or not v or any(type(part) not in (str,int) for part in v):
+                            raise ProgramError(f'{sym} 行级公式因子必须绑定真实聚合query.value内的非空相对子树路径')
+                        leaf=actual
+                        try:
+                            for part in v:leaf=leaf[part]
+                        except (KeyError,IndexError,TypeError):
+                            # Models sometimes repeat the already-declared
+                            # absolute target prefix. Accept only the exact
+                            # same existing path, never search by value.
+                            if len(v)<=len(path) or v[:len(path)]!=path:raise
+                            relative=v[len(path):];leaf=actual
+                            for part in relative:leaf=leaf[part]
+                            expr['path']=relative
+                        if not isinstance(leaf,dict) or set(leaf)=={'num'}:raise ProgramError(f'{sym} 行级公式因子不能绑定任意字面常量，实际制度参数须引用已读取来源')
+                        _signature(leaf)
+                        placeholder=f'@row_formula_symbol_{len(row_symbols)}'
+                        while placeholder in symbol_metrics:
+                            placeholder+='_'
+                        row_symbols[placeholder]=leaf;parser_symbols[sym]={'ref':placeholder};resolved_symbols[sym]=leaf
+                        continue
                     permitted={'ref':set(symbol_metrics)|({'@alloc','@role_rate','@share'} if target=='settlement_contribution' else set()),'param':set(parameters),'key':set(symbol_keys)}
                     if k not in permitted or not isinstance(v,str) or v not in permitted[k]:raise ProgramError(f'{sym} 引用了不存在的 {k} {v}')
+                    parser_symbols[sym]=expr;resolved_symbols[sym]=expr
+                if row_symbols and len({_signature(x) for x in resolved_symbols.values()})!=len(resolved_symbols):
+                    raise ProgramError('原文不同记录公式符号不能绑定同一实际因子')
                 for sym,definition in clause.get('defined_formula_symbols',{}).items():
                     binding=formula_bindings.get(definition);bound={normalized(k):v for k,v in b['symbols'].items()}.get(sym)
                     if binding is None or bound!={'ref':binding.get('target')}:
                         raise ProgramError(f'原文已将「{sym}」定义为一个完整金额指标，必须引用 {definition} 的定义目标，不可拆成其他加减项')
-                expected=compile_conditional_literal(conditional,symbols) if conditional else parse_literal_formula(literal,symbols)
+                expected=compile_conditional_literal(conditional,symbols) if conditional else parse_literal_formula(literal,parser_symbols)
+                if row_symbols:
+                    def substitute(value):
+                        if isinstance(value,dict):
+                            if set(value)=={'ref'} and value['ref'] in row_symbols:return row_symbols[value['ref']]
+                            return {k:substitute(v) for k,v in value.items()}
+                        if isinstance(value,list):return [substitute(x) for x in value]
+                        return value
+                    expected=substitute(expected)
+                if zero_denominator:
+                    den=next((v for k,v in symbols.items() if normalized(k)==zero_denominator),None)
+                    if den is None or not isinstance(expected,dict) or expected.get('op')!='div':raise ProgramError('原文明示零分母分支必须绑定实际分母指标')
+                    zero={'num':'0'};variants=[]
+                    for args in ([den,zero],[zero,den]):
+                        variants.append({'op':'if','args':[{'op':'eq','args':args},zero,expected]})
+                        variants.append({'op':'if','args':[{'op':'ne','args':args},expected,zero]})
+                    matched=next((tree for tree in variants if _same_literal_tree(actual,tree,parameters)),None)
+                    if matched is None:raise ProgramError(f'原文明示 {zero_denominator} 为0时结果为0；实际公式必须完整实现该判断及非零时原文商值，不能只绑定除法子树')
+                    expected=matched;b['path']=[]
+                if eligibility_zero:
+                    # A zero result for an ineligible object must be the
+                    # actual branch of this formula, not a coincidental zero
+                    # from an earlier factor (or an already capped amount).
+                    args=full_actual.get('args',[]) if isinstance(full_actual,dict) and full_actual.get('op')=='if' else []
+                    pred=args[0] if len(args)==3 else None;reverse=False
+                    if isinstance(pred,dict) and pred.get('op')=='not' and isinstance(pred.get('args'),list) and len(pred['args'])==1:
+                        pred=pred['args'][0];reverse=True
+                    mid=pred.get('ref') if isinstance(pred,dict) and set(pred)=={'ref'} else None
+                    eligibility=symbol_metrics.get(mid,{})
+                    if eligibility.get('type')!='bool' or not any('资格' in obligations.get(r,{}).get('quote','') for r in eligibility.get('rules',[])):
+                        raise ProgramError('原文明示有资格者使用算式、无资格者为0；必须在该实际金额公式中引用已核验的真实资格判断，不能依赖前序碰巧为0')
+                    branch={'num':'0'};expected={'op':'if','args':[args[0],branch,expected] if reverse else [args[0],expected,branch]}
+                    actual=full_actual;b['path']=[]
                 if not _same_literal_tree(actual,expected,parameters):raise ProgramError(f'原文完整算式与实际计算树不同：原文 {literal!r} -> {expected!r}，执行 {actual!r}')
             except (ProgramError,KeyError,TypeError,IndexError,ValueError) as exc:
                 raise ProgramError(f'{rid} 公式覆盖失败：{exc}',owner=clause['phase'],kind='coverage',rules=[rid]) from exc

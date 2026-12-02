@@ -125,6 +125,30 @@ def wait(app, cid):
     return app.state.runner.jobs[cid]
 
 
+def test_historical_experience_can_be_searched_and_withdrawn_without_rewriting_financial_history(env):
+    from bonus_agent.adaptive_memory import AdaptiveMemory,source_unit_key
+    from bonus_agent.recovery import fingerprint
+    app,store,_,client,_=env;sid='fictional_history_ui_test';scenario=store.root/'scenarios'/sid;scenario.mkdir(parents=True)
+    (scenario/'scenario.yaml').write_text(yaml.safe_dump({'id':sid,'name':'虚构历史核验','execution':'sales_commission_v2'}),encoding='utf8')
+    app.state.registry.home=store.root/'scenarios'
+    path=scenario/'adaptive_memory.json';unit={'file':'test-policy.docx','where':'第6段','text':'按真实记录计算。'};files={unit['file']:'a'*64};key=source_unit_key(unit,files)
+    proposal={'disposition':'operative','clauses':[{'quote':unit['text'],'meaning':'真实口径'}]}
+    record={'status':'case_validated','source_sha':files[unit['file']],'proposal':proposal,'proposal_digest':fingerprint(proposal),'review_receipt':'fixture','profile':'fixture','period':'2027-01','at':1,'source_location':{'file':unit['file'],'where':unit['where']}}
+    damaged={'status':'case_validated','proposal':None,'source_location':None,'at':'bad historical value'}
+    path.write_text(json.dumps({'version':1,'scenario':sid,'sources':{key:record,'broken-entry':damaged},'repairs':{}},ensure_ascii=False),encoding='utf8')
+    url=f'/scenarios/{sid}';page=as_(client,'bob').get(url)
+    assert page.status_code==200 and '本批不会采用：历史原文解释格式不完整' in page.text
+    page=client.get(url,params={'memory_search':'test-policy.docx'})
+    assert page.status_code==200 and unit['where'] in page.text and key in page.text
+    route=url+'/adaptive-memory/withdraw';payload={'entry':'sources:'+key,'reason':'此前规则理解错误'}
+    assert post(client,store,route,payload,user='alice').status_code==403
+    assert post(client,store,route,payload,user='bob').status_code==303
+    mem=AdaptiveMemory(path,sid);assert mem.source_candidates({'R':unit},files)[0]=={}
+    assert mem.data['sources'][key]['proposal']==proposal and mem.data['sources'][key]['withdrawn']['by']=='李经理'
+    page=as_(client,'bob').get(url,params={'memory_search':'test-policy.docx'})
+    assert '此前规则理解错误' in page.text and '已停用' in page.text
+
+
 def test_question_display_uses_the_latest_batch_effect(env):
     from bonus_agent.case import save_case
 

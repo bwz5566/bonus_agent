@@ -98,6 +98,79 @@ def query_catalog(program):
     return entries
 
 
+def financial_query_metrics(program):
+    """Actual funding dependencies, not validation-only row counters."""
+    f=program.funding;todo=[f[k] for k in ('total','payable','alloc')]+list(f['destinations']);seen=set()
+    while todo:
+        mid=todo.pop()
+        if mid in seen:continue
+        seen.add(mid);todo.extend(program.deps.get(mid,()))
+    return seen
+
+
+def _frozen_members(entry,program,mode):
+    """Compare the already executed physical membership; zero is still used.
+
+    This is a cheap source-trace comparison. _view independently replays
+    every underlying query and its record contribution in both paths later.
+    """
+    basis=program._basis;used=set()
+    for obj,data in basis['projects'].items():
+        event=_event(data['traces'][entry['metric']],entry['query'],basis.get('trace_pool',{}))
+        if event:
+            used.update((obj,item['source']) for item in event['items'] if mode!='one_value' or item['value']==1)
+    return used
+
+
+def _query_membership_mode(entry):
+    q=entry['query']
+    return 'one_value' if q['aggregate']=='sum' and _explicit_binary_indicator(q.get('value')) else 'selected'
+
+
+def _boolean_metric(program,mid):
+    declared=program.metrics[mid].get('type')
+    if declared:return declared=='bool'
+    values=[p['metrics'][mid] for p in program._basis['projects'].values()]
+    return bool(values) and all(type(v) is bool for v in values)
+
+
+def normalize_financial_record_anchor(view,program,entries):
+    """Reject an unrelated audit counter as the actual inclusion flag.
+
+    An invalid-status count is a real query, but not proof that its selected
+    rows earned a bonus. Correct it only when the actual financial DAG and
+    frozen record membership prove a common inclusion set at the same
+    record-to-object grain. No amount, sign, or expected answer is consulted.
+    Distinct genuine record scopes are not arbitrarily unified.
+    """
+    if not getattr(program,'_basis',None):return None
+    chosen=entries[view['anchor']['query']];financial=financial_query_metrics(program)
+    def owner(entry):return fingerprint({'dataset':entry['dataset'],'match':_owner_query(entry['query'])['match']})
+    candidates=[e for e in entries.values() if e['dataset']==view['dataset'] and e['metric'] in financial and owner(e)==owner(chosen)
+                and not _boolean_metric(program,e['metric'])]
+    if not candidates:return None  # existing exact owner/record checks still apply
+    membership={e['id']:_frozen_members(e,program,_query_membership_mode(e)) for e in candidates}
+    required=set().union(*membership.values());actual=_frozen_members(chosen,program,view['anchor']['mode'])
+    if actual==required:return None
+    # A single actual query must represent the full used membership. If the
+    # financial calculations genuinely use distinct incomparable scopes, a
+    # new display formula or an arbitrary choice would be misleading.
+    covering=[e for e in candidates if membership[e['id']]==required]
+    details={'dataset':view['dataset'],'selected_query':chosen['id'],'selected_metric':chosen['label'],'selected_rows':len(actual),'actual_used_rows':len(required),
+             'financial_queries':[{'id':e['id'],'metric':e['label'],'actual_rows':len(membership[e['id']])} for e in candidates]}
+    if not covering:raise _failure('真实计奖指标使用了不同记录集合，当前一个计入标记不能代表所有实际计算；需按真实原文明确记录视图的范围','record_detail_anchor_scope',**details)
+    validation_only=chosen['metric'] not in financial and _boolean_metric(program,chosen['metric'])
+    if not validation_only:
+        raise _failure('明细计入查询与真实计奖使用的记录集合不同；不能把部分记录或其他核对查询当成实际计入标记','record_detail_anchor_scope',**details)
+    # Prefer an actual record count over a monetary contribution. Equivalent
+    # membership has been proven from the actual frozen rows, not values.
+    def rank(e):
+        q=e['query'];preferred=q['aggregate'] in ('count','count_distinct') or _query_membership_mode(e)=='one_value'
+        return (not preferred,e['id'])
+    selected=sorted(covering,key=rank)[0];view['anchor']={'query':selected['id'],'mode':_query_membership_mode(selected)}
+    return {**details,'corrected_query':selected['id'],'corrected_metric':selected['label'],'proof':'实际资金依赖图与所有真实已使用记录的物理集合一致；原查询仅用于数据合法性/校验'}
+
+
 def _subject(text):
     s=re.sub(r'\s+','',str(text or ''))
     s=re.sub(r'(?:明细|记录|清单|台账|数据|档案|表|汇总|计算)+$','',s)
@@ -105,10 +178,10 @@ def _subject(text):
 
 
 def record_profiles(program,rules):
-    entries=query_catalog(program);profiles={};required=defaultdict(list)
+    entries=query_catalog(program);profiles={};required=defaultdict(list);financial=financial_query_metrics(program)
     for name,ds in program.inputs.datasets.items():
         diag=program.inputs.diagnostics.get(name,{})
-        sources=diag.get('sources',[]);actual=[v for v in entries.values() if v['dataset']==name]
+        sources=diag.get('sources',[]);actual=[{**v,'funding_dependency':v['metric'] in financial} for v in entries.values() if v['dataset']==name]
         # Use actual physical sheet subjects only for mandatory source matches.
         # A model's invented dataset label cannot discharge an output rule.
         subjects={_subject(s.get('name')) for s in sources};subjects.discard('')
@@ -172,6 +245,7 @@ def validate_view_specs(specs,program,rules):
         if a['mode']=='one_value' and entry['query']['aggregate']!='sum':raise _failure('0/1计入模式必须引用实际0/1求和查询',dataset=ds,query=a['query'])
         if a['mode']=='selected' and entry['query']['aggregate']=='sum' and _explicit_binary_indicator(entry['query'].get('value')):
             raise _failure('此实际查询是条件成立记1、不成立记0的计数，必须选择one_value；不能把返回0的行标成已计入',dataset=ds,query=a['query'])
+        normalize_financial_record_anchor(view,program,entries)
         if not isinstance(view['columns'],list):raise _failure('记录指标列需为列表')
         labels=set()
         for col in view['columns']:

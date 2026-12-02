@@ -156,6 +156,24 @@ class Contracts:
         return json.dumps(reply,ensure_ascii=False)
 
 
+def test_adaptive_model_step_allowance_preserves_receipts_and_does_not_retry_budget(tmp_path):
+    from bonus_agent.failure import retryable
+    paths=_write_sources(tmp_path/'materials');out=tmp_path/'case';c=Contracts();c.bad_gross=False
+    primary=FakeLLM(c.primary,name='fixture-flash');primary.checker_llm=FakeLLM(c.reviewer,name='fixture-pro')
+    scenario=SimpleNamespace(execution=ADAPTIVE_MODE,files=[],rule_store=None)
+    first=run_agent(primary,paths,out,scenario=scenario,period='2027-01',max_steps=2)
+    assert first.status=='FAILED' and first.error.startswith('达到最大步数 2'),first.error
+    assert retryable(first.error) and '三次局部候选校验' not in first.error
+    case=cs.load_case(out);state=rv.state_of(case);usage=case['rounds'][-1]['usage']
+    assert usage['model_request_progress']=={'used':2,'limit':2}
+    assert usage['steps']>usage['model_request_progress']['used']
+    assert first.failure_context['failure_code']=='step_budget'
+    receipt=state['receipts']['adaptive/source_inventory'];assert receipt['status']=='PASS'
+    second=run_agent(primary,paths,out,scenario=scenario,period='2027-01',max_steps=250)
+    assert second.status=='AWAITING_TOTAL_CONFIRMATION',second.error
+    assert rv.state_of(cs.load_case(out))['receipts']['adaptive/source_inventory']==receipt
+
+
 def test_adaptive_formal_entry_full_cold_run_with_local_repair(tmp_path):
     paths=_write_sources(tmp_path/'materials');out=tmp_path/'case';c=Contracts()
     primary=FakeLLM(c.primary,name='fixture-flash');checker=FakeLLM(c.reviewer,name='fixture-pro');primary.checker_llm=checker

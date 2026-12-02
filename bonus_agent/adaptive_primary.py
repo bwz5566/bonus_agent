@@ -68,13 +68,35 @@ def direct_phase(clause,source,phase,level,operation,formula):
     if direct_handoff(quote) and not formula:return 'roster','person','assignment'
     if not formula and _independent(quote):return 'scope_mapping','source','population'
     if not formula and _no_pool(quote):return 'hold_policy','primary','funding'
+    # In a proven direct-recipient population, eligibility, row-level
+    # factors and their aggregations are prerequisites of one primary
+    # calculation graph. A fixed "project then coefficient" split creates
+    # impossible forward references (e.g. eligibility after valid-count).
+    # Keep physical bindings separate and the actual final payable formula
+    # at funding, but compile all intermediate calculations in dependency
+    # order within the same primary graph.
+    child_record=bool(re.search(r'工单|订单|交易|质检|明细|记录|事件|任务|单据',quote)
+                      and re.search(r'计入|不计|不累计|计件|(?:参与|纳入|排除)计奖|有效.{0,12}筛选|按.{0,18}日期归期|复核.{0,12}参与',quote)
+                      and not re.search(r'表头|主键|外键|唯一键|字段名|物理列',quote))
+    if not formula and child_record and (level=='source' or phase in ('scope_mapping','reference_mapping')) and operation in ('population','binding','validation'):
+        return 'project_policy','primary','validation'
+    if formula and _final_money(quote.split('=',1)[0].split('＝',1)[0]):return 'hold_policy','primary','funding'
+    # Terminal-only cap/zero/rounding and whole-result reconciliation need the
+    # actual final payout. They must not be compiled into a preceding named
+    # intermediate or force that intermediate to equal the rounded payout.
+    text=re.sub(r'\s+','',quote)
+    terminal_policy=not formula and level in ('primary','person') and (
+        re.search(r'上限.{0,12}作用于.{0,35}最终(?:金额|应发|实发|奖金|提成)',text)
+        or re.search(r'归零.{0,12}封顶.{0,30}(?:最后|再).{0,16}(?:保留|舍入|四舍五入)',text)
+        or re.search(r'只在.{0,42}最终(?:应发|实发|金额|奖金).{0,20}(?:保留|舍入).{0,35}其余',text)
+        or operation=='validation' and re.search(r'逐人核对.{0,22}最终(?:金额|应发|实发)|仅凭.{0,16}(?:整批|整体|总额|合计).{0,20}(?:判定|通过)',text))
+    if terminal_policy:return 'hold_policy','primary','validation' if operation=='validation' else 'funding'
     if phase=='roster' or level=='person':
         if operation=='population':return 'scope_mapping','source','population'
         if operation=='binding':return 'reference_mapping','source','binding'
-        if operation=='funding' or _final_money(quote):return 'hold_policy','primary','funding'
-        if operation in ('parameter','adjustment'):
-            return 'coefficient_policy','primary','adjustment' if operation=='adjustment' else 'parameter'
-        return 'project_policy','primary','calculation' if operation=='assignment' else operation
+        return 'project_policy','primary','calculation' if operation in ('assignment','funding') else operation
+    if phase in ('project_policy','coefficient_policy','hold_policy') and level=='primary':
+        return 'project_policy','primary','calculation' if operation in ('assignment','funding') else operation
     return phase,level,operation
 
 

@@ -48,3 +48,22 @@ def test_memory_is_retrieved_for_exact_rule_sources_and_switch_really_disables_i
     assert third.status=='AWAITING_TOTAL_CONFIRMATION',third.error
     s3=rv.state_of(cs.load_case(out3));assert not s3['adaptive_memory']['enabled'] and not any(e['node'].endswith('/当前原件经验候选') for e in s3['events'])
     assert D(s3['basis_view']['pool'])==D(s2['basis_view']['pool'])
+
+
+def test_user_can_withdraw_incorrect_advisory_memory_without_erasing_or_resurrecting_it(tmp_path,monkeypatch):
+    from bonus_agent.adaptive_memory import AdaptiveMemory,source_unit_key
+    from bonus_agent.recovery import fingerprint
+    monkeypatch.setattr(rv,'approval_matches',lambda state:True)  # synthetic acceptance fixture only
+    unit={'file':'fictional_policy.docx','where':'2','text':'本批按实际有效记录核算。'};files={'fictional_policy.docx':'a'*64}
+    proposal={'disposition':'operative','reason':'实际口径','clauses':[{'quote':unit['text'],'meaning':'按有效记录核算','kind':'policy'}]}
+    receipt={'status':'PASS','reviewer':'fixture-pro','output':fingerprint(proposal)}
+    state={'status':'OK','files':files,'profile':'synthetic','period':'2027-05','receipts':{'basis_review':{'status':'PASS'},'settlement_review':{'status':'PASS'}},
+           'adaptive_rule_unit_proofs':{'R1':{'digest':fingerprint(unit),'proposal':proposal,'receipt':receipt}},'repair_tickets':{}}
+    path=tmp_path/'memory'/'adaptive_memory.json';mem=AdaptiveMemory(path,'fictional')
+    assert mem.remember_case(state,{'R1':unit})['sources']==1
+    key=source_unit_key(unit,files);assert mem.source_candidates({'R1':unit},files)[0]['R1']==proposal
+    assert mem.withdraw([('sources',key)],'旧经验理解不准确','测试用户')==1
+    reloaded=AdaptiveMemory(path,'fictional');assert reloaded.source_candidates({'R1':unit},files)[0]=={}
+    assert reloaded.data['sources'][key]['proposal']==proposal and reloaded.data['sources'][key]['withdrawn']['by']=='测试用户'
+    assert reloaded.remember_case(state,{'R1':unit})['sources']==0
+    assert AdaptiveMemory(path,'fictional').data['sources'][key]['status']=='withdrawn'

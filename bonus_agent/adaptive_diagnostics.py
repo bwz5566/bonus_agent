@@ -29,7 +29,13 @@ def failure_code(diagnostic):
     d=diagnostic.get('details') or {};text=str(diagnostic.get('identified',''));kind=diagnostic.get('kind','')
     if d.get('review_protocol'):return 'review_protocol'
     if isinstance(d.get('failure_code'),str) and d['failure_code']:return d['failure_code']
-    if d.get('preflight_residual_funding') or d.get('ownership_candidates') and d.get('local_attempts_exhausted'):return 'rule_ownership'
+    if d.get('uncompiled_plan_dependencies'):return 'planned_dependency'
+    if d.get('record_scope_replan'):return 'record_scope'
+    if d.get('operator') and 'received_arguments' in d:return 'operator_arity'
+    if '完整中间值' in text or '同一实际中间量' in text:return 'named_intermediate_formula'
+    if '有资格者使用算式、无资格者为0' in text:return 'eligibility_zero_branch'
+    if d.get('unknown_refs') and d.get('group_id'):return 'plan_unresolved_ref'
+    if 'Excel' in text and '回读不一致' in text:return 'report_readback'
     if '没有可用匹配行' in text or '没有可计算的明细行' in text:return 'lookup_empty'
     if '关联键含空值' in text:return 'lookup_key_null'
     if '匹配到空值' in text:return 'lookup_value_null'
@@ -43,11 +49,12 @@ def failure_code(diagnostic):
     if kind=='check':return 'check_failed'
     if kind=='balance' or '资金去向不闭合' in text:return 'funding_balance'
     if '实际计算树不同' in text or '未绑定符号' in text:return 'formula_mismatch'
-    if '参数必须指向' in text or '参数' in text and re.search(r'不在精确引用|实际出处|缺少来源|来源.*不存在',text):return 'parameter_source'
+    if '参数必须指向' in text or '参数' in text and re.search(r'不在精确引用|实际出处|缺少来源|缺少实际原文ID|来源.*不存在',text):return 'parameter_source'
     if re.search(r'field 引用不存在|不属于当前作用域|字段.*不在行级作用域|聚合表达式.*缺字段.*match',text):return 'field_scope'
     if '使用未支持的运算' in text or '未支持的聚合' in text or kind=='unsupported':return 'unsupported_operator'
     if '有效规则尚未进入任何执行组件' in text:return 'rule_coverage'
     if '指标组' in text and re.search(r'引用|缺少|遗漏|漏掉|重复|本阶段|声明',text):return 'rule_ownership'
+    if d.get('preflight_residual_funding') or d.get('ownership_candidates') and d.get('local_attempts_exhausted'):return 'rule_ownership'
     if kind=='material':return 'material_unreadable'
     if kind=='arithmetic':return 'arithmetic'
     if kind=='binding':return 'binding'
@@ -68,7 +75,7 @@ def describe_adaptive_failure(diagnostic):
     category='program' if kind in ('contract','coverage','binding','unsupported','check','balance','arithmetic') else 'data'
     title='核算未通过检查。还需要核对实际规则与程序执行方式，不能直接认定材料有错。'
     cause='当前步骤产生了不符合验收条件的结果或定义。'
-    problem=text or '该步骤尚未取得通过回执。'
+    problem=text or '该步骤尚未取得通过回执。';example=''
     steps=['先核对当前实际原文、字段及计算依赖。','只修改有实际反例的责任合同，再运行全部受影响对象的检查。']
     if code.startswith('record_detail_') or code=='outcome_explanation':
         category='program';title='材料要求逐条说明记录参与情况或人员最终金额原因，当前报表的真实计算证据没有通过检查。';cause=text
@@ -78,6 +85,12 @@ def describe_adaptive_failure(diagnostic):
         elif code=='record_detail_grain':
             problem='记录唯一键或所属主对象与真实计算范围不一致，可能把两条不同记录合并，或把一条记录的多个实际上下文误当成一个值。'
             steps=['核对实际物理源坐标、记录唯一编号与当前主对象关联条件；记录含同名或相同金额并不代表同一条。','按真实业务粒度保留每条记录；确有多层关联时保留每个实际上下文的证据，不任选一个值。']
+        elif code=='record_detail_anchor_scope':
+            problem='报表使用的“是否计入”条件与实际奖金计算使用的记录不一致。金额可能已经算对，但明细会告诉你错误的参与情况。'
+            if d.get('selected_metric') is not None:facts.append(f"报表当前按“{_show(d['selected_metric'],160)}”标记了 {d.get('selected_rows','未知')} 条参与记录；实际资金计算涉及 {d.get('actual_used_rows','未知')} 条。")
+            if d.get('financial_queries'):facts.append('实际计奖查询及记录数量：'+_show(d['financial_queries'],600)+'。')
+            example='例如，检查是否有不合法状态的记录和统计所有正常完成的记录是两个不同问题。一个合法且金额为0的工单也可能已参与计算，不能因为金额为0或没有发现异常就标成未计入。'
+            steps=['先用已核算的真实记录筛选条件核对报表中的计入标记。已有正确计入查询时直接绑定该查询，不修改金额。','如果计数、质量分和金额的参与范围确实不同，应按原文明确各视图的范围，不把一个范围当成所有记录的共同口径。']
         elif code=='outcome_explanation':
             problem='人员实际最终金额已有计算依据，但零金额或受上限约束的说明尚未与实际执行分支一致。'
             steps=['只读取本次已核算的资格、金额、上限及实际舍入分支，生成实际原因。','不得为了生成说明修改已确认金额或编造排除理由。']
@@ -212,6 +225,25 @@ def describe_adaptive_failure(diagnostic):
         if 'payable' in d:facts.append('未舍入余额 '+_show(d['payable'])+'；当前分配 '+_show(d.get('allocated'))+'；按合同应得 '+_show(d.get('expected_allocation'))+'。')
         if 'required_precisions' in d:facts.append('实际规则要求位数：'+_show(d['required_precisions'])+'；当前舍入位数：'+_show(d.get('actual_precisions'))+'。')
         steps=['先核对真正的扣减后余额及原文舍入对象、时点、位数。','仅修正负责最终金额的公式；额外扣款、调整或补发必须登记为独立真实资金去向。','重新执行受影响的所有对象，核对实际余额与舍入结果；不能用尾差掩盖错付金额。']
+    elif code in ('named_intermediate_formula','eligibility_zero_branch','plan_unresolved_ref','report_readback'):
+        category='program'
+        if code=='named_intermediate_formula':
+            title='中间金额被提前扣减、封顶或四舍五入了。材料已明确计算顺序，不需要你重新决定口径。'
+            cause='程序把后一步的金额处理放进了前一步独立指标。即使最后合计碰巧相同，中间值和核算底稿仍是错的。'
+            example='例如制度先算折算金额1,200元，再按1,000元上限确定应发：中间值必须仍是1,200元，最终应发才是1,000元。'
+            steps=['按原文把中间指标恢复为独立完整算式，后续节点再引用该原值进行扣减、封顶或舍入。','逐对象重验中间指标及最终金额；不只比较整批合计。']
+        elif code=='eligibility_zero_branch':
+            title='最终金额缺少制度明确的资格判断。';cause='程序依赖前面碰巧算出0，而没有真正执行无资格必须为0的条件。'
+            example='例如某人没有资格，即使中间金额为100元，最终也必须为0元。'
+            steps=['引用已经核验的资格判断，在实际金额公式中完整执行有资格与无资格两种情况，再逐人核对。']
+        elif code=='plan_unresolved_ref':
+            title='计算顺序尚未安排好，某些前置指标没有负责计算的节点。';cause='模型规划引用了当前尚无计算合同的名称。'
+            facts.append('涉及分组：'+str(d['group_id'])+'；尚无实际结果的指标：'+_show(d['unknown_refs'],240)+'。')
+            steps=['检查实际原文和已规划的其他节点；真实前置指标应先安排计算，已有结果直接复用，不能随意填值。']
+        else:
+            title='程序算出的值与生成的Excel回读值不一致。';cause='报表写入、单元格类型或公式缓存与刚才通过核算的实际值存在差别。'
+            example='例如文字说明为空时，Excel可能回读为空白；但数值0和缺少金额不能互相替代。'
+            steps=['核对上述实际对象、字段和文件回读值；修复报表表示或真实公式问题后重新生成并逐项回读。','未核验的报表不能作为最终结果交付，不要求财务重新确定计算口径。']
     elif code in ('rule_ownership','rule_coverage','semantic_rule_omission'):
         category='program';title='材料已有的规则还没有正确落实到计算流程，不需要你替程序编公式。'
         cause='当前任务没有覆盖全部实际条款，或把其他阶段负责的规则放到了这个阶段。'
@@ -226,6 +258,23 @@ def describe_adaptive_failure(diagnostic):
         if code=='rule_ownership' and (d.get('ownership_candidates') or d.get('preflight_residual_funding')):
             cause='已经找到具体尚未落实的原文义务；当前计算责任需要重新核对，不是缺少业务定义的证明。'
         steps=['用当前原文核对它属于材料绑定、项目指标、系数、资金、人员还是纯输出，并识别已完成的依赖。','只重新编排真实剩余义务；不得把未执行规则改成背景或靠移除条款完成检查。','责任修正后重验受影响节点，保留无关已通过回执。']
+    elif code in ('planned_dependency','record_scope','operator_arity','false_parameter_table_absence'):
+        category='program';title='系统在安排或读取计算步骤时遇到了技术问题，不需要你补写规则。'
+        if code=='planned_dependency':
+            cause='这一步需要一个稍后才会计算的指标，程序正在调整执行顺序。';problem='已找到对应的前置任务，先完成它，再计算现在这一步。'
+            example='比如资格要先知道用工系数，不能在系数还没算出来时判断资格。'
+            steps=['按实际前置指标重排任务，保留已经通过的计算。']
+        elif code=='record_scope':
+            cause='一位员工或一个项目可能对应多条明细，程序误把每条明细各自的值当成一个固定值。';problem='应当先按每条实际明细计算，再把结果汇总到所属人员或项目。'
+            example='比如同一员工有两张工单，难度系数可能分别为1和2；不能随便选一个系数代表两单。'
+            steps=['只合并真实明细公式和它的汇总任务，在实际行内计算。']
+        elif code=='operator_arity':
+            cause='计算表达式的参数个数与程序实际支持的写法不一致。';problem=f'本次运算需要{_show(d.get("minimum_arguments"))}个参数，实际用了{_show(d.get("received_arguments"))}个。'
+            example='比如“是否属于本期”只需要一个日期，核算期间程序已经知道，不必再填一次月份。' if d.get('operator')=='in_period' else '运算含义不变，只把参数按实际支持的形式填写。'
+            steps=['程序按真实运算签名修正当前表达式，重新验算受影响结果。']
+        else:
+            p=d.get('actual_parameter_table',{});cause='系统已经读到了参数表，却把尚未编译的参数误判为材料未提供。';problem=f'实际材料《{p.get("file","当前文件")}》中的「{p.get("header","参数")}」表已有{_show(p.get("rows"))}条参数，不需要再提供。'
+            steps=['撤回未答复的错误提问，从已读取的原始参数表继续。']
     elif code in ('field_scope','parameter_source','unsupported_operator','formula_mismatch','contract','binding','review_protocol'):
         category='program';title='程序生成的计算或复核写法没有通过检查，不需要你替它修改技术内容。'
         if code=='field_scope':
@@ -236,6 +285,10 @@ def describe_adaptive_failure(diagnostic):
             cause='编制的一个费率、系数或参数没有绑定到实际原始单元格或连续原文。'
             problem='该参数的出处尚未核对，不能把模型猜出的数值参与计算。'
             steps=['从本组实际规则、原生费率表及已登记参数核对真实出处。','同一参数优先复用已核验绑定；不能虚构坐标或重新转录已经绑定的制度表。']
+            if d.get('actual_source_quote'):
+                cause=f'材料原文写的是「{_show(d["actual_source_quote"],180)}」，当前程序尝试读取的值是 {_show(d.get("requested_value"))}，尚未通过数值及单位核对。'
+                problem='材料已经读到了；问题出在本次参数引用或数值识别，不能据此要求你重新上传制度。'
+                example='例如金额8.00元与8元数值相同，但8%或8万元并不是8元。程序要按完整原始数值和单位核对。'
             precision=re.search(r'所选参数 [\'\"]?([0-8])[\'\"]? 不在精确引用中',text)
             if precision and d.get('actual_source'):
                 from bonus_agent.adaptive_rules import explicit_rounding_precisions
@@ -284,7 +337,7 @@ def describe_adaptive_failure(diagnostic):
         facts.append('本次具体反例：'+_show(text,420)+'。')
     advice=('保留原材料和已经通过的节点。先由程序按上述实际反例修复；不需要重新填写已明确的规则。修复后从停点重验。' if category=='program' else
             '先按上述真实取数情况核对材料和当前规则。只有明确需要你补充材料或作出影响金额的选择时，才在待确认问题中回答。')
-    return {'failure_code':code,'category':category,'title':title,'cause':cause,'problem':problem,'facts':facts,
+    return {'failure_code':code,'category':category,'title':title,'cause':cause,'problem':problem,'facts':facts,'example':example,
             'repair':' '.join(steps),'repair_steps':steps,'advice':advice}
 
 

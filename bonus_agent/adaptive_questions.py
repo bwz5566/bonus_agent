@@ -20,6 +20,53 @@ def question_scope(files,period,rules,revision):
 def _norm(x):return re.sub(r'[^\w%]', '',unicodedata.normalize('NFKC',str(x))).casefold()
 
 
+def question_example(question):
+    """Readable illustration; never manufacture a real financial outcome."""
+    provided=question.get('examples') or question.get('example')
+    def plain(value):
+        if isinstance(value,str):return value.strip()
+        if isinstance(value,list):return '；'.join(x for v in value if (x:=plain(v)))
+        if isinstance(value,dict):return '；'.join(f'{k}：{plain(v)}' for k,v in value.items() if plain(v))
+        return str(value) if value is not None else ''
+    text=plain(provided)
+    if text:return text
+    options=[str(x) for x in question.get('options',[]) if str(x).strip()]
+    if len(options)>=2:
+        return f'以同一条需要确认的记录为例：选择「{options[0]}」就按这一种口径处理；选择「{options[1]}」会按另一种口径处理。具体受影响的金额或归属以核算验证为准，不用假定金额来代替规则。'
+    if question.get('decision_type')=='material':return '例如，缺少所需的实际表或凭证时，相关记录不能完成核对；补齐后继续核算受影响的部分，不猜填数值。'
+    return ''
+
+
+def contradicted_missing_parameter_table(catalog,question):
+    """Find physical evidence contradicting a claim that an entire table is absent.
+
+    This is not a guessed financial answer. Only an unanswered *material*
+    question naming an actual file and an exact parameter-table header can
+    be contradicted. Partial missing rows, ambiguous applicability or an
+    unknown table remain normal business questions.
+    """
+    if not catalog or not isinstance(question,dict) or question.get('decision_type')!='material' or question.get('answer'):return None
+    text=normalized(question.get('text',''))
+    if not re.search(r'(?:表格|表)(?:未随材料提供|未随附件提供|未提供|未上传|没有提供|未找到|整体缺失)',text):return None
+    details=question.get('diagnosis') or {}
+    request=normalized(' '.join(str(x or '') for x in (question.get('text'),question.get('missing'),question.get('identified'),details.get('missing'),details.get('identified'))))
+    candidates=[]
+    for tid,table in catalog.tables.items():
+        if normalized(table.file) not in request or len(table.rows)<2:continue
+        for index,head in enumerate(table.rows[0]):
+            header=normalized(head)
+            if index==0 or not header or header+'表' not in text:continue
+            values=[];keys=set();valid=True
+            for row in table.rows[1:]:
+                if index>=len(row) or not row or not normalized(row[0]) or not re.fullmatch(r'[+-]?(?:\d+(?:,\d{3})*(?:\.\d+)?|\.\d+)(?:%|‰|元)?',normalized(row[index])):
+                    valid=False;break
+                key=normalized(row[0]);values.append(str(row[index]));keys.add(key)
+            if valid and values and len(keys)==len(values):
+                candidates.append({'table':tid,'file':table.file,'header':str(head),'rows':len(values),'locations':[table.location(r,index+1) for r in range(2,len(table.rows)+1)],
+                    'evidence_digest':fingerprint({'header':table.rows[0],'rows':table.rows[1:]})})
+    return candidates[0] if len(candidates)==1 else None
+
+
 def verified_question_evidence(catalog,claims):
     """Only actual continuous quotes or real physical cell values are proof."""
     if isinstance(claims,dict):claims=[claims]

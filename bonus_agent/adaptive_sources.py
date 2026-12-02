@@ -318,6 +318,18 @@ def read_literal(catalog,source):
             # Never validate 1 by finding the character inside 10 or 0.1.
             if re.fullmatch(r'[+-]?(?:\d+(?:\.\d+)?|\.\d+)(?:%|万|亿|万元|亿元|元)?',token):
                 contains=bool(re.search(r'(?<![\d.])'+re.escape(token)+r'(?![\d.%％万亿元])',norm(quote)))
+                if not contains:
+                    # Decimal formatting is not a different source value:
+                    # an exact complete token 8.00元 can prove the base
+                    # amount 8. Do not match a digit inside 80/0.8, or erase
+                    # a percent / scaled monetary unit when comparing them.
+                    number=r'(?P<number>[+-]?(?:\d+(?:\.\d+)?|\.\d+))(?P<unit>万元|亿元|万|亿|元|%|‰)?'
+                    wanted=re.fullmatch(number,token)
+                    if wanted:
+                        for actual in re.finditer(r'(?<![\d.])'+number+r'(?![\d.%‰万亿元])',norm(quote)):
+                            units=(wanted['unit'],actual['unit'])
+                            if D(wanted['number'])==D(actual['number']) and (units[0]==units[1] or units==(None,'元')):
+                                contains=True;break
                 # Explicit small Chinese numerals in count/precision phrases
                 # are source values, not a model's conversion guess.
                 cn={'零':0,'一':1,'二':2,'两':2,'三':3,'四':4,'五':5,'六':6,'七':7,'八':8,'九':9}
@@ -325,7 +337,9 @@ def read_literal(catalog,source):
                     contains=any(cn[m[1]]==int(token) for m in re.finditer(r'(?<![零一二两三四五六七八九十百千万亿])([零一二两三四五六七八九])(?=位小数|位人员|名员工|名人员|人|名|条记录|次|处)',norm(quote)))
                     contains=contains or int(token) in explicit_rounding_precisions(quote)
             else:contains=bool(token and token in norm(quote))
-            if not contains:raise ProgramError(f'{sid} 所选参数 {value!r} 不在精确引用中')
+            if not contains:
+                raise ProgramError(f'{sid} 所选参数 {value!r} 不在精确引用中',location=f'{raw["file"]}/{raw["where"]}',
+                    details={'failure_code':'parameter_source','actual_source_quote':quote,'actual_source':raw['text'],'requested_value':value,'source_unit':sid})
             return value,f'{raw["file"]}/{raw["where"]}：{quote}'
     except (ChainError,ValueError) as exc:
         if isinstance(exc,ProgramError):raise

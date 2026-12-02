@@ -282,7 +282,7 @@ class Job:
 class Runner:
     """每个案卷同时只跑一轮；全局最多同时跑 max_parallel 轮（大模型调用量大）。"""
 
-    def __init__(self, store: Store, llm_factory: Callable[[], object], max_parallel: int = 2, max_steps: int = 150,
+    def __init__(self, store: Store, llm_factory: Callable[[], object], max_parallel: int = 2, max_steps: int = 600,
                  max_tokens: int = 4_000_000, auto_continue: int = 2, registry=None, *,
                  unlimited_case_tokens: Iterable[str] = ()):
         from bonus_agent.scenarios import Registry
@@ -404,6 +404,15 @@ class Runner:
         line = f"[{n:02d}] {s.tool} {'✓' if s.ok else '✗'}{cost} {(s.result.splitlines() or [''])[0][:160]}"
         job.steps.append(line)
         progress='正在执行核算节点，最近的已完成步骤见下方'
+        if request_progress:=getattr(s,'args',{}).get('model_request_progress'):
+            name=s.tool
+            phase=('材料清单与真实来源盘点' if name.startswith('adaptive/source_inventory') else
+                   '独立核对原文是否漏读' if name.startswith('adaptive/source_obligation_audit') else
+                   '逐批提取并复核本批规则' if name.startswith('adaptive/rules/') else
+                   '确定主对象、业务键及实际参与记录' if name.startswith('scope_mapping') else
+                   '补充材料与关联完整性核验' if name.startswith('reference_mapping') else
+                   '按实际指标依赖核算及独立复核')
+            progress=f"{phase}；本轮模型请求 {request_progress['used']}/{request_progress['limit']} 次，已记录 {n} 条处理记录（日志与本地校验不占请求额度）"
         if not s.ok:
             try:record=json.loads(s.result)
             except (TypeError,ValueError):record={}
@@ -640,7 +649,40 @@ def load_questions(out: Path) -> list[dict]:
 
 def render_diagnosis(details) -> str:
     items = diagnosis_items(details)
-    return ('<dl>' + ''.join(f'<dt><b>{e(label)}</b></dt><dd>{e(value)}</dd>' for label, value in items) + '</dl>') if items else ''
+    body=('<dl>' + ''.join(f'<dt><b>{e(label)}</b></dt><dd>{e(value)}</dd>' for label, value in items) + '</dl>') if items else ''
+    evidence=(details or {}).get('source_evidence',[]) if isinstance(details,dict) else []
+    if evidence:
+        body+='<details><summary>查看其他相关原文和完整位置</summary><ul>'+''.join(f'<li><b>{e(x.get("file",""))} {e(x.get("where",""))}</b><div>{e(x.get("text",""))}</div></li>' for x in evidence)+'</ul></details>'
+    return body
+
+
+def render_business_question_details(q) -> str:
+    """A finance-facing decision card, with real evidence and an example."""
+    from bonus_agent.adaptive_questions import question_example
+    d=q.get('diagnosis') or {};kind=q.get('decision_type','policy')
+    label={'policy':'需要确定业务口径','binding':'需要确认数据对应关系','identity':'需要确认人员或对象身份','material':'需要补充实际材料'}.get(kind,'需要确认的业务事项')
+    body=f"<p class='mut'>{e(label)}（只决定业务含义，不需要你修改代码或公式）</p>"
+    evidence=q.get('evidence') or [];verified=[x for x in evidence if x.get('ok')];unverified=[x for x in evidence if not x.get('ok')]
+    if verified:
+        body+="<p><b>哪里有问题？请对照已核对的原文</b></p><ul>"
+        for x in verified:
+            raw=str(x.get('quote',''));summary=raw if len(raw)<=360 else raw[:360]+'…'
+            location=str(x.get('file',''));where=str(x.get('where') or '')
+            if where and where not in location:location+=' / '+where
+            body+=f"<li><b>{e(location)}</b><div>原文：{e(summary)}</div>"
+            if len(raw)>360:body+=f"<details><summary>展开这一处完整原文</summary><div>{e(raw)}</div></details>"
+            body+='</li>'
+        body+='</ul>'
+    elif d.get('item'):body+=f"<p><b>涉及位置：</b>{e(d['item'])}</p>"
+    if unverified:body+="<p class='warn'>以下引文尚未在原件中核对成功，不作为决定依据。</p><ul>"+''.join(f"<li>{e(x.get('file',''))}：{e(x.get('quote',''))}</li>" for x in unverified)+'</ul>'
+    if d.get('identified'):body+=f"<p><b>系统已经识别到：</b>{e(d['identified'])}</p>"
+    if d.get('missing') and str(d['missing']).strip()!=str(q.get('text','')).strip():body+=f"<p><b>现在还不能确定：</b>{e(d['missing'])}</p>"
+    impact=str(d.get('impact',''));old_example=''
+    if '；示例：' in impact:impact,old_example=impact.split('；示例：',1)
+    if impact:body+=f"<p><b>这会影响：</b>{e(impact)}</p>"
+    example=d.get('example') or old_example or question_example(q)
+    if example:body+=f"<p class='mut'><b>举个例子：</b>{e(example)}</p>"
+    return body
 
 
 def inactive_question(q, workflow, last, period):
@@ -966,7 +1008,7 @@ def review_section(cid: str, out: Path, csrf: str, can_mark: bool) -> str:
 
 
 def create_app(root: str | Path, llm_factory: Callable[[], object], *, max_parallel: int = 2, model_name: str = "",
-               max_steps: int = 150, max_tokens: int = 4_000_000, scenario_dirs: list[str | Path] | None = None,
+               max_steps: int = 600, max_tokens: int = 4_000_000, scenario_dirs: list[str | Path] | None = None,
                unlimited_case_tokens: Iterable[str] = ()):
     """scenario_dirs：另外的场景目录（如财务维护的共享目录）；数据目录下的 scenarios/ 总会用上，规则版本和记忆默认写在那里。"""
     from fastapi import Depends, FastAPI, HTTPException, Request
@@ -1246,7 +1288,7 @@ def create_app(root: str | Path, llm_factory: Callable[[], object], *, max_paral
             x = explain_failure(error, workspace=(case or {}).get('workspace'), diagnosis=saved)
             failure_view = x
             info += (f"<div class='fail'><p class='bad'><b>{e(x['title'])}</b></p>{render_diagnosis(x['diagnosis'])}"
-                     + f"<details><summary class='mut'>详细信息（给开发排查）</summary><pre>{e(x['detail'])}</pre></details></div>")
+                     + f"<details><summary class='mut'>详细信息（技术记录，需要时展开）</summary><pre>{e(x['detail'])}</pre></details></div>")
         if model_name:
             info += f"<p class='mut'>模型：{e(model_name)}</p>"
         if cid in runner.unlimited_case_tokens:
@@ -1350,7 +1392,8 @@ def create_app(root: str | Path, llm_factory: Callable[[], object], *, max_paral
                 parts.append('<section><h2>制度适用区间</h2><p>按实际生效月份分段独立核算；财务只确认一次全期总额，人员原值全期累计后才按实际规则舍入。</p><ul>'+intervals+'</ul></section>')
             if memory:=fixed.get('adaptive_memory'):
                 saved=memory.get('saved') or {}
-                parts.append(f"<section><h2>本案记忆使用</h2><p>{'已启用：同原件才提供历史候选，并须重新核验' if memory.get('enabled') else '未启用跨案经验'}</p><p>可用规则候选 {e(memory.get('source_candidates',0))} 项；已验证技术经验 {e(memory.get('verified_lessons',0))} 项。{'本轮新增/更新规则候选 '+str(saved.get('sources',0))+' 项。' if saved else ''}</p>"+(f"<p class='warn'>{e(memory['warning'])}</p>" if memory.get('warning') else '')+'</section>')
+                history_link=(f"<p><a href='/scenarios/{e(m.get('scenario'))}#adaptive-history'>查看并停用不正确的历史经验</a>。本批材料或财务口径有变化，请在下方财务反馈与版本修订说明正确口径；不让历史记忆覆盖本批实际原文。</p>" if m.get('scenario') else '')
+                parts.append(f"<section><h2>本案记忆使用</h2><p>{'已启用：同原件才提供历史候选，并须重新核验' if memory.get('enabled') else '未启用跨案经验'}</p><p>可用规则候选 {e(memory.get('source_candidates',0))} 项；已验证技术经验 {e(memory.get('verified_lessons',0))} 项。{'本轮新增/更新规则候选 '+str(saved.get('sources',0))+' 项。' if saved else ''}</p>"+history_link+(f"<p class='warn'>{e(memory['warning'])}</p>" if memory.get('warning') else '')+'</section>')
             if risks:=(fixed.get('indicator_risk') or {}).get('metrics'):
                 ranked=sorted(risks.items(),key=lambda kv:(kv[1].get('score') is not None,kv[1].get('score') if kv[1].get('score') is not None else -1,kv[0]))[:8]
                 risk_rows=''.join(f"<li>{e(v.get('label',k))}：{e('暂无运行证据' if v.get('score') is None else str(v['score'])+' / 100')}；{e('、'.join(v.get('reasons',[])+[reason for x in v.get('examples',[])[:1] for reason in x.get('reasons',[])]))}</li>" for k,v in ranked)
@@ -1384,7 +1427,7 @@ def create_app(root: str | Path, llm_factory: Callable[[], object], *, max_paral
         chat_section=f"<section id='conversation'><h2>对话</h2><div class='chat'>{msgs or '<p class=mut>还没有对话。先附上材料发送，智能体就开始处理</p>'}</div>{box}{files}</section>"
         # 问题
         if qs:
-            items = []
+            items = [];history_items=[]
             for q in qs:
                 effect = workflow.get('batch_question_effects', {}).get(q['id'], {})
                 inactive = inactive_question(q, workflow, last, m.get('period'))
@@ -1402,24 +1445,20 @@ def create_app(root: str | Path, llm_factory: Callable[[], object], *, max_paral
                     opts += (f"<label class='opt'><input type='radio' name='ans_{e(q['id'])}' value='{OTHER}'> 其他（在下面写明）</label>"
                              f"<input type='text' name='text_{e(q['id'])}' placeholder='补充说明或其他答复'>")
                 sug = q.get("suggested")
-                hint = (f"<div class='mut'>智能体建议（仅供参考，不会被采用）：{e(q['options'][sug])}</div>"
+                hint = (f"<div class='mut'>系统建议（需要你明确确认才生效）：{e(q['options'][sug])}</div>"
                         if isinstance(sug, int) and 0 <= sug < len(q.get("options") or []) else "")
-                ev = q.get("evidence") or []
-                if ev:
-                    hint += ("<div class='mut'>依据（逐字核对原文；没核对上的请以材料为准）：<ul>" + "".join(
-                        f"<li>《{e(x.get('file', ''))}》「{e(x.get('quote', ''))}」"
-                        + ("" if x.get("ok") else " <span class='warn'>原文里没核对上</span>") + "</li>" for x in ev)
-                        + "</ul></div>")
-                elif hint:
-                    hint += "<div class='warn'>智能体没有给出建议的依据，请对照材料判断</div>"
+                if hint and not any(x.get('ok') for x in q.get('evidence',[])):
+                    hint += "<div class='warn'>建议还没有已核对的原件依据，请以实际材料为准。</div>"
                 if inactive:
                     hint += f"<div class='mut'>{e(effect.get('evidence', {}).get('reason', ''))}</div>"
-                items.append(f"<div class='q'><b>{e(q['id'])}</b> <span class='mut'>第 {e(q.get('round', 1))} 轮</span> {state}"
-                             f"<div>{e(q['text'])}</div>{render_diagnosis(q.get('diagnosis'))}{hint}{opts}</div>")
-            body = "".join(items)
+                card=f"<div class='q'><span class='mut'>问题 {e(q['id'])} · 第 {e(q.get('round',1))} 轮</span> {state}<p><b>{e(q['text'])}</b></p>{render_business_question_details(q)}{hint}{opts}</div>"
+                (history_items if q.get('withdrawn') or q.get('answer') not in (None,'') or inactive else items).append(card)
+            body="".join(items) or "<p class='ok'>当前没有需要你回答的业务问题。</p>"
+            if history_items:
+                history_help="<p class='mut'>发现以前答复有误？在下面重新选择正确口径或填写新答复后保存。重新核算时登记更正版本，保留原答复和历史核算结果；已经确认的相关金额需要重新核验。</p>" if (editor or (fixed_saved and approver)) and not busy else ''
+                body+=f"<details><summary>历史答复与撤回记录（{len(history_items)} 项）</summary>{history_help}{''.join(history_items)}</details>"
             if (editor or (fixed_saved and approver)) and not busy:
-                body = form(f"/cases/{cid}/answers", body + "<p><button>保存答复</button> "
-                                                           "<span class='mut'>保存后点“运行下一轮”</span></p>", csrf)
+                body = form(f"/cases/{cid}/answers", body + "<p><button>保存本次答复</button></p>", csrf)
             parts.append(f"<section id='questions'><h2>待确认的业务问题与答复记录</h2>{body}</section>")
         parts.append(chat_section)
         # 口径单
@@ -1961,7 +2000,7 @@ def create_app(root: str | Path, llm_factory: Callable[[], object], *, max_paral
         return saved
 
     @app.get("/scenarios/{sid}", response_class=HTMLResponse)
-    def scenario_page(sid: str, u: dict = Depends(user)):
+    def scenario_page(sid: str, memory_search: str = '', u: dict = Depends(user)):
         from bonus_agent.scenarios.inputs import template_text
         try:
             sc = registry.get(sid)
@@ -1983,10 +2022,37 @@ def create_app(root: str | Path, llm_factory: Callable[[], object], *, max_paral
             mrows = form(f"/scenarios/{sid}/memory/delete", mrows + "<p><button>删除选中的记忆</button></p>", u["csrf"])
         adaptive_summary=''
         if sc.execution in ('sales_commission_v1','sales_commission_v2'):
-            from bonus_agent.adaptive_memory import AdaptiveMemory
+            from bonus_agent.adaptive_memory import AdaptiveMemory,memory_record_problem,memory_record_time
             stored_memory=AdaptiveMemory(registry.data_dir(sid)/'adaptive_memory.json',sid)
-            adaptive_summary=f"<p><b>自适应核算实际经验：</b>已验证规则原件候选 {len(stored_memory.data['sources'])} 项；已验证修复经验 {len(stored_memory.data['repairs'])} 项。候选只在原件一致时参考，当前批仍须重新独立复核，不继承金额、人员结果或审批。</p>"
+            active_sources=sum(not memory_record_problem('sources',x) for x in stored_memory.data['sources'].values());active_repairs=sum(not memory_record_problem('repairs',x) for x in stored_memory.data['repairs'].values())
+            withdrawn=sum(len(x) for x in stored_memory.data.get('withdrawals',{}).values())
+            adaptive_summary=f"<div id='adaptive-history'><h3>历史经验（可核对、可停用）</h3><p>正在使用的规则候选 {active_sources} 项；修复经验 {active_repairs} 项；已停用 {withdrawn} 项。经验只用于辅助识别，同原件才可参考，仍须本批复核；它不是财务批准，也不会继承旧金额。</p>"
             if stored_memory.warning:adaptive_summary+=f"<p class='warn'>{e(stored_memory.warning)}</p>"
+            else:
+                adaptive_summary+=f"<form method='get' action='/scenarios/{e(sid)}#adaptive-history'><label>按材料名称、原文关键词或错误名称查找 <input name='memory_search' value='{e(memory_search)}' placeholder='输入关键词'></label> <button>查找</button></form>"
+                entries=[];needle=memory_search.strip().casefold()
+                for section in ('sources','repairs'):
+                    for key,record in stored_memory.data[section].items():
+                        loc=record.get('source_location');loc=loc if isinstance(loc,dict) else {};where=' / '.join(str(loc.get(k,'')) for k in ('file','where') if loc.get(k))
+                        proposal=record.get('proposal');proposal=proposal if isinstance(proposal,dict) else {};clauses=proposal.get('clauses');clauses=clauses if isinstance(clauses,list) else []
+                        steps=record.get('steps');steps=steps if isinstance(steps,list) else []
+                        text='；'.join(str(x.get('quote') or x.get('meaning','')) for x in clauses if isinstance(x,dict)) if section=='sources' else '；'.join(map(str,steps))
+                        if not text:text=str(proposal.get('reason') or record.get('code',''))
+                        disabled=stored_memory.data.get('withdrawals',{}).get(section,{}).get(key) or record.get('withdrawn')
+                        problem=memory_record_problem(section,record)
+                        if needle and needle not in f'{where} {text} {record.get("code","")} {record.get("period","")} {disabled or ""}'.casefold():continue
+                        title=where or ('原件规则经验（旧记录未保存精确位置）' if section=='sources' else '技术修复经验：'+str(record.get('code','')))
+                        choice=f"<label><input type='checkbox' name='entry' value='{e(section+':'+key)}'> 停用</label> " if approver and not disabled else ''
+                        status=(f"<span class='mut'>已停用：{e(disabled.get('reason',''))}（{e(disabled.get('by',''))}）</span>" if isinstance(disabled,dict)
+                                else f"<span class='warn'>本批不会采用：{e(problem)}</span>" if problem else "<span class='ok'>可参考，仍需本批复核</span>")
+                        card=f"<div class='q'>{choice}<b>{e(title)}</b> {status}<div>{e(text[:400]+('…' if len(text)>400 else ''))}</div><p class='mut'>当时核算期间：{e(record.get('period','未记录'))}</p>"
+                        if len(text)>400:card+=f"<details><summary>完整经验内容</summary><div>{e(text)}</div></details>"
+                        entries.append((memory_record_time(record),card+'</div>'))
+                entries.sort(key=lambda x:x[0],reverse=True);rows=''.join(x[1] for x in entries[:50]);adaptive_summary+=f"<p class='mut'>找到 {len(entries)} 项；最多展示最近50项，可以输入更具体的关键词。</p>"
+                if rows and approver:
+                    adaptive_summary+=form(f'/scenarios/{sid}/adaptive-memory/withdraw',rows+"<p><label>为什么不再使用选中的经验？<input name='reason' required placeholder='例如：材料里的规则曾被错误理解'></label></p><p><button>停用选中的历史经验（保留原记录）</button></p>",u['csrf'])
+                else:adaptive_summary+=rows or "<p class='mut'>没有符合条件的经验。</p>"
+            adaptive_summary+='</div>'
         body = (f"<h1>{e(sc.name)}</h1><section><p>{e(sc.description)}</p><p class='mut'>场景包：{e(sc.dir)}</p>"
                 f"<p class='mut'>规则版本和记忆：{e(registry.data_dir(sid))}</p></section>"
                 f"<section><h2>场景说明</h2>" + (f"<pre>{e(guide)}</pre>" if guide else "<p class='mut'>还没有场景说明（guide.md）</p>") + "</section>"
@@ -1996,6 +2062,22 @@ def create_app(root: str | Path, llm_factory: Callable[[], object], *, max_paral
                 f"<section><h2>场景记忆</h2><p class='mut'>发布规则版本时记下的、财务确认过的口径，编制时交给智能体参考。</p>"
                 + adaptive_summary + (mrows or "<p class='mut'>尚无旧版规则发布记忆</p>") + "</section>")
         return page(sc.name, body, u)
+
+    @app.post('/scenarios/{sid}/adaptive-memory/withdraw')
+    async def adaptive_memory_withdraw(sid: str, request: Request, u: dict = Depends(user)):
+        need(u,'approver');f=await posted(request,u)
+        try:sc=registry.get(sid)
+        except ScenarioError as err:raise HTTPException(404,str(err)) from None
+        if sc.execution not in ('sales_commission_v1','sales_commission_v2'):raise HTTPException(400,'本场景没有自适应历史经验')
+        from bonus_agent.adaptive_memory import AdaptiveMemory
+        selections=[]
+        for raw in f.getlist('entry'):
+            section,sep,key=str(raw).partition(':')
+            if not sep or section not in ('sources','repairs') or not key:raise HTTPException(400,'选中的经验格式无效，请刷新后选择')
+            selections.append((section,key))
+        try:AdaptiveMemory(registry.data_dir(sid)/'adaptive_memory.json',sid).withdraw(selections,str(f.get('reason','')),u['display'])
+        except (ValueError,cs.CaseBusyError) as err:raise HTTPException(409,str(err)) from None
+        return RedirectResponse(f'/scenarios/{sid}#adaptive-history',status_code=303)
 
     @app.post("/scenarios/{sid}/memory/delete")
     async def memory_delete(sid: str, request: Request, u: dict = Depends(user)):

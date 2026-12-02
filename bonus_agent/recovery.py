@@ -258,6 +258,8 @@ class RunBudget:
     _reserved: dict = field(default_factory=dict, init=False, repr=False)
     _uncertain_tokens: int = field(default=0, init=False, repr=False)
     _sequence: int = field(default=0, init=False, repr=False)
+    _model_step_limit: int | None = field(default=None, init=False, repr=False)
+    _model_step_opening: int = field(default=0, init=False, repr=False)
     _halted: str = field(default='', init=False, repr=False)
     _request_failure: dict = field(default_factory=dict, init=False, repr=False)
     _optional_timeouts: dict = field(default_factory=dict, init=False, repr=False)
@@ -381,6 +383,26 @@ class RunBudget:
         with self._lock:
             llm.usage += usage
 
+    def start_model_step_window(self, limit):
+        """Start a per-round request allowance without replenishing tokens/time."""
+        if type(limit) is not int or limit < 0:raise ValueError('每轮模型请求上限必须为非负整数')
+        with self._lock:
+            self._model_step_limit=limit;self._model_step_opening=self._sequence
+
+    def model_step_status(self, observed_calls=0):
+        with self._lock:
+            return {'used':max(self._sequence-self._model_step_opening,int(observed_calls)),
+                    'limit':self._model_step_limit}
+
+    def ensure_model_step(self, observed_calls=0):
+        """Audit events and local verification never spend model-request slots."""
+        from bonus_agent.llm import RunBudgetError
+        progress=self.model_step_status(observed_calls)
+        if progress['limit'] is not None and progress['used']>=progress['limit']:
+            exc=RunBudgetError(f"达到最大步数 {progress['limit']} 仍未完成（本轮已准入 {progress['used']} 次模型请求；审计及本地核验记录不占模型请求额度）")
+            exc.request_not_sent=True
+            raise exc
+
     def snapshot(self):
         with self._lock:
             used = self._prior_tokens + sum(max(0, u.prompt_tokens + u.completion_tokens - baseline)
@@ -422,6 +444,7 @@ class RunBudget:
                 self._halted = error
                 raise RunBudgetError(error)
             self.ensure_request_window(llm)
+            self.ensure_model_step()
             amount = int(input_tokens) + int(output_tokens)
             state = self.snapshot()
             if state['remaining_tokens'] is not None and amount > state['remaining_tokens']:

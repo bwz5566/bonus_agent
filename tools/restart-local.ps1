@@ -1,6 +1,7 @@
 param(
     [ValidatePattern('^[A-Za-z0-9_.-]+$')][string]$Model = 'deepseek-flash',
-    [string]$DataDir = 'D:\bonus_data'
+    [string]$DataDir = 'D:\bonus_data',
+    [ValidateRange(1,10000)][int]$MaxSteps = 600
 )
 $ErrorActionPreference = 'Stop'
 $project = (Get-Item -LiteralPath (Join-Path $PSScriptRoot '..')).FullName
@@ -26,6 +27,12 @@ if ($listeners.Count) {
     $oldArgs = $command.Groups['args'].Value
     # Use the selected model's checker. Preserve all other options, including case-specific limits.
     $startArgs = [regex]::Replace($oldArgs, '\s+--(?:model|checker)(?:\s+|=)(?:"[^"]+"|\S+)', '') + ' --model ' + $Model
+}
+# An explicitly requested request allowance replaces the old setting. Keep
+# existing custom limits on ordinary restarts and leave token/time budgets
+# unchanged. A new service defaults to the larger adaptive request allowance.
+if ($PSBoundParameters.ContainsKey('MaxSteps') -or $startArgs -notmatch '(?:^|\s)--max-steps(?:\s+|=)') {
+    $startArgs = [regex]::Replace($startArgs, '\s+--max-steps(?:\s+|=)(?:"[^"]+"|\S+)', '') + ' --max-steps ' + $MaxSteps
 }
 
 function Start-BonusService([string]$Arguments) {
