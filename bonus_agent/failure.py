@@ -1,6 +1,7 @@
-"""把运行失败的技术信息翻译成财务看得懂的说明：先说原因，再说需要你做什么、想了解什么。
+"""财务可读的停点解释与独立的操作建议。
 
-写法要求：每一项一句话，说具体的事；只给一个建议的操作（重试或发送），不罗列所有可能；不出现内部代号。
+已经读到但尚未执行的规则、技术故障和真正需要财务裁决的业务问题
+不能混为一谈。原始诊断仍留给开发排查；聊天只解释原因和事实。
 """
 from __future__ import annotations
 
@@ -43,7 +44,13 @@ def question_diagnosis(value) -> dict[str, str] | None:
 
 def diagnosis_items(value):
     if isinstance(value, dict):
-        return [(label, value[key]) for key, label in DIAGNOSIS_FIELDS.items() if value.get(key)]
+        if value.get('cause') or value.get('repair'):
+            labels={'item':'发生位置','identified':'实际材料和检查事实','cause':'为什么会出现问题',
+                    'missing':'具体问题','repair':'程序应如何处理','impact':'当前影响','attempts':'自动纠错状态'}
+            return [(label,value[key]) for key,label in labels.items() if value.get(key)]
+        labels = ({'item': '发生位置', 'identified': '材料原文或已核对的事实', 'missing': '程序没有处理好的内容', 'impact': '当前影响'}
+                  if value.get('category') == 'program' else DIAGNOSIS_FIELDS)
+        return [(label, value[key]) for key, label in labels.items() if value.get(key)]
     return []
 
 
@@ -128,13 +135,86 @@ def explain(error: str, *, workspace=None, diagnosis=None) -> dict:
     x.setdefault("ask", "")
     x["detail"] = err
     x['diagnosis'] = diagnosis or stop_diagnosis(err, workspace)
+    saved=x['diagnosis'] or {}
+    if saved.get('guidance_version')==1 and saved.get('title') and saved.get('advice'):
+        # The current structured diagnostic contains actual runtime values,
+        # a source-specific reason and local repair action. Do not overwrite
+        # it with a generic error-string interpretation.
+        x.update(title=saved['title'],advice=saved['advice'],where='',ask='')
+        return x
+    # Old cases also have this exact, structured coverage diagnostic. A missing
+    # execution link is proof that a known clause was not implemented, not
+    # evidence that the user omitted a rule or that two documents contradict.
+    if err.startswith('有效规则尚未进入任何执行组件：'):
+        saved = x['diagnosis'] or {}
+        parts = dict(saved)
+        located = re.sub(r'^已定位实际原文[:：]', '', str(saved.get('identified', ''))).strip()
+        if '有效规则尚未进入任何执行组件' in located:
+            located = ''
+        clause = re.search(r"：[^\s]+\s+(['\"])(.*?)\1；共\s*\d+\s*条", err, re.S)
+        quote = clause[2] if clause else ''
+        item = re.sub(r'\s*/\s*条款\s+[^/]+$', '', str(saved.get('item', '')))
+        item = item.replace('原文规则覆盖与主对象绑定', '确定哪些业务记录参加核算及如何取数')
+        subject = '材料已经写明这条规则，但程序尚未把它落实到实际取数或金额计算中。'
+        if '快照' in quote and re.search(r'(?:用于|适用于).*(?:全部|所有)(?:项目|订单|合同|对象)', quote):
+            subject = '材料已经写明这份现有数据（快照）应供哪些项目或订单使用；程序还没有在实际参考数据取数时落实它。'
+        parts.update(item=item or '已读规则的计算检查', identified=located or f'材料写明：「{quote}」',
+                     missing=subject, impact=saved.get('impact') or '该项规则尚未执行并核验，所以本轮不能继续交付金额。', category='program')
+        x.update(title='程序内部处理未完成，不需要你回答。当前停点不是已证实的材料缺失或规则冲突。',
+                 diagnosis=parts, where='', ask='',
+                 advice='保留现有材料和已完成的检查。程序修正后从停下的地方重试，不必重新提供已明确的规则。')
+    elif '指标组' in err and any(token in err for token in ('引用非本阶段条款','不属于本次待编译任务的条款','声明新指标','漏掉实际待编译规则','重复声明新的指标','有实际指标但无本阶段原文规则')):
+        saved=x['diagnosis'] or {}
+        message=err
+        if '引用非本阶段条款' in err and '分组结构未通过程序校验' in err:
+            message='程序在安排当前计算任务时，把已完成的依赖或其他阶段的条款当成了当前新任务。原失败记录没有保留具体条款编号；不能据此认定原始材料有错。'
+        x.update(title='程序的指标任务编排没有通过校验，不是需要财务选择的新业务规则。',ask='',
+                 diagnosis={**saved,'item':saved.get('item') or '当前指标分组','missing':message,'category':'program'},
+                 advice='保留已核验的来源及计算。由程序重新编排实际剩余条款，不需要重新上传材料或回答已经明确的规则。')
+    elif (x['diagnosis'] or {}).get('failure_kind') in ('contract','coverage','binding','data','validation','check','balance','duplicate','unsupported','material','arithmetic'):
+        # Historical cases still display the new plain-language explanation.
+        # Missing old observations are explicitly unknown, never replaced by
+        # invented counts, amounts or material conflicts.
+        from bonus_agent.adaptive_diagnostics import describe_adaptive_failure
+        saved=x['diagnosis'];guidance=describe_adaptive_failure({'identified':err,'kind':saved['failure_kind']})
+        x['title']=guidance['title'];x['advice']=guidance['advice'];x['where']=''
+        x['diagnosis']={**saved,'category':guidance['category'],'cause':guidance['cause'],
+                        'missing':guidance['problem'],'repair':guidance['repair']}
+        if '聚合表达式 缺字段' in err and "'match'" in err:
+            x['diagnosis']['missing'] = '智能体在合计或计算平均值时，没有明确写出哪些明细记录属于同一个核算对象。缺的是程序取数的关联条件，不是原始材料缺列；直接把所有记录相加并不安全。'
+        precision=re.search(r'所选参数 [\'\"]?([0-8])[\'\"]? 不在精确引用中',err)
+        if precision:
+            from bonus_agent.adaptive_rules import explicit_rounding_precisions
+            original=x['diagnosis'].get('identified','')
+            if int(precision[1]) in explicit_rounding_precisions(original):
+                x['diagnosis']['missing']=f'原文已经明确写出舍入精度 {precision[1]} 位，程序没有正确识别中文数字，不是财务缺少舍入规则。'
+                if '调节指标' in x['diagnosis'].get('item','') and re.search(r'项目.*正常可分配.*四舍五入',original):
+                    x['diagnosis']['missing']+=' 同时，舍入对账被安排在可分配金额尚未算出的阶段，不能用阶梯提成或销售额替代。'
+        if x['diagnosis'].get('item'):
+            x['diagnosis']['item'] = re.sub(r'\s*/\s*条款\s+[^/]+$', '', x['diagnosis']['item'])
+    elif x.get('ask'):
+        # Do not turn a generic guess from an exception message into an
+        # actionable financial question or an invitation to invent a policy.
+        x['advice'] = '先从已有材料和本轮检查记录继续核对；确需财务作出决定时，在待确认问题中单独回答。'
+    # Failed runs themselves are not business questions. Only the separate
+    # question records can represent an actual pending decision.
+    x['ask'] = ''
     return x
 
 
 def _explain(err: str) -> dict:
+    if '必须明确本次核算期间' in err:
+        return {'title': '尚未填写核算期间，程序不知道这次应算哪个月或哪一段时间。这是核算设置问题，不是材料或提成公式有错。',
+                'where': '', 'advice': '在页面上方填写实际核算期间；材料已明确期间时可直接采用。保存后开始核算。'}
     if 'recovery.json' in err and re.search(r'\[WinError (?:5|32|33)\]', err):
         return {"title": "Windows 未能写入本轮恢复记录，核算已停止。",
                 "where": "案卷恢复记录写入被拒绝", "advice": "从最近一次成功保存的案卷续跑。"}
+    if '模型请求用量未确认' in err or '服务结果和用量尚未确认' in err:
+        return {'title':'模型请求的结果或实际用量没有确认。服务可能已经收到请求，程序不能把这笔费用当作零。',
+                'where':err,'advice':'先核对已保留的用量和服务账单，再决定是否在剩余额度内续跑。不要反复重发同一请求；已通过的核算合同继续保留。'}
+    if '作业请求时间事前拦截' in err:
+        return {'title':'本次剩余时间不足以安全发送下一次模型请求。该请求没有发送，已保存当前计算进度。',
+                'where':err,'advice':'从已保存的当前节点开启下一次作业，无须更改材料、计算公式或重新计算已核验金额。'}
     if "案卷累计 tokens 用量" in err and "达到总上限" in err:
         return {"title": "案卷模型用量已达到上限。",
                 "where": err, "advice": "本次已在发送新请求前停止。"}
@@ -216,14 +296,14 @@ def _explain(err: str) -> dict:
     if "达到最大步数" in err:
         return {"title": "本轮步数用完了，还没做完。", "advice": f"{RETRY}。", "where": ""}
     low = err.lower()
-    if any(k in low for k in ("401", "403", "unauthorized", "invalid api key", "api key", "authentication")):
+    if re.search(r'(?:error code|status code|http)\s*[:= ]\s*(?:401|403)\b',low) or any(k in low for k in ("unauthorized", "invalid api key", "api key", "authentication")):
         return {"title": "模型服务拒绝访问（API Key 不对或没有权限）。",
                 "advice": "请管理员检查 API Key 配置，改好后点「重试」。", "where": ""}
-    if any(k in low for k in ("arrearage", "insufficient", "402", "欠费", "余额", "quota")):
+    if re.search(r'(?:error code|status code|http)\s*[:= ]\s*402\b',low) or any(k in low for k in ("arrearage", "insufficient", "欠费", "余额", "quota")):
         return {"title": "模型服务欠费或额度用完。", "advice": "请管理员充值或换一个模型，然后点「重试」。", "where": ""}
     if "max_model_len" in low or "max-model-len" in low or "maximum context length" in low or "上下文长度" in err:
         return {"title": "模型服务的上下文长度不够，放不下智能体每一步的输入。",
-                "advice": "请管理员把模型服务的上下文长度调到至少 65536（建议 131072，vLLM 启动参数 --max-model-len），然后点「重试」。",
+                "advice": "程序应先按当前节点及实际原文缩小请求范围、保留已通过内容。如果最小必要任务仍放不下，再检查模型实际上下文配置。无需修改财务规则。",
                 "where": ""}
     if any(k in low for k in ("timeout", "timed out", "connection", "连接", "无法连接", "name resolution", "502", "503", "504")):
         return {"title": "连不上模型服务（网络或服务暂时不可用）。",
@@ -231,7 +311,8 @@ def _explain(err: str) -> dict:
     if _is_bug(err):
         return {"title": "程序内部出错，本轮中断，已做的部分都保存了。", "where": err[:200],
                 "advice": f"{RETRY}，通常能继续；同样的错误再出现，请把这条消息发给开发。"}
-    return {"title": "本轮没有完成。", "advice": f"{RETRY}；需要补充说明时，{SEND}。"}
+    return {"title": "本轮遇到了尚未通过核验的异常，已保存当前进度。下面是程序记录的具体停点；不能仅凭这条异常认定材料或业务规则有错。",
+            "where":err[:300],"advice":"先核查该步骤的实际来源、失败条件和已通过的检查；技术问题由程序修复，有明确原文冲突或实际材料缺项才请财务答复。"}
 
 
 def _is_bug(err: str) -> bool:
@@ -285,14 +366,11 @@ def retryable(error: str | None) -> bool:
 
 
 def to_text(error: str, *, diagnosis=None) -> str:
-    """对话框里的说明：原因 → 卡在哪 → 想了解什么 → 怎么继续。每项一行。"""
+    """对话框只说实际停点。操作建议由页面的下一步操作区域展示。"""
     x = explain(error, diagnosis=diagnosis)
     lines = [x["title"]]
     if x['diagnosis']:
         lines.extend(f'{label}\n{value}' for label, value in diagnosis_items(x['diagnosis']))
     elif x["where"]:
         lines.append(f"卡在：{x['where']}")
-    if x["ask"]:
-        lines.append(f"想请你确认：{x['ask']}")
-    lines.append(f"怎么继续：{x['advice']}")
     return "\n".join(lines)

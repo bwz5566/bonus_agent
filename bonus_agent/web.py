@@ -43,6 +43,7 @@ from bonus_agent import review as rv
 from bonus_agent import commission_revision as cr
 from bonus_agent.failure import diagnosis_items, explain as explain_failure, retryable, to_text
 from bonus_agent.parsing.docs import PARSERS
+from bonus_agent.case_preflight import check_period_settings, settings_explanation, material_digest
 
 ROLES = {"editor": "传材料、答复问题、运行、按模板计算", "approver": "确认结果、发布规则版本"}
 MODES = {"author": "编制", "compute": "计算"}
@@ -50,6 +51,9 @@ PH = "如 2026-09；季度 2026Q3；年 2026；起止 2026-07~2026-09"     # 核
 COOKIE = "bonus_session"
 SESSION_SECONDS = 8 * 3600       # 登录 8 小时后要重新登录
 MAX_FAILURES, LOCK_SECONDS = 5, 300   # 同一用户名 5 分钟内输错 5 次，暂停登录
+# A browser status/list refresh is not a calculation readback. Large cases
+# include full per-object traces; never decode all of them for the case list.
+MAX_BROWSE_SNAPSHOT_BYTES = 8 * 1024 * 1024
 ROLE_NAMES = {"editor": "经办", "approver": "审批"}
 DETAIL_NAMES = {"name": "名称", "file": "文件", "new": "从头开始", "round": "轮次", "status": "状态", "error": "错误",
                 "question": "问题", "answer": "答复", "note": "说明", "reason": "原因", "run": "批次", "pools": "奖金池",
@@ -178,11 +182,41 @@ class Store:
     def meta(self, cid: str) -> dict:
         return json.loads((self.dir(cid) / "meta.json").read_text(encoding="utf-8"))
 
-    def cases(self) -> list[tuple[str, dict, dict | None]]:
+    def _case_overview(self, d: Path) -> dict | None:
+        """Display-only status, never used for approval or a calculation."""
+        path = d / 'out' / cs.CASE_FILE
+        if path.is_file() and path.stat().st_size > MAX_BROWSE_SNAPSHOT_BYTES:
+            # Legacy large snapshots need no migration or full JSON load to
+            # open the list. Label the actual audit entry as a historical hint.
+            last = None
+            try:
+                for event in self.audit_log(d.name):
+                    if event.get('action') == '本轮结束' and isinstance(event.get('round'), int):
+                        last = {'n': event['round'], 'status': event.get('status')}
+                    elif last and event.get('action') == '确认核算总额' and last.get('status') == 'AWAITING_TOTAL_CONFIRMATION':
+                        last['status'] = 'APPROVED'
+                    elif last and event.get('action') == '确认结果' and event.get('round') == last['n'] and last.get('status') == 'OK':
+                        last['confirmed'] = True
+            except (OSError, ValueError):
+                last = None
+            return {'_overview_only': True, 'rounds': [last] if last else []}
+        try:
+            saved = cs.load_case(d / 'out',lightweight=True)
+        except (OSError, ValueError):
+            return {'_overview_only': True, 'rounds': []}
+        if not saved or not saved.get('rounds'):
+            return None
+        last = saved['rounds'][-1]
+        status = (cr.state_of(saved) or {}).get('status') or last.get('status')
+        # Do not retain every case's full parsed calculation state in memory.
+        return {'rounds': [{'n': last['n'], 'status': status, 'confirmed': last.get('confirmed')}]}
+
+    def cases(self, *, running: Iterable[str] = ()) -> list[tuple[str, dict, dict | None]]:
+        skip = set(running)
         out = []
         for d in sorted((self.root / "cases").iterdir(), key=lambda p: p.stat().st_mtime, reverse=True):
             if CID.match(d.name) and (d / "meta.json").exists():
-                out.append((d.name, self.meta(d.name), cs.load_case(d / "out")))
+                out.append((d.name, self.meta(d.name), None if d.name in skip else self._case_overview(d)))
         return out
 
     def audit(self, cid: str, user: str, action: str, **detail) -> None:
@@ -241,6 +275,8 @@ class Job:
     steps: list[str] = field(default_factory=list)
     thread: threading.Thread | None = None
     cancel: bool = False            # 页面上点了「停止」：下一步开始前停下
+    phase: str = "calculation"     # approval / calculation; local work also has visible progress
+    updated_at: str = field(default_factory=now)
 
 
 class Runner:
@@ -264,27 +300,101 @@ class Runner:
     def token_limit(self, cid: str) -> int | None:
         return None if cid in self.unlimited_case_tokens else self.max_tokens
 
+    def period_report(self, cid: str, meta: dict) -> dict | None:
+        from bonus_agent.scenarios import ScenarioError
+        required = False
+        if meta.get('scenario'):
+            try:
+                required = self.registry.get(meta['scenario']).execution in ('sales_commission_v1', 'sales_commission_v2')
+            except ScenarioError:
+                pass  # The normal scenario loader reports the actual configuration error.
+        return check_period_settings(self.store.dir(cid) / 'materials', meta, require_period=required)
+
     def running(self, cid: str) -> bool:
         j = self.jobs.get(cid)
         return j is not None and j.status == "running"
 
-    def start(self, cid: str, user: str, new: bool = False, message: str | None = None,
-              instruction: str | None = None) -> Job:
-        """message：对话（提问或修改）；instruction：随上传材料附的说明，按正常一轮处理。"""
+    def _reserve(self, cid: str, user: str, *, phase: str = 'calculation', message: str = '') -> Job:
         if self.store.meta(cid).get("mode") == "compute":
             raise RuntimeError("计算模式的案卷按已发布的规则版本计算，不运行智能体")
         with self.lock:
             if self.running(cid):
                 raise RuntimeError("这个案卷正在运行，请等本轮结束")
-            job = self.jobs[cid] = Job(cid, user)
-        if message:
-            self.store.chat_add(cid, "user", user, message)
-            self.store.audit(cid, user, "对话", text=message[:200])
-        else:
-            self.store.audit(cid, user, "运行下一轮", new=new)
-        job.thread = threading.Thread(target=self._run, args=(job, new, message, instruction), daemon=True)
-        job.thread.start()
+            job = self.jobs[cid] = Job(cid, user, phase=phase, message=message)
+            return job
+
+    @staticmethod
+    def _progress(job: Job, message: str, *, phase: str | None = None) -> None:
+        if phase is not None:
+            job.phase = phase
+        job.message = message
+        job.updated_at = now()
+
+    def start(self, cid: str, user: str, new: bool = False, message: str | None = None,
+              instruction: str | None = None) -> Job:
+        """message：对话（提问或修改）；instruction：随上传材料附的说明，按正常一轮处理。"""
+        job = self._reserve(cid, user, message='已收到运行请求，正在准备核算')
+        try:
+            if message:
+                self.store.chat_add(cid, "user", user, message)
+                self.store.audit(cid, user, "对话", text=message[:200])
+            else:
+                self.store.audit(cid, user, "运行下一轮", new=new)
+            job.thread = threading.Thread(target=self._run, args=(job, new, message, instruction), daemon=True)
+            job.thread.start()
+        except Exception as err:
+            self._progress(job, f'后台任务启动失败：{err}')
+            job.status = 'failed'
+            raise RuntimeError(job.message) from err
         return job
+
+    def start_confirmation(self, cid: str, user: str, scheme: str, digest: str) -> Job:
+        """Accept the actual human approval request immediately. The original
+        complete, locked confirmation/recalculation still runs in a worker.
+        Reserve one job across approval and personnel calculation so a repeated
+        browser submit cannot create another run in between.
+        """
+        job = self._reserve(cid, user, phase='approval', message='已收到总额确认请求，等待后台复算')
+        try:
+            self.store.audit(cid, user, '提交总额确认', scheme=scheme, digest=digest)
+            job.thread = threading.Thread(target=self._confirm_and_run, args=(job, scheme, digest), daemon=True)
+            job.thread.start()
+        except Exception as err:
+            self._progress(job, f'后台确认任务启动失败：{err}')
+            job.status = 'failed'
+            raise RuntimeError(job.message) from err
+        return job
+
+    def _confirm_and_run(self, job: Job, scheme: str, digest: str) -> None:
+        try:
+            d = self.store.dir(job.cid)
+            with self.slots:
+                if job.cancel:
+                    self._progress(job, '已停止，尚未执行本次总额确认')
+                    job.status = 'done'
+                    return
+                self._progress(job, '正在本地逐项复算并核验你确认的金额版本；这一阶段不发送模型请求')
+                meta = self.store.meta(job.cid)
+                check = self.period_report(job.cid, meta)
+                if check and meta.get('period_confirmation') != check['signature']:
+                    raise cs.ConfirmError('当前核算期间与材料说明不同，请先确认本次核算设置')
+                result = cs.confirm_totals(d / 'out', scheme, digest, job.by)
+            if result.get('already_confirmed'):
+                self._progress(job, '本版总额此前已确认，没有重复启动人员核算')
+                job.result, job.status = 'APPROVED', 'done'
+                return
+            self.store.audit(job.cid, job.by, '确认核算总额', scheme=result['scheme'], digest=result['digest'])
+            if job.cancel:
+                self._progress(job, '本版总额已确认，按你的停止请求不启动人员核算；可以稍后继续')
+                job.result, job.status = 'APPROVED', 'done'
+                return
+            self._progress(job, '总额已确认，正在恢复核算合同并继续人员金额', phase='calculation')
+            self.store.audit(job.cid, job.by, '运行下一轮', new=False)
+            self._run(job, False)
+        except Exception as err:
+            self._progress(job, f'总额确认未完成：{err}')
+            job.result, job.status = 'FAILED', 'failed'
+            self.store.audit(job.cid, job.by, '总额确认被拒绝' if isinstance(err, cs.ConfirmError) else '总额确认任务中断', reason=str(err))
 
     @staticmethod
     def _step(job: Job, out: Path, n: int, s) -> None:
@@ -293,6 +403,20 @@ class Runner:
                 if getattr(s, "at", "") else "")
         line = f"[{n:02d}] {s.tool} {'✓' if s.ok else '✗'}{cost} {(s.result.splitlines() or [''])[0][:160]}"
         job.steps.append(line)
+        progress='正在执行核算节点，最近的已完成步骤见下方'
+        if not s.ok:
+            try:record=json.loads(s.result)
+            except (TypeError,ValueError):record={}
+            if isinstance(record,dict):
+                diagnostic=record.get('diagnostic')
+                if isinstance(diagnostic,dict) and diagnostic.get('identified'):
+                    from bonus_agent.adaptive_diagnostics import describe_adaptive_failure
+                    guide=describe_adaptive_failure(diagnostic)
+                    progress='发现具体核算问题：'+guide['cause']+(' 已保存反例，当前有限纠错结束。' if (diagnostic.get('details') or {}).get('local_attempts_exhausted') else
+                        ' 程序将按该反例核对并修复责任节点；若无新的有效证据，不会反复尝试。')
+                elif s.tool=='stop' and record.get('cause'):
+                    progress='已保存本轮停止原因：'+str(record['cause'])
+        Runner._progress(job,progress)
         try:     # 逐步落盘：强制关掉服务时也留下过程，便于排查
             with open(out / "running_steps.txt", "a" if n > 1 else "w", encoding="utf-8") as f:
                 f.write(f"{line}\n    思考：{(getattr(s, 'thought', '') or '（没写）')[:600]}\n"
@@ -306,14 +430,41 @@ class Runner:
 
         d = self.store.dir(job.cid)
         try:
+            self._progress(job, '正在检查本次核算期间与材料')
             meta = self.store.meta(job.cid)
+            # Check an explicitly declared material period before constructing
+            # a model client or spending any model budget. Keep the original
+            # instructions if the user changes only the case settings.
+            from bonus_agent.infra.atomic import write_text
+            settings_file = d / 'settings_preflight.json'
+            pending = json.loads(settings_file.read_text(encoding='utf-8')) if settings_file.is_file() else {}
+            settings = self.period_report(job.cid, meta)
+            if pending.get('waiting') and pending.get('materials_digest') == (settings['materials_digest'] if settings else material_digest(d / 'materials')):
+                if not instruction and not message:
+                    instruction = pending.get('instruction')
+                    message = pending.get('message')
+            if settings and meta.get('period_confirmation') != settings['signature']:
+                write_text(settings_file, json.dumps({'waiting': True, 'materials_digest': settings['materials_digest'],
+                    'instruction': instruction, 'message': message, 'signature': settings['signature']}, ensure_ascii=False))
+                said = settings_explanation(settings)
+                if not self.store.chat(job.cid) or self.store.chat(job.cid)[-1].get('text') != said:
+                    self.store.chat_add(job.cid, 'agent', '智能体', said)
+                self.store.audit(job.cid, job.by, '核算设置待确认', period=settings['selected'], material_periods=settings['declared'],
+                                 sources=settings['sources'], model_requests=0)
+                job.result, job.message, job.status = 'NEEDS_SETTINGS', '核算期间与材料说明不同，等待确认设置', 'done'
+                return
+            if pending.get('waiting'):
+                write_text(settings_file, json.dumps({'waiting': False}, ensure_ascii=False))
             scenario = None
             if meta.get("scenario"):          # 编制模式：带上场景说明、输入模板检查和场景记忆
                 from bonus_agent.scenarios.context import prepare
                 scenario = prepare(self.registry, meta["scenario"], [d / "materials"], use_memory=meta.get("memory", True),
                                    period=meta.get("period"))
+                scenario.period_confirmation=meta.get('period_confirmation','')
             budget_dir = d / ".model_budget"
+            self._progress(job, '等待后台执行资源')
             with self.slots, cs.case_lock(budget_dir):
+                self._progress(job, '正在加载材料与已保存的计算合同，重验本版核算依赖；本地复算可能需要一些时间')
                 llm = self.llm_factory()
                 max_tokens = self.token_limit(job.cid)
                 budget = RunBudget.for_case(budget_dir / "usage.json", d / "out",
@@ -438,19 +589,47 @@ def _round_status(ar) -> str:
         def one(q):    # ar.pending 是 dict（model_dump）；原来按属性取，对话里显示成整段 dict
             get = q.get if isinstance(q, dict) else (lambda k, d=None: getattr(q, k, d))
             opts = get("options") or []
+            evidence = [f"\n  《{x['file']}》：{x['quote']}" for x in get('evidence', []) if x.get('ok') and x.get('file') and x.get('quote')]
             return (f"- {get('id', '')} {get('text', q)}"
                     + ''.join(f'\n  {label} {value}' for label, value in diagnosis_items(get('diagnosis')))
+                    + ''.join(evidence)
                     + "".join(f"\n  {chr(65 + i)}. {o}" for i, o in enumerate(opts[:6])))
         return (f"第 {ar.round} 轮暂停：有 {len(ar.pending)} 个问题需要你回答，回答前不出结果。\n"
-                + "\n".join(one(q) for q in qs)
-                + "\n怎么回答：在下方「问题」里选一项（选“其他”时写明怎么处理），点「保存答复」再点「运行下一轮」；"
-                  "也可以直接在对话框回复，如“Q3 选 A”或“Q3：同一简称下的编码合并计算”。回答后从停下的地方接着做。")
+                + "\n".join(one(q) for q in qs))
     if ar.status == 'AWAITING_TOTAL_CONFIRMATION':
-        return f'第 {ar.round} 轮已完成基础金额和总额独立复核。请核对「总额预核算」并确认，之后继续人员分配；尚未生成正式人员结果。'
+        return f'第 {ar.round} 轮已完成基础金额和总额独立复核，尚待本版本总额确认，未生成正式人员结果。'
     if ar.status == 'AWAITING_REVIEW':
         reason=getattr(ar.ws,'workflow',{}).get('review_error',{}).get('error','')
         return f'第 {ar.round} 轮必要独立复核未完成，已保留工作区，尚未出正式金额。\n{reason}'
     return f"第 {ar.round} 轮已出结果，请核对。" + (f"\n{ar.ws.summary}" if getattr(ar.ws, "summary", "") else "")
+
+
+def display_chat_text(message, rounds):
+    """Render old automatic status messages using current explanations.
+
+    Do not rewrite stored messages or replace a user's own words.
+    """
+    text = message['text']
+    if message.get('role') != 'agent':
+        return text
+    if match := re.search(r'(?:^|\n\n)第 (\d+) 轮没做完。', text):
+        recorded = next((r for r in rounds if r.get('n') == int(match[1]) and r.get('error')), None)
+        if recorded:
+            prefix = text[:match.start()].rstrip()
+            summary = f"第 {recorded['n']} 轮没做完。{to_text(recorded['error'], diagnosis=recorded.get('failure_context'))}"
+            return (prefix + '\n\n' if prefix else '') + summary + usage_text(recorded.get('usage'))
+    if re.match(r'第 \d+ 轮(?:暂停|没做完)|（没有完成）|这一轮', text):
+        return re.sub(r'(?m)^怎么(?:继续|回答)：[^\n]*\n?', '', text).rstrip()
+    return text
+
+
+def current_failure_context(last, fixed):
+    """Restore source locations missing from old low-level diagnostics, without
+    changing any recorded calculation, approval, or chat history."""
+    if fixed and fixed.get('status')=='FAILED' and last.get('error') and last['error']==fixed.get('error') and fixed.get('adaptive_diagnostic'):
+        from bonus_agent.commission_chain import _adaptive_failure_context, workflow_manifest
+        return _adaptive_failure_context(fixed['adaptive_diagnostic'],fixed,workflow_manifest(fixed.get('mode','sales_commission_v2')))
+    return last.get('failure_context')
 
 
 # ---------------- 问题答复 ----------------
@@ -462,6 +641,16 @@ def load_questions(out: Path) -> list[dict]:
 def render_diagnosis(details) -> str:
     items = diagnosis_items(details)
     return ('<dl>' + ''.join(f'<dt><b>{e(label)}</b></dt><dd>{e(value)}</dd>' for label, value in items) + '</dl>') if items else ''
+
+
+def inactive_question(q, workflow, last, period):
+    effect = workflow.get('batch_question_effects', {}).get(q['id'], {})
+    scope = workflow.get('applicability_questions', {}).get(q['id'], {})
+    pending = [p.get('id') if isinstance(p, dict) else p for p in (last.get('pending') or ())]
+    return bool(effect.get('version') and effect['version'] == workflow.get('view_basis_version')
+                and effect.get('question') == scope.get('question') and effect.get('scheme') == scope.get('scheme')
+                and last.get('period') == period and q['id'] not in pending
+                and not q.get('answer') and not q.get('withdrawn'))
 
 
 def _answer_updates(qs, form, user):
@@ -515,6 +704,7 @@ th{color:var(--mut);font-weight:500}td:not(:last-child),th{white-space:nowrap}.m
 button{background:var(--acc);color:#fff;border:0;border-radius:6px;padding:6px 14px;cursor:pointer;font:inherit}
 button.link{background:none;color:var(--bad);padding:0}header button.link{color:var(--acc)}input[type=text],input[type=password],textarea{width:100%;padding:6px;border:1px solid var(--line);border-radius:6px;background:var(--bg);color:var(--fg);font:inherit}
 .fail{border:1px solid var(--bad);border-radius:8px;padding:8px 12px;margin:8px 0} .q{border-top:1px solid var(--line);padding:10px 0}.q:first-of-type{border-top:0}.opt{display:block;margin:2px 0}
+.action-panel{border:2px solid var(--acc);padding:16px}.action-panel h2{color:var(--acc)}.action-panel button{padding:9px 18px}.action-panel p{margin:8px 0}.action-panel .secondary{margin-left:12px}dl{overflow-wrap:anywhere}dd{margin:0 0 10px 0}
 pre{white-space:pre-wrap;background:var(--bg);padding:8px;border-radius:6px;max-height:320px;overflow:auto;margin:0}
 .wrap{overflow-x:auto}.chat{max-height:480px;overflow-y:auto;margin-bottom:10px}
 .msg{margin:8px 0;display:flex;flex-direction:column}.msg.user{align-items:flex-end}
@@ -525,7 +715,7 @@ STATUS = {"OK": ("已出结果，待财务核对", "ok"), "NEEDS_CONFIRMATION": 
           "AWAITING_TOTAL_CONFIRMATION": ("总额已独立复核，等待财务确认后继续人员分配", "warn"),
           "REVISION_PENDING": ("已登记财务异议，旧版交付停止，等待修订", "warn"),
           "APPROVED": ("本版本总额已确认，等待人员核验", "warn"),
-          "FAILED": ("未完成", "bad")}
+         "FAILED": ("未完成", "bad"), "NEEDS_SETTINGS": ("核算设置等待确认", "warn")}
 
 
 def e(v) -> str:
@@ -559,12 +749,37 @@ def form(action: str, inner: str, csrf: str, upload: bool = False, inline: bool 
 
 def status_text(case: dict | None) -> str:
     if not case or not case.get("rounds"):
+        if case and case.get('_overview_only'):
+            return "<span class='mut'>已有核算记录，打开案卷查看详情</span>"
         return "<span class='mut'>还没有运行</span>"
     r = case["rounds"][-1]
     status = (cr.state_of(case) or {}).get('status') or r.get('status')
     label, cls = STATUS.get(status, (status, "mut"))
     conf = " · <span class='ok'>已确认</span>" if r.get("confirmed") and status=='OK' else ""
-    return f"第 {r['n']} 轮：<span class='{cls}'>{e(label)}</span>{conf}"
+    prefix = '最近记录 · ' if case.get('_overview_only') else ''
+    return f"{prefix}第 {r['n']} 轮：<span class='{cls}'>{e(label)}</span>{conf}"
+
+
+def running_case_body(cid: str, job: Job, u: dict) -> str:
+    """Poll only this small in-process job record while the writer is active.
+    Do not decode the full case/checkpoint, hash materials or rerun financial
+    checks for a browser refresh. The locked execution path owns those checks.
+    """
+    title = '总额确认：后台复算与版本核验' if job.phase == 'approval' else '智能体正在处理'
+    action = (f"<p><b>{e(title)}</b></p><p>{e(job.message or '已收到请求，等待后台执行')}</p>"
+              f"<p class='mut'>开始时间：{e(job.started.replace('T', ' '))}；最近进展：{e(job.updated_at.replace('T', ' '))}</p>"
+              "<p class='mut'>本轮尚未结束。可以离开或刷新页面，后台继续执行；不需要重复点击继续。请勿修改本轮材料。当前按轻量进度显示，完整底稿与核验记录在本轮结束后查看。</p>")
+    if job.cancel:
+        action += '<p class="warn">已收到停止请求，将在当前安全步骤结束后停止。</p>'
+    elif 'editor' in u['roles']:
+        action += form(f'/cases/{cid}/stop', '<button>停止</button>', u['csrf'])
+    steps = job.steps[-15:]
+    recent = (f"<p class='mut'>本轮已记录 {len(job.steps)} 步，最近的 {len(steps)} 步：</p>"
+              f"<pre>{e(chr(10).join(reversed(steps)))}</pre>" if steps else
+              '<p class="mut">正在准备或复核本地计算。尚未出现模型步骤不代表运行失败。</p>')
+    return (f"<section class='action-panel' id='next-action'><h2>下一步操作</h2>{action}</section>"
+            f"<section><h2>实时进度</h2>{recent}</section>"
+            f"<p><a href='/cases/{cid}'>刷新进度</a> · <a href='/'>返回案卷列表</a></p>")
 
 
 def pending_basis_confirmations(case: dict, out=None):
@@ -576,10 +791,15 @@ def pending_basis_confirmations(case: dict, out=None):
         if out:
             try:cr.validate_current(out,case)
             except cs.ConfirmError:return
-        basis=fixed.get('basis_view');digest=fixed.get('basis_digest')
+        from bonus_agent.commission_artifacts import REF,browse_basis,hydrate_state
+        if out and REF in fixed:hydrate_state(out,fixed,lightweight=True)
+        basis=browse_basis(fixed);digest=fixed.get('basis_digest')
+        # Light display uses the provenance-checked summary. The approval
+        # POST loads and hashes the entire artifact and replays actual sources.
+        shown_current=bool(fixed.get(REF,{}).get('digest')==digest) if REF in fixed else bool(basis and fingerprint(basis)==digest)
         if (fixed.get('status')=='AWAITING_TOTAL_CONFIRMATION' and basis and digest
                 and fixed.get('receipts',{}).get('basis_review',{}).get('status')=='PASS'
-                and not cr.approval_matches(fixed) and fingerprint(basis)==digest):
+                and not cr.approval_matches(fixed) and shown_current):
             yield SCHEME,basis,cr.receipt_token(fixed)
         return
     if not flow.get('enabled'):
@@ -613,10 +833,10 @@ def pending_basis_confirmations(case: dict, out=None):
         yield name, basis, digest
 
 
-def basis_confirmation_section(cid, out, case, csrf, approver, busy, current_issue=''):
+def basis_confirmation_section(cid, out, case, csrf, approver, busy, current_issue='', *, pending=None):
     """Always make the next financial action and the reason for blocking visible."""
     blocks=[]
-    for name,basis,digest in pending_basis_confirmations(case or {},out):
+    for name,basis,digest in (pending_basis_confirmations(case or {},out) if pending is None else pending):
         amounts='<br>'.join(f'{e(k)}：{e(v)} 元' for k,v in {'奖金池':basis['pool'],**basis['totals']}.items())
         block=f'<p><b>{e(name)}</b>：{amounts}<br>核算对象 {len(basis["objects"])} 个。请同时核对逐对象底稿和金额组成。</p>'
         if approver and not busy:
@@ -692,7 +912,8 @@ def commission_feedback_section(cid, out, case, csrf, editor, approver, busy):
             new_rule=("<p>完整新规则（含条件、公式、单位和适用范围）：<textarea name='value' rows='4' required placeholder='例如：提成总额=净销售额×提成率×回款及时率系数；回款数据以合同编号关联。'></textarea></p>" if dynamic else "<p>明确新值：<input name='value' type='text' required placeholder='例如 24、multiplicative、after_sum'></p>")
             fields=version+"<input type='hidden' name='kind' value='rule_change'>"+f"<p>替代或新增规则：<select name='field'>{''.join(available)}</select></p>"+new_rule+"<p>适用范围：<select name='scope'><option value='this_case'>仅本案</option><option value='this_period'>指定月份的场景</option><option value='future_periods'>从指定月份开始</option><option value='scenario'>场景指定有效区间</option></select></p>"+"<p>生效月份（跨案必填）：<input name='effective_from' type='month'> 终止月份（可选）：<input name='effective_to' type='month'></p>"+"<textarea name='description' rows='3' required placeholder='新规则、替代原因及适用范围；此操作是正式财务确认，不是期望答案。'></textarea>"+"<input name='evidence' type='text' placeholder='制度文件/会议/财务确认依据'>"+buttons
             body+='<details><summary><b>调整业务规则及登记适用版本</b></summary>'+form(action,fields,csrf)+'</details>'
-        projects=(state.get('basis_view') or {}).get('projects',{})
+        from bonus_agent.commission_artifacts import browse_basis
+        projects=browse_basis(state).get('projects',{})
         if projects and cr.roles_for_state(state):
             choices=''.join(f"<option value='{e(p)}'>{e(p)} · {e(v['alloc'])} 元</option>" for p,v in projects.items())
             roles=''.join(f"<option value='{e(k)}'>{e(v)}</option>" for k,v in cr.roles_for_state(state).items())
@@ -869,9 +1090,17 @@ def create_app(root: str | Path, llm_factory: Callable[[], object], *, max_paral
 
     @app.get("/", response_class=HTMLResponse)
     def index(u: dict = Depends(user)):
+        with runner.lock:
+            running = {cid for cid, job in runner.jobs.items() if job.status == 'running'}
+        def overview(cid, m, saved):
+            if cid in running:
+                return '<span class="warn">正在处理</span>'
+            if m.get('mode') == 'compute':
+                return '<span class=mut>计算</span>'
+            return status_text(saved)
         rows = "".join(f"<tr><td><a href='/cases/{cid}'>{e(m['name'])}</a></td><td>{e(scenario_label(m))}</td>"
-                       f"<td>{status_text(c) if m.get('mode') != 'compute' else '<span class=mut>计算</span>'}</td>"
-                       f"<td class='mut'>{e(m['created_by'])} · {e(m['created'][:16])}</td></tr>" for cid, m, c in store.cases())
+                       f"<td>{overview(cid,m,c)}</td>"
+                       f"<td class='mut'>{e(m['created_by'])} · {e(m['created'][:16])}</td></tr>" for cid, m, c in store.cases(running=running))
         scs, bad = scenarios()
         vers = {sc.id: registry.releases(sc.id) for sc in scs}
         srows = "".join(f"<tr><td><a href='/scenarios/{e(sc.id)}'>{e(sc.name)}</a></td>"
@@ -883,7 +1112,7 @@ def create_app(root: str | Path, llm_factory: Callable[[], object], *, max_paral
                              "<label><input type='radio' name='mode' value='author' checked> 编制：智能体读材料起草规则</label> "
                              "<label><input type='radio' name='mode' value='compute'> 计算：按已发布的规则版本直接算</label></p>"
                              f"<p>核算期间 <input type='text' name='period' placeholder='{PH}' style='max-width:22em'> "
-                             "<span class='mut'>编制时按期间筛选数据；计算时每次另选。不写则不按期间筛选</span></p>"
+                             "<span class='mut'>提成奖金场景必须明确核算期间。可先填写，也可在上传后采用材料中明确写出的期间；其他场景按实际要求填写。</span></p>"
                              "<p><label class='mut'><input type='checkbox' name='memory' value='1' checked> 编制时参考场景记忆"
                              "（以前确认过的口径；评测时可取消）</label></p>"
                              "<p><button>新建案卷</button></p>", u["csrf"]) if "editor" in u["roles"] else ""
@@ -954,51 +1183,69 @@ def create_app(root: str | Path, llm_factory: Callable[[], object], *, max_paral
     @app.get("/cases/{cid}", response_class=HTMLResponse)
     def view(cid: str, request: Request, u: dict = Depends(user)):
         d = case_dir(cid)
-        m, case, out = store.meta(cid), cs.load_case(d / "out"), d / "out"
+        m, out = store.meta(cid), d / "out"
         csrf, job = u["csrf"], runner.jobs.get(cid)
         editor, approver, busy = "editor" in u["roles"], "approver" in u["roles"], runner.running(cid)
         msg = request.query_params.get("msg", "")
         parts = [f"<h1>{e(m['name'])}</h1>"]
         if msg:
             parts.append(f"<section class='warn'>{e(msg)}</section>")
-        if busy:
-            parts.append("<section class='warn'>智能体正在处理中，请勿修改材料或案卷目录里的文件；"
-                         "需要补充或更正材料，请等本轮结束后再上传。</section>")
+        if busy and job:
+            # Return before loading any heavy case state, including after a
+            # successful POST that scheduled approval or a new calculation.
+            parts.append(running_case_body(cid, job, u))
+            return page(m['name'], ''.join(parts), u, refresh=True)
         if m.get("mode") == "compute":
             return page(m["name"], "".join(parts + compute_sections(cid, m, u)), u)
+        from bonus_agent.commission_artifacts import ArtifactIntegrityError
+        try:case = cs.load_case(out,lightweight=True)
+        except ArtifactIntegrityError as exc:
+            return page(m['name'],''.join(parts)+f"<section class='warn'><h2>核算证据需要恢复</h2><p>{e(str(exc))}</p><p>未改变原有审批或历史结果，请恢复完整证据或联系维护人员；重复点击运行不会修复丢失的证据。</p></section>",u)
         if m.get("scenario"):
             parts.append(f"<p class='mut'>场景：<a href='/scenarios/{e(m['scenario'])}'>{e(scenario_label(m))}</a>"
-                         + ("" if m.get("memory", True) else "（不参考场景记忆）") + "</p>")
+                         + ("；场景记忆：开启" if m.get("memory", True) else "；场景记忆：关闭（不参考场景记忆）") + "</p>")
         ptext = f"核算期间：{m['period']}" if m.get("period") else "核算期间：未指定（不按期间筛选）"
         if editor and not busy:
-            parts.append(form(f"/cases/{cid}/period", f"<p class='mut'>{e(ptext)} <input type='text' name='period' "
+            memory = ("<input type='hidden' name='edit_memory' value='1'><label class='mut'><input type='checkbox' name='memory' value='1'"
+                      + (" checked" if m.get('memory', True) else "") + "> 编制时参考场景记忆（全新独立自测请取消）</label>") if m.get('scenario') else ''
+            parts.append("<div id='case-settings'>" + form(f"/cases/{cid}/period", f"<p class='mut'>{e(ptext)} <input type='text' name='period' "
                                                        f"value='{e(m.get('period') or '')}' placeholder='{PH}' style='max-width:18em'> "
-                                                       "<button>改期间</button>（下一轮起生效）</p>", csrf, inline=True))
+                                                        f"{memory} <button>保存核算设置</button>（下一轮起生效）</p>", csrf, inline=True) + "</div>")
         else:
             parts.append(f"<p class='mut'>{e(ptext)}</p>")
+        settings_report = runner.period_report(cid, m)
+        settings_wait = bool(settings_report and m.get('period_confirmation') != settings_report['signature'])
         last = (case or {}).get("rounds", [{}])[-1] if case else {}
         fixed_saved=cr.state_of(case)
+        saved_failure=current_failure_context(last,fixed_saved)
         revision=cr.active(cr.load(out)) if fixed_saved else None
         current_issue=''
+        pending_confirmations=None
         if fixed_saved:
+            pending_confirmations=[]
             try:cr.validate_current(out,case,final=last.get('status')=='OK')
             except cs.ConfirmError as err:current_issue=str(err)
-            if not current_issue and fixed_saved.get('status')=='AWAITING_TOTAL_CONFIRMATION' and not list(pending_basis_confirmations(case)):
-                current_issue='本版总额复核回执或金额凭据不完整，需要重新核验后确认。'
+            if not current_issue and fixed_saved.get('status')=='AWAITING_TOTAL_CONFIRMATION':
+                # Avoid hashing the entire basis and validating the original
+                # materials twice in one page render. The actual POST still
+                # executes the full independent approval checks.
+                pending_confirmations=list(pending_basis_confirmations(case))
+                if not pending_confirmations:
+                    current_issue='本版总额复核回执或金额凭据不完整，需要重新核验后确认。'
         info = f"<p>{status_text(case)}</p>"
+        if settings_wait and not busy:
+            info += '<p class="warn">当前核算设置需确认；下一次计算不会在确认前发送模型请求。以下保留已有轮次的状态。</p>'
         if current_issue:info+=f"<p class='warn'>{e(current_issue)} 历史文件可查看，不是当前有效交付。</p>"
         if last.get("summary"):
             info += f"<p class='mut'>方案概述：{e(last['summary'])}</p>"
         failed = (job.status == "failed" if job and not busy else False) or (last.get("status") == "FAILED" and not busy)
-        if last.get("error") or (job and job.status == "failed" and not busy):
+        failure_view = None
+        if not busy and (last.get("error") or (job and job.status == "failed")):
             error = (job.message if job and job.status == "failed" else "") or last.get("error", "")
-            saved = last.get('failure_context') if error == last.get('error') else None
+            saved = saved_failure if error == last.get('error') else None
             x = explain_failure(error, workspace=(case or {}).get('workspace'), diagnosis=saved)
+            failure_view = x
             info += (f"<div class='fail'><p class='bad'><b>{e(x['title'])}</b></p>{render_diagnosis(x['diagnosis'])}"
-                     + f"<p>{e(x['advice'])}</p>"
-                     + (form(f"/cases/{cid}/run", "<p><button>重试</button> <span class='mut'>不补充信息，从上一轮做到的地方接着做"
-                                                 "（网络断了、步数或用量用完、手动停止后用）。需要补充说明或材料时，"
-                                                 "在下方对话框写清楚后点「发送」</span></p>", csrf) if editor and failed else "")
                      + f"<details><summary class='mut'>详细信息（给开发排查）</summary><pre>{e(x['detail'])}</pre></details></div>")
         if model_name:
             info += f"<p class='mut'>模型：{e(model_name)}</p>"
@@ -1010,26 +1257,60 @@ def create_app(root: str | Path, llm_factory: Callable[[], object], *, max_paral
         if job:
             cls = "warn" if job.status == "running" else "bad" if job.status == "failed" else STATUS.get(job.result, ("", "mut"))[1]
             head = ("正在运行……" if job.status == "running" else
-                    "本轮未完成（原因和处理办法见上方）" if job.status == "failed" or job.result == "FAILED" else job.message)
+                    "本轮未完成（具体原因见状态说明）" if job.status == "failed" or job.result == "FAILED" else job.message)
+            if job.result=='NEEDS_SETTINGS' and not settings_wait and not busy:
+                head='核算设置已保存，尚未开始计算'
             info += (f"<p class='{cls}'>{e(head)}（{e(job.by)}，{e(job.started[11:16])} 开始）</p>"
                      # 最新的一步放在最上面：页面每 3 秒刷新一次会回到顶部，倒序才能一眼看到最新进展
                      + (f"<p class='mut'>最近 {min(len(job.steps), 15)} 步，最新的在最上面：</p>"
                         f"<pre>{e(chr(10).join(reversed(job.steps[-15:])))}</pre>" if job.steps else ""))
-        if editor and busy and job and job.status == "running":
-            info += form(f"/cases/{cid}/stop", "<p><button>停止</button> <span class='mut'>当前这一步做完后停下，已做的部分会保存</span></p>"
-                         if not job.cancel else "<p class='mut'>正在停止……</p>", csrf)
-        if editor and not busy:
-            if fixed_saved and fixed_saved.get('status')=='AWAITING_TOTAL_CONFIRMATION' and not current_issue:
-                info+="<p class='mut'>本版总额已完成复核，下一步是审批确认；金额有误才发起财务修订。</p>"
-            elif fixed_saved and fixed_saved.get('status')=='AWAITING_TOTAL_CONFIRMATION' and current_issue:
-                info+=form(f'/cases/{cid}/run','<p><button>重新核验总额（保留已核验节点）</button></p>',csrf)
-            else:
-                info += form(f"/cases/{cid}/run", "<p><button>运行下一轮</button> <label class='mut'><input type='checkbox' "
-                                                  "name='new' value='1'> 从头开始（不接着上一轮）</label></p>", csrf)
+        qs = load_questions(out)
+        if fixed_saved:
+            withdrawn={q['id']:q.get('withdrawn') for q in fixed_saved.get('questions',[]) if q.get('withdrawn')}
+            for q in qs:
+                if q['id'] in withdrawn:q['withdrawn']=withdrawn[q['id']]
+        workflow = (case or {}).get('workspace', {}).get('workflow', {})
+        waiting_questions = [q for q in qs if q.get('blocking', True) and not q.get('withdrawn') and not q.get('answer')
+                             and not inactive_question(q, workflow, last, m.get('period'))]
+        action = ''
+        if busy:
+            action = '<p>智能体正在处理，已完成的部分会保存。</p>'
+            if editor and job and job.status == 'running':
+                action += form(f'/cases/{cid}/stop', '<button>停止</button>' if not job.cancel else '<p class="mut">正在停止……</p>', csrf)
+        elif settings_wait:
+            declared=settings_report['declared']
+            action = '<p class="warn"><b>先核对核算期间</b>：'+('材料写的是 '+e('、'.join(declared)) if declared else '材料中未找到明确的本次核算期间')+'，当前设置为 '+e(settings_report['selected'] or '未填写')+'。</p>'
+            action += '<p>请明确本次实际要算的期间。系统不会擅自更改计算范围。</p>'
+            if editor:
+                action += '<p><a href="#case-settings">修改核算期间或场景记忆</a></p>'
+                if len(declared)==1:
+                    action += form(f'/cases/{cid}/period', f"<input type='hidden' name='period' value='{e(declared[0])}'><input type='hidden' name='adopt_period' value='{e(settings_report['signature'])}'><button>采用材料中的核算期间（{e(declared[0])}）</button>", csrf)
+                if settings_report['selected']:
+                    action += form(f'/cases/{cid}/run', f"<input type='hidden' name='confirm_period' value='{e(settings_report['signature'])}'><button>确认按当前期间核算</button>", csrf)
+        elif fixed_saved and fixed_saved.get('status')=='AWAITING_TOTAL_CONFIRMATION' and not current_issue:
+            action = '<p>本版总额已完成复核。<a href="#basis-confirmation">核对总额并确认</a>，之后计算人员金额；金额有误才登记财务修订。</p>'
+        elif fixed_saved and fixed_saved.get('status')=='AWAITING_TOTAL_CONFIRMATION' and current_issue:
+            if editor:action=form(f'/cases/{cid}/run','<p><button>重新核验总额（保留已核验节点）</button></p>',csrf)
+        elif last.get('status')=='NEEDS_CONFIRMATION' and waiting_questions:
+            action = f'<p>有 {len(waiting_questions)} 个待回答事项。<a href="#questions">查看问题和材料依据</a>，保存明确答复后再运行。</p>'
+        elif editor and failed:
+            repeated=bool(failure_view and (failure_view.get('diagnosis') or {}).get('retry_blocked'))
+            button='检查修复版本后续跑' if repeated else '重试'
+            action = (f"<p>{e(failure_view['advice'])}</p>" if failure_view else '')
+            if repeated:action+='<p class="warn">同一问题已经反复核验。请等待程序修复，或在确有实际变化时更正材料、规则或答复；单独重复点击不会解决原问题。</p>'
+            action+=form(f'/cases/{cid}/run',f'<button>{button}</button> <span class="mut">保留已完成的检查，从停点继续</span>',csrf)
+        elif editor:
+            button='运行下一轮' if last else '开始核算'
+            action = form(f'/cases/{cid}/run', f"<p><button>{button}</button></p><details><summary class='mut'>高级操作</summary><label class='mut'><input type='checkbox' name='new' value='1'> 从头开始（不接着上一轮）</label></details>",csrf)
+        if not busy and editor and waiting_questions and last.get('status')!='NEEDS_CONFIRMATION':
+            action += '<p><a href="#questions">查看仍未回答的问题</a></p>'
+        if action:
+            parts.append(f"<section class='action-panel' id='next-action'><h2>下一步操作</h2>{action}</section>")
         parts.append(f"<section><h2>状态</h2>{info}</section>")
         # Approval is the primary next action, not buried under revision forms,
         # logs and historical downloads. Viewers can see exactly why it is disabled.
-        parts.append(basis_confirmation_section(cid,out,case,csrf,approver,busy,current_issue))
+        if not settings_wait:
+            parts.append(basis_confirmation_section(cid,out,case,csrf,approver,busy,current_issue,pending=pending_confirmations))
         # Fixed-chain progress uses actual per-node receipts, not number of
         # generic tool calls. A running CLI acceptance writes the same atomic
         # checkpoint as the web worker, so it can also be inspected here.
@@ -1037,8 +1318,13 @@ def create_app(root: str | Path, llm_factory: Callable[[], object], *, max_paral
         checkpoint=out/'commission_checkpoint.json'
         if checkpoint.is_file():
             try:
-                live=json.loads(checkpoint.read_text(encoding='utf-8'))
-                if (not revision or live.get('revision_id')==revision['id']) and (not fixed or live.get('checkpoint_at',0)>=fixed.get('checkpoint_at',0)):fixed=live
+                # The large checkpoint contains the same traces as the saved
+                # case. Never decode a second enormous snapshot for progress.
+                if checkpoint.stat().st_size <= MAX_BROWSE_SNAPSHOT_BYTES:
+                    live=json.loads(checkpoint.read_text(encoding='utf-8'))
+                    if (not revision or live.get('revision_id')==revision['id']) and (not fixed or live.get('checkpoint_at',0)>=fixed.get('checkpoint_at',0)):fixed=live
+                else:
+                    parts.append('<p class="mut">完整执行检查点较大；以下展示最近保存的案卷节点，详细过程见运行日志。</p>')
             except (OSError,ValueError):pass
         if fixed:
             names=[('inventory','来源盘点'),('scope_mapping','项目四键/首发/毛利/欠款'),('reference_mapping','历史/预算/库存/逾期数据'),
@@ -1057,10 +1343,29 @@ def create_app(root: str | Path, llm_factory: Callable[[], object], *, max_paral
                 lines.append(f"<tr><td>{e(label)}</td><td class='{'ok' if passed else 'warn'}'>{e(text)}</td><td>{e(r.get('reviewer') or r.get('model') or '程序')}</td></tr>")
             parts.append("<section><h2>"+('自适应提成核算节点' if adaptive_view else '固定提成核算节点')+"</h2><p class='mut'>节点通过代表已保存本版本验收回执；实际财务金额仍须独立核对。</p>"
                          "<div class='wrap'><table><thead><tr><th>节点</th><th>状态</th><th>处理者</th></tr></thead><tbody>"+''.join(lines)+"</tbody></table></div>"
-                         +(f"<p class='bad'>{e(fixed['error'])}</p>" if fixed.get('status')=='FAILED' and fixed.get('error') else '')+"</section>")
+                         +(f"<details><summary class='mut'>本轮技术诊断</summary><pre>{e(fixed['error'])}</pre></details>" if fixed.get('status')=='FAILED' and fixed.get('error') else '')+"</section>")
+        if fixed:
+            if fixed.get('segment_records'):
+                intervals=''.join(f"<li>{e(r['period'])}：{e({'BASIS_REVIEWED':'独立总额复核完成','OK':'人员归属完成'}.get(r.get('status'),r.get('status','待执行')))}；实际生效规则 {len(r.get('rules',[]))} 条</li>" for r in fixed['segment_records'])
+                parts.append('<section><h2>制度适用区间</h2><p>按实际生效月份分段独立核算；财务只确认一次全期总额，人员原值全期累计后才按实际规则舍入。</p><ul>'+intervals+'</ul></section>')
+            if memory:=fixed.get('adaptive_memory'):
+                saved=memory.get('saved') or {}
+                parts.append(f"<section><h2>本案记忆使用</h2><p>{'已启用：同原件才提供历史候选，并须重新核验' if memory.get('enabled') else '未启用跨案经验'}</p><p>可用规则候选 {e(memory.get('source_candidates',0))} 项；已验证技术经验 {e(memory.get('verified_lessons',0))} 项。{'本轮新增/更新规则候选 '+str(saved.get('sources',0))+' 项。' if saved else ''}</p>"+(f"<p class='warn'>{e(memory['warning'])}</p>" if memory.get('warning') else '')+'</section>')
+            if risks:=(fixed.get('indicator_risk') or {}).get('metrics'):
+                ranked=sorted(risks.items(),key=lambda kv:(kv[1].get('score') is not None,kv[1].get('score') if kv[1].get('score') is not None else -1,kv[0]))[:8]
+                risk_rows=''.join(f"<li>{e(v.get('label',k))}：{e('暂无运行证据' if v.get('score') is None else str(v['score'])+' / 100')}；{e('、'.join(v.get('reasons',[])+[reason for x in v.get('examples',[])[:1] for reason in x.get('reasons',[])]))}</li>" for k,v in ranked)
+                parts.append('<section><h2>实际指标证据风险</h2><p>按实际反例、依赖和证据分排序；低分不等于算错，高分也不是正确概率。详细指标见完整核算记录。</p><ul>'+risk_rows+'</ul></section>')
         if fixed_saved:parts.append(commission_feedback_section(cid,out,case,csrf,editor,approver,busy))
+        rounds=(case or {}).get('rounds', [])
+        if rounds and saved_failure:
+            rounds=[*rounds[:-1],{**rounds[-1],'failure_context':saved_failure}]
+        chat_messages=store.chat(cid)[-40:]
         msgs = "".join(f"<div class='msg {m['role']}'><div class='mut'>{e(m['user'])} · {e(m['at'][5:16].replace('T', ' '))}</div>"
-                       f"<div class='bubble'>{e(m['text'])}</div></div>" for m in store.chat(cid)[-40:])
+                       f"<div class='bubble'>{e(display_chat_text(m,rounds))}</div></div>" for m in chat_messages)
+        if settings_wait:
+            notice=settings_explanation(settings_report)
+            if not chat_messages or chat_messages[-1].get('text')!=notice:
+                msgs+=f"<div class='msg agent'><div class='mut'>系统 · 当前核算设置检查</div><div class='bubble'>{e(notice)}</div></div>"
         if busy and job and job.steps:
             msgs += "<div class='msg agent'><div class='bubble mut'>正在处理……</div></div>"
         box = form(f"/cases/{cid}/chat", "<textarea name='text' rows='3' placeholder='直接问结果（如：E001 的季度奖怎么算的？），"
@@ -1076,26 +1381,13 @@ def create_app(root: str | Path, llm_factory: Callable[[], object], *, max_paral
         n_mat = sum(1 for p in (d / "materials").rglob("*") if p.is_file())
         files = (f"<details><summary class='mut'>已有材料 {n_mat} 个（查看、下载、删除）</summary>{mats}</details>"
                  f"<details><summary class='mut'>期望结果（只用于核对）</summary>{exps}</details>")
-        parts.append(f"<section><h2>对话</h2><div class='chat'>{msgs or '<p class=mut>还没有对话。先附上材料发送，智能体就开始处理</p>'}</div>"
-                     f"{box}{files}</section>")
+        chat_section=f"<section id='conversation'><h2>对话</h2><div class='chat'>{msgs or '<p class=mut>还没有对话。先附上材料发送，智能体就开始处理</p>'}</div>{box}{files}</section>"
         # 问题
-        qs = load_questions(out)
-        if fixed_saved:
-            # Current persisted withdrawal states take precedence over an old
-            # questions.yaml that predates the financial revision.
-            withdrawn={q['id']:q.get('withdrawn') for q in fixed_saved.get('questions',[]) if q.get('withdrawn')}
-            for q in qs:
-                if q['id'] in withdrawn:q['withdrawn']=withdrawn[q['id']]
         if qs:
             items = []
-            workflow = (case or {}).get('workspace', {}).get('workflow', {})
             for q in qs:
                 effect = workflow.get('batch_question_effects', {}).get(q['id'], {})
-                scope = workflow.get('applicability_questions', {}).get(q['id'], {})
-                inactive = (effect.get('version') and effect['version'] == workflow.get('view_basis_version')
-                            and effect.get('question') == scope.get('question') and effect.get('scheme') == scope.get('scheme')
-                            and last.get('period') == m.get('period') and q['id'] not in last.get('pending', ())
-                            and not q.get('answer') and not q.get('withdrawn'))
+                inactive = inactive_question(q, workflow, last, m.get('period'))
                 state = (f"<span class='mut'>已撤回：{e(q['withdrawn'])}</span>" if q.get("withdrawn") else
                          f"<span class='ok'>已答复：{e(q['answer'])}</span>" + (f"<span class='mut'>（{e(q.get('answered_by'))} "
                                                                              f"{e(str(q.get('answered_at', ''))[:16])}）</span>"
@@ -1128,7 +1420,8 @@ def create_app(root: str | Path, llm_factory: Callable[[], object], *, max_paral
             if (editor or (fixed_saved and approver)) and not busy:
                 body = form(f"/cases/{cid}/answers", body + "<p><button>保存答复</button> "
                                                            "<span class='mut'>保存后点“运行下一轮”</span></p>", csrf)
-            parts.append(f"<section><h2>问题</h2>{body}</section>")
+            parts.append(f"<section id='questions'><h2>待确认的业务问题与答复记录</h2>{body}</section>")
+        parts.append(chat_section)
         # 口径单
         if (out / rv.FILE).exists():
             parts.append(review_section(cid, out, csrf, approver and not busy))
@@ -1370,6 +1663,16 @@ def create_app(root: str | Path, llm_factory: Callable[[], object], *, max_paral
         f = await posted(request, u)
         if not any((d / "materials").iterdir()):
             return back(cid, "还没有材料，请先上传")
+        if f.get('confirm_period'):
+            idle(cid)
+            meta = store.meta(cid)
+            check = runner.period_report(cid, meta)
+            if not check or not check['selected'] or not hmac.compare_digest(str(f['confirm_period']), check['signature']):
+                return back(cid, '核算设置或材料已变化，请重新核对期间')
+            meta['period_confirmation'] = check['signature']
+            store.save_meta(cid, meta)
+            store.audit(cid, u['display'], '确认本次核算期间', period=check['selected'], material_periods=check['declared'],
+                        signature=check['signature'])
         fix = rv.instruction(d / "out") if f.get("new") != "1" else ""
         try:
             if fix:                   # 口径单上标了有误：作为修改要求交给智能体，改完重新试算（start 会把它记进对话，这里不再重复记）
@@ -1467,19 +1770,14 @@ def create_app(root: str | Path, llm_factory: Callable[[], object], *, max_paral
     @app.post('/cases/{cid}/confirm-totals')
     async def confirm_totals(cid: str, request: Request, u: dict = Depends(user)):
         need(u, 'approver')
-        d = case_dir(cid)
+        case_dir(cid)
         idle(cid)
         f = await posted(request, u)
         try:
-            result = cs.confirm_totals(d / 'out', str(f.get('scheme', '')), str(f.get('digest', '')), u['display'])
-        except cs.ConfirmError as err:
-            store.audit(cid, u['display'], '总额确认被拒绝', reason=str(err))
-            return back(cid, f'不能确认：{err}')
-        if result.get('already_confirmed'):
-            return back(cid, '本版总额已确认，请查看当前核算进度')
-        store.audit(cid, u['display'], '确认核算总额', scheme=result['scheme'], digest=result['digest'])
-        runner.start(cid, u['display'])
-        return back(cid, '总额已确认，继续计算人员金额')
+            runner.start_confirmation(cid, u['display'], str(f.get('scheme', '')), str(f.get('digest', '')))
+        except RuntimeError as err:
+            raise HTTPException(409, str(err)) from None
+        return back(cid, '已收到总额确认请求，正在后台复算和核验；通过后自动计算人员金额')
 
     @app.post("/cases/{cid}/confirm")
     async def confirm(cid: str, request: Request, u: dict = Depends(user)):
@@ -1556,27 +1854,41 @@ def create_app(root: str | Path, llm_factory: Callable[[], object], *, max_paral
         except ValueError as err:
             return back(cid, str(err))
         m = store.meta(cid)
-        if period!=m.get('period'):
+        if f.get('adopt_period'):
+            check=runner.period_report(cid,m)
+            if not check or check['declared']!=[period] or not hmac.compare_digest(str(f['adopt_period']),check['signature']):
+                return back(cid,'材料或核算设置已经变化，请重新核对本次期间')
+        memory = f.get('memory') == '1' if m.get('scenario') and f.get('edit_memory') == '1' else m.get('memory', True)
+        period_changed = period != m.get('period')
+        memory_changed = memory != m.get('memory', True)
+        if period_changed or memory_changed:
             out=case_dir(cid)/'out'
             try:
                 with cs.case_lock(out):
                     obj=cs.load_case(out)
                     if fixed:=cr.state_of(obj):
-                        if fixed.get('mode')=='sales_commission_v2':
-                            from bonus_core.data.period import Period
-                            if Period.parse(period) is None:raise ValueError('必须明确核算期间')
-                        else:
-                            from bonus_agent.commission_chain import one_month
-                            one_month(period)
-                        cr.submit_locked(out,obj,by=u['display'],kind='material_correction',description=f"核算期间由 {m.get('period')} 改为 {period}")
-            except (ValueError,cs.CaseBusyError) as err:return back(cid,f'不能修改本案卷期间：{err}')
+                        if period_changed:
+                            if fixed.get('mode')=='sales_commission_v2':
+                                from bonus_core.data.period import Period
+                                if Period.parse(period) is None:raise ValueError('必须明确核算期间')
+                            else:
+                                from bonus_agent.commission_chain import one_month
+                                one_month(period)
+                        description = []
+                        if period_changed:description.append(f"核算期间由 {m.get('period')} 改为 {period}")
+                        if memory_changed:description.append('场景记忆改为'+('开启' if memory else '关闭'))
+                        cr.submit_locked(out,obj,by=u['display'],kind='material_correction',description='；'.join(description))
+            except (ValueError,cs.CaseBusyError) as err:return back(cid,f'不能修改本案卷设置：{err}')
+            m.pop('period_confirmation', None)
         if period:
             m["period"] = period
         else:
             m.pop("period", None)
+        if m.get('scenario'):
+            m['memory'] = memory
         store.save_meta(cid, m)
-        store.audit(cid, u["display"], "修改核算期间", period=period or "不指定")
-        return back(cid, f"核算期间改为 {period or '不指定'}，下一轮起生效")
+        store.audit(cid, u["display"], "修改核算设置", period=period or "不指定", **({'memory':memory} if m.get('scenario') else {}))
+        return back(cid, f"核算期间设为 {period or '不指定'}，下一轮起生效")
 
     @app.post("/cases/{cid}/publish")
     async def publish(cid: str, request: Request, u: dict = Depends(user)):
@@ -1669,6 +1981,12 @@ def create_app(root: str | Path, llm_factory: Callable[[], object], *, max_paral
                         f"<span class='mut'>（{e(x.get('version', ''))}，{e(x.get('by', ''))}）</span></div></div>" for x in mem)
         if mem and approver:
             mrows = form(f"/scenarios/{sid}/memory/delete", mrows + "<p><button>删除选中的记忆</button></p>", u["csrf"])
+        adaptive_summary=''
+        if sc.execution in ('sales_commission_v1','sales_commission_v2'):
+            from bonus_agent.adaptive_memory import AdaptiveMemory
+            stored_memory=AdaptiveMemory(registry.data_dir(sid)/'adaptive_memory.json',sid)
+            adaptive_summary=f"<p><b>自适应核算实际经验：</b>已验证规则原件候选 {len(stored_memory.data['sources'])} 项；已验证修复经验 {len(stored_memory.data['repairs'])} 项。候选只在原件一致时参考，当前批仍须重新独立复核，不继承金额、人员结果或审批。</p>"
+            if stored_memory.warning:adaptive_summary+=f"<p class='warn'>{e(stored_memory.warning)}</p>"
         body = (f"<h1>{e(sc.name)}</h1><section><p>{e(sc.description)}</p><p class='mut'>场景包：{e(sc.dir)}</p>"
                 f"<p class='mut'>规则版本和记忆：{e(registry.data_dir(sid))}</p></section>"
                 f"<section><h2>场景说明</h2>" + (f"<pre>{e(guide)}</pre>" if guide else "<p class='mut'>还没有场景说明（guide.md）</p>") + "</section>"
@@ -1676,7 +1994,7 @@ def create_app(root: str | Path, llm_factory: Callable[[], object], *, max_paral
                 f"<section><h2>规则版本</h2>" + (f"<div class='wrap'><table><tr><th>版本</th><th>发布人</th><th>时间</th><th>说明</th><th>来源</th><th>验收</th></tr>{vrows}</table></div>"
                                               if rels else "<p class='mut'>还没有发布</p>") + "</section>"
                 f"<section><h2>场景记忆</h2><p class='mut'>发布规则版本时记下的、财务确认过的口径，编制时交给智能体参考。</p>"
-                + (mrows or "<p class='mut'>还没有</p>") + "</section>")
+                + adaptive_summary + (mrows or "<p class='mut'>尚无旧版规则发布记忆</p>") + "</section>")
         return page(sc.name, body, u)
 
     @app.post("/scenarios/{sid}/memory/delete")

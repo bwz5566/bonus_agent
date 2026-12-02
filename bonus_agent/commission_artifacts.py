@@ -1,0 +1,118 @@
+"""Immutable amount/evidence snapshots, separate from hot execution state.
+
+The existing basis digest is the content address. A reference is never an
+authorization: financial readers reload and verify the complete object. Web
+browsers may use a small, explicitly display-only projection; all write and
+approval paths use full verified evidence. Old inline states remain readable.
+"""
+from __future__ import annotations
+
+import hashlib
+import json
+import re
+from pathlib import Path
+
+from bonus_agent.infra.atomic import write_text
+from bonus_agent.recovery import fingerprint
+
+REF='basis_view_ref'
+PREVIEW='basis_view_preview'
+STORE='commission_artifacts'
+
+
+class ArtifactIntegrityError(ValueError):
+    pass
+
+
+def _path(out,ref):
+    if not isinstance(ref,str) or not re.fullmatch(r'[0-9a-f]{64}',ref):
+        raise ArtifactIntegrityError('核算证据引用不是合法内容指纹')
+    out=Path(out)
+    # Historical manifests share the immutable store of their owning case.
+    if out.parent.name=='history':out=out.parent.parent
+    return out/STORE/(ref+'.json')
+
+
+def _file_digest(path):
+    h=hashlib.sha256()
+    with path.open('rb') as f:
+        for chunk in iter(lambda:f.read(1024*1024),b''):h.update(chunk)
+    return h.hexdigest()
+
+
+def _preview(basis):
+    return {'pool':basis['pool'],'totals':basis['totals'],'objects':list(basis['objects']),
+            'projects':{key:{'alloc':p['alloc']} for key,p in basis['projects'].items()}}
+
+
+def _check_reference(out,state):
+    ref=state.get(REF)
+    if not isinstance(ref,dict) or ref.get('version')!=1 or ref.get('digest')!=state.get('basis_digest'):
+        raise ArtifactIntegrityError('项目证据引用与当前金额版本不一致，不能沿用确认')
+    path=_path(out,ref['digest']);preview=state.get(PREVIEW)
+    if not isinstance(preview,dict) or fingerprint(preview)!=ref.get('preview_digest'):
+        raise ArtifactIntegrityError('项目金额展示摘要损坏，与证据引用不匹配')
+    if not path.is_file() or path.stat().st_size!=ref.get('bytes'):
+        raise ArtifactIntegrityError(f'本版项目完整核算证据缺失或长度不一致：{path.name}；保留原审批，请恢复完整案卷证据后核验')
+    return path,ref
+
+
+class StateProjection:
+    """One writer per run. A basis view is assigned once per basis generation.
+
+    The chain creates a detached jsonable snapshot at that boundary, then
+    only reads it or replaces/removes it. Cache by that object identity, not
+    by a model-provided digest, so every new generation is independently
+    hashed before the first hot manifest can reference it.
+    """
+    def __init__(self,out):
+        self.out=Path(out);self._basis=None;self._ref=None;self._preview=None
+
+    def project(self,state):
+        if state.get('mode')!='sales_commission_v2':return state
+        if REF in state and 'basis_view' not in state:
+            _check_reference(self.out,state);return state
+        result={k:v for k,v in state.items() if k not in ('basis_view',REF,PREVIEW)}
+        basis=state.get('basis_view')
+        if basis is None:return result
+        if basis is not self._basis or state.get('basis_digest')!=(self._ref or {}).get('digest'):
+            # This serialization is exactly recovery.fingerprint's authority.
+            raw=json.dumps(basis,ensure_ascii=False,sort_keys=True,default=str)
+            data=raw.encode('utf-8');digest=hashlib.sha256(data).hexdigest()
+            if digest!=state.get('basis_digest'):
+                raise ArtifactIntegrityError('本次项目完整证据与声明金额指纹不一致；禁止保存为已核验版本')
+            path=_path(self.out,digest)
+            if path.exists():
+                if _file_digest(path)!=digest:raise ArtifactIntegrityError(f'已存在的不可变核算证据损坏：{path.name}')
+            else:write_text(path,raw)
+            preview=_preview(basis)
+            self._basis=basis;self._preview=preview
+            self._ref={'version':1,'digest':digest,'bytes':len(data),'preview_digest':fingerprint(preview)}
+        result[REF]=dict(self._ref);result[PREVIEW]=self._preview
+        return result
+
+
+def hydrate_state(out,state,*,lightweight=False):
+    if not state or REF not in state:return state
+    path,ref=_check_reference(out,state)
+    if lightweight:return state
+    raw=path.read_bytes()
+    if hashlib.sha256(raw).hexdigest()!=ref['digest']:
+        raise ArtifactIntegrityError(f'本版项目完整核算证据指纹不一致：{path.name}；不能据此确认金额')
+    basis=json.loads(raw)
+    if _preview(basis)!=state[PREVIEW]:raise ArtifactIntegrityError('项目摘要与完整证据不一致')
+    return {**{k:v for k,v in state.items() if k not in (REF,PREVIEW)},'basis_view':basis}
+
+
+def transform_case(out,case,*,write=False,lightweight=False):
+    if not case:return case
+    workspace=case.get('workspace',{});flow=workspace.get('workflow',{});state=flow.get('fixed_commission')
+    if not state:return case
+    transformed=StateProjection(out).project(state) if write else hydrate_state(out,state,lightweight=lightweight)
+    if transformed is state:return case
+    return {**case,'workspace':{**workspace,'workflow':{**flow,'fixed_commission':transformed}}}
+
+
+def browse_basis(state):
+    """Display only. Do not pass the projection to computation or approval."""
+    return state.get('basis_view') or state.get(PREVIEW) or {}

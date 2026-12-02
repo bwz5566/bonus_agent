@@ -47,6 +47,10 @@ class Question(BaseModel):
     answered_at: str = ""
     evidence: list[dict] = []  # 选项和建议的依据：[{file, quote, ok}]，ok 为程序逐字核对过原文（答复页上给财务对照）
     diagnosis: dict[str, str] = {}  # 涉及事项、已识别内容、缺口及影响
+    decision_key: str = ""      # exact source-supported business decision, not just prompt wording
+    scope_fingerprint: str = "" # actual batch/version; an obsolete answer is not automatically reusable
+    decision_type: str = ""     # policy / binding / identity / material; only explicit decisions become authority
+    decision_owner: str = ""    # actual contract phase when a final review raises the question
 
 
 class Extraction(BaseModel):

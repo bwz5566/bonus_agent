@@ -18,7 +18,7 @@ from bonus_core.data.table import to_date,to_bool
 from bonus_core.dsl.models import to_decimal
 from bonus_core.engine.adaptive import ProgramError,Record,Dataset,Inputs,Schedule,contract,names
 from bonus_core.engine.intervals import parse_interval,ordered_intervals,Interval
-from bonus_agent.adaptive_rules import normalized
+from bonus_agent.adaptive_rules import normalized,explicit_rounding_precisions
 
 
 FIELD_KINDS={'text','id','number','money','ratio','month','date','bool'}
@@ -176,7 +176,7 @@ def read_datasets(catalog: Catalog, specs: dict, *, period, owner='scope_mapping
                         units[f]=c['unit'];c=c['column']
                         if units[f] not in UNITS:raise ProgramError(f'{name}.{f} 未知列单位',owner=owner)
                     raw_cols[f]=c
-                sheet.validate({'sheet':sheet.id,'header_row':h,'columns':raw_cols},tuple(raw_cols))
+                sheet.validate({'sheet':sheet.id,'header_row':h,'columns':raw_cols},tuple(raw_cols),allow_empty=True)
                 indices={k:column_index_from_string(v) for k,v in raw_cols.items()}
                 # Explicit field constants must be traceable to an actual
                 # document/cell or the selected period, not model inventions.
@@ -323,6 +323,7 @@ def read_literal(catalog,source):
                 cn={'零':0,'一':1,'二':2,'两':2,'三':3,'四':4,'五':5,'六':6,'七':7,'八':8,'九':9}
                 if not contains and re.fullmatch(r'[0-9]',token):
                     contains=any(cn[m[1]]==int(token) for m in re.finditer(r'(?<![零一二两三四五六七八九十百千万亿])([零一二两三四五六七八九])(?=位小数|位人员|名员工|名人员|人|名|条记录|次|处)',norm(quote)))
+                    contains=contains or int(token) in explicit_rounding_precisions(quote)
             else:contains=bool(token and token in norm(quote))
             if not contains:raise ProgramError(f'{sid} 所选参数 {value!r} 不在精确引用中')
             return value,f'{raw["file"]}/{raw["where"]}：{quote}'

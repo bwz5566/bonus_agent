@@ -11,12 +11,125 @@ from copy import deepcopy
 from itertools import permutations
 import re
 
-from bonus_agent.adaptive_rules import normalized,parse_literal_formula
+from bonus_agent.adaptive_rules import normalized,parse_literal_formula,explicit_rounding_precisions
 from bonus_agent.recovery import fingerprint
 from bonus_core.engine.adaptive import ProgramError,contract
 
 
-def recognize_residual_funding(rules):
+def validate_funding_rounding(program,rules,*,phase='hold_policy',formula_bindings=None):
+    """Prove the separate allocation-rounding obligation against real rules.
+
+    CalculationProgram proves the shape and the actual numeric result of the
+    bridge. Here we check its policy (which amount, when, precision) against
+    the current source, not a guessed default or the reporting precision.
+    The proof is derived on every replay and does not mutate the amount view
+    or the frozen financial contract.
+    """
+    from bonus_core.dsl.models import to_decimal
+    f=program.funding;metrics=program.metrics;base=f['payable'];allocation=f['alloc']
+    relevant={rid:r for rid,r in rules.items() if r.get('phase')==phase}
+    cited=set(f.get('rules',[]));mid=allocation;seen=set()
+    while mid not in seen:
+        seen.add(mid);m=metrics[mid];cited.update(m.get('rules',[]));e=m['expr']
+        if not isinstance(e,dict) or set(e)!={'ref'}:break
+        mid=e['ref']
+    def precision(expr):
+        value=program.resolve_metric_alias(expr)
+        if isinstance(value,dict) and set(value)=={'num'}:value=value['num']
+        elif isinstance(value,dict) and set(value)=={'param'}:value=program.inputs.parameters.get(value['param'])
+        try:
+            n=to_decimal(value)
+            return int(n) if n==int(n) and 0<=n<=8 else None
+        except (ValueError,TypeError,ArithmeticError):return None
+    def leaves(expr):
+        if expr=={'ref':base}:return [None]
+        if isinstance(expr,dict) and expr.get('op')=='round':return [precision(expr['args'][1])]
+        if isinstance(expr,dict) and expr.get('op')=='if':return leaves(expr['args'][1])+leaves(expr['args'][2])
+        return [None]
+    def rounding_nodes(expr):
+        if not isinstance(expr,dict):return []
+        if expr.get('op')=='round':return [expr]
+        if expr.get('op')=='if':return rounding_nodes(expr['args'][1])+rounding_nodes(expr['args'][2])
+        return []
+    def positive_policy(q):
+        return not re.search(r'(?:不|不得|禁止|无需|不应|不要)(?:进行|提前|再|额外)?(?:四舍五入|舍入|保留(?:到|至)分)',q) and not re.search(r'(?:报表|展示|显示)(?:金额|精度|格式|值)?[^。；;]{0,15}(?:保留|舍入|小数)|(?:仅|只)(?:供|作)?(?:展示|显示|报表)',q)
+    def actual_final_policy(q):
+        if not positive_policy(q):return False
+        money=r'(?:正常)?(?:可分配|分配|归属|应发|实发|支付|发放)(?:提成|奖金|金额|奖励|额)?'
+        if phase=='roster':
+            # An earlier allocation/recipient rounding rule is distinct from
+            # rounding a final independently computed employee payment.
+            return bool(re.search(r'(?:最终|实际|本期|本次|个人|员工|人员|每人|逐人)?(?:实发|应发|支付|发放)(?:金额|奖金|提成|额)?[^。；;]{0,60}(?:四舍五入|保留(?:到|至)分|保留\d位)',q))
+        return bool(re.search(r'(?:项目|订单|合同|交易|主对象)[^。；;]{0,40}'+money+r'[^。；;]{0,60}(?:四舍五入|保留(?:到|至)分|保留[0-8零一二两三四五六七八]位)',q)
+                    or re.search(money+r'[^。；;]{0,50}(?:四舍五入|保留(?:到|至)分)[^。；;]{0,35}(?:再|后|先于)?(?:分配|归属|角色|人员)',q))
+    mandatory={};witness={};literal_targets=set()
+    for rid,r in relevant.items():
+        q=normalized(r['quote']);ds=explicit_rounding_precisions(q)
+        literal=bool(r.get('formula') and re.search(r'\bROUND\s*\(',str(r['formula']),re.I))
+        if literal:
+            ds.update(int(m[1]) for m in re.finditer(r'[,，]\s*([0-8])\s*\)',str(r['formula'])))
+            b=(formula_bindings or {}).get(rid,{})
+            if isinstance(b,dict) and isinstance(b.get('target'),str):literal_targets.add(b['target'].removeprefix('person:'))
+        if rid in cited and positive_policy(q) and (ds or literal):witness[rid]={'digits':sorted(ds),'literal':literal,'quote':r['quote']}
+        # Only an unambiguous, explicit final-money instruction makes every
+        # allocation branch round; reporting, prior-phase formulas and
+        # optional/conditional rules do not become invented defaults.
+        if ds and actual_final_policy(q) and not re.search(r'(?:若|如果|仅当|只有|除非|视情况|按情况)',q):
+            if len(ds)!=1:raise ProgramError('同一分配舍入规则给出了不同位数，需要按原文区分实际适用金额',owner=phase,kind='coverage',rules=[rid],details={'failure_code':'funding_rounding_source','quote':r['quote'],'precisions':sorted(ds)})
+            mandatory[rid]=next(iter(ds))
+    recipe=program.allocation_rule;rounds=rounding_nodes(recipe);actual=leaves(recipe)
+    # A fixed direct commission may already BE the source-authorized rounded
+    # amount; in that case the funding handoff has no additional rounding.
+    if not rounds and mandatory:
+        intrinsic=program.resolve_metric_alias({'ref':base})
+        if isinstance(intrinsic,dict) and intrinsic.get('op')=='round':
+            rounds=[intrinsic];actual=[precision(intrinsic['args'][1])]
+    def reject(message,ids):
+        raise ProgramError(message,owner=phase,kind='coverage',metric=allocation,rules=list(dict.fromkeys(ids)),
+            details={'failure_code':'funding_rounding_source','payable_metric':base,'allocation_metric':allocation,'allocation_expression':metrics[allocation]['expr'],
+                     'actual_precisions':actual,'required_precisions':mandatory,'source_rounding_rules':witness})
+    if mandatory:
+        expected=set(mandatory.values())
+        if len(expected)!=1 or not rounds or set(actual)!=expected:
+            reject('实际分配金额没有落实原文明确的舍入时点/位数；应对正常余额执行原文规定的舍入，而不是更改金额或略过规则',list(mandatory))
+    if rounds:
+        allowed={n for v in witness.values() for n in v['digits']}
+        exact_literal=bool(literal_targets&seen)
+        if not witness or any(x not in allowed and not exact_literal for x in (precision(n['args'][1]) for n in rounds)):
+            reject('分配舍入没有可核对的实际来源或位数依据；汇总显示精度不能代替业务分配舍入',list(cited&set(relevant)))
+    return {'method':'source_proven_rounding' if rounds else 'no_extra_rounding','precisions':actual,'rules':sorted(witness),'required':mandatory}
+
+
+def recognize_project_rounding(rules):
+    """Recognize the real post-withholding project amount and its rounding.
+
+    The source may put precision and residual in a single clause or in
+    distinct clauses from the same physical paragraph. Both spellings bind
+    the same actual operator. An unrelated residual is not silently consumed.
+    """
+    precisions={};residuals=[]
+    def delta(text):
+        q=re.sub(r'^(?:[-*]|\d+[.、)])','',normalized(text)).rstrip('。;；.')
+        return bool(re.fullmatch(r'(?:(?:每个)?(?:项目|订单|合同|主对象|对象))?舍入(?:产生的)?(?:资金)?(?:对账)?(?:差额|尾差)(?:须|应|需)?(?:单列|单独列示|单独记录)(?:并汇总)?',q))
+    for rid,r in rules.items():
+        if r.get('formula'):continue
+        q=normalized(r['quote'])
+        actual=explicit_rounding_precisions(q)
+        if actual and re.search(r'(?:每个|逐个|每笔|逐笔|每项)(?:项目|订单|合同|主对象|对象)[^。；;]{0,35}(?:正常可分配|正常分配|可分配|归属)(?:提成|奖金|金额|奖励)[^。；;]{0,20}(?:四舍五入|保留(?:到|至)分)',q) and not re.search(r'(?:不|不得|禁止|无需)(?:进行)?(?:四舍五入|保留到分)',q):
+            if len(actual)!=1:return None
+            precisions[rid]=next(iter(actual))
+    if not precisions or len(set(precisions.values()))!=1:return None
+    for rid,r in rules.items():
+        if r.get('formula'):continue
+        if rid in precisions and any(delta(x) for x in re.split(r'[。；;]',r['quote'])):
+            residuals.append(rid);continue
+        if rid not in precisions and delta(r['quote']) and r.get('unit') and any(rules[p].get('unit')==r['unit'] for p in precisions):
+            residuals.append(rid)
+    return {'digits':next(iter(precisions.values())),'precision_rules':list(precisions),'residual_rules':residuals,
+            'rules':list(dict.fromkeys([*precisions,*residuals]))}
+
+
+def recognize_residual_funding(rules,*,diagnostic=None):
     def one(predicate):
         ids=[rid for rid,r in rules.items() if predicate(r)]
         return ids[0] if len(ids)==1 else None
@@ -38,13 +151,11 @@ def recognize_residual_funding(rules):
     debt_label=re.search(pattern,rules[debt]['quote'])[2]
     legacy=one(lambda r:r.get('formula') and re.search(r'未回款.*冻结.{0,12}[=＝].*总(?:额|金额).*已回款.*冻结.{0,12}[=＝]',r['quote']))
     net=one(lambda r:r.get('formula') and '可分配' in pipe_label(r) and '-' in normalized(r['formula']))
-    rounding=one(lambda r:not r.get('formula') and re.search(r'每个项目[^。；]*四舍五入到([一二两三四五六七八0-9]+)位',r['quote']) and re.search(r'舍入[^。；]*差额[^。；]*单列',r['quote']))
-    if not all((legacy,net,rounding)):return None
-    number=re.search(r'四舍五入到([一二两三四五六七八0-9]+)位',rules[rounding]['quote'])[1]
-    digits=int(number) if number.isdigit() else {'一':1,'二':2,'两':2,'三':3,'四':4,'五':5,'六':6,'七':7,'八':8}.get(number,-1)
-    if not 0<=digits<=8:return None
-    rounding_rules=[rounding];freeze_rules=[];summary_rules=[];balance=[];releases=[];alloc_label=pipe_label(rules[net])
-    classified={gross,risk,normal,debt,legacy,net,rounding}
+    rounding=recognize_project_rounding(rules)
+    if not all((legacy,net,rounding)) or not rounding['residual_rules']:return None
+    digits=rounding['digits']
+    rounding_rules=list(rounding['rules']);freeze_rules=[];summary_rules=[];balance=[];releases=[];alloc_label=pipe_label(rules[net])
+    classified={gross,risk,normal,debt,legacy,net,*rounding_rules}
     destinations=(normalized(debt_label),normalized(risk_label),normalized(normal_label))
     gross_labels={normalized(gross_label),normalized(gross_label).replace('总金额','总额')}
     balance_literals={'+'.join(order)+'='+name+'合计' for order in permutations(destinations) for name in gross_labels}
@@ -81,6 +192,14 @@ def recognize_residual_funding(rules):
     # A proven explicit aggregate equality also supplies the total-summary
     # obligation when the source's separate "sum total and each person"
     # sentence was correctly kept in the downstream person stage.
+    if diagnostic is not None:
+        # The recognized arithmetic topology is distinct from completeness
+        # of the phase's responsibility set. Unclassified actual clauses
+        # must not silently disable the model-independent path or disappear.
+        diagnostic.update({'core_complete':bool(freeze_rules and balance),
+            'recognized_rules':sorted(classified),'unclassified_rules':sorted(set(rules)-classified),
+            'core_rules':{'gross':gross,'risk':risk,'normal':normal,'debt':debt,'legacy':legacy,'net':net,
+                          'rounding':rounding_rules,'freeze':freeze_rules,'balance':balance}})
     if classified!=set(rules) or not freeze_rules or not balance:return None
     ids={name:'source_funding:'+name+':'+fingerprint({'gross':rules[gross]['quote'],'risk':rules[risk]['quote'],'debt':rules[debt]['quote'],'role':name})[:12] for name in ('gross','risk','remainder','debt','freeze','payable','alloc','round_delta')}
     return {'gross':gross,'risk':risk,'normal':normal,'debt':debt,'legacy':legacy,'net':net,'rounding_rules':rounding_rules,'freeze_rules':freeze_rules,'summary_rules':summary_rules+balance,'release_conditions':releases,'digits':digits,'condition':condition,'ids':ids,'labels':{'gross':gross_label,'risk':risk_label,'debt':debt_label,'normal':normal_label,'net':pipe_label(rules[net]),'alloc':alloc_label},'rules':list(rules)}

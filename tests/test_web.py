@@ -69,11 +69,17 @@ def test_staged_total_confirmation_requires_role_csrf_and_current_digest(env, mo
     page=c.get(f'/cases/{cid}').text
     assert '确认本版本总额并继续人员分配' in page
     assert post(c,store,url,{**args,'digest':'stale'},user='bob').status_code==303
+    assert wait(app,cid).status=='failed'
     assert 'approved:S' not in case.load_case(out)['workspace']['workflow']['receipts']
     starts=[]
-    monkeypatch.setattr(app.state.runner,'start',lambda *a,**k:starts.append((a,k)))
+    def run_after_approval(job,new=False,**kwargs):
+        starts.append((job.cid,job.by,new))
+        job.status='done'
+    monkeypatch.setattr(app.state.runner,'_run',run_after_approval)
     assert post(c,store,url,args,user='bob').status_code==303
+    assert wait(app,cid).status=='done'
     assert post(c,store,url,args,user='bob').status_code==303
+    assert wait(app,cid).status=='done'
     assert len(starts)==1
     saved = case.load_case(out)
     assert saved['workspace']['workflow']['receipts']['approved:S']['payload']['by']=='李经理'
@@ -312,6 +318,98 @@ def test_running_case_is_locked(env):
     assert wait(app, cid).status in ("done", "failed")
 
 
+def test_running_view_does_not_read_large_calculation_snapshots(env, monkeypatch):
+    from bonus_agent import case
+    from bonus_agent.web import Job
+
+    app, store, _, client, _ = env
+    cid = store.create('运行中的大案卷', 'alice')
+    job = Job(cid, 'alice', message='正在恢复已保存的计算合同')
+    job.steps.append('[07] coefficient_policy ✓')
+    app.state.runner.jobs[cid] = job
+    def forbidden(*args, **kwargs):
+        pytest.fail('运行中页面不应反复读取完整案卷或扫描原始材料')
+    monkeypatch.setattr(case, 'load_case', forbidden)
+    monkeypatch.setattr(app.state.runner, 'period_report', forbidden)
+    page = as_(client, 'alice').get(f'/cases/{cid}')
+    assert page.status_code == 200
+    assert '正在恢复已保存的计算合同' in page.text
+    assert '[07] coefficient_policy ✓' in page.text
+    assert f'/cases/{cid}/stop' in page.text
+    assert "http-equiv='refresh'" in page.text
+    assert '正在处理' in client.get('/').text
+
+
+def test_large_cases_index_does_not_decode_saved_calculation_state(env, monkeypatch):
+    from bonus_agent import case
+
+    _, store, _, client, _ = env
+    cid = store.create('有大量计算追溯的案卷', 'alice')
+    with (store.dir(cid) / 'out' / 'case.json').open('wb') as f:
+        f.truncate(32 * 1024 * 1024)
+    store.audit(cid, 'alice', '本轮结束', round=4, status='AWAITING_TOTAL_CONFIRMATION')
+    store.audit(cid, 'alice', '确认核算总额', scheme='S', digest='version')
+    monkeypatch.setattr(case, 'load_case', lambda *a, **k: pytest.fail('首页不应解码大案卷'))
+    response = as_(client, 'alice').get('/')
+    assert response.status_code == 200
+    assert '有大量计算追溯的案卷' in response.text
+    assert '最近记录' in response.text and '总额已确认' in response.text
+
+
+def test_total_confirmation_returns_before_local_recalculation_finishes(env, monkeypatch):
+    import threading
+    from bonus_agent import case
+
+    app, store, _, client, _ = env
+    cid = store.create('后台确认', 'bob')
+    entered, release = threading.Event(), threading.Event()
+    def slow_confirm(out, scheme, digest, by):
+        assert scheme == 'S' and digest == 'exact-version' and by == '李经理'
+        entered.set()
+        release.wait(10)
+        raise case.ConfirmError('本版逐项复算不一致')
+    monkeypatch.setattr(case, 'confirm_totals', slow_confirm)
+    monkeypatch.setattr(app.state.runner, '_run', lambda *a, **k: pytest.fail('核验失败不能开始人员模型请求'))
+    try:
+        url=f'/cases/{cid}/confirm-totals'
+        args={'scheme':'S','digest':'exact-version'}
+        response=post(client,store,url,args,user='bob')
+        assert response.status_code==303
+        assert entered.wait(3) and app.state.runner.running(cid)
+        page=client.get(f'/cases/{cid}')
+        assert page.status_code==200 and '总额确认' in page.text and '复算' in page.text
+        assert post(client,store,url,args,user='bob').status_code==409
+    finally:
+        release.set()
+    job=wait(app,cid)
+    assert job.status=='failed' and '逐项复算不一致' in job.message
+    assert not any(x['action']=='确认核算总额' for x in store.audit_log(cid))
+
+
+def test_stop_during_total_confirmation_keeps_approval_without_starting_personnel(env, monkeypatch):
+    import threading
+    from bonus_agent import case
+
+    app,store,_,client,_=env
+    cid=store.create('确认中暂停', 'bob')
+    entered,release=threading.Event(),threading.Event()
+    def confirm(out,scheme,digest,by):
+        entered.set();release.wait(10)
+        return {'scheme':scheme,'digest':digest,'by':by,'status':'PASS'}
+    monkeypatch.setattr(case,'confirm_totals',confirm)
+    monkeypatch.setattr(app.state.runner,'_run',lambda *args,**kw:pytest.fail('停止后不得启动人员核算'))
+    try:
+        assert post(client,store,f'/cases/{cid}/confirm-totals',{'scheme':'S','digest':'v1'},user='bob').status_code==303
+        assert entered.wait(3)
+        assert post(client,store,f'/cases/{cid}/stop',user='alice').status_code==303
+    finally:
+        release.set()
+    job=wait(app,cid)
+    assert job.status=='done' and job.result=='APPROVED'
+    acts=[x['action'] for x in store.audit_log(cid)]
+    assert acts.count('确认核算总额')==1 and '运行下一轮' not in acts
+
+
 def test_safe_name_and_passwords(tmp_path):
     assert safe_name("../../etc/方案.docx") == "方案.docx" and safe_name("C:\\x\\数据.xlsx") == "数据.xlsx"
     for bad in (".env.docx", "~$tmp.docx", "run.sh", ""):
@@ -408,7 +506,8 @@ def test_failure_explained_with_retry(env):
     page = c.get(f"/cases/{cid}").text
     assert "停止自动接续" in page and ">重试<" in page and "详细信息" in page
     said = store.chat(cid)[-1]["text"]                 # 对话里先说原因，再说需要什么帮助、想了解什么
-    assert said.index("停止自动接续") < said.index("怎么继续：")
+    assert "停止自动接续" in said and "怎么继续：" not in said
+    assert "下一步操作" in page
     assert "不需要你回答" in said and "想请你确认：" not in said
     assert "程序内部出错" in explain("'list' object has no attribute 'items'")["title"]
     # 上一轮没完成时发文字：作为说明接着做这一轮（不是只回答问题的对话）
@@ -417,6 +516,103 @@ def test_failure_explained_with_retry(env):
     wait(app, cid)
     audit = (store.dir(cid) / "audit.jsonl").read_text(encoding="utf-8").splitlines()
     assert "运行下一轮" in audit[-2] and any(m["text"] == "没有回款的销售单按 0 处理" for m in store.chat(cid))
+
+
+def test_recorded_coverage_failure_is_explained_without_asking_finance(env):
+    from bonus_agent.case import save_case
+    app, store, scripts, c, _ = env
+    cid = store.create('缺少规则执行', '张会计', period='2027-02')
+    error = "有效规则尚未进入任何执行组件：R4:1 '当前库存快照用于2月全部订单；'；共 1 条"
+    context = {'item': '提成奖 / 原文规则覆盖与主对象绑定 / 口径.md / 第6行 / 条款 R4:1',
+               'identified': '已定位实际原文：《口径.md》第6行：当前库存快照用于2月全部订单；',
+               'missing': error, 'impact': '本版主对象及总额的计算或复核尚未通过，不能确认总额或进入正式人员核算。'}
+    save_case(store.dir(cid) / 'out', {'rounds': [{'n': 1, 'status': 'FAILED', 'error': error, 'failure_context': context}]})
+    # A previously saved chat must become readable too, without rewriting the audit history.
+    original = '第 1 轮没做完。本轮没有完成。\n已识别内容\n' + context['identified'] + '\n缺少或待确认\n' + error + '\n怎么继续：直接点「重试」'
+    store.chat_add(cid, 'agent', '智能体', original)
+    page = as_(c, 'alice').get(f'/cases/{cid}').text
+    chat = page.split("<div class='chat'>", 1)[1].split("</section>", 1)[0]
+    assert '口径.md' in chat and '不需要你回答' in chat
+    assert '程序' in chat and '材料已经写明' in chat
+    assert '怎么继续：' not in chat and 'R4:1' not in chat
+    assert '下一步操作' in page and '>重试<' in page
+    assert store.chat(cid)[0]['text'] == original
+
+
+def test_concrete_program_failure_and_retry_guard_are_plain_in_chat_and_action_panel(env):
+    from bonus_agent.case import save_case
+    from bonus_agent.commission_chain import _adaptive_failure_context,workflow_manifest,ADAPTIVE_MODE
+    app,store,scripts,c,_=env;cid=store.create('真实参考查找阻断','张会计',period='2027-02')
+    diag={'identified':'source_cost/sum 没有可用匹配行','owner':'coefficient_policy','kind':'data','dataset':'source_cost','key':'["202702","A"]','rules':['U:1'],
+          'details':{'failure_code':'lookup_empty','empty_reason':'filtered_out','source_row_count':18,'matched_before_filter':2,'selected_row_count':0,'usable_value_count':0,'null_value_count':0,
+                     'match_values':{'contract':'A'},'local_attempts_exhausted':True,'blocked_without_request':True,'repeat_count':2}}
+    state={'adaptive_rule_sources':{'U':{'file':'规则.md','where':'第3行','text':'按合同月查费用，并按制度处理缺值。'}},
+           'specs':{'reference_mapping':{'datasets':{'source_cost':{'label':'费用参考明细'}}}}}
+    context=_adaptive_failure_context(diag,state,workflow_manifest(ADAPTIVE_MODE))
+    save_case(store.dir(cid)/'out',{'rounds':[{'n':1,'status':'FAILED','error':diag['identified'],'failure_context':context}]})
+    store.chat_add(cid,'agent','智能体','第 1 轮没做完。旧消息')
+    page=as_(c,'alice').get(f'/cases/{cid}').text
+    chat=page.split("<div class='chat'>",1)[1].split('</section>',1)[0]
+    assert all(v in chat for v in ('费用参考明细','18 条','按关联找到 2 条','全部排除','为什么会出现问题','程序应如何处理'))
+    assert '怎么继续：' not in chat and '检查修复版本后续跑' in page and '单独重复点击不会解决原问题' in page
+
+
+def test_material_period_mismatch_pauses_before_model_and_can_confirm_scope(env):
+    app, store, scripts, c, _ = env
+    cid = store.create('期间自测', '张会计', period='2027-03')
+    files = [('files', ('口径说明.md', '本批核算期间为 2027-01~2027-03。\n历史明细用于累计取数。'.encode()))]
+    # No model script is provided. This must be a local settings check, not a model error.
+    assert post(c, store, f'/cases/{cid}/chat', {'text': '使用现有规则'}, files=files).status_code == 303
+    job = wait(app, cid)
+    assert job.result == 'NEEDS_SETTINGS' and job.status == 'done'
+    said = store.chat(cid)[-1]['text']
+    assert all(s in said for s in ('设置', '口径说明.md', '第1行', '2027-03', '2027Q1'))
+    assert '怎么继续：' not in said
+    page = c.get(f'/cases/{cid}').text
+    assert '下一步操作' in page and '确认按当前期间核算' in page
+    import re
+    token = re.search(r"name='confirm_period' value='([^']+)'", page).group(1)
+    scripts.append([{'tool': 'finish', 'args': {'summary': 'x'}}])
+    assert post(c, store, f'/cases/{cid}/run', {'confirm_period': token}).status_code == 303
+    assert wait(app, cid).result != 'NEEDS_SETTINGS'
+    assert len(scripts) == 0
+
+
+def test_historical_material_is_not_a_period_setting_conflict(env):
+    app, store, scripts, c, _ = env
+    cid = store.create('单月核算', '张会计', period='2027-03')
+    files = [('files', ('1-3月历史说明.md', '原始数据覆盖2027年1–3月；历史用于平均值。本批核算期间为2027-03。'.encode()))]
+    scripts.append([{'tool': 'finish', 'args': {'summary': 'x'}}])
+    assert post(c, store, f'/cases/{cid}/chat', files=files).status_code == 303
+    assert wait(app, cid).result != 'NEEDS_SETTINGS'
+    assert not scripts
+
+
+def test_missing_period_can_adopt_explicit_material_period_without_starting_model(env):
+    app, store, scripts, c, _ = env
+    cid = store.create('未填写期间', '张会计', scenario='sales_commission')
+    files = [('files', ('核算说明.md', '本批核算期间为2027-01~2027-09。'.encode()))]
+    assert post(c, store, f'/cases/{cid}/chat', files=files).status_code == 303
+    assert wait(app, cid).result == 'NEEDS_SETTINGS'
+    page = c.get(f'/cases/{cid}').text
+    assert '尚未填写核算期间' in page and '采用材料中的核算期间' in page
+    assert '确认按当前期间核算' not in page
+    import re
+    token = re.search(r"name='adopt_period' value='([^']+)'", page).group(1)
+    assert post(c, store, f'/cases/{cid}/period', {'period': '2027-01~2027-09', 'adopt_period': token}).status_code == 303
+    assert store.meta(cid)['period'] == '2027-01~2027-09'
+    assert wait(app, cid).result == 'NEEDS_SETTINGS' and not scripts
+    updated=c.get(f'/cases/{cid}').text
+    assert '采用材料中的核算期间' not in updated and '>开始核算<' in updated and '核算设置已保存，尚未开始计算' in updated
+
+
+def test_commission_without_declared_or_selected_period_never_starts_model(env):
+    app, store, scripts, c, _ = env
+    cid=store.create('未明确期间','张会计',scenario='sales_commission')
+    files=[('files',('制度.md','按实际销售金额计算。'.encode()))]
+    assert post(c,store,f'/cases/{cid}/chat',files=files).status_code==303
+    assert wait(app,cid).result=='NEEDS_SETTINGS'
+    assert '材料中未找到明确的本次核算期间' in store.chat(cid)[-1]['text']
 
 
 def test_upload_in_chat(env):

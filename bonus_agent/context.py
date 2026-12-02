@@ -11,6 +11,12 @@ from bonus_agent.llm import LLMError
 class ContextBudgetError(LLMError):
     """A local estimate/policy decision; never evidence of a provider rejection."""
 
+    def __init__(self, message, *, estimated=None, input_limit=None, window=None, output=None):
+        super().__init__(message)
+        self.details = {'estimated_input_tokens': estimated, 'input_limit': input_limit,
+                        'context_window': window, 'reserved_output_tokens': output,
+                        'request_not_sent': True}
+
 
 _PIECES = re.compile(r'[A-Za-z_]+|[0-9]+|[ \t]+|\r?\n|[^\x00-\x7f]|.', re.S)
 
@@ -33,18 +39,25 @@ def estimate_tokens(value):
     return math.ceil(total)
 
 
-def guard_messages(messages, llm, *, output_tokens=8192, tools=None):
-    maximum = llm.context_window()
-    baseline = estimate_tokens(messages) + (estimate_tokens(tools) if tools else 0)
+def guard_packet(packet, llm, *, output_tokens=8192, discover=False):
+    """Check the actual outgoing packet. Discovery is never needed to enforce our local limit."""
+    maximum = llm.context_window() if discover else getattr(llm, '_ctx', None) or getattr(llm, 'ctx', None)
+    baseline = estimate_tokens(packet)
     estimate = math.ceil(baseline * max(1.0, getattr(llm, '_context_token_ratio', 0) * 1.2))
     budget = getattr(llm, 'max_input_tokens', 96000)
     if estimate > budget or (maximum and estimate + output_tokens > maximum):
         raise ContextBudgetError(
             f'本地上下文预算拦截（估算，非服务端超限）：估算输入 {estimate} tokens，配置输入预算 {budget}，'
-            f'服务声明窗口 {maximum or "未知"}，预留输出 {output_tokens}。需整理任务上下文或调整预算；不能推断材料缺失'
+            f'服务声明窗口 {maximum or "未知"}，预留输出 {output_tokens}。需分解当前任务；原始材料及规则未改变，不能推断材料缺失',
+            estimated=estimate, input_limit=budget, window=maximum, output=output_tokens,
         )
     llm._pending_context_estimate = baseline
     return estimate
+
+
+def guard_messages(messages, llm, *, output_tokens=8192, tools=None):
+    return guard_packet({'messages': messages, **({'tools': tools} if tools else {})}, llm,
+                        output_tokens=output_tokens, discover=True)
 
 
 # Each read_workspace call re-sends the whole prompt, so a page should carry as much as the runner's

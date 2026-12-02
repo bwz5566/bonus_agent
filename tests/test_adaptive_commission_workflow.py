@@ -16,6 +16,7 @@ from bonus_agent.agent import run_agent
 from bonus_agent import case as cs,commission_revision as rv
 from bonus_agent.llm import FakeLLM
 from bonus_agent.commission_chain import ADAPTIVE_MODE,SCHEME
+from bonus_agent.recovery import fingerprint
 from test_adaptive_program import fixture,op,ref,fld,key,param,query
 
 
@@ -137,6 +138,11 @@ class Contracts:
     def primary(self,msg):return json.dumps(self.reply(msg),ensure_ascii=False)
     def reviewer(self,msg):
         payload=json.loads(msg[-1]['content']);node=payload['current_node']
+        if node.startswith('adaptive/source_obligation_audit/'):
+            # Source-first reviewer receives actual source units, but not the
+            # primary candidate. The fixture has its own source interpretation.
+            assert 'candidate' not in payload
+            return json.dumps(self.handle_units(payload['input']),ensure_ascii=False)
         if node=='adaptive/hold_policy/group/amounts' and 'specific_counterexample' in payload and self.bad_gross:
             assert '计算树不同' in payload['specific_counterexample']
             self.bad_gross=False;self.corrections+=1
@@ -208,6 +214,74 @@ def test_adaptive_failure_shows_specific_original_rule_and_responsibility(tmp_pa
     assert case['rounds'][-1]['failure_context']==diagnosis
     validation=json.loads((out/'validation.json').read_text(encoding='utf8'))
     assert validation['diagnostic']==detail and validation['failure_context']==diagnosis
+
+
+def test_group_contract_error_uses_real_failed_rule_location_even_if_error_has_no_rule_ids():
+    from bonus_agent.commission_chain import _adaptive_failure_context, workflow_manifest, ADAPTIVE_MODE
+    from bonus_agent.failure import to_text
+    error="聚合表达式 缺字段 ['match']；未知字段 []"
+    diagnostic={'identified':error,'owner':'project_policy','kind':'contract','rules':[],
+                'details':{'failed_group':{'rules':['R9:2']},'ownership_candidates':['R9:2']}}
+    original='按客户截至订单月累计计算平均金额。不得使用全期平均。'
+    state={'adaptive_rule_sources':{'R9':{'file':'口径.md','where':'第12行','text':original}}}
+    diagnosis=_adaptive_failure_context(diagnostic,state,workflow_manifest(ADAPTIVE_MODE))
+    text=to_text(error,diagnosis=diagnosis)
+    assert '口径.md' in text and '第12行' in text and original in text
+    assert '关联条件' in text and '不需要你' in text and '缺字段' not in text
+    # Legacy generic outline failures are still technical, not new finance
+    # questions; the original diagnostic remains available for developers.
+    from bonus_agent.failure import explain
+    old='分组结构未通过程序校验：{"identified":"指标组引用非本阶段条款"}'
+    shown=explain(old,diagnosis={'item':'调节指标与计算依赖','failure_kind':'contract'})
+    assert not shown['ask'] and shown['diagnosis']['category']=='program'
+    assert '原始材料有错' in shown['diagnosis']['missing'] and shown['detail']==old
+
+
+def test_bounded_outline_failure_replans_actual_remaining_rules_without_erasing_counterexample(tmp_path):
+    class BadOutline(Contracts):
+        def __init__(self):
+            super().__init__();self.bad_gross=False;self.attempts=0;self.residual_calls=0
+        def reply(self,msg):
+            payload=json.loads(msg[-1]['content']);node=payload['current_node'];data=payload['input']
+            if node=='adaptive/coefficient_policy/outline':
+                self.attempts+=1
+                assert data['remaining_rule_ids']==[self.rid('coeff')]
+                return {'groups':[{'id':f'bad_{self.attempts}','purpose':'错误的阶段引用','rules':[self.rid('gross')],'metrics':{'wrong':'尚未产生的金额'}}]}
+            if node.startswith('adaptive/coefficient_policy/group/remaining_'):
+                self.residual_calls+=1
+                assert data['group']['rules']==[self.rid('coeff')] and data['group']['metrics']=={}
+                metric=deepcopy(self.plan['metrics']['collect_factor']);metric['rules']=[self.rid('coeff')]
+                return self._fragment({'collect_factor':metric})
+            return super().reply(msg)
+    paths=_write_sources(tmp_path/'materials');out=tmp_path/'case';c=BadOutline()
+    primary=FakeLLM(c.primary,name='fixture-flash');primary.checker_llm=FakeLLM(c.reviewer,name='fixture-pro')
+    scenario=SimpleNamespace(execution=ADAPTIVE_MODE,files=[],rule_store=None)
+    ar=run_agent(primary,paths,out,scenario=scenario,period='2027-01',max_steps=250)
+    assert ar.status=='AWAITING_TOTAL_CONFIRMATION',ar.error
+    assert c.attempts==3 and c.residual_calls==1
+    state=rv.state_of(cs.load_case(out))
+    failures=[e['result']['diagnostic'] for e in state['events'] if e['node']=='adaptive/coefficient_policy/outline' and e['status']=='FAIL']
+    assert len(failures)==3
+    for error in failures:
+        assert error['rules']==[c.rid('gross')]
+        assert error['details']['invalid_rule_ids'][c.rid('gross')]['actual_owner']=='hold_policy'
+        assert error['details']['remaining_rule_ids']==[c.rid('coeff')]
+    assert any(e['node']=='adaptive/coefficient_policy/outline/local_replan' and e['status']=='PASS' for e in state['events'])
+    assert any(k.startswith('adaptive/coefficient_policy/group/remaining_') and r['status']=='PASS' and r['reviewer']=='fixture-pro' for k,r in state['receipts'].items())
+    assert any(e['node']=='coefficient_policy' and e['status']=='PASS' for e in state['events'])
+
+
+def test_answer_for_corrected_rule_reaches_new_responsible_stage_without_changing_history():
+    from bonus_agent.adaptive_compiler import answer_owner_overrides
+    questions=[{'id':'q1','related':'coefficient_policy','text':'R8:2 原文“项目舍入差额单列”，如何记录？','answer':'按已有规则，舍入后减舍入前。'},
+               {'id':'q2','related':'coefficient_policy','text':'R80:2 的业务政策如何确定？','answer':'实际答复'},
+               {'id':'q3','related':'coefficient_policy','text':'R8:2 与 R9:1 的组合规则如何处理？','answer':'实际答复'},
+               {'id':'q4','related':'coefficient_policy','text':'R8:2 项目舍入差额单列','answer':'旧答复','withdrawn':'已撤回'},
+               {'id':'q5','related':'coefficient_policy','text':'R8:2 原先的交通补贴规则如何处理？','answer':'另一版的旧业务答复'}]
+    rules={'R8:2':{'phase':'hold_policy','quote':'项目舍入差额单列。'},'R80:2':{'phase':'coefficient_policy','quote':'业务系数规则'},'R9:1':{'phase':'roster','quote':'人员规则'}}
+    before=deepcopy(questions)
+    assert answer_owner_overrides(questions,rules)=={'q1':'hold_policy'}
+    assert questions==before
 
 
 def test_global_money_units_are_enforced_before_total_confirmation(tmp_path):
@@ -305,6 +379,59 @@ def test_reference_rules_reuse_real_scope_contract_without_duplicate_datasets(tm
     proof=state['basis_view']['rule_coverage'][c.rid('ref')]
     assert any(x['phase']=='scope_mapping' and x['path'][0]=='datasets' for x in proof['components'])
     assert D(state['basis_view']['pool'])==D('108.8')
+
+
+def test_reference_retry_revalidates_original_model_draft_then_requires_new_review(tmp_path,monkeypatch):
+    from bonus_agent import commission_chain as chain
+    class RejectedReference(Contracts):
+        def __init__(self):
+            super().__init__();self.bad_gross=False;self.reject=True;self.reference_compiles=0;self.reference_reviews=0
+        def reply(self,msg):
+            if json.loads(msg[-1]['content'])['current_node']=='reference_mapping':self.reference_compiles+=1
+            return super().reply(msg)
+        def reviewer(self,msg):
+            p=json.loads(msg[-1]['content'])
+            if p['current_node']=='reference_mapping':
+                self.reference_reviews+=1
+                assert p['candidate_validation']['status']=='PASS'
+                assert p['candidate']['datasets']['collection']['grain']['keys']==['agreement']
+                if self.reject:
+                    return json.dumps({'status':'REVISE','reason':'错误的旧粒度修改','patches':[{'op':'set','path':['datasets','collection','grain','keys'],'value':['missing_key']}]},ensure_ascii=False)
+                assert 'specific_counterexample' not in p and 'rejected_previous_review' not in p
+                return json.dumps({'status':'PASS','reason':'本次独立审核真实来源绑定'},ensure_ascii=False)
+            return super().reviewer(msg)
+    paths=_write_sources(tmp_path/'materials');out=tmp_path/'case';c=RejectedReference()
+    primary=FakeLLM(c.primary,name='fixture-flash');primary.checker_llm=FakeLLM(c.reviewer,name='fixture-pro')
+    scenario=SimpleNamespace(execution=ADAPTIVE_MODE,files=[],rule_store=None)
+    first=run_agent(primary,paths,out,scenario=scenario,period='2027-01',max_steps=250)
+    assert first.status=='FAILED',first.error
+    failed=rv.state_of(cs.load_case(out));assert 'reference_mapping' not in failed['receipts']
+    assert c.reference_compiles==1 and c.reference_reviews>=1
+    previous_reviews=c.reference_reviews;old_profile=chain.execution_profile
+    monkeypatch.setattr(chain,'execution_profile',lambda mode=chain.MODE:old_profile(mode)+'-technical-upgrade')
+    c.reject=False
+    second=run_agent(primary,paths,out,scenario=scenario,period='2027-01',max_steps=250)
+    assert second.status=='AWAITING_TOTAL_CONFIRMATION',second.error
+    state=rv.state_of(cs.load_case(out));assert c.reference_compiles==1 and c.reference_reviews==previous_reviews+1
+    recovered=next(e for e in state['events'] if e['node']=='reference_mapping/archived_binding_revalidation')
+    assert recovered['result']['review_status']=='PENDING' and recovered['result']['original_round']==1
+    accepted=state['receipts']['reference_mapping']
+    assert accepted['review']=='本次独立审核真实来源绑定' and accepted['confidence']=='source_verified+independent_model+local_validation'
+
+
+def test_archived_raw_binding_excludes_stale_versions_and_already_tried_candidates():
+    from bonus_agent.commission_chain import revalidate_archived_binding_draft
+    from bonus_agent.recovery import fingerprint
+    def ev(raw,epoch):return {'node':'reference_mapping/解析','status':'PASS','model':'flash','round':1,'result':raw,'source_binding_epoch':epoch}
+    good={'datasets':{'actual':{}},'checks':[]};legacy=ev(good,None)
+    events=[ev(good,'old-financial'),legacy,ev({'datasets':{},'checks':[]},'current'),ev(good,'current')]
+    def validate(v):
+        if not v['datasets']:raise ValueError('原始绑定缺失')
+        v['checked']=True
+    draft,proof=revalidate_archived_binding_draft(events,'reference_mapping',validate,epoch='current')
+    assert draft['checked'] and proof['raw_candidate_digest']==fingerprint(good) and 'checked' not in good
+    assert revalidate_archived_binding_draft(events[:-1],'reference_mapping',validate,epoch='current')==(None,None)
+    assert revalidate_archived_binding_draft(events,'reference_mapping',validate,epoch='current',excluded=[fingerprint(good)])==(None,None)
 
 
 def test_missing_coverage_reassigns_actual_rule_and_recompiles_dependents_without_human(tmp_path):
@@ -519,6 +646,72 @@ def test_repeated_incoherent_review_does_not_become_pass_or_recompile(tmp_path):
     assert c.compiles==1 and c.reviews==2
     state=rv.state_of(cs.load_case(out))
     assert 'reference_mapping' not in state['receipts'] and not (out/'总额预核算.xlsx').exists()
+    handoff=state['local_repair_handoffs']['reference_mapping']
+    assert handoff['failure_code']=='review_protocol' and handoff['repeat_count']==1
+    retry=run_agent(primary,paths,out,scenario=scenario,period='2027-01',max_steps=250)
+    assert retry.status=='FAILED',retry.error
+    # The actual source-valid first proposal gets a fresh independent
+    # review; its compile cost is not paid again because Pro was incoherent.
+    assert c.compiles==1 and c.reviews==4
+    state=rv.state_of(cs.load_case(out));assert state['local_repair_handoffs']['reference_mapping']['repeat_count']==2
+    calls=(len(primary.calls),len(primary.checker_llm.calls))
+    again=run_agent(primary,paths,out,scenario=scenario,period='2027-01',max_steps=250)
+    assert again.status=='FAILED' and (len(primary.calls),len(primary.checker_llm.calls))==calls
+    state=rv.state_of(cs.load_case(out))
+    assert state['adaptive_diagnostic']['details']['blocked_without_request'] and again.failure_context['retry_blocked']
+
+
+def test_same_input_retry_supplies_actual_prior_counterexample_and_repair_plan(tmp_path):
+    class RetryWithEvidence(Contracts):
+        def __init__(self):super().__init__();self.bad_gross=False;self.resume=False;self.saw_handoff=False
+        def reply(self,msg):
+            v=super().reply(msg);p=json.loads(msg[-1]['content'])
+            if p['current_node']=='reference_mapping':
+                if not self.resume:v['datasets']['collection']['grain']['keys']=['not_a_real_field']
+                else:
+                    card=p['repair_plan'];assert card['previous_failed_round']==1 and card['repair_steps']
+                    assert '粒度' in p['specific_counterexample'];self.saw_handoff=True
+            return v
+    paths=_write_sources(tmp_path/'materials');out=tmp_path/'case';c=RetryWithEvidence()
+    primary=FakeLLM(c.primary,name='fixture-flash');primary.checker_llm=FakeLLM(c.reviewer,name='fixture-pro')
+    scenario=SimpleNamespace(execution=ADAPTIVE_MODE,files=[],rule_store=None)
+    first=run_agent(primary,paths,out,scenario=scenario,period='2027-01',max_steps=250)
+    assert first.status=='FAILED',first.error
+    failed=rv.state_of(cs.load_case(out));assert 'reference_mapping' in failed['local_repair_handoffs']
+    c.resume=True;second=run_agent(primary,paths,out,scenario=scenario,period='2027-01',max_steps=250)
+    assert second.status=='AWAITING_TOTAL_CONFIRMATION' and c.saw_handoff,second.error
+    state=rv.state_of(cs.load_case(out));assert 'reference_mapping' not in state.get('local_repair_handoffs',{})
+
+
+def test_final_review_protocol_failure_keeps_verified_contracts_and_stops_across_rounds(tmp_path):
+    class FinalProtocolStuck(Contracts):
+        def __init__(self):super().__init__();self.bad_gross=False;self.final_reviews=0;self.saw_retry=False
+        def reviewer(self,msg):
+            p=json.loads(msg[-1]['content'])
+            if p['current_node']=='basis_review':
+                self.final_reviews+=1
+                if self.final_reviews==3:
+                    assert p['repair_plan']['previous_failed_round']==1
+                    self.saw_retry=True
+                # A deliberately invalid rejection has no observable object
+                # or quoted discrepancy. It must neither erase the amounts
+                # nor consume repeated compiler calls in later rounds.
+                return json.dumps({'status':'REVISE','owner':'hold_policy','reason':'感觉规则有遗漏'},ensure_ascii=False)
+            return super().reviewer(msg)
+    paths=_write_sources(tmp_path/'materials');out=tmp_path/'case';c=FinalProtocolStuck()
+    primary=FakeLLM(c.primary,name='fixture-flash');primary.checker_llm=FakeLLM(c.reviewer,name='fixture-pro')
+    scenario=SimpleNamespace(execution=ADAPTIVE_MODE,files=[],rule_store=None)
+    def run():return run_agent(primary,paths,out,scenario=scenario,period='2027-01',max_steps=250)
+    first=run();assert first.status=='FAILED' and first.failure_context['failure_code']=='review_protocol',first.error
+    state=rv.state_of(cs.load_case(out));before=fingerprint(state['adaptive_basis_contract'])
+    compiler_calls=len(primary.calls);assert c.final_reviews==2
+    second=run();assert second.status=='FAILED' and c.saw_retry,second.error
+    state=rv.state_of(cs.load_case(out))
+    assert state['local_repair_handoffs']['basis_review']['repeat_count']==2
+    assert fingerprint(state['adaptive_basis_contract'])==before and len(primary.calls)==compiler_calls and c.final_reviews==4
+    third=run();assert third.status=='FAILED' and third.failure_context['retry_blocked'],third.error
+    assert len(primary.calls)==compiler_calls and c.final_reviews==4
+    assert not (out/'总额预核算.xlsx').exists()
 
 
 def test_adaptive_revision_new_formula_and_dynamic_identity_roundtrip(tmp_path):

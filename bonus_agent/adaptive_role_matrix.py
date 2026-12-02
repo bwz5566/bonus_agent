@@ -519,17 +519,23 @@ def infer_person_rounding(rules):
     """Compile explicitly stated timing and precision only; conflicts remain
     for an independent business decision rather than a guessed default.
     """
-    decisions={};digits_map={'零':0,'一':1,'二':2,'两':2,'三':3,'四':4,'五':5,'六':6,'七':7,'八':8}
+    from bonus_agent.adaptive_rules import explicit_rounding_precisions
+    decisions={}
     for rid,rule in rules.items():
         q=semantic_label(rule['quote'])
-        if not re.search(r'四舍五入|保留到分|保留至分',q):continue
-        match=re.search(r'(?:到|至|保留)(?:小数点后)?([0-8零一二两三四五六七八])位',q)
-        digits=(int(match[1]) if match[1].isdigit() else digits_map[match[1]]) if match else 2 if re.search(r'保留(?:到|至)分',q) else None
-        if digits is None:continue
-        if re.search(r'(?:汇总|累计).*(?:四舍五入|保留(?:到|至)分)',q):when='after_sum'
+        actual=explicit_rounding_precisions(q)
+        if len(actual)>1:return None
+        if not actual:continue
+        digits=next(iter(actual))
+        if re.search(r'(?:汇总|累计).*(?:四舍五入|(?:保留)?(?:到|至)分)',q):when='after_sum'
         elif re.search(r'(?:逐条|逐记录|逐笔|每条|每笔).*(?:四舍五入|保留(?:到|至)分)',q) and not re.search(r'不提前|不逐|没有|不得提前|无需',q):when='per_record'
         else:continue
         decisions[rid]=(when,digits)
     if not decisions or len(set(decisions.values()))!=1:return None
     when,digits=next(iter(decisions.values()))
-    return {'when':when,'digits':digits,'rules':sorted(decisions)}
+    # Keep an original same-unit reconciliation instruction with the actual
+    # recipient rounding decision rather than inventing a new person formula.
+    linked_units={rules[rid].get('unit') for rid in decisions if rules[rid].get('unit')}
+    tails={rid for rid,r in rules.items() if r.get('unit') in linked_units and not r.get('formula') and
+           re.fullmatch(r'(?:舍入(?:产生的)?(?:资金)?(?:对账)?差额单列|若逐人舍入后合计与理论分配总额存在差额[,，]单列舍入对账[,，]不擅自转加到人员)[。.]?',semantic_label(r['quote']))}
+    return {'when':when,'digits':digits,'rules':sorted(set(decisions)|tails)}

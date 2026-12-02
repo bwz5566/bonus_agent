@@ -131,3 +131,18 @@ class Period:
         if b < self.start or a > self.end:
             return False
         return None
+
+
+def parse_declared_period(value: str) -> Period | None:
+    """Read an explicit document period, including a same-year month span.
+
+    Unlike guessing from dates in a filename or a column, this requires a
+    complete recognizable value. Callers supply the actual declaration.
+    """
+    text = _norm(value).strip(' \t`*「」“”').rstrip('.')
+    if m := re.fullmatch(r'(\d{4})年\s*(\d{1,2})月?\s*[-–—~至到]\s*(\d{1,2})月', text):
+        text = f'{m[1]}-{m[2]}~{m[1]}-{m[3]}'
+    try:
+        return Period.parse(text)
+    except ValueError:
+        return None

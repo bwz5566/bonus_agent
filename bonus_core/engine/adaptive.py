@@ -130,12 +130,15 @@ def _category_value(x):
     return (type(x).__name__,x)
 
 
-def _field_refs(expr):
+def _expression_refs(expr,kind):
     if isinstance(expr,dict):
-        if set(expr)=={'field'}:return {expr['field']}
-        return set().union(*(_field_refs(v) for v in expr.values()))
-    if isinstance(expr,list):return set().union(*(_field_refs(x) for x in expr))
+        if set(expr)=={kind} and isinstance(expr[kind],str):return {expr[kind]}
+        return set().union(*(_expression_refs(v,kind) for v in expr.values()))
+    if isinstance(expr,list):return set().union(*(_expression_refs(x,kind) for x in expr))
     return set()
+
+
+def _field_refs(expr):return _expression_refs(expr,'field')
 
 
 def _metric_confidence(metric,traces,dependencies):
@@ -184,6 +187,7 @@ def canonical_expression(expr,period,*,depth=0):
     if set(expr) in ({'value'},{'const'}) and _scalar(next(iter(expr.values()))):return next(iter(expr.values()))
     if set(expr)=={'op','args'} and isinstance(expr['args'],list):
         op=expr['op'];args=[norm(x) for x in expr['args']]
+        if isinstance(op,str):op={'gte':'ge','lte':'le'}.get(op,op)
         # Membership has an unambiguous JSON-list spelling as well as
         # variadic arguments. Preserve the tested value, even for an empty
         # member list, so actual field dependencies are still validated.
@@ -253,6 +257,33 @@ def canonical_roster(plan,period):
     return plan
 
 
+def enforce_population_period(population,fields):
+    """A unique, typed month in the primary object key is the accounting grain.
+
+    Bind that grain to the user's actual selected period independently of
+    model-written business predicates. Other dates (for example, order
+    origin, receipt, delivery) are not guessed as the accounting period.
+    Only the object population is restricted: original source rows remain
+    available for witnessed historical queries.
+    """
+    if not isinstance(population,dict) or not isinstance(fields,dict) or not isinstance(population.get('keys'),list):return False
+    months=[k for k in population['keys'] if isinstance(k,str) and isinstance(fields.get(k),dict) and fields[k].get('kind')=='month']
+    if len(months)!=1 or 'where' not in population:return False
+    where=population['where'];guard={'op':'in_period','args':[{'field':months[0]}]}
+    if where==guard:return False
+    terms=where['args'] if isinstance(where,dict) and where.get('op')=='and' and set(where)=={'op','args'} and isinstance(where['args'],list) else [where]
+    if guard in terms:return False
+    # Respect a contract that explicitly selects a different accounting date
+    # (e.g. cash receipt date while grouping by the original sale cohort).
+    # The source-backed independent review still checks that chosen field.
+    for term in terms:
+        if isinstance(term,dict) and term.get('op')=='in_period' and isinstance(term.get('args'),list) and len(term['args'])==1:
+            expr=term['args'][0]
+            if isinstance(expr,dict) and isinstance(expr.get('field'),str) and isinstance(fields.get(expr['field']),dict) and fields[expr['field']].get('kind') in ('month','date'):return False
+    population['where']=guard if where is True else {'op':'and','args':[*terms,guard]}
+    return True
+
+
 @dataclass
 class Context:
     keys: dict = field(default_factory=dict)
@@ -271,11 +302,16 @@ class CalculationProgram:
         plan=canonical_program(deepcopy(plan),self.period);self.plan=plan
         self.period_label=self.period.end.strftime('%Y%m')
         contract(plan,required=('population','metrics','funding'),optional=('checks',),label='项目计算合同')
-        self.population=contract(plan['population'],required=('dataset','keys','where','rules'),label='项目集合',owner='scope_mapping')
+        self.population=contract(plan['population'],required=('dataset','keys','where','rules'),optional=('empty_policy',),label='项目集合',owner='scope_mapping')
+        if (empty:=self.population.get('empty_policy')) is not None:
+            contract(empty,required=('result','rules'),label='零业务处理',owner='scope_mapping')
+            if empty['result']!='zero' or not names(empty['rules'],'零业务原文','scope_mapping') or not set(empty['rules'])<=set(self.population['rules']):
+                raise ProgramError('零业务必须由已绑定的实际主集合规则授权',owner='scope_mapping',kind='coverage')
         if self.population['dataset'] not in inputs.datasets:raise ProgramError('项目来源数据集不存在',owner='scope_mapping')
         self.sales=inputs.datasets[self.population['dataset']]
         self.keys=names(self.population['keys'],'项目唯一键','scope_mapping')
         if not set(self.keys)<=set(self.sales.fields):raise ProgramError('项目键必须来自主数据集的真实字段',owner='scope_mapping')
+        enforce_population_period(self.population,self.sales.fields)
         self.metrics=plan['metrics']
         if not isinstance(self.metrics,dict) or not self.metrics:raise ProgramError('至少需要一个可计算指标')
         if any(not isinstance(k,str) or not k.strip() for k in self.metrics):raise ProgramError('指标ID必须为非空字符串')
@@ -302,6 +338,12 @@ class CalculationProgram:
         if len(set([labels['total'],labels['alloc'],*destinations.values()]))!=len(destinations)+2:raise ProgramError('资金汇总名称重复',owner='hold_policy')
         digits=self.funding['summary_digits']
         if type(digits) is not int or not 0<=digits<=8:raise ProgramError('汇总舍入位数无效',owner='hold_policy')
+        # `payable` is the complete unrounded balance after all real funding
+        # destinations. A distinct allocation metric may ONLY retain that
+        # balance or round it. This is a structural invariant, not just a
+        # bound on the numeric difference on today's data (a wrong gross
+        # reference can equal the balance on projects with no withholding).
+        self.allocation_rule=self._allocation_rule()
         self.checks=plan.get('checks',[])
         if not isinstance(self.checks,list):raise ProgramError('检查项需要列表')
         for check in self.checks:
@@ -310,6 +352,38 @@ class CalculationProgram:
         self._population_rows=()
         self._index={}
         self._query_cache={}
+
+    def resolve_metric_alias(self,expr):
+        """Dereference root metric aliases without changing row/query scope."""
+        while isinstance(expr,dict) and set(expr)=={'ref'}:
+            expr=self.metrics[expr['ref']]['expr']
+        return expr
+
+    def _allocation_rule(self):
+        f=self.funding;payable=f['payable'];alloc=f['alloc']
+        base={'ref':payable};raw=self.resolve_metric_alias(base)
+        def proof(expr):
+            actual=self.resolve_metric_alias(expr)
+            if actual==raw:return base
+            if isinstance(actual,dict) and actual.get('op')=='round':
+                value,digits=actual['args']
+                if self.resolve_metric_alias(value)==raw:
+                    return {'op':'round','args':[base,digits]}
+            # Conditional precision is legitimate only when EVERY branch
+            # still applies to this same balance. Preserve its real condition.
+            if isinstance(actual,dict) and actual.get('op')=='if':
+                condition,left,right=actual['args'];a,b=proof(left),proof(right)
+                if a is not None and b is not None:return {'op':'if','args':[condition,a,b]}
+            return None
+        result=proof({'ref':alloc})
+        if result is None:
+            m=self.metrics[alloc]
+            raise ProgramError('最终归属金额必须等于实际未舍入分配余额，或仅按规则对该余额舍入；不能把其他金额变化记作舍入差额',
+                owner='hold_policy',kind='balance',metric=alloc,rules=list(dict.fromkeys(m.get('rules',[])+f['rules'])),
+                details={'failure_code':'funding_rounding_invariant','payable_metric':payable,'allocation_metric':alloc,
+                         'payable_expression':self.metrics[payable]['expr'],'allocation_expression':m['expr'],
+                         'expected_relation':'alloc = payable 或 round(payable,实际精度)；其他资金变化须独立列为真实去向'})
+        return result
 
     def _validate_expr(self,expr,metrics,keys,row_fields,*,owner,depth=0):
         if depth>60:raise ProgramError('表达式嵌套过深，拆分为具名指标',owner=owner)
@@ -407,7 +481,8 @@ class CalculationProgram:
         return v
 
     def _num(self,v):
-        if not _number(v):raise ProgramError(f'需要数字，实际 {v!r}；空值必须有明确规则')
+        if not _number(v):raise ProgramError(f'需要数字，实际 {v!r}；空值必须有明确规则',
+            details={'failure_code':'numeric_null' if v is None else 'numeric_type','actual_value':v,'actual_type':type(v).__name__})
         return v
 
     def eval(self,expr,ctx: Context,*,exact=False):
@@ -464,7 +539,8 @@ class CalculationProgram:
                 from operator import mul
                 return reduce(mul,a)
             if op=='div':
-                if a[1]==0:raise ProgramError('分母为零，必须根据制度选择缺值/零值处理',kind='data')
+                if a[1]==0:raise ProgramError('分母为零，必须根据制度选择缺值/零值处理',kind='data',
+                    details={'failure_code':'zero_denominator','numerator':a[0],'denominator':a[1],'expression':expr})
                 return a[0]/a[1]
             if op=='neg':return -a[0]
             if op=='abs':return abs(a[0])
@@ -498,7 +574,8 @@ class CalculationProgram:
             steps=schedule.steps
             if ctx.trace is not None:ctx.trace.append({'kind':'schedule','id':sid,'value':v,'evidence':schedule.evidence})
             if x['output']=='rate':
-                if v<steps[0][0] and schedule.below=='error':raise ProgramError(f'{sid} 观测值 {v} 低于第一档',kind='data')
+                if v<steps[0][0] and schedule.below=='error':raise ProgramError(f'{sid} 观测值 {v} 低于第一档',kind='data',
+                    details={'failure_code':'tier_below_first','schedule':sid,'actual_value':v,'first_boundary':steps[0][0],'source':schedule.evidence,'below_policy':schedule.below})
                 if v<steps[0][0] and schedule.below=='zero':return _native(0,exact)
                 if exact:
                     selected=steps[0][1]
@@ -506,21 +583,25 @@ class CalculationProgram:
                         if v>F(low) or inc and v==F(low):selected=rate
                     return F(selected)
                 return bracket(v,steps)[1]
-            if v<0 and schedule.negative=='error':raise ProgramError(f'{sid} 未授权负基数',kind='data')
+            if v<0 and schedule.negative=='error':raise ProgramError(f'{sid} 未授权负基数',kind='data',
+                details={'failure_code':'negative_base_policy','schedule':sid,'actual_value':v,'negative_policy':schedule.negative,'source':schedule.evidence})
             if 0<=v<steps[0][0]:
-                if schedule.below=='error':raise ProgramError(f'{sid} 观测值 {v} 低于第一档',kind='data')
+                if schedule.below=='error':raise ProgramError(f'{sid} 观测值 {v} 低于第一档',kind='data',
+                    details={'failure_code':'tier_below_first','schedule':sid,'actual_value':v,'first_boundary':steps[0][0],'source':schedule.evidence,'below_policy':schedule.below})
                 if schedule.below=='zero':return _native(0,exact)
             return tier_check(v,steps,schedule.method,schedule.negative) if exact else tier_amount(v,steps,schedule.method,schedule.negative)
         raise ProgramError(f'未知表达式 {expr!r}')
 
-    def selected_rows(self,q,ctx,*,exact=False):
+    def selected_rows(self,q,ctx,*,exact=False,observation=None):
         name=q['dataset']
         if name=='$project':rows=ctx.project_rows
         elif name=='$population':rows=self._population_rows
         else:rows=self.inputs.datasets[name].rows
         fields=tuple(q['match'])
         values=tuple(self.eval(q['match'][f],ctx,exact=exact) for f in fields)
-        if any(x is None for x in values):raise ProgramError(f'{name} 关联键含空值 {values}',dataset=name,kind='data')
+        if observation is not None:observation.update(source_row_count=len(rows),match_values=dict(zip(fields,values)))
+        if any(x is None for x in values):raise ProgramError(f'{name} 关联键含空值 {values}',dataset=name,kind='data',
+            details={'failure_code':'lookup_key_null','source_row_count':len(rows),'match_values':dict(zip(fields,values)),'match':q['match']})
         if fields and name=='$project':
             rows=[r for r in rows if tuple(r.values[f] for f in fields)==values]
         elif fields:
@@ -530,6 +611,9 @@ class CalculationProgram:
                 for r in rows:ix[tuple(r.values[f] for f in fields)].append(r)
                 self._index[cachekey]=ix
             rows=self._index[cachekey].get(values,[])
+        if observation is not None:
+            observation['matched_before_filter']=len(rows)
+            observation['matched_example_rows']=[r.source for r in rows[:5]]
         for row in rows:
             rctx=Context(ctx.keys,ctx.metrics,ctx.project_rows,row,None,ctx.source)
             if 'where' in q and not self._bool(self.eval(q['where'],rctx,exact=exact)):continue
@@ -563,17 +647,21 @@ class CalculationProgram:
             if ctx.trace is not None:ctx.trace.extend(events)
             return value
         trace_start=len(ctx.trace) if ctx.trace is not None else 0
-        name=q['dataset'];agg=q['aggregate'];rows=[];values=[];items=[]
+        name=q['dataset'];agg=q['aggregate'];rows=[];values=[];items=[];observation={};null_rows=[]
         used_fields=_field_refs(q.get('value'))|_field_refs(q.get('where'))|set(q['match'])
         # Keep precise locations of selected rows separate from rows inspected
         # for a predicate; they support count/duplicate/missing diagnostics.
-        for row,rctx in self.selected_rows(q,ctx,exact=exact):
+        for row,rctx in self.selected_rows(q,ctx,exact=exact,observation=observation):
             rows.append(row.source)
             if agg not in ('exists','count'):
                 value=self.eval(q['value'],rctx,exact=exact)
                 if value is None:
+                    null_rows.append(row.source)
                     if q['nulls']=='ignore':continue
-                    raise ProgramError(f'{name}/{agg} 匹配到空值：{row.source}',dataset=name,location=row.source,kind='data')
+                    raise ProgramError(f'{name}/{agg} 匹配到空值：{row.source}',dataset=name,location=row.source,kind='data',
+                        details={**observation,'failure_code':'lookup_value_null','query':q,'rows_seen':len(rows),'null_policy':q['nulls'],
+                                 'null_value_rows':null_rows[:20],'value_fields':sorted(_field_refs(q.get('value'))),
+                                 'value_cells':{k:v for k,v in row.cells.items() if k in _field_refs(q.get('value'))}})
                 values.append(value)
                 if ctx.trace is not None:items.append({'source':row.source,'value':value,'fields':{k:v for k,v in row.values.items() if k in used_fields},'cells':{k:v for k,v in row.cells.items() if k in used_fields}})
             elif ctx.trace is not None:items.append({'source':row.source,'value':True,'fields':{},'cells':{}})
@@ -587,12 +675,17 @@ class CalculationProgram:
         if not values:
             if q['empty']=='null':return finish(None)
             if q['empty']=='zero':return finish(_native(0,exact))
-            raise ProgramError(f'{name}/{agg} 没有可用匹配行',dataset=name,kind='data',details={'match':q.get('match'),'rows':rows})
+            reason=('empty_source' if not observation['source_row_count'] else 'no_key_match' if not observation['matched_before_filter']
+                    else 'filtered_out' if not rows else 'all_values_null')
+            raise ProgramError(f'{name}/{agg} 没有可用匹配行',dataset=name,kind='data',details={**observation,
+                'failure_code':'lookup_empty','empty_reason':reason,'match':q.get('match'),'query':q,'rows':rows[:20],
+                'selected_row_count':len(rows),'usable_value_count':len(values),'null_value_count':len(null_rows),
+                'null_value_rows':null_rows[:20],'empty_policy':q['empty'],'null_policy':q['nulls']})
         if agg=='unique':
             if len(values)>1 and q['duplicates']=='error':
-                raise ProgramError(f'{name} 匹配到重复记录，未授权合并：{rows[:5]}',dataset=name,kind='duplicate',details={'rows':rows[:20],'values':list(map(str,values[:20]))})
+                raise ProgramError(f'{name} 匹配到重复记录，未授权合并：{rows[:5]}',dataset=name,kind='duplicate',details={**observation,'failure_code':'lookup_duplicate','query':q,'rows':rows[:20],'values':list(map(str,values[:20]))})
             if any(v!=values[0] or not (_number(v) and _number(values[0]) or type(v)==type(values[0])) for v in values[1:]):
-                raise ProgramError(f'{name} 预期唯一值却存在冲突：{list(zip(rows,values))[:5]}',dataset=name,kind='duplicate',details={'rows':rows[:20],'values':list(map(str,values[:20]))})
+                raise ProgramError(f'{name} 预期唯一值却存在冲突：{list(zip(rows,values))[:5]}',dataset=name,kind='duplicate',details={**observation,'failure_code':'lookup_duplicate','query':q,'rows':rows[:20],'values':list(map(str,values[:20]))})
             return finish(values[0])
         if agg=='count_distinct':return finish(_native(len(set(values)),exact))
         if agg in ('sum','avg'):
@@ -619,7 +712,9 @@ class CalculationProgram:
             key=tuple(row.values[f] for f in self.keys)
             if any(x is None or x=='' for x in key):raise ProgramError(f'项目唯一键不完整：{key} ({row.source})',owner='scope_mapping',location=row.source,kind='data')
             groups[key].append(row);included.append(row)
-        if not groups:raise ProgramError('项目范围筛选后没有有效对象',owner='scope_mapping',kind='data')
+        if not groups and self.population.get('empty_policy',{}).get('result')!='zero':
+            raise ProgramError('项目范围筛选后没有有效对象；不能将缺少数据、错误筛选与实际零业务混为一谈',owner='scope_mapping',kind='data',
+                details={'failure_code':'empty_population','source_rows':len(self.sales.rows),'excluded_rows':len(excluded),'actual_population':0})
         self._population_rows=tuple(included)
         return groups,excluded
 
@@ -632,6 +727,8 @@ class CalculationProgram:
             trace_pool={};trace_identity={};risk_index=defaultdict(list)
             funding=self.funding;destinations=funding['destinations'];digits=funding['summary_digits']
             raw_sums=defaultdict(lambda:D(0));exact_sums=defaultdict(lambda:F(0))
+            if not groups:
+                for label in ('total','payable','alloc','round_delta',*destinations):raw_sums[label]=D(0);exact_sums[label]=F(0)
             for key,raw in sorted(groups.items(),key=lambda kv:tuple(map(str,kv[0]))):
                 identity=json.dumps(list(key),ensure_ascii=False,default=str,separators=(',',':'))
                 attrs=dict(zip(self.keys,key));rows=tuple(raw)
@@ -672,8 +769,12 @@ class CalculationProgram:
                 dctx.trace=None
                 for check in self.checks:
                     try:
-                        if not self._bool(self.eval(check['expr'],dctx)) or not self._bool(self.eval(check['expr'],fctx,exact=True)):
-                            raise ProgramError(check['message'],kind='check')
+                        decimal_ok=self._bool(self.eval(check['expr'],dctx));exact_ok=self._bool(self.eval(check['expr'],fctx,exact=True))
+                        if not decimal_ok or not exact_ok:
+                            refs=sorted(_expression_refs(check['expr'],'ref'))
+                            raise ProgramError(check['message'],kind='check',details={'failure_code':'check_failed',
+                                'check_expression':check['expr'],'evaluated':{'decimal':decimal_ok,'exact':exact_ok},'object_key':attrs,
+                                'referenced_metrics':{mid:{'label':self.metrics[mid]['label'],'value':dctx.metrics[mid]} for mid in refs if mid in dctx.metrics}})
                     except Exception as exc:raise self._context_error(exc,check['id'],identity,check) from exc
                 try:
                     ids=[funding[k] for k in ('total','payable','alloc')]
@@ -682,8 +783,18 @@ class CalculationProgram:
                     amounts={k:self._num(dctx.metrics[k]) for k in destinations}
                     exact_amounts={k:F(self._num(fctx.metrics[k])) for k in destinations}
                     if etot!=enet+sum(exact_amounts.values(),F(0)):
-                        raise ProgramError(f'完整资金去向不闭合：总额 {tot}，应发 {net}，暂扣 {amounts}',owner='hold_policy',kind='balance',key=identity,rules=funding['rules'])
+                        raise ProgramError(f'完整资金去向不闭合：总额 {tot}，应发 {net}，暂扣 {amounts}',owner='hold_policy',kind='balance',key=identity,rules=funding['rules'],
+                            details={'failure_code':'funding_balance','object_key':attrs,'total':tot,'payable':net,'destinations':amounts,'difference':tot-net-sum(amounts.values(),D(0))})
                     if not _same(tot,net+sum(amounts.values(),D(0))):raise ProgramError('十进制资金去向不闭合',owner='hold_policy',kind='arithmetic',key=identity)
+                    # Recompute the authorized relationship from the actual
+                    # balance, rather than accepting alloc-net as an arbitrary
+                    # balancing plug. The rational path is the exact oracle.
+                    expected_exact=F(self._num(self.eval(self.allocation_rule,fctx,exact=True)))
+                    expected_decimal=self._num(self.eval(self.allocation_rule,dctx))
+                    if ealloc!=expected_exact or not _same(alloc,expected_decimal):
+                        raise ProgramError('最终归属金额不等于实际余额按合同舍入的结果',owner='hold_policy',kind='balance',metric=funding['alloc'],key=identity,rules=funding['rules'],
+                            details={'failure_code':'funding_rounding_invariant','object_key':attrs,'payable':net,'allocated':alloc,
+                                     'expected_allocation':expected_decimal,'difference':alloc-expected_decimal,'allocation_rule':self.allocation_rule})
                 except ProgramError:raise
                 for label,d,f in [('total',tot,etot),('payable',net,enet),('alloc',alloc,ealloc),('round_delta',alloc-net,ealloc-enet)]+[(k,amounts[k],exact_amounts[k]) for k in amounts]:
                     raw_sums[label]+=d;exact_sums[label]+=f
@@ -699,8 +810,8 @@ class CalculationProgram:
                     'totals':totals,'pool':raw_sums['alloc'],'sums':dict(raw_sums),'funding':funding,
                     'objects':{k:{'raw':v['payable'],'amount':v['alloc']} for k,v in projects.items()},
                     'checks':{'projects':len(projects),'population_rows':len(self._population_rows),'excluded':excluded,'arithmetic_checks':cross_checks,
-                              'funding_checks':len(projects)},'parameter_evidence':self.inputs.parameter_evidence,
-                    'indicator_confidence':{name:{'min_score':min((v['score'] for v in risk_index[name]),default=100),
+                              'funding_checks':len(projects),**({'empty_population':{'source_rows':len(self.sales.rows),'excluded_rows':len(excluded),'rules':self.population['empty_policy']['rules']}} if not groups else {})},'parameter_evidence':self.inputs.parameter_evidence,
+                    'indicator_confidence':{name:{'min_score':min((v['score'] for v in risk_index[name]),default=100 if groups else 0),
                         'risk_projects':len(risk_index[name]),'examples':sorted(risk_index[name],key=lambda v:v['score'])[:3]} for name in self.metrics}}
             return self._basis
 
@@ -824,7 +935,7 @@ class CalculationProgram:
             result.append((spec['pending_label'],spec['pending_label'],one-used,'pending','明确的角色剩余/缺名单政策'))
         return result
 
-    def settlement(self,plan,basis=None,*,overrides=()):
+    def settlement(self,plan,basis=None,*,overrides=(),exact_records=False):
         self.validate_roster(plan)
         if not hasattr(self,'_basis') or basis is not None and basis!=self._basis:
             current=self.basis()
@@ -875,6 +986,7 @@ class CalculationProgram:
                             exact_sum+=eraw;count+=1
                             record={'project':key,'role':role['label'],'role_id':rid,'person_id':pid,'name':name,'role_rate':rate,
                                     'share':share,'raw':raw,'destination':dest,'source':src}
+                            if exact_records:record['exact_raw']=[eraw.numerator,eraw.denominator]
                             rec=role['recipients'];pairs=rec.get('pairs',[])
                             if dest=='person' and (key,rid) not in override_map and pid==name and pairs and not rec.get('text_share') and all(x.get('name')==x.get('id') for x in pairs):
                                 # This is an actual identifier used as an
@@ -918,7 +1030,7 @@ def personal_program_inputs(inputs,settlement):
                   inputs.parameters,inputs.schedules,inputs.parameter_evidence,inputs.diagnostics)
 
 
-def apply_person_program(inputs,basis,settlement,spec,period):
+def apply_person_program(inputs,basis,settlement,spec,period,*,program_validator=None):
     """Calculate a distinct employee-level program after attribution.
 
     This supports employee master populations including zero-order people,
@@ -928,7 +1040,11 @@ def apply_person_program(inputs,basis,settlement,spec,period):
     """
     contract(spec,required=('program','identity_key','name_metric','attributed_metric','contribution_amount','rules'),label='人员层核算合同',owner='roster')
     if spec['contribution_amount'] not in ('raw','rounded_record'):raise ProgramError('人员层必须明确引用归属原值或逐记录舍入值',owner='roster')
-    p=CalculationProgram(personal_program_inputs(inputs,settlement),spec['program'],period)
+    try:
+        p=CalculationProgram(personal_program_inputs(inputs,settlement),spec['program'],period)
+        if program_validator is not None:program_validator(p)
+    except ProgramError as exc:
+        exc.owner='roster';raise
     if p.keys!=[spec['identity_key']] or spec['name_metric'] not in p.metrics or spec['attributed_metric'] not in p.metrics:
         raise ProgramError('人员层主集合须明确唯一身份字段、姓名及上游归属金额指标',owner='roster')
     # All named contributions must be represented by exactly one identity in

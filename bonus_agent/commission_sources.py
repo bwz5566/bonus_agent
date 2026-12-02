@@ -127,11 +127,11 @@ class Sheet:
                     header_candidates=[preview(i) for i in candidates if 1<=i<=len(self.rows)],
                     preview=[preview(i) for i in visible])
 
-    def validate(self, spec, fields):
+    def validate(self, spec, fields, *, allow_empty=False):
         if not isinstance(spec, dict) or spec.get('sheet') != self.id:
             raise ChainError(f'{self.id}：映射必须指向实际工作表 ID')
         header = spec.get('header_row', 1)
-        if type(header) is not int or not 1 <= header < len(self.rows):
+        if type(header) is not int or not 1 <= header <= len(self.rows) or (header==len(self.rows) and not allow_empty):
             raise ChainError(f'{self.id}：无效表头行 {header}')
         cols = spec.get('columns') or {}
         for field in fields:
@@ -194,6 +194,8 @@ class Catalog:
         self.unreadable_blocks=[]
         self.decorative_blocks=[]
         self.authorized_image_exclusions={}
+        self.formula_evidence=[]
+        self.image_sources={}
         deferred_tables=[]
         deferred_blocks=[]
         self.paths = [Path(p) for p in paths]
@@ -202,10 +204,13 @@ class Catalog:
             if suffix in ('.xlsx', '.xlsm'):
                 book = load_workbook(path, read_only=True, data_only=True)
                 try:
+                    from bonus_agent.source_formula import verified_values
+                    formula_values,formula_proof=verified_values(path,book)
+                    self.formula_evidence.extend(formula_proof)
                     for ws in book:
                         rows=[];formats={}
                         for r,cells in enumerate(ws.iter_rows(),1):
-                            rows.append(tuple(x.value for x in cells))
+                            rows.append(tuple(formula_values.get((ws.title,getattr(x,'coordinate',None)),x.value) for x in cells))
                             for j,cell in enumerate(cells,1):
                                 fmt=getattr(cell,'number_format',None)
                                 if fmt and ('%' in fmt or re.fullmatch(r'0{2,}',fmt)):
@@ -265,7 +270,9 @@ class Catalog:
                         rows=[['类别']+[s.name for s in chart.series]]+[[str(c)]+[string(s.values[i]) for s in chart.series] for i,c in enumerate(cats)]
                         deferred_tables.append((path.name,page,shape.shape_id,title,rows))
                     elif shape.shape_type==MSO_SHAPE_TYPE.PICTURE:
-                        pictures.append({'file':path.name,'where':f'第{page}页/{shape.name}/{shape.shape_id}','page':page,
+                        where=f'第{page}页/{shape.name}/{shape.shape_id}'
+                        self.image_sources[(path.name,where)]=(shape.image.blob,shape.image.content_type)
+                        pictures.append({'file':path.name,'where':where,'page':page,
                             'digest':hashlib.sha256(shape.image.blob).hexdigest(),'area':float(shape.width*shape.height/(prs.slide_width*prs.slide_height)),'native_content':native})
                     elif shape.has_text_frame and shape.text.strip():deferred_blocks.append((path.name,f'第{page}页/{shape.name}',shape.text.strip()))
                 for page,sl in enumerate(prs.slides,1):
@@ -307,7 +314,12 @@ class Catalog:
                     if block.kind=='text':title=block.text[:240]
                     if block.kind in ('table','chart') and block.cells:
                         deferred_tables.append((path.name,block.page or idx,idx,title,[[string(x) for x in r] for r in block.cells]))
-                    if block.kind=='image':self.unreadable_blocks.append({'file':path.name,'where':place,'reason':'图像型材料未提供可核对的文字或物理表格'})
+                    if block.kind=='image':
+                        # Keep the actual bytes out of the text/model inventory.
+                        if block.image:
+                            self.image_sources[(path.name,place)]=(block.image,block.mime)
+                        self.unreadable_blocks.append({'file':path.name,'where':place,'digest':hashlib.sha256(block.image).hexdigest() if block.image else '',
+                            'reason':'图像型材料未提供可核对的文字或物理表格'})
         # Every spreadsheet is addressable as a data source; smaller matrices
         # also get rule-table IDs. Large rule matrices remain addressable via
         # physical sheet cells in the adaptive compiler. Append T IDs after the

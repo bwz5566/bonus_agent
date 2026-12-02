@@ -51,7 +51,7 @@ def attach_image_authority(catalog,questions):
     for q in questions:
         if hasattr(q,'model_dump'):q=q.model_dump(mode='json')
         if q.get('related')!='scope_mapping' or q.get('withdrawn') or q.get('answer')!='确认列出的图像仅为装饰或说明，不含核算规则':continue
-        sources=[f'{i["file"]}/{i["where"]}' for i in catalog.unreadable_blocks if f'{i["file"]}/{i["where"]}' in q.get('text','')]
+        sources=[f'{i["file"]}/{i["where"]}' for i in catalog.unreadable_blocks if f'{i["file"]}/{i["where"]}' in q.get('text','') or any(e.get('ok') and e.get('file')==f'{i["file"]}/{i["where"]}' for e in q.get('evidence',[]))]
         if sources:catalog.authorized_image_exclusions[q['id']]={'sources':sources,'answer':q['answer']}
 
 
@@ -178,12 +178,14 @@ def source_index(catalog):
     return {'sheets':sheets,'documents':dict(docs)}
 
 
-def validate_source_inventory(catalog,proposal):
+def validate_source_inventory(catalog,proposal,*,sheet_ids=None,include_images=True):
     contract(proposal,required=('sheets','unreadable'),label='来源覆盖清单',owner='scope_mapping')
     sheets=proposal['sheets']
-    if not isinstance(sheets,dict) or set(sheets)!=set(catalog.sheets):
+    expected_sheets=set(catalog.sheets) if sheet_ids is None else set(sheet_ids)
+    if not expected_sheets.issubset(catalog.sheets):raise ProgramError('来源清单分片包含不存在的表',owner='scope_mapping')
+    if not isinstance(sheets,dict) or set(sheets)!=expected_sheets:
         have=set(sheets) if isinstance(sheets,dict) else set()
-        raise ProgramError(f'来源清单必须覆盖每张真实表；漏 {sorted(set(catalog.sheets)-have)}；多 {sorted(have-set(catalog.sheets))}',owner='scope_mapping')
+        raise ProgramError(f'来源清单必须覆盖本组每张真实表；漏 {sorted(expected_sheets-have)}；多 {sorted(have-expected_sheets)}',owner='scope_mapping')
     for sid,s in sheets.items():
         contract(s,required=('kind','reason','rule_ranges'),optional=('rule_cells',),label=f'{sid} 材料作用',owner='scope_mapping')
         if s['kind'] not in SOURCE_KINDS or not isinstance(s['reason'],str) or not s['reason'].strip():raise ProgramError(f'{sid} 未明确数据/规则用途',owner='scope_mapping')
@@ -213,7 +215,7 @@ def validate_source_inventory(catalog,proposal):
     # An image-only rule is not a readable source. Never infer a rate from a
     # page label. The financial answer can explicitly identify it as context or
     # supply a readable transcription; no automatic guessed disposition.
-    if catalog.unreadable_blocks:
+    if include_images and catalog.unreadable_blocks:
         expected={f'{v["file"]}/{v["where"]}' for v in catalog.unreadable_blocks}
         decisions=proposal['unreadable']
         if not isinstance(decisions,dict) or set(decisions)!=expected:raise ProgramError(f'仍有未覆盖的图像材料：{sorted(expected)}',owner='scope_mapping',kind='material')
@@ -285,7 +287,7 @@ def rule_units(catalog,inventory):
     A document's text clauses and its native parameter rows are kept separate.
     """
     validate_source_inventory(catalog,inventory)
-    units={k:dict(v) for k,v in catalog.blocks.items() if k.startswith('R')}
+    units={k:dict(v) for k,v in catalog.blocks.items() if k.startswith('R') and not v.get('source_segment')}
     covered={(v['file'],v['where'],normalized(v['text'])) for v in units.values()}
     for sid,s in inventory['sheets'].items():
         if s['kind'] not in ('rule','mixed','output'):continue
@@ -330,11 +332,45 @@ def rule_units(catalog,inventory):
                 unit['active_text']=active;unit.setdefault('superseded_by',[]).append(revision['id'])
                 unit['superseded_entirely']=not re.sub(r'[\s|。；;,，:：()（）]+','',active)
     mark_contiguous_report_fields(units)
+    units=segment_long_rule_units(units)
+    from bonus_agent.adaptive_primary import annotate_direct_primary
+    annotate_direct_primary(units)
     for uid,unit in units.items():
         if not unit.get('authority') and administrative_preamble(unit.get('active_text',unit['text'])):
             unit['administrative_preamble']=True
         catalog.blocks[uid]=unit
     return units
+
+
+def segment_long_rule_units(units,*,target=4200):
+    """Partition only at complete physical sentences; retain every character and provenance.
+
+    Native cells, financial answers, replacements and inseparable formulas
+    must remain whole. An irreducible large unit is rejected by the request
+    admission gate, not silently truncated. Relative offsets are zero-based.
+    """
+    result={}
+    for uid,u in units.items():
+        raw=u['text']
+        if len(raw)<=target or any(k in u for k in ('authority','table','active_text','report_field_list','structural_header')):
+            result[uid]=u;continue
+        ends=[];depth=0
+        for i,char in enumerate(raw):
+            if char in '([{（【｛':depth+=1
+            elif char in ')]}）】｝':depth=max(0,depth-1)
+            elif depth==0 and char in '。！？\n':ends.append(i+1)
+        ends=sorted(set(ends+[len(raw)]))
+        # Greedy contiguous sentence spans, not character/byte truncation.
+        start=0;parts=[]
+        while start<len(raw):
+            candidates=[x for x in ends if start<x<=start+target]
+            end=max(candidates) if candidates else next(x for x in ends if x>start)
+            parts.append((start,end));start=end
+        if len(parts)<=1:result[uid]=u;continue
+        for n,(start,end) in enumerate(parts,1):
+            result[f'{uid}P{n}']={**u,'text':raw[start:end],'source_segment':{'parent':uid,'start':start,'end':end,'ordinal':n,'count':len(parts),
+                'preceding_context_only':raw[max(0,start-400):start],'following_context_only':raw[end:min(len(raw),end+400)]}}
+    return result
 
 
 def unit_chunks(units,*,max_chars=4800,max_units=8):
@@ -508,6 +544,66 @@ def _reference_only_excluded(text):
     return bool(reference and main_absent and excluded)
 
 
+def standalone_reference_population_boundary(text):
+    """A complete, literal reference-only exclusion is an executable duty.
+
+    Do not rely on a model to distinguish this from background commentary.
+    Restrict automatic recovery to a self-contained source sentence; a
+    compound paragraph with other financial instructions must keep them too.
+    """
+    q=re.sub(r'^(?:[-*]|\d+[.、)])','',normalized(text)).rstrip('。.')
+    outcome=r'不(?:(?:参与|參與|纳入|納入)(?:核算|计算|計算|统计|統計)|(?:影响|影響|新增)(?:结果|結果|项目|項目|对象|對象))'
+    pattern=(r'(?:若|如果|对于)?(?:参考|參考|辅助|輔助|补充|補充)(?:数据|數據|表|资料|資料)(?:里|裡|中|内|內)?(?:有|存在)'
+             r'[^。；;]{0,45}(?:但|而)(?:在)?(?:销售单|銷售單|销售明细|銷售明細|订单|訂單|主集合|主数据|主數據|主对象|主對象|主表)'
+             r'(?:里|裡|中|内|內)?(?:并|並)?(?:没有|沒有|不存在|未包含|无|無)[^。；;,]{0,35}[,、]?(?:一律|均|都|则)?'+outcome+r'(?:[,、]'+outcome+r')*')
+    return bool(_reference_only_excluded(q) and re.fullmatch(pattern,q))
+
+
+def explicit_primary_marker_exclusion(quote,source_text=''):
+    """Exact source column/value filters belong to the primary population."""
+    q=normalized(quote);source=normalized(source_text or quote)
+    if not re.search(r'销售明细|销售单|订单明细|交易明细|主数据|主表|原始业务明细',source):return False
+    if re.search(r'例如|示例|是否|待确认|(?:人员|员工|个人|分配)(?:名单|名册)',q):return False
+    return bool(re.search(r'「[^」]+」列(?:值)?(?:为|等于|标记为)「[^」]+」[^。；;]{0,80}?(?:不参与(?:核算|计算|统计)|不纳入(?:核算|计算|统计)|均排除|全部排除)',q))
+
+
+def explicit_primary_month_partitions(quote):
+    """Literal mutually exclusive monthly source-file partitions.
+
+    Only a complete declaration and its physical preservation/deduplication
+    notes are recognized. Other instructions must retain separate ownership.
+    """
+    q=re.sub(r'^(?:[-*]|\d+[.、)])','',normalized(quote)).rstrip('。.')
+    parts=[p for p in re.split(r'[。；;]+',q) if p]
+    if not parts:return None
+    m=re.fullmatch(r'(?:[\d一二两三四五六七八九十]+份)?(?:销售|订单|交易|业务|出货|发货)(?:明细|数据)?(?:文件|来源文件|数据文件|来源|表)(?:分别)?覆盖(?:互斥|互不重叠|不重叠|不交叉)的?月份[:：](.+)',parts[0])
+    if not m:return None
+    partitions=[]
+    for text in re.split(r'[,、]',m[1]):
+        hit=re.fullmatch(r'(\d{1,2})(?:[-~至到](\d{1,2}))?月',text)
+        if not hit:return None
+        lo,hi=int(hit[1]),int(hit[2] or hit[1])
+        if not 1<=lo<=hi<=12:return None
+        partitions.append(list(range(lo,hi+1)))
+    if len(partitions)<2 or sum(map(len,partitions))!=len(set(x for p in partitions for x in p)):return None
+    tails=(r'(?:原始|原有)表头和全部物理行(?:均|都)?保留|保留(?:原始|原有)表头和全部物理行',
+           r'(?:不要|不得|禁止)(?:叠加透视(?:表|数据)?(?:或|及|和))?重复导入(?:相同|重复)?(?:销售|订单|交易|业务|原始)数据')
+    if not all(any(re.fullmatch(p,t) for p in tails) for t in parts[1:]):return None
+    return partitions
+
+
+def explicit_rounding_precisions(quote):
+    """Precision tokens witnessed by an actual rounding instruction.
+
+    A Chinese count such as 两位（元） is a numeric precision, not a rate.
+    Restrict interpretation to a rounding/amount-retention phrase.
+    """
+    q=normalized(quote);cn={'零':0,'一':1,'二':2,'两':2,'三':3,'四':4,'五':5,'六':6,'七':7,'八':8}
+    result={int(m[1]) if m[1].isdigit() else cn[m[1]] for m in re.finditer(r'(?:四舍五入(?:保留)?|保留)(?:到|至)?(?:小数点后)?([0-8零一二两三四五六七八])位',q)}
+    if re.search(r'保留(?:到|至)分|(?:汇总|累计)(?:值|金额)?(?:保留)?(?:到|至)分',q):result.add(2)
+    return result
+
+
 def explicit_person_rounding_clause(quote):
     """Rounding/reconciliation of actual recipients requires their amounts.
 
@@ -521,6 +617,7 @@ def explicit_person_rounding_clause(quote):
     if re.search(r'逐(?:人|员工|人员|个人)(?:分别)?(?:舍入|四舍五入|保留到分|保留至分)',q):return True
     if re.search(r'按(?:实际)?(?:人员|员工|个人|收款人|姓名)(?:唯一)?(?:身份|编号|ID)?[^。；;]{0,25}(?:汇总|累计|合计)',q):
         return not bool(re.search(r'(?:每个|逐个|逐笔|每笔)项目[^。；;]{0,35}(?:四舍五入|保留到分|舍入)',q))
+    if re.fullmatch(r'(?:各)?待分配(?:项|金额|份额)按(?:各自|其|自身)?(?:累计|汇总)(?:值|金额)?(?:保留)?(?:到|至)分(?:[,，]舍入差额单列)?[。.]?',q):return True
     return bool(re.search(r'(?:人员|个人|员工)(?:与|及|和)(?:各)?待分配(?:项|金额)?[^。；;]{0,30}(?:汇总|累计|合计)',q))
 
 
@@ -548,6 +645,22 @@ def explicit_pending_assignment_clause(quote):
     text=normalized(quote)
     if '。' in text.rstrip('。'):return False
     return bool(re.match(r'(?:未提供|缺少|未明确|没有).{0,35}(?:名单|名單|姓名|人名).{0,25}(?:份额|份額|金额|金額|比例).{0,25}(?:单列|單列|记为|記為|列为|挂账|保留).{0,30}(?:待分配|未分配)',text))
+
+
+def explicit_unfilled_role_destination(quote):
+    """The explicitly missing named role's share stays in recipient routing.
+
+    Require the same actual role in both the absence condition and transferred
+    portion, and an explicit pool/pending destination. A whole-project hold or
+    deduction is not equivalent and must retain its own funding obligation.
+    """
+    text=re.sub(r'^(?:[-*]|\d+[.、)])','',normalized(quote)).rstrip('。;；.')
+    role=r'[\u4e00-\u9fff]{1,24}?(?:负责人|負責人|执行人|執行人|经理|經理|主管|代表|专员|專員|岗位|崗位|角色)'
+    destination=r'[“”"「」『』]?(?:[\u4e00-\u9fff]{0,30}(?:奖金|獎金)(?:包|池)|待分配|未分配)[“”"「」『』]?'
+    return bool(re.fullmatch(r'(?:如|若|如果|当)(?:该|該|本)?(?:区|區|区域|區域|地区|地區|部门|部門|团队|團隊)?'
+        r'(?:没有|沒有|无|無|缺少|未指定|未设置|未設置)(?P<role>'+role+r')[,;；]'
+        r'(?:则|則)?(?:会|會)?(?:把|将|將)?(?P=role)(?:的)?(?:对应|對應)?(?:部分|份额|份額|分配金额|分配金額|提成|奖金|獎金)'
+        r'(?:算入|归入|歸入|计入|計入|并入|併入|转入|轉入|记入|記入)'+destination,text))
 
 
 def explicit_closed_debt_membership(quote,source_text=''):
@@ -585,6 +698,21 @@ def normalize_compound_source_clauses(source,selected):
     raw=source.get('active_text',source['text']).strip()
     def clause(quote,level,operation,kind='policy'):
         return {'quote':quote,'meaning':quote,'kind':kind,'level':level,'operation':operation}
+    if standalone_reference_population_boundary(raw):
+        selected.update(disposition='operative',reason='原件明确排除仅存在于参考表的记录；这是主集合的实际执行约束，不是背景说明',
+            clauses=[clause(raw,'source','population')])
+        return
+    if explicit_primary_month_partitions(raw):
+        selected.update(disposition='operative',reason='原文明示主明细文件月段互斥，程序检查实际物理行的月份和重复来源',
+            clauses=[clause(raw,'source','validation','validation')])
+        return
+    # Keep any complete sentence in a compound source from being silently
+    # classified as context. Do not infer the other sentences' meanings.
+    closure_sentences=[p.strip() for p in re.findall(r'[^。]+(?:。|$)',raw) if standalone_reference_population_boundary(p.strip())]
+    if closure_sentences and not any(_reference_only_excluded(c.get('quote','')) for c in selected.get('clauses',[]) if isinstance(c,dict)):
+        if selected.get('disposition')=='context':
+            raise ProgramError('实际原文含明确参考范围排除义务，不能整段作为背景；须完整保留其余原文义务',owner='scope_mapping',kind='coverage',details={'required_actual_quotes':closure_sentences})
+        if selected.get('disposition')=='operative':selected['clauses'].extend(clause(q,'source','population') for q in closure_sentences)
     authority=re.fullmatch(r'(?:[-*]\s*)?(?P<base>[^：:]+)[：:]\s*(?P<lookup>[^：:]+)',raw)
     if authority and explicit_primary_reference_authority(authority['base']) and explicit_reference_coefficient_selection(authority['lookup']):
         selected.update(disposition='operative',reason='原文分别明确真实主业务来源权威和逐对象参考系数取值',
@@ -616,6 +744,25 @@ def normalize_compound_source_clauses(source,selected):
         else:return
     if {p['level'] for p in parts}=={'person','report'}:
         selected.update(disposition='operative',reason='原文同时含输出要求、待分配人员归属和资金守恒；按真实独立句义拆分',clauses=parts)
+
+
+def zero_business_clause(quote):
+    """An explicit zero *primary population* policy, not a person's zero-pay rule."""
+    s=normalized(quote)
+    if re.search(r'员工|每人|每位|人员|个人|employee|per person',s,re.I):return False
+    return bool(re.search(r'(?:没有|无|不存在|零)(?:任何)?(?:有效|符合.{0,18}条件的?|合格|纳入核算的?)?(?:业务|订单|项目|交易|销售记录|销售明细).{0,28}(?:不产生|不计提|不计发|无需核算|(?:奖金|提成|计提金额)(?:为|按|计为)[零0])',s)
+        or re.search(r'\bno\s+(?:eligible|qualifying|valid)\s+(?:orders|projects|transactions|sales|records)\b.{0,60}\b(?:zero|0|no)\s+(?:commission|bonus)\b',s,re.I))
+
+
+def attach_empty_population_policy(population,rules):
+    actual=[rid for rid,r in rules.items() if r.get('phase')=='scope_mapping' and zero_business_clause(r['quote'])]
+    if not actual:
+        if 'empty_policy' in population:raise ProgramError('空主集合不能由模型自行授权为零；原件必须明确零业务口径，或者由财务确认真实数据已完整提供',owner='scope_mapping',kind='coverage',details={'failure_code':'empty_population'})
+        return
+    expected={'result':'zero','rules':actual}
+    if 'empty_policy' in population and population['empty_policy']!=expected:raise ProgramError('零业务口径不等于当前原文的真实授权',owner='scope_mapping',kind='coverage')
+    population['empty_policy']=expected
+    population['rules']=list(dict.fromkeys(population['rules']+actual))
 
 
 def route_clause(clause,source,formula):
@@ -673,6 +820,10 @@ def route_clause(clause,source,formula):
             phase='roster';level='person';operation='assignment'
     if authority_owner not in PHASES and not formula and kind!='output' and _reference_only_excluded(quote):
         phase='scope_mapping';level='source';operation='population'
+    if authority_owner not in PHASES and not formula and kind!='output' and explicit_primary_marker_exclusion(quote,full_source):
+        phase='scope_mapping';level='source';operation='population'
+    if authority_owner not in PHASES and not formula and kind!='output' and explicit_primary_month_partitions(quote):
+        phase='scope_mapping';level='source';operation='validation'
     # "Population" is not synonymous with the sale/project master: a
     # source may explicitly limit the attribution roster's own rows. Such
     # a selection is a recipient-binding obligation, not a filter on sales.
@@ -722,6 +873,10 @@ def route_clause(clause,source,formula):
         phase='roster';level='person';operation='calculation'
     if authority_owner not in PHASES and not native_owner and not actual_assertions and phase!='export' and _primary_money_flow(quote,lhs,level=level,kind=kind):
         phase='hold_policy';level='primary';operation='funding'
+    if not formula and zero_business_clause(quote) and not authority_owner:
+        phase='scope_mapping';level='source';operation='population'
+    from bonus_agent.adaptive_primary import direct_phase,DIRECT
+    phase,level,operation=direct_phase(clause,source,phase,level,operation,formula)
     if authority_owner not in PHASES and level=='source' and phase in PHASES[:2] and operation not in ('population','binding','validation') and not actual_assertions:
         raise ProgramError('source层仅能声明主集合、物理绑定和真实数据校验；当前原文不是可证实的物理单位/布局定义，不应把计算、制度参数或资金归属留在参考源绑定。请按实际适用对象选择primary或person，不能仅通过引用条款假装完成运算。',
                            owner='scope_mapping',kind='coverage',details={'quote':quote,'received_level':level,'received_operation':operation,'allowed_source_operations':['population','binding','validation']})
@@ -730,7 +885,7 @@ def route_clause(clause,source,formula):
     person_scope=r'按(?:员工|人员|个人)(?:唯一)?(?:编号|ID|身份)?(?:进行)?(?:汇总|合计|发放|分配)|(?:该员工|每名员工|每位员工|每个员工|每人|人员层|个人层|员工层)[^。；;]{0,80}(?:汇总|合计|应得|实发|预发|计奖|奖金|提成)|(?:人员|个人|员工)(?:表)?(?:计奖系数|应得提成|应得金额|实发|主表全员)|(?:零奖金|无订单|无项目)人员'
     explicit_primary=bool(lhs and re.match(r'^(?:(?:每笔|单笔|每个)?(?:订单|项目|合同|产品|交易))',lhs) and not re.search(r'合计|汇总',lhs))
     personal=bool(re.search(person_scope,quote) or formula and re.search(person_scope,source.get('active_text',source['text'])))
-    if personal and not explicit_primary and kind not in ('table','validation','output') and phase!='roster' and (formula or re.search(r'汇总|合计|分配|全部输出|发放|应得|计奖',quote)):
+    if personal and source.get('primary_grain')!=DIRECT and not explicit_primary and kind not in ('table','validation','output') and phase!='roster' and (formula or re.search(r'汇总|合计|分配|全部输出|发放|应得|计奖',quote)):
         raise ProgramError(f'原文义务明确在实际人员归属/汇总层，而非项目或数据绑定阶段：{quote[:230]}；请选择 level=person，再按实际动作编制',owner='scope_mapping',kind='coverage')
     if formula and phase in ('scope_mapping','reference_mapping'):
         raise ProgramError(f'明示公式 {formula!r} 必须进入实际项目或人员计算，不能仅绑定数据源',owner='scope_mapping',kind='coverage')
@@ -753,7 +908,7 @@ def primary_population_invariants(obligations):
     covered=[]
     for rid,rule in obligations.items():
         if rule.get('phase')!='scope_mapping' or rule.get('operation')!='population':continue
-        if _reference_only_excluded(rule['quote']):covered.append(rid)
+        if _reference_only_excluded(rule['quote']) or zero_business_clause(rule['quote']):covered.append(rid)
     return covered
 
 
@@ -816,11 +971,93 @@ def _source_quote(uid,source,clause):
     clause['quote']=raw[positions[at]:positions[at+len(target)-1]+1]
 
 
+def explicit_operational_spans(source):
+    """Unambiguous original-language directives which cannot be background.
+
+    This is a conservative minimum coverage check, not a financial rule
+    classifier or a replacement for independent semantic extraction. Keep
+    the condition, subject and operation in the originating sentence.
+    Terms denote general business obligations, not company-specific fields
+    or numbers. Descriptive headings, actual examples and replaced text are
+    not converted into calculations by this check.
+    """
+    if any(source.get(k) for k in ('structural_header','administrative_preamble','superseded_entirely','report_field_list')):return []
+    raw=str(source.get('active_text',source.get('text','')))
+    zh_domain=r'核算|计算|提成|佣金|奖金|奖励|基数|金额|销售额|收入|成本|订单|项目|交易|分配|发放|份额|人员|员工|汇总|统计'
+    zh_action=(r'(?:不(?:得|应|可|予)?|禁止)(?:再|直接|重复|额外)?(?:计入|納入|纳入|參與|参与|计算|汇总|扣减|扣除|冻结|发放|分配|合并)'
+               r'|(?:仅限|仅|僅|只能|只|唯有)(?!补充|说明|适用|登记|展示|描述)[^,，。；;]{1,70}(?:參與|参与|计入|纳入|列入|(?<!适)用于核算|(?<!适)用于计算|发放)'
+               r'|(?:须|須|必须|必須|应当|應當|需|不得)[^,，。；;]{0,24}(?:排除|剔除|计入|纳入|关联|匹配|扣除|扣减|舍入|四舍五入|汇总|保留|冻结|发放|单列)')
+    en_domain=r'\b(?:commission|bonus|payout|award|amount|revenue|order|transaction|project|employee|recipient|allocation|basis|calculation|payment)\b'
+    en_action=r'\b(?:exclude|omit|must not include|do not include|shall not include|must be excluded|only\b.{1,90}\b(?:eligible|included|participate|counted))\b'
+    out=[]
+    for part in re.split(r'[。；;\n]+|(?<=[.!?])\s+',raw):
+        part=part.strip().strip('-*# ')
+        if not part:continue
+        if re.match(r'^(?:例如|示例|举例|假设|譬如|比如|仅供参考|旧规则示例|for example\b|example\b|illustration\b)',part,re.I):continue
+        q=normalized(part)
+        if zero_business_clause(part) or (re.search(zh_domain,q) and re.search(zh_action,q)) or (re.search(en_domain,part,re.I) and re.search(en_action,part,re.I)):
+            out.append(part)
+    return list(dict.fromkeys(out))
+
+
+def source_spans_missing(source,clauses,required):
+    """Check union of exact original quotations, not model-written meanings.
+
+    Allow independent reviewers to split a compound sentence differently.
+    Actual subjects, conditions and operators must all remain covered. Only
+    punctuation and whitespace outside quotes are immaterial.
+    """
+    raw=normalized(source.get('active_text',source['text']))
+    coverage=[False]*len(raw)
+    for c in clauses:
+        q=normalized(c.get('quote',''))
+        if not q:continue
+        start=0
+        while (i:=raw.find(q,start))>=0:
+            coverage[i:i+len(q)]=[True]*len(q);start=i+len(q)
+    missing=[]
+    for span in required:
+        q=normalized(span)
+        if not q:continue
+        at=raw.find(q)
+        if at<0 or not all(coverage[at+j] or not ch.isalnum() for j,ch in enumerate(q)):missing.append(span)
+    return missing
+
+
+def independent_source_units(units):
+    """Scope a source-first audit to prose with financial or binding meaning."""
+    domain=r'提成|佣金|奖金|奖励|核算|计算|分配|份额|比例|费率|系数|销售额|基数|金额|订单|项目|交易|姓名|员工|人员|匹配|关联|期间|月份|扣款|扣减|冻结|暂扣|舍入|排除|剔除|commission|bonus|award|allocation|payout|eligible|revenue|amount|employee|rounding|deduction|order|transaction|join|period'
+    return {uid:u for uid,u in units.items() if not any(u.get(k) for k in ('structural_header','administrative_preamble','superseded_entirely','report_field_list'))
+            and not u.get('table') and re.search(domain,str(u.get('active_text',u['text'])),re.I)}
+
+
+def validate_independent_obligations(units,proposal,independent):
+    """Every independently identified actual operative quote stays covered."""
+    actual=proposal.get('units',{});missing={}
+    for uid,proof in independent.get('units',{}).items():
+        if uid not in units or proof.get('disposition')=='context':continue
+        required=[c['quote'] for c in proof.get('clauses',[]) if c.get('quote')]
+        gaps=source_spans_missing(units[uid],actual.get(uid,{}).get('clauses',[]),required)
+        if gaps:missing[uid]=gaps
+    if missing:
+        uid=next(iter(missing));u=units[uid]
+        raise ProgramError('独立按原文识别出的实际核算义务没有进入当前规则合同；不能以背景分类或仅引用相邻句子跳过',
+            owner='scope_mapping',kind='coverage',location=f'{u["file"]} / {u["where"]}',rules=list(missing),
+            details={'failure_code':'semantic_rule_omission','missing_independent_obligations':missing,'actual_source':u.get('active_text',u['text'])})
+
+
 def _validate_unit(uid,source,selected):
     contract(selected,required=('disposition','reason','clauses'),label=f'{uid} 规则覆盖',owner='scope_mapping')
     disposition=selected['disposition'];clauses=selected['clauses']
     if disposition not in ('operative','context','output') or not isinstance(selected['reason'],str) or not selected['reason'].strip() or not isinstance(clauses,list):
         raise ProgramError(f'{uid} 缺来源性质说明',owner='scope_mapping',kind='coverage')
+    if handoff:=source.get('direct_handoff_quote'):
+        # This exact original sentence proves that a primary person receives
+        # their own amount. Keep the separate actual identity handoff even if
+        # a candidate classifies the surrounding paragraph as output.
+        if not any(normalized(c.get('quote',''))==normalized(handoff) and c.get('operation')=='assignment' for c in clauses if isinstance(c,dict)):
+            clauses.append({'quote':handoff,'meaning':'实际个人最终应得直接归属本人，不另行跨员工分配','level':'person','operation':'assignment','kind':'policy'})
+        if disposition!='operative':selected['disposition']=disposition='operative'
     if source.get('structural_header') and not source.get('authority'):
         selected['disposition']='context';selected['reason']='原生表结构标题；保留实际列名和单元格，不作为单独运算义务';selected['clauses']=[]
         disposition='context';clauses=[]
@@ -898,6 +1135,9 @@ def _validate_unit(uid,source,selected):
     if disposition in ('operative','output'):
         missing=set(actual_formulas)-set(found_formulas)
         if missing:raise ProgramError(f'{uid} 未覆盖原件完整算式 {sorted(missing)!r}',owner='scope_mapping',kind='coverage')
+    if missing:=source_spans_missing(source,clauses,explicit_operational_spans(source)):
+        raise ProgramError(f'{uid} 原文中明确的实际核算义务尚未完整覆盖：{missing}；不能作为背景省略，也不能仅引用相邻语句',
+            owner='scope_mapping',kind='coverage',rules=[uid],details={'failure_code':'semantic_rule_omission','missing_source_spans':missing})
     return obligations,decision
 
 
@@ -1103,21 +1343,24 @@ def validate_numeric_literals(expr,rule_ids,obligations,*,owner):
     explicit arithmetic expression (ROUND digits, constants, thresholds) must
     match a real token in its associated original rule, not a guessed value.
     """
-    allowed={D(-1),D(0),D(1)}
+    allowed={D(-1),D(0),D(1)};rounding=set()
     for rid in rule_ids:
         if rid not in obligations:continue
         text=normalized(obligations[rid]['quote'])
+        rounding.update(D(v) for v in explicit_rounding_precisions(text))
         for token in re.findall(r'(?<![\d.])[+-]?(?:\d+(?:\.\d+)?|\.\d+)(?:%|万|亿)?(?![\d.])',text):
             try:
                 v=to_decimal(token);allowed.add(v);allowed.add(abs(v))
             except ValueError:pass
-    def walk(v):
+    def walk(v,precision=False):
         raw=None
         if isinstance(v,(int,float,D)) and not isinstance(v,bool):raw=v
         elif isinstance(v,dict) and set(v)=={'num'}:raw=v['num']
         if raw is not None:
-            if to_decimal(raw) not in allowed:raise ProgramError(f'计算表达式含原文或参数表不能支持的裸数 {raw!r}；请引用真实参数坐标或对应制度数字',owner=owner,kind='coverage',rules=rule_ids)
+            if to_decimal(raw) not in allowed and not (precision and to_decimal(raw) in rounding):raise ProgramError(f'计算表达式含原文或参数表不能支持的裸数 {raw!r}；请引用真实参数坐标或对应制度数字',owner=owner,kind='coverage',rules=rule_ids)
         elif isinstance(v,dict):
+            if v.get('op')=='round' and isinstance(v.get('args'),list) and len(v['args'])==2:
+                walk(v['args'][0]);walk(v['args'][1],precision=True);return
             if set(v)=={'tier'} and isinstance(v['tier'],dict) and 'cases' in v['tier']:
                 # Category case values are identities of observed source
                 # records, not calculation constants or policy rates.

@@ -90,3 +90,8 @@ def test_noncurrent_event_cannot_replace_current_assignment():
     source_scope['deferred']['future']['checked_datasets']=['fake-sheet']
     with pytest.raises(ProgramError,match='不存在的来源'):
         normalize_matrix_scope(matrix,rules,{'roster':{'sources':[{'sheet':'S9'}]}},source_scope,{'upstream'})
+def test_person_and_pending_rounding_share_confirmed_after_sum_precision():
+    from bonus_agent.adaptive_role_matrix import infer_person_rounding
+    rules={'p':{'unit':'U','quote':'按实际人员身份汇总全部角色原值后四舍五入到两位。'},
+           'pending':{'unit':'U','quote':'各待分配项按各自汇总值到分，舍入差额单列。'}}
+    assert infer_person_rounding(rules)=={'when':'after_sum','digits':2,'rules':['p','pending']}

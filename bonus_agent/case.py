@@ -64,31 +64,35 @@ def fingerprint(files: list[Path]) -> dict[str, str]:
     return {f.name: hashlib.sha256(f.read_bytes()).hexdigest() for f in files}
 
 
-def load_case(out: Path) -> dict | None:
+def load_case(out: Path, *, lightweight=False) -> dict | None:
+    from bonus_agent.commission_artifacts import transform_case
     p = Path(out) / CASE_FILE
     if p.exists():
         try:
-            return json.loads(p.read_text(encoding="utf-8"))
+            result=json.loads(p.read_text(encoding="utf-8"))
         except (ValueError, UnicodeError):
             from bonus_agent.infra import checkpoints
             recovered = checkpoints.latest_case(out)
             if recovered is not None:
                 recovered['_recovery']={'source':'checkpoint','damaged_path':str(p)}
-                return recovered
+                return transform_case(out,recovered,lightweight=lightweight)
             backup = p.with_suffix('.previous.json')
             if backup.exists():
                 recovered=json.loads(backup.read_text(encoding='utf-8'))
                 recovered['_recovery']={'source':'previous','damaged_path':str(p)}
-                return recovered
+                return transform_case(out,recovered,lightweight=lightweight)
             raise ValueError(f'案卷快照损坏且没有可恢复版本：{p}；保留损坏文件，不能从空工作区继续') from None
+        return transform_case(out,result,lightweight=lightweight)
     # case.json 丢失（如写盘中途崩溃）：开启平台状态存储时从最近的检查点恢复
     from bonus_agent.infra import checkpoints
-    return checkpoints.latest_case(out)
+    return transform_case(out,checkpoints.latest_case(out),lightweight=lightweight)
 
 
 def save_case(out: Path, case: dict) -> Path:
     p = Path(out) / CASE_FILE
     from bonus_agent.infra.atomic import write_text
+    from bonus_agent.commission_artifacts import transform_case
+    stored=transform_case(out,case,write=True)
     if p.exists():
         try:
             prior = p.read_text(encoding='utf-8')
@@ -97,8 +101,9 @@ def save_case(out: Path, case: dict) -> Path:
             pass  # do not replace a good backup with an already damaged snapshot
         else:
             write_text(p.with_suffix('.previous.json'),prior)
-    write_text(p,json.dumps(case, ensure_ascii=False, indent=1))
-    _checkpoint(out, case)
+    compact=bool(stored.get('workspace',{}).get('workflow',{}).get('fixed_commission',{}).get('basis_view_ref'))
+    write_text(p,json.dumps(stored,ensure_ascii=False,separators=(',',':') if compact else None,indent=None if compact else 1))
+    _checkpoint(out, stored)
     return p
 
 
@@ -112,8 +117,8 @@ def _checkpoint(out: Path, case: dict) -> None:
         warnings.warn(f"检查点写入失败：{type(e).__name__}: {e}", RuntimeWarning, stacklevel=3)
 
 
-def snapshot(ws) -> dict:
-    flow = copy.deepcopy(ws.workflow)
+def snapshot(ws, *, fixed_projection=None) -> dict:
+    flow = copy.deepcopy({**ws.workflow,'fixed_commission':fixed_projection} if fixed_projection is not None else ws.workflow)
     if ws.staged:
         flow['view_basis_version'] = ws._flow().version('basis')
     return {
@@ -412,7 +417,10 @@ def new_round(case: dict | None, files: dict[str, str]) -> dict:
 
 
 def sha256(p: Path) -> str:
-    return hashlib.sha256(Path(p).read_bytes()).hexdigest()
+    h=hashlib.sha256()
+    with Path(p).open('rb') as f:
+        for chunk in iter(lambda:f.read(1024*1024),b''):h.update(chunk)
+    return h.hexdigest()
 
 
 class ConfirmError(ValueError):

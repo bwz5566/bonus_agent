@@ -262,14 +262,18 @@ class RunBudget:
     _request_failure: dict = field(default_factory=dict, init=False, repr=False)
     _optional_timeouts: dict = field(default_factory=dict, init=False, repr=False)
     _input_ratios: dict = field(default_factory=dict, init=False, repr=False)
+    _limit_scope: str = field(default='case', init=False, repr=False)
+    _opening_tokens: int = field(default=0, init=False, repr=False)
     _lock: object = field(default_factory=threading.RLock, init=False, repr=False)
 
     @classmethod
-    def for_case(cls, ledger: Path, out: Path, start_tokens: int, max_tokens: int | None):
+    def for_case(cls, ledger: Path, out: Path, start_tokens: int, max_tokens: int | None, *, limit_scope='case',max_seconds=1800):
         """Restore a case's cumulative usage while its caller holds the ledger writer lock."""
         from bonus_agent.case import load_case
 
-        budget = cls(start_tokens, max_tokens)
+        if limit_scope not in ('case','window'):raise ValueError('预算范围须为 case 或 window')
+        budget = cls(start_tokens,max_tokens,max_seconds,started=time.monotonic())
+        budget._limit_scope=limit_scope
         budget._ledger = ledger
         if ledger.exists():
             try:
@@ -285,17 +289,21 @@ class RunBudget:
             budget._prior_tokens = actual
             budget._uncertain_tokens = uncertain + inflight
         else:
-            for rnd in (load_case(out) or {}).get('rounds', []):
+            for rnd in (load_case(out,lightweight=True) or {}).get('rounds', []):
                 usage = rnd.get('usage') or {}
                 for name in ('prompt_tokens', 'completion_tokens'):
                     value = usage.get(name)
                     if type(value) is int and value > 0:
                         budget._prior_tokens += value
                 archived = usage.get('budget') or {}
-                for name in ('unconfirmed_reserved_tokens', 'inflight_reserved_tokens'):
-                    value = archived.get(name)
-                    if type(value) is int and value > 0:
-                        budget._uncertain_tokens += value
+                uncertain=sum(archived.get(name,0) for name in ('unconfirmed_reserved_tokens','inflight_reserved_tokens')
+                              if type(archived.get(name)) is int and archived[name]>0)
+                if archived.get('scope')=='case':
+                    budget._uncertain_tokens=max(budget._uncertain_tokens,uncertain)
+                    if type(archived.get('actual_used_tokens')) is int:budget._prior_tokens=max(budget._prior_tokens,archived['actual_used_tokens'])
+                else:budget._uncertain_tokens+=uncertain
+        budget._opening_tokens=budget._prior_tokens+budget._uncertain_tokens
+        if limit_scope=='window' and max_tokens:budget.max_tokens=budget._opening_tokens+max_tokens
         budget.persist()
         return budget
 
@@ -386,6 +394,8 @@ class RunBudget:
                     'input_estimate_is_exact': False}
             if self._ledger is not None:
                 state['scope'] = 'case'
+                state['limit_scope']=self._limit_scope
+                state['opening_accounted_tokens']=self._opening_tokens
             if self._request_failure:
                 state['request_failure'] = copy.deepcopy(self._request_failure)
             if self._optional_timeouts:

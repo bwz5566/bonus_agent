@@ -38,7 +38,7 @@ def test_stuck_on_a_data_conflict_becomes_a_concrete_question(tmp_path):
     assert any(s.tool == "（向财务提问）" for s in ar.steps)
     from bonus_agent.web import _round_status
     text = _round_status(ar)
-    assert q.id in text and "{" not in text and "A. 合并" in text and "怎么回答" in text and "运行下一轮" in text and "补充材料" not in text
+    assert q.id in text and "{" not in text and "A. 合并" in text and "怎么回答" not in text and "运行下一轮" not in text and "补充材料" not in text
     assert all(label in text for label in ('涉及项目或指标', '已识别内容', '缺少或待确认', '影响'))
 
 

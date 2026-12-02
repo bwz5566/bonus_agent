@@ -355,14 +355,15 @@ def test_split_object_arguments_are_repaired_and_reported():
 def test_next_round_is_told_why_last_round_stopped(tmp_path):
     from bonus_agent.agent import Workspace, _resume_task
     from bonus_agent.auto import build_inventory, collect_files
-    from bonus_agent.failure import to_text
+    from bonus_agent.failure import to_text,explain
     ws = Workspace(FakeLLM([]), build_inventory(collect_files([ANNUAL])))
     ws.round = 2
     err = "智能体卡住了，已停止以免继续消耗 tokens：set_rules 连续 3 次失败，最后一次：错误：参数不是合法 JSON（Expecting property name）"
     task = _resume_task(ws, {"status": "FAILED", "error": err}, {}, [])
     assert "上一轮没做完，停在这里" in task and "set_rules 分几次调用" in task
     text = to_text(err)
-    assert "不需要你回答" in text and "点「重试」" in text and "想请你确认" not in text
+    assert "不需要你回答" in text and "点「重试」" not in text and "想请你确认" not in text
+    assert "点「重试」" in explain(err)['advice']  # action panel owns operational guidance
 
 
 def test_repeated_successful_write_is_not_kept_in_history():

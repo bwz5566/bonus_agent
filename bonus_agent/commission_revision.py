@@ -175,17 +175,33 @@ def period_months(period):
     return [f'{n//12:04d}{n%12+1:02d}' for n in range(a,b+1)]
 
 
-def select_versions(versions, period):
-    """Latest authorized version per field within its actual effective interval."""
-    choices=[]
+def version_segments(versions,period):
+    """Disjoint, contiguous actual-month partitions with the same authorities."""
+    segments=[]
     for month in period_months(period):
         chosen={}
         for version in versions:
             if _applicable(version,month):chosen[version['field']]=version
-        choices.append([chosen[k] for k in sorted(chosen)])
-    if any(v!=choices[0] for v in choices[1:]):
+        rules=[chosen[k] for k in sorted(chosen)]
+        if segments and segments[-1]['rules']==rules:segments[-1]['months'].append(month)
+        else:segments.append({'months':[month],'rules':rules})
+    for s in segments:
+        months=s['months'];format_month=lambda m:m[:4]+'-'+m[4:]
+        s['period']=format_month(months[0]) if len(months)==1 else format_month(months[0])+'~'+format_month(months[-1])
+    return segments
+
+
+def effective_segments(ledger,rule_store,period):
+    scenario=_read(rule_store,{'versions':[]})['versions']
+    return version_segments(scenario+ledger.get('case_rules',[]),period)
+
+
+def select_versions(versions, period):
+    """Latest authorized version per field within its actual effective interval."""
+    choices=version_segments(versions,period)
+    if len(choices)>1:
         raise RevisionError('本核算期间跨越不同已生效财务规则版本；不能用末月规则覆盖此前月份，请按真正适用区间分段核算或登记覆盖整期的明确规则。')
-    return choices[0]
+    return choices[0]['rules']
 
 
 def effective_rules(ledger, rule_store, period):
@@ -611,6 +627,8 @@ def invalidate(state, revision):
     state['revision_affected'] = revision['affected']
     state['revision_findings'] = {}
     dirty = set(revision['affected'])
+    from bonus_agent.adaptive_recovery import supersede_repairs
+    supersede_repairs(state,dirty,revision['id'])
     # Re-bind only responsibility owners. Re-evaluate the dependent DAG;
     # independent bindings with identical scoped material can keep receipts.
     owners = set(revision['owners'])
@@ -753,8 +771,11 @@ def validate_current(out, case, *, final=False):
         from bonus_agent.commission_chain import prior_approved_basis
         if state.get('status')!='OK' or not approval_matches(state) or not prior_approved_basis(state,case):
             raise cs.ConfirmError('当前版本没有对应的真实项目总额审批及独立核验。')
-    if state.get('period') and effective_rules(ledger, state.get('rule_store'), state['period']) != state.get('active_rules', []):
-        raise cs.ConfirmError('本期适用规则版本已变化，请重新运行对应节点。')
+    if state.get('period'):
+        if state.get('segment_plan'):
+            current=effective_segments(ledger,state.get('rule_store'),state['period']);saved=state['segment_plan']
+        else:current=effective_rules(ledger,state.get('rule_store'),state['period']);saved=state.get('active_rules',[])
+        if current!=saved:raise cs.ConfirmError('本期适用规则版本已变化，请重新运行对应节点。')
     paths = [Path(x['path']) for x in case['rounds'][-1].get('source_inputs', [])]
     if paths and (any(not p.is_file() for p in paths) or cs.fingerprint(paths) != state.get('files')):
         raise cs.ConfirmError('原始材料已变化，请重新核算后确认。')

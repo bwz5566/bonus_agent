@@ -43,7 +43,71 @@ def test_explicit_residual_funding_preserves_signed_total_and_two_destinations()
     with pytest.raises(ProgramError,match='原文条件'):
         replay_residual_funding(p,rules,upstream,bad)
     rules['extra']={'quote':'另扣手续费','formula':None,'kind':'policy'}
+    witness={}
+    assert recognize_residual_funding(rules,diagnostic=witness) is None
+    assert witness['core_complete'] and witness['unclassified_rules']==['extra']
+
+
+def test_complete_funding_core_reassesses_only_real_extra_obligations_once():
+    from bonus_agent.adaptive_compiler import AdaptiveCompiler
+    from bonus_agent.commission_sources import Catalog
+    rules=source_rules();rules['new_fee']={'quote':'另扣实际运输服务费','formula':None,'kind':'policy','phase':'hold_policy'}
+    witness={};assert recognize_residual_funding(rules,diagnostic=witness) is None
+    events=[];calls=[]
+    compiler=AdaptiveCompiler(Catalog([]),'2027-01',None,lambda *args:events.append(args),{'identity':'real-source'})
+    def retain(exc):calls.append(exc.details['missing']);return {}
+    compiler.repair_rule_ownership=retain
+    compiler.preflight_residual_funding_boundary(rules,witness);compiler.preflight_residual_funding_boundary(rules,witness)
+    assert calls==[['new_fee']] and len(events)==1
+    assert rules['new_fee']['quote']=='另扣实际运输服务费' and recognize_residual_funding(rules) is None
+    compiler.state['questions']=[{'id':'actual','answer':'a new real decision'}]
+    compiler.repair_rule_ownership=lambda exc: {'new_fee':{'old_phase':'hold_policy','new_phase':'roster'}}
+    with pytest.raises(ProgramError) as caught:compiler.preflight_residual_funding_boundary(rules,witness)
+    assert caught.value.details['preflight_moved']=={'new_fee':{'old_phase':'hold_policy','new_phase':'roster'}}
+
+
+@pytest.mark.parametrize('quote',[
+    '如该区没有销售負責人, 会把销售負責人的部分算入”事业部獎金包”',
+    '若该地区没有售后主管，会把售后主管的份额归入“服务部奖金池”。',
+])
+def test_missing_named_role_pool_is_recipient_assignment_not_project_withholding(quote):
+    from bonus_agent.adaptive_compiler import normalize_calculation_phases
+    from bonus_agent.commission_sources import Catalog
+    rules=source_rules();original=recognize_residual_funding(rules);assert original
+    rules['role_pool']={'quote':quote,'formula':None,'kind':'policy','phase':'hold_policy','level':'primary','operation':'funding','unit':'Urole'}
+    for rid,r in rules.items():r.setdefault('unit',rid);r.setdefault('level','primary');r.setdefault('operation','funding')
+    units={r['unit']:{'text':r['quote']} for r in rules.values()}
     assert recognize_residual_funding(rules) is None
+    normalize_calculation_phases(Catalog([]),units,rules)
+    assert rules['role_pool']['phase']=='roster' and rules['role_pool']['operation']=='assignment'
+    plan=recognize_residual_funding({k:v for k,v in rules.items() if v['phase']=='hold_policy'})
+    assert plan and plan['ids']==original['ids'] and 'role_pool' not in plan['rules']
+    # An instruction about the entire project's amount is not a role-pool
+    # policy even if it mentions an unfilled role as its condition.
+    from bonus_agent.adaptive_rules import explicit_unfilled_role_destination
+    assert not explicit_unfilled_role_destination('若该地区没有售后主管，则整个项目提成金额归入服务部奖金池。')
+
+
+def test_split_rounding_definition_and_delta_share_the_same_funding_graph():
+    from bonus_agent.adaptive_compiler import normalize_calculation_phases
+    from bonus_agent.commission_sources import Catalog
+    rules=source_rules();original=recognize_residual_funding(rules);assert original
+    rules['q']={**rules['q'],'unit':'Uround','phase':'project_policy','level':'primary','operation':'calculation','quote':'每个项目正常可分配奖金先四舍五入到两位（元），之后才进行角色分配；'}
+    rules['delta']={**rules['q'],'phase':'coefficient_policy','operation':'adjustment','quote':'项目舍入产生的资金对账差额单列。'}
+    for rid,r in rules.items():r.setdefault('unit',rid);r.setdefault('level','primary');r.setdefault('operation','funding')
+    units={r['unit']:{'text':r['quote']} for r in rules.values()};units['Uround']['text']=rules['q']['quote']+rules['delta']['quote']
+    normalize_calculation_phases(Catalog([]),units,rules)
+    assert rules['q']['phase']==rules['delta']['phase']=='hold_policy'
+    plan=recognize_residual_funding(rules);assert plan and plan['ids']==original['ids'] and plan['digits']==2
+    assert {'q','delta'}<=set(plan['rounding_rules'])
+    upstream={'metrics':{'amount':metric('已核验基数',D('100.012')),'rate':metric('费率',1),'qc':metric('质检系数',1),'storage':metric('滞留系数',1),'blocked':metric('欠付冻结标记',False,'bool')}}
+    binding={'gross_symbols':{'基数':ref('amount'),'费率':ref('rate')},'risk_symbols':{'奖金总额':ref(plan['ids']['gross']),'质检系数':ref('qc'),'滞留系数':ref('storage')},'freeze_flag':'blocked'}
+    f=build_residual_funding(plan,rules,upstream,binding);replay_residual_funding(plan,rules,upstream,f)
+    assert f['metrics'][plan['ids']['alloc']]['expr']=={'op':'round','args':[ref(plan['ids']['payable']),2]}
+    assert f['metrics'][plan['ids']['round_delta']]['expr']=={'op':'sub','args':[ref(plan['ids']['alloc']),ref(plan['ids']['payable'])]}
+    assert {'q','delta'}<=set(f['metrics'][plan['ids']['round_delta']]['rules'])
+    wrong=deepcopy(rules);wrong['delta']['unit']='other-paragraph'
+    assert recognize_residual_funding(wrong) is None
 
 
 def test_explicit_balance_and_prior_release_rules_keep_current_funding_unchanged():

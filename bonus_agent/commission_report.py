@@ -47,10 +47,14 @@ def reexport_fixed_case(out: Path,by: str):
         dynamic=state.get('mode')=='sales_commission_v2'
         if dynamic:
             from bonus_agent.adaptive_rules import attach_authorized_rules,attach_image_authority
+            from bonus_agent.adaptive_questions import attach_question_authority
             from bonus_agent.adaptive_compiler import replay_settlement
             from bonus_agent.adaptive_export import FORMAT,write_adaptive_workbook
             attach_authorized_rules(catalog,rules)
             attach_image_authority(catalog,state.get('questions',[]))
+            from bonus_agent.adaptive_images import attach_reviewed_images
+            attach_reviewed_images(catalog,state)
+            attach_question_authority(catalog,state.get('questions',[]),state.get('question_scope'))
             _,basis,settlement,_=replay_settlement(catalog,state['adaptive_basis_contract'],state['adaptive_roster_contract'],state['period'],overrides=overrides)
         else:
             for node in (*NODE_ORDER[:5],'roster'):cr.apply_rule_versions(catalog,specs[node],node,rules)

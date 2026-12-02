@@ -4,7 +4,7 @@ from decimal import Decimal as D
 from fractions import Fraction as F
 
 import pytest
-from hypothesis import given, strategies as st, settings
+from hypothesis import given, strategies as st, settings, example
 
 from bonus_agent.adaptive_sources import compile_inputs, read_datasets
 from bonus_agent.adaptive_rules import (coverage, parse_literal_formula, validate_clause_chunk,
@@ -312,9 +312,42 @@ def test_real_progressive_family_replans_split_category_and_amount_then_binds_ph
     scope={'datasets':{'orders':ds['orders']},'population':plan['population']}
     compiled=comp._compile_phase('project_policy',phase,rules,units,ds,scope,available)
     assert compiled['metrics']==f['metrics']
-    assert len(calls)==2 and any('/tier_binding/' in x for x in calls)
+    # Every unresolved obligation already belongs to the actual source family;
+    # no model should be asked to rediscover that grouping before the binding.
+    assert len(calls)==1 and '/tier_binding/' in calls[0]
     assert any('outline/replan' in x[0] for x in events)
     assert any(r.get('confidence')=='deterministic_native_progressive_binding' for r in state['receipts'].values())
+
+
+def test_outline_normalizes_only_proven_completed_dependencies():
+    from bonus_agent.adaptive_compiler import validate_metric_outline
+    obligations={'a':{'phase':'coefficient_policy','quote':'实际待算系数'},
+                 'b':{'phase':'coefficient_policy','quote':'已核验的月均出货'},
+                 'c':{'phase':'coefficient_policy','quote':'已绑定的库存费率表'},
+                 'd':{'phase':'hold_policy','quote':'暂扣按总额计算'}}
+    remaining={'a':obligations['a']}
+    def group(gid,rids,metrics):return {'id':gid,'purpose':'实际依赖','rules':rids,'metrics':metrics}
+    v={'groups':[group('mixed',['a','b'],{'monthly':'重复月均','new':'真实新系数'}),
+                 group('old_tab',['c'],{'duplicated_rate':'旧费率'}),
+                 group('read_only',[],{'actual_existing':'只读依赖'})]}
+    changes=validate_metric_outline(v,remaining,obligations,owner='coefficient_policy',locked_rules=['b','c'],existing_metrics=['actual_existing'])
+    assert len(changes)==3 and v['groups']==[group('mixed',['a'],{})]
+    # Removing duplicate advisory work must not remove an actual outstanding
+    # source obligation or silently migrate a future financial rule.
+    for bad in ('d','not-a-real-rule'):
+        candidate={'groups':[group('bad',['a',bad],{'new':'新系数'})]}
+        with pytest.raises(ProgramError) as exc:
+            validate_metric_outline(candidate,remaining,obligations,owner='coefficient_policy',locked_rules=['b','c','d'])
+        assert exc.value.rules==[bad]
+        assert exc.value.details['group_id']=='bad' and exc.value.details['remaining_rule_ids']==['a']
+        assert bad in exc.value.details['invalid_rule_ids']
+    candidate={'groups':[group('only_old',['b'],{'old':'旧指标'})]}
+    with pytest.raises(ProgramError) as exc:
+        validate_metric_outline(candidate,remaining,obligations,owner='coefficient_policy',locked_rules=['b'])
+    assert exc.value.details['missing']==['a']
+    with pytest.raises(ProgramError) as exc:
+        validate_metric_outline({'groups':[group('invented',[],{'unknown':'新但没有原文依据'}),group('real',['a'],{})]},remaining,obligations,owner='coefficient_policy')
+    assert exc.value.details['proposed_metric_ids']==['unknown']
 
 
 def test_binding_duplicate_grain_is_not_a_model_default():
@@ -810,6 +843,61 @@ def test_reference_only_records_are_not_required_reverse_foreign_keys():
     with pytest.raises(ProgramError,match='缺少明确允许'):normalize_reference_relationships(scope,reference,{})
 
 
+@pytest.mark.parametrize('quote',[
+    '参考数据里有、但销售单里没有的客户或金额，不参与核算，不影响结果。',
+    '参考表中有但订单中不存在的对象不参与核算。',
+    '辅助资料中存在、而主数据中未包含的记录，不纳入计算。',
+])
+def test_explicit_reference_population_boundary_cannot_be_lost_as_context(quote):
+    from bonus_agent.adaptive_rules import primary_population_invariants
+    from bonus_agent.adaptive_compiler import normalize_reference_relationships
+    units={'U':{'file':'actual_rules.md','where':'第2行','text':quote}}
+    model={'units':{'U':{'disposition':'context','reason':'误认为背景说明','clauses':[]}}}
+    rules,_=validate_clause_chunk(units,model)
+    assert primary_population_invariants(rules)==['U:1']
+    assert rules['U:1']['quote']==quote
+    ref={'datasets':{'budget':{'purpose':'lookup','relationships':[{'fields':['id'],'target':'main','target_fields':['id'],'cardinality':'at_least_one','rules':[]}]}}}
+    normalize_reference_relationships({'population':{'dataset':'main'}},ref,rules)
+    assert ref['datasets']['budget']['relationships'][0]['cardinality']=='optional_many'
+
+
+def test_explicit_primary_marker_filter_is_not_a_reference_row_value_constraint():
+    text='本批销售明细中「剔除」列值为「剔除」的行不参与核算；「判断」列值为「剔除」的行不参与核算。判断列中的数值本身不是剔除标记。'
+    unit={'file':'rules','where':'1','text':text}
+    rules,_=validate_clause_chunk({'R':unit},{'units':{'R':{'disposition':'operative','reason':'实际筛选',
+        'clauses':[{'quote':text,'meaning':text,'kind':'validation','level':'source','operation':'validation'}]}}})
+    assert rules['R:1']['phase']=='scope_mapping' and rules['R:1']['operation']=='population'
+
+
+def test_literal_file_month_partitions_use_all_actual_physical_rows_and_not_project_unique_keys():
+    from bonus_agent.adaptive_compiler import normalize_reference_checks,validate_primary_source_month_partitions
+    quote='两份交易明细文件覆盖互不重叠的月份：2–3月、4–5月。原始表头和全部物理行保留；不要重复导入相同交易数据。'
+    unit={'file':'source_rules.md','where':'第3行','text':quote}
+    rules,_=validate_clause_chunk({'R':unit},{'units':{'R':{'disposition':'context','reason':'误认背景','clauses':[]}}})
+    assert rules['R:1']['phase']=='scope_mapping' and rules['R:1']['operation']=='validation'
+    c=Catalog([]);c.sheets={
+        'S1':Sheet('S1','north.csv','north',[('期段','对象','销售额'),('202702','a',100),('202702','a',-50),('202703','b',23)]),
+        'S2':Sheet('S2','south.csv','south',[('期段','对象','销售额'),('202704','a',40),('202705','c',0)])}
+    ds={'label':'真实明细','fields':{'period':{'kind':'month','nullable':False},'id':{'kind':'id','nullable':False},'amount':{'kind':'money','nullable':False}},
+        'sources':[{'sheet':sid,'header_row':1,'columns':{'period':'A','id':'B','amount':'C'}} for sid in c.sheets],
+        'grain':{'kind':'detail','keys':[],'duplicates':'error','rules':[]},'rules':[]}
+    scope={'datasets':{'transactions':ds},'population':{'dataset':'transactions','keys':['period','id'],'where':op('ne',fld('amount'),0),'rules':[]}}
+    proof=validate_primary_source_month_partitions(c,scope,rules)['R:1']
+    assert proof['declared_partitions']==[[2,3],[4,5]]
+    assert proof['actual_files']['north.csv']['raw_rows']==3 and proof['actual_files']['south.csv']['raw_rows']==2
+    # Repeated object keys represent legitimate details, not duplicate imports.
+    pseudo={'id':'duplicate_project','expr':op('all',op('unique',{'dataset':'transactions','keys':['period','id']})),'message':'模型误用项目键','rules':['R:1']}
+    other={'id':'unrelated','expr':op('gt',ref('amount'),0),'message':'独立条件','rules':['X']}
+    reference={'datasets':{},'checks':[pseudo,other]};rules['X']={'quote':'另一个真实金额条件。'}
+    evidence=normalize_reference_checks(scope,reference,rules,catalog=c)
+    assert reference['checks']==[other] and evidence[0]['proof']['kind']=='physical_source_month_partitions'
+    # The raw zero-value row is not included in the amount population, but
+    # moving it to an overlapping month still violates the original file rule.
+    c.sheets['S2'].rows[-1]=('202703','c',0)
+    with pytest.raises(ProgramError,match='互斥文件月段'):
+        validate_primary_source_month_partitions(c,scope,rules)
+
+
 def test_actual_reference_boundary_overrides_incidental_business_label_not_mandatory_foreign_key():
     from bonus_agent.adaptive_compiler import normalize_reference_relationships
     text='参考表中有但订单中不存在的记录不参与核算。'
@@ -853,15 +941,39 @@ def test_reference_not_null_and_unique_aliases_require_actual_typed_source_evide
     refspec={'datasets':{'lookup':lookup},'checks':[
         check('required',op('and',op('not_null',fld('lookup.month')),op('not_null',fld('lookup.customer'))),['K']),
         check('unique',op('unique',{'dataset':'lookup','fields':['month','customer']}),['K']),
+        check('unique_keys_alias',op('unique',{'dataset':'lookup','keys':['month','customer']}),['K']),
         check('optional',op('not_null',fld('lookup.rate')),['K']),
         check('partial',op('unique',{'dataset':'lookup','fields':['customer']}),['K']),
         check('wrong_rule',op('not_null',fld('lookup.customer')),['X'])]}
     ob={'K':{'quote':'实际唯一键'},'X':{'quote':'其他实际规则'}}
     evidence=normalize_reference_checks(scope,refspec,ob)
-    assert {x['check']['id']:x['proof']['kind'] for x in evidence}=={'required':'physical_required_fields','unique':'physical_unique_grain'}
+    assert {x['check']['id']:x['proof']['kind'] for x in evidence}=={'required':'physical_required_fields','unique':'physical_unique_grain','unique_keys_alias':'physical_unique_grain'}
     assert {x['id'] for x in refspec['checks']}=={'optional','partial','wrong_rule'}
     frozen=deepcopy(refspec)
     normalize_reference_checks(scope,refspec,ob);assert frozen==refspec
+
+
+def test_reference_numeric_domain_is_not_inferred_from_ratio_type_or_null_policy():
+    from bonus_agent.adaptive_compiler import normalize_unbacked_reference_domains
+    from bonus_core.engine.adaptive import canonical_expression
+    scope={'datasets':{'main':{'fields':{'id':{'kind':'id'}}}}}
+    spec={'kind':'ratio','nullable':True,'label':'实际质量率','minimum':-100,'maximum':100,'rules':['R']}
+    lookup={'fields':{'rate':spec},'grain':{'keys':[]},'rules':['R']}
+    check={'id':'guessed','expr':op('and',op('gte',fld('lookup.rate'),-100),op('lte',fld('lookup.rate'),100)),
+           'message':'猜测合理范围','rules':['R']}
+    v={'datasets':{'lookup':lookup},'checks':[deepcopy(check)]}
+    rules={'R':{'phase':'reference_mapping','quote':'实际质量率空值保留为空，不自动替换成零。'}}
+    original=deepcopy(v)
+    removed=normalize_unbacked_reference_domains(scope,v,rules)
+    assert {x['kind'] for x in removed}=={'unbacked_field_bounds','unbacked_numeric_check'}
+    assert v['checks']==[] and v['datasets']['lookup']['fields']['rate']=={'kind':'ratio','nullable':True,'label':'实际质量率','rules':['R']}
+    # A genuine explicit raw-data bound must survive even if the model
+    # incorrectly cites a different original rule in the candidate check.
+    rules['B']={'phase':'reference_mapping','quote':'实际质量率取值范围为-20%至120%。'}
+    v=deepcopy(original)
+    assert normalize_unbacked_reference_domains(scope,v,rules)==[] and v==original
+    assert canonical_expression(op('gte',fld('rate'),0),'2027-01')==op('ge',fld('rate'),0)
+    assert canonical_expression(op('lte',fld('rate'),1),'2027-01')==op('le',fld('rate'),1)
 
 
 def test_redundant_structural_check_normalization_requires_exact_typed_evidence():
@@ -907,6 +1019,22 @@ def test_literal_join_pair_uses_real_duplicate_header_occurrence():
     assert lookup['relationships'][0]['target_fields']==['current_alias']
     assert lookup['relationships'][0]['cardinality']=='optional_many'
     assert any(ch.get('field')=='label' and ch['target_field']=='current_alias' for ch in changes)
+
+
+def test_explicit_duplicate_key_occurrence_prevents_review_from_swapping_columns():
+    from bonus_agent.adaptive_compiler import normalize_primary_key_occurrences
+    c=Catalog([]);c.sheets['S1']=Sheet('S1','orders.xlsx','orders',[('简称','编号','简称'),('old','1','actual')])
+    fields={'group_key':{'kind':'text'},'raw_alias':{'kind':'text'},'id':{'kind':'id'}}
+    mapping={'datasets':{'main':{'fields':fields,'sources':[{'sheet':'S1','header_row':1,'columns':{'group_key':'A','raw_alias':'C','id':'B'}}]}},
+             'population':{'dataset':'main','keys':['id','group_key'],'where':True,'rules':['KEY']}}
+    rules={'KEY':{'quote':'编号、简称2两列相同的行归为一个项目。','phase':'scope_mapping'},
+           'SOURCE':{'quote':'两个同名简称列都保留；「简称2」对应后一个简称列。','phase':'reference_mapping'}}
+    before=deepcopy(mapping)
+    assert not normalize_primary_key_occurrences(c,mapping,{'KEY':rules['KEY']}) and mapping==before
+    changes=normalize_primary_key_occurrences(c,mapping,rules)
+    assert mapping['datasets']['main']['sources'][0]['columns']=={'group_key':'C','raw_alias':'A','id':'B'}
+    assert changes and set(changes[0]['rules'])=={'KEY','SOURCE'}
+    assert not normalize_primary_key_occurrences(c,mapping,rules)  # idempotent, no repeated swapping
 
 
 def test_native_interval_schedules_are_compiled_by_actual_axis_not_copied_rates():
@@ -1035,6 +1163,72 @@ def test_check_normalization_keeps_actual_sign_rules_and_removes_invented_checks
     assert {x['id'] for x in removed}=={'invented','wrong_signed'} and unused=={'fake'}
     assert [x['id'] for x in fragment['checks']]==['real_limit','other'] and set(metrics)=={'actual'}
     assert normalize_unbacked_sign_checks(fragment,rules)==([],set())
+
+
+def test_guarded_invented_sign_checks_are_not_financial_constraints():
+    from bonus_agent.adaptive_compiler import normalize_unbacked_sign_checks
+    rules={'formula':{'quote':'本次可分配奖金=奖金总额-冻结奖金。'},
+           'signed':{'quote':'负基数仍按同一公式计算，保留符号。'},
+           'real_bound':{'quote':'已通过审批的工时不得为负。'},
+           'balance':{'quote':'冻结奖金与正常奖金之和等于奖金总额。'}}
+    available={'frozen':{'type':'bool','expr':False,'rules':[]},
+               'net':{'type':'number','label':'本次可分配奖金','rules':['formula']},
+               'hours':{'type':'number','label':'已通过审批的工时','rules':['real_bound']}}
+    def check(i,expr,rs):return {'id':i,'expr':expr,'rules':rs,'message':i}
+    sign=op('ge',ref('net'),0)
+    fragment={'metrics':{},'formula_bindings':{},'checks':[
+        check('guarded',op('or',ref('frozen'),sign),['formula']),
+        check('conditional',op('if',ref('frozen'),True,sign),['signed']),
+        check('legitimate',op('or',ref('frozen'),op('ge',ref('hours'),0)),['formula']),
+        check('conservation',op('or',ref('frozen'),op('eq',ref('net'),10)),['balance']),
+        check('combined_obligation',op('and',sign,op('eq',ref('net'),10)),['formula']),
+        check('unknown_guard',op('or',ref('not_bound'),sign),['formula'])]}
+    removed,_=normalize_unbacked_sign_checks(fragment,rules,available_metrics=available)
+    assert {x['id'] for x in removed}=={'guarded','conditional'}
+    assert {x['id'] for x in fragment['checks']}=={'legitimate','conservation','combined_obligation','unknown_guard'}
+    assert normalize_unbacked_sign_checks(fragment,rules,available_metrics=available)==([],set())
+
+
+def _diagnostic_program(rows):
+    from bonus_core.engine.adaptive import Context
+    fields={'id':{'kind':'id','nullable':False},'active':{'kind':'bool','nullable':False},'amount':{'kind':'money','nullable':True}}
+    lookup=Dataset(fields,tuple(Record({'id':'A' if match else 'B', 'active':active,'amount':D(value) if value is not None else None},f'lookup.xlsx/Sheet1!{i+2}') for i,(match,active,value) in enumerate(rows)))
+    primary=Dataset({'id':fields['id']},(Record({'id':'A'},'main.xlsx/Sheet1!2'),))
+    plan={'population':{'dataset':'main','keys':['id'],'where':True,'rules':[]},
+          'metrics':{'amount':{'label':'项目金额','expr':-10,'rules':[],'owner':'hold_policy','type':'number'}},
+          'funding':{'total':'amount','payable':'amount','alloc':'amount','destinations':{},'labels':{'total':'总额','alloc':'分配'},'summary_digits':2,'rules':[]}}
+    return CalculationProgram(Inputs({'main':primary,'lookup':lookup}),plan,'2027-03'),Context(keys={'id':'A'}),plan
+
+
+@given(st.lists(st.tuples(st.booleans(),st.booleans(),st.one_of(st.none(),st.integers(-100,100))),max_size=18))
+@example([])
+@example([(False,True,9)])
+@example([(True,False,9)])
+@example([(True,True,None)])
+@settings(max_examples=60,deadline=None)
+def test_lookup_error_observation_matches_independent_physical_row_counts(rows):
+    p,ctx,_=_diagnostic_program(rows)
+    q=query('lookup','sum',fld('amount'),match={'id':key('id')},where=op('eq',fld('active'),True),empty='error',nulls='ignore')['query']
+    matching=[r for r in rows if r[0]];selected=[r for r in matching if r[1]];values=[D(r[2]) for r in selected if r[2] is not None]
+    if values:
+        assert p.query(q,ctx)==sum(values,D(0));return
+    with pytest.raises(ProgramError,match='没有可用匹配行') as caught:p.query(q,ctx)
+    d=caught.value.details
+    assert d['failure_code']=='lookup_empty' and d['source_row_count']==len(rows)
+    assert d['matched_before_filter']==len(matching) and d['selected_row_count']==len(selected)
+    assert d['usable_value_count']==0 and d['null_value_count']==len(selected)
+    assert d['match_values']=={'id':'A'}
+    assert d['empty_reason']==('empty_source' if not rows else 'no_key_match' if not matching else 'filtered_out' if not selected else 'all_values_null')
+
+
+def test_failed_check_preserves_actual_expression_and_values_for_repair():
+    p,_,plan=_diagnostic_program([])
+    plan['checks']=[{'id':'sign','expr':op('ge',ref('amount'),0),'message':'金额非负','rules':['R'],'owner':'hold_policy'}]
+    with pytest.raises(ProgramError,match='金额非负') as caught:CalculationProgram(p.inputs,plan,'2027-03').basis()
+    d=caught.value.details
+    assert d['failure_code']=='check_failed' and d['check_expression']==plan['checks'][0]['expr']
+    assert d['evaluated']=={'decimal':False,'exact':False}
+    assert d['referenced_metrics']['amount']['value']==D(-10) and d['object_key']=={'id':'A'}
 
 
 def test_allocation_formula_and_pending_pool_are_person_stage_even_if_model_routes_primary():
@@ -1459,9 +1653,97 @@ def test_explicit_period_average_uses_activity_months_and_never_future_months():
     b=_compile_prefix(c,scope['datasets'],scope['population'],fragment,period).basis()
     assert {tuple(x['key_values'].values()):x['metrics'][mid] for x in b['projects'].values()}=={('202701','A'):D(100),('202702','A'):D(40),('202703','B'):D(50)}
     assert source_period_averages(c,scope,rules,'2027-02~2027-03',p)==({},set())
+    # A reviewed paragraph can be split into the positive definition and
+    # its explicit prohibition. The latter must not prompt another formula
+    # in an earlier calculation stage, nor require a different numeric value
+    # from the full-period average when both happen to be equal.
+    from bonus_agent.adaptive_compiler import normalize_calculation_phases
+    split={rid:{**r,'unit':rid,'level':'source' if rid=='R1' else 'primary','operation':'population' if rid=='R1' else 'calculation','kind':'policy'} for rid,r in rules.items()}
+    split['R4']={'unit':'U','phase':'project_policy','level':'primary','operation':'calculation','kind':'policy',
+                 'quote':'客户月平均出货按现行规则从本年1月累计至各订单所属月份，再除该客户实际有出货的月份数。'}
+    split['R5']={'unit':'U','phase':'project_policy','level':'primary','operation':'validation','kind':'validation',
+                 'quote':'不得用整个1–3月平均替代订单月。'}
+    split['R6']={**split['R5'],'unit':'unrelated'}
+    units={r['unit']:{'text':r['quote']} for r in split.values()}
+    units['U']['text']=split['R4']['quote']+split['R5']['quote']
+    normalize_calculation_phases(c,units,split)
+    assert split['R4']['phase']==split['R5']['phase']=='coefficient_policy'
+    assert split['R6']['phase']=='project_policy'
+    metrics,covered=source_period_averages(c,scope,split,period,p)
+    assert covered=={'R2','R4','R5'} and {'R4','R5'}<=set(metrics[mid]['rules'])
+    fragment['metrics']=metrics
+    b=_compile_prefix(c,scope['datasets'],scope['population'],fragment,period).basis()
+    assert {tuple(x['key_values'].values()):x['metrics'][mid] for x in b['projects'].values()}=={('202701','A'):D(100),('202702','A'):D(40),('202703','B'):D(50)}
+    # Equally valid extraction: the model keeps both sentences in one
+    # clause. The executable obligation must be independent of segmentation.
+    combined=deepcopy(split)
+    combined['R4']['quote']+=combined.pop('R5')['quote']
+    combined_metrics,combined_covered=source_period_averages(c,scope,combined,period,p)
+    assert combined_covered=={'R2','R4'}
+    assert combined_metrics[mid]['expr']==metrics[mid]['expr']
+    # Do not silently treat an extra calculation policy in the same clause
+    # as covered merely because a real average definition is also present.
+    combined['R4']['quote']+='不足三个月时，分母取三个月。'
+    _,unsafe_covered=source_period_averages(c,scope,combined,period,p)
+    assert 'R4' not in unsafe_covered
     # A real typed month field accepts the aligned period-date anchor.
     fragment['metrics']['count']={'label':'活动月份数','expr':{'query':{'dataset':'$population','aggregate':'count_distinct','match':{'customer':key('customer')},'where':op('ge',fld('month'),{'period':'year_start'}),'value':fld('month'),'empty':'zero','nulls':'error'}},'rules':[]}
     _compile_prefix(c,scope['datasets'],scope['population'],fragment,period)
+
+
+def test_chinese_rounding_precision_is_source_numeric_evidence_but_not_a_rate():
+    from bonus_agent.adaptive_sources import read_literal
+    from bonus_agent.adaptive_rules import validate_numeric_literals
+    c=Catalog([]);text='每个订单正常可分配金额先四舍五入到两位（元）。'
+    c.blocks['R1']={'file':'rules.md','where':'第2行','text':text}
+    assert read_literal(c,{'block':'R1','quote':'先四舍五入到两位（元）','value':2})[0]==2
+    with pytest.raises(ProgramError):read_literal(c,{'block':'R1','quote':'先四舍五入到两位（元）','value':3})
+    obligations={'R1':{'quote':text}}
+    validate_numeric_literals(op('round',ref('payable'),2),['R1'],obligations,owner='hold_policy')
+    with pytest.raises(ProgramError):validate_numeric_literals(op('mul',ref('payable'),2),['R1'],obligations,owner='hold_policy')
+
+
+def test_reference_snapshot_scope_is_not_a_filter_on_primary_orders():
+    from bonus_agent.adaptive_compiler import canonicalize_reviewed_rule_proposals
+    quotes = {
+        'U1': '本批2027年1–3月现有滞销库存和逾期应收快照用于1–3月全部订单；',
+        'U2': '对应客户，滞销库存金额/客户的月平均金额，查不到滞销库存金额时，匹配系数指定1',
+        'U3': '对应客户，逾期应收款金额/客户的月平均金额，查不到逾期应收款金额时，匹配系数指定1',
+        'U4': '本批2027年1–3月现有订单明细快照用于1–3月全部订单；',
+        'U5': '现有滞销库存和未知指标快照用于全部订单；',
+    }
+    units = {u:{'file':'policy.md','where':f'第{i}行','text':q} for i,(u,q) in enumerate(quotes.items(),1)}
+    proposals = {u:{'disposition':'operative','reason':'原文义务','clauses':[
+        {'quote':q,'meaning':q,'kind':'policy','level':'primary' if u in ('U2','U3') else 'source',
+         'operation':'adjustment' if u in ('U2','U3') else 'population'}]} for u,q in quotes.items()}
+    canonical,rules,_=canonicalize_reviewed_rule_proposals(Catalog([]),units,proposals)
+    assert rules['U1:1']['phase']=='coefficient_policy'
+    assert canonical['U1']['clauses'][0]['quote']==quotes['U1']
+    assert rules['U4:1']['phase']==rules['U5:1']['phase']=='scope_mapping'
+    assert len(rules)==5
+
+
+def test_explicit_primary_month_key_enforces_selected_period_without_losing_history():
+    """A model's omitted time predicate must not override the selected period."""
+    ds=Dataset({'month':{'kind':'month'},'customer':{'kind':'text'},'amount':{'kind':'money'}},tuple(
+        Record({'month':m,'customer':'A','amount':D(v)},f'sales!{i}')
+        for i,(m,v) in enumerate([('202701',100),('202702',200),('202703',300),('202704',500)],2)))
+    plan={'population':{'dataset':'sales','keys':['month','customer'],'where':op('ne',fld('amount'),0),'rules':[]},
+          'metrics':{'current':{'label':'本期金额','expr':query('$project','sum',fld('amount')),'rules':[]},
+                     'history':{'label':'历史累计','expr':query('sales','sum',fld('amount'),match={'customer':key('customer')},where=op('le',fld('month'),key('month'))),'rules':[]}},
+          'funding':{'total':'current','payable':'current','alloc':'current','destinations':{},'labels':{'total':'总额','alloc':'可分配'},'summary_digits':2,'rules':[]}}
+    p=CalculationProgram(Inputs({'sales':ds}),plan,'2027-03')
+    basis=p.basis()
+    assert len(basis['projects'])==1 and len(p.sales.rows)==4
+    obj=next(iter(basis['projects'].values()))
+    assert obj['key_values']['month']=='202703'
+    assert obj['metrics']['current']==D(300) and obj['metrics']['history']==D(600)
+    assert len(CalculationProgram(Inputs({'sales':ds}),plan,'2027Q1').basis()['projects'])==3
+    # A distinctly declared accounting basis is not replaced with a cohort key.
+    from datetime import date
+    cohort=Dataset({**ds.fields,'receipt_date':{'kind':'date'}},(Record({'month':'202701','customer':'A','amount':D(500),'receipt_date':date(2027,3,2)},'receipt!2'),))
+    explicit=deepcopy(plan);explicit['population']['where']=op('in_period',fld('receipt_date'))
+    assert len(CalculationProgram(Inputs({'sales':cohort}),explicit,'2027-03').basis()['projects'])==1
 
 
 def test_explicit_reference_amounts_use_known_group_scope_signed_ratio_missing_and_complete_identity():
@@ -1503,6 +1785,44 @@ def test_explicit_reference_amounts_use_known_group_scope_signed_ratio_missing_a
                    'bound_unit':'percent','rate_unit':'raw','method':'whole','negative':'signed','below':'first','includes':[True,True],'rules':['R1']}}
     metrics,covered,proof=source_reference_adjustments(c,scope,ds,units,rules,hist,schedules)
     assert covered=={'R1','R2'} and len(metrics)==5 and 'project_ratio:R4' in proof
+    # A real native coefficient-table caption is not a second project-level
+    # check. Its exact physical page and uniquely matching amount definition
+    # prove that it is the same ratio axis and actual downstream computation.
+    from bonus_agent.adaptive_compiler import normalize_calculation_phases
+    caption='库存金额VS客户月平均金额'
+    caption_unit={'file':'policy.pptx','where':'第1页','text':caption}
+    caption_rule={'unit':'UC','phase':'project_policy','level':'primary','operation':'validation','kind':'validation','quote':caption}
+    with_caption={**rules,'RC':deepcopy(caption_rule)};with_units={**units,'UC':caption_unit}
+    normalize_calculation_phases(c,with_units,with_caption)
+    assert with_caption['RC']['phase']=='coefficient_policy'
+    cap_metrics,cap_covered,cap_proof=source_reference_adjustments(c,scope,ds,with_units,with_caption,hist,schedules)
+    assert 'RC' in cap_covered and len(cap_metrics)==len(metrics)
+    assert 'RC' in cap_metrics[cap_proof['R1']['metrics'][1]]['rules']
+    assert 'RC' in cap_metrics[cap_proof['R1']['metrics'][2]]['rules']
+    # Similar words on another page, additional constraints, or ambiguous
+    # complete definitions cannot be treated as proven aliases.
+    unrelated={**with_units,'UC':dict(caption_unit,where='第7页')};bad_rules={**rules,'RC':deepcopy(caption_rule)}
+    normalize_calculation_phases(c,unrelated,bad_rules);assert bad_rules['RC']['phase']=='project_policy'
+    extra=caption+'，比例不得超过120%。';extra_rules={**rules,'RC':dict(caption_rule,quote=extra)}
+    normalize_calculation_phases(c,{**with_units,'UC':dict(caption_unit,text=extra)},extra_rules);assert extra_rules['RC']['phase']=='project_policy'
+    # An explicitly ambiguous second source-amount definition must retain its
+    # own unresolved obligation rather than silently choose a matching title.
+    ambiguous={**rules,'Rother':dict(rules['R1'],unit='Uother'),'RC':deepcopy(caption_rule)}
+    normalize_calculation_phases(c,{**with_units,'Uother':units['U1']},ambiguous);assert ambiguous['RC']['phase']=='project_policy'
+    # A split snapshot-applicability sentence is its own real obligation,
+    # not a missing population filter. It must be linked to the actual
+    # non-periodic reference amount query, without borrowing a history ID.
+    snapshot_clause={'unit':'US','phase':'coefficient_policy','quote':'现有滞销库存快照用于全部订单；'}
+    snapshot_rules={**rules,'RS':snapshot_clause}
+    snapshot_units={**units,'US':{'text':snapshot_clause['quote']}}
+    snapshot_metrics,snapshot_covered,snapshot_proof=source_reference_adjustments(c,scope,ds,snapshot_units,snapshot_rules,hist,schedules)
+    assert 'RS' in snapshot_covered
+    assert all('RS' in snapshot_metrics[mid]['rules'] for mid in snapshot_proof['R1']['metrics'])
+    incomplete={**snapshot_rules,'RS':{**snapshot_clause,'quote':'现有滞销库存和未知指标快照用于全部订单；'}}
+    assert 'RS' not in source_reference_adjustments(c,scope,ds,snapshot_units,incomplete,hist,schedules)[1]
+    dated={**snapshot_rules,'RS':{**snapshot_clause,'quote':'本次2027年1–3月现有滞销库存快照用于1–3月全部订单；'}}
+    assert 'RS' in source_reference_adjustments(c,scope,ds,snapshot_units,dated,hist,schedules,period='2027-03')[1]
+    assert 'RS' not in source_reference_adjustments(c,scope,ds,snapshot_units,dated,hist,schedules,period='2027-04')[1]
     amount,ratio,factor=proof['R1']['metrics'];flag=proof['membership']['metric'];quality=proof['project_ratio:R4']['metric']
     frag=_empty_fragment();frag['metrics']={**hist,**metrics};frag['schedules']=schedules
     p=_compile_prefix(c,ds,scope['population'],frag,'2027-01')

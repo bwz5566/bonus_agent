@@ -44,6 +44,23 @@ def _shareable_query_value(expr):
 
 
 def validate_layout(layout,basis,settlement=None):
+    if isinstance(layout,dict) and basis.get('primary_grain_proof') and not (settlement or {}).get('person_basis'):
+        # The actual primary rows are already people. A requested employee
+        # column is an alias on that verified row, not evidence of a missing
+        # downstream person calculation. Preserve every original report rule.
+        for col in layout.pop('person_columns',[]) or []:
+            columns=layout.setdefault('columns',[])
+            existing=next((c for c in columns if c.get('label')==col.get('label')),None)
+            if existing is None:columns.append(col)
+            elif existing.get('source')==col.get('source'):existing['rules']=list(dict.fromkeys(existing.get('rules',[])+col.get('rules',[])))
+            else:raise ProgramError(f'同一人员输出列 {col.get("label")} 指向两个不同实际指标',owner='export',kind='coverage')
+        sections=layout.get('sections',{})
+        if 'person' in sections:
+            prior=sections.pop('person');actual=sections.setdefault('project',{'rules':[]})
+            actual['rules']=list(dict.fromkeys(actual.get('rules',[])+prior.get('rules',[])))
+        if totals:=layout.pop('person_totals',[]):layout.setdefault('project_totals',[]).extend(totals)
+        for group in layout.get('groups',[]):
+            if group.get('layer')=='person':group['layer']='project'
     contract(layout,required=('columns','sections','rules','formula_bindings'),optional=('groups','person_columns','person_totals','project_totals','display_metrics'),label='输出布局',owner='export')
     keys=set(basis['key_fields']);metrics=set(basis['metric_fields']);labels=set();pb=(settlement or {}).get('person_basis') or {}
     person_keys=set(pb.get('key_fields',[]));person_metrics=set(pb.get('metric_fields',{}))
@@ -128,6 +145,7 @@ def verify_explicit_output_fields(layout,basis,settlement,obligations):
                 label=role+(str(i) if n>1 else '');project.update((label,label+'金额'))
     norm=lambda s:re.sub(r'\s+','',str(s))
     p_names={norm(s) for s in project};e_names={norm(s) for s in people}
+    if basis.get('primary_grain_proof'):e_names.update(p_names)
     for rid,clause in obligations.items():
         if clause['phase']!='export':continue
         for match in re.finditer(r'(?:输出|列示|列出)([^。；;：:\n]{0,30})[：:]([^。；;\n]+)',clause['quote']):

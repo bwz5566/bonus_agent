@@ -670,6 +670,7 @@ class LLM:
         if llm.tools_thinking and not llm.can_think:
             raise LLMError(f'模型 {name} 设置了 tools_thinking=true，但没有可用的 think 参数或 think_model')
         v = m.get("vision", True)       # true：自己看图；false：不能看图；模型名：用那个模型转写图片
+        llm.vision_declared=('vision' in m and bool(v))
         if isinstance(v, str):
             if v == name or cfg["models"].get(v, {}).get("vision", True) is not True:
                 raise LLMError(f"模型 {name} 的 vision 应是另一个能看图的模型名，得到 {v}")
@@ -800,14 +801,19 @@ class LLM:
 
     def _send_once(self, kwargs, think, *, probe=None, attempts=None):
         budget, reservation = self.run_budget, None
+        from bonus_agent.context import ContextBudgetError, estimate_tokens, guard_packet
+        packet = {k: kwargs[k] for k in ('messages', 'tools', 'response_format', 'extra_body') if k in kwargs}
+        output = max(int(kwargs.get('max_tokens', 0)),
+                     int((kwargs.get('extra_body') or {}).get('max_tokens', 0)),
+                     int((kwargs.get('extra_body') or {}).get('max_completion_tokens', 0)))
+        try:
+            guard_packet(packet,self,output_tokens=output)
+        except ContextBudgetError as exc:
+            self.last_call.update(status='context_blocked',context_budget=exc.details,response_received=False)
+            raise
         if budget is not None:
-            from bonus_agent.context import estimate_tokens
-            packet = {k: kwargs[k] for k in ('messages', 'tools', 'response_format', 'extra_body') if k in kwargs}
             baseline = estimate_tokens(packet)
             estimate = budget.estimate_input(self, baseline)
-            output = max(int(kwargs.get('max_tokens', 0)),
-                         int((kwargs.get('extra_body') or {}).get('max_tokens', 0)),
-                         int((kwargs.get('extra_body') or {}).get('max_completion_tokens', 0)))
             try:
                 reservation = budget.reserve(self, estimate, output)
             except RunBudgetError:

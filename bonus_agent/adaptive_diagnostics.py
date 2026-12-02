@@ -1,0 +1,296 @@
+"""One evidence-based failure taxonomy for the compiler, model and finance UI.
+
+The original program diagnostic remains the authority. An observation of
+an unmatched query, null value or rejected check is not proof that a source
+file is wrong. The short recovery instructions never supply a financial
+default, change a formula, or authorize a business decision.
+"""
+from __future__ import annotations
+
+import json
+import re
+
+
+def _show(value, limit=140):
+    if value is None:return '空值'
+    if type(value) is bool:return '是' if value else '否'
+    if isinstance(value,(list,dict)):
+        text=json.dumps(value,ensure_ascii=False,default=str)
+    else:text=str(value)
+    return text if len(text)<=limit else text[:limit]+'…'
+
+
+def _pairs(values, limit=4):
+    if not isinstance(values,dict):return ''
+    return '；'.join(f'{k}={_show(v)}' for k,v in list(values.items())[:limit])
+
+
+def failure_code(diagnostic):
+    d=diagnostic.get('details') or {};text=str(diagnostic.get('identified',''));kind=diagnostic.get('kind','')
+    if d.get('review_protocol'):return 'review_protocol'
+    if isinstance(d.get('failure_code'),str) and d['failure_code']:return d['failure_code']
+    if d.get('preflight_residual_funding') or d.get('ownership_candidates') and d.get('local_attempts_exhausted'):return 'rule_ownership'
+    if '没有可用匹配行' in text or '没有可计算的明细行' in text:return 'lookup_empty'
+    if '关联键含空值' in text:return 'lookup_key_null'
+    if '匹配到空值' in text:return 'lookup_value_null'
+    if '必需字段为空' in text:return 'raw_required_null'
+    if '不能按' in text and '转换' in text and kind=='data':return 'raw_type'
+    if '分母为零' in text:return 'zero_denominator'
+    if re.search(r'需要数字.*(?:None|空值)',text):return 'numeric_null'
+    if '未授权负基数' in text:return 'negative_base_policy'
+    if '低于第一档' in text:return 'tier_below_first'
+    if kind=='duplicate':return 'lookup_duplicate'
+    if kind=='check':return 'check_failed'
+    if kind=='balance' or '资金去向不闭合' in text:return 'funding_balance'
+    if '实际计算树不同' in text or '未绑定符号' in text:return 'formula_mismatch'
+    if '参数必须指向' in text or '参数' in text and re.search(r'不在精确引用|实际出处|缺少来源|来源.*不存在',text):return 'parameter_source'
+    if re.search(r'field 引用不存在|不属于当前作用域|字段.*不在行级作用域|聚合表达式.*缺字段.*match',text):return 'field_scope'
+    if '使用未支持的运算' in text or '未支持的聚合' in text or kind=='unsupported':return 'unsupported_operator'
+    if '有效规则尚未进入任何执行组件' in text:return 'rule_coverage'
+    if '指标组' in text and re.search(r'引用|缺少|遗漏|漏掉|重复|本阶段|声明',text):return 'rule_ownership'
+    if kind=='material':return 'material_unreadable'
+    if kind=='arithmetic':return 'arithmetic'
+    if kind=='binding':return 'binding'
+    if kind=='coverage':return 'rule_coverage'
+    if kind=='contract':return 'contract'
+    return 'other'
+
+
+def describe_adaptive_failure(diagnostic):
+    """Produce bounded plain-language facts, cause and program repair steps.
+
+    No inferred missing row count or policy is manufactured for old logs.
+    `category=program` means the generated contract/check needs attention,
+    not that a specific business answer has been established.
+    """
+    d=diagnostic.get('details') or {};text=str(diagnostic.get('identified','')).strip()
+    code=failure_code(diagnostic);kind=diagnostic.get('kind','');facts=[]
+    category='program' if kind in ('contract','coverage','binding','unsupported','check','balance','arithmetic') else 'data'
+    title='核算未通过检查。还需要核对实际规则与程序执行方式，不能直接认定材料有错。'
+    cause='当前步骤产生了不符合验收条件的结果或定义。'
+    problem=text or '该步骤尚未取得通过回执。'
+    steps=['先核对当前实际原文、字段及计算依赖。','只修改有实际反例的责任合同，再运行全部受影响对象的检查。']
+    if code.startswith('segment_'):
+        category='program';title='多个制度生效期间已被分开核算，但存在需要全期统一处理的实际规则。'
+        cause=text
+        problem='不能用各区间已经舍入或抵扣的人员金额直接相加，也不能让某一版制度覆盖不适用的月份。'
+        steps=['保留各实际区间已经核验的来源、公式和金额，只核对上述跨区间依赖或全期口径。','如属于跨月累计、全期人员封顶/抵扣等独立层级，需明确实际全期计算合同；没有依据前不发布错误汇总。']
+    elif code=='empty_population':
+        category='data';title='目前没有找到纳入本期核算的业务对象。'
+        cause=f"主集合实际读取 {d.get('source_rows','未知')} 条，剔除 {d.get('excluded_rows','未知')} 条，符合条件的对象为 {d.get('actual_population',0)}。"
+        problem='需要区分真实零业务、选错期间、关联/筛选错误和缺少原始资料，不能直接把奖金填为0。'
+        steps=['先核对实际源表、期间、筛选条件和应提供的完整业务清单。','若材料明确本期没有符合条件的业务即为零，核验该规则和完整来源后输出零；否则请明确缺少的材料或真实业务口径。']
+    elif code=='unverified_excel_formula':
+        category='data';title='原始表格中有需要 Excel 运算的单元格，目前不能核对它的真实结果。'
+        cause=f"实际公式：{d.get('formula','未知')}；本地核验遇到：{d.get('why','当前算子不支持')}。"
+        problem='已有单元格缓存不一定是当前输入和公式算出的值，直接读取可能使奖金不正确。'
+        steps=['请核对上述实际单元格，提供包含正确结果的数值版材料，或换成受支持且完整的本地公式。','原件保留，程序重新核对新的文件指纹及关联值后继续；不会把未核验缓存当成金额。']
+    elif code=='context_budget':
+        category='program';title='这个步骤要交给模型的内容太多，尚未发送这一次请求。'
+        cause=f"预计输入 {d.get('estimated_input_tokens','未知')} tokens，配置允许 {d.get('input_limit','未知')}，并须预留输出空间。"
+        problem='材料没有因此损坏，也不能据此认为规则有误；当前任务的上下文无法完整装入模型。'
+        steps=['程序先按真实来源或已确认的依赖分解任务，分别复核后合并，保留全部规则。','如单个必要合同仍超限，缩小该节点处理范围或配置支持更大窗口的模型；不能截断规则继续算。']
+    elif code in ('lookup_empty','lookup_key_null','lookup_value_null','numeric_null','zero_denominator','numeric_type','raw_required_null','raw_type'):
+        category='data'
+        title='这一步没有取得可以直接用于计算的数值。还不能据此判定材料缺失。'
+        if code=='lookup_empty':
+            reason=d.get('empty_reason')
+            causes={'empty_source':'当前已绑定的参考数据没有一行可供查询。原始文件是否为空还需核对。',
+                    'no_key_match':'程序按当前关联字段和取值查找，没有找到相同的记录。',
+                    'filtered_out':'关联字段找到了记录，但当前期间或附加筛选将它们全部排除了。',
+                    'all_values_null':'已找到符合关联及筛选的记录，但要参与计算的数值全部为空。'}
+            cause=causes.get(reason,'本次查询没有返回可用的参考值；旧日志未记录关联命中、筛选和空值分别有多少，需核对那张实际表。')
+            observations=(('source_row_count','已绑定记录','条'),('matched_before_filter','按关联找到','条'),
+                          ('selected_row_count','筛选后','条'),('usable_value_count','可用数值','个'),('null_value_count','其中空值','个'))
+            if actual_counts:=[f'{label} {d[k]} {unit}' for k,label,unit in observations if k in d and d[k] is not None]:
+                facts.append('；'.join(actual_counts)+'。')
+            if match:=_pairs(d.get('match_values')):facts.append('本次实际查找值：'+match+'。')
+            problem='当前取数方式要求查不到数值时报错，因而没有继续完成该指标。'
+        elif code=='lookup_key_null':
+            cause='计算需要使用的关联条件里有空值，因此无法确定应该查哪条记录。'
+            if match:=_pairs(d.get('match_values')):facts.append('实际关联值：'+match+'。')
+            problem='关联身份或当前绑定字段需要核对，不能用随意补的编号代替。'
+        elif code=='lookup_value_null':
+            cause='关联已命中实际记录，但所取的值为空，而当前规则要求有值。'
+            if match:=_pairs(d.get('match_values')):facts.append('实际关联值：'+match+'。')
+            if d.get('null_value_rows'):facts.append('实际空值位置：'+'；'.join(map(str,d['null_value_rows'][:3]))+'。')
+            problem='要区分原表真实空白与程序取错列，不能把空白自动改为零。'
+        elif code in ('raw_required_null','raw_type'):
+            cause='程序当前绑定的实际单元格为空，而该字段被定义为必须有值。' if code=='raw_required_null' else '当前绑定的单元格内容无法按已声明的数据类型或单位读取。'
+            problem=text
+        elif code=='zero_denominator':
+            cause='计算比例或平均值时，除数实际等于零。'
+            if 'numerator' in d:facts.append(f'实际分子 {_show(d["numerator"])}；分母 {_show(d.get("denominator"))}。')
+            problem='直接相除没有合法结果，需要按真实规则区分无数据、确为零和正常值。'
+        else:
+            cause='公式需要数字，但实际取到的是空白或不能作为数字使用的值。'
+            if 'actual_value' in d:facts.append('实际值：'+_show(d['actual_value'])+'。')
+            problem='当前公式缺少正确的取值或适用条件。'
+        steps=['先核对真实表头、关联值、统计粒度、期间及附加筛选；有匹配记录但空值与根本未匹配须分开。',
+               '查原文是否已明确找不到、空值、零分母的处理方式；若已明确，执行实际分支，不随意补零、补行或修改真实金额。',
+               '若引用的是其他阶段已有指标，直接使用已核验依赖；仍有实际材料缺项或金额口径冲突才向财务提出具体问题。']
+    elif code=='lookup_duplicate':
+        category='data';title='同一个查找条件得到多条记录，当前取数要求唯一值。'
+        cause='当前定义把实际记录视为唯一对应，但同一关联键下有重复或不同数值。'
+        if match:=_pairs(d.get('match_values')):facts.append('实际关联值：'+match+'。')
+        if d.get('rows'):facts.append('实际记录位置：'+'；'.join(map(str,d['rows'][:3]))+'。')
+        elif d.get('first') and d.get('second'):facts.append(f'实际重复位置：{d["first"]}；{d["second"]}。')
+        if d.get('values'):facts.append('实际取值：'+'、'.join(_show(v) for v in d['values'][:3])+'。')
+        problem='这可能是合法的多笔明细，也可能是重复录入；不能直接选第一行或强制相加。'
+        steps=['按原文核对每行代表的业务对象及完整关联键。','真实明细保留并按已明确口径汇总；实际唯一表存在冲突才核对具体原始行及财务依据。']
+    elif code in ('negative_base_policy','tier_below_first'):
+        category='program';title='实际数值超出了当前设置的阶梯处理方式，不代表原始数据一定有错。'
+        cause='当前阶梯定义没有允许实际出现的负基数。' if code=='negative_base_policy' else '实际数值低于制度表当前已绑定的第一档。'
+        if 'actual_value' in d:facts.append('实际数值：'+_show(d['actual_value'])+'。')
+        if 'first_boundary' in d:facts.append('第一档下界：'+_show(d['first_boundary'])+'。')
+        problem='程序还没有按真实制度确定这个值的阶梯算法或适用档位。'
+        steps=['核对原文负值、冲销、最小档和端点规则，而不是只看数值是否常见。','有明确制度时修正实际阶梯设置；不把负数归零、不编造下界或费率。']
+    elif code=='check_failed':
+        title='金额或指标未满足一项检查；先核对检查本身是否来自原文。'
+        cause='程序执行了一个核验条件，但实际计算结果不满足该条件。'
+        if re.search(r'不应为负|不得为负|不能为负|非负|负值|non_negative',text,re.I):
+            problem='这里存在正负值限制检查。真实退货、冲销或扣减可能产生负金额，不能仅凭该检查判定负数错误。'
+        else:problem='当前程序检查未通过：'+text
+        actual={m.get('label',k):m.get('value') for k,m in (d.get('referenced_metrics') or {}).items() if isinstance(m,dict)}
+        if actual:facts.append('检查涉及的实际值：'+_pairs(actual)+'。')
+        steps=['把检查的每个条件与实际引用原文逐项核对；原文没有规定的限制不能当作业务错误。',
+               '若实际规则确有约束，定位最先出现差异的依赖指标、分支和来源行；保留资金守恒及所有真实检查。']
+    elif code=='funding_balance':
+        category='program';title='金额去向没有全部对上，不能进入总额确认。'
+        cause='总额与实际应发、扣减或其他去向的合计不一致。'
+        if 'total' in d:facts.append(f'总额 {_show(d["total"])}；应发 {_show(d.get("payable"))}；差额 {_show(d.get("difference"))}。')
+        problem='可能重复扣减或遗漏了资金去向，已保存实际计算反例。'
+        steps=['按实际原文拆分总额、各独立扣减、条件冻结、剩余可分配及舍入差额。','只修正有证据的金额依赖，不按期望总额反推规则，不以补差放行。']
+    elif code in ('funding_rounding_invariant','funding_rounding_source'):
+        category='program';title='最终可分配或实发金额没有按实际余额和舍入规则计算，不能提交确认。'
+        cause='程序把余额以外的金额变化当成舍入，或没有落实原文要求的舍入时点及精度。不是材料必然有错。'
+        problem=text
+        if 'payable' in d:facts.append('未舍入余额 '+_show(d['payable'])+'；当前分配 '+_show(d.get('allocated'))+'；按合同应得 '+_show(d.get('expected_allocation'))+'。')
+        if 'required_precisions' in d:facts.append('实际规则要求位数：'+_show(d['required_precisions'])+'；当前舍入位数：'+_show(d.get('actual_precisions'))+'。')
+        steps=['先核对真正的扣减后余额及原文舍入对象、时点、位数。','仅修正负责最终金额的公式；额外扣款、调整或补发必须登记为独立真实资金去向。','重新执行受影响的所有对象，核对实际余额与舍入结果；不能用尾差掩盖错付金额。']
+    elif code in ('rule_ownership','rule_coverage','semantic_rule_omission'):
+        category='program';title='材料已有的规则还没有正确落实到计算流程，不需要你替程序编公式。'
+        cause='当前任务没有覆盖全部实际条款，或把其他阶段负责的规则放到了这个阶段。'
+        problem='当前规则仍缺少与实际取数、计算或归属的完整执行对应。'
+        if code=='rule_coverage' and text and not text.startswith('有效规则尚未进入任何执行组件'):
+            problem=text
+        if code=='semantic_rule_omission':
+            cause='实际原文已有会影响核算范围或金额的义务，但编制时漏掉或错误归为背景。'
+            problem='必须保留独立按原文识别出的具体义务，并进入真实取数、公式或人员归属，而不能只登记一条引用。'
+            missing=d.get('missing_source_spans') or d.get('missing_independent_obligations')
+            if missing:facts.append('漏掉的实际原文：'+_show(missing,600)+'。')
+        if code=='rule_ownership' and (d.get('ownership_candidates') or d.get('preflight_residual_funding')):
+            cause='已经找到具体尚未落实的原文义务；当前计算责任需要重新核对，不是缺少业务定义的证明。'
+        steps=['用当前原文核对它属于材料绑定、项目指标、系数、资金、人员还是纯输出，并识别已完成的依赖。','只重新编排真实剩余义务；不得把未执行规则改成背景或靠移除条款完成检查。','责任修正后重验受影响节点，保留无关已通过回执。']
+    elif code in ('field_scope','parameter_source','unsupported_operator','formula_mismatch','contract','binding','review_protocol'):
+        category='program';title='程序生成的计算或复核写法没有通过检查，不需要你替它修改技术内容。'
+        if code=='field_scope':
+            cause='程序使用了当前这一步不能直接读取的字段，或遗漏了取数的关联条件。'
+            problem='缺的是正确的关联条件或字段作用范围，不等于原材料缺少该列。'
+            steps=['核对实际当前数据集及字段列表，区分项目内明细、全部有效明细和参考表。','通过真实匹配条件引用已经绑定的列或上游指标，不重复创建同名字段。']
+        elif code=='parameter_source':
+            cause='编制的一个费率、系数或参数没有绑定到实际原始单元格或连续原文。'
+            problem='该参数的出处尚未核对，不能把模型猜出的数值参与计算。'
+            steps=['从本组实际规则、原生费率表及已登记参数核对真实出处。','同一参数优先复用已核验绑定；不能虚构坐标或重新转录已经绑定的制度表。']
+            precision=re.search(r'所选参数 [\'\"]?([0-8])[\'\"]? 不在精确引用中',text)
+            if precision and d.get('actual_source'):
+                from bonus_agent.adaptive_rules import explicit_rounding_precisions
+                if int(precision[1]) in explicit_rounding_precisions(str(d['actual_source'])):
+                    cause='原文已用中文或数字写明舍入位数，当前程序未正确识别原文参数。'
+                    problem=f'材料已明确舍入精度 {precision[1]} 位，不是财务缺少舍入规则。'
+                    steps=['使用原文明确的舍入位数、舍入时点及适用金额。','核对该金额属于当前阶段还是后续汇总；不得用销售额或其他指标代替。']
+        elif code=='unsupported_operator':
+            cause='模型使用了计算引擎尚不能执行的表达式，或把实体关联、数据粒度等检查重复写成了公式。'
+            problem='本次检查写法不受支持，尚未证明实际材料或金额存在错误。'
+            steps=['先判断原文是否真正要求该检查，并核对程序已有的物理字段、粒度及关联证明。','有独立真实计算义务时使用受支持的运算；没有可表达的真实算子时明确需扩展，不能伪造通过。']
+        elif code=='formula_mismatch':
+            cause='当前计算表达式与原文完整算式不一致，可能漏了分支或把前后两层计算合并了。'
+            problem='已记录实际原文算式与执行算式的具体差异。'
+            steps=['按实际原文绑定每个符号、条件和完整金额名称，区分余额计算、冻结分支及最后舍入。','只修改错误表达式及依赖，重新运行逐对象计算和独立复核。']
+        elif code=='review_protocol':
+            cause='独立复核的回复或补丁没有符合当前已核对候选的结构。'
+            problem='当前候选未取得有效独立复核结论；不能将无效补丁当成已执行修复。'
+            steps=['保留实际候选及其本地检查状态，隔离被拒的旧补丁。','只复核当前候选的具体来源与反例，必要时进行一次有界的短协议重试，不重新编制无关合同。']
+        else:
+            cause='当前生成的数据绑定或计算定义不符合实际合同要求。'
+            problem=text or '实际定义未通过校验。'
+    elif code in ('review_disagreement','review_counterexample'):
+        category='program';title='独立复核提出了具体差异，现有纠错还未解决这项争议。'
+        cause='责任节点的重新计算或绑定仍未使程序与独立复核取得一致。'
+        c=d.get('counterexample') or {}
+        if c:
+            facts.append('独立复核所指出的对象：'+_show(c.get('object'))+'；指标：'+_show(c.get('target'))+'。')
+            facts.append('复核的实际当前值：'+_show(c.get('verified_actual',c.get('actual')))+'；建议核对值：'+_show(c.get('expected'))+'。')
+            if c.get('quote'):facts.append('复核所引用的原文：'+_show(c['quote'])+'。')
+        problem='这是尚未解决的复核意见，不代表建议金额已被程序证明正确。'
+        steps=['核对具体反例的当前对象、取值、规则原文和全部计算依赖。','有真实计算错误才修改责任合同；真实口径冲突才请财务确认。程序与独立复核未对齐之前不放行。']
+    elif code=='material_unreadable':
+        category='material';title='有原始材料尚未能够读取或得到核对。'
+        cause='程序缺少可验证的实际原文、物理表或必要来源。';problem=text
+        steps=['先定位实际文件、页或单元格，确认能否用现有可读材料补足。','只有真实缺少必要来源时才请财务补材料或确认该来源不参与本批。']
+    elif code=='arithmetic':
+        category='program';title='程序的独立算术复核未通过，不能发布金额。'
+        cause='同一实际计算在独立算术路径上未得到一致结论。';problem=text
+        steps=['定位具体对象、计算表达式及中间值，查类型、单位、精度及舍入时点。','修正后重跑完整受影响计算，不用期望结果替代运算。']
+    if code=='field_scope' and '聚合表达式 缺字段' in text and "'match'" in text:
+        facts.append('本次具体反例：实际合计或查找表达式没有写明关联条件（哪些源表记录属于当前核算对象）；不是原始表缺列。')
+    elif code in ('field_scope','parameter_source','unsupported_operator','formula_mismatch','review_protocol','rule_ownership') and text and text not in problem:
+        # Keep the precise missing field, parameter or protocol issue visible
+        # alongside the plain explanation, rather than replacing it with prose.
+        facts.append('本次具体反例：'+_show(text,420)+'。')
+    advice=('保留原材料和已经通过的节点。先由程序按上述实际反例修复；不需要重新填写已明确的规则。修复后从停点重验。' if category=='program' else
+            '先按上述真实取数情况核对材料和当前规则。只有明确需要你补充材料或作出影响金额的选择时，才在待确认问题中回答。')
+    return {'failure_code':code,'category':category,'title':title,'cause':cause,'problem':problem,'facts':facts,
+            'repair':' '.join(steps),'repair_steps':steps,'advice':advice}
+
+
+def model_repair_plan(feedback):
+    """Only add a short repair card to a request with a current actual diagnostic."""
+    if isinstance(feedback,str):
+        try:feedback=json.loads(feedback)
+        except (ValueError,TypeError):return None
+    if not isinstance(feedback,dict) or not isinstance(feedback.get('identified'),str) or not feedback.get('owner') or not feedback.get('kind'):return None
+    g=describe_adaptive_failure(feedback)
+    details=feedback.get('details') or {}
+    return {'failure_code':g['failure_code'],'responsible_phase':feedback['owner'],'observed_problem':g['problem'],
+            'repair_steps':g['repair_steps'],'financial_question_policy':'仅当核对现有真实材料和已答规则后仍存在会改变金额的业务歧义/实际缺项时，给出原文位置、具体对象及影响；技术合同问题自行修正。',
+            **({'previous_failed_round':details['prior_failed_round'],'strategy':'上一轮已尝试当前问题，请按实际反例改变取数、规则责任或具体表达式，不仅改名或重抄候选。'} if details.get('prior_failed_round') else {})}
+
+
+def semantic_failure_identity(diagnostic):
+    """Identity of the observed problem, not a sampled candidate's wording.
+
+    Do not let changing an arbitrary metric name, attempt number or JSON
+    formatting reset a repeated actual source/object counterexample.
+    """
+    d=diagnostic.get('details') or {};code=failure_code(diagnostic)
+    keys={k:diagnostic.get(k) for k in ('owner','dataset','key','location')}
+    keys.update(code=code,rules=sorted(str(x) for x in (diagnostic.get('rules') or [])),
+                match_values=d.get('match_values'),empty_reason=d.get('empty_reason'))
+    if not keys['rules'] and not keys['key'] and not keys['location']:keys['metric']=diagnostic.get('metric')
+    if code=='check_failed':
+        # Distinct assertions on the same object/rule are distinct progress.
+        # Stable actual labels and values survive mere model identifier changes.
+        refs=d.get('referenced_metrics') or {}
+        def semantic_expr(expr):
+            if isinstance(expr,dict):
+                if set(expr)=={'ref'} and isinstance(expr['ref'],str) and expr['ref'] in refs:
+                    row=refs[expr['ref']]
+                    return {'ref_label':row.get('label',expr['ref']),'value':row.get('value')}
+                return {k:semantic_expr(v) for k,v in expr.items()}
+            if isinstance(expr,list):return list(map(semantic_expr,expr))
+            return expr
+        if d.get('check_expression') is not None:keys['actual_check']=semantic_expr(d['check_expression'])
+        else:keys.update(actual_check=diagnostic.get('identified'),metric=diagnostic.get('metric'))
+    elif code in ('lookup_empty','lookup_duplicate','lookup_value_null','lookup_key_null'):
+        keys['observations']={k:d[k] for k in ('source_row_count','matched_before_filter','selected_row_count','usable_value_count','null_value_count','values') if k in d}
+    elif code=='review_disagreement':
+        keys['counterexample']=d.get('counterexample')
+    elif code in ('numeric_null','numeric_type','raw_required_null','raw_type','zero_denominator','tier_below_first','negative_base_policy','funding_balance'):
+        keys['observations']={k:d[k] for k in ('actual_value','actual_type','numerator','denominator','first_boundary','negative_policy','below_policy','total','payable','difference') if k in d}
+        if not keys['observations']:keys['actual_error']=diagnostic.get('identified','')
+    elif code!='review_protocol':
+        # For technical failures such as two different missing fields, avoid
+        # claiming semantic identity solely from the phase and rule number.
+        keys['actual_error']=diagnostic.get('identified','')
+    return keys

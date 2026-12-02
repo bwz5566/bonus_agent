@@ -73,6 +73,10 @@ class AgentScenario:
     supplements: list[Path] = field(default_factory=list)
     execution: str = 'generic'
     rule_store: Path | None = None  # fixed-chain, versioned financial decisions
+    use_memory: bool = False
+    memory_store: Path | None = None
+    memory_requested: bool | None = None
+    period_confirmation: str = ''
 
 
 def expand(paths: list[str | Path]) -> list[Path]:
@@ -118,4 +122,5 @@ def prepare(reg: Registry, scenario_id: str, materials: list[str | Path], *, use
                         confirmations=confirmations, output_source=output)
     return AgentScenario(sc.id, brief, ([guide] if guide else []) + supplements,
                          sc.outputs.strip(), cases, sc.inputs, supplements, sc.execution,
-                         reg.data_dir(sc.id) / 'commission_rules' / 'versions.json' if sc.execution in ('sales_commission_v1','sales_commission_v2') else None)
+                         reg.data_dir(sc.id) / 'commission_rules' / 'versions.json' if sc.execution in ('sales_commission_v1','sales_commission_v2') else None,
+                         bool(use_memory and sc.memory),reg.data_dir(sc.id)/'adaptive_memory.json',bool(use_memory))

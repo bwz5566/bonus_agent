@@ -60,14 +60,18 @@ def test_independent_real_question_is_preserved_across_model_envelope_shapes():
     from bonus_core.engine.adaptive import ProgramError
     raw='R7:1规定按实际员工身份统计，名单中两条同名记录没有唯一编号；请确认两人是否为同一人员。'
     data={'rules':{'R7:1':{'unit':'R7','quote':'按实际员工身份统计'}}}
-    review={'status':'questions','questions':[raw]}
+    # The strict adaptive question contract now also requires the actual
+    # impact; a lone question string cannot establish a financial ambiguity.
+    with pytest.raises(ProgramError,match='实际缺项或影响'):
+        validate_review_protocol('adaptive/roster/example',{}, {'status':'questions','questions':[raw]},data,owner='roster')
+    review={'status':'questions','questions':[{'text':raw,'impact':'影响两笔归属金额是否汇总为同一人员'}]}
     validate_review_protocol('adaptive/roster/example',{},review,data,owner='roster')
     question=review['questions'][0]
     assert question['text']==raw and question['missing'].startswith('请确认')
     assert '两条同名记录' in question['identified']
     assert question['source']==[{'id':'R7','quote':'按实际员工身份统计'}]
     q=canonical_business_question({'question':'空份额按哪一种规则？','identified':'同一名单空份额','missing':'实际分配口径',
-        'options':['不分配','均分'],'example':'两人共100元'})
+        'impact':'影响两人共100元的实际资金去向','options':['不分配','均分'],'example':'两人共100元'})
     assert q['text']=='空份额按哪一种规则？' and q['example']=='两人共100元' and q['options']==['不分配','均分']
     with pytest.raises(ProgramError,match='业务疑义没有具体') as exc:
         validate_review_protocol('adaptive/roster/example',{}, {'status':'questions','questions':['无法判断']},data,owner='roster')

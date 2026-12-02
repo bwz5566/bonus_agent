@@ -158,6 +158,7 @@ def main(argv=None) -> int:
     p.add_argument("--scenario-dir", action="append", default=[], **scen_dir)
     p.add_argument("--no-memory", action="store_true", help="不使用场景记忆（评测时用，避免沿用以前的答复）")
     p.add_argument("--period", help="核算期间，如 2026-09、2026Q3、2026、2026-07~2026-09；不写沿用上一轮，都没有就不按期间筛选")
+    p.add_argument("--period-confirmation", help="只有人工确认材料声明与实际所选核算期间不同仍应按所选期间时，填写程序输出的本版设置签名")
     p.add_argument("--model")
     p.add_argument("--checker", help="交叉验证（独立复读、独立算式）用的另一个模型，如 qwen-a；不写就用主模型自己验证")
     p.add_argument("--answers", help="财务答复文件（默认读案卷目录里的 questions.yaml）")
@@ -165,7 +166,8 @@ def main(argv=None) -> int:
     p.add_argument("--new", action="store_true", help="忽略案卷目录里上一轮的工作，从头开始")
     p.add_argument("--max-files", type=int, default=30, help="一批最多处理的文件数，防止误传整个目录")
     p.add_argument("--max-steps", type=int, default=150, help="安全上限：智能体最多调用工具的轮数，完成即停，正常用不满")
-    p.add_argument("--max-tokens", type=int, default=4_000_000, help="安全上限：本次最多消耗的 tokens，超过即停止")
+    p.add_argument("--max-tokens", type=int, default=4_000_000, help="模型费用上限；普通CLI默认新增窗口，网页案卷默认累计，以--budget-scope为准")
+    p.add_argument("--budget-scope", choices=('case','window'), help="case=案卷累计额度；window=本次新增额度。两者均保留此前已用及未确认预留记录")
     p.add_argument("--max-seconds", type=float, help="本次作业的秒数上限，覆盖主模型、独立复核和纠错请求")
     p.add_argument("--expected", help="期望结果 Excel，只在算完后用来逐个对象核对，不会交给智能体；不要放在输入文件夹里")
     p.add_argument("--expected-column", help="期望结果中应得金额的列名（自动识别不出或有几列时指定）")
@@ -485,10 +487,10 @@ def _scenario_cmd(a) -> int:
 
 def _agent(a, cfg) -> int:
     from bonus_agent.agent import ToolError, run_agent
+    from bonus_agent.commission_sources import ChainError
     from bonus_agent.recovery import RunBudget
 
-    budget = (RunBudget(0, a.max_tokens, a.max_seconds, started=time.monotonic())
-              if a.max_seconds is not None else None)
+    from bonus_agent import case as cs
     answers = yaml.safe_load(Path(a.answers).read_text(encoding="utf-8")) if a.answers else None
     scenario = None
     if a.scenario:
@@ -496,6 +498,7 @@ def _agent(a, cfg) -> int:
         from bonus_agent.scenarios.context import prepare
         try:
             scenario = prepare(Registry(a.scenario_dir), a.scenario, a.paths, use_memory=not a.no_memory, period=a.period)
+            scenario.period_confirmation=getattr(a,'period_confirmation',None) or ''
         except ScenarioError as e:
             print(f"失败：{e}")
             return 1
@@ -523,11 +526,17 @@ def _agent(a, cfg) -> int:
                 print(f"         ……共 {len(lines)} 行，完整内容见 agent_log.json", flush=True)
 
     try:
-        ar = run_agent(llm, a.paths, a.out, answers=answers, max_steps=a.max_steps, max_tokens=a.max_tokens,
-                       exclude=[a.expected] if a.expected else [],
-                       max_history_chars=hist, resume=not a.new,
-                       max_files=a.max_files, on_step=show, scenario=scenario, period=a.period, run_budget=budget)
-    except ToolError as e:
+        out=Path(a.out).resolve();web_case=out.name=='out' and (out.parent/'meta.json').is_file()
+        budget_dir=(out.parent if web_case else out)/'.model_budget'
+        limit_scope=getattr(a,'budget_scope',None) or ('case' if web_case else 'window')
+        with cs.case_lock(budget_dir):
+            budget=RunBudget.for_case(budget_dir/'usage.json',out,llm.usage.prompt_tokens+llm.usage.completion_tokens,a.max_tokens,
+                                      limit_scope=limit_scope,max_seconds=a.max_seconds if a.max_seconds is not None else 1800)
+            print(f"额度范围：{'案卷累计' if limit_scope=='case' else '本次新增'}，剩余 {budget.snapshot()['remaining_tokens']} tokens；已用及未知预留保留",flush=True)
+            ar = run_agent(llm, a.paths, out, answers=answers, max_steps=a.max_steps, max_tokens=budget.max_tokens,
+                           exclude=[a.expected] if a.expected else [],max_history_chars=hist, resume=not a.new,
+                           max_files=a.max_files, on_step=show, scenario=scenario, period=a.period, run_budget=budget)
+    except (ToolError,ChainError,cs.CaseBusyError) as e:
         print(f"失败：{e}")
         return 1
     if ar.ws.summary:
