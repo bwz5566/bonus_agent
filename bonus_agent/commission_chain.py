@@ -49,7 +49,7 @@ def execution_profile(mode=MODE):
            Path(__file__).with_name('commission_export.py'),Path(__file__).with_name('commission_report_sources.py'),Path(__file__).with_name('commission_revision.py'),Path(__file__).with_name('commission_history.py'),
            Path(__file__).parent/'parsing'/'docs.py',Path(__file__).parent.parent/'bonus_core'/'engine'/'commission.py',Path(__file__).parent.parent/'bonus_core'/'engine'/'intervals.py']
     if mode==ADAPTIVE_MODE:
-        profile_inputs.extend(Path(__file__).with_name(n+'.py') for n in ('adaptive_compiler','adaptive_sources','adaptive_rules','adaptive_funding','adaptive_role_matrix','adaptive_report_layout','adaptive_export','adaptive_diagnostics','adaptive_review','adaptive_recovery','adaptive_questions','adaptive_memory','adaptive_risk','adaptive_images','adaptive_primary','commission_artifacts','commission_segments','source_formula','case_preflight','context','recovery','case','extract_rules','failure'))
+        profile_inputs.extend(Path(__file__).with_name(n+'.py') for n in ('adaptive_compiler','adaptive_sources','adaptive_rules','adaptive_funding','adaptive_role_matrix','adaptive_report_layout','adaptive_export','adaptive_record_detail','adaptive_outcome','adaptive_diagnostics','adaptive_review','adaptive_recovery','adaptive_questions','adaptive_memory','adaptive_risk','adaptive_images','adaptive_primary','commission_artifacts','commission_segments','source_formula','case_preflight','context','recovery','case','extract_rules','failure'))
         profile_inputs.append(Path(__file__).with_name('llm.py'))
         profile_inputs.append(Path(__file__).parent.parent/'bonus_core'/'engine'/'adaptive.py')
         profile_inputs.append(Path(__file__).parent.parent/'bonus_core'/'data'/'period.py')
@@ -2026,13 +2026,15 @@ def run_chain(llm,paths,out,*,scenario,period=None,answers=None,resume=True,max_
         if revision:
             rv.assert_unaffected_recipients(rv.baseline(out,revision),settlement,revision)
             if out:outputs.update(rv.write_diff(out,rv.diff_report(rv.baseline(out,revision),basis,settlement,state,revision)))
-        final=result_object(basis,settlement,state)
+        final=result_object(basis,settlement,state);record_details=None;outcome_details=None
         while True:
             active_node='export';guard();check_blocked_repairs(('export',))
             try:
-                layout=compiler.build_report(basis,settlement,obligations) if adaptive else None
+                layout=compiler.build_report(basis,settlement,obligations,program=program) if adaptive else None
+                record_details=compiler.record_details if adaptive else None
+                outcome_details=compiler.outcome_details if adaptive else None
                 if out:
-                    if adaptive:write_adaptive_workbook(out/'result.xlsx',basis,settlement,state,layout=layout)
+                    if adaptive:write_adaptive_workbook(out/'result.xlsx',basis,settlement,state,layout=layout,record_details=record_details,outcome_details=outcome_details)
                     else:write_workbook(out/'result.xlsx',basis,settlement,state['specs'],state,catalog=catalog)
                 break
             except ProgramError as exc:
@@ -2042,11 +2044,11 @@ def run_chain(llm,paths,out,*,scenario,period=None,answers=None,resume=True,max_
             outputs['excel']=out/'result.xlsx';outputs['engine_results']=out/'engine_results.json';outputs['results']=out/'results.json'
             save_json(outputs['engine_results'],{SCHEME:{'R0':final.to_dict()}})
             save_json(outputs['results'],cs.digest({SCHEME:{'R0':final}}))
-            save_json(out/'commission_details.json',{'basis':basis,'settlement':settlement})
+            save_json(out/'commission_details.json',{'basis':basis,'settlement':settlement,**({'record_details':record_details} if record_details is not None else {}),**({'outcome_explanations':outcome_details} if outcome_details is not None else {})})
             outputs['details']=out/'commission_details.json'
         results={SCHEME:{'R0':final}};state['status']='OK';ws.done=True
         if adaptive:repairs.resolve_runtime(state,('export',),epoch=source_binding_epoch(state),profile=ph,round_number=rnd['n'],proof=fingerprint(layout))
-        event('export',True,{'objects':len(basis['projects']),'people':len(settlement['people']),'workbook_readback':'PASS'})
+        event('export',True,{'objects':len(basis['projects']),'people':len(settlement['people']),'workbook_readback':'PASS',**({'record_detail_proof':state['adaptive_record_detail_proof']} if record_details is not None else {}),**({'outcome_proof':state['adaptive_outcome_proof']} if outcome_details is not None else {})})
         if adaptive and memory is not None:
             from bonus_agent.adaptive_rules import rule_units
             state['adaptive_memory']['saved']=memory.remember_case(state,rule_units(catalog,state['adaptive_basis_contract']['inventory']))

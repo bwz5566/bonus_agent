@@ -358,10 +358,11 @@ def _global_person_contract(branches,inputs_by_period,period):
 
 def combine_settlements(branches,basis,*,period=None,inputs_by_period=None):
     """Aggregate exact contributions before the single global rounding step."""
-    rows=[];names={};raw=defaultdict(F);amounts=defaultdict(F);project_raw=defaultdict(F);rounding=None;proof=[]
+    rows=[];names={};raw=defaultdict(F);amounts=defaultdict(F);project_raw=defaultdict(F);rounding=None;proof=[];segment_output=[]
     personal=any(state.get('adaptive_roster_contract',{}).get('person_plan') or s.get('person_basis') or s.get('funding_bridge') for _,state,s in branches)
     full_contract=_global_person_contract(branches,inputs_by_period,period) if personal else None
     for segment,state,s in branches:
+        if evidence:=s.get('_segment_output_evidence'):segment_output.append({'period':segment['period'],**evidence})
         r=s['rounding'];policy=(r['when'],r['digits'])
         if rounding is None:rounding=policy
         if rounding!=policy:raise ProgramError('各有效区间的人员舍入时点/位数不同，需要明确本次跨期汇总的财务口径',owner='roster',kind='coverage',details={'failure_code':'segment_person_rounding','previous':rounding,'current':policy})
@@ -392,6 +393,7 @@ def combine_settlements(branches,basis,*,period=None,inputs_by_period=None):
             spec,inputs,scope=full_contract
             result=apply_person_program(inputs,basis,result,spec,period)
             result['person_window_proof']=scope
+        if segment_output:result['segment_output_evidence']=segment_output
         return result
 
 
@@ -408,7 +410,7 @@ def replay_branch(out,record,*,settlement=False):
     from bonus_agent.adaptive_rules import attach_authorized_rules,attach_image_authority
     from bonus_agent.adaptive_questions import attach_question_authority
     from bonus_agent.adaptive_images import attach_reviewed_images
-    from bonus_agent.adaptive_compiler import replay_basis,replay_settlement
+    from bonus_agent.adaptive_compiler import replay_basis,replay_settlement,replay_output_evidence
     child=_branch(out,record);case=cs.load_case(child);state=rv.state_of(case) or {}
     if not state or state.get('period') not in (record['period'],record['period'].replace('-','')) or state.get('profile')!=execution_profile(ADAPTIVE_MODE):
         raise ProgramError(f"{record['period']} 区间需要当前版本重验",owner='scope_mapping',kind='coverage')
@@ -424,19 +426,37 @@ def replay_branch(out,record,*,settlement=False):
     if settlement:
         _,rnd,outputs=cs._checked_round(child)
         overrides=rv.recipient_overrides(rv.load(child),state['period'])
-        p,b,s,_=replay_settlement(cat,deepcopy(state['adaptive_basis_contract']),deepcopy(state['adaptive_roster_contract']),state['period'],overrides=overrides,exact_records=True)
+        p,b,s,obligations=replay_settlement(cat,deepcopy(state['adaptive_basis_contract']),deepcopy(state['adaptive_roster_contract']),state['period'],overrides=overrides,exact_records=True)
         validate_partition_attribution(record,state,b)
-        actual=json.loads((child/outputs['details'][0]).read_text(encoding='utf8'))['settlement']
+        actual_document=json.loads((child/outputs['details'][0]).read_text(encoding='utf8'));actual=actual_document['settlement']
         # Non-person historical contracts did not publish rational records;
         # a distinct person program now does. Compare the exact published
         # representation, without dropping any existing rational proof.
         comparable=s if any('exact_raw' in row for row in actual['rows']) else {**s,'rows':[{k:v for k,v in row.items() if k!='exact_raw'} for row in s['rows']]}
         if fingerprint(comparable)!=fingerprint(actual):raise ProgramError('区间个人结果的精确复算与正式结果不一致',owner='roster',kind='arithmetic')
+        if evidence:=replay_output_evidence(cat,p,b,s,obligations,state):
+            if any(fingerprint(v)!=fingerprint(actual_document.get(k)) for k,v in evidence.items()):raise ProgramError('区间逐条记录及实际结果说明与正式输出不一致',owner='export',kind='arithmetic')
+            s['_segment_output_evidence']=evidence
         return state,p,b,s
     p,b,*_=replay_basis(cat,deepcopy(state['adaptive_basis_contract']),state['period'])
     if fingerprint(b)!=state.get('basis_digest') or (record.get('basis_digest') and record['basis_digest']!=state['basis_digest']) or (record.get('contract_digest') and record['contract_digest']!=basis_contract_digest(state)):
         raise ProgramError('区间完整金额或业务合同指纹不一致',owner='basis_review',kind='arithmetic')
     return state,p,b
+
+
+def _segment_output_pages(settlement):
+    from bonus_agent.adaptive_record_detail import workbook_record_pages,_excel_detail_value,BODY_ROWS
+    for i,ev in enumerate((settlement or {}).get('segment_output_evidence',[]),1):
+        period=ev['period']
+        if details:=ev.get('record_details'):
+            labels={name:v['label'] for v in details['views'] for name in v['sheets']}
+            for j,(name,headers,rows) in enumerate(workbook_record_pages(details),1):
+                if len(headers)>=16384:raise ProgramError('跨期记录明细加上制度期间列后超出实际Excel容量，不能截断字段',owner='export',kind='coverage',details={'failure_code':'record_detail_export'})
+                yield f'区间{i}明细{j}',period,labels[name],['实际制度期间',*headers],[[period,*r] for r in rows]
+        if outcome:=ev.get('outcome_explanations'):
+            rows=[[period,key,_excel_detail_value(r['amount']),r['reason']] for key,r in outcome['rows'].items()]
+            for j,start in enumerate(range(0,max(len(rows),1),BODY_ROWS),1):
+                yield f'区间{i}结果说明'+(f'_{j}' if len(rows)>BODY_ROWS else ''),period,'区间实际主对象金额说明',['实际制度期间','实际主对象键','本规则区间金额','实际原因'],rows[start:start+BODY_ROWS]
 
 
 def write_combined(path,basis,settlement=None):
@@ -445,6 +465,7 @@ def write_combined(path,basis,settlement=None):
     from openpyxl import load_workbook
     from tempfile import NamedTemporaryFile
     import os,math
+    from datetime import date
     path=Path(path)
     with NamedTemporaryFile(dir=path.parent,suffix='.xlsx',delete=False) as temp:target=Path(temp.name)
     try:
@@ -497,10 +518,32 @@ def write_combined(path,basis,settlement=None):
                         values=[r['id'],r['name'],r['attributed'],r['entitled'],r['payable'],r['amount']]
                         values.extend(exact_detail_cell(r['metrics'][mid]) for mid in fields)
                         person_detail_rows.append(values);detail.write_row(len(person_detail_rows),0,[cell(v) for v in values])
+            if (settlement or {}).get('segment_output_evidence'):
+                # A shared historical row may actually be read by more than
+                # one effective rule. Keep its per-interval output evidence;
+                # never fabricate a single cross-period row status.
+                index=sheet('区间明细索引',['实际制度期间','实际明细名称','工作表','物理记录数'])
+                datefmt=book.add_format({'num_format':'yyyy-mm-dd'})
+                for j,(name,period,label,headers,records) in enumerate(_segment_output_pages(settlement),1):
+                    index.write_row(j,0,[period,label,name,len(records)]);view=sheet(name,headers)
+                    for ri,row in enumerate(records,1):
+                        for ci,v in enumerate(row):
+                            if isinstance(v,date):view.write_datetime(ri,ci,v,datefmt)
+                            elif v is not None:view.write(ri,ci,cell(v))
         # Compare every published monetary row, not just file existence.
         wb=load_workbook(target,read_only=True,data_only=True)
         try:
             from bonus_agent.adaptive_export import _money_equal
+            if (settlement or {}).get('segment_output_evidence'):
+                from bonus_agent.adaptive_record_detail import record_cell_equal
+                from itertools import zip_longest
+                expected_index=[]
+                for name,period,label,headers,records in _segment_output_pages(settlement):
+                    expected_index.append((period,label,name,len(records)));source=iter(wb[name].values)
+                    if tuple(next(source,()))!=tuple(headers):raise ProgramError('跨期逐条记录实际字段回读不一致',owner='export',kind='check')
+                    for got,want in zip_longest(source,records):
+                        if got is None or want is None or len(got)!=len(want) or any(not record_cell_equal(a,b) for a,b in zip(got,want)):raise ProgramError('实际制度区间逐条记录或金额原因回读不一致',owner='export',kind='check')
+                if list(wb['区间明细索引'].values)[1:]!=expected_index:raise ProgramError('跨期间完整实际明细索引回读不一致',owner='export',kind='check')
             digits=basis['funding']['summary_digits'];got=list(wb['项目核算底稿'].iter_rows(min_row=2,values_only=True))
             if len(got)!=len(basis['projects']):raise ProgramError('跨期报表项目数量回读不一致',owner='export',kind='check')
             for row,(key,p) in zip(got,basis['projects'].items()):

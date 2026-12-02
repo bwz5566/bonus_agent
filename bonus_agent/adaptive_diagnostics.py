@@ -70,7 +70,23 @@ def describe_adaptive_failure(diagnostic):
     cause='当前步骤产生了不符合验收条件的结果或定义。'
     problem=text or '该步骤尚未取得通过回执。'
     steps=['先核对当前实际原文、字段及计算依赖。','只修改有实际反例的责任合同，再运行全部受影响对象的检查。']
-    if code=='population_period_scope':
+    if code.startswith('record_detail_') or code=='outcome_explanation':
+        category='program';title='材料要求逐条说明记录参与情况或人员最终金额原因，当前报表的真实计算证据没有通过检查。';cause=text
+        if code=='record_detail_missing_query':
+            problem='不能用人员汇总金额反推工单/质检等原始记录是否计入；需要找到实际已经执行的记录筛选和取值公式。'
+            steps=['检查对应实际记录表、有效状态、实际主对象关联和已编译计算指标。若上游确实漏掉实际规则，由相应计算节点补全，并重新核验总额。','如果已有正确计算，只需绑定其实际查询与完整来源，不重算或猜测另一份结果。']
+        elif code=='record_detail_grain':
+            problem='记录唯一键或所属主对象与真实计算范围不一致，可能把两条不同记录合并，或把一条记录的多个实际上下文误当成一个值。'
+            steps=['核对实际物理源坐标、记录唯一编号与当前主对象关联条件；记录含同名或相同金额并不代表同一条。','按真实业务粒度保留每条记录；确有多层关联时保留每个实际上下文的证据，不任选一个值。']
+        elif code=='outcome_explanation':
+            problem='人员实际最终金额已有计算依据，但零金额或受上限约束的说明尚未与实际执行分支一致。'
+            steps=['只读取本次已核算的资格、金额、上限及实际舍入分支，生成实际原因。','不得为了生成说明修改已确认金额或编造排除理由。']
+        else:
+            problem='逐条记录标记、原始贡献或Excel回读与已冻结的实际查询证据不一致，不能发布遗漏或错误记录的工作簿。'
+            steps=['从已核算公式和完整实际物理来源重放逐条标记及值，查明有差异的源行。','只处理真实差异；不把未计入的合法记录删掉，也不把实际零金额当成未计入。']
+        for name,label in [('dataset','实际数据集'),('actual_source','实际来源'),('source','实际物理位置'),('objects','实际主对象'),('actual_record_output_rules','原文记录要求'),('actual_calculation_rules','实际计算规则')]:
+            if d.get(name):facts.append(f'{label}：{_show(d[name],480)}。')
+    elif code=='population_period_scope':
         category='program';title='选择了多个月份，但程序的当前筛选只保留了最后一个月。'
         cause=f"实际核算期间是 {d.get('actual_period','多月')}，当前公式却按 {d.get('last_month','最后一月')} 过滤主明细。"
         problem='即使后面的公式全部正确，前面漏掉的月份也不会参与奖金核算，导致总额少算。'

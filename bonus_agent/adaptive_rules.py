@@ -256,6 +256,23 @@ def mark_contiguous_report_fields(units):
     because the model sees one list line without its preceding heading.
     """
     from bonus_agent.adaptive_report_layout import split_fields
+    from bonus_agent.adaptive_record_detail import _record_span
+    def output_header(cells):
+        labels=[normalized(c) for c in cells if str(c).strip()]
+        return (len(labels)==2 and bool(re.fullmatch(r'(?:输出|报表)(?:层次|模块|章节|内容|类别|项目)',labels[0]))
+                and bool(re.fullmatch(r'(?:必需|必要|必备|必须|输出|所需)(?:字段|列|列名)',labels[1])))
+    for u in units.values():
+        if u.get('authority') or u.get('superseded_entirely'):continue
+        raw=u.get('active_text',u['text']);context={'file':u.get('file'),'where':u.get('where'),'text':raw}
+        if u.get('table') and output_header(u.get('table_header',[])):
+            if u.get('row')==1:u['structural_header']=True
+            else:u['report_field_list']=context
+            continue
+        lines=[x for x in str(raw).splitlines() if x.strip()]
+        if lines and lines[0].strip().startswith('|') and output_header([x.strip() for x in lines[0].strip().strip('|').split('|')]):
+            u['report_field_list']=context;continue
+        if not u.get('table') and _record_span(raw) and re.search(r'(?:逐条|逐笔|逐行)\s*(?:输出|列出|列示)|(?:输出|列出|列示)\s*每(?:条|笔|行)',raw):
+            u['report_field_list']=context
     headings=re.compile(r'^\s*(?:\d+[.、]\s*)?(?:原始列|计算列|备注列|项目列|输出列|项目字段|订单字段|合同字段)(?:\s*[（(][^）)\n]*[）)])?\s*[：:]')
     active={};report_context=set()
     def fields(text):

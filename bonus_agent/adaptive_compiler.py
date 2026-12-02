@@ -3124,6 +3124,8 @@ def replay_basis(catalog,saved,period):
     from bonus_agent.adaptive_primary import direct_witness,direct_scope_check,direct_funding_check
     if direct_grain:=direct_witness(units):
         direct_scope_check(direct_grain,p,basis);direct_funding_check(direct_grain,p,obligations,fragment['formula_bindings'])
+        from bonus_agent.adaptive_record_detail import validate_primary_record_obligations
+        validate_primary_record_obligations(p,obligations)
         basis['primary_grain_proof']=direct_grain
     basis['rule_coverage']=proof;basis['data_bindings']=inputs.diagnostics
     # Roster/output rule decisions are not part of the monetary basis. They
@@ -3219,6 +3221,33 @@ def replay_settlement(catalog,saved,roster,period,*,basis=None,overrides=(),attr
                 'recipient_sources':native.get('recipient_sources')}
     settlement['input_parameter_evidence']={k:v for k,v in p.inputs.parameter_evidence.items() if k not in current['parameter_evidence']}
     return p,current,settlement,obligations
+
+
+def replay_output_evidence(catalog,program,basis,settlement,obligations,state):
+    """Verify report-only evidence against the same fresh frozen calculation.
+
+    Called by formal acceptance and segmented consolidation, not model input.
+    No old report amount or record flag can become the recomputation source.
+    """
+    from bonus_agent.adaptive_record_detail import record_output_rules,ordinary_output_rules,build_record_details
+    from bonus_agent.adaptive_outcome import requested_outcome_fields,build_outcome_explanations
+    from bonus_agent.adaptive_export import validate_layout,verify_explicit_output_fields
+    rules=_clauses_for(obligations,'export');layout=deepcopy(state.get('adaptive_output_contract') or {});record_rules=record_output_rules(rules);result={}
+    if record_rules or layout.get('record_views'):
+        details=build_record_details(program,basis,layout.get('record_views'),record_rules,catalog=catalog)
+        if details['digest']!=(state.get('adaptive_record_detail_proof') or {}).get('digest'):
+            raise ProgramError('逐条记录报表的完整物理源及查询重放与正式回执不一致',owner='export',kind='arithmetic',details={'failure_code':'record_detail_arithmetic'})
+        result['record_details']=details
+    fields=requested_outcome_fields(ordinary_output_rules(rules,record_rules)) if basis.get('primary_grain_proof') else []
+    if fields or state.get('adaptive_outcome_proof'):
+        details=build_outcome_explanations(program,basis,fields)
+        if not details or details['digest']!=(state.get('adaptive_outcome_proof') or {}).get('digest'):
+            raise ProgramError('员工结果说明的真实执行分支重放与正式回执不一致',owner='export',kind='arithmetic',details={'failure_code':'outcome_explanation'})
+        result['outcome_explanations']=details
+    if result:
+        validate_layout(layout,basis,settlement,result.get('record_details'),result.get('outcome_explanations'))
+        verify_explicit_output_fields(layout,basis,settlement,obligations)
+    return result
 
 
 class AdaptiveCompiler:
@@ -4479,23 +4508,80 @@ class AdaptiveCompiler:
             '若有独立人员核算层，基础归属不是应得或最终实发；核对人员全集、汇总、计奖调整、实际抵扣及全过程资金去向。若有native_role_source_proof，重点独立核查物理制度表的类别列/条件分支、实际项目类别路由及同角色姓名与相邻份额字段；制度角色率和个人份额绝不可互换。核对separate_event_rules的实际条件证据；另期释放、赔付或单独决策政策不因存在文字就创造本期份额。若当前材料明确触发则给出实际来源反例。'
             '输出{"status":"PASS","reason":"具体来源和核验点"}或{"status":"REVISE","owner":"roster","reason":"实际错误","counterexample":{"rule_id":"实际提供的条款ID","quote":"实际连续原文","object":"有错的实际项目或人员编号","target":"确有错误的指标/字段","actual":"当前事实","expected":"按原文正确事实"}}或questions。')
 
-    def build_report(self,basis,settlement,obligations):
+    def build_report(self,basis,settlement,obligations,*,program=None):
         from bonus_agent.adaptive_export import default_layout,validate_layout,verify_explicit_output_fields
         from bonus_agent.adaptive_report_layout import report_plan,normalize_aliases,build_report_layout,alias_norm
+        from bonus_agent.adaptive_record_detail import record_output_rules,ordinary_output_rules,record_profiles,build_record_details
+        from bonus_agent.adaptive_outcome import requested_outcome_fields,build_outcome_explanations
         rules=_clauses_for(obligations,'export');saved=self.state['adaptive_basis_contract']
+        self.record_details=None;self.outcome_details=None;self.state.pop('adaptive_record_detail_proof',None);self.state.pop('adaptive_outcome_proof',None);record_specs=[]
         if not rules:
             layout=default_layout();self.state['adaptive_output_contract']=layout;self.state['adaptive_output_coverage']={};return layout
+        record_rules=record_output_rules(rules)
+        if record_rules:
+            if program is None:raise ProgramError('实际逐条记录输出要求缺少当前已核算计算上下文，不能由报表模型另算或伪造',owner='export',kind='coverage',rules=list(record_rules),details={'failure_code':'record_detail_missing_query'})
+            profiles,required,_=record_profiles(program,record_rules);verified={}
+            if required:
+                for ds,rs in required.items():
+                    if not profiles[ds]['queries']:raise ProgramError(f'原文要求逐条输出实际记录集 {ds}，但当前资金/指标合同没有实际读取；不能只补报表，应核对相应计算规则',owner='export',kind='coverage',rules=rs,details={'failure_code':'record_detail_missing_query','dataset':ds,'sources':profiles[ds]['sources']})
+            # The request is limited to source relations involved in actual
+            # record obligations. No prior conversation or reference amounts.
+            candidates={ds:p for ds,p in profiles.items() if ds in required} if required and set().union(*(set(rs) for rs in required.values()))==set(record_rules) else profiles
+            source_ids={rid for p in candidates.values() for q in p['queries'] for rid in q.get('rule_ids',[])}
+            def valid_record_views(v):
+                contract(v,required=('views',),label='逐条记录输出合同',owner='export')
+                if isinstance(v['views'],list):
+                    for item in v['views']:
+                        if isinstance(item,dict) and isinstance(item.get('dataset'),str) and isinstance(item.get('rules'),list) and all(isinstance(x,str) for x in item['rules']):
+                            # The actual same source table may repeat the
+                            # rule in its native row and transcribed block.
+                            # Attach those real source IDs, not guessed flags.
+                            item['rules']=list(dict.fromkeys(item['rules']+required.get(item['dataset'],[])))
+                digest=fingerprint(v)
+                if digest not in verified:
+                    verified.clear();verified[digest]=build_record_details(program,basis,v['views'],record_rules,catalog=self.catalog)
+            reply=self.ask('adaptive/export/record_views','export',{'rules':record_rules,'datasets':candidates,'mandatory_physical_source_rules':required,
+                    'actual_calculation_rules':{rid:obligations[rid] for rid in sorted(source_ids) if rid in obligations},
+                    'instruction':'此节点基于已经核算的实际查询，生成所有物理源记录，包括未计入的记录；金额及标记由程序复算。'},
+                '只绑定逐条记录输出的真实数据集、实际唯一记录字段和已执行计算查询，不编制任何新公式或标记。mandatory_physical_source_rules中的每个实际记录集都必须覆盖。'
+                'queries列出实际上层指标、关联match、where、求值及真实子表达式components。选择与原文有效记录定义一致的anchor.query；mode="selected"表示实际查询使用的每一行计入（即使行金额为0），mode="one_value"只用于真实逐行0/1求和标记。不得选用完全不同范围的诊断查询。'
+                'columns将实际行指标的名称绑定到同一记录集真实query与component ID；value为该实际行的完整查询值，其他component是已有表达式子项，未执行分支程序留空。程序会自动保留原始全部绑定字段、真实所有物理行、所属实际主对象、是否计入、实际排除原因、各同粒度查询实际行贡献和精确复算回执。不从汇总金额反推单条结果。'
+                '输出{"views":[{"id":"唯一英文ID","label":"实际明细名称","dataset":"已绑定数据集ID","record_keys":["真实记录唯一字段"],"anchor":{"query":"实际查询ID","mode":"selected/one_value"},"columns":[{"label":"真实行指标名称","query":"实际查询ID","component":"value或实际子表达式ID"}],"rules":[实际逐条输出规则ID]}]}。',valid_record_views)
+            record_specs=deepcopy(reply['views']);self.record_details=verified.get(fingerprint(reply)) or build_record_details(program,basis,record_specs,record_rules,catalog=self.catalog)
+            self.state['adaptive_record_detail_proof']={'digest':self.record_details['digest'],'contract_digest':self.record_details['contract_digest'],
+                'views':[{'id':v['id'],'dataset':v['dataset'],'label':v['label'],'physical_records':v['checks']['physical_records'],'included':v['checks']['included'],'row_digest':v['checks']['row_digest']} for v in self.record_details['views']]}
+        layout_rules=ordinary_output_rules(rules,record_rules)
+        outcome_fields=requested_outcome_fields(layout_rules) if basis.get('primary_grain_proof') else []
+        if outcome_fields:
+            self.outcome_details=build_outcome_explanations(program,basis,outcome_fields)
+            self.state['adaptive_outcome_proof']={'digest':self.outcome_details['digest'],'fields':outcome_fields,'objects':len(self.outcome_details['rows'])}
         fragment=_empty_fragment()
         fragment['metrics'].update(saved['parts'].get('source_attributes',{}).get('metrics',{}))
         for phase in METRIC_PHASES:_merge_fragment(fragment,saved['parts'][phase],phase)
         personal=settlement.get('person_basis') or {};person_plan=settlement.get('person_plan') or {};pm=person_plan.get('program',{}).get('metrics',{});pk=personal.get('key_fields',[])
         parameter_ids={**fragment['parameters'],**self.state['adaptive_roster_contract'].get('parameters',{})}
         def validate(v):
-            validate_layout(v,basis,settlement)
+            if not isinstance(v,dict) or not isinstance(v.get('columns'),list):raise ProgramError('报表字段定义必须为包含columns列表的对象',owner='export')
+            if record_specs:
+                if v.get('record_views') not in (None,record_specs):raise ProgramError('已核验逐条记录合同不能由汇总报表节点更改',owner='export',kind='coverage')
+                v['record_views']=deepcopy(record_specs)
+            if outcome_fields:
+                for field in outcome_fields:
+                    c=next((c for cols in (v['columns'],v.get('person_columns') if isinstance(v.get('person_columns'),list) else []) for c in cols if isinstance(c,dict) and c.get('label')==field['label']),None)
+                    if c is None:
+                        v['columns'].append({'label':field['label'],'source':{'explanation':'primary_outcome'},'rules':field['rules']})
+                    else:
+                        if not isinstance(c.get('rules',[]),list):raise ProgramError('实际结果说明的规则引用必须是列表',owner='export')
+                        c['source']={'explanation':'primary_outcome'};c['rules']=list(dict.fromkeys(c.get('rules',[])+field['rules']))
+            validate_layout(v,basis,settlement,self.record_details,self.outcome_details)
             verify_explicit_output_fields(v,basis,settlement,obligations)
             coverage(obligations,{'export':v},phases=['export'],formula_bindings=v['formula_bindings'],metrics=fragment['metrics'],
                      parameters=parameter_ids,keys=basis['key_fields'],person_metrics=pm,person_keys=pk)
-        if plan:=report_plan(rules):
+        if not layout_rules:
+            layout=default_layout();validate(layout);self.state['adaptive_output_contract']=layout
+            self.state['adaptive_output_coverage']=coverage(obligations,{'export':layout},phases=['export'],formula_bindings=layout['formula_bindings'],metrics=fragment['metrics'],parameters=parameter_ids,keys=basis['key_fields'],person_metrics=pm,person_keys=pk)
+            return layout
+        if plan:=report_plan(layout_rules,direct_primary=bool(basis.get('primary_grain_proof')),automatic_labels=[f['label'] for f in outcome_fields]):
             requested={alias_norm(x['label']):x['label'] for x in plan['base']};suggestions={}
             # Prior genuine model layout proposals can suggest display aliases.
             # They are not accepted outputs, and no role amount is taken from
@@ -4507,14 +4593,15 @@ class AdaptiveCompiler:
                     if label and isinstance(source,dict) and len(source)==1:
                         kind,ident=next(iter(source.items()))
                         if (kind=='key' and ident in basis['key_fields']) or (kind=='ref' and ident in basis['metric_fields']):suggestions.setdefault(label,source)
-            def scoped_layout(v):return build_report_layout(plan,rules,normalize_aliases(v,plan,basis),basis,settlement)
+            def scoped_layout(v):return build_report_layout(plan,layout_rules,normalize_aliases(v,plan,basis),basis,settlement)
             reply=self.ask('adaptive/export/column_aliases','export',{'requested_columns':plan['base'],'project_keys':basis['key_fields'],
                     'available_metrics':basis['metric_fields'],'actual_funding':basis['funding'],'previous_actual_model_suggestions':suggestions,
                     'display_only_formulas':plan['derived'],'project_identity_columns':plan['identity'],
+                    **({'actual_outcome_columns':outcome_fields} if outcome_fields else {}),
                     'automatic_sections':{'roles':list(self.state['adaptive_roster_contract']['roles']),'real_role_rows':len(settlement['rows']),
                         'named_and_pending_recipients':len(settlement['people']),'per_project_role_total_check':True}},
                 '只把requested_columns中的真实基础展示名称逐项绑定到已计算的项目key或ref；只输出{"aliases":{"真实要求列名":{"key":"实际项目键"}或{"ref":"实际指标ID"}}}。'
-                'display_only_formulas由程序从原文及已核验数据生成，不要求模型创建指标；project_identity_columns直接引用实际项目编号。角色人名、角色金额及实名/待分配汇总、末列资金核对已由实际结算和导出器自动生成，不是缺字段，不要返回它们或虚构人员指标。'
+                'display_only_formulas由程序从原文及已核验数据生成，不要求模型创建指标；project_identity_columns直接引用实际项目编号。actual_outcome_columns的原因来自实际已执行的资金公式分支、约束和舍入，由程序生成，不编造解释或别名。角色人名、角色金额及实名/待分配汇总、末列资金核对已由实际结算和导出器自动生成，不是缺字段，不要返回它们或虚构人员指标。'
                 '核对实际资金去向与原文语义，区别项目毛额、暂扣后余额、实际可分配和真实冻结/欠款金额。不要变更计算或重复输出规则ID、公式、章节、missing_fields。',lambda v:validate(scoped_layout(v)),
                 archive_epoch='report-aliases:'+fingerprint({'plan':plan,'keys':basis['key_fields'],'metrics':basis['metric_fields']}))
             layout=scoped_layout(reply);validate(layout)
@@ -4522,13 +4609,15 @@ class AdaptiveCompiler:
             self.state['adaptive_output_coverage']=coverage(obligations,{'export':layout},phases=['export'],formula_bindings=layout['formula_bindings'],
                 metrics=fragment['metrics'],parameters=parameter_ids,keys=basis['key_fields'],person_metrics=pm,person_keys=pk)
             return layout
-        layout=self.ask('adaptive/export/layout','export',{'rules':rules,'project_keys':basis['key_fields'],'available_metrics':basis['metric_fields'],
+        layout=self.ask('adaptive/export/layout','export',{'rules':layout_rules,'project_keys':basis['key_fields'],'available_metrics':basis['metric_fields'],
                 'funding':basis['funding'],'roles':{k:v['label'] for k,v in self.state['adaptive_roster_contract']['roles'].items()},
-                'person_keys':pk,'person_metrics':personal.get('metric_fields',{}),'person_funding':personal.get('funding')},
+                'person_keys':pk,'person_metrics':personal.get('metric_fields',{}),'person_funding':personal.get('funding'),
+                **({'actual_record_views_already_verified':self.state['adaptive_record_detail_proof']['views']} if record_specs else {}),
+                **({'actual_outcome_columns':outcome_fields} if outcome_fields else {})},
             '仅根据输出要求安排已经计算的表格，不改变规则或金额。全部项目键、所有已编制指标、实际角色明细及实名/待分配汇总都会保留。'
-            '为本次要求的列名称、顺序和分组指定实际来源；不要新造金额列。输出{"columns":[{"label":"报表字段名","source":{"ref":"真实指标ID"}或{"key":"真实项目键"},"rules":[对应输出条款ID]}],"sections":{"project/summary/roles/parameters/trace/coverage/approvals":{"rules":[对应输出条款ID]}},"groups":[{"label":"分组名","layer":"project或person","by":[{"key":"本层实际键"}或{"ref":"本层实际指标ID"}],"metrics":[本层汇总数值指标ID],"rules":[条款ID]}],"rules":[全局输出条款ID],"formula_bindings":{明示输出公式条款ID:{"target":"相同的已计算指标ID","symbols":{...}}}}。分组的键和指标必须来自同一实际计算层，不跨层混用。'
+            '为本次要求的列名称、顺序和分组指定实际来源；不要新造金额列。若已提供actual_record_views_already_verified，逐条实际物理记录明细已由独立节点处理，本节点不将其记录编号、标记或行内计算值误作项目/人员汇总字段。actual_outcome_columns的实际结果原因也由已执行公式生成，不需要再次编制。输出{"columns":[{"label":"报表字段名","source":{"ref":"真实指标ID"}或{"key":"真实项目键"},"rules":[对应输出条款ID]}],"sections":{"project/summary/roles/parameters/trace/coverage/approvals":{"rules":[对应输出条款ID]}},"groups":[{"label":"分组名","layer":"project或person","by":[{"key":"本层实际键"}或{"ref":"本层实际指标ID"}],"metrics":[本层汇总数值指标ID],"rules":[条款ID]}],"rules":[全局输出条款ID],"formula_bindings":{明示输出公式条款ID:{"target":"相同的已计算指标ID","symbols":{...}}}}。分组的键和指标必须来自同一实际计算层，不跨层混用。'
             '按要求增加project_totals:[{"metric":"实际项目金额指标ID","label":"汇总名称","rules":[条款ID]}]。如有独立人员层，可增加person_columns（同columns格式但引用实际person_keys/person_metrics）、person_totals（同project_totals格式但引用实际人员指标）、sections.person。需要汇总各金额列时，涵盖两层实际金额列，不把费率、比例、系数或编号当成金额加总。人员层公式目标用person:指标ID。明确输出要求无法由现有指标满足时，给出具体缺失字段及应返回补充的责任节点。',validate)
-        self.state['adaptive_output_contract']=layout
+        validate(layout);self.state['adaptive_output_contract']=layout
         self.state['adaptive_output_coverage']=coverage(obligations,{'export':layout},phases=['export'],formula_bindings=layout['formula_bindings'],
              metrics=fragment['metrics'],parameters=parameter_ids,keys=basis['key_fields'],person_metrics=pm,person_keys=pk)
         return layout

@@ -284,3 +284,53 @@ def test_formal_effective_rule_intervals_use_actual_whole_history_not_segment_av
     altered=deepcopy(branches[1][1]);scope=altered['adaptive_basis_contract']['parts']['scope_mapping'];scope['population']['where']=op('and',scope['population']['where'],op('gt',fld('revenue'),0))
     with pytest.raises(ProgramError) as exc:combine_basis([branches[0],(branches[1][0],altered,branches[1][2],branches[1][3])])
     assert exc.value.details['failure_code']=='segment_history_source_conflict'
+
+
+def test_cross_period_record_output_preserves_each_actual_rule_context(tmp_path):
+    import json,csv
+    from types import SimpleNamespace
+    from openpyxl import load_workbook
+    from bonus_agent import case as cs,commission_revision as rv
+    from bonus_agent.agent import run_agent
+    from bonus_agent.commission_chain import ADAPTIVE_MODE,SCHEME
+    from bonus_agent.llm import FakeLLM
+    from test_adaptive_commission_workflow import Contracts,_write_sources
+    paths=_write_sources(tmp_path/'materials');policy=paths[-1];record_rule='逐条输出交易明细记录是否计入、计算指标及排除原因。'
+    policy.write_text(policy.read_text('utf8').replace('项目由办事处与合同编号组成','项目由月份、办事处与合同编号组成')+'\n'+record_rule,encoding='utf8')
+    file=next(x for x in paths if x.name=='transactions.csv')
+    with file.open(encoding='utf8',newline='') as s:rows=list(csv.reader(s))
+    with file.open('w',encoding='utf8',newline='') as s:
+        writer=csv.writer(s);writer.writerows([rows[0]+['Record'],*[r+[f'R{i}'] for i,r in enumerate(rows[1:],1)]])
+    ledger=next(x for x in paths if x.name=='different.xlsx');wb=load_workbook(ledger);wb.active['E2']='Record';wb.active['E3']='R3';wb.active['E4']='R4';wb.active['B4']='202702';wb.save(ledger);wb.close()
+    old='奖金总额=净销售额×提成率×回款及时率系数';rule_store=tmp_path/'authorized_versions.json'
+    rule_store.write_text(json.dumps({'versions':[{'id':'fictional-feb','field':'gross-formula','owner':'hold_policy','kind':'adaptive_clause',
+        'label':'虚构2月规则','statement':old+'×0.5','value':old+'×0.5','original_quote':old,'original_unit_text':old,'from':'202702','to':'202702','by':'虚构测试财务'}]},ensure_ascii=False),encoding='utf8')
+    class Details(Contracts):
+        def handle_units(self,data):
+            result=super().handle_units(data)
+            for uid,u in data['units'].items():
+                if u['text']==record_rule:
+                    self.rules['details']=(uid+':1',uid,u['text']);result['units'][uid]={'disposition':'output','reason':'actual record requirement','clauses':[{'quote':u['text'],'meaning':'records','phase':'export','kind':'output'}]}
+            return result
+        def reply(self,msg):
+            p=json.loads(msg[-1]['content']);d=p['input']
+            if p['current_node']=='adaptive/export/record_views':
+                e=next(x for x in d['datasets']['orders']['queries'] if x['metric']=='sales_net')
+                return {'views':[{'id':'records','label':'销售源记录','dataset':'orders','record_keys':['record_id'],'anchor':{'query':e['id'],'mode':'selected'},'columns':[],'rules':[self.rid('details')]}]}
+            return super().reply(msg)
+    c=Details();c.bad_gross=False;c.plan['population']['keys'].insert(0,'month');c.ds['orders']['fields']['record_id']={'kind':'id','nullable':False}
+    for src in c.ds['orders']['sources']:src['columns']['record_id']='E'
+    primary=FakeLLM(c.primary,name='fixture-flash');primary.checker_llm=FakeLLM(c.reviewer,name='fixture-pro');scenario=SimpleNamespace(id='fictional',execution=ADAPTIVE_MODE,files=[],rule_store=rule_store);out=tmp_path/'out'
+    def run():return run_agent(primary,paths,out,scenario=scenario,period='2027-01~2027-02',max_steps=600)
+    a=run();assert a.status=='AWAITING_TOTAL_CONFIRMATION',a.error;state=rv.state_of(cs.load_case(out));assert D(state['basis_view']['pool'])==D('128.78')
+    cs.confirm_totals(out,SCHEME,rv.receipt_token(state),'虚构测试财务');a=run();assert a.status=='OK',a.error
+    result=json.loads((out/'commission_details.json').read_text('utf8'))['settlement'];proof=result['segment_output_evidence']
+    assert len(proof)==2
+    included={ev['period']:{r['fields']['record_id'] for r in ev['record_details']['views'][0]['rows'] if r['included']} for ev in proof}
+    assert list(included.values())==[{'R1','R2','R3'},{'R4'}]
+    assert all(len(ev['record_details']['views'][0]['rows'])==4 for ev in proof)
+    wb=load_workbook(out/'result.xlsx',read_only=True,data_only=True)
+    try:
+        index=list(wb['区间明细索引'].values);assert len(index)==3
+        assert all(len(list(wb[r[2]].values))==5 for r in index[1:])
+    finally:wb.close()

@@ -43,7 +43,7 @@ def _shareable_query_value(expr):
     return True
 
 
-def validate_layout(layout,basis,settlement=None):
+def validate_layout(layout,basis,settlement=None,record_details=None,outcome_details=None):
     if isinstance(layout,dict) and basis.get('primary_grain_proof') and not (settlement or {}).get('person_basis'):
         # The actual primary rows are already people. A requested employee
         # column is an alias on that verified row, not evidence of a missing
@@ -61,7 +61,10 @@ def validate_layout(layout,basis,settlement=None):
         if totals:=layout.pop('person_totals',[]):layout.setdefault('project_totals',[]).extend(totals)
         for group in layout.get('groups',[]):
             if group.get('layer')=='person':group['layer']='project'
-    contract(layout,required=('columns','sections','rules','formula_bindings'),optional=('groups','person_columns','person_totals','project_totals','display_metrics'),label='输出布局',owner='export')
+    contract(layout,required=('columns','sections','rules','formula_bindings'),optional=('groups','person_columns','person_totals','project_totals','display_metrics','record_views'),label='输出布局',owner='export')
+    if layout.get('record_views') or record_details is not None:
+        from bonus_agent.adaptive_record_detail import verify_record_details
+        verify_record_details(record_details,layout.get('record_views',[]))
     keys=set(basis['key_fields']);metrics=set(basis['metric_fields']);labels=set();pb=(settlement or {}).get('person_basis') or {}
     person_keys=set(pb.get('key_fields',[]));person_metrics=set(pb.get('metric_fields',{}))
     displays=layout.get('display_metrics',{})
@@ -79,13 +82,16 @@ def validate_layout(layout,basis,settlement=None):
         k,v=next(iter(src.items()))
         return isinstance(v,str) and (k=='key' and v in ks or k=='ref' and v in ms)
     if not isinstance(layout['columns'],list) or not isinstance(layout['sections'],dict):raise ProgramError('报表字段/章节定义无效',owner='export')
+    if outcome_details is not None or any(isinstance(c,dict) and isinstance(c.get('source'),dict) and 'explanation' in c['source'] for c in layout['columns']):
+        from bonus_agent.adaptive_outcome import verify_outcome_explanations
+        verify_outcome_explanations(outcome_details,basis,layout['columns'])
     for col in layout['columns']:
         normalize_column(col)
         contract(col,required=('label','source','rules'),label='报表列',owner='export')
         src=col['source']
         if not isinstance(src,dict) or len(src)!=1:raise ProgramError('报表列必须指向实际指标或项目键',owner='export')
         k,v=next(iter(src.items()))
-        if not ((k=='key' and v in keys) or (k=='ref' and v in metrics) or (k=='display' and v in displays) or (k=='identity' and v=='project')):raise ProgramError(f'输出列 {col["label"]} 引用了未计算字段 {src}',owner='export')
+        if not ((k=='key' and v in keys) or (k=='ref' and v in metrics) or (k=='display' and v in displays) or (k=='identity' and v=='project') or (k=='explanation' and v=='primary_outcome' and outcome_details is not None)):raise ProgramError(f'输出列 {col["label"]} 引用了未计算字段 {src}',owner='export')
         if col['label'] in labels:raise ProgramError(f'报表列名称重复：{col["label"]}',owner='export')
         labels.add(col['label'])
     for name,section in layout['sections'].items():
@@ -146,8 +152,18 @@ def verify_explicit_output_fields(layout,basis,settlement,obligations):
     norm=lambda s:re.sub(r'\s+','',str(s))
     p_names={norm(s) for s in project};e_names={norm(s) for s in people}
     if basis.get('primary_grain_proof'):e_names.update(p_names)
+    from bonus_agent.adaptive_record_detail import record_output_rules,ordinary_output_rules
+    record_rules=record_output_rules(obligations);regular=ordinary_output_rules(obligations,record_rules);covered_record_rules={rid for v in layout.get('record_views',[]) for rid in v['rules']}
+    if basis.get('primary_grain_proof'):
+        from bonus_agent.adaptive_report_layout import direct_primary_table_fields
+        missing=[v for v in direct_primary_table_fields(regular) if norm(v['label']) not in p_names]
+        if missing:raise ProgramError('实际员工输出表要求的字段尚未全部绑定到真实核算指标：'+str([v['label'] for v in missing]),owner='export',kind='coverage',rules=sorted({v['rule'] for v in missing}),details={'missing_columns':[v['label'] for v in missing],'available':sorted(p_names)})
     for rid,clause in obligations.items():
         if clause['phase']!='export':continue
+        if rid in record_rules:
+            if rid not in covered_record_rules:raise ProgramError('原文要求逐条记录计入状态、指标及原因，不能仅挂在项目汇总或普通查询追溯章节',owner='export',kind='coverage',rules=[rid],details={'failure_code':'record_detail_missing_query','actual_quote':clause['quote']})
+            if rid not in regular:continue  # lower physical grain was checked by its own actual contract
+            clause=regular[rid]  # preserve other actual fields in a mixed output table
         for match in re.finditer(r'(?:输出|列示|列出)([^。；;：:\n]{0,30})[：:]([^。；;\n]+)',clause['quote']):
             desc,raw=match.groups();raw=re.split(r'[,，]\s*(?:并|同时|以及汇总|汇总)',raw,maxsplit=1)[0]
             labels=[x.strip() for x in re.split(r'[、,，]',raw) if x.strip()]
@@ -277,8 +293,8 @@ def _money_equal(a,b,digits):
     except Exception:return False
 
 
-def write_adaptive_workbook(path,basis,settlement,state,*,layout=None):
-    layout=validate_layout(layout or default_layout(),basis,settlement)
+def write_adaptive_workbook(path,basis,settlement,state,*,layout=None,record_details=None,outcome_details=None):
+    layout=validate_layout(layout or default_layout(),basis,settlement,record_details,outcome_details)
     path=Path(path);path.parent.mkdir(parents=True,exist_ok=True)
     with NamedTemporaryFile(dir=path.parent,suffix='.xlsx',delete=False) as temp:target=Path(temp.name)
     projects=basis['projects'];order=list(projects);metrics={}
@@ -320,6 +336,15 @@ def write_adaptive_workbook(path,basis,settlement,state,*,layout=None):
                 elif isinstance(v,(int,float,D)):ws.write_number(r,c,float(v),fmt or prec)
                 elif isinstance(v,date):ws.write_datetime(r,c,v,datefmt)
                 else:ws.write_string(r,c,str(v)[:32760],fmt)
+            if record_details is not None:
+                from bonus_agent.adaptive_record_detail import workbook_record_pages
+                index=book.add_worksheet('记录明细索引');head(index,['实际明细名称','实际数据集','完整物理记录数','实际计入数','源绑定排除数','明细工作表','物理记录指纹'])
+                for ri,v in enumerate(record_details['views'],1):
+                    index.write_row(ri,0,[v['label'],v['dataset'],v['checks']['physical_records'],v['checks']['included'],v['checks']['source_excluded'],','.join(v['sheets']),v['checks']['row_digest']])
+                for name,headers,records in workbook_record_pages(record_details):
+                    sheet=book.add_worksheet(name);head(sheet,headers);sheet.set_column(4,4,58)
+                    for ri,row in enumerate(records,1):
+                        for ci,item in enumerate(row):value(sheet,ri,ci,item)
             def formula(ws,r,c,expr,v,fmt=None):
                 if len(expr)>8190:raise _NotExcel('公式超过Excel长度限制')
                 if isinstance(v,D):cache=float(v)
@@ -422,6 +447,7 @@ def write_adaptive_workbook(path,basis,settlement,state,*,layout=None):
                 refs={name:_ref(work.name,ri,c) for name,c in canonical.items()};qs=render_queries(key,p,refs,basis.get('trace_pool',{}))
                 for ci,(kind,name,_) in enumerate(cols,1):
                     if kind=='identity':formula(work,ri,ci,_ref(work.name,ri,0),key);continue
+                    if kind=='explanation':value(work,ri,ci,outcome_details['rows'][key]['reason']);continue
                     if kind=='display':
                         display=layout['display_metrics'][name];raw=display_value(display['expr'],p)
                         formula(work,ri,ci,excel_expr(display['expr'],refs,p_refs,s_refs,qs,state['period']),raw,prec);continue
@@ -585,12 +611,28 @@ def write_adaptive_workbook(path,basis,settlement,state,*,layout=None):
         # Independent readback of the complete dynamic financial contract.
         cached=load_workbook(target,read_only=True,data_only=True)
         try:
+            if record_details is not None:
+                from bonus_agent.adaptive_record_detail import workbook_record_pages,record_cell_equal
+                from itertools import zip_longest
+                for name,headers,records in workbook_record_pages(record_details):
+                    source=iter(cached[name].values)
+                    if tuple(next(source,()))!=tuple(headers):raise ProgramError(f'Excel {name} 记录明细字段回读不一致',owner='export',kind='check')
+                    for got,want in zip_longest(source,records):
+                        if got is None or want is None or len(got)!=len(want) or any(not record_cell_equal(a,b) for a,b in zip(got,want)):
+                            raise ProgramError(f'Excel {name} 完整物理记录、计入状态或实际值回读不一致',owner='export',kind='check',details={'failure_code':'record_detail_export','source':want[0] if want else None})
+                got=list(cached['记录明细索引'].values)[1:]
+                expected=[(v['label'],v['dataset'],v['checks']['physical_records'],v['checks']['included'],v['checks']['source_excluded'],','.join(v['sheets']),v['checks']['row_digest']) for v in record_details['views']]
+                if got!=expected:raise ProgramError('Excel逐条记录明细索引与实际完整记录回执不一致',owner='export',kind='check')
             w=cached['提成奖核算底稿'];observed=list(w.values)[1:]
             if len(observed)!=len(order):raise ProgramError('Excel项目对象覆盖不一致',owner='export')
             for row,key in zip(observed,order):
                 if row[0]!=key:raise ProgramError('Excel项目唯一键不一致',owner='export')
                 for i,(kind,name,_) in enumerate(cols,1):
-                    expected=key if kind=='identity' else display_value(layout['display_metrics'][name]['expr'],projects[key]) if kind=='display' else projects[key]['key_values'][name] if kind=='key' else projects[key]['metrics'][name]
+                    if kind=='identity':expected=key
+                    elif kind=='explanation':expected=outcome_details['rows'][key]['reason']
+                    elif kind=='display':expected=display_value(layout['display_metrics'][name]['expr'],projects[key])
+                    elif kind=='key':expected=projects[key]['key_values'][name]
+                    else:expected=projects[key]['metrics'][name]
                     valid=_money_equal(row[i],expected,digits) if kind=='ref' and name in money_ids else _equal(row[i],expected)
                     if not valid:raise ProgramError(f'Excel {key}/{name} 回读不一致：{row[i]!r}/{expected!r}',owner='export')
             for (ri,ci),expected in inline_checks.items():

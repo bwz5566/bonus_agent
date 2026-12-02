@@ -54,14 +54,46 @@ def explicit_project_columns(rules):
     return result
 
 
-def report_plan(rules):
+def direct_primary_table_fields(rules):
+    """Literal output-table lists when the verified main grain is a person.
+
+    A native `输出层次 | 必需字段` row is not a calculation formula. Its
+    lower-record rows have their own contract and must not become employee
+    scalar aliases. A named before/after pair is two actual output fields.
+    """
+    from bonus_agent.adaptive_record_detail import _record_span
+    result=[];seen=set()
+    for rid,r in rules.items():
+        if r.get('phase')!='export':continue
+        for line in r['quote'].splitlines():
+            if '|' not in line or _record_span(line):continue
+            cells=[x.strip() for x in line.strip().strip('|').split('|')]
+            if len(cells)!=2 or not re.search(r'结果|过程|计算|核算|发放|合成|汇总|字段',cells[0]):continue
+            labels=split_fields(cells[1])
+            if len(labels)<2 or any(len(x)>62 or re.search(r'必须|不得|应当|按照|需要|如果|[。；;]',x) for x in labels):continue
+            for label in labels:
+                pair=re.fullmatch(r'(.+?)前后(金额|数值|结果)',label)
+                expanded=[pair[1]+'前'+pair[2],pair[1]+'后'+pair[2]] if pair else [label]
+                for actual in expanded:
+                    if norm(actual) in seen:continue
+                    seen.add(norm(actual));result.append({'label':actual,'rule':rid})
+    return result
+
+
+def report_plan(rules,*,direct_primary=False,automatic_labels=()):
     columns=explicit_project_columns(rules)
+    if direct_primary:
+        seen={norm(c['label']) for c in columns}
+        for c in direct_primary_table_fields(rules):
+            if norm(c['label']) not in seen:columns.append(c);seen.add(norm(c['label']))
     if not columns or any(r.get("formula") for r in rules.values()):return None
     # Complex requested group tables remain under the general layout compiler.
     if any(re.search(r"分组汇总|按(?:月份|区域|部门|渠道|客户|产品)汇总",r["quote"]) for r in rules.values()):return None
-    labels={norm(x["label"]):x["label"] for x in columns};derived=[];base=[];identity=[]
+    labels={norm(x["label"]):x["label"] for x in columns};derived=[];base=[];identity=[];automatic=[]
     for col in columns:
         label=col["label"]
+        if norm(label) in {norm(x) for x in automatic_labels}:
+            automatic.append(col);continue
         match=re.fullmatch(r"(.+?)[（(](.+)[）)]",label)
         if match and re.search(r"匹配列|匹配键",match[1]) and re.search(r"编号|主键|标识",match[2]):
             identity.append(col);continue
@@ -72,7 +104,7 @@ def report_plan(rules):
                 continue
         base.append(col)
     if not base:return None
-    return {"columns":columns,"base":base,"derived":derived,"identity":identity}
+    return {"columns":columns,"base":base,"derived":derived,"identity":identity,**({'automatic':automatic} if automatic else {})}
 
 
 def normalize_aliases(candidate,plan,basis):
@@ -109,9 +141,11 @@ def _guard_division(expr):
 def build_report_layout(plan,rules,aliases,basis,settlement):
     result={"columns":[],"sections":{},"rules":sorted(rules),"formula_bindings":{},"groups":[],"display_metrics":{}}
     derived_by_origin={norm(v["formula"]):v for v in plan["derived"]}
-    base={v["label"]:v for v in plan["base"]};identity={v["label"] for v in plan["identity"]}
+    base={v["label"]:v for v in plan["base"]};identity={v["label"] for v in plan["identity"]};automatic={v['label'] for v in plan.get('automatic',[])}
     for col in plan["columns"]:
         label=col["label"];rid=col["rule"]
+        if label in automatic:
+            result['columns'].append({'label':label,'source':{'explanation':'primary_outcome'},'rules':[rid]});continue
         if label in base:
             result["columns"].append({"label":label,"source":aliases[label],"rules":[rid]});continue
         if label in identity:
