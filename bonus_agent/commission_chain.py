@@ -49,7 +49,7 @@ def execution_profile(mode=MODE):
            Path(__file__).with_name('commission_export.py'),Path(__file__).with_name('commission_report_sources.py'),Path(__file__).with_name('commission_revision.py'),Path(__file__).with_name('commission_history.py'),
            Path(__file__).parent/'parsing'/'docs.py',Path(__file__).parent.parent/'bonus_core'/'engine'/'commission.py',Path(__file__).parent.parent/'bonus_core'/'engine'/'intervals.py']
     if mode==ADAPTIVE_MODE:
-        profile_inputs.extend(Path(__file__).with_name(n+'.py') for n in ('adaptive_compiler','adaptive_sources','adaptive_rules','adaptive_scope','adaptive_authority','adaptive_funding','adaptive_role_matrix','adaptive_report_layout','adaptive_export','adaptive_record_detail','adaptive_outcome','adaptive_diagnostics','adaptive_review','adaptive_review_packets','adaptive_recovery','adaptive_questions','adaptive_memory','adaptive_risk','adaptive_images','adaptive_primary','commission_artifacts','commission_segments','source_formula','case_preflight','context','recovery','case','extract_rules','failure'))
+        profile_inputs.extend(Path(__file__).with_name(n+'.py') for n in ('adaptive_compiler','adaptive_sources','adaptive_rules','adaptive_scope','adaptive_authority','adaptive_source_semantics','adaptive_symbols','adaptive_funding','adaptive_role_matrix','adaptive_report_layout','adaptive_export','adaptive_record_detail','adaptive_outcome','adaptive_diagnostics','adaptive_review','adaptive_review_packets','adaptive_recovery','adaptive_questions','adaptive_memory','adaptive_risk','adaptive_images','adaptive_primary','commission_artifacts','commission_segments','source_formula','case_preflight','context','recovery','case','extract_rules','failure'))
         profile_inputs.append(Path(__file__).with_name('llm.py'))
         profile_inputs.append(Path(__file__).parent.parent/'bonus_core'/'engine'/'adaptive.py')
         profile_inputs.append(Path(__file__).parent.parent/'bonus_core'/'data'/'period.py')
@@ -1475,9 +1475,15 @@ def run_chain(llm,paths,out,*,scenario,period=None,answers=None,resume=True,max_
         source_audit={};source_receipt={}
         if adaptive and name.startswith('adaptive/rules/') and isinstance(data.get('units'),dict):
             from bonus_agent.adaptive_rules import independent_source_units,validate_clause_chunk,validate_independent_obligations
+            from bonus_agent.adaptive_compiler import preflight_rule_candidate
             audit_units=independent_source_units(data['units'])
             if audit_units:
-                audit_key=fingerprint({'policy':'source-first-v1','profile':ph,'period':label,'units':audit_units,
+                claimed=data.get('program_verified_source_effects',{});proved={u:e for u,e in claimed.get('units',{}).items() if u in audit_units}
+                literals={u:f for u,f in data.get('program_observed_literal_formulas',{}).items() if u in audit_units}
+                audit_input={'period':label,'units':audit_units}
+                if proved:audit_input['program_verified_source_effects']={'version':claimed.get('version'),'units':proved}
+                if literals:audit_input['program_observed_literal_formulas']=literals
+                audit_key=fingerprint({'policy':'source-first-v2','profile':ph,'period':label,'source_input':audit_input,
                     'reviewer':checker.name,'answers':inputs_payload['answers']})
                 audit_task='adaptive/source_obligation_audit/'+audit_key[:16]
                 state.setdefault('task_inputs',{})[audit_task]=audit_key
@@ -1485,7 +1491,7 @@ def run_chain(llm,paths,out,*,scenario,period=None,answers=None,resume=True,max_
                 audits=state.setdefault('source_obligation_audits',{})
                 prior_audit=audits.get(audit_key,{})
                 if prior_audit.get('digest')==fingerprint(prior_audit.get('proposal')) and isinstance(prior_audit.get('proposal'),dict):
-                    source_audit=copy.deepcopy(prior_audit['proposal']);validate_clause_chunk(audit_units,source_audit)
+                    source_audit=copy.deepcopy(prior_audit['proposal']);preflight_rule_candidate(audit_units,source_audit)
                 else:
                     _,old_failure=prior_local_repair(audit_task,owner,audit_key)
                     audit_feedback=dump(old_failure) if old_failure else ''
@@ -1493,7 +1499,7 @@ def run_chain(llm,paths,out,*,scenario,period=None,answers=None,resume=True,max_
                         # Not supplied with `candidate` or a previous answer.
                         # The independent reviewer derives its own duties from
                         # the actual source quotes before seeing Flash's work.
-                        raw=ask(checker,audit_task,{'period':label,'units':audit_units},
+                        raw=ask(checker,audit_task,audit_input,
                             instructions+'\n【独立原文核验】不看其他模型候选；先独立识别每个真实原文单元必须落实的义务，特别是排除、例外、条件判断、资金与人员去向。只引用连续实际原文，不能把会改变范围或金额的规则归背景。不要预测金额。输出完整units对象。',
                             feedback=audit_feedback,review=True,think=bool(audit_attempt),owner=owner,answer_ids=answer_ids)
                         if unresolved_questions(raw):
@@ -1504,14 +1510,16 @@ def run_chain(llm,paths,out,*,scenario,period=None,answers=None,resume=True,max_
                                 if audit_attempt:raise
                                 continue
                         raw.pop('questions',None)
-                        try:validate_clause_chunk(audit_units,raw)
+                        try:
+                            source_proof=preflight_rule_candidate(audit_units,raw)
                         except ProgramError as exc:
                             audit_feedback=dump(exc.diagnostic())
                             event(audit_task,False,{'diagnostic':exc.diagnostic(),'attempt':audit_attempt+1})
                             if audit_attempt:
                                 exc.details={**exc.details,'task':audit_task,'local_attempts_exhausted':True};raise
                             continue
-                        source_audit=raw;audits[audit_key]={'proposal':jsonable(raw),'digest':fingerprint(raw),'reviewer':checker.name}
+                        source_audit=raw;audits[audit_key]={'proposal':jsonable(raw),'digest':fingerprint(raw),'reviewer':checker.name,
+                            'actual_source_effect_digest':source_proof.get('digest') if isinstance(source_proof,dict) else None}
                         repairs.resolve_local(state,audit_task,audit_key,receipt={'status':'PASS','output':fingerprint(raw)},round_number=rnd['n'])
                         event(audit_task,True,{'units':list(audit_units),'digest':fingerprint(raw),'reviewer':checker.name,'action':'在不看编制候选的情况下核验真实来源义务，后续检查无遗漏'})
                         break
@@ -1546,7 +1554,7 @@ def run_chain(llm,paths,out,*,scenario,period=None,answers=None,resume=True,max_
         from bonus_agent.adaptive_review_packets import MAPPING_NODES,revalidated_authority_receipt
         is_mapping=adaptive and name in MAPPING_NODES
         draft=None; feedback=scoped_node_feedback(state,name,owner,data,adaptive=adaptive);last_program_error=None
-        seen_invalid=set();seen_review_failures=set()
+        seen_invalid=set();seen_review_failures=set();seen_typed_symbols=set()
         prior=state['receipts'].get(name,{})
         if prior.get('status')=='PASS' and (prior.get('inputs')==inputs or not scoped and prior.get('semantic_inputs',prior.get('inputs'))==semantic_inputs) and name in state['specs'] and prior.get('output')==fingerprint(state['specs'][name]):
             try:
@@ -1745,13 +1753,42 @@ def run_chain(llm,paths,out,*,scenario,period=None,answers=None,resume=True,max_
                         exc.details={**exc.details,'early_ownership_review':True,'task':name};raise
                     validation_error=last_program_error=exc;invalid=dump(exc.diagnostic())
                 except (ChainError,KeyError,TypeError,ValueError,IndexError) as exc:invalid=str(exc)
-                if adaptive and invalid:
+                typed_invalid=bool(adaptive and invalid and validation_error is not None and validation_error.details.get('failure_code')=='typed_symbol_scope')
+                if adaptive and invalid and not typed_invalid:
                     signature=fingerprint({'candidate':draft,'counterexample':invalid})
                     if signature in seen_invalid:
                         repeated=last_program_error or ProgramError(f'{name} 相同候选和具体反例重复，无新的可执行修正',owner=owner,kind='contract',details={'counterexample':invalid})
                         repeated.details={**repeated.details,'task':name,'local_attempts_exhausted':True,'no_progress_signature':signature}
                         raise repeated
                     seen_invalid.add(signature)
+                if typed_invalid:
+                    # This is a deterministic compiler error, not an
+                    # independent financial judgment. A reviewer cannot turn
+                    # a non-key into an actual key. Repair the actual scope
+                    # first; ask Pro only for an executable candidate.
+                    d=validation_error.details
+                    typed=fingerprint({'owner':owner,'rules':sorted(validation_error.rules),
+                        'symbol':d.get('actual_symbol'),'keys':d.get('actual_primary_keys'),'evidence':d.get('raw_field_evidence')})
+                    feedback=invalid;state.setdefault('feedback',{})[name]=feedback
+                    event(name+'/typed_symbol_preflight',False,{'diagnostic':validation_error.diagnostic(),
+                        'action':'先由编制者按真实字段范围修复；不发送已知不可执行的候选给独立复核','attempt':attempt+1})
+                    if attempt>=2:
+                        validation_error.details={**d,'task':name,'local_attempts_exhausted':True,'no_progress_signature':typed}
+                        raise validation_error
+                    if typed in seen_typed_symbols:
+                        # A second identical semantic error is not another
+                        # full review of an invalid candidate. Ask the
+                        # independent model once for a *small technical
+                        # diagnosis*, then give Flash its last local repair.
+                        from bonus_agent.adaptive_symbols import typed_repair_context
+                        diagnosis=ask(checker,name+'/typed_repair_diagnosis',typed_repair_context(draft,validation_error.diagnostic(),data),
+                            '仅定位实际公式的字段作用范围错误，并说明怎样按实际原文与真实表编制正确查询。不要审核或复制整个指标组、改变业务口径、补造参数、判断期望金额或提出无关财务问题。输出JSON对象{"identified":"实际错误原因","repair_instructions":"基于已有字段和作用域的具体修复建议，最多300字"}。此处建议不直接执行，正式候选仍需程序和独立审核。',
+                            think=True,owner=owner,answer_ids=answer_ids)
+                        if isinstance(diagnosis,dict) and isinstance(diagnosis.get('identified'),str) and isinstance(diagnosis.get('repair_instructions'),str):
+                            feedback=dump({**validation_error.diagnostic(),'technical_guidance':{k:diagnosis[k][:1600] for k in ('identified','repair_instructions')}})
+                            event(name+'/typed_repair_diagnosis',True,{'actual_counterexample':validation_error.diagnostic(),'action':'独立技术诊断只交回编制者，未作为业务授权或正式复核通过'})
+                    seen_typed_symbols.add(typed);draft=None;rejected_previous_review=None
+                    continue
                 if adaptive and not invalid:reviewed_original=copy.deepcopy(draft)
                 if structure_only and not unresolved_questions(draft):
                     if invalid:
@@ -1850,6 +1887,17 @@ def run_chain(llm,paths,out,*,scenario,period=None,answers=None,resume=True,max_
                     if attempt<2:continue
                     actual_error.details['local_attempts_exhausted']=True
                     raise actual_error from exc
+                if adaptive and actual_error is not None:
+                    # Connection/deadline and budget stops are separate
+                    # from the already observed candidate failure. Preserve
+                    # both; don't translate an unknown remote outcome into
+                    # a retryable local error or lose the real counterexample.
+                    exc.prior_program_diagnostic=actual_error.diagnostic()
+                    exc.prior_program_task=name
+                    state.setdefault('feedback',{})[name]=dump(actual_error.diagnostic())
+                    event(name+'/interrupted_repair',False,{'diagnostic':actual_error.diagnostic(),
+                        'interruption':str(exc),'budget':budget.snapshot(),
+                        'action':'记录已确认的本地反例及请求中断；停在实际责任节点，未知用量仍保留，不自动重发'})
                 raise
             except rv.RevisionError:raise
             except HistoryMaterialMissing:raise
@@ -2144,10 +2192,7 @@ def run_chain(llm,paths,out,*,scenario,period=None,answers=None,resume=True,max_
         from bonus_agent.adaptive_risk import repair_risk_candidates
         if risks:=repair_risk_candidates(state,metric=exc.metric,rules=exc.rules):exc.details['risk_candidates']=risks
         diagnostic=exc.diagnostic()
-        candidates={k:v for k,v in state['specs'].items() if state.get('task_owners',{}).get(k,k)==owner}
-        tasks=exc.details.get('repair_tasks') or [k for k in candidates if k.startswith('adaptive/') and isinstance(candidates[k],dict) and (exc.metric in (candidates[k].get('metrics',{}) or {}) or exc.metric in (candidates[k].get('parameters',{}) or {}) or exc.metric in (candidates[k].get('schedules',{}) or {}))]
-        if not tasks:tasks=[k for k in candidates if state.get('task_owners',{}).get(k,k)==owner]
-        if not tasks:tasks=[owner]
+        tasks=repairs.select_runtime_repair_tasks(state,diagnostic)
         progress=fingerprint({k:state['specs'].get(k) for k in tasks})
         ticket=repairs.record_contract_failure(state,diagnostic,task=owner,inputs=state.get('task_inputs',{}).get(owner),epoch=source_binding_epoch(state),profile=ph,
             round_number=rnd['n'],kind='runtime_contract',contract=progress,tasks=tasks)
@@ -2368,6 +2413,27 @@ def run_chain(llm,paths,out,*,scenario,period=None,answers=None,resume=True,max_
         error=str(exc)
         if adaptive:
             details=budget.snapshot() if isinstance(exc,(LLMError,RunBudgetError)) else {}
+            prior=getattr(exc,'prior_program_diagnostic',None)
+            if prior:
+                details={**details,'prior_program_diagnostic':prior,'prior_program_task':getattr(exc,'prior_program_task',active_node)}
+            if not isinstance(exc,RunBudgetError) and isinstance(exc,LLMError) and (request_failure:=details.get('request_failure')) and request_failure.get('transport_invoked') and not request_failure.get('response_received'):
+                model=request_failure.get('model','模型');cause=request_failure.get('type','请求中断')
+                execution_stop_context={'guidance_version':1,'category':'provider','failure_code':'provider_outcome_unknown',
+                    'title':'模型接口没有返回完整结果；本次未确认的费用和原有核算进度已保留。','item':getattr(exc,'prior_program_task',active_node),
+                    'identified':f"{model} 请求中断（{cause}）：{request_failure.get('message','')}。已调用接口，但服务端是否完成及实际用量未知。预留 {details.get('unconfirmed_reserved_tokens',0)} tokens，不等于已确认费用。",
+                    'cause':'本次是服务响应/请求墙时故障，不等于材料有误，也不证明之前提交的候选已修好。',
+                    'missing':('中断前程序还实际发现：'+str(prior.get('identified',''))+'。仍需修复该确切写法并独立复核。') if prior else '当前节点仍需要有效响应及独立复核。',
+                    'impact':'已通过节点和真实财务决定保留；尚未核验的金额不能发布。',
+                    'advice':'从原检查点继续尚未完成的实际任务。未知请求计入预留，不能无条件自动重发；不需要因接口异常重新上传材料。'}
+                if prior:execution_stop_context['prior_program_diagnostic']=prior
+            if isinstance(exc,RunBudgetError) and getattr(exc,'request_not_sent',False) and ('时间' in error or '剩余' in error and '秒' in error):
+                execution_stop_context={'guidance_version':1,'category':'budget','failure_code':'request_time_preflight',
+                    'title':'本轮可用时间不足以安全发出下一次请求，已保存进度。','item':getattr(exc,'prior_program_task',active_node),
+                    'identified':error,'cause':'发送前的时间保护生效，本次请求未发出；不是模型答错或材料问题。',
+                    'missing':('下一轮仍需处理已确认的程序反例：'+str(prior.get('identified',''))) if prior else '下一节点尚未获得完整响应。',
+                    'impact':'之前通过的合同保留；本次未发送的请求不产生新的模型用量。',
+                    'advice':'在授权的可用时间和累计额度内从现有检查点继续，无需重新计算已通过的部分。'}
+                if prior:execution_stop_context['prior_program_diagnostic']=prior
             if isinstance(exc,LLMError) and not isinstance(exc,RunBudgetError) and (protocol:=getattr(exc,'protocol_details',None)):
                 details={**details,'actual_output_protocol':protocol}
                 execution_stop_context={'guidance_version':1,'category':'program','failure_code':'model_output_protocol','title':'模型回复没有完整返回；已保留本次实际候选和通过的核验，不是已证实的材料缺失。',

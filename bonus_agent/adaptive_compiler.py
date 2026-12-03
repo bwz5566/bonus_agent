@@ -94,18 +94,24 @@ def reviewed_rule_batches(units,compile_chunk,event):
 
 
 def reviewed_inventory(catalog,index,request,event,period,instructions):
-    """Split a source inventory only when local request admission rejects it.
+    """Split a source inventory on proven context/response protocol failure.
 
     All sheets are still classified exactly once and the combined manifest is
-    validated against the original catalog. Later nodes inspect every unit.
+    validated against the original catalog. Transport uncertainty, budget
+    stops and unresolved business questions never authorize another request.
     """
+    from bonus_agent.llm import LLMError,RunBudgetError
+    def splittable(exc):
+        if isinstance(exc,RunBudgetError):return False
+        if isinstance(exc,LLMError):return bool(getattr(exc,'protocol_details',None)) or bool(re.search(r'finish_reason=length|JSON.*(?:不完整|解析|截断)|没有 JSON 对象',str(exc),re.I))
+        return not exc.details.get('blocked_without_request') and (exc.details.get('failure_code')=='context_budget' or bool(exc.details.get('review_protocol') and exc.details.get('local_attempts_exhausted')))
     def ask(name,sheets,documents,images):
         return request(name,'scope_mapping',{'period':period,'sheets':sheets,'documents':documents},instructions,
             lambda v:validate_source_inventory(catalog,v,sheet_ids=[s['id'] for s in sheets],include_images=images))
     try:
         result=ask('adaptive/source_inventory',index['sheets'],index['documents'],True)
-    except ProgramError as exc:
-        if exc.details.get('failure_code')!='context_budget':raise
+    except (ProgramError,LLMError) as exc:
+        if not splittable(exc):raise
         result={'sheets':{},'unreadable':{}}
         # A manifest packet does not need all document preview text. The
         # original document units remain in Catalog for the next node.
@@ -117,8 +123,8 @@ def reviewed_inventory(catalog,index,request,event,period,instructions):
                   for name,d in index['documents'].items() if images or name in {s['file'] for s in group}}
             name='adaptive/source_inventory/'+fingerprint(([s['id'] for s in group],images))[:16]
             try:part=ask(name,group,docs,images)
-            except ProgramError as failure:
-                if failure.details.get('failure_code')!='context_budget' or len(group)<2:raise
+            except (ProgramError,LLMError) as failure:
+                if not splittable(failure) or len(group)<2:raise
                 mid=len(group)//2
                 pending[:0]=[(group[:mid],images),(group[mid:],False)]
                 event('adaptive/source_inventory_split',True,{'actual_sheets':[s['id'] for s in group],
@@ -2085,20 +2091,64 @@ def native_reference_axis_titles(catalog,units,obligations,*,tables=None):
         source=units.get(r.get('unit'),{});quote=r['quote']
         if source.get('authority') or source.get('table') or r.get('formula') or r.get('kind')=='output':continue
         if normalized(quote)!=normalized(source.get('active_text',source.get('text',''))):continue
-        page=re.fullmatch(r'第(\d+)页',source.get('where',''))
-        if not page:continue
-        title=_source_term(quote)
-        hit=re.fullmatch(r'(?P<subject>[\u4e00-\u9fff]{2,36})金额(?:vs|/)(?P<group>[\u4e00-\u9fff]{1,20})月(?:平均|均)(?:出货|发货|销售)?金额',title,re.I)
-        if not hit:continue
-        group=re.sub(r'^(?:该|本|同一|对应)','',hit['group'])
-        candidates=[definition for definition,(subject,dimension) in definitions.items()
-                    if subject.endswith(hit['subject']) and group and dimension.startswith(group)]
-        physical=[tid for tid,t in tables.items() if t['percent_axis'] and len(t['forms'])==1 and
-                  catalog.tables[tid].file==source.get('file') and catalog.tables[tid].page==int(page[1]) and
-                  title in {_source_term(part) for part in t['title'].split('|')}]
-        if len(candidates)==len(physical)==1:
-            found[rid]={'definition':candidates[0],'table':physical[0],'quote':quote}
+        if proof:=_native_reference_title_binding(catalog,source,quote,definitions,tables):found[rid]=proof
     return found
+
+
+def _native_reference_title_binding(catalog,source,quote,definitions,tables):
+    page=re.fullmatch(r'第(\d+)页',source.get('where',''))
+    if not page:return None
+    title=_source_term(quote)
+    hit=re.fullmatch(r'(?P<subject>[\u4e00-\u9fff]{2,36})金额(?:vs|/)(?P<group>[\u4e00-\u9fff]{1,20})月(?:平均|均)(?:出货|发货|销售)?金额',title,re.I)
+    if not hit:return None
+    group=re.sub(r'^(?:该|本|同一|对应)','',hit['group'])
+    candidates=[definition for definition,(subject,dimension) in definitions.items()
+                if subject.endswith(hit['subject']) and group and dimension.startswith(group)]
+    physical=[tid for tid,t in tables.items() if t['percent_axis'] and len(t['forms'])==1 and
+              catalog.tables[tid].file==source.get('file') and catalog.tables[tid].page==int(page[1]) and
+              title in {_source_term(part) for part in t['title'].split('|')}]
+    if len(candidates)==len(physical)==1:return {'definition':candidates[0],'table':physical[0],'quote':quote}
+    return None
+
+
+def annotate_native_reference_axis_contracts(catalog,units):
+    """Derive a complete comparison-caption contract from original sources.
+
+    A model can split a native percentage-axis title into its numerator and
+    denominator. That must not create two impossible raw-field obligations.
+    Require its physical same-page table plus a unique complete actual ratio
+    definition elsewhere in the current original materials, not an LLM label.
+    """
+    tables=native_interval_layouts(catalog);definitions={}
+    for uid,u in units.items():
+        u.pop('native_reference_axis_contract',None)
+        if any(u.get(k) for k in ('superseded_entirely','structural_header','administrative_preamble')):continue
+        if m:=_reference_amount_definition(u.get('active_text',u['text'])):
+            definitions[uid]=(_source_term(m[2]).removesuffix('金额'),_source_term(m[1]))
+    for uid,u in units.items():
+        if any(u.get(k) for k in ('authority','table','superseded_entirely','structural_header','administrative_preamble')):continue
+        quote=u.get('active_text',u['text'])
+        if proof:=_native_reference_title_binding(catalog,u,quote,definitions,tables):
+            actual=units[proof['definition']]
+            u['native_reference_axis_contract']={**proof,'definition_source':{'file':actual['file'],'where':actual['where'],
+                'quote':actual.get('active_text',actual['text']),'digest':fingerprint(actual.get('active_text',actual['text']))}}
+    # Actual native rows are also independent of model enum choices. An
+    # unlabeled percentage-axis coefficient table can derive its role from
+    # the complete physical caption/ratio proof above (not a guessed label).
+    from bonus_agent.adaptive_rules import _native_parameter_row,_native_parameter_owner
+    ratio_tables={u['native_reference_axis_contract']['table'] for u in units.values() if u.get('native_reference_axis_contract')}
+    for uid,u in units.items():
+        u.pop('native_interval_row_contract',None)
+        tid=u.get('table');t=tables.get(tid)
+        if not t or any(u.get(k) for k in ('authority','superseded_entirely','structural_header','administrative_preamble')) or not _native_parameter_row(u):continue
+        row=u.get('row');forms=[f['layout'] for f in t['forms'] if row in f['layout'].get('rows',[]) or row==f['layout'].get('rate_row')]
+        if not forms:continue
+        owner=_native_parameter_owner(u)
+        if tid in ratio_tables:
+            if owner not in (None,'coefficient_policy'):continue
+            owner='coefficient_policy'
+        if owner not in ('project_policy','coefficient_policy'):continue
+        u['native_interval_row_contract']={'phase':owner,'table':tid,'physical_row':row,'layouts':forms,'source_digest':fingerprint(u['text'])}
 
 
 def _reference_snapshot_subjects(quote,known,*,period=None,require_period=False):
@@ -2215,6 +2265,20 @@ def apply_actual_source_rule_links(catalog,scope,target_datasets,obligations):
                 if cite(data,rid):changes.append({'dataset':name,'rule':rid,'actual_full_raw_ranges':[[src['sheet'],src['header_row']+1,len(catalog.sheet(src).rows)] for src in data['sources']]})
     for rid,r in obligations.items():
         if r['phase'] not in ('scope_mapping','reference_mapping'):continue
+        if r.get('source_effect')=='primary_grouping' and main_id in target_datasets:
+            from bonus_agent.adaptive_source_semantics import grouping_fields
+            declared=grouping_fields(r['quote']);actual_keys=list(scope['population']['keys'])
+            matches={}
+            for label in declared:
+                fields=[f for f,headings in names_.items() if label in headings]
+                if not fields and label in ('月份','年月','月度'):
+                    fields=[f for f,headings in names_.items() if main['fields'][f]['kind']=='month'
+                            and headings&{'日期','年月','月份','月度'}]
+                matches[label]=fields
+            if not declared or any(len(v)!=1 for v in matches.values()) or {v[0] for v in matches.values()}!=set(actual_keys):
+                raise ProgramError('原文明示的分组字段与当前实际主键绑定不一致；尚未证明同一项目的行会正确合并',owner='scope_mapping',kind='binding',rules=[rid],dataset=main_id,
+                    details={'failure_code':'primary_grouping_fields','actual_source':r['quote'],'declared_fields':declared,'physical_matches':matches,'actual_primary_keys':actual_keys})
+            if cite(scope['population'],rid):changes.append({'rule':rid,'actual_primary_grouping':{k:v[0] for k,v in matches.items()},'actual_keys':actual_keys})
         authority=explicit_primary_reference_authority(r['quote'])
         if authority and main_id in target_datasets:
             actual_context=_dataset_source_context(catalog,main)
@@ -3968,6 +4032,16 @@ def _restore_obligations(catalog,saved,period=None):
     if period is not None:
         from bonus_agent.adaptive_questions import attach_confirmed_marker_notes
         attach_confirmed_marker_notes(catalog,units,period)
+    if saved.get('source_semantic_version'):
+        from bonus_agent.adaptive_source_semantics import SOURCE_SEMANTIC_VERSION
+        witness={}
+        if saved['source_semantic_version']!=SOURCE_SEMANTIC_VERSION:
+            raise ProgramError('原文语义合同版本已更新，须按实际原件重新验证该合同',owner='scope_mapping',kind='coverage')
+        canonical,obligations,decisions=canonicalize_reviewed_rule_proposals(catalog,units,saved['clause_proposals'],semantic_witness=witness)
+        if witness['digest']!=saved.get('source_semantic_digest') or fingerprint(canonical)!=fingerprint(saved['clause_proposals']):
+            raise ProgramError('已保存实际原文义务与当前可证明语义不一致，不能沿用旧计算合同',owner='scope_mapping',kind='coverage',
+                details={'failure_code':'source_semantic_coverage','saved_source_semantics':saved.get('source_semantic_digest'),'actual_source_semantics':witness['digest']})
+        return units,obligations,decisions
     obligations,decisions=validate_clause_chunk(units,{'units':saved['clause_proposals']})
     normalize_calculation_phases(catalog,units,obligations)
     normalize_direct_primary_phases(units,obligations)
@@ -3981,15 +4055,36 @@ def normalize_direct_primary_phases(units,obligations):
         r.update(phase=phase,level=level,operation=operation)
 
 
-def canonicalize_reviewed_rule_proposals(catalog,units,proposals):
-    """Derive the same executable phase mapping from actual reviewed clauses."""
-    obligations,decisions=validate_clause_chunk(units,{'units':proposals})
+def source_semantic_recognizers():
+    return {'group_budget':_group_budget_definition,'reference_ratio':_reference_amount_definition,
+            'history_average':_standalone_year_to_object_average,'history_constraint':_history_window_prohibition,
+            'literal_category':_literal_category_clause,'elapsed_category':_elapsed_category_clause}
+
+
+def preflight_rule_candidate(units,proposal):
+    from bonus_agent.adaptive_source_semantics import preflight_source_candidate
+    return preflight_source_candidate(units,proposal,source_semantic_recognizers())
+
+
+def canonicalize_reviewed_rule_proposals(catalog,units,proposals,*,semantic_witness=None):
+    """Derive actual source effects independently of model split/merge forms."""
+    from bonus_agent.adaptive_source_semantics import canonicalize_source_units,apply_source_effects
+    annotate_native_reference_axis_contracts(catalog,units)
+    reviewed=deepcopy(proposals)
+    # First corroborate actual model evidence, then normalise in a separate
+    # executable contract. The original independently reviewed extraction
+    # stays unchanged for source/answer reuse and audit.
+    validate_clause_chunk(units,{'units':reviewed})
+    recognizers=source_semantic_recognizers()
+    canonical,witness=canonicalize_source_units(units,reviewed,recognizers)
+    obligations,decisions=validate_clause_chunk(units,{'units':canonical})
     normalize_calculation_phases(catalog,units,obligations)
     normalize_direct_primary_phases(units,obligations)
-    canonical=deepcopy(proposals)
+    apply_source_effects(obligations,witness)
     for rid,rule in obligations.items():
         uid=rule['unit'];index=int(rid.rsplit(':',1)[1])-1
         canonical[uid]['clauses'][index].update(phase=rule['phase'],level=rule['level'],operation=rule['operation'])
+    if semantic_witness is not None:semantic_witness.clear();semantic_witness.update(deepcopy(witness))
     return canonical,obligations,decisions
 
 
@@ -4430,8 +4525,11 @@ class AdaptiveCompiler:
             missing=exc.details.get('ownership_candidates')
         if not isinstance(missing,list) or not missing:return {}
         units,proposals,obligations,answer_key=context
+        source_effects=self.state.get('adaptive_source_semantics',{}).get('units',{})
+        fixed={(uid,normalized(e['quote'])) for uid,unit in source_effects.items() for e in unit.get('effects',[])}
         targets={rid:obligations[rid] for rid in missing if rid in obligations and obligations[rid]['phase']==exc.owner
-                 and not units[obligations[rid]['unit']].get('authority')}
+                 and not units[obligations[rid]['unit']].get('authority')
+                 and (obligations[rid]['unit'],normalized(obligations[rid]['quote'])) not in fixed}
         if not targets:return {}
         history=self.state.setdefault('adaptive_rule_route_attempts',[])
         signature=fingerprint({'phase':exc.owner,'rules':targets,'sources':{r:fingerprint(units[x['unit']]) for r,x in targets.items()},'answers':answer_key})
@@ -4616,6 +4714,7 @@ class AdaptiveCompiler:
             compatible_source_answer_proof,SOURCE_ANSWER_SCOPE_VERSION)
         if confirmed:=attach_confirmed_marker_notes(cat,units,period):
             self.event('adaptive/rules/confirmed_source_decisions',True,{'actual_confirmations':confirmed,'reason':'当期原件已提供与待确认说明对应的真实财务口径；保留原文，提供明确权威证据，不生成或猜测财务答复'})
+        annotate_native_reference_axis_contracts(cat,units)
         from bonus_agent.adaptive_primary import direct_witness
         direct_grain=direct_witness(units)
         if direct_grain:self.state['adaptive_primary_grain']=direct_grain
@@ -4685,6 +4784,15 @@ class AdaptiveCompiler:
             task='adaptive/rules/'+fingerprint(chunk)[:16]
             visible={uid:{**unit,**({'source_lines':source_lines(unit)} if len(source_lines(unit))>1 else {})} for uid,unit in chunk.items()}
             ids=set().union(*(unit_answer_ids[uid] for uid in chunk));options={'answer_ids':ids};data={'period':period,'units':visible}
+            from bonus_agent.adaptive_source_semantics import actual_source_effect_witness,SOURCE_SEMANTIC_VERSION
+            if source_effects:=actual_source_effect_witness(chunk,source_semantic_recognizers()):
+                data['program_verified_source_effects']={'version':SOURCE_SEMANTIC_VERSION,'units':source_effects}
+            # Even where a formula's ultimate responsibility needs semantic
+            # review, its actual complete arithmetic text is not a guess.
+            from bonus_agent.adaptive_rules import explicit_formulas
+            actual_literals={uid:f for uid,unit in chunk.items() if not any(unit.get(k) for k in ('structural_header','administrative_preamble','superseded_entirely'))
+                and (f:=explicit_formulas(unit.get('active_text',unit['text'])))}
+            if actual_literals:data['program_observed_literal_formulas']=actual_literals
             if self.memory is not None:
                 remembered,proof=self.memory.source_candidates(chunk,self.state.get('files',{}))
                 if remembered and set(remembered)==set(chunk):
@@ -4692,14 +4800,14 @@ class AdaptiveCompiler:
                 elif remembered:
                     data['current_source_memory_hints']={'units':remembered,'note':'仅为同一实际原件的历史候选规则；必须依据本期资料及独立复核重验，不是授权口径或金额'}
             reply=self.ask(task,'scope_mapping',data,
-                '只覆盖当前一小组原文，不构造公式合同或节点名称。逐个真实unit ID返回 {"disposition":"operative/context/output","reason":"实际理由","clauses":[{"quote":"unit.text 或 active_text 内真实连续原文，不许引用title上下文","meaning":"一个可验证业务义务","level":"source/primary/person/report","operation":"population/binding/calculation/adjustment/funding/assignment/validation/parameter/report","kind":"policy/formula/table/validation/output"}]}。\n'
+                '只覆盖当前一小组原文，不构造公式合同或节点名称。program_verified_source_effects是程序按本组真实连续原文证明的义务，必须保留；不要重复猜测这些阶段。program_observed_literal_formulas是实际原文中的完整字面算式，仍须核对全部条件及责任，不可漏摘或以另一条近似算式代替。其余实际原文仍需独立完整分析。逐个真实unit ID返回 {"disposition":"operative/context/output","reason":"实际理由","clauses":[{"quote":"unit.text 或 active_text 内真实连续原文，不许引用title上下文","meaning":"一个可验证业务义务","level":"source/primary/person/report","operation":"population/binding/calculation/adjustment/funding/assignment/validation/parameter/report","kind":"policy/formula/table/validation/output"}]}。\n'
                 '枚举严格分开：level只有source、primary、person、report；kind只有policy、formula、table、validation、output；parameter只属于operation。表格比例行通常是kind=table；实际适用到的主对象或人员决定level，而不是因为来源是参数表就归source。繁简混排的多行文字可用source_line（从1计的实际行号或连续行号列表）代替quote，程序直接取原件；不要改写引文。\n'
                 '若单元已包含真实财务authority.owner，它仅表示财务正式指定的责任节点；程序会按该节点确定phase和level，你只需提取实际原文义务及其操作，不需要另行更改内部路由。原生制度表的table_header及title是实际上下文；区间表头仅表示结构，制度费率、角色份额、考核系数必须进入各自真实计算，而非原始业务表绑定。提成/奖金总额、可分配及暂扣资金公式在前置指标完成后归资金层；人员汇总另属人员层。\n'
                 '层级：source只表示原始表、关联键、主集合及数据完整性；primary是在订单/项目/实际主对象上计算金额、比率、汇总、舍入；person是确认上游归属后按实际员工/收款人汇总，计奖系数、预发抵扣、人员应得与实发、零人员覆盖和全部角色名单，也包含一单仅归属一个人的直接归属。report只表示输出要求。人员层运算不能放到项目层。实际逐对象求和不能只登记原始数据绑定。\n'
                 '动作按原文选择：population主集合、binding字段关联、calculation普通计算、adjustment系数、funding资金归属/总额、assignment人员归属、validation实际检查、parameter制度参数、report实际输出。程序根据level和operation负责内部路由。若本组真实单元带primary_grain=direct_recipient_primary，原件明确每名人员独立计算、无共享奖金池。primary就是员工本人，计奖算法在总额确认前完成，person只表示直接归属本人，不另设第二个人员计算层。'
                 '标题、纯说明等context必须明示原因且clauses=[]；不能同时声明context和执行条款。实际币种、税前/税后基本金额口径声明及已证实的纯文档交叉引用属于report/report，不是数值参数；真正费率及公式在所指原件逐条覆盖。明确原始输入金额单位仍属source/binding。实际计奖日期范围属于source/population。带有效规则、费率或分支不能以context跳过。若来源有active_text仅它仍有效。一个条款只对应一个真实算式；程序直接读取原文算式，不要自行把自然语言改写成原文不存在的公式。跨项目与人员层的段落拆成各自实际原文条款。每个原文单元恰一项。输出{"units":{...}}。',
-                lambda v,ch=chunk:validate_clause_chunk(ch,v),**options)
-            validate_clause_chunk(chunk,reply)
+                lambda v,ch=chunk:preflight_rule_candidate(ch,v),**options)
+            preflight_rule_candidate(chunk,reply)
             return task,reply
         if scoped_reused:self.event('adaptive/rules/unchanged_source_answer_scope',True,{'reused_units':scoped_reused,'reason':'已答复内容与这些实际原文单元没有证据关联；不重复读取未变化原件，财务答复仍由单独权威单元进入有效规则'})
         # Do not put unrelated answers in one extraction packet: every unit
@@ -4714,7 +4822,19 @@ class AdaptiveCompiler:
         # Save the program's canonical responsibility mapping separately
         # from the independently reviewed original proposals/proof digests.
         proposals=self._apply_rule_ownership_overrides(units,proposals,answer_key)
-        proposals,rules,decisions=canonicalize_reviewed_rule_proposals(cat,units,proposals)
+        semantic_witness={}
+        proposals,rules,decisions=canonicalize_reviewed_rule_proposals(cat,units,proposals,semantic_witness=semantic_witness)
+        # Legacy responsibility corrections refer to raw clauses. A new
+        # correction of an unresolved residual instead references the
+        # canonical source span. Accept both exact identities; actual known
+        # source effects still decide their own phase in the final pass.
+        adjusted=self._apply_rule_ownership_overrides(units,proposals,answer_key)
+        if adjusted!=proposals:proposals,rules,decisions=canonicalize_reviewed_rule_proposals(cat,units,adjusted,semantic_witness=semantic_witness)
+        semantic_meta={'source_semantic_version':semantic_witness['version'],'source_semantic_digest':semantic_witness['digest']}
+        self.state['adaptive_source_semantics']=deepcopy(semantic_witness)
+        self.event('adaptive/rules/source_semantic_contracts',True,{'version':semantic_witness['version'],'digest':semantic_witness['digest'],
+            'actual_units':len(semantic_witness['units']),'changes':semantic_witness['changes'],
+            'action':'原文完整语义单元决定职责及来源证据，不依赖模型恰好如何拆句；保留原始独立审核回执'})
         from bonus_agent.adaptive_rules import explicit_rule_effect
         self.state['adaptive_rule_effects']={rid:effect for rid,r in rules.items() if not units[r['unit']].get('authority') and not r.get('formula') and r.get('kind')!='output'
             and (effect:=explicit_rule_effect(r['quote'],units[r['unit']])) and effect['phase']==r['phase']}
@@ -4762,6 +4882,9 @@ class AdaptiveCompiler:
         aggregate=_empty_fragment();aggregate['checks']=deepcopy(reference['checks'])
         scope_probe=_compile_prefix(cat,scope['datasets'],scope['population'],_empty_fragment(),period,calculate=False,allow_unbound=True)
         attrs={**source_attributes(scope,scope_probe),**source_aggregates(cat,scope,rules)}
+        from bonus_agent.adaptive_symbols import build_symbol_contract
+        self._symbol_contract=build_symbol_contract(scope,scope_probe,attrs)
+        self.state['adaptive_symbol_contract']=deepcopy(self._symbol_contract)
         if attrs:
             parts['source_attributes']={'metrics':attrs};aggregate['metrics'].update(deepcopy(attrs))
             self.event('adaptive/source_attributes',True,{'metrics':list(attrs),'reason':'实际主集合粒度保证每对象唯一源行，保留原始字段及其真实查询'})
@@ -4780,7 +4903,7 @@ class AdaptiveCompiler:
                     sig=fingerprint(v)
                     if sig in compiled:return
                     candidate=build_residual_funding(source_funding,rules,aggregate,v)
-                    proof_contract={'inventory':inventory,'clause_proposals':proposals,'parts':{**parts,phase:candidate}}
+                    proof_contract={'inventory':inventory,'clause_proposals':proposals,'parts':{**parts,phase:candidate},**semantic_meta}
                     result=replay_basis(cat,proof_contract,period)
                     compiled.clear();compiled[sig]=(candidate,fingerprint(proof_contract),result)
                 binding=self.ask('adaptive/hold_policy/residual_bindings',phase,
@@ -4804,7 +4927,7 @@ class AdaptiveCompiler:
                 combined=deepcopy(aggregate);_merge_fragment(combined,merged,phase)
                 def valid_funding(v):
                     probe_parts={**parts,phase:{**merged,'funding':v}}
-                    replay_basis(cat,{'inventory':inventory,'clause_proposals':proposals,'parts':probe_parts,**({'partition_parent_period':self.state['partition_parent_period']} if self.state.get('partition_parent_period') else {})},period)
+                    replay_basis(cat,{'inventory':inventory,'clause_proposals':proposals,'parts':probe_parts,**semantic_meta,**({'partition_parent_period':self.state['partition_parent_period']} if self.state.get('partition_parent_period') else {})},period)
                 source_formulae={rid:{'quote':rules[rid]['quote'],'target':b['target'],'symbols':b['symbols']} for rid,b in combined['formula_bindings'].items() if rid in rules and rules[rid].get('formula')}
                 handoff={rid:{'quote':r['quote'],'meaning':r['meaning']} for rid,r in rules.items() if r['phase']=='roster' and (r.get('operation') in ('assignment','funding') or re.search(r'舍入|四舍五入|不设|不计算',r['quote']))}
                 native_source=native_eligible_final_source(phase_rules) if direct_grain else None
@@ -4827,7 +4950,7 @@ class AdaptiveCompiler:
             parts[phase]=merged;_merge_fragment(aggregate,merged,phase)
             self.state['specs'][phase]=deepcopy(merged)
             self.event(phase,True,{'metrics':list(merged['metrics']),'rule_count':len(phase_rules),'groups_validated':True})
-        saved={'inventory':inventory,'clause_proposals':proposals,'parts':parts,**({'partition_parent_period':self.state['partition_parent_period']} if self.state.get('partition_parent_period') else {})}
+        saved={'inventory':inventory,'clause_proposals':proposals,'parts':parts,**semantic_meta,**({'partition_parent_period':self.state['partition_parent_period']} if self.state.get('partition_parent_period') else {})}
         # The identical source contract has already been fully evaluated
         # before independent review of its symbol mapping. Reuse that exact
         # proof within this build rather than performing the same large DAG
@@ -5057,6 +5180,9 @@ class AdaptiveCompiler:
             if plan_queue is not None and (row_proof:=plan_queue.record_scope_conflict(group,v,datasets,scope['population']['dataset'])):
                 raise ProgramError('实际表达式引用子记录字段，却被规划为主对象唯一标量；必须在真实子记录行内计算后再汇总',owner=phase,kind='contract',dataset=row_proof['dataset'],
                     details={'record_scope_replan':row_proof,'action':'合并实际记录公式及其汇总责任组，不猜选一条记录或强行求平均'})
+            from bonus_agent.adaptive_symbols import normalize_key_references
+            if rebound:=normalize_key_references(v,getattr(self,'_symbol_contract',None),available['metrics'],owner=phase,rules=group['rules']):
+                self.event(f'adaptive/{phase}/typed_scalar_binding',True,{'bindings':rebound,'action':'仅把已经通过真实主集合唯一性证明且实际可用的源属性改为ref；主对象键、原始行和金额口径不变'})
             target=materialize_literal_group(v,group,all_rules,units)
             discarded,unused=normalize_unbacked_sign_checks(v,all_rules,available_metrics=available['metrics'])
             required-=unused
@@ -5191,6 +5317,9 @@ class AdaptiveCompiler:
                       'actual_categories':getattr(self,'_actual_categories',{}),'shared_applicability_rules':{r:v['quote'] for r,v in shared.items()},
                       'remaining_rule_ids':list(phase_rules),'already_compiled_rule_ids':sorted(locked_rules),
                       'deferred_reference_checks':list(reference_declarations)}
+        from bonus_agent.adaptive_symbols import compact_symbol_contract
+        typed_symbols=compact_symbol_contract(self._symbol_contract) if getattr(self,'_symbol_contract',None) else {}
+        if typed_symbols:outline_data['actual_symbol_scope']=typed_symbols
         if progressive_families:outline_data['source_progressive_families']=progressive_families
         outline_normalizations=[]
         def valid_outline(v):
@@ -5243,6 +5372,7 @@ class AdaptiveCompiler:
             # only available recovery. Reconsider just those actual rule
             # owners with independent review. Never treat real materials
             # or user confirmations as technical ownership failures.
+            if exc.details.get('failure_code')=='typed_symbol_scope':return exc
             if exc.owner==phase and exc.kind in ('contract','coverage','binding') and exc.details.get('local_attempts_exhausted'):
                 exc.details={**exc.details,'ownership_candidates':list(failed_group['rules']),
                     'failed_group':failed_group,'route_reassessment':'实际源条款及当前责任有可能不匹配；须独立核对，原文与计算口径不变'}
@@ -5286,6 +5416,7 @@ class AdaptiveCompiler:
                   'actual_categories':getattr(self,'_actual_categories',{}),'shared_applicability_rules':{r:v['quote'] for r,v in shared.items()},
                   'dependency_digest':fingerprint({'datasets':datasets,'scope':scope,'available':available}),
                   **context}
+            if typed_symbols:data['actual_symbol_scope']=typed_symbols
             reserved=[{'subject':f['subject'],'rules':f['rules']} for f in reserved_families if not set(f['rules'])<=set(group['rules'])]
             if reserved:data['reserved_native_bindings']=reserved
             literal_rid=single_literal_definition(group,all_rules)
@@ -5355,6 +5486,7 @@ class AdaptiveCompiler:
                 ('本节点负责真实总额/最终资金算式及其检查，可以计算本组原文明确的最终金额；不得重算已核验中间量。' if phase=='hold_policy' else '本节点只做本组已明确的中间指标，扣减、封顶或最终舍入等下游责任不能提前执行。')+
                 ('本组现无新增原文金额公式，所有实际最终金额及其依赖已经编译：仅核对现有完整公式和真实来源、补充实际要求的验证；禁止再次生成一个最终金额、逐人全批总额、或来源不明参数。' if phase=='hold_policy' and not any(all_rules[r].get('formula') for r in group['rules']) else '')+
                 '先定义一次实际来源参数/阶梯，再以具名指标引用。'+EXPRESSION_HELP+
+                '实际符号范围以actual_symbol_scope为准：key仅主对象真实键，ref为已验证指标。$project仅当前对象的有效原始行，$population才是全部有效原始行；跨表关联必须使用实际目标字段和正确的外层匹配表达式。不能把原始列直接声明为新主键或挑选一行冒充标量。'+
                 '\n输出{"metrics":{"规划指标ID":{"label":"实际含义","expr":表达式,"type":"number/text/bool/date/month","rules":[对应条款ID]}},"parameters":{...},"schedules":{...},"checks":[{"id":"具名检查","expr":布尔表达式,"message":"不通过说明","rules":[条款ID]}],"formula_bindings":{"明示公式条款ID":{"target":"该公式真实指标ID","symbols":{"原文完整符号":{"ref":"指标ID"}或{"param":"参数ID"}或{"key":"项目键"}},"path":[]（可省，确为if分支时写实际args路径）}}}。'
                 '每个原文非数字符号都必须绑定，不能只引用算式而漏新因子。若原文明确是逐条明细算式而本指标为该算式的聚合，公式bindings的path可指向target实际query.value的原文算式子树（例如["query","value"]），各行内因子symbols可用{"path":["args",0]}、{"path":["args",1]}指向该算式的真实非空相对路径，由程序逐项核对，不能引用整条公式、假造字段或另一个人的行。主对象普通公式仍只绑定真实ref/param/key。直接复用available_metrics中已经由真实唯一源行产生的底层属性；数值字面量不用登记符号。'
                 '若rules中的named_intermediate表明原文明确把该量定义为后续公式的独立符号，必须输出原文完整中间公式，不能在它外面增加封顶、归零、舍入或最终资格分支；原文明示该中间量自身条件时除外。重复的同一原文公式绑定同一目标。defined_formula_symbols必须指向verified_formula_outputs的真实既有定义目标。原文明确有资格者按公式、无资格者为0时，该实际金额必须有独立真实资格if及零分支，不能依赖上游偶然为0。'
@@ -5369,6 +5501,7 @@ class AdaptiveCompiler:
             except ProgramError as exc:
                 if defer_actual_dependency(exc,group):continue
                 if exc.details.get('blocked_without_request'):raise
+                if exc.details.get('failure_code')=='typed_symbol_scope':raise
                 # The original outline is not business authority. When an
                 # actual local contract cannot satisfy its advisory output
                 # IDs, recompile ONLY its same original obligations with

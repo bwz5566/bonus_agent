@@ -17,6 +17,46 @@ from bonus_agent.recovery import fingerprint
 def plain(value):return json.loads(json.dumps(value,ensure_ascii=False,default=str))
 
 
+def select_runtime_repair_tasks(state,diagnostic):
+    """Select the actually failed/producing contract, not its entire phase.
+
+    Inventory and independent source receipts are different contracts from
+    physical population/reference binding. A missing mapping rule must not
+    discard every previously reviewed source unit just because their owner
+    label is also scope_mapping. Only an actual source/task counterexample
+    can reopen its own source extraction batch.
+    """
+    owner=diagnostic['owner'];details=diagnostic.get('details') or {};specs=state.get('specs',{});owners=state.get('task_owners',{})
+    tasks=details.get('repair_tasks')
+    if isinstance(tasks,list) and tasks and all(isinstance(t,str) and t for t in tasks):
+        return list(dict.fromkeys(tasks))
+    task=details.get('task')
+    if isinstance(task,str) and (task==owner or owners.get(task)==owner):return [task]
+    if owner=='scope_mapping' and (uid:=details.get('source_unit')):
+        proof=state.get('adaptive_rule_unit_proofs',{}).get(uid,{})
+        if proof.get('task'):return [proof['task']]
+    if owner in ('scope_mapping','reference_mapping'):
+        return [owner]
+    candidates={k:v for k,v in specs.items() if owners.get(k,k)==owner and isinstance(v,dict)}
+    metric=diagnostic.get('metric')
+    if metric:
+        producers=[k for k,v in candidates.items() if any(metric in (v.get(field) or {}) for field in ('metrics','parameters','schedules'))]
+        if producers:return producers
+    rule_ids=set(diagnostic.get('rules') or [])
+    def cited(value):
+        if isinstance(value,dict):
+            listed=value.get('rules');listed=listed if isinstance(listed,list) else []
+            return bool(rule_ids.intersection(x for x in listed if isinstance(x,str))) or any(cited(v) for k,v in value.items() if k!='rules')
+        if isinstance(value,list):return any(cited(v) for v in value)
+        return False
+    if rule_ids:
+        producers=[k for k,v in candidates.items() if not k.endswith('/outline') and cited(v)]
+        if producers:return producers
+    # For older contracts without a distinct source/producer record retain
+    # their existing bounded owner-level repair. No broad source reset.
+    return list(candidates) or [owner]
+
+
 def semantic_ticket_id(*,profile,epoch,task,diagnostic,kind):
     return fingerprint({'profile':profile,'epoch':epoch,'task':task,'kind':kind,'failure':semantic_failure_identity(diagnostic)})[:24]
 

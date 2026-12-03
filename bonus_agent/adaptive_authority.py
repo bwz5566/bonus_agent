@@ -49,6 +49,28 @@ def _months(text):
     return result
 
 
+def authority_requirement_kind(quote):
+    """Recognize a procedural obligation *before* a model assigns a phase.
+
+    Recognition is not proof of authorization. An unknown topic or missing
+    effective-period document remains a real unresolved authority question.
+    No financial directive, quantity, exclusion or arithmetic is removed.
+    """
+    q=re.sub(r'^(?:[-*]|\d+[.、)])','',normalized(quote)).strip('。.;；')
+    # Authority applies to a single operative statement, not every other
+    # condition written in the same paragraph. In particular, a document
+    # scope limit followed by a source-evidence gate must remain two rules.
+    if re.search(r'[。；;\n]',q):return None
+    need=re.fullmatch(r'(.{2,100})(?:须|必须|应)(?:依据|以)(?:适用)?(?:规则|制度|政策)(?:或|及)财务确认(?:为准)?',q)
+    if need and not re.search(r'且|同时|此外|但|除外|一律|归零|不得|不计|不发|[=%％<>]',need[1]):
+        return {'kind':'current_financial_authority','subjects':re.split(r'及|和|与|、',need[1])}
+    limited=re.fullmatch(r'.{0,25}《([^》]+)》(?:明确)?(?:只|仅)适用于([^,。;；]+)[,，](?:不|不得)自动(?:扩大|扩展|延伸|适用)(?:到|至|于).+',q)
+    if limited:return {'kind':'document_scope_limit','document':limited[1],'declared_scope':limited[2]}
+    if re.fullmatch(r'未确认的?.{0,40}(?:业务)?口径(?:应|须|必须)有明确证据[,，]不得(?:根据|依据|按)(?:验收|参考|预期)(?:金额|答案|结果)倒推',q):
+        return {'kind':'source_evidence_guard'}
+    return None
+
+
 def source_authority_proofs(units,obligations,period):
     """Return only source-backed procedural rule proofs, never guessed values.
 
@@ -59,11 +81,26 @@ def source_authority_proofs(units,obligations,period):
     authorities=current_authority_documents(units,period);proofs={}
     for rid,rule in obligations.items():
         if rule.get('phase')!='reference_mapping' or rule.get('operation')!='validation' or rule.get('formula') or rule.get('binding_assertions'):continue
-        unit=units.get(rule.get('unit'),{});quote=str(rule.get('quote',''));q=normalized(quote).strip('。.;；')
+        unit=units.get(rule.get('unit'),{});quote=str(rule.get('quote',''));q=re.sub(r'^(?:[-*]|\d+[.、)])','',normalized(quote)).strip('。.;；')
         original=_evidence(rule['unit'],unit,quote) if unit and not unit.get('superseded_entirely') else None
         if not original:continue
         proof={'rules':[rid],'requirement':original,'period':str(period)}
-        need=re.fullmatch(r'(.{2,100})(?:须|必须|应)(?:依据|以)(?:适用)?(?:规则|制度|政策)(?:或|及)财务确认(?:为准)?',q)
+        if rule.get('source_effect')=='confirmed_marker_provenance':
+            markers=unit.get('current_confirmed_marker_evidence') or [];decisions=[]
+            for marker in markers:
+                actual=units.get(marker.get('unit'),{});source_file=actual.get('file')
+                if source_file not in authorities or actual.get('superseded_entirely') or not _evidence(marker['unit'],actual,marker['quote']):break
+                matching=[(dr,r) for dr,r in obligations.items() if r.get('unit')==marker['unit'] and r.get('phase')=='scope_mapping'
+                          and r.get('operation')=='population' and normalized(marker['quote']) in normalized(r['quote'])]
+                if not matching:break
+                decisions.extend({'decision_rule':dr,**_evidence(r['unit'],actual,r['quote'])} for dr,r in matching)
+            else:
+                if decisions:
+                    proof.update(kind='confirmed_marker_provenance',decisions=decisions,
+                        authority=authorities[decisions[0]['file']],verification='历史来源备注中的待确认标记已有本期真实原文决定；实际剔除仍由对应主集合规则执行，不新增第二个筛选或复用历史用户答复')
+                    proofs[rid]=proof
+            continue
+        need=re.fullmatch(r'([^。；;]{2,100})(?:须|必须|应)(?:依据|以)(?:适用)?(?:规则|制度|政策)(?:或|及)财务确认(?:为准)?',q)
         if need:
             if re.search(r'且|同时|此外|但|除外|一律|归零|不得|不计|不发|[=%％<>]',need[1]):continue
             subjects=re.split(r'及|和|与|、',need[1]);topics=[_topics(s) for s in subjects]
@@ -79,7 +116,7 @@ def source_authority_proofs(units,obligations,period):
                                  verification='实际当期权威声明及每个要求的实际业务决定均存在；对应计算义务仍全部执行')
                     proofs[rid]=proof
             continue
-        limited=re.fullmatch(r'.{0,25}《([^》]+)》(?:明确)?(?:只|仅)适用于([^,。;；]+)[,，](?:不|不得)自动(?:扩大|扩展|延伸|适用)(?:到|至|于).+',q)
+        limited=re.fullmatch(r'[^。；;]{0,25}《([^》]+)》(?:明确)?(?:只|仅)适用于([^,。;；]+)[,，](?:不|不得)自动(?:扩大|扩展|延伸|适用)(?:到|至|于)[^。；;]+',q)
         if limited:
             name,scope=limited.groups();months=_months(scope);topics=_topics(name)
             if len(months)!=1 or len(topics)!=1:continue

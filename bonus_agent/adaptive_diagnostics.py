@@ -289,6 +289,30 @@ def describe_adaptive_failure(diagnostic):
         if d.get('actual_review'):facts.append('最新独立审核实际意见：'+_show(d['actual_review'],600)+'。')
         example='例如已经确认客户编号来自A列，但审核一直在A列与B列之间改回去。程序应对照原件确认真实列，而不是无限替换。'
         steps=['保留当前已校验合同和没有变化的实际片段回执。','只核查此片段的最新真实反例及依赖，修改后必须重新独立复核；不降低覆盖要求。']
+    elif code=='typed_symbol_scope':
+        category='program';title='程序把原始表的一列当成了主对象唯一标识；不是需要你补充材料。'
+        field=d.get('raw_field_evidence') or {};actual=d.get('actual_symbol') or {};symbol=actual.get('key','未知')
+        cause=f'当前计算使用“{symbol}”作为主键，但实际主键只有：{_show(d.get("actual_primary_keys",[]),240)}。'
+        problem='必须按真实表的分组和关联范围取数。不能任意选择某行或增加主键来让公式通过。'
+        if field.get('varying_objects'):facts.append(f'实际有 {field["varying_objects"]} 个主对象的这一列包含不同值。')
+        if sample:=field.get('example'):
+            facts.append('同一个实际对象：'+_pairs(sample.get('primary_key',{}))+'；原始记录：'+_show(sample.get('records',[]),650))
+        example='例如同一张订单的两条明细分别写着客户简称和客户全称。订单编号相同，并不代表这两列可以任选一个；按订单合计与按客户名称匹配参考表是两种不同操作。'
+        steps=['核对真实分组键与当前行、当前对象、全体有效记录的区别，按原文选择实际查询范围。','如果该字段已由实际每对象唯一性证明，可以引用现有指标；否则需要正确逐行匹配或汇总，重新通过程序校验后再独立复核。']
+    elif code=='primary_grouping_fields':
+        category='program';title='程序绑定的核算对象字段与材料写明的分组字段不一致。'
+        cause='还不能证明哪些原始行应该归入同一个核算对象。'
+        problem='原文要求字段：'+_show(d.get('declared_fields',[]),240)+'；程序实际使用：'+_show(d.get('actual_primary_keys',[]),240)+'。'
+        if d.get('physical_matches'):facts.append('实际表头对应关系：'+_show(d['physical_matches'],600))
+        example='例如规则要求按月份、客户、产品合并，而程序还加上销售员姓名，就可能把同一项目拆成多个。'
+        steps=['逐列核对材料中的真实字段及重复表头位置，只修正不一致的物理绑定。','重新检查实际分组及全部下游金额；不得用期望项目数调整主键。']
+    elif code=='source_semantic_coverage':
+        category='program';title='规则整理过程中可能遗漏了真实原文的一部分；本次没有应用这一转换。'
+        cause='同一段材料可能同时规定分组、公式、例外或来源适用范围，拆分后必须保留所有实际要求。'
+        problem=text
+        if d.get('missing_actual_spans'):facts.append('尚未完整保留的原文：'+_show(d['missing_actual_spans'],600))
+        example='例如“按订单汇总，然后按地区费率计奖”，既规定了怎样合并订单明细，也规定了后续计算顺序；不能只留下其中一项。'
+        steps=['回到实际原文检查遗漏的具体片段和计算责任，不删除原有业务要求。','规则、实际字段及全部受影响计算重新核验。']
     elif code in ('field_scope','parameter_source','unsupported_operator','formula_mismatch','contract','binding','review_protocol'):
         category='program';title='程序生成的计算或复核写法没有通过检查，不需要你替它修改技术内容。'
         if code=='field_scope':

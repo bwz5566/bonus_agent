@@ -1,0 +1,450 @@
+"""Source-span semantic contracts, independent of model clause segmentation.
+
+The model's independently reviewed extraction remains immutable evidence.
+Only complete, explicitly recognised original-source grammars are assigned
+program-owned effects. Compound units retain all other actual source spans;
+unknown prose is never turned into a guessed operation or discarded to make
+coverage pass. Old completed contracts are replayed under their saved form.
+"""
+from __future__ import annotations
+
+from copy import deepcopy
+import re
+
+from bonus_agent.adaptive_authority import authority_requirement_kind
+from bonus_agent.adaptive_rules import (normalized, explicit_primary_sum_sequence,
+    explicit_formulas, conditional_literal_definition, source_spans_missing,_primary_money_flow,_source_quote,explicit_role_dictionary_line)
+from bonus_agent.recovery import fingerprint
+from bonus_core.engine.adaptive import ProgramError,contract
+
+
+SOURCE_SEMANTIC_VERSION='actual_source_effects_v3'
+PRIMARY_ENTITIES=r'项目|合同|订单|对象|主对象|交易'
+_STAGES={
+    'authority':('reference_mapping','source','validation','validation'),
+    'reference_scope_observation':('reference_mapping','source','validation','validation'),
+    'confirmed_marker_provenance':('reference_mapping','source','validation','validation'),
+    'primary_grouping':('scope_mapping','source','population','policy'),
+    'primary_sum':('project_policy','primary','calculation','policy'),
+    'primary_category':('project_policy','primary','calculation','policy'),
+    'conditional_formula':('project_policy','primary','calculation','formula'),
+    'conditional_coefficient':('coefficient_policy','primary','adjustment','formula'),
+    'conditional_funding':('hold_policy','primary','funding','formula'),
+    'literal_funding':('hold_policy','primary','funding','formula'),
+    'funding_branches':('hold_policy','primary','funding','formula'),
+    'group_budget':('coefficient_policy','primary','adjustment','policy'),
+    'reference_ratio':('coefficient_policy','primary','adjustment','policy'),
+    'reference_axis_title':('coefficient_policy','primary','adjustment','policy'),
+    'native_interval_project_row':('project_policy','primary','parameter','table'),
+    'native_interval_coefficient_row':('coefficient_policy','primary','adjustment','table'),
+    'history_average':('coefficient_policy','primary','calculation','policy'),
+    'history_constraint':('coefficient_policy','primary','validation','validation'),
+    'recipient_matching':('roster','person','assignment','policy'),
+    'recipient_missing_share':('roster','person','assignment','policy'),
+    'recipient_unassigned':('roster','person','assignment','policy'),
+    'recipient_role_directory':('roster','person','assignment','policy'),
+}
+
+
+def _clean(quote):return normalized(quote).strip('。.;；')
+
+
+def _span(raw,start,end):
+    while start<end and (raw[start].isspace() or raw[start] in '，,；;'):start+=1
+    while end>start and (raw[end-1].isspace() or raw[end-1] in '。；;，,'):end-=1
+    return start,end,raw[start:end]
+
+
+def _effect(raw,start,end,kind,*,formula=None,detail=None):
+    a,b,quote=_span(raw,start,end);phase,level,operation,rule_kind=_STAGES[kind]
+    result={'effect':kind,'span':[a,b],'quote':quote,'phase':phase,'level':level,'operation':operation,'kind':rule_kind}
+    if formula is not None:result['formula']=formula
+    if detail is not None:result['detail']=detail
+    return result
+
+
+def _pure_primary_sum(quote):
+    q=re.sub(r'^(?:[-*]|\d+[.、)])','',_clean(quote))
+    # Exactly one actual amount name, optional name of this subtotal. Do not
+    # accept an additional filter, adjustment, or numeric policy.
+    m=re.fullmatch(r'(?:先)?(?:合计|汇总|求和|相加)(?:每个|每一|逐个|逐|按)?(?:'+PRIMARY_ENTITIES+r')(?:的)?[^,;。()]{1,30}(?:\([^()]{1,30}\))?',q)
+    return bool(m and not re.search(r'若|如果|不参与|排除|剔除|归零|扣减|扣除|加上|四舍五入|[=<>%％×*/]|\d',q))
+
+
+def _explicit_grouping(quote):
+    p=re.sub(r'^(?:[-*]|\d+[.、)])','',_clean(quote))
+    keys=r'(?:“[^”]+”|「[^」]+」|"[^"]+")'
+    shape=(r'(?:[^:;。]{0,30}按(?:'+PRIMARY_ENTITIES+r')核算[:：])?'
+           r'[^,;。:]{0,40}?'+keys+r'(?:\d+|[一二三四五六七八九十两]+)?(?:个)?(?:字段|列|键)'
+           r'(?:相同|一致)的(?:行|记录)(?:归为|归集为|合并为|归并为)(?:一个|同一)(?P<entity>'+PRIMARY_ENTITIES+r')'
+           r'(?:\(见[^()。;]{1,80}\))?')
+    if re.search(r'不参与|排除|剔除|扣减|归零|例外|[=<>%％]',p) or not grouping_fields(quote):return None
+    return re.fullmatch(shape,p)
+
+
+def _compound_primary(raw):
+    """A complete grouping definition followed by an explicit raw sum.
+
+    The generic later-phase description is part of the sum's ordering
+    obligation, not a second coefficient formula. The actual quoted key
+    list and all original text remain in two independently addressable spans.
+    """
+    candidates=[]
+    for m in re.finditer(r'先\s*(?:合计|汇总|求和|相加)',raw):
+        suffix=raw[m.start():].strip()
+        if not explicit_primary_sum_sequence(suffix):continue
+        a,b,prefix=_span(raw,0,m.start());g=_explicit_grouping(prefix)
+        if not g or not re.search(r'(?:合计|汇总|求和|相加)(?:每个|每一|逐个|逐|按)?'+re.escape(g['entity']),normalized(suffix)):continue
+        candidates.append([_effect(raw,a,b,'primary_grouping'),_effect(raw,m.start(),len(raw),'primary_sum')])
+    return candidates[0] if len(candidates)==1 else []
+
+
+def _recipient_effect_kind(quote):
+    """Exact allocation obligations, never a project funding/eligibility rule.
+
+    A calculation *for a role* remains after approval of the primary pool,
+    even when the sentence says "按项目". A missing recipient is not a
+    missing project or an additional withholding. Preserve any actual
+    percentage, destination, role label and source condition verbatim.
+    """
+    q=re.sub(r'^(?:[-*]|\d+[.、)])','',_clean(quote))
+    if re.search(r'[。；;\n]|回款后|到账后|未回款|冻结|扣减|扣除|不参与|剔除|排除|归零|封顶|例外',q):return None
+    cells=q.split('|');bodies=[q]
+    if len(cells)==2 and cells[0] and len(cells[0])<=80 and not re.search(r'示例|例如|举例|废止|旧规则|[=<>%％]',cells[0]):bodies.append(cells[1])
+    for body in bodies:
+        if re.fullmatch(r'按(?:'+PRIMARY_ENTITIES+r')(?:准确|实际)?匹配(?:(?:\d+|[一二三四五六七八九十两]+)个?)?角色[:：][^。；;]{1,160}[,，]按角色(?:分配|分成)?比例分配(?:提成|奖金|奖励|计奖)金额',body):
+            return 'recipient_matching'
+        if re.fullmatch(r'根据(?:实际)?(?:'+PRIMARY_ENTITIES+r')匹配(?:好)?(?:实际)?分配名单(?:及|与|和)?(?:金额|比例)',body):
+            return 'recipient_matching'
+        if re.fullmatch(r'(?:业务|实际)?(?:名单|名單|人员|员工|角色)(?:中|的)?(?:个人)?分配比例(?:为|是)?空(?:值)?时[,，](?:(?:则|指定)?(?:该|此)角色(?:的)?(?:分配)?比例(?:为|取|指定为|按))([+-]?\d+(?:\.\d+)?)[%％]',body):
+            return 'recipient_missing_share'
+        if re.fullmatch(r'(?:当|若|如果)?(?:该|某)?角色(?:姓名|名单)?(?:为|是)?空(?:值)?时[,，]?(?:归类为|归为|记为|计入|列为)(?:该)?角色(?:未分配|待分配)(?:并(?:计算|保留|汇总)(?:未分配|待分配)金额)?',body):
+            return 'recipient_unassigned'
+        if len(cells)==2 and body==cells[1] and re.fullmatch(r'单独作为(?:一个|独立)角色[,，]按(?:'+PRIMARY_ENTITIES+r')计算(?:分配提成|分配奖金|分配金额|角色金额)[,，](?:待分配|未分配)',body):
+            return 'recipient_unassigned'
+    return None
+
+
+def _exact_named_literal(quote,literal):
+    q=re.sub(r'^(?:[-*]|\d+[.、)])','',_clean(quote));f=normalized(literal).strip('。.;；')
+    if '|' in q:
+        cells=q.split('|')
+        if len(cells)!=2:return None
+        label,body=cells
+    elif '=' in q:label,body=q.split('=',1)
+    else:return None
+    if body!=f or not re.fullmatch(r'[A-Za-z\u3400-\u9fff][A-Za-z0-9_\u3400-\u9fff]{0,60}',label):return None
+    if re.search(r'示例|举例|例如|旧规则|废止|作废|草案|假设|参考答案|目标结果',label):return None
+    return label
+
+
+def _reference_scope_observation(quote):
+    """Explicit source-period/column evidence, not an inferred business value."""
+    q=re.sub(r'^(?:[-*]|\d+[.、)])','',_clean(quote))
+    if re.fullmatch(r'[^。；;]{1,70}(?:源表|参考表|数据表|台账|清单|名单)(?:均)?(?:未包含|不包含|没有|无)(?:日期|月份|期间|时间|账期)(?:字段|列)',q):return True
+    # An explicitly described list plus the explicit prohibition against
+    # interpreting absent rows as complete historical payment evidence.
+    return bool(re.fullmatch(r'[^。；;]{1,70}(?:清单|名单|台账)为[^。；;]{1,40}的(?:标记|实际|已登记)记录[;；]'
+        r'[^。；;]{1,35}(?:没有|无|未列出)(?:清单|名单|台账)?记录(?:并)?(?:不|不能)证明(?:已)?(?:取得|获得)[^。；;]{1,60}完整(?:快照|凭证|证据)',q))
+
+
+def _funding_branch_definition(quote,formulas):
+    """Keep a named funding state's complete explicitly written branches.
+
+    In the common identity-or-arithmetic case, the entire source row is
+    one actual definition. Do not infer that predicates are complementary
+    or manufacture a branch; the later executable funding validator tests
+    the actual predicates and amounts. Multiple different arithmetic RHSs
+    remain in the independent general compilation path.
+    """
+    if len(formulas)!=1:return False
+    raw=re.sub(r'^(?:[-*]|\d+[.、)])','',_clean(quote));cells=raw.split('|')
+    if len(cells)>2:return False
+    body=cells[-1];branches=body.split(';')
+    if len(branches)!=2:return False
+    parsed=[]
+    for branch in branches:
+        m=re.fullmatch(r'(?P<condition>[^,;=]{2,100})[,，](?P<target>[A-Za-z_\u3400-\u9fff][A-Za-z0-9_\u3400-\u9fff]{0,60})=(?P<rhs>[^;。|]+)',branch)
+        if not m or not re.search(r'存在|全部|所有|满足|不满足|(?:^|时)若|如果|当|没有|无|(?:已|未)(?:支付|付款|回款|结算|结清|验收)|为真|为假',m['condition']):return False
+        rhs=m['rhs'];actual=explicit_formulas(branch)
+        if actual:
+            if len(actual)!=1 or normalized(actual[0])!=rhs:return False
+        elif not re.fullmatch(r'(?:[A-Za-z_\u3400-\u9fff][A-Za-z0-9_\u3400-\u9fff]{0,60}|[+-]?\d+(?:\.\d+)?)',rhs):return False
+        parsed.append(m)
+    return parsed[0]['target']==parsed[1]['target'] and _primary_money_flow(quote,parsed[0]['target'],level='primary',kind='formula')
+
+
+def _confirmed_marker_provenance(unit,raw):
+    """A historical source note followed by an actually resolved question.
+
+    Only a complete provenance/confirmation note can become a procedural
+    obligation. Do not remove another current filter, exception or formula.
+    The actual confirmed marker rule still executes in the population gate.
+    """
+    evidence=unit.get('current_confirmed_marker_evidence') or []
+    if len(evidence)!=1:return None
+    marker=evidence[0];heading=re.escape(normalized(marker['heading']));value=re.escape(normalized(marker['value']))
+    q=re.sub(r'^(?:[-*]|\d+[.、)])','',_clean(raw));head=r'「'+heading+r'」'
+    pattern=(r'(?:历史|原始)原件保留'+head+r'列(?:及|和|与)明细[;；]'
+        r'[^。；;]{0,40}(?:原始|历史)?(?:汇总)?透视明确筛选'+head+r'(?:为|=)空白。'
+        r'[^。；;]{1,80}标记'+value+r'[,，]是否采用该标记以(?:实际)?财务确认(?:及规则)?为准')
+    if re.fullmatch(pattern,q) and not re.search(r'例外|豁免|除外|另行|必须|一律|扣减|[%％=<>](?!空白)',q):return marker
+    return None
+
+
+def _ordinary_effect(raw,start,end,recognizers,*,history_constraint=False):
+    a,b,q=_span(raw,start,end)
+    if not q:return None
+    if auth:=authority_requirement_kind(q):return _effect(raw,a,b,'authority',detail=auth)
+    if _reference_scope_observation(q):return _effect(raw,a,b,'reference_scope_observation')
+    if recipient:=_recipient_effect_kind(q):return _effect(raw,a,b,recipient)
+    if _explicit_grouping(q):return _effect(raw,a,b,'primary_grouping')
+    if explicit_primary_sum_sequence(q) or _pure_primary_sum(q):return _effect(raw,a,b,'primary_sum')
+    if any(recognizers.get(name) and recognizers[name](q) for name in ('literal_category','elapsed_category')):
+        return _effect(raw,a,b,'primary_category')
+    if not re.search(r'[。；;\n]',_clean(q)):
+        for name in ('group_budget','reference_ratio','history_average'):
+            if name in recognizers and recognizers[name](q):return _effect(raw,a,b,name)
+    if history_constraint and recognizers.get('history_constraint') and recognizers['history_constraint'](q):return _effect(raw,a,b,'history_constraint')
+    formulas=explicit_formulas(q)
+    if len(formulas)==1:
+        literal=formulas[0]
+        if _funding_branch_definition(q,formulas):return _effect(raw,a,b,'funding_branches',formula=literal)
+        if definition:=conditional_literal_definition({'quote':q,'formula':literal}):
+            target=definition['target']
+            if _primary_money_flow(q,target,level='primary',kind='formula'):return _effect(raw,a,b,'conditional_funding',formula=literal)
+            if re.search(r'系数|係数|系數|达成率|达成比例|毛利率',target):return _effect(raw,a,b,'conditional_coefficient',formula=literal)
+            if re.search(r'计算基数|计提基数|计奖基数|阶梯基数|核算基数',target):return _effect(raw,a,b,'conditional_formula',formula=literal)
+        elif (label:=_exact_named_literal(q,literal)) and _primary_money_flow(q,label,level='primary',kind='formula'):
+            return _effect(raw,a,b,'literal_funding',formula=literal)
+    return None
+
+
+def source_unit_effects(unit,recognizers):
+    """Enumerate independently addressable, exact original-source effects.
+
+    Complete source contracts win over arbitrary subdivisions. For a mixed
+    paragraph the recognised actual sentences are separated, but all
+    remaining original model-reviewed clauses must survive unchanged in
+    substance. Unknown text yields no effect, not a fabricated default.
+    """
+    if any(unit.get(k) for k in ('authority','superseded_entirely','structural_header','administrative_preamble','report_declaration','report_field_list')):return []
+    raw=str(unit.get('active_text',unit['text']))
+    # Never read a worked illustration or an expressly superseded policy as
+    # an additional current rule merely because its formula is well formed.
+    if re.match(r'^(?:[-*]\s*|\d+[.、]\s*)?(?:例如|示例|举例|计算示例|旧规则|废止|作废|草案)',raw.strip()) or re.fullmatch(r'(?:计算|核算|分配|计奖)?(?:示例|举例|旧规则|废止规则|作废规则|草案)',normalized(unit.get('title',''))):return []
+    if unit.get('native_reference_axis_contract') and unit.get('primary_grain')!='direct_recipient_primary':
+        proof=unit['native_reference_axis_contract']
+        if normalized(proof.get('quote',''))==normalized(raw):
+            return [_effect(raw,0,len(raw),'reference_axis_title',detail=deepcopy(proof))]
+    if proof:=unit.get('native_interval_row_contract'):
+        if proof['source_digest']==fingerprint(raw):
+            kind={'project_policy':'native_interval_project_row','coefficient_policy':'native_interval_coefficient_row'}[proof['phase']]
+            return [_effect(raw,0,len(raw),kind,detail=deepcopy(proof))]
+    # A direct-recipient primary contract can explicitly define sums over
+    # separate order/work records. Do not mistake those for the recipient
+    # grain or force a coefficient out of its actual direct-primary phase.
+    direct=unit.get('primary_grain')=='direct_recipient_primary'
+    def eligible(effect):return effect and (not direct or effect['effect'] in ('authority','reference_scope_observation'))
+    if proof:=_confirmed_marker_provenance(unit,raw):
+        return [_effect(raw,0,len(raw),'confirmed_marker_provenance',detail=deepcopy(proof))]
+    # A heading and its fully proved actual role/duty dictionary are one
+    # recipient structure, never a sales population selector. The existing
+    # literal role grammar excludes lines containing financial exceptions,
+    # eligibility, rates or other obligations not covered by this proof.
+    lines=[line for line in raw.splitlines() if normalized(line)]
+    if not direct and len(lines)>=2 and all(explicit_role_dictionary_line(line,raw) for line in lines[1:]):
+        return [_effect(raw,0,len(raw),'recipient_role_directory')]
+    if not direct and (compound:=_compound_primary(raw)):return compound
+    if eligible(whole:=_ordinary_effect(raw,0,len(raw),recognizers)):return [whole]
+    pieces=[(m.start(),m.end()) for m in re.finditer(r'[^。；;\n]+(?:[。；;]|$|\n)',raw)]
+    # A complete linked source-scope statement may itself contain a
+    # semicolon. Preserve the whole verified evidence chain, and do not
+    # duplicate its subclauses under different temporary model IDs.
+    effects=[_effect(raw,m.start(),m.end(),'reference_scope_observation') for m in re.finditer(r'[^。\n]+(?:。|$|\n)',raw)
+             if _reference_scope_observation(m.group())]
+    for a,b in pieces:
+        lo,hi,_=_span(raw,a,b)
+        if any(e['span'][0]<=lo and hi<=e['span'][1] for e in effects):continue
+        if eligible(e:=_ordinary_effect(raw,a,b,recognizers)):effects.append(e)
+    if any(e['effect']=='history_average' for e in effects):
+        for a,b in pieces:
+            if (e:=_ordinary_effect(raw,a,b,recognizers,history_constraint=True)) and e['effect']=='history_constraint':effects.append(e)
+    return sorted(effects,key=lambda e:e['span'][0])
+
+
+def _clause(effect):
+    result={k:deepcopy(effect[k]) for k in ('quote','kind','level','operation')}
+    result['meaning']=effect['quote']
+    if 'formula' in effect:result['formula']=effect['formula']
+    return result
+
+
+def _find_quote(raw,quote):
+    """The original validator froze exact continuous raw source characters."""
+    if not isinstance(quote,str) or not quote:return None
+    at=raw.find(quote)
+    if at>=0:return at,at+len(quote)
+    chars=[];positions=[]
+    for i,c in enumerate(raw):
+        for x in normalized(c):chars.append(x);positions.append(i)
+    target=normalized(quote);at=''.join(chars).find(target)
+    return (positions[at],positions[at+len(target)-1]+1) if target and at>=0 else None
+
+
+def _residual_clauses(raw,clause,location,spans):
+    start,end=location;remaining=[(start,end)]
+    for a,b in spans:
+        next_parts=[]
+        for lo,hi in remaining:
+            if b<=lo or a>=hi:next_parts.append((lo,hi));continue
+            if lo<a:next_parts.append((lo,a))
+            if b<hi:next_parts.append((b,hi))
+        remaining=next_parts
+    if remaining==[(start,end)]:return [(start,deepcopy(clause))]
+    result=[]
+    for lo,hi in remaining:
+        a,b,quote=_span(raw,lo,hi)
+        if not any(ch.isalnum() for ch in normalized(quote)):continue
+        c=deepcopy(clause);c.pop('source_line',None);c.pop('source_lines',None);c['quote']=quote;c['meaning']=quote
+        if c.get('formula') and normalized(c['formula']) not in normalized(quote):
+            c.pop('formula',None)
+            if c.get('kind')=='formula':c['kind']='policy'
+        result.append((a,c))
+    return result
+
+
+def canonicalize_source_units(units,reviewed,recognizers):
+    """Map actual reviewed source variants to exact, typed source contracts.
+
+    Return a separate canonical proposal and auditable source-span witness.
+    The reviewed raw candidate is not modified. Cardinality of a model's
+    clauses cannot decide whether a complete source formula runs.
+    """
+    proposals=deepcopy(reviewed);contracts={};changes=[]
+    for uid,unit in units.items():
+        effects=source_unit_effects(unit,recognizers)
+        if not effects:continue
+        raw=str(unit.get('active_text',unit['text']));before=deepcopy(proposals[uid]);actual=before.get('clauses',[])
+        spans=[tuple(e['span']) for e in effects];parts=[];locations_valid=True
+        for c in actual:
+            location=_find_quote(raw,c.get('quote'))
+            if location is None:locations_valid=False;break
+            parts.extend(_residual_clauses(raw,c,location,spans))
+        if not locations_valid:continue
+        parts.extend((e['span'][0],_clause(e)) for e in effects)
+        clauses=[c for _,c in sorted(parts,key=lambda x:x[0])]
+        wanted=[c['quote'] for c in actual]+[e['quote'] for e in effects]
+        missing=source_spans_missing(unit,clauses,wanted)
+        if missing:
+            raise ProgramError('原文语义归一化不能保留全部已审核实际片段；不应用可能丢失业务义务的转换',owner='scope_mapping',kind='coverage',rules=[uid],
+                location=f'{unit["file"]} / {unit["where"]}',details={'failure_code':'source_semantic_coverage','missing_actual_spans':missing})
+        canonical={'disposition':'operative','reason':'实际原文可证明的语义义务单独登记；其余真实已审核条款保留，执行阶段不由模型分段决定','clauses':clauses}
+        proposals[uid]=canonical
+        contracts[uid]={'source_digest':fingerprint(raw),'file':unit['file'],'where':unit['where'],'effects':effects}
+        if before!=canonical:changes.append({'unit':uid,'raw_reviewed_digest':fingerprint(before),'canonical_digest':fingerprint(canonical),'effects':[e['effect'] for e in effects]})
+    return proposals,{'version':SOURCE_SEMANTIC_VERSION,'units':contracts,'changes':changes,'digest':fingerprint(contracts)}
+
+
+def actual_source_effect_witness(units,recognizers):
+    """Small source-only input to both independent reviewers and compilers."""
+    return {uid:effects for uid,unit in units.items() if (effects:=source_unit_effects(unit,recognizers))}
+
+
+def _restore_literal_row_label(unit,selected):
+    """Restore a literal source-row subject without changing its meaning.
+
+    Native sheets commonly store the indicator name and formula in two
+    adjacent cells. An exact quotation of only the start of the second cell
+    is not missing business data. Extend that quote to the actual first cell;
+    never append a guessed title or move text from a different source row.
+    The ordinary formula/phase/independent coverage validator still runs.
+    """
+    if any(unit.get(k) for k in ('structural_header','administrative_preamble','superseded_entirely','report_field_list','report_declaration')):return
+    if not isinstance(selected,dict) or selected.get('disposition')!='operative' or not isinstance(selected.get('clauses'),list):return
+    raw=str(unit.get('active_text',unit['text']));separators=list(re.finditer(r'\s+\|\s+',raw))
+    if len(separators)!=1:return
+    split=separators[0];body_start=split.end();label=raw[:split.start()]
+    if not label.strip() or not raw[body_start:].strip() or len(label)>100:return
+    candidates=[]
+    for c in selected['clauses']:
+        if not isinstance(c,dict) or 'source_line' in c or 'source_lines' in c:continue
+        loc=_find_quote(raw,c.get('quote'))
+        if loc is not None and loc[0]<body_start:return  # the actual label is already cited
+        if loc is not None and loc[0]==body_start:candidates.append((loc[1],c))
+    if not candidates:return
+    end,c=max(candidates,key=lambda x:x[0]);c['quote']=raw[:end]
+
+
+def preflight_source_candidate(units,proposal,recognizers):
+    """Supplement a proved source effect BEFORE independent coverage review.
+
+    Validate raw envelopes and exact quotations first. Only actual known
+    effects can replace/supplement a candidate, including one incorrectly
+    classified as context. Unknown reviewed obligations stay exact, and the
+    full ordinary source/independent omission validation still runs after
+    this step. No model receipt, business answer or calculation is invented.
+    """
+    from bonus_agent.adaptive_rules import validate_clause_chunk
+    contract(proposal,required=('units',),label='原文义务编制',owner='scope_mapping')
+    if not isinstance(proposal['units'],dict) or set(proposal['units'])!=set(units):return validate_clause_chunk(units,proposal)
+    working=deepcopy(proposal['units']);known=actual_source_effect_witness(units,recognizers);rejected=[]
+    for uid,selected in working.items():
+        _restore_literal_row_label(units[uid],selected)
+        if uid not in known:continue
+        contract(selected,required=('disposition','reason','clauses'),label=f'{uid} 规则覆盖',owner='scope_mapping')
+        if selected['disposition'] not in ('operative','context','output') or not isinstance(selected['reason'],str) or not selected['reason'].strip() or not isinstance(selected['clauses'],list):
+            raise ProgramError(f'{uid} 原文义务合同结构不完整',owner='scope_mapping',kind='coverage',rules=[uid])
+        if selected['disposition']=='context' and selected['clauses']:
+            raise ProgramError(f'{uid} 上下文与执行条款不能同时声明',owner='scope_mapping',kind='coverage',rules=[uid])
+        for c in list(selected['clauses']):
+            contract(c,required=('meaning','kind'),optional=('quote','source_line','source_lines','phase','formula','level','operation'),label=f'{uid} 条款',owner='scope_mapping')
+            if 'source_lines' in c:
+                lines=c.pop('source_lines');existing=c.get('source_line')
+                if existing is not None and (existing if isinstance(existing,list) else [existing])!=(lines if isinstance(lines,list) else [lines]):
+                    raise ProgramError(f'{uid} 两种实际行号引用冲突',owner='scope_mapping',kind='coverage',rules=[uid])
+                if existing is None:c['source_line']=lines
+            try:_source_quote(uid,units[uid],c)
+            except ProgramError as exc:
+                # If every actual significant source character is already
+                # covered by the independent, complete source grammar, an
+                # erroneous model quotation need not be sent back repeatedly.
+                # Reject *the whole model interpretation*, reconstruct the
+                # actual source-only contract and still independently review
+                # it. With any unknown residual whatsoever this is unsafe.
+                proof_clauses=[{'quote':e['quote']} for e in known[uid]]
+                actual=units[uid].get('active_text',units[uid]['text'])
+                if not exc.details.get('received_quote') or source_spans_missing(units[uid],proof_clauses,[actual]):raise
+                rejected.append({'unit':uid,'actual_rejected_model_digest':fingerprint(selected),'diagnostic':exc.diagnostic(),
+                    'action':'拒绝错误模型引文；完整实际原文义务由程序重建，仍独立复核'})
+                selected['clauses']=[];selected['disposition']='context';selected['reason']='程序拒绝不在实际原件的模型引文'
+                break
+    canonical,witness=canonicalize_source_units(units,working,recognizers)
+    checked={'units':canonical};obligations,_=validate_clause_chunk(units,checked)
+    apply_source_effects(obligations,witness)
+    for rid,r in obligations.items():
+        if not r.get('source_effect'):continue
+        canonical[r['unit']]['clauses'][int(rid.rsplit(':',1)[1])-1].update(phase=r['phase'],level=r['level'],operation=r['operation'])
+    proposal['units']=canonical
+    if rejected:witness['rejected_model_quotes']=rejected
+    return witness
+
+
+def apply_source_effects(obligations,witness):
+    """The final responsibility is a verified effect, not a heuristic enum."""
+    for uid,contract in witness['units'].items():
+        for e in contract['effects']:
+            actual=[r for r in obligations.values() if r['unit']==uid and _clean(r['quote'])==_clean(e['quote'])]
+            if len(actual)!=1:
+                raise ProgramError('实际原文语义义务没有唯一的规范化执行条款',owner='scope_mapping',kind='coverage',rules=[uid],
+                    details={'failure_code':'source_semantic_coverage','actual_effect':e,'matches':[r['id'] for r in actual]})
+            r=actual[0]
+            r.update(phase=e['phase'],level=e['level'],operation=e['operation'],source_effect=e['effect'])
+
+
+def grouping_fields(quote):
+    """Literal list in a source-proved grouping obligation, not guessed names."""
+    match=re.search(r'(?:“([^”]+)”|「([^」]+)」|"([^"]+)")',normalized(quote))
+    if not match:return []
+    fields=re.split(r'[,、，]',next(x for x in match.groups() if x is not None))
+    return fields if len(fields)>=2 and all(fields) and len(set(fields))==len(fields) else []
