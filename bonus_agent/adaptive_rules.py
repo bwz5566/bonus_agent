@@ -288,6 +288,25 @@ def document_section_heading(unit):
     return bool(m and _non_directive_label(m[1]))
 
 
+def native_comparison_table_caption(unit,catalog):
+    """A proven actual slide caption is not another calculation formula."""
+    if any(unit.get(k) for k in ('authority','table','active_text','superseded_entirely')):return None
+    raw=normalized(unit.get('text',''));page=re.fullmatch(r'第(\d+)页',str(unit.get('where','')))
+    if not page or not re.search(r'(?i)vs|对比|比较',raw):return None
+    # Bare comparisons can define the actual numerator/denominator of an
+    # adjustment (e.g. inventory amount vs. average shipments). Keep those
+    # operative. Only an explicitly thematic summary caption is structural.
+    if not re.search(r'(?:提成|奖金|奖励|计奖|薪酬)(?:总包|总额|金额)?(?:变化|调整|变化情况|对比情况)$',raw):return None
+    if re.search(r'必须|须|应当|不得|一律|不发|不计|按照|依据|按.{0,20}计算|若|如果|例如|固定为|等于|[=<>%％]|\d',raw):return None
+    for tid,t in catalog.tables.items():
+        if t.file!=unit.get('file') or t.page!=int(page[1]) or t.sheet_name or len(t.rows)<2:continue
+        if raw not in {normalized(part) for part in re.split(r'\s+\|\s+',t.title)}:continue
+        if not any(re.search(r'[<>≤≥%％]|[\d].{0,4}[-–~至到].{0,4}[\d]',str(cell)) for cell in t.rows[0][1:]):continue
+        if not any(sum(bool(re.fullmatch(r'[+-]?(?:\d+(?:\.\d+)?|\.\d+)%?',normalized(v))) for v in row[1:])>=2 for row in t.rows[1:]):continue
+        return {'table':tid,'source':t.location(1,1),'title':unit['text'],'reason':'同一实际制度表的比较标题；阈值及实际系数由原生表行与真实计算规则负责'}
+    return None
+
+
 def pure_worked_example(unit):
     """A worked arithmetic illustration is not a new global equation.
 
@@ -570,6 +589,8 @@ def rule_units(catalog,inventory):
             unit['administrative_preamble']=True
         if document_title(unit) or document_section_heading(unit):
             unit.update(document_title=True,structural_header=True)
+        if caption:=native_comparison_table_caption(unit,catalog):
+            unit.update(structural_header=True,native_table_caption=caption)
         if (materials:=verified_material_index(unit,catalog,with_evidence=True)) is not None:
             if materials:
                 unit.update(verified_material_index=[m['file'] for m in materials],administrative_preamble=True)
@@ -907,6 +928,14 @@ def explicit_pending_assignment_clause(quote):
     return bool(re.match(r'(?:未提供|缺少|未明确|没有).{0,35}(?:名单|名單|姓名|人名).{0,25}(?:份额|份額|金额|金額|比例).{0,25}(?:单列|單列|记为|記為|列为|挂账|保留).{0,30}(?:待分配|未分配)',text))
 
 
+def explicit_deferred_recipient_clause(quote):
+    """Actual allocation deferred until a recipient roster is supplied."""
+    q=normalized(quote).rstrip('。.;；')
+    if '。' in q or re.search(r'回款后|到账后|还款后|付款后|不参与|排除|剔除|冻结全部项目',q):return False
+    return bool(re.search(r'(?:提供|补齐|补充|确认|取得|收到|登记)(?:实际|完整|具体|实名|人员|分配|角色)*(?:名单|名單)(?:后|後|之后|之後)(?:再|方可|才|才能)?(?:进行)?(?:分配|归属|歸屬)',q)
+                or re.search(r'(?:待|等到)(?:实际|完整|具体|实名|人员|分配|角色)*(?:名单|名單)(?:提供|补齐|确认|到齐)(?:后|後)(?:再|方可|才)?(?:分配|归属|歸屬)',q))
+
+
 def explicit_unfilled_role_destination(quote):
     """The explicitly missing named role's share stays in recipient routing.
 
@@ -973,6 +1002,70 @@ def explicit_reward_aggregate_basis(quote):
     """A rate/award based on an object-period amount needs a computed base."""
     q=re.sub(r'^(?:[-*]|\d+[.、)])','',normalized(quote)).rstrip('。.;；')
     return bool(re.fullmatch(r'(?:所有|全部|各项|各类)?(?:奖励|计奖|提成|计佣|奖金)(?:点数|点|金额|费率|系数)?(?:确认|计算|核算|确定)?[,]?(?:均|都)?以[^,;。]{2,100}(?:月|本期|当期|周期|季度)(?:的)?(?:销售额|销售金额|收入|净收入|回款金额|交易金额|业务金额|订单金额|业务数量)(?:为依据|为基础|为计算基数|作为计算基数|作为依据)',q))
+
+
+# A rule's effect on the real business object is different from its source
+# document or the model's arbitrary phase name. This closed capability map
+# is also shown to independent responsibility reviewers; it is never a
+# choice of a rate, boundary value, field or financial answer.
+RULE_EFFECT_BOUNDARIES={
+    'population':{'phase':'scope_mapping','effect':'真实业务记录是否进入核算、主对象唯一键及物理主来源；不是给对象增加分类标签'},
+    'reference_binding':{'phase':'reference_mapping','effect':'参考来源、物理关联、粒度/形状/期间/单位及数据完整性；不生成业务主对象'},
+    'derived_classification':{'phase':'project_policy','effect':'根据实际字段、日期、阈值等计算对象类别或计奖条件；不自动删除原业务记录'},
+    'metric':{'phase':'project_policy','effect':'实际基数、归组统计、公式及制度参数的计算合同'},
+    'adjustment':{'phase':'coefficient_policy','effect':'按实际基数、参数及适用范围计算调节指标'},
+    'funding':{'phase':'hold_policy','effect':'项目金额闭合、暂扣或本期可分配；不把人员角色份额当项目暂扣'},
+    'recipient':{'phase':'roster','effect':'角色份额、实际人员或待分配去向、人员汇总及本人归属'},
+    'report':{'phase':'export','effect':'展示且可追溯本次真实已核算结果，不创造新金额'}
+}
+
+
+def explicit_primary_sum_sequence(quote):
+    """A raw primary sum before already-defined later calculation stages.
+
+    A narrow grammar recognizes only an explicit same-object summation and
+    a generic subsequent stage description, not a second numeric formula,
+    conditional branch, exclusion or actual independent policy assignment.
+    """
+    q=re.sub(r'^(?:[-*]|\d+[.、)])','',normalized(quote)).rstrip('。.;；')
+    names=r'(?:阶梯提成|阶梯奖励|提成|奖金|计奖金额|费率|提成率|系数|各项系数|调节系数|暂扣|扣减|最终金额)'
+    match=re.fullmatch(r'(?P<first>先(?:合计|汇总|求和|相加)(?:每个|每一|逐个|逐|按)?(?P<entity>项目|合同|订单|对象|主对象|交易)(?:的)?[^,;。()]{1,30}(?:\([^()]{1,30}\))?)[,;]再按(?P=entity)(?:算|计算|核算)'+names+r'(?:(?:和|及|、|与)'+names+r')*',q)
+    if not match or re.search(r'[%％=<>]|(?:若|如果|除外|不计入|排除|剔除|归零|四舍五入)',match['first']):return None
+    return match['first']
+
+
+def explicit_rule_effect(quote,source=None):
+    """Witness an unambiguous source effect, without evaluating business data.
+
+    Conservative: an actual simultaneous population exclusion or arithmetic
+    obligation is not collapsed into a category. Unknown prose stays in the
+    independent semantic routing path. No fixture IDs, periods or rates.
+    """
+    q=re.sub(r'^(?:[-*]|\d+[.、)])','',normalized(quote)).rstrip('。.;；')
+    route=None;kind=None
+    if explicit_unfilled_role_destination(quote) or explicit_pending_assignment_clause(quote) or explicit_deferred_recipient_clause(quote):
+        kind='recipient';route=('roster','person','assignment')
+    elif explicit_primary_sum_sequence(quote):
+        kind='metric';route=('project_policy','primary','calculation')
+    elif (re.search(r'(?:参考|补充|预算|目标|考核|库存|应收|欠款|回款|历史|参数)(?:数据)?(?:表|台账|清单|文件)',q)
+          and re.search(r'(?:月份|期间|日期|年|月)(?:列|字段)|按(?:月|期间)',q)
+          and re.search(r'转为(?:纵向|长表)|转(?:置|纵向)|宽(?:表)?转长|取消透视|展开(?:月份|期间|日期)列|纵向(?:展开|转换)',q)
+          and not re.search(r'销售(?:明细|主表)[^。；;]{0,30}(?:不参与|排除|作为主集合)',q)):
+        kind='reference_binding';route=('reference_mapping','source','binding')
+    else:
+        entity=r'(?:新|老|旧|成熟|试用|正式)(?:项目|客户|产品|订单|合同|业务|员工|人员)'
+        category=bool(re.search(entity,q) or re.search(r'由(?:试用|见习)(?:转|变)为(?:正式|在岗)',q))
+        transition=bool(re.search(r'(?:转为|轉為|转成|轉成|变为|變為|划为|劃為|归类|歸類|界限|划分|劃分|认定|認定|标准|標準)',q))
+        # A real age/tenure/category threshold uses a supplied date and
+        # duration. It is not the accounting period's primary filter.
+        anchor=bool(re.search(r'首(?:次|发|發|单|單)|首发|首發|量产|量產|投产|投產|开始|開始|生效|入职|入職|合作|签约|簽約|上线|上線|存续|存續',q))
+        duration=bool(re.search(r'(?:\d+(?:\.\d+)?|[一二两三四五六七八九十半]+)(?:个|個)?(?:月|年|日|天|周|週)',q))
+        exclusion=bool(re.search(r'不参与|不參與|不计入|不計入|不计算|不計算|排除|剔除|不纳入|不納入|仅纳入|僅納入|只保留|删除|刪除',q))
+        if category and transition and anchor and duration and not exclusion:
+            kind='derived_classification';route=('project_policy','primary','validation')
+    if route is None:return None
+    phase,level,operation=route
+    return {'effect':kind,'phase':phase,'level':level,'operation':operation,'quote':quote,'capability':RULE_EFFECT_BOUNDARIES[kind]['effect']}
 
 
 def normalize_compound_source_clauses(source,selected):
@@ -1178,6 +1271,9 @@ def route_clause(clause,source,formula):
         phase='hold_policy';level='primary';operation='funding'
     if not formula and zero_business_clause(quote) and not authority_owner:
         phase='scope_mapping';level='source';operation='population'
+    if authority_owner not in PHASES and not formula and kind!='output' and not native_owner:
+        if effect:=explicit_rule_effect(quote,source):
+            phase,level,operation=effect['phase'],effect['level'],effect['operation']
     from bonus_agent.adaptive_primary import direct_phase,DIRECT
     if authority_owner not in PHASES and source.get('primary_grain')==DIRECT and not actual_assertions and kind!='output' and not formula:
         # A required-record check conditioned on a calculated eligibility

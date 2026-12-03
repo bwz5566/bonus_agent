@@ -554,6 +554,127 @@ def test_review_protocol_recovers_truncation_then_empty_patch_on_same_candidate(
     assert state['receipts']['reference_mapping']['status']=='PASS'
 
 
+def test_mapping_length_recovery_splits_actual_contract_and_rereviews_real_patch(tmp_path):
+    from bonus_agent.llm import LLMError
+    class Facets(Contracts):
+        def __init__(self):super().__init__();self.bad_gross=False;self.changed=False;self.scope_calls=0;self.field_reviews=[]
+        def reviewer(self,msg):
+            data=json.loads(msg[-1]['content']);node=data['current_node']
+            if node=='scope_mapping':
+                self.scope_calls+=1;raise LLMError('完整审核输出未完成（finish_reason=length）')
+            if node.startswith('scope_mapping/review_facets/'):
+                facet=data['review_facet'];candidate=data['candidate']
+                assert '"complete":true,"findings":[]' in msg[0]['content']
+                if facet['kind']=='fields':
+                    self.field_reviews.append(deepcopy(candidate));ds=next(iter(candidate['datasets']));field=next(iter(candidate['datasets'][ds]['fields']))
+                    if not self.changed:
+                        self.changed=True
+                        return json.dumps({'complete':True,'findings':[{'reason':'实际列显示标签需要统一','patches':[{'op':'set','path':['datasets',ds,'fields',field,'label'],'value':'已核对实际字段'}]}]},ensure_ascii=False)
+                return json.dumps({'complete':True,'findings':[]},ensure_ascii=False)
+            return super().reviewer(msg)
+    class CapRecorder(FakeLLM):
+        def __init__(self,responder):super().__init__(responder,name='fixture-pro');self.outputs=[]
+        def chat(self,messages,**kw):
+            self.outputs.append((json.loads(messages[-1]['content'])['current_node'],kw.get('max_tokens')))
+            return super().chat(messages,**kw)
+    paths=_write_sources(tmp_path/'materials');out=tmp_path/'case';c=Facets()
+    primary=FakeLLM(c.primary,name='fixture-flash');checker=CapRecorder(c.reviewer);primary.checker_llm=checker
+    scenario=SimpleNamespace(execution=ADAPTIVE_MODE,files=[],rule_store=None)
+    ar=run_agent(primary,paths,out,scenario=scenario,period='2027-01',max_steps=250)
+    assert ar.status=='AWAITING_TOTAL_CONFIRMATION',ar.error
+    assert c.scope_calls==2 and [cap for n,cap in checker.outputs if n=='scope_mapping']==[8192,16384]
+    assert c.changed and len(c.field_reviews)>=2 and c.field_reviews[0]!=c.field_reviews[-1]
+    state=rv.state_of(cs.load_case(out));proof=state['adaptive_mapping_reviews']['scope_mapping']
+    assert state['receipts']['scope_mapping']['facet_review_digest']==proof['digest'] and proof['candidate_digest']==fingerprint(state['specs']['scope_mapping'])
+    for f in proof['facets']:
+        assert any(e['node']==f['task']+'/独立复核' and e.get('result',{}).get('status')=='PASS' and fingerprint(e['result'])==f['response_digest'] and e.get('task_input_fingerprint')==f['input'] for e in state['events'])
+        assert any(e['node']==f['task']+'/独立复核' and e.get('result',{}).get('actual_observation')=={'complete':True,'findings':[]} and fingerprint(e['result'])==f['response_digest'] for e in state['events'])
+    assert D(state['basis_view']['pool'])==D('108.8')
+
+
+def test_contradictory_review_changes_protocol_and_obtains_real_independent_verdict(tmp_path):
+    class Contradiction(Contracts):
+        def __init__(self):super().__init__();self.bad_gross=False;self.scope_calls=0
+        def reviewer(self,msg):
+            payload=json.loads(msg[-1]['content'])
+            if payload['current_node']=='scope_mapping':
+                self.scope_calls+=1
+                if self.scope_calls==1:return json.dumps({'status':'REVISE','reason':'当前来源全部正确，无需修订','patches':[]},ensure_ascii=False)
+                assert 'review_protocol_error' in payload and '"complete":true,"findings":[]' in msg[0]['content']
+                return json.dumps({'complete':True,'findings':[]})
+            return super().reviewer(msg)
+    paths=_write_sources(tmp_path/'materials');out=tmp_path/'case';c=Contradiction()
+    primary=FakeLLM(c.primary,name='fixture-flash');primary.checker_llm=FakeLLM(c.reviewer,name='fixture-pro')
+    scenario=SimpleNamespace(execution=ADAPTIVE_MODE,files=[],rule_store=None)
+    ar=run_agent(primary,paths,out,scenario=scenario,period='2027-01',max_steps=250)
+    assert ar.status=='AWAITING_TOTAL_CONFIRMATION' and c.scope_calls==2,ar.error
+    state=rv.state_of(cs.load_case(out));events=state['events'];rejected=next(e for e in events if e['node']=='scope_mapping/协议恢复')
+    assert rejected['status']=='FAIL' and rejected['result']['response']['patches']==[]
+    real=next(e for e in events if e['node']=='scope_mapping/独立复核' and e['result'].get('status')=='PASS')
+    assert real['result']['actual_observation']=={'complete':True,'findings':[]} and D(state['basis_view']['pool'])==D('108.8')
+
+
+def test_interrupted_mapping_facets_resume_latest_verified_candidate_without_recompiling(tmp_path):
+    from bonus_agent.llm import LLMError
+    class Interrupted(Contracts):
+        def __init__(self):super().__init__();self.bad_gross=False;self.changed=False;self.interrupted=False;self.allow_retry=False
+        def reviewer(self,msg):
+            payload=json.loads(msg[-1]['content']);node=payload['current_node']
+            if node=='scope_mapping':raise LLMError('完整审核输出未完成（finish_reason=length）')
+            if node.startswith('scope_mapping/review_facets/'):
+                if payload['review_facet']['kind']=='fields':
+                    candidate=payload['candidate'];ds=next(iter(candidate['datasets']));field=next(iter(candidate['datasets'][ds]['fields']))
+                    if not self.changed:
+                        self.changed=True
+                        return json.dumps({'status':'REVISE','reason':'核对实际列标签','patches':[{'op':'set','path':['datasets',ds,'fields',field,'label'],'value':'已核对的字段'}]},ensure_ascii=False)
+                    if not self.allow_retry:
+                        self.interrupted=True;raise LLMError('模拟实际连接中断')
+                return json.dumps({'status':'PASS','reason':'实际片段核验通过'},ensure_ascii=False)
+            return super().reviewer(msg)
+    paths=_write_sources(tmp_path/'materials');out=tmp_path/'case';c=Interrupted()
+    primary=FakeLLM(c.primary,name='fixture-flash');primary.checker_llm=FakeLLM(c.reviewer,name='fixture-pro')
+    scenario=SimpleNamespace(execution=ADAPTIVE_MODE,files=[],rule_store=None)
+    def run():return run_agent(primary,paths,out,scenario=scenario,period='2027-01',max_steps=250)
+    ar=run();assert ar.status=='FAILED' and c.interrupted,ar.error
+    before=rv.state_of(cs.load_case(out));pending=before['adaptive_mapping_pending']['scope_mapping']
+    assert pending['revisions']==1 and 'scope_mapping' not in before['receipts']
+    assert pending['digest']==fingerprint(pending['candidate'])
+    c.allow_retry=True
+    ar=run();assert ar.status=='AWAITING_TOTAL_CONFIRMATION',ar.error
+    after=rv.state_of(cs.load_case(out));assert after['receipts']['scope_mapping']['output']==pending['digest']
+    assert 'scope_mapping' not in after['adaptive_mapping_pending']
+    assert any(e['round']==2 and e['node']=='scope_mapping/分片接续' for e in after['events'])
+    assert not any(e['round']==2 and e['node'] in ('scope_mapping/解析','scope_mapping/独立复核') for e in after['events'])
+    assert any(e['round']==2 and e['node'].startswith('scope_mapping/review_facets/') and e['node'].endswith('/重验') for e in after['events'])
+    assert D(after['basis_view']['pool'])==D('108.8')
+
+
+def test_answer_only_invalidates_source_evidence_with_actual_question_reference(tmp_path):
+    class QuestionOnce(Contracts):
+        def __init__(self):super().__init__();self.bad_gross=False;self.asked=False
+        def reviewer(self,msg):
+            data=json.loads(msg[-1]['content']);node=data['current_node']
+            if node.startswith('adaptive/source_obligation_audit/') and not self.asked:
+                found=next(((uid,u) for uid,u in data['input']['units'].items() if u['text'].startswith('未指定实名')),None)
+                if found:
+                    self.asked=True;uid,u=found
+                    return json.dumps({'questions':[{'text':'未指定实名的份额是否保留待分配？','identified':'实际制度描述未指定实名的份额','missing':'是否按此现行规则处理','impact':'影响人员归属','decision_type':'policy','example':'例如未指定实名的10元按当前规则保留待分配','options':['确认','另有规定'],'source':[{'id':uid,'quote':u['text']}]}]},ensure_ascii=False)
+            return super().reviewer(msg)
+    paths=_write_sources(tmp_path/'materials');out=tmp_path/'case';c=QuestionOnce()
+    primary=FakeLLM(c.primary,name='fixture-flash');primary.checker_llm=FakeLLM(c.reviewer,name='fixture-pro')
+    scenario=SimpleNamespace(execution=ADAPTIVE_MODE,files=[],rule_store=None)
+    first=run_agent(primary,paths,out,scenario=scenario,period='2027-01',max_steps=250)
+    assert first.status=='NEEDS_CONFIRMATION',first.error
+    old=rv.state_of(cs.load_case(out));assert old['adaptive_rule_unit_proofs']
+    unaffected={u:p for u,p in old['adaptive_rule_unit_proofs'].items() if p.get('answer_ids')==[]}
+    assert unaffected;old_tasks={p['task'] for p in unaffected.values()}
+    q=old['questions'][0];second=run_agent(primary,paths,out,scenario=scenario,period='2027-01',max_steps=250,answers=[{'id':q['id'],'answer':'确认'}])
+    assert second.status=='AWAITING_TOTAL_CONFIRMATION',second.error
+    new=rv.state_of(cs.load_case(out));assert all(new['adaptive_rule_unit_proofs'][u]==p for u,p in unaffected.items())
+    assert not any(e['round']==2 and e['node'].removesuffix('/解析') in old_tasks and e['node'].endswith('/解析') for e in new['events'])
+    assert not any(e['round']==2 and e['node']=='adaptive/source_inventory/解析' for e in new['events'])
+
+
 def test_rejected_reviewer_metadata_is_not_a_defect_of_restored_valid_candidate(tmp_path):
     """A rejected reviewer patch must never masquerade as the current error."""
     class InventoryPatch(Contracts):

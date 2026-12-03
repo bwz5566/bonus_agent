@@ -2143,6 +2143,15 @@ def test_complete_conditional_formula_compiles_actual_headers_and_both_branches(
     available={**source_attributes(scope,p),**source_aggregates(c,scope,rules)}
     f,proof=source_conditional_formulas(c,scope,rules,available)
     assert set(proof)=={'R2'} and len(f['metrics'])==1
+    # A real source often states the raw sum and later calculation phases in
+    # one sentence. The word 系数 must not move the prerequisite into that
+    # later phase, or the exact conditional formula loses its raw operand.
+    from bonus_agent.adaptive_rules import explicit_rule_effect
+    mixed=deepcopy(rules);mixed['R1']['quote']='先合计每个订单的净额，再按订单计算奖金和各项系数'
+    mixed['R1']['phase']=explicit_rule_effect(mixed['R1']['quote'])['phase']
+    mixed_available={**source_attributes(scope,p),**source_aggregates(c,scope,mixed)}
+    mixed_fragment,mixed_proof=source_conditional_formulas(c,scope,mixed,mixed_available)
+    assert mixed['R1']['phase']=='project_policy' and set(mixed_proof)=={'R2'} and mixed_fragment==f
     mid=next(iter(f['metrics']));assert f['formula_bindings']['R2']['symbols']=={
         '交易币':ref('source:detail:currency'),'净额':ref('source_sum:detail:amount'),'牌价':ref('source:detail:rate')}
     combined=_empty_fragment();combined['metrics']=available;_merge_fragment(combined,f,'project_policy')

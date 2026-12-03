@@ -49,7 +49,7 @@ def execution_profile(mode=MODE):
            Path(__file__).with_name('commission_export.py'),Path(__file__).with_name('commission_report_sources.py'),Path(__file__).with_name('commission_revision.py'),Path(__file__).with_name('commission_history.py'),
            Path(__file__).parent/'parsing'/'docs.py',Path(__file__).parent.parent/'bonus_core'/'engine'/'commission.py',Path(__file__).parent.parent/'bonus_core'/'engine'/'intervals.py']
     if mode==ADAPTIVE_MODE:
-        profile_inputs.extend(Path(__file__).with_name(n+'.py') for n in ('adaptive_compiler','adaptive_sources','adaptive_rules','adaptive_funding','adaptive_role_matrix','adaptive_report_layout','adaptive_export','adaptive_record_detail','adaptive_outcome','adaptive_diagnostics','adaptive_review','adaptive_recovery','adaptive_questions','adaptive_memory','adaptive_risk','adaptive_images','adaptive_primary','commission_artifacts','commission_segments','source_formula','case_preflight','context','recovery','case','extract_rules','failure'))
+        profile_inputs.extend(Path(__file__).with_name(n+'.py') for n in ('adaptive_compiler','adaptive_sources','adaptive_rules','adaptive_scope','adaptive_authority','adaptive_funding','adaptive_role_matrix','adaptive_report_layout','adaptive_export','adaptive_record_detail','adaptive_outcome','adaptive_diagnostics','adaptive_review','adaptive_review_packets','adaptive_recovery','adaptive_questions','adaptive_memory','adaptive_risk','adaptive_images','adaptive_primary','commission_artifacts','commission_segments','source_formula','case_preflight','context','recovery','case','extract_rules','failure'))
         profile_inputs.append(Path(__file__).with_name('llm.py'))
         profile_inputs.append(Path(__file__).parent.parent/'bonus_core'/'engine'/'adaptive.py')
         profile_inputs.append(Path(__file__).parent.parent/'bonus_core'/'data'/'period.py')
@@ -783,6 +783,15 @@ def unchanged_rule_candidates(stored,files,reviewer):
     """
     retained={};old_files=stored.get('files',{});sources=stored.get('adaptive_rule_sources',{})
     authorities={str(v['id']):v for v in stored.get('active_rules',[]) if isinstance(v,dict) and v.get('id')}
+    answer_authorities={}
+    if old_files==files and stored.get('question_scope'):
+        # Same-case actual answered rules remain authoritative only for the
+        # unchanged source scope. Never carry answer text to another case or
+        # material version merely because names or totals are similar.
+        from bonus_agent.commission_sources import Catalog
+        from bonus_agent.adaptive_questions import attach_question_authority
+        answered=Catalog([]);attach_question_authority(answered,stored.get('questions',[]),stored['question_scope'])
+        answer_authorities={str(u['authority']['id']):u['authority'] for u in answered.blocks.values() if u.get('authority')}
     # A new attempt can stop at inventory/API transport before it has had a
     # chance to revalidate the retained units. Do not lose previously checked
     # source-only evidence merely because that attempt has no new unit proof.
@@ -792,8 +801,8 @@ def unchanged_rule_candidates(stored,files,reviewer):
         if not isinstance(digest,str) or not re.fullmatch(r'[0-9a-f]{64}',digest) or not isinstance(record,dict):continue
         filename=record.get('file');receipt=record.get('review_receipt',{})
         if record.get('authority_id'):
-            authority=authorities.get(record['authority_id'])
-            if not authority or filename!='财务正式规则修订' or fingerprint(authority)!=record.get('sha256'):continue
+            authority=(answer_authorities if filename=='本批实际财务答复' else authorities if filename=='财务正式规则修订' else {}).get(record['authority_id'])
+            if not authority or fingerprint(authority)!=record.get('sha256'):continue
         elif not filename or not files.get(filename) or files[filename]!=old_files.get(filename) or files[filename]!=record.get('sha256'):continue
         if record.get('reviewer')!=reviewer or receipt.get('status')!='PASS' or receipt.get('reviewer')!=reviewer or not isinstance(record.get('proposal'),dict):continue
         retained[digest]=copy.deepcopy(record)
@@ -803,7 +812,11 @@ def unchanged_rule_candidates(stored,files,reviewer):
         if not isinstance(source,dict) or not isinstance(candidate,dict) or not isinstance(candidate.get('units'),dict):continue
         filename=source.get('file');digest=proof.get('digest')
         source_identity=None;authority_id=None
-        if filename=='财务正式规则修订':
+        if filename=='本批实际财务答复':
+            authority=answer_authorities.get(str(source.get('where')))
+            if authority and source.get('text')==authority.get('statement'):
+                authority_id=str(authority['id']);source_identity=fingerprint(authority)
+        elif filename=='财务正式规则修订':
             authority=authorities.get(str(source.get('where')))
             if authority and source.get('text')==(authority.get('statement') or f'{authority.get("label",authority["field"])}：{authority["value"]}'):
                 authority_id=str(authority['id']);source_identity=fingerprint(authority)
@@ -816,6 +829,7 @@ def unchanged_rule_candidates(stored,files,reviewer):
         if receipt.get('output')!=fingerprint(candidate) or candidate['units'].get(uid)!=proof.get('proposal'):continue
         retained[digest]={'file':filename,'sha256':source_identity,'answer_key':proof.get('answer_key'),'proposal':copy.deepcopy(proof['proposal']),
                           'reviewer':reviewer,'review_receipt':copy.deepcopy(receipt),'historical_task':task,'historical_unit':uid}
+        if proof.get('answer_scope_version'):retained[digest].update(answer_scope_version=proof['answer_scope_version'],answer_ids=copy.deepcopy(proof.get('answer_ids',[])))
         if authority_id:retained[digest]['authority_id']=authority_id
     return retained
 
@@ -1122,7 +1136,7 @@ def run_chain(llm,paths,out,*,scenario,period=None,answers=None,resume=True,max_
         text=str(q['text']);evidence=[];decision_key='';decision_scope=''
         business_owner=node
         if adaptive:
-            from bonus_agent.adaptive_questions import verified_question_evidence,question_scope,decision_identity,same_business_decision,decision_owner,contradicted_missing_parameter_table
+            from bonus_agent.adaptive_questions import verified_question_evidence,question_scope,decision_identity,same_business_decision,decision_owner,contradicted_missing_parameter_table,already_confirmed_marker_question
             evidence=verified_question_evidence(catalog,q.get('evidence') or q.get('source') or [])
             # Only the program, not a model-supplied envelope, may add a
             # verified inventory observation for an unreadable source.
@@ -1132,6 +1146,10 @@ def run_chain(llm,paths,out,*,scenario,period=None,answers=None,resume=True,max_
             if not evidence:raise ChainError(f'{node} 财务问题没有可核对的实际规则引文、单元格或程序确认的材料缺项；先补齐证据，不把程序疑问交给财务')
             decision_scope=question_scope(hashes,label,current_rules,state.get('revision_id',''))
             business_owner=decision_owner(node,q,state) or node
+            if proof:=already_confirmed_marker_question(catalog,q,evidence):
+                raise ProgramError('当前材料已经明确确认同一剔除标记的处理方式；待确认说明要求以本批财务确认的内容为准。不得要求财务再次决定，也不生成用户答复；按实际已确认原文完成当前规则编制。',
+                    owner=business_owner,kind='coverage',rules=[p['unit'] for p in proof],location=proof[0]['file']+' / '+proof[0]['where'],
+                    details={'failure_code':'already_authorized_source_decision','actual_confirmed_rules':proof,'original_question':text})
             if proof:=contradicted_missing_parameter_table(catalog,q):
                 raise ProgramError('原问题所称整张参数表未提供，与实际材料相矛盾。文件和数值表均已读到；应由计算节点编制真实参数及其前置依赖，不需要财务再提供同一材料。',
                     owner=business_owner,kind='binding',location=proof['file'],details={'failure_code':'false_parameter_table_absence','actual_parameter_table':proof,'original_claim':text})
@@ -1159,12 +1177,14 @@ def run_chain(llm,paths,out,*,scenario,period=None,answers=None,resume=True,max_
         raise _Waiting()
 
     def ask(model,node,data,instructions,*,candidate=None,feedback='',review=False,think=False,owner=None,
-            candidate_validation=None,rejected_previous_review=None):
+            candidate_validation=None,rejected_previous_review=None,review_facet=None,full_candidate=None,split_on_length=False,answer_ids=None):
         guard()
         owner=owner or node
+        observation_mode=review_facet is not None
+        from bonus_agent.adaptive_review_packets import observation_review,observation_review_prompt
         # Node-specific answers only. No conversation history, other phases'
         # prompts, reference workbook, old GPT generated draft or answer.
-        payload={'current_node':node,'responsible_phase':owner,'input':data,'financial_answers':[{'question':q.text,'answer':q.answer} for q in ws.questions if question_owner(q)==owner and q.answer and not q.withdrawn]}
+        payload={'current_node':node,'responsible_phase':owner,'input':data,'financial_answers':[{'question':q.text,'answer':q.answer} for q in ws.questions if question_owner(q)==owner and q.answer and not q.withdrawn and (answer_ids is None or q.id in answer_ids)]}
         if parent_period:
             payload['period_partition']={'parent_accounting_period':parent_period,'own_effective_rule_period':label,'instruction':'本节点只编制本段有效规则与真实月份对象。原文若要求跨期全集/人员层累计，必须保留真实依赖，不得改成仅本段分母或实发合计。'}
             if owner=='roster' or node=='settlement_review':
@@ -1193,33 +1213,55 @@ def run_chain(llm,paths,out,*,scenario,period=None,answers=None,resume=True,max_
                 system+='\n只审查candidate中的当前合同。candidate_validation表示当前合同的程序校验状态（PASS仅说明程序检查通过，不替代独立业务复核）；specific_counterexample若存在才是当前待处理证据。rejected_previous_review只记录此前被拒绝、未应用的另一版本，不能把该历史字段或公式当成现候选错误；先确认实际路径和当前值。若当前候选已正确，请明确PASS。'
             if adaptive and node=='adaptive/source_inventory':
                 system+='\n材料预览all_rows、header_candidates等属于input而非候选字段。完整规则表的候选用kind=rule、rule_ranges=[]、rule_cells=[]；不要向候选新增all_rows，也不要删除不存在的输入字段。'
+            if review_facet is not None:
+                payload['review_facet']={'id':review_facet['id'],'kind':review_facet['kind'],'allowed_paths':review_facet['allowed_paths'],
+                    'global_scope':review_facet['global_scope'],'full_candidate_digest':fingerprint(full_candidate)}
+                system=observation_review_prompt(instructions,facet=review_facet)
+                system+='\n只允许修改review_facet.allowed_paths覆盖的实际路径（global_scope为true时允许有证据的实际跨表局部修订）。完整候选的程序检查已通过，不要编造缺失字段。'
+        common_context_start=len(system)
         if adaptive:
             system+='\n若确需财务答复，用普通财务人员能直接回答的大白话，一次只问一个实际选择：先说是哪份材料的哪一页/行/列、哪句话或哪个实际对象；分别说明已经识别到什么、两个材料或历史真实答复与本批原文在哪点冲突、还缺什么、为什么不能自行决定、选不同口径会影响哪部分金额或人员。每个问题用一个简明例子（明确是例子，不虚构本批实算金额），选项就是可执行业务口径，不能只写“无法判断”。若历史候选与当前明确原文不同，拒绝历史候选并按当前原文重验，历史候选不是财务授权；只有实际口径确有冲突/歧义时才让用户决定。questions每项必须写text、identified、missing、impact、decision_type（policy/binding/identity/material）、example及实际source；source用{id:真实原文ID,quote:连续原文}或{sheet:真实S编号,row:实际行,column:真实列,value:实际值}。有具体口径时给options。真实缺材料也应引用要求该材料的文字或实际相关表格；不是提供公式写法、JSON或软件操作。程序内部错误自行修正；不在问题里描述点击按钮。'
             if state.get('adaptive_primary_grain'):
                 system+='\n【本批实际层级覆盖】原件明确每个收款人员独立计奖、没有共享奖金池。通用提示中的项目/主对象在本批实际是人员本人；所有资格、工单/其它业务记录汇总、中间扣减及最终金额在确认总额前按同一人员编号计算。保留原文要求的零金额人员。总额是已算的最终人员金额之和；确认后只按同一实际人员唯一ID直接归属和展示，不能再乘系数、扣款、舍入或重分。'
-        before=vars(model.usage).copy()
+        common_suffix=system[common_context_start:]
         # Mapping and simple validation do not need high reasoning. Complex
         # local policy and final review use the configured Pro reasoning route
         # at the segmented effort; avoid spending minutes on trivial schemas.
         # Transport/JSON truncation and an incoherent independent verdict are
         # distinct protocol failures. Each has one bounded retry on the SAME
         # candidate; neither spends a Flash/business reconstruction attempt.
-        protocol_retries=set()
+        protocol_retries=set();expanded_output=False
         for protocol_attempt in range(3):
             target=(getattr(model,'think_llm',None) if think else None) or model
             tag=BASIS_PART_REASONING.set((target,'low')) if think else None
             # A scoped contract review must not consume the entire case window
             # in one 900-second request. The job budget still takes precedence;
             # unknown provider usage remains reserved and is not auto-retried.
-            limits=NODE_REQUEST_LIMITS.set((240 if think else 180,8192)) if adaptive else None
+            output_limit=8192
+            if adaptive:
+                # Do not impose the old 8k hard ceiling on all tasks or
+                # unconditionally enlarge every response. The configured
+                # reasoning budget (bounded to 16k) and one actual length
+                # counterexample determine the allowance. The provider's
+                # known output maximum, context and job budget still win.
+                if think:output_limit=max(output_limit,min(16384,int(getattr(target,'think_max_tokens',8192))))
+                if expanded_output:output_limit=16384
+                if advertised:=getattr(target,'_max_output_tokens',None):output_limit=min(output_limit,int(advertised))
+            limits=NODE_REQUEST_LIMITS.set((240 if think else 180,output_limit)) if adaptive else None
+            before=vars(model.usage).copy()
+            def delta():return {k:getattr(model.usage,k,0)-before.get(k,0) for k in ('prompt_tokens','completion_tokens','latency_s')}
             try:
                 from bonus_agent.context import ContextBudgetError,guard_packet
                 messages=[{'role':'system','content':system},{'role':'user','content':dump(payload)}]
-                guard_packet({'messages':messages},target,output_tokens=8192 if adaptive else max(8192,getattr(target,'think_max_tokens',8192) if think else 8192))
+                guard_packet({'messages':messages},target,output_tokens=output_limit if adaptive else max(8192,getattr(target,'think_max_tokens',8192) if think else 8192))
                 guard(model_request=True)
-                raw=model.chat_json(messages,max_tokens=8192,think=think)
+                raw=model.chat_json(messages,max_tokens=output_limit,think=think)
                 if adaptive and review and candidate is not None:
-                    validate_review_protocol(node,candidate,raw,data,owner=owner)
+                    if observation_mode:raw=observation_review(raw,owner=owner,task=node)
+                    validate_review_protocol(node,full_candidate if review_facet is not None else candidate,raw,data,owner=owner)
+                    if review_facet is not None:
+                        from bonus_agent.adaptive_review_packets import validate_facet_review
+                        validate_facet_review(review_facet,raw,full_candidate,owner=owner)
                 break
             except ContextBudgetError as exc:
                 if not adaptive:raise
@@ -1229,10 +1271,21 @@ def run_chain(llm,paths,out,*,scenario,period=None,answers=None,resume=True,max_
                 # T19 and the first fixed cold run: a real response reached
                 # its output limit. Keep the model/source/step, not the long
                 # incomplete reply; use a compact no-thinking JSON retry.
-                if 'json' in protocol_retries or not re.search(r'finish_reason=length|没有 JSON 对象|JSON.*(?:解析|不完整)',str(exc),re.I) or budget.check(llm):raise
-                protocol_retries.add('json')
-                event(node+'/协议恢复',False,{'error':str(exc),'action':'同一节点重新请求完整短JSON，关闭额外思考'},model=model,request=dict(model.last_call))
+                if not re.search(r'finish_reason=length|没有 JSON 对象|JSON.*(?:解析|不完整)',str(exc),re.I):raise
+                length='finish_reason=length' in str(exc);exhausted='json' in protocol_retries or bool(budget.check(llm))
+                split=adaptive and length and split_on_length
+                details={'node':node,'model':model.name,'finish_reason':model.last_call.get('finish_reason'),'input_tokens':model.last_call.get('actual_input_tokens'),
+                         'output_tokens':delta()['completion_tokens'],'requested_output_tokens':model.last_call.get('requested_output_tokens',output_limit),
+                         'candidate_digest':fingerprint(full_candidate if review_facet is not None else candidate) if candidate is not None else None,
+                         'thinking':think,'split_requested':split}
+                exc.protocol_details=details
+                event(node+'/协议恢复',False,{'error':str(exc),'actual_protocol':details,'action':'保持原候选，按真实审核职责拆片' if split else '输出协议恢复已耗尽，保留候选和已通过回执' if exhausted else '同一最小任务仅重试短完整JSON；实际长度截断时适当增加输出余量，关闭额外思考'},model=model,request=dict(model.last_call),usage_delta=delta(),review_base=candidate if review else None)
+                if split or exhausted:raise
+                protocol_retries.add('json');expanded_output=adaptive and length
                 think=False;system+='\n上次响应截断/不是完整JSON。本次只输出所需短JSON，不输出长分析、解释或与当前节点无关内容。'
+                if observation_mode:system+='没有差异只输出complete=true和空findings；有实际差异只返回最小真实补丁。'
+                elif review and candidate is not None:system+='独立审核无修改只输出PASS；有实际反例只返回最小真实补丁，不重复整份候选。'
+                else:system+='本轮仍是编制或原文抽取，必须返回当前任务要求的完整必要JSON合同及实际来源；不要只回复PASS，不得省略字段、条款或真实依赖。'
                 guard()
             except ProgramError as exc:
                 if exc.details.get('failure_code')=='context_budget':raise
@@ -1240,24 +1293,131 @@ def run_chain(llm,paths,out,*,scenario,period=None,answers=None,resume=True,max_
                 exhausted='review' in protocol_retries or bool(budget.check(llm))
                 event(node+'/协议恢复',False,{'error':str(exc),'response':raw,
                     'action':'独立复核协议重试已耗尽，保留原候选' if exhausted else '保留原候选，仅要求独立复核给出明确判定或实际补丁'},
-                    model=model,request=dict(model.last_call),review_base=candidate)
+                    model=model,request=dict(model.last_call),review_base=candidate,usage_delta=delta())
                 if exhausted:
                     exc.details={**exc.details,'local_attempts_exhausted':True,'candidate_digest':fingerprint(candidate)}
                     raise
-                protocol_retries.add('review');think=False
+                protocol_retries.add('review');think=bool(adaptive and review and candidate is not None)
                 payload['review_protocol_error']={'identified':str(exc),'received_status':raw.get('status') if isinstance(raw,dict) else None,
                     'candidate_digest':fingerprint(candidate),'actual_path_evidence':exc.details.get('cause')}
-                system+='\n上次独立复核判定和修改/提问协议冲突。原候选未变，仍须独立核对本节点实际证据及程序反例；未发现错误请明确PASS，有错误请返回REVISE及实际非空补丁或本节点允许的修订结构。确有业务疑义可返回questions对象数组，每项text、identified、missing、impact、可选options/source/examples；需有真实规则、实际缺项及一个具体对象或口径示例，不要只说无法判断。不要给出空补丁、重复原候选或长篇论述。'
+                if adaptive and review and candidate is not None:
+                    # A contradictory legacy verdict is a protocol defect,
+                    # not evidence of a wrong financial contract. Change the
+                    # response representation instead of reissuing the same
+                    # incompatible PASS/REVISE instructions.
+                    observation_mode=True
+                    system=observation_review_prompt(instructions,facet=review_facet)+common_suffix
+                    system+='\n上次回复的结论和内容不一致，原候选未变。根据当前真实原件与程序反例重新独立核验；只返回complete与真实findings，或单独真实questions。不要复述之前的结论，也不要生成空补丁。'
+                else:system+='\n上次独立复核判定和修改/提问协议冲突。原候选未变；未发现错误请明确PASS，有错误请返回REVISE及实际非空补丁或本节点允许的修订结构。'
                 guard()
             finally:
                 if tag is not None:BASIS_PART_REASONING.reset(tag)
                 if limits is not None:NODE_REQUEST_LIMITS.reset(limits)
         if not isinstance(raw,dict):raise ChainError(f'{node} 模型未返回JSON对象')
-        delta={k:getattr(model.usage,k,0)-before.get(k,0) for k in ('prompt_tokens','completion_tokens','latency_s')}
-        event(node+('/独立复核' if review else '/解析'),True,raw,model=model,request=dict(model.last_call),usage_delta=delta,
+        event(node+('/独立复核' if review else '/解析'),True,raw,model=model,request=dict(model.last_call),usage_delta=delta(),
               review_base=candidate if adaptive and review and candidate is not None else None)
         return raw
 
+    def review_binding_facets(name,data,draft,validator,*,owner):
+        """Review the actual complete mapping in bounded, addressable parts.
+
+        Never convert a partial/REVISE reply to a PASS. All facets of the
+        final validated contract must have real independent PASS responses.
+        Exact unchanged packets retain their own original reviewed evidence.
+        """
+        from bonus_agent.adaptive_review_packets import mapping_review_facets,validate_facet_review,DEFAULT_FIELD_CHUNK
+        from bonus_agent.adaptive_sources import preserve_explicit_source_columns
+        work=copy.deepcopy(draft);chunk_size=DEFAULT_FIELD_CHUNK;rule_chunk=12
+        cache=state.setdefault('adaptive_review_facet_receipts',{})
+        pending=state.setdefault('adaptive_mapping_pending',{})
+        root_input=state['task_inputs'][name]
+        saved=pending.get(name,{})
+        seen={fingerprint(work)};revisions=0;split_count=0
+        if saved.get('inputs')==root_input and saved.get('digest')==fingerprint(work) and saved.get('identity')==identity:
+            chunk_size=max(1,min(DEFAULT_FIELD_CHUNK,int(saved.get('field_chunk',DEFAULT_FIELD_CHUNK))))
+            rule_chunk=max(1,min(12,int(saved.get('rule_chunk',12))))
+            revisions=int(saved.get('revisions',0));split_count=int(saved.get('split_count',0));seen.update(saved.get('seen',[]))
+        def save_pending():
+            pending[name]={'inputs':root_input,'identity':identity,'reviewer':checker.name,'candidate':copy.deepcopy(work),
+                'digest':fingerprint(work),'field_chunk':chunk_size,'rule_chunk':rule_chunk,'revisions':revisions,'split_count':split_count,'seen':sorted(seen)}
+            event(name+'/分片待审核合同',True,{'inputs':root_input,'candidate_digest':pending[name]['digest'],'field_chunk':chunk_size,'rule_chunk':rule_chunk,
+                'actual_revisions':revisions,'action':'仅保存本地校验通过、尚待完整独立复核的真实合同；不会继承财务或模型通过判定'})
+        save_pending()
+        while True:
+            facets=mapping_review_facets(data,work,field_chunk=chunk_size,rule_chunk=rule_chunk)
+            if facets is None:return None
+            final_proofs=[];changed=False;resplit=False
+            for facet in facets:
+                fid=facet['id'];task=name+'/review_facets/'+fid
+                actual_input={'identity':identity,'reviewer':checker.name,'node':name,'facet':facet,
+                              'answers':[(q.id,q.answer) for q in ws.questions if question_owner(q)==owner and q.answer and not q.withdrawn]}
+                key=fingerprint(actual_input);state.setdefault('task_inputs',{})[task]=key;state.setdefault('task_owners',{})[task]=owner
+                old=cache.get(key,{})
+                old_response=old.get('response')
+                actual_record=next((e for e in reversed(state.get('events',[])) if e.get('node')==task+'/独立复核' and e.get('status')=='PASS'
+                    and e.get('model')==checker.name and e.get('task_input_fingerprint')==key and e.get('review_base_digest')==fingerprint(facet['candidate'])
+                    and fingerprint(e.get('result'))==old.get('response_digest')),None) if old else None
+                if actual_record is not None and isinstance(old_response,dict) and old_response.get('status')=='PASS' and fingerprint(old_response)==old.get('response_digest'):
+                    validate_review_protocol(task,work,old_response,facet['input'],owner=owner)
+                    proof=old
+                    event(task+'/重验',True,{'review_input':key,'receipt':proof['response_digest'],'action':'相同片段与实际依赖/原件/财务版本未改变，保留实际独立审核回执'})
+                else:
+                    criteria={
+                        'fields':'逐个核对本片段真实字段、物理列/重复表头、类型、原始单位、空值、缺列依据、是否忠实保存原始值。不得擅加数值限制。已确认主键及其他真实字段仅作只读依赖。',
+                        'structure':'核对本实际数据集的业务用途、原文定义的对象粒度、实际聚合与外键关系及来源之间的兼容性。程序已检查物理行范围、表头列和重复记录；只有发现违反原文的实际业务差异才提交补丁。不是人员金额或派生指标计算。',
+                        'source':'只核对指定实际物理来源是否对应本期业务对象、原文要求的筛选、排除、完整记录范围和有效表头。其他来源数组元素仅保留真实下标，只读。不要重复程序已经验证的行数和正确字段；只有具体原文/源表反例才报告差异。',
+                        'global':'核对当前实际主对象、期间、业务键、参加条件及参考来源关系；按本片段给出的每条真实原文核对其执行绑定和跨表完整性。不虚构未显示的表或规则；全局候选其他字段见实际绑定摘要。'
+                    }[facet['kind']]
+                    if name=='scope_mapping':criteria+=' source_binding_requirements仅提示需要保留的下游原始字段；本节点不编制参考表、系数、暂扣或人员分配。'
+                    elif name=='reference_mapping':criteria+=' required_basis_metrics仅表示未来计算需要的实际物理来源及字段，不在这里算指标；program_verified_authority_requirements是程序独立核对的实际原文适用范围证明，不能修改或编造恒真检查。'
+                    elif name=='adaptive/roster/mapping':criteria+=' 只绑定实际人员和份额来源，不重新计算已确认项目金额、不预设人员分配公式。'
+                    try:
+                        response=ask(checker,task,facet['input'],criteria,
+                            candidate=facet['candidate'],review=True,think=False,owner=owner,review_facet=facet,full_candidate=work,
+                            candidate_validation={'status':'PASS','candidate_digest':fingerprint(work),'scope':'完整合同实际程序校验已通过；本轮独立审核指定片段'})
+                    except (LLMError,ProgramError) as exc:
+                        # A larger response allowance did not suffice for this
+                        # facet. Split the actual field/rule group, not the
+                        # same full contract or its financial formula.
+                        too_large=isinstance(exc,LLMError) and 'finish_reason=length' in str(exc) or isinstance(exc,ProgramError) and exc.details.get('failure_code')=='context_budget'
+                        if too_large and split_count<3 and ((facet['kind']=='fields' and chunk_size>1) or (facet['kind']=='global' and rule_chunk>1 and len(facet['rule_ids'])>1)):
+                            old_sizes=(chunk_size,rule_chunk)
+                            if facet['kind']=='fields':chunk_size=max(1,chunk_size//2)
+                            else:rule_chunk=max(1,rule_chunk//2)
+                            split_count+=1;resplit=True;save_pending();event(task+'/细分',True,{'actual_protocol':getattr(exc,'protocol_details',{}),'before':old_sizes,'after':[chunk_size,rule_chunk],
+                                'action':'实际原文和合同不变，按更小字段/规则片段重新复核；保留未改变的实际回执'});break
+                        raise
+                    if unresolved_questions(response):return work,response,None
+                    if response.get('status')=='REVISE':
+                        if revisions>=3:
+                            raise ProgramError('独立分片审核已达到有限实质修订次数，仍有真实反例；保留最新实际合同和未解决审核意见',owner=owner,kind='contract',
+                                details={'failure_code':'review_facet_no_progress','facet':fid,'task':name,'local_attempts_exhausted':True,'actual_candidate_digest':fingerprint(work),'actual_review':response})
+                        validate_facet_review(facet,response,work,owner=owner)
+                        revised=reviewed_candidate(task,work,response,facet['input'],owner=owner,adaptive=True)
+                        preserve_explicit_source_columns(catalog,work,revised,owner=owner)
+                        validator(revised)
+                        digest=fingerprint(revised)
+                        if digest in seen:
+                            raise ProgramError('分片审核补丁没有产生新的可验证合同或回到已尝试版本；不能把重复修订当成通过',owner=owner,kind='contract',
+                                details={'failure_code':'review_facet_no_progress','facet':fid,'task':name,'local_attempts_exhausted':True,'actual_candidate_digest':digest,'actual_review':response})
+                        seen.add(digest);revisions+=1;work=revised;changed=True
+                        event(task+'/补丁重验',True,{'review_input':key,'actual_patches':response['patches'],'new_candidate_digest':digest,
+                            'action':'完整合同实际校验通过；重新独立核对受影响片段后才可产生最终PASS'});save_pending();break
+                    proof={'status':'PASS','reviewer':checker.name,'task':task,'input':key,'fragment_digest':fingerprint(facet['candidate']),
+                           'response':copy.deepcopy(response),'response_digest':fingerprint(response),'rule_ids':facet['rule_ids']}
+                    cache[key]=proof
+                final_proofs.append(proof)
+            if changed or resplit:continue
+            if len(final_proofs)!=len(facets):raise ProgramError('分片独立复核缺少实际片段回执',owner=owner,kind='coverage')
+            finalized=fingerprint(work);validator(work)
+            if fingerprint(work)!=finalized:
+                digest=fingerprint(work)
+                if digest in seen or revisions>=3:raise ProgramError('完整合同在有限修订后仍不稳定，不能保存独立审核通过',owner=owner,kind='contract',details={'failure_code':'review_facet_no_progress','task':name,'local_attempts_exhausted':True})
+                seen.add(digest);revisions+=1;save_pending();continue
+            final={'candidate_digest':fingerprint(work),'reviewer':checker.name,'facets':[{'id':f['id'],'task':p['task'],'input':p['input'],'response_digest':p['response_digest'],'rules':f['rule_ids']} for f,p in zip(facets,final_proofs)]}
+            final['digest']=fingerprint(final);state.setdefault('adaptive_mapping_reviews',{})[name]=final
+            event(name+'/分片复核完成',True,{'receipt':final,'action':'完整当前合同的每个实际片段均由独立模型明确PASS，全部原文和跨表一致性已重验'})
+            return work,{'status':'PASS','reason':f'实际完整合同共{len(facets)}个独立审核片段均明确PASS；局部补丁后的全合同和受影响证据已重新验证'},final
     def prior_local_repair(name,owner,inputs,current_feedback=None):
         """Recover only a failure of the identical task and evidence version."""
         handoff=repairs.local_handoff(state,name,inputs)
@@ -1280,10 +1440,13 @@ def run_chain(llm,paths,out,*,scenario,period=None,answers=None,resume=True,max_
         old_error['details']={**old_details,'prior_failed_round':handoff.get('round'),'repeat_count':count}
         return handoff,old_error
 
-    def node(name,data,instructions,validator,*,owner=None,archive_epoch=None,structure_only=False,initial_candidate=None,memory_proof=None,case_archive_draft=None):
+    def node(name,data,instructions,validator,*,owner=None,archive_epoch=None,structure_only=False,initial_candidate=None,memory_proof=None,case_archive_draft=None,answer_ids=None):
         # Reuse only exact current node execution+sources, not mere successful
         # status from a previous amount or unverified candidate.
         owner=owner or name
+        if adaptive and name=='adaptive/source_inventory':
+            from bonus_agent.adaptive_questions import inventory_answer_ids
+            answer_ids=inventory_answer_ids(ws.questions)
         if structure_only and (not adaptive or not name.startswith('adaptive/') or not name.endswith('/outline')):
             raise ProgramError('仅非金额分组结构可由程序直接复核',owner=owner)
         state.setdefault('task_owners',{})[name]=owner
@@ -1295,10 +1458,12 @@ def run_chain(llm,paths,out,*,scenario,period=None,answers=None,resume=True,max_
             scoped=rv.feedback_context(out,revision,name,state,data,diagnosed=bool(state.get('feedback',{}).get(name)))
             rules=rv.rules_for_node(current_rules,name)
         if rules:data={**data,'authorized_rule_versions':rules}
-        inputs_payload={'identity':identity,'node':name,'data':data,'instructions':instructions,'answers':[(q.id,q.answer) for q in ws.questions if question_owner(q)==owner and q.answer and not q.withdrawn]}
+        inputs_payload={'identity':identity,'node':name,'data':data,'instructions':instructions,'answers':[(q.id,q.answer) for q in ws.questions if question_owner(q)==owner and q.answer and not q.withdrawn and (answer_ids is None or q.id in answer_ids)]}
         if structure_only:inputs_payload['validation_mode']='structural_outline_only'
         if (initial:=state.get('initial_instruction')) and initial['owner']==owner:inputs_payload['initial_note']=initial['text']
-        semantic_inputs=fingerprint(inputs_payload)
+        if adaptive and name=='adaptive/source_inventory' and not scoped:
+            semantic_inputs=fingerprint({'policy':'physical_inventory_answer_scope_v2','profile':ph,**{k:v for k,v in inputs_payload.items() if k!='identity'}})
+        else:semantic_inputs=fingerprint(inputs_payload)
         if scoped:data={**data,'financial_revision':scoped};inputs_payload['data']=data
         inputs=fingerprint(inputs_payload)
         if adaptive:state.setdefault('task_inputs',{})[name]=inputs
@@ -1330,8 +1495,14 @@ def run_chain(llm,paths,out,*,scenario,period=None,answers=None,resume=True,max_
                         # the actual source quotes before seeing Flash's work.
                         raw=ask(checker,audit_task,{'period':label,'units':audit_units},
                             instructions+'\n【独立原文核验】不看其他模型候选；先独立识别每个真实原文单元必须落实的义务，特别是排除、例外、条件判断、资金与人员去向。只引用连续实际原文，不能把会改变范围或金额的规则归背景。不要预测金额。输出完整units对象。',
-                            feedback=audit_feedback,review=True,think=bool(audit_attempt),owner=owner)
-                        if unresolved_questions(raw):question(owner,unresolved_questions(raw)[0])
+                            feedback=audit_feedback,review=True,think=bool(audit_attempt),owner=owner,answer_ids=answer_ids)
+                        if unresolved_questions(raw):
+                            try:question(owner,unresolved_questions(raw)[0])
+                            except ProgramError as exc:
+                                if exc.details.get('failure_code') not in ('already_authorized_source_decision','false_parameter_table_absence'):raise
+                                audit_feedback=dump(exc.diagnostic());event(audit_task,False,{'diagnostic':exc.diagnostic(),'attempt':audit_attempt+1,'action':'当前实际原件已提供问题所称缺项，只重编本规则片段，不需要财务答复'})
+                                if audit_attempt:raise
+                                continue
                         raw.pop('questions',None)
                         try:validate_clause_chunk(audit_units,raw)
                         except ProgramError as exc:
@@ -1372,12 +1543,26 @@ def run_chain(llm,paths,out,*,scenario,period=None,answers=None,resume=True,max_
                     'evidence':exc.evidence,'next':'新绑定必须由独立模型复核，不继承错误来源的旧回执'})
                 return repaired
             return None
+        from bonus_agent.adaptive_review_packets import MAPPING_NODES,revalidated_authority_receipt
+        is_mapping=adaptive and name in MAPPING_NODES
         draft=None; feedback=scoped_node_feedback(state,name,owner,data,adaptive=adaptive);last_program_error=None
         seen_invalid=set();seen_review_failures=set()
         prior=state['receipts'].get(name,{})
         if prior.get('status')=='PASS' and (prior.get('inputs')==inputs or not scoped and prior.get('semantic_inputs',prior.get('inputs'))==semantic_inputs) and name in state['specs'] and prior.get('output')==fingerprint(state['specs'][name]):
             try:
-                validator(state['specs'][name]);prior.update(source_receipt);event(name,True,{'reused':True,'confidence':prior.get('confidence')});return state['specs'][name]
+                previous_mapping=copy.deepcopy(state['specs'][name]) if is_mapping else None
+                validator(state['specs'][name])
+                if is_mapping and prior.get('output')!=fingerprint(state['specs'][name]):
+                    authority_update=revalidated_authority_receipt(previous_mapping,state['specs'][name],prior,checker.name) if name=='reference_mapping' else None
+                    if authority_update:
+                        state['receipts'][name]={**authority_update,**source_receipt}
+                        event(name,True,{'receipt':state['receipts'][name],'recovered':'实际映射、字段和检查完全相同；仅程序持有的原件权限证据重验，保留真实映射独立审核'})
+                        return state['specs'][name]
+                    else:
+                        draft=copy.deepcopy(state['specs'][name]);state['receipts'].pop(name,None)
+                        event(name+'/原审核版本变化',True,{'action':'本地规范化改变了映射合同的实际字节，需要新的独立复核，不复用旧PASS'})
+                else:
+                    prior.update(source_receipt);event(name,True,{'reused':True,'confidence':prior.get('confidence')});return state['specs'][name]
             except HistoryCoverageError as exc:
                 feedback=str(exc);draft=repair_history(exc,state['specs'][name]);state['receipts'].pop(name,None)
             except ProgramError as exc:
@@ -1399,6 +1584,17 @@ def run_chain(llm,paths,out,*,scenario,period=None,answers=None,resume=True,max_
                     feedback=dump(old_error)
                     event(name+'/恢复实际反例',True,{'prior_round':handoff.get('round'),'failure_code':handoff.get('failure_code'),
                         'action':'同一输入的下一轮直接携带上轮真实反例和局部修复步骤；不从无反馈候选重开'})
+        if is_mapping and draft is None and not feedback:
+            saved=state.get('adaptive_mapping_pending',{}).get(name,{})
+            if saved.get('inputs')==inputs and saved.get('identity')==identity and saved.get('reviewer')==checker.name and isinstance(saved.get('candidate'),dict) and saved.get('digest')==fingerprint(saved['candidate']):
+                witness=next((e for e in reversed(state.get('events',[])) if e.get('node')==name+'/分片待审核合同' and e.get('status')=='PASS'
+                    and isinstance(e.get('result'),dict) and e['result'].get('inputs')==inputs and e['result'].get('candidate_digest')==saved['digest']),None)
+                if witness is not None:
+                    try:
+                        recovered=copy.deepcopy(saved['candidate']);validator(recovered)
+                        if fingerprint(recovered)==saved['digest']:
+                            draft=recovered;event(name+'/分片接续',True,{'candidate_digest':saved['digest'],'action':'真实相同来源、财务版本及未完成候选；只续跑尚未审核通过的片段'})
+                    except (ChainError,KeyError,TypeError,ValueError,IndexError):pass
         # A precise human amendment changes only its declared field in the
         # previously accepted contract. Rebinding the entire node would let
         # a model alter unrelated values. It still gets independent review.
@@ -1422,20 +1618,25 @@ def run_chain(llm,paths,out,*,scenario,period=None,answers=None,resume=True,max_
         # premise of an old rejection (notably the authoritative population
         # and reverse reference cardinality). A raw draft that now validates
         # is useful, but its historical REVISE verdict is not a new review.
-        fresh_reference_review=adaptive and name=='reference_mapping' and archive_epoch is not None
+        fresh_mapping_review=is_mapping
         if draft is None and not feedback and (same_source_binding or not scoped and owner not in state.get('revision_owners',[]) and not any(q.answer and not q.withdrawn for q in ws.questions if question_owner(q)==owner)):
             prior_candidate=state.get('prior_accepted_specs',{}).get(name)
             if prior_candidate and prior_candidate['receipt'].get('archive_epoch')==archive_epoch and (not same_source_binding or prior_candidate['receipt'].get('reviewer')==checker.name):
                 try:
                     recovered=copy.deepcopy(prior_candidate['spec']);validator(recovered)
-                    state['specs'][name]=jsonable(recovered)
-                    state['receipts'][name]={**prior_candidate['receipt'],**source_receipt,'inputs':inputs,'output':fingerprint(recovered),
-                        'semantic_inputs':semantic_inputs,'confidence':'real_archived_model_response_revalidated','recovered':True}
-                    event(name,True,{'receipt':state['receipts'][name],'recovered':'已接受的原模型合同按原件重新核验'});return recovered
+                    authority_update=revalidated_authority_receipt(prior_candidate['spec'],recovered,prior_candidate['receipt'],checker.name) if name=='reference_mapping' else None
+                    if is_mapping and prior_candidate['receipt'].get('output')!=fingerprint(recovered) and not authority_update:
+                        draft=recovered
+                        event(name+'/原审核版本变化',True,{'action':'原已核对合同的实际内容变化，作为当前编制候选保留，重新独立复核'})
+                    else:
+                        state['specs'][name]=jsonable(recovered)
+                        state['receipts'][name]={**(authority_update or prior_candidate['receipt']),**source_receipt,'inputs':inputs,'output':fingerprint(recovered),
+                            'semantic_inputs':semantic_inputs,'confidence':authority_update['confidence'] if authority_update else 'real_archived_model_response_revalidated','recovered':True}
+                        event(name,True,{'receipt':state['receipts'][name],'recovered':'已接受的原模型合同按原件重新核验'});return recovered
                 except HistoryCoverageError as exc:
                     feedback=str(exc);draft=repair_history(exc,recovered)
                 except (ChainError,KeyError,TypeError,ValueError,IndexError):pass
-            if fresh_reference_review and draft is None and not feedback and not scoped:
+            if fresh_mapping_review and draft is None and not feedback and not scoped:
                 epoch=source_binding_epoch(state);old_state=rv.state_of(old) or {}
                 same_old_epoch=resume and bool(old_state) and source_binding_epoch(old_state)==epoch
                 if same_source_binding or same_old_epoch:
@@ -1445,7 +1646,7 @@ def run_chain(llm,paths,out,*,scenario,period=None,answers=None,resume=True,max_
                     # after a real independent review already rejected that
                     # same input version. A transport interruption before
                     # the review returns still permits a resume.
-                    reviewed_rounds={e.get('round') for e in state.get('events',[]) if e.get('node')==name+'/独立复核' and isinstance(e.get('result'),dict) and e['result'].get('status') in ('PASS','REVISE')}
+                    reviewed_rounds={e.get('round') for e in state.get('events',[]) if (e.get('node')==name+'/独立复核' or e.get('node','').startswith(name+'/review_facets/') and e.get('node','').endswith('/独立复核')) and isinstance(e.get('result'),dict) and e['result'].get('status') in ('PASS','REVISE')}
                     excluded={e['result']['raw_candidate_digest'] for e in state.get('events',[]) if e.get('node')==name+'/archived_binding_revalidation' and isinstance(e.get('result'),dict) and e['result'].get('inputs')==inputs and e.get('round') in reviewed_rounds and 'raw_candidate_digest' in e['result']}
                     draft,proof=revalidate_archived_binding_draft(history,name,validator,epoch=epoch,legacy_stable=legacy_stable,excluded=excluded)
                     if draft is not None:
@@ -1464,7 +1665,7 @@ def run_chain(llm,paths,out,*,scenario,period=None,answers=None,resume=True,max_
             if binding_epoch_recovery:
                 binding_history=[e for e in binding_history if e.get('node')!=name+'/独立复核' or
                     (e.get('model')==checker.name and isinstance(e.get('review_base'),dict) and e.get('review_base_digest')==fingerprint(e['review_base']))]
-            history=archived_candidates(binding_history+state.get('events',[]),name) if not fresh_reference_review and draft is None and not feedback and (archive_epoch is None or binding_epoch_recovery) else []
+            history=archived_candidates(binding_history+state.get('events',[]),name) if not fresh_mapping_review and draft is None and not feedback and (archive_epoch is None or binding_epoch_recovery) else []
             old_draft,old_review=history[-1] if history else (None,None)
             for prior_draft,prior_review in reversed(history):
                 if not prior_draft or not prior_review or unresolved_questions(prior_draft) or unresolved_questions(prior_review):continue
@@ -1525,7 +1726,7 @@ def run_chain(llm,paths,out,*,scenario,period=None,answers=None,resume=True,max_
             try:
                 if draft is None:
                     rejected_previous_review=None
-                    draft=ask(llm,name,data,instructions+('\n原材料仍需绑定；已授权结构化规则由程序覆盖明确字段，其他字段必须引用原件。' if rules else ''),feedback=feedback,think=False,owner=owner)
+                    draft=ask(llm,name,data,instructions+('\n原材料仍需绑定；已授权结构化规则由程序覆盖明确字段，其他字段必须引用原件。' if rules else ''),feedback=feedback,think=False,owner=owner,answer_ids=answer_ids)
                 try:
                     validator(draft)
                     if unresolved_questions(draft):invalid='候选提出未决业务问题：'+dump(unresolved_questions(draft))
@@ -1536,6 +1737,12 @@ def run_chain(llm,paths,out,*,scenario,period=None,answers=None,resume=True,max_
                 except ProgramError as exc:
                     if not adaptive or exc.owner!=owner:raise
                     if exc.details.get('uncompiled_plan_dependencies') or exc.details.get('record_scope_replan'):raise
+                    if name in ('scope_mapping','reference_mapping') and exc.kind=='coverage' and isinstance(exc.details.get('missing'),list) and exc.details['missing']:
+                        # Ask for the responsibility of the real missing
+                        # clauses before wasting full mapping reviews on an
+                        # impossible obligation. If still owned here, the
+                        # outer repair ledger retains the exact counterexample.
+                        exc.details={**exc.details,'early_ownership_review':True,'task':name};raise
                     validation_error=last_program_error=exc;invalid=dump(exc.diagnostic())
                 except (ChainError,KeyError,TypeError,ValueError,IndexError) as exc:invalid=str(exc)
                 if adaptive and invalid:
@@ -1573,10 +1780,26 @@ def run_chain(llm,paths,out,*,scenario,period=None,answers=None,resume=True,max_
                 # counterexample, not a literal-wrapper/JSON spelling issue.
                 semantic_error=last_program_error is None or last_program_error.kind in ('coverage','binding','data','duplicate','material')
                 deep_review=(attempt>0 and bool(invalid or feedback) and semantic_error) if adaptive else (owner in ('project_policy','coefficient_policy','hold_policy') or bool(invalid))
-                review=ask(checker,name,review_data,instructions+('\n已授权规则必须按版本记录解释，不可用被明确替代的原口径否定新版本。' if rules else ''),candidate=draft,
-                           feedback=invalid if adaptive else invalid or (feedback if rejected_previous_review is None else ''),review=True,think=deep_review,owner=owner,
-                           candidate_validation={'status':'FAIL' if invalid else 'PASS','candidate_digest':fingerprint(draft)},
-                           rejected_previous_review=rejected_previous_review)
+                facet_proof=None;segmented=None
+                from bonus_agent.adaptive_review_packets import MAPPING_NODES,mapping_review_needed
+                if adaptive and name in MAPPING_NODES and not invalid:
+                    if (scope_proof:=state.get('adaptive_scope_normalization_proofs')) and scope_proof.get('candidate_digest')==fingerprint(draft):review_data={**review_data,'program_verified_scope_equivalences':scope_proof['proofs']}
+                    saved=state.get('adaptive_mapping_pending',{}).get(name,{})
+                    if mapping_review_needed(name,draft) or saved.get('inputs')==inputs and saved.get('digest')==fingerprint(draft):
+                        segmented=review_binding_facets(name,review_data,draft,validator,owner=owner)
+                if segmented is not None:draft,review,facet_proof=segmented
+                else:
+                    try:
+                        review=ask(checker,name,review_data,instructions+('\n已授权规则必须按版本记录解释，不可用被明确替代的原口径否定新版本。' if rules else ''),candidate=draft,
+                                   feedback=invalid if adaptive else invalid or (feedback if rejected_previous_review is None else ''),review=True,think=deep_review,owner=owner,
+                                   candidate_validation={'status':'FAIL' if invalid else 'PASS','candidate_digest':fingerprint(draft)},
+                                   rejected_previous_review=rejected_previous_review,split_on_length=adaptive and name in MAPPING_NODES and not invalid and mapping_review_needed(name,draft),answer_ids=answer_ids)
+                    except (LLMError,ProgramError) as exc:
+                        split_reason=(isinstance(exc,LLMError) and 'finish_reason=length' in str(exc) or isinstance(exc,ProgramError) and exc.details.get('failure_code')=='context_budget')
+                        if not (adaptive and name in MAPPING_NODES and not invalid and split_reason):raise
+                        segmented=review_binding_facets(name,review_data,draft,validator,owner=owner)
+                        if segmented is None:raise
+                        draft,review,facet_proof=segmented
                 if unresolved_questions(review):
                     # A separately sourced reviewer has identified a real
                     # unresolved rule, not a guessed default or technical bug.
@@ -1603,15 +1826,31 @@ def run_chain(llm,paths,out,*,scenario,period=None,answers=None,resume=True,max_
                 draft.pop('questions',None)
                 if locked_contract and fingerprint(draft)!=locked_contract:
                     raise rv.RevisionError('独立复核建议改变未获本次授权的其他字段；保留具体反例，需单独发起异议：'+str(review.get('reason','')))
+                if facet_proof and facet_proof['candidate_digest']!=fingerprint(draft):raise ProgramError('分片复核回执不对应最终完整候选',owner=owner,kind='coverage')
                 state['specs'][name]=jsonable(draft)
                 state['receipts'][name]={**source_receipt,'status':'PASS','inputs':inputs,'semantic_inputs':semantic_inputs,'output':fingerprint(draft),'reviewer':checker.name,
                     'review':review['reason'] if 'reason' in review else '', 'confidence':'source_verified+independent_model+local_validation'}
+                if facet_proof:
+                    state['receipts'][name].update(confidence='source_verified+independent_model_facets+local_validation',facet_review_digest=facet_proof['digest'])
                 if archive_epoch is not None:state['receipts'][name]['archive_epoch']=archive_epoch
                 state.get('feedback',{}).pop(name,None)
                 if adaptive:repairs.resolve_local(state,name,inputs,receipt=state['receipts'][name],round_number=rnd['n'])
+                if is_mapping:state.get('adaptive_mapping_pending',{}).pop(name,None)
                 event(name,True,{'receipt':state['receipts'][name]});return draft
             except _Waiting:raise
-            except (RunBudgetError,LLMError):raise
+            except (RunBudgetError,LLMError) as exc:
+                actual_error=validation_error or last_program_error
+                if adaptive and not isinstance(exc,RunBudgetError) and getattr(exc,'protocol_details',None) and actual_error is not None:
+                    # A received incomplete reviewer reply must not erase
+                    # the actual independently reproducible program issue,
+                    # including a malformed subsequent *compiler* response.
+                    actual_error.details={**actual_error.details,'actual_output_protocol':exc.protocol_details,'task':name}
+                    feedback=dump(actual_error.diagnostic());draft=None;rejected_previous_review=None
+                    event(name,False,{'diagnostic':actual_error.diagnostic(),'actual_protocol':exc.protocol_details,'action':'保留此前真实程序反例；按实际责任重新编制/调整公式分组，不把后续半截回复当成新的材料问题','attempt':attempt+1})
+                    if attempt<2:continue
+                    actual_error.details['local_attempts_exhausted']=True
+                    raise actual_error from exc
+                raise
             except rv.RevisionError:raise
             except HistoryMaterialMissing:raise
             except HistoryCoverageError as exc:
@@ -1619,7 +1858,7 @@ def run_chain(llm,paths,out,*,scenario,period=None,answers=None,resume=True,max_
                 event(name,False,{'identified':name,'missing':feedback,'impact':'独立复核未接受实际历史覆盖；只修复本节点','attempt':attempt+1})
             except ProgramError as exc:
                 if not adaptive or exc.owner!=owner:raise
-                if exc.details.get('uncompiled_plan_dependencies') or exc.details.get('record_scope_replan'):
+                if exc.details.get('uncompiled_plan_dependencies') or exc.details.get('record_scope_replan') or exc.details.get('early_ownership_review'):
                     event(name,False,{'diagnostic':exc.diagnostic(),'action':'实际前置依赖或子记录粒度已有程序证据，交由程序重新调度；不再次请求模型或提问财务'})
                     raise
                 if exc.details.get('local_attempts_exhausted'):
@@ -2129,6 +2368,13 @@ def run_chain(llm,paths,out,*,scenario,period=None,answers=None,resume=True,max_
         error=str(exc)
         if adaptive:
             details=budget.snapshot() if isinstance(exc,(LLMError,RunBudgetError)) else {}
+            if isinstance(exc,LLMError) and not isinstance(exc,RunBudgetError) and (protocol:=getattr(exc,'protocol_details',None)):
+                details={**details,'actual_output_protocol':protocol}
+                execution_stop_context={'guidance_version':1,'category':'program','failure_code':'model_output_protocol','title':'模型回复没有完整返回；已保留本次实际候选和通过的核验，不是已证实的材料缺失。',
+                    'item':protocol.get('node',active_node),'identified':f"{protocol.get('model','模型')} 本次输入 {protocol.get('input_tokens','未知')} tokens，已返回 {protocol.get('output_tokens','未知')} tokens，实际输出上限 {protocol.get('requested_output_tokens','未知')}；响应结束状态 {protocol.get('finish_reason','未知')}。",
+                    'cause':'回复被长度限制截断或无法解析为完整结构。程序不会执行半截JSON，也不会把缺少审核结论的合同标为通过。',
+                    'missing':'当前最小审核片段仍需要有效、完整的独立判定或有证据的局部修订。','impact':'只影响该节点及实际下游；已完成的无关原文回执和财务确认保留。',
+                    'advice':'保留现有材料；恢复应按实际失败片段缩小请求或调整其可用输出余量，不能通过重新猜规则或略过审核完成。'}
             if isinstance(exc,RunBudgetError) and error.startswith('达到最大步数'):
                 p=budget.model_step_status(max(0,llm.usage.calls-u0.get('calls',0)));details={**details,'model_request_progress':p,'audit_events':len(steps)}
                 execution_stop_context={'guidance_version':1,'category':'budget','failure_code':'step_budget',
@@ -2137,7 +2383,7 @@ def run_chain(llm,paths,out,*,scenario,period=None,answers=None,resume=True,max_
                     'cause':'本次运行的请求次数保护生效，下一次模型请求尚未发出。','missing':'需要继续处理尚未通过的节点；之前已通过的原文、绑定和核验记录不会丢失。',
                     'impact':'尚未完成的结果不予发布。累计 token、时间限制以及原业务反例的纠错次数均保留。',
                     'advice':'可以从同一个案卷继续。程序在共享费用和时间仍有余量时有限接续；如果相同反例没有变化，仍会停止。'}
-            repairs.record_stop(state,epoch=source_binding_epoch(state),profile=ph,round_number=rnd['n'],category='budget' if isinstance(exc,RunBudgetError) else 'provider' if isinstance(exc,LLMError) else 'financial_revision',owner=active_node,message=error,details=details)
+            repairs.record_stop(state,epoch=source_binding_epoch(state),profile=ph,round_number=rnd['n'],category='budget' if isinstance(exc,RunBudgetError) else 'output_protocol' if getattr(exc,'protocol_details',None) else 'provider' if isinstance(exc,LLMError) else 'financial_revision',owner=active_node,message=error,details=details)
     except Exception as exc:
         error=f'固定链路程序错误 {type(exc).__name__}: {exc}'
         state['technical_traceback']=traceback.format_exc()

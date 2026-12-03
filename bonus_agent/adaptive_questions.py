@@ -17,6 +17,137 @@ def question_scope(files,period,rules,revision):
     return fingerprint({'files':files,'period':period,'rules':rules})
 
 
+SOURCE_ANSWER_SCOPE_VERSION='physical_source_unit_v2'
+
+
+def _question_dict(q):return q.model_dump(mode='json') if hasattr(q,'model_dump') else q
+
+
+def source_answer_pairs(questions):
+    """Actual scope answers in stable recorded order, never suggestions."""
+    result=[]
+    for item in questions:
+        q=_question_dict(item)
+        if isinstance(q,dict) and q.get('id') and q.get('answer') and not q.get('withdrawn') and (q.get('related')=='scope_mapping' or q.get('decision_owner')=='scope_mapping'):
+            result.append((q['id'],q['answer']))
+    return result
+
+
+def source_unit_answer_ids(unit,questions):
+    """A raw-source extraction sees only decisions cited for that source.
+
+    Original evidence remains immutable; actual answer authority is a
+    separate unit. Exact verified quote/location or actual cell row is the
+    dependency. A legacy/unlocalized answer conservatively remains global.
+    No keyword-similarity or expected-result memory is authority.
+    """
+    answer_ids={i for i,_ in source_answer_pairs(questions)};result=set()
+    file=str(unit.get('file',''));where=str(unit.get('where',''));raw=normalized(unit.get('active_text',unit.get('text','')))
+    authority=unit.get('authority') or {}
+    for item in questions:
+        q=_question_dict(item)
+        if not isinstance(q,dict) or q.get('id') not in answer_ids:continue
+        qid=q['id']
+        if authority.get('kind')=='question_answer' and str(authority.get('id'))==qid:result.add(qid);continue
+        evidence=[e for e in q.get('evidence',[]) if isinstance(e,dict) and e.get('ok') and e.get('file') and e.get('quote')]
+        if not evidence:result.add(qid);continue  # fail closed on old unscoped evidence
+        for e in evidence:
+            loc=str(e['file']);quote=normalized(e['quote'])
+            if e.get('kind')=='original_quote' and loc==file+' / '+where and (quote in raw or unit.get('source_segment')):
+                result.add(qid);break
+            if e.get('kind')=='physical_cell' and loc.startswith(file+'/'):
+                # Native spreadsheet source units can be a whole physical
+                # row or a cell. Only the actual sheet/row and literal value
+                # link; a different file/row is not affected by this answer.
+                cell=loc[len(file)+1:];m=re.fullmatch(r'(.+)!([A-Z]+)(\d+)',cell)
+                if m and (where==m[1]+'!'+m[3] or where==cell) and quote in raw:result.add(qid);break
+        # If the answer actually supersedes this unit, the unit's active
+        # text/authority digest changes independently of this association.
+    return result
+
+
+def source_unit_answer_key(unit,questions):
+    ids=source_unit_answer_ids(unit,questions)
+    return fingerprint([(i,a) for i,a in source_answer_pairs(questions) if i in ids])
+
+
+def compatible_source_answer_proof(proof,unit_key,global_key):
+    if proof.get('answer_scope_version')==SOURCE_ANSWER_SCOPE_VERSION:return proof.get('answer_key')==unit_key
+    # Old proofs that actually saw no answer can be retained for a unit with
+    # no newly relevant answer. Old nonempty global context is not silently
+    # upgraded to a new scoped proof when that context changes.
+    return proof.get('answer_key')==global_key or proof.get('answer_key')==fingerprint([])==unit_key
+
+
+def inventory_answer_ids(questions):
+    """Material identity/purpose answers can affect inventory, not rates."""
+    return {q['id'] for item in questions if isinstance((q:=_question_dict(item)),dict)
+            and q.get('id') and q.get('answer') and not q.get('withdrawn') and q.get('decision_type') in ('material','binding')
+            and (q.get('related')=='scope_mapping' or q.get('decision_owner')=='scope_mapping')}
+
+
+def current_authority_documents(units,period):
+    """Exact current-period authority and explicit precedence, not filenames."""
+    authority={};p=normalized(period)
+    for uid,u in units.items():
+        q=normalized(u.get('active_text',u.get('text','')))
+        if (not u.get('superseded_entirely') and re.search(r'(?:本|该)(?:文件|说明|文档).{0,45}(?:记录|汇总|说明).{0,55}(?:已取得|已经|已获|真实|实际).{0,16}财务确认',q)
+                and re.search(r'待确认事项.{0,35}(?:以下|下列).{0,35}(?:已确认|已经确认).{0,15}为准',q)
+                and re.search(r'(?:适用于|适用范围:)'+re.escape(p)+r'(?![\d~～\-至到年月份])',q)):
+            authority[u['file']]={'unit':uid,'file':u['file'],'where':u['where'],'quote':u.get('active_text',u['text'])}
+    return authority
+
+
+def confirmed_marker_evidence(units,period):
+    """Find current explicit confirmation, not a filename or example.
+
+    Only a document with actual current-batch confirmation/precedence
+    statement for this exact period can resolve a tentative marker note.
+    All business values are literal in the supplied original evidence.
+    """
+    authority=current_authority_documents(units,period);markers=[]
+    if not authority:return markers
+    pattern=r'「([^」]+)」列(?:值)?(?:为|等于|标记为)「([^」]+)」[^。；;]{0,80}?(?:不参与(?:核算|计算|统计)|不纳入(?:核算|计算|统计)|均排除|全部排除)'
+    for uid,u in units.items():
+        text=u.get('active_text',u.get('text',''));q=normalized(text)
+        if u.get('file') not in authority or u.get('superseded_entirely') or re.search(r'例如|示例|是否|待确认|例外|豁免|除外',q):continue
+        for m in re.finditer(pattern,text):
+            heading,value=m[1].strip(),m[2].strip()
+            # A different explicit authoritative directive about the same
+            # marker must be resolved by finance, not this normalizer.
+            contradiction=any(v.get('file') in authority and normalized(heading) in normalized(v.get('text','')) and normalized(value) in normalized(v.get('text',''))
+                and re.search(r'仍参与|仍纳入|仍计算|不排除|不剔除|不得排除|不得剔除|不采用.{0,18}标记|例外|豁免',normalized(v.get('text',''))) for v in units.values())
+            if not contradiction:markers.append({'unit':uid,'file':u['file'],'where':u['where'],'quote':m.group(0),'heading':heading,'value':value,'authority':authority[u['file']]})
+    return markers
+
+
+def attach_confirmed_marker_notes(catalog,units,period):
+    """Supply the exact already-confirmed clause to its tentative unit."""
+    markers=confirmed_marker_evidence(units,period);proofs={}
+    for uid,u in units.items():
+        text=normalized(u.get('active_text',u.get('text','')))
+        if u.get('authority') or not re.search(r'是否(?:采用|使用|按|执行)|待确认',text) or not re.search(r'以.*(?:财务确认|确认及规则|已确认).{0,12}为准',text):continue
+        matched=[m for m in markers if normalized('「'+m['heading']+'」列') in text and (normalized('标记'+m['value']) in text or normalized(m['value']+'标记') in text)
+                and m['unit']!=uid]
+        if not matched:continue
+        u['current_confirmed_marker_evidence']=matched;catalog.blocks[uid]=u;proofs[uid]=matched
+    return proofs
+
+
+def already_confirmed_marker_question(catalog,question,evidence):
+    """A repeated question is an inconsistent interpretation, not new consent."""
+    if catalog is None or question.get('decision_type')!='policy' or question.get('answer'):return None
+    q=normalized(str(question.get('text',''))+' '+str(question.get('missing','')))
+    if not re.search(r'是否(?:采用|使用|按|执行)|是否.*(?:纳入|排除|参与)',q):return None
+    matches=[]
+    for u in catalog.blocks.values():
+        if not u.get('current_confirmed_marker_evidence'):continue
+        if not any(e.get('ok') and e.get('file')==u['file']+' / '+u['where'] and normalized(e.get('quote','')) in normalized(u['text']) for e in evidence):continue
+        matches.extend(m for m in u['current_confirmed_marker_evidence'] if normalized(m['value']) in q)
+    unique={fingerprint(m):m for m in matches}
+    return list(unique.values()) if unique else None
+
+
 def _norm(x):return re.sub(r'[^\w%]', '',unicodedata.normalize('NFKC',str(x))).casefold()
 
 

@@ -275,6 +275,20 @@ def describe_adaptive_failure(diagnostic):
         else:
             p=d.get('actual_parameter_table',{});cause='系统已经读到了参数表，却把尚未编译的参数误判为材料未提供。';problem=f'实际材料《{p.get("file","当前文件")}》中的「{p.get("header","参数")}」表已有{_show(p.get("rows"))}条参数，不需要再提供。'
             steps=['撤回未答复的错误提问，从已读取的原始参数表继续。']
+    elif code=='already_authorized_source_decision':
+        category='program';title='这项业务口径在本期材料中已确认，系统不应再次询问你。'
+        cause='识别到待确认的描述后，没有正确关联同一批已经生效的明确财务确认。'
+        problem=text or '需要将待确认描述与实际有效确认原文关联后继续。'
+        if d.get('actual_confirmation'):facts.append('实际确认依据：'+_show(d['actual_confirmation'],600)+'。')
+        steps=['核对本批期间、确认文件和真实标记取值，采用已经明确的有效口径。','只重验引用这项确认的规则，不重新读取无关已核验原文；若确有两条相冲突的明确口径才询问。']
+    elif code=='review_facet_no_progress':
+        category='program';title='当前小段审核提供的修改没有使合同继续通过，系统已停止重复修改。'
+        cause='同一个真实定义被反复改回旧版本，或者有限的有效修订之后仍有未解决的审核反例。'
+        problem=text or '这个审核片段仍未取得完整通过结论，不能用其他片段的通过代替它。'
+        if d.get('facet'):facts.append('待处理审核片段：'+_show(d['facet'])+'。')
+        if d.get('actual_review'):facts.append('最新独立审核实际意见：'+_show(d['actual_review'],600)+'。')
+        example='例如已经确认客户编号来自A列，但审核一直在A列与B列之间改回去。程序应对照原件确认真实列，而不是无限替换。'
+        steps=['保留当前已校验合同和没有变化的实际片段回执。','只核查此片段的最新真实反例及依赖，修改后必须重新独立复核；不降低覆盖要求。']
     elif code in ('field_scope','parameter_source','unsupported_operator','formula_mismatch','contract','binding','review_protocol'):
         category='program';title='程序生成的计算或复核写法没有通过检查，不需要你替它修改技术内容。'
         if code=='field_scope':

@@ -1,0 +1,245 @@
+"""Bounded independent review packets for actual source-binding contracts.
+
+The compiler owns coverage. Reviewers see a complete, addressable part of
+the actual candidate and its actual evidence, not a newly fabricated partial
+financial program. Every executable leaf is assigned to a review facet;
+cross-dataset/population checks have an additional global facet. Patches are
+applied to and validated against the *whole* candidate, and a final receipt
+requires a real PASS for every facet of that final version.
+"""
+from __future__ import annotations
+
+from copy import deepcopy
+from bonus_agent.recovery import fingerprint
+from bonus_core.engine.adaptive import ProgramError
+
+MAPPING_NODES={'scope_mapping','reference_mapping','adaptive/roster/mapping'}
+DEFAULT_FIELD_CHUNK=16
+
+
+def observation_review(value,*,owner,task):
+    """One independent finding protocol, without contradictory status flags.
+
+    A genuinely completed observation with an empty findings list explicitly
+    means the reviewer found no inconsistency. This is *not* recovery of a
+    legacy empty REVISE. Keep the actual model reply in the canonical receipt.
+    An already explicit legacy PASS/REVISE still uses its established strict
+    validation, never infer a verdict from prose or from absent fields.
+    """
+    def invalid(message):
+        return ProgramError(message,owner=owner,kind='contract',details={'review_protocol':True,'task':task})
+    if not isinstance(value,dict):raise invalid('独立差异核验回复必须为JSON对象')
+    if 'questions' in value and value['questions']:
+        if 'findings' in value or 'complete' in value or 'status' in value:raise invalid('实际待确认问题必须单独返回，不混合未完成的独立结论')
+        return value
+    if 'complete' not in value and 'findings' not in value:return value
+    if set(value)!={'complete','findings'} or value['complete'] is not True or not isinstance(value['findings'],list):
+        raise invalid('独立差异核验必须明确complete=true并返回真实findings数组；不要混用PASS/REVISE、reason或replacement')
+    findings=value['findings'];patches=[];reasons=[]
+    if len(findings)>12:raise invalid('一次独立核验最多记录12个实际差异；先修影响当前合同的最小反例')
+    for finding in findings:
+        if not isinstance(finding,dict) or set(finding)!={'reason','patches'} or not isinstance(finding['reason'],str) or not finding['reason'].strip() or not isinstance(finding['patches'],list) or not finding['patches']:
+            raise invalid('每个真实差异必须写实际反例reason和非空局部patches；没有反例时findings=[]')
+        reasons.append(finding['reason']);patches.extend(finding['patches'])
+    if len(patches)>12:raise invalid('实际差异补丁超过12项，需要更小核验职责或先修最重要的真实反例')
+    result={'status':'REVISE' if findings else 'PASS','reason':'；'.join(reasons) if findings else '独立模型明确完成当前证据核验，未报告差异。','actual_observation':deepcopy(value)}
+    if findings:result['patches']=patches
+    return result
+
+
+def observation_review_prompt(criteria,*,facet=None):
+    scope=('只核对指定实际片段；其他实际字段/关联已作为只读上下文提供，不要把未展示字段当成缺失。' if facet else '只核对当前实际合同及当前责任节点。')
+    return ('你是独立财务规则核验者。'+scope+'从提供的实际原件和候选识别会改变本节点取数、规则、金额或人员归属的真实差异。\n'
+        '程序已核对的行范围、物理列存在性、类型和实际可执行条件仅作证据；不要逐项复述正确值或重新计算程序已证明的结构事实。真实业务意义、规则覆盖以及字段是否取对仍要独立核验。\n'
+        '【本轮唯一回复结构】如果已经完整检查且没有发现差异，只回复 {"complete":true,"findings":[]}。如果发现差异，只回复 {"complete":true,"findings":[{"reason":"实际原文或物理列、当前实际值与正确值的具体差异","patches":[{"op":"set","path":["实际对象","实际字段"],"value":修正值}]}]}。'
+        '每个差异必须有真实非空局部补丁；最多12项补丁。path为完整合同的实际键和从0开始的数组下标；remove删除指定现有字段，不写value。没有差异不要编理由或补丁。不要输出status、replacement、长分析或重复正确字段。'
+        '真实业务口径待确认时，单独回复questions数组，不和核验结论混用。\n【本节点独立验收事项】以下是候选合同的验收标准，其中的候选编制格式不是本轮回复格式；本轮仅按上面的complete/findings或questions输出。\n'+criteria)
+
+
+def mapping_review_needed(node,candidate):
+    data=candidate.get('datasets') if isinstance(candidate,dict) else None
+    return node in MAPPING_NODES and isinstance(data,dict) and bool(data) and all(isinstance(d,dict) for d in data.values()) and (
+        len(data)>2 or sum(len(d.get('fields',{})) for d in data.values() if isinstance(d.get('fields'),dict))>24
+        or sum(len(d.get('sources',[])) for d in data.values() if isinstance(d.get('sources'),list))>2)
+
+
+def revalidated_authority_receipt(before,after,receipt,reviewer):
+    """Keep actual reviewed mapping if only program-owned evidence changed.
+
+    Call only after real reference validator has regenerated the proof from
+    current source and verified the whole contract. Neither an executing
+    mapping change nor a new financial formula may pass through this route.
+    """
+    if not isinstance(before,dict) or not isinstance(after,dict) or receipt.get('status')!='PASS' or receipt.get('reviewer')!=reviewer or receipt.get('output')!=fingerprint(before):return None
+    a={k:v for k,v in before.items() if k!='authority_proofs'};b={k:v for k,v in after.items() if k!='authority_proofs'}
+    if a!=b or before.get('authority_proofs')==after.get('authority_proofs') or not isinstance(after.get('authority_proofs'),dict):return None
+    updated=deepcopy(receipt)
+    if 'facet_review_digest' in updated:updated['prior_facet_review_digest']=updated.pop('facet_review_digest')
+    updated.update(output=fingerprint(after),reviewed_mapping_projection=fingerprint(a),prior_reviewed_output=receipt['output'],
+                   authority_proof_digest=fingerprint(after['authority_proofs']),confidence='actual_independent_mapping+program_authority_revalidated')
+    return updated
+
+
+def _leaves(value,path=()):
+    if isinstance(value,dict) and value:
+        for k,v in value.items():yield from _leaves(v,(*path,k))
+    elif isinstance(value,list) and value:
+        for i,v in enumerate(value):yield from _leaves(v,(*path,i))
+    else:yield path
+
+
+def _prefix(path,prefix):return tuple(path[:len(prefix)])==tuple(prefix)
+
+
+def _rule_ids(value):
+    if isinstance(value,dict):
+        result={x for x in value.get('rules',[]) if isinstance(x,str)} if isinstance(value.get('rules'),list) else set()
+        return result.union(*(_rule_ids(v) for v in value.values()))
+    if isinstance(value,list):return set().union(*(_rule_ids(v) for v in value))
+    return set()
+
+
+def _profile_id(profile):return profile.get('id') or profile.get('sheet_id') or profile.get('sheet')
+
+
+def _physical_ids(value):
+    if isinstance(value,dict):
+        own={value['sheet']} if isinstance(value.get('sheet'),str) else set()
+        return own.union(*(_physical_ids(v) for v in value.values()))
+    if isinstance(value,list):return set().union(*(_physical_ids(v) for v in value))
+    return set()
+
+
+def _summary(ds):
+    return {'label':ds.get('label'),'purpose':ds.get('purpose'),'fields':deepcopy(ds.get('fields',{})),
+            'grain':ds.get('grain'),'relationships':ds.get('relationships',[]),'rules':ds.get('rules',[]),
+            'sources':[{k:deepcopy(v) for k,v in s.items() if k in ('sheet','header_row','start_row','end_row','columns','constants','skip','excluded_ranges','absent_fields','unpivot')} for s in ds.get('sources',[])]}
+
+
+def mapping_review_facets(data,candidate,*,field_chunk=DEFAULT_FIELD_CHUNK,rule_chunk=12):
+    """Return a complete plan, or None when the supplied shape is unsupported.
+
+    Structural/field packets preserve real array indexes and field paths.
+    Global review receives the actual mapping summaries, physical inventory,
+    and every real original rule (chunked, never truncated). A global issue
+    may propose a minimal patch anywhere in the real full candidate, but all
+    affected facets then require a new actual review.
+    """
+    datasets=candidate.get('datasets') if isinstance(candidate,dict) else None
+    if not isinstance(datasets,dict) or not datasets:return None
+    if any(not isinstance(ds,dict) or not isinstance(ds.get('fields'),dict) or not all(isinstance(f,dict) for f in ds['fields'].values())
+           or not isinstance(ds.get('sources'),list) or not all(isinstance(s,dict) and isinstance(s.get('columns'),dict) and isinstance(s.get('absent_fields',{}),dict) and isinstance(s.get('constants',{}),dict) for s in ds['sources']) for ds in datasets.values()):return None
+    if field_chunk<1 or rule_chunk<1:raise ValueError('review packet size must be positive')
+    # Preserve original downstream binding obligations too. A rule assigned to
+    # later calculation may require a specific physical source/field now.
+    evidence_keys=('rules','source_binding_requirements','global_binding_assertions','required_basis_metrics','actual_population_boundary')
+    evidence={k:v for k in evidence_keys if isinstance((v:=data.get(k)),dict)}
+    rules=evidence.get('rules',{});all_rule_ids=set().union(*(set(v) for v in evidence.values()))
+    profiles=data.get('physical_sheets',[]);profiles=profiles if isinstance(profiles,list) else []
+    if not all(isinstance(x,dict) for x in profiles):return None
+    summary={ident:_summary(ds) for ident,ds in datasets.items()}
+    external=data.get('already_bound',{})
+    population=deepcopy(candidate.get('population',data.get('population')))
+    facets=[];covered=[];reviewed_rules=set()
+    def subset(ids):return {rid:deepcopy(rule) for rid,rule in rules.items() if rid in ids}
+    def add(ident,kind,fragment,context,prefixes,*,global_scope=False,rule_ids=()):
+        rid=list(rule_ids);reviewed_rules.update(rid);covered.extend(tuple(x) for x in prefixes)
+        facets.append({'id':ident,'kind':kind,'candidate':fragment,'input':context,'allowed_paths':[list(x) for x in prefixes],
+                       'global_scope':global_scope,'rule_ids':rid})
+    def compact_external(value,ids=None):
+        if not isinstance(value,dict):return value
+        return {k:{f:v[f] for f in ('label','purpose','grain','grain_contract','relationships','fields','sources','physical_bindings','rules') if f in v} if isinstance(v,dict) else v for k,v in value.items() if ids is None or k in ids}
+    base={'period':data.get('period'),'actual_population':population}
+    for ident,ds in datasets.items():
+        root=('datasets',ident);related_sheets=_physical_ids(ds)
+        for rel in ds.get('relationships') or []:
+            if isinstance(rel,dict) and rel.get('target') in summary:related_sheets.update(s.get('sheet') for s in summary[rel['target']]['sources'])
+        targets={rel.get('target') for rel in ds.get('relationships') or [] if isinstance(rel,dict)}
+        if isinstance(population,dict):targets.add(population.get('dataset'))
+        prior_sources=compact_external(external,targets)
+        related_sheets.update(_physical_ids(prior_sources))
+        source_profiles=[deepcopy(s) for s in profiles if _profile_id(s) in related_sheets]
+        actual_rules=_rule_ids(ds);structure_summary={k:deepcopy(summary[ident][k]) for k in ('label','purpose','grain','relationships','rules')}
+        structure_summary['field_catalogue']={k:{f:v[f] for f in ('label','kind','nullable','unit') if f in v} for k,v in ds['fields'].items()}
+        structure_summary['bound_source_fields']=[{'source':s.get('sheet'),'fields':list(s.get('columns',{})),'constants':list(s.get('constants',{})),'absent_fields':list(s.get('absent_fields',{}))} for s in ds['sources']]
+        context={**base,'already_bound':prior_sources,'dataset_id':ident,'physical_sheets':source_profiles,'actual_dataset_schema':structure_summary,
+            'rules':subset(actual_rules),'other_dataset_keys':{k:{'grain':v['grain'],'fields':list(v['fields']),'sources':[s.get('sheet') for s in v['sources']]} for k,v in summary.items() if k!=ident}}
+        structure={k:deepcopy(v) for k,v in ds.items() if k not in ('fields','sources')}
+        source_structures=[{k:deepcopy(v) for k,v in s.items() if k not in ('columns','constants','absent_fields')} for s in ds['sources']]
+        prefixes=[(*root,k) for k in ds if k not in ('fields','sources')]
+        if not ds['fields']:prefixes.append((*root,'fields'))
+        if len(source_structures)>2:
+            # Dataset-level semantics and actual per-source range/exclusion
+            # facts have different review duties. Preserve array indexes in
+            # each physical packet without repeating all physical previews.
+            header_only=[{k:deepcopy(v) for k,v in s.items() if k!='preview'} for s in source_profiles]
+            add('structure_'+fingerprint(ident)[:14],'structure',{'datasets':{ident:structure}},
+                {**context,'physical_sheets':header_only,'actual_source_structures':source_structures},prefixes,rule_ids=actual_rules&set(rules))
+            for i,source_part in enumerate(source_structures):
+                sid=source_part.get('sheet');source_paths=[(*root,'sources',i,k) for k in source_part]
+                structural_sources=[deepcopy(s) if j==i else {'sheet':s.get('sheet')} for j,s in enumerate(source_structures)]
+                src_context={**context,'physical_sheets':[p for p in source_profiles if _profile_id(p) in _physical_ids(ds['sources'][i])],
+                    'reviewed_source_index':i,'other_source_indexes_read_only':True,'actual_source_sheet':sid}
+                add('source_'+fingerprint([ident,i,sid])[:14],'source',{'datasets':{ident:{'sources':structural_sources}}},src_context,source_paths,rule_ids=actual_rules&set(rules))
+        else:
+            structure['sources']=source_structures
+            prefixes.extend((*root,'sources',i,k) for i,s in enumerate(source_structures) for k in s)
+            if not ds['sources']:prefixes.append((*root,'sources'))
+            add('structure_'+fingerprint(ident)[:14],'structure',{'datasets':{ident:structure}},context,prefixes,rule_ids=actual_rules&set(rules))
+        fields=list(ds['fields'])
+        # A physically bound unknown field is not silently omitted; the
+        # complete validator must catch it before segmented review.
+        if any((set(s.get('columns',{}))|set(s.get('constants',{}))|set(s.get('absent_fields',{})))-set(fields) for s in ds['sources']):return None
+        for offset in range(0,len(fields),field_chunk):
+            names=fields[offset:offset+field_chunk];part={'fields':{f:deepcopy(ds['fields'][f]) for f in names},'sources':[]};prefixes=[(*root,'fields',f) for f in names]
+            for i,s in enumerate(ds['sources']):
+                projected={k:deepcopy(s[k]) for k in ('sheet','header_row','start_row','end_row') if k in s}
+                for key in ('columns','constants','absent_fields'):
+                    if key not in s:continue
+                    projected[key]={f:deepcopy(v) for f,v in s[key].items() if f in names}
+                    prefixes.extend((*root,'sources',i,key,f) for f in names if f in s[key])
+                    if not s[key] and offset==0:prefixes.append((*root,'sources',i,key))
+                part['sources'].append(projected)
+            selected=_rule_ids(part)|set(ds.get('rules',[]))
+            # Keep full actual headers, source range/keys, and the relevant
+            # original clauses. The fragment's other fields are intentionally
+            # absent; their identities remain in the read-only summary.
+            read_only={k:summary[ident][k] for k in ('label','purpose','grain','relationships')}
+            read_only['field_catalogue']={k:{f:v[f] for f in ('label','kind','nullable','unit') if f in v} for k,v in ds['fields'].items()}
+            add('fields_'+fingerprint([ident,names])[:14],'fields',{'datasets':{ident:part}},
+                {**context,'actual_dataset_schema':read_only,'rules':subset(selected),'reviewed_fields':names},prefixes,rule_ids=selected&set(rules))
+    root_part={k:deepcopy(v) for k,v in candidate.items() if k!='datasets'}
+    # Keep actual header candidates even for a source missing from the proposed
+    # binding. Otherwise no independent reviewer can detect an omitted table.
+    inventory=[{k:deepcopy(v) for k,v in p.items() if k in ('id','sheet','sheet_id','file','name','rows','row_count','material_kind','header_candidates')} for p in profiles]
+    global_context={**base,'already_bound':compact_external(external),'all_actual_dataset_bindings':summary,'physical_inventory':inventory}
+    for key,val in data.items():
+        if key not in {'period','physical_sheets','already_bound','population',*evidence}:global_context[key]=deepcopy(val)
+    # The complete population/checks and cross-object associations are not
+    # inferred by unioning isolated field verdicts.
+    rule_list=list(dict.fromkeys(rid for v in evidence.values() for rid in v))
+    batches=[rule_list[i:i+rule_chunk] for i in range(0,len(rule_list),rule_chunk)] or [[]]
+    for i,ids in enumerate(batches):
+        add('global_'+str(i),'global',deepcopy(root_part),{**global_context,**{k:{rid:deepcopy(v[rid]) for rid in ids if rid in v} for k,v in evidence.items()}},
+            [(k,) for k in root_part],global_scope=True,rule_ids=ids)
+    missing=[list(path) for path in _leaves(candidate) if not any(_prefix(path,p) for p in covered)]
+    if missing or reviewed_rules!=all_rule_ids:return None
+    return facets
+
+
+def validate_facet_review(facet,review,full_candidate,*,owner):
+    """No full replacement, cross-packet unscoped changes or giant patches."""
+    if not isinstance(review,dict) or review.get('status')!='REVISE':return
+    patches=review.get('patches')
+    if 'replacement' in review or not isinstance(patches,list) or not patches or len(patches)>12:
+        raise ProgramError('分片复核只能返回至多12项实际局部补丁，不能整表替换；若有更多错误，先提交最小真实反例并重新审核受影响片段',owner=owner,kind='contract',details={'review_protocol':True,'facet':facet['id']})
+    for p in patches:
+        path=p.get('path') if isinstance(p,dict) else None
+        if not isinstance(path,list) or not path or not isinstance(path[0],str) or path[0] not in full_candidate:
+            raise ProgramError('分片复核必须引用完整候选中的实际根路径',owner=owner,kind='contract',details={'review_protocol':True,'facet':facet['id'],'path':path})
+        if path[0]=='authority_proofs':
+            raise ProgramError('实际当期权威依据由程序从原件重新验证，模型不能修改或创建该证明；只核对实际取数与规则',owner=owner,kind='contract',details={'review_protocol':True,'facet':facet['id'],'path':path})
+        if path==['datasets'] or path[0]=='datasets' and len(path)==2 and path[-1] in full_candidate.get('datasets',{}):
+            raise ProgramError('分片复核不得整份替换或删除已有数据集；只改实际有问题的原件字段、来源或条件',owner=owner,kind='contract',details={'review_protocol':True,'facet':facet['id'],'path':path})
+        if not facet['global_scope'] and not any(_prefix(path,allowed) for allowed in facet['allowed_paths']):
+            raise ProgramError('分片复核不得更改未负责的其他字段或数据集；全局一致性问题交给全局复核',owner=owner,kind='contract',details={'review_protocol':True,'facet':facet['id'],'path':path,'allowed_paths':facet['allowed_paths']})

@@ -1,0 +1,117 @@
+"""Program-owned evidence for source authority/applicability obligations.
+
+An instruction to use an applicable decision is not a row-level assertion
+or a new formula. Close only the procedural obligation with actual current
+source authority; the underlying substantive rules remain in their normal
+calculation phases and still require full executable coverage.
+"""
+from __future__ import annotations
+
+from pathlib import Path
+import re
+from bonus_agent.adaptive_questions import current_authority_documents
+from bonus_agent.adaptive_rules import normalized
+from bonus_agent.recovery import fingerprint
+
+
+TOPICS=(('快照',r'快照'),('平均窗口',r'月平均|日平均|期间平均|平均窗口|平均.{0,8}(?:期间|窗口|月份)'),
+        ('舍入',r'舍入|四舍五入|到分'),('费率',r'费率|提成率|计奖率'),
+        ('冻结',r'冻结|暂扣|回款状态'),('人员身份',r'人员身份|姓名|员工编号'))
+
+
+def _active(unit):return str(unit.get('active_text',unit.get('text','')))
+
+
+def _topics(text):return {name for name,pattern in TOPICS if re.search(pattern,normalized(text))}
+
+
+def _evidence(uid,unit,quote=None):
+    actual=_active(unit);quote=actual if quote is None else quote
+    if not normalized(quote) or normalized(quote) not in normalized(actual):return None
+    return {'unit':uid,'file':unit['file'],'where':unit['where'],'quote':quote,'source_digest':fingerprint(actual)}
+
+
+def _operative_decisions(units,obligations,authorities,topic,*,file=None):
+    results=[]
+    for rid,rule in obligations.items():
+        unit=units.get(rule['unit'],{});quote=str(rule.get('quote',''));q=normalized(quote)
+        if unit.get('file') not in authorities or (file and unit.get('file')!=file) or unit.get('superseded_entirely'):continue
+        if topic not in _topics(q) or re.search(r'是否|待确认|示例|举例|须依据|应有明确证据',q):continue
+        if not re.search(r'用于|适用|采用|按.{0,100}(?:计算|累计|汇总|四舍五入|除|匹配|冻结|处理|执行)|四舍五入|取值',q):continue
+        if re.match(r'^(?:不得|不应|不能|禁止)',q):continue
+        if proof:=_evidence(rule['unit'],unit,quote):results.append({'decision_rule':rid,**proof})
+    return results
+
+
+def _months(text):
+    q=normalized(text);result={int(v) for v in re.findall(r'(?:^|[^\d])(?:\d{4}[-年]?)?(0?[1-9]|1[0-2])月',q)}
+    result.update(int(v) for v in re.findall(r'(?<!\d)\d{4}[-年]?(0[1-9]|1[0-2])(?!\d)',q))
+    return result
+
+
+def source_authority_proofs(units,obligations,period):
+    """Return only source-backed procedural rule proofs, never guessed values.
+
+    A narrowly recognized authority requirement with missing/conflicting
+    evidence remains an unresolved real obligation; it is not converted to
+    background, a constant-true check or an implied financial answer.
+    """
+    authorities=current_authority_documents(units,period);proofs={}
+    for rid,rule in obligations.items():
+        if rule.get('phase')!='reference_mapping' or rule.get('operation')!='validation' or rule.get('formula') or rule.get('binding_assertions'):continue
+        unit=units.get(rule.get('unit'),{});quote=str(rule.get('quote',''));q=normalized(quote).strip('。.;；')
+        original=_evidence(rule['unit'],unit,quote) if unit and not unit.get('superseded_entirely') else None
+        if not original:continue
+        proof={'rules':[rid],'requirement':original,'period':str(period)}
+        need=re.fullmatch(r'(.{2,100})(?:须|必须|应)(?:依据|以)(?:适用)?(?:规则|制度|政策)(?:或|及)财务确认(?:为准)?',q)
+        if need:
+            if re.search(r'且|同时|此外|但|除外|一律|归零|不得|不计|不发|[=%％<>]',need[1]):continue
+            subjects=re.split(r'及|和|与|、',need[1]);topics=[_topics(s) for s in subjects]
+            if any(len(t)!=1 for t in topics):continue
+            decisions=[]
+            for topic in dict.fromkeys(next(iter(t)) for t in topics):
+                matches=_operative_decisions(units,obligations,authorities,topic)
+                if len(matches)!=1:break  # conflicting/ambiguous authority is not resolved by a guess
+                decisions.extend(matches)
+            else:
+                if decisions and len({d['file'] for d in decisions})==1:
+                    proof.update(kind='current_financial_authority',authority=authorities[decisions[0]['file']],decisions=decisions,
+                                 verification='实际当期权威声明及每个要求的实际业务决定均存在；对应计算义务仍全部执行')
+                    proofs[rid]=proof
+            continue
+        limited=re.fullmatch(r'.{0,25}《([^》]+)》(?:明确)?(?:只|仅)适用于([^,。;；]+)[,，](?:不|不得)自动(?:扩大|扩展|延伸|适用)(?:到|至|于).+',q)
+        if limited:
+            name,scope=limited.groups();months=_months(scope);topics=_topics(name)
+            if len(months)!=1 or len(topics)!=1:continue
+            month=next(iter(months));topic=next(iter(topics))
+            historical=[_evidence(uid,u) for uid,u in units.items() if normalized(Path(u.get('file','')).stem)==normalized(name)
+                         and re.search(r'适用范围|只适用|仅适用',normalized(_active(u))) and month in _months(_active(u))
+                         and re.search(r'不自动|不得自动|仅适用|只适用',normalized(_active(u)))]
+            if len(historical)!=1:continue
+            # A wider selected period requires actual explicit authorization
+            # of this topic, not a silent extension of the older document.
+            extensions=[]
+            for filename,authority in authorities.items():
+                text=normalized(authority['quote'])
+                if topic not in _topics(text) or month not in _months(text) or not re.search(r'原.{0,70}(?:仅|只)适用.{0,70}(?:确认|修订).{0,20}(?:扩展|扩大|延伸)',text):continue
+                decisions=_operative_decisions(units,obligations,authorities,topic,file=filename)
+                if decisions:extensions.append((authority,decisions))
+            if len(extensions)==1:
+                proof.update(kind='explicit_scope_extension',old_scope=historical[0],authority=extensions[0][0],decisions=extensions[0][1],
+                             verification='旧说明原有适用范围已核对；当期实际财务明确扩展该口径，不自动扩展其他规则')
+                proofs[rid]=proof
+            elif (re.fullmatch(r'\d{4}[-年](?:0[1-9]|1[0-2])',str(period)) and int(str(period)[-2:])==month
+                  and re.search(r'(?<!\d)'+str(period)[:4]+r'[-年]?0?'+str(month)+r'(?!\d)',normalized(historical[0]['quote']))):
+                proof.update(kind='original_scope_limit',old_scope=historical[0],verification='所选期间即实际原说明限定月份，没有扩大适用范围')
+                proofs[rid]=proof
+            continue
+        if re.fullmatch(r'未确认的?.{0,40}(?:业务)?口径(?:应|须|必须)有明确证据[,，]不得(?:根据|依据|按)(?:验收|参考|预期)(?:金额|答案|结果)倒推',q):
+            # The existing source compiler verifies every operative quote;
+            # the case supplies reference results separately, never to the
+            # model. This is a procedural evidence gate, not an amount rule.
+            if all(_evidence(x['unit'],units[x['unit']],x['quote']) for x in obligations.values() if x.get('unit') in units) and all(x.get('unit') in units for x in obligations.values()):
+                proof.update(kind='source_evidence_guard',source_obligations=len(obligations),
+                             source_digest=fingerprint({k:(v['unit'],v['quote']) for k,v in obligations.items()}),
+                             verification='所有有效条款均引用实际原文；真实业务疑义必须确认，参考金额不能作为规则依据')
+                proofs[rid]=proof
+    return proofs

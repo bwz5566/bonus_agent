@@ -1,0 +1,228 @@
+"""Exact source-effect, scoped evidence and complete review packet invariants."""
+from copy import deepcopy
+from decimal import Decimal as D
+
+import pytest
+from hypothesis import given,settings,strategies as st
+
+from bonus_agent.adaptive_scope import normalize_exact_numeric_predicates,normalize_primary_projection
+from bonus_agent.adaptive_authority import source_authority_proofs
+from bonus_agent.adaptive_rules import explicit_rule_effect,validate_clause_chunk,explicit_primary_sum_sequence,native_comparison_table_caption
+from bonus_agent.adaptive_questions import (source_unit_answer_ids,source_unit_answer_key,compatible_source_answer_proof,
+    SOURCE_ANSWER_SCOPE_VERSION,inventory_answer_ids,attach_confirmed_marker_notes,already_confirmed_marker_question)
+from bonus_agent.adaptive_review_packets import mapping_review_facets,mapping_review_needed,validate_facet_review,observation_review,revalidated_authority_receipt
+from bonus_agent.recovery import fingerprint
+from bonus_agent.commission_sources import Catalog,ParameterTable
+from bonus_core.engine.adaptive import CalculationProgram,Context,Record,ProgramError
+from bonus_agent.adaptive_sources import compile_inputs
+from test_adaptive_program import fixture,op,fld
+
+
+@settings(max_examples=80,deadline=None)
+@given(st.decimals(min_value=D('-1000000'),max_value=D('1000000'),places=6,allow_nan=False,allow_infinity=False),
+       st.sampled_from(['ne','eq']),st.booleans())
+def test_numeric_negation_identity_preserves_exact_signed_membership(value,cmp,reverse):
+    c,ds,params,plan,_=fixture();program=CalculationProgram(compile_inputs(c,ds,params,{},period='2027-01'),plan,'2027-01')
+    field=fld('amount');args=[field,op('neg',field)];before=op(cmp,*(args[::-1] if reverse else args))
+    after,proof=normalize_exact_numeric_predicates(before,{'amount':{'kind':'money','nullable':False}})
+    assert proof and after==op(cmp,field,0)
+    ctx=Context(row=Record({'amount':value},'actual row'))
+    expected=value!=0 if cmp=='ne' else value==0
+    assert program.eval(before,ctx)==program.eval(after,ctx)==expected
+    assert program.eval(before,ctx,exact=True)==program.eval(after,ctx,exact=True)==expected
+    assert normalize_exact_numeric_predicates(after,{'amount':{'kind':'money','nullable':False}})==(after,None)
+    assert normalize_exact_numeric_predicates(before,{'amount':{'kind':'number','nullable':True}})[0]==before
+
+
+def _projection():
+    fields={'month':{'kind':'month','nullable':False,'rules':['g']},'id':{'kind':'id','nullable':False,'rules':['g']}}
+    source={'sheet':'S1','header_row':1,'start_row':2,'end_row':10,'columns':{'month':'A','id':'B'}}
+    detail={'label':'原始明细','fields':{**deepcopy(fields),'amount':{'kind':'money','nullable':False}},
+            'sources':[{'columns':{**source['columns'],'amount':'C'},**{k:v for k,v in source.items() if k!='columns'}}],
+            'grain':{'kind':'detail','keys':[],'duplicates':'error','rules':[]},'rules':[]}
+    alias={'label':'项目视图','fields':fields,'sources':[source],'grain':{'kind':'unique','keys':['month','id'],'duplicates':'error','rules':['g']},'rules':['g']}
+    return {'datasets':{'detail':detail,'projection':alias},'population':{'dataset':'projection','keys':['month','id'],'where':op('ne',fld('amount'),0),'rules':[]}}, {'g':{'quote':'月份和合同编号相同的记录归为同一合同','phase':'scope_mapping'}}
+
+
+def test_primary_projection_uses_only_identical_physical_detail_and_keeps_all_rules():
+    scope,rules=_projection();proof=normalize_primary_projection(scope,rules)
+    assert proof and list(scope['datasets'])==['detail'] and scope['population']['dataset']=='detail'
+    assert scope['population']['rules']==['g'] and scope['datasets']['detail']['rules']==['g']
+    assert normalize_primary_projection(scope,rules) is None
+    scope,rules=_projection();scope['datasets']['detail']['sources'][0]['start_row']=3
+    assert normalize_primary_projection(scope,rules) is None
+    scope,rules=_projection();scope['datasets']['other']=deepcopy(scope['datasets']['detail'])
+    assert normalize_primary_projection(scope,rules) is None
+    scope,rules=_projection();rules['g']['quote']='每行原始合同编号必须唯一，不得重复'
+    assert normalize_primary_projection(scope,rules) is None
+    scope,rules=_projection();scope['datasets']['projection']['grain']=[]
+    assert normalize_primary_projection(scope,rules) is None
+    scope,rules=_projection();scope['datasets']['projection']['invented_constraint']=True
+    assert normalize_primary_projection(scope,rules) is None
+
+
+def test_real_rule_effects_separate_classification_reference_reshape_and_scope():
+    phrases={'首单后满12个月的新客户转为老客户':'project_policy',
+             '新项目的适用奖励标准以首次发货6个月为界限':'project_policy',
+             '客户预算表仅将明确月份列转为纵向的月份、客户编号、预算值，保留原金额':'reference_mapping',
+             '如该部门没有业务负责人，会把业务负责人的部分归入部门奖金池':'roster'}
+    for quote,phase in phrases.items():
+        assert explicit_rule_effect(quote)['phase']==phase,quote
+        unit={'file':'policy.md','where':'1','text':quote}
+        ob,_=validate_clause_chunk({'R':unit},{'units':{'R':{'disposition':'operative','reason':'原件条款','clauses':[{'quote':quote,'meaning':quote,'kind':'policy','level':'source','operation':'population'}]}}})
+        assert ob['R:1']['phase']==phase
+    assert explicit_rule_effect('首次发货满12个月的旧项目不参与本期计算') is None
+    assert explicit_rule_effect('所有业务主表以月份、编号为唯一键') is None
+
+
+def test_source_answer_invalidation_is_actual_quote_location_and_old_proof_safe():
+    a={'file':'policy.md','where':'2','text':'退货是否纳入以确认结果为准。'};b={'file':'policy.md','where':'3','text':'费率取制度表。'}
+    q={'id':'q1','related':'scope_mapping','decision_type':'policy','answer':'保留退货','evidence':[{'file':'policy.md / 2','quote':'退货是否纳入以确认结果为准。','ok':True,'kind':'original_quote'}]}
+    empty=fingerprint([]);global_key=fingerprint([('q1','保留退货')]);ak=source_unit_answer_key(a,[q]);bk=source_unit_answer_key(b,[q])
+    assert ak==global_key and bk==empty and source_unit_answer_ids(a,[q])=={'q1'} and source_unit_answer_ids(b,[q])==set()
+    assert compatible_source_answer_proof({'answer_key':empty},bk,global_key)
+    assert not compatible_source_answer_proof({'answer_key':empty},ak,global_key)
+    assert compatible_source_answer_proof({'answer_key':bk,'answer_scope_version':SOURCE_ANSWER_SCOPE_VERSION},bk,global_key)
+    changed={**q,'answer':'排除退货'};assert source_unit_answer_key(a,[changed])!=ak and source_unit_answer_key(b,[changed])==bk
+    assert source_unit_answer_ids(b,[{**q,'evidence':[]}])=={'q1'}  # unlocalized old answer stays conservative
+    assert inventory_answer_ids([q])==set() and inventory_answer_ids([{**q,'decision_type':'material'}])=={'q1'}
+    assert source_unit_answer_ids({'file':'本批实际财务答复','where':'q1','text':q['answer'],'authority':{'kind':'question_answer','id':'q1'}},[q])=={'q1'}
+
+
+def test_current_confirmed_marker_note_requires_actual_authority_period_and_no_conflict():
+    units={'A':{'file':'confirmed.md','where':'1','text':'本文件记录本批已取得的真实财务确认。适用于2027-01。待确认事项，以下列已经确认的内容为准。'},
+           'B':{'file':'confirmed.md','where':'2','text':'本批订单明细中「状态」列值为「取消」的行不参与核算。'},
+           'C':{'file':'notes.md','where':'1','text':'原件保留「状态」列，非零行标记取消，是否采用该标记以实际财务确认及规则为准。'}}
+    cat=Catalog([]);cat.blocks=deepcopy(units);local=deepcopy(units)
+    proof=attach_confirmed_marker_notes(cat,local,'2027-01');assert set(proof)=={'C'} and proof['C'][0]['unit']=='B'
+    question={'text':'是否采用取消标记？','missing':'取消标记是否排除','decision_type':'policy'}
+    evidence=[{'file':'notes.md / 1','quote':units['C']['text'],'ok':True,'kind':'original_quote'}]
+    assert already_confirmed_marker_question(cat,question,evidence)
+    assert not already_confirmed_marker_question(cat,{**question,'answer':'确认'},evidence)
+    assert not attach_confirmed_marker_notes(Catalog([]),deepcopy(units),'2027-02')
+    conflict=deepcopy(units);conflict['D']={'file':'confirmed.md','where':'3','text':'状态为取消的记录仍参与核算。'}
+    assert not attach_confirmed_marker_notes(Catalog([]),conflict,'2027-01')
+
+
+def test_mapping_review_packets_cover_every_actual_field_rule_and_global_dependency():
+    scope,rules=_projection();normalize_primary_projection(scope,rules);ds=scope['datasets']['detail']
+    for i in range(27):
+        name='field_'+str(i);ds['fields'][name]={'kind':'text','nullable':True,'rules':['g']};ds['sources'][0]['columns'][name]='D'
+    data={'period':'2027-01','rules':rules,'physical_sheets':[{'id':'S1','file':'detail.xlsx','header_candidates':[['actual header']]},{'id':'S2','file':'aux.xlsx'}]}
+    assert mapping_review_needed('scope_mapping',scope)
+    facets=mapping_review_facets(data,scope,field_chunk=8);assert facets and len(facets)>=5
+    assert set().union(*(set(f['rule_ids']) for f in facets))==set(rules)
+    field_facets=[f for f in facets if f['kind']=='fields'];assert set().union(*(set(f['input']['reviewed_fields']) for f in field_facets))==set(ds['fields'])
+    assert all(len(f['input']['reviewed_fields'])<=8 and [p['id'] for p in f['input']['physical_sheets']]==['S1'] for f in field_facets)
+    assert any(f['kind']=='global' and f['candidate']['population']==scope['population'] for f in facets)
+    first=field_facets[0];actual=first['input']['reviewed_fields'][0]
+    validate_facet_review(first,{'status':'REVISE','patches':[{'op':'set','path':['datasets','detail','fields',actual,'label'],'value':'真实列名称'}]},scope,owner='scope_mapping')
+    with pytest.raises(ProgramError):validate_facet_review(first,{'status':'REVISE','patches':[{'op':'set','path':['population','where'],'value':True}]},scope,owner='scope_mapping')
+    with pytest.raises(ProgramError):validate_facet_review(first,{'status':'REVISE','replacement':scope},scope,owner='scope_mapping')
+
+
+def test_mapping_packets_preserve_cross_phase_obligations_constants_and_unbound_headers():
+    scope,rules=_projection();normalize_primary_projection(scope,rules);ds=scope['datasets']['detail']
+    ds['fields']['unit_rate']={'kind':'ratio','nullable':False,'rules':['rate']}
+    ds['sources'][0]['constants']={'unit_rate':{'sheet':'S2','row':3,'column':'B','value':'0.2','rules':['rate']}}
+    data={'period':'2027-01','rules':rules,'required_basis_metrics':{'rate':{'meaning':'制度费率来源'}},
+          'source_binding_requirements':{'hist':{'quote':'还需要实际历史表'}},'global_binding_assertions':{'g':['原件表头']},
+          'actual_population_boundary':{'g':rules['g']['quote']},'project_keys':['month','id'],
+          'physical_sheets':[{'id':'S1','file':'detail.xlsx','header_candidates':[{'row':1,'cells':{'A':'月份'}}]},
+                             {'id':'S2','file':'policy.xlsx','header_candidates':[{'row':2,'cells':{'B':'费率'}}]},
+                             {'id':'S3','file':'history.xlsx','header_candidates':[{'row':1,'cells':{'A':'历史月份'}}]}]}
+    facets=mapping_review_facets(data,scope,field_chunk=1,rule_chunk=1);assert facets
+    field=next(f for f in facets if f['kind']=='fields' and f['input']['reviewed_fields']==['unit_rate'])
+    assert field['candidate']['datasets']['detail']['sources'][0]['constants']==ds['sources'][0]['constants']
+    assert {p['id'] for p in field['input']['physical_sheets']}=={'S1','S2'}
+    glob=[f for f in facets if f['kind']=='global'];assert set().union(*(set(f['rule_ids']) for f in glob))=={'g','rate','hist'}
+    for f in glob:
+        assert f['input']['project_keys']==data['project_keys']
+        assert any(p['id']=='S3' and p['header_candidates'] for p in f['input']['physical_inventory'])
+        assert f['input']['all_actual_dataset_bindings']['detail']['sources'][0]['constants']==ds['sources'][0]['constants']
+    assert any(f['input'].get('required_basis_metrics')==data['required_basis_metrics'] for f in glob)
+    assert any(f['input'].get('source_binding_requirements')==data['source_binding_requirements'] for f in glob)
+
+
+def test_observation_review_requires_actual_complete_noncontradictory_evidence():
+    complete={'complete':True,'findings':[]}
+    assert observation_review(complete,owner='scope_mapping',task='facet')['actual_observation']==complete
+    assert observation_review(complete,owner='scope_mapping',task='facet')['status']=='PASS'
+    rejected={'status':'REVISE','reason':'全部正确，无需修订','patches':[]}
+    assert observation_review(rejected,owner='scope_mapping',task='facet')==rejected  # never manufactures PASS
+    for invalid in ({'complete':False,'findings':[]},{'complete':True,'findings':[],'status':'REVISE'},
+                    {'complete':True,'findings':[{'reason':'差异','patches':[]}]}):
+        with pytest.raises(ProgramError):observation_review(invalid,owner='scope_mapping',task='facet')
+    patch={'op':'set','path':['datasets','detail','fields','id','label'],'value':'订单编号'}
+    raw={'complete':True,'findings':[{'reason':'原文明确订单编号','patches':[patch]}]}
+    revised=observation_review(raw,owner='scope_mapping',task='facet')
+    assert revised['status']=='REVISE' and revised['patches']==[patch] and revised['actual_observation']==raw
+
+
+def test_multi_source_structure_review_is_physically_partitioned_and_path_scoped():
+    scope,rules=_projection();normalize_primary_projection(scope,rules);ds=scope['datasets']['detail']
+    ds['sources']=[dict(deepcopy(ds['sources'][0]),sheet=sid) for sid in ('S1','S2','S3')]
+    data={'period':'2027-01','rules':rules,'physical_sheets':[{'id':sid,'file':sid+'.xlsx','preview':[1,2]} for sid in ('S1','S2','S3')]}
+    assert mapping_review_needed('scope_mapping',scope)
+    facets=mapping_review_facets(data,scope);assert facets
+    sources=[f for f in facets if f['kind']=='source'];assert len(sources)==3
+    for i,f in enumerate(sources):
+        assert f['input']['reviewed_source_index']==i and [p['id'] for p in f['input']['physical_sheets']]==[f'S{i+1}']
+        assert f['candidate']['datasets']['detail']['sources'][i]['end_row']==10
+        assert all(path[3]==i for path in f['allowed_paths'])
+        with pytest.raises(ProgramError):validate_facet_review(f,{'status':'REVISE','patches':[{'op':'set','path':['datasets','detail','sources',(i+1)%3,'end_row'],'value':20}]},scope,owner='scope_mapping')
+
+
+def test_source_authority_proofs_require_current_actual_scope_and_all_substantive_decisions():
+    units={
+      'prelude':{'file':'approved.md','where':'1','text':'本文件记录本批已取得的真实财务确认。适用于2027-01~2027-03。待确认事项，以下列已经确认的内容为准；原仅适用3月的舍入说明，现已由财务确认扩展为下列全期口径。'},
+      'snapshot':{'file':'approved.md','where':'2','text':'现有风险快照用于本期全部对象。'},
+      'average':{'file':'approved.md','where':'3','text':'客户月平均出货按本年1月累计至所属月份，再除实际出货月份数。'},
+      'round':{'file':'approved.md','where':'4','text':'按人员汇总后四舍五入到两位。'},
+      'old':{'file':'舍入确认.md','where':'1','text':'适用范围：202703核算；不自动适用于其他批次。'},
+      'need':{'file':'notes.md','where':'1','text':'跨期使用同一快照及月平均的实际计算窗口须依据适用规则或财务确认。'},
+      'limited':{'file':'notes.md','where':'2','text':'已有的《舍入确认》明确只适用于3月，不自动扩大到其他月份。'},
+      'guard':{'file':'notes.md','where':'3','text':'未确认的跨期业务口径应有明确证据，不得根据验收金额倒推。'},
+      'mixed':{'file':'notes.md','where':'4','text':'使用同一快照且所有负值归零须依据规则或财务确认。'}}
+    phases={'snapshot':'coefficient_policy','average':'project_policy','round':'roster'}
+    rules={uid:{'unit':uid,'quote':u['text'],'phase':phases.get(uid,'reference_mapping'),'operation':'calculation' if uid in phases else 'validation'} for uid,u in units.items() if uid not in ('prelude','old')}
+    proofs=source_authority_proofs(units,rules,'2027-01~2027-03')
+    assert set(proofs)=={'need','limited','guard'}
+    assert {x['decision_rule'] for x in proofs['need']['decisions']}=={'snapshot','average'}
+    assert proofs['limited']['old_scope']['unit']=='old' and {x['decision_rule'] for x in proofs['limited']['decisions']}=={'round'}
+    missing=deepcopy(rules);missing.pop('average');assert 'need' not in source_authority_proofs(units,missing,'2027-01~2027-03')
+    assert 'need' not in source_authority_proofs(units,rules,'2027-01')  # range prefix is not exact authority
+    assert 'limited' not in source_authority_proofs(units,rules,'2028-03')  # same month, wrong year
+    assert source_authority_proofs(units,rules,'2027-03')['limited']['kind']=='original_scope_limit'
+    duplicate=deepcopy(units);duplicate['other']={'file':'approved.md','where':'9','text':'另一风险快照用于本期全部对象。'}
+    c=deepcopy(rules);c['other']={'unit':'other','quote':duplicate['other']['text'],'phase':'coefficient_policy','operation':'adjustment'}
+    assert 'need' not in source_authority_proofs(duplicate,c,'2027-01~2027-03')  # conflicting scope witnesses are not guessed
+
+
+def test_native_table_caption_and_primary_sequence_do_not_become_duplicate_financial_rules():
+    c=Catalog([]);title='计划收入 VS 实际收入 的奖金调整'
+    c.tables['T1']=ParameterTable('T1','policy.pptx',3,1,title+' | 无计划时系数为1',[['','<50%','50%以上'],['收入任务','0.8','1.1']])
+    unit={'file':'policy.pptx','where':'第3页','text':title}
+    assert native_comparison_table_caption(unit,c)['table']=='T1'
+    assert native_comparison_table_caption({**unit,'where':'第4页'},c) is None
+    assert native_comparison_table_caption({**unit,'text':'无计划时系数为1'},c) is None
+    raw_ratio='库存金额 VS 客户月平均金额';c.tables['T2']=ParameterTable('T2','policy.pptx',4,1,raw_ratio,[['','<50%','50%以上'],['库存清理','0.8','1.1']])
+    assert native_comparison_table_caption({'file':'policy.pptx','where':'第4页','text':raw_ratio},c) is None
+    q='先汇总每个合同的金额（计算基数），再按合同计算奖金和各项系数'
+    assert explicit_primary_sum_sequence(q)=='先汇总每个合同的金额(计算基数)'
+    assert explicit_rule_effect(q)['phase']=='project_policy'
+    assert explicit_primary_sum_sequence(q+'并额外扣减10%') is None
+    assert explicit_rule_effect('管理部门按实际职责比例提供完整人员名单后再分配。')['phase']=='roster'
+    assert explicit_rule_effect('客户付款后再发放。') is None
+
+
+def test_program_authority_revalidation_never_reuses_changed_mapping_or_other_reviewer():
+    a={'datasets':{'X':{'fields':{'amount':{'kind':'money'}}}},'checks':[],'authority_proofs':{'r':{'source_digest':'old'}}}
+    b=deepcopy(a);b['authority_proofs']['r']['source_digest']='current'
+    receipt={'output':fingerprint(a),'status':'PASS','reviewer':'actual-pro','facet_review_digest':'actual-facets'}
+    verified=revalidated_authority_receipt(a,b,receipt,'actual-pro')
+    assert verified['output']==fingerprint(b) and verified['prior_facet_review_digest']=='actual-facets' and 'facet_review_digest' not in verified
+    assert verified['prior_reviewed_output']==fingerprint(a)
+    assert revalidated_authority_receipt(a,b,receipt,'different-pro') is None
+    b['datasets']['X']['fields']['amount']['kind']='text'
+    assert revalidated_authority_receipt(a,b,receipt,'actual-pro') is None
