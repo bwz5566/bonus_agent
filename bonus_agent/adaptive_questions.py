@@ -123,6 +123,11 @@ def confirmed_marker_evidence(units,period):
 
 def attach_confirmed_marker_notes(catalog,units,period):
     """Supply the exact already-confirmed clause to its tentative unit."""
+    # A Catalog can be reused during a local replay. Derived authority is a
+    # current-period proof, never durable source text. Remove its previous
+    # annotation even when the new period has no applicable confirmation.
+    for uid,u in units.items():
+        if u.pop('current_confirmed_marker_evidence',None) is not None:catalog.blocks[uid]=u
     markers=confirmed_marker_evidence(units,period);proofs={}
     for uid,u in units.items():
         text=normalized(u.get('active_text',u.get('text','')))

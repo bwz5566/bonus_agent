@@ -486,6 +486,7 @@ def _scenario_cmd(a) -> int:
 
 
 def _agent(a, cfg) -> int:
+    wall_started=time.monotonic()
     from bonus_agent.agent import ToolError, run_agent
     from bonus_agent.commission_sources import ChainError
     from bonus_agent.recovery import RunBudget
@@ -581,7 +582,7 @@ def _agent(a, cfg) -> int:
     u = llm.usage
     cached = f"（其中命中缓存 {u.cached_tokens}）" if u.cached_tokens else ""
     print(f"共 {len(ar.steps)} 步，调用模型 {u.calls} 次，输入 {u.prompt_tokens} tokens{cached}，输出 {u.completion_tokens} tokens，"
-          f"平均每次输入 {u.prompt_tokens // max(u.calls, 1)}，耗时 {u.latency_s:.0f} 秒"
+          f"平均每次输入 {u.prompt_tokens // max(u.calls, 1)}，模型请求耗时 {u.latency_s:.0f} 秒，本轮总耗时 {time.monotonic()-wall_started:.0f} 秒"
           + (f"；其中 {ar.deep_steps} 步出错后深度思考" if ar.deep_steps else ""))
     for r in ar.ws.triage_report():
         print(f"材料预筛：{r}")

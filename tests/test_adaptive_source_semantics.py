@@ -189,6 +189,30 @@ def test_confirmed_marker_note_is_provenance_not_a_second_population_filter():
     proof=source_authority_proofs(units,rules,'2027-01');assert proof['C:1']['decisions'][0]['decision_rule']=='B:1'
     assert 'C:1' not in source_authority_proofs(units,{k:v for k,v in rules.items() if k!='B:1'},'2027-01')
     assert 'C:1' not in source_authority_proofs(units,rules,'2027-02')
+    assert attach_confirmed_marker_notes(cat,units,'2027-02')=={}
+    assert 'current_confirmed_marker_evidence' not in units['C'] and 'current_confirmed_marker_evidence' not in cat.blocks['C']
+
+
+def test_cold_and_resume_units_use_identical_actual_annotations():
+    from bonus_agent.adaptive_compiler import prepared_rule_units
+    title='库存金额 VS 客户月平均金额';header=['','<100%','100%以上'];rate=['客户月平均金额','1','0.8']
+    cat=Catalog([]);cat.tables['T1']=ParameterTable('T1','policy.pptx',1,1,title,[header,rate])
+    cat.blocks={
+        'R1':{'file':'confirmed.md','where':'1','text':'本文件记录本批已取得的真实财务确认。适用于2027-01。待确认事项，以下列已经确认的内容为准。'},
+        'R2':{'file':'confirmed.md','where':'2','text':'本批订单明细中「状态」列值为「取消」的行不参与核算。'},
+        'R3':{'file':'notes.md','where':'1','text':'原始汇总保留「状态」列，标记取消的订单是否采用该标记以实际财务确认及规则为准。'},
+        'R4':{'file':'policy.pptx','where':'第1页','text':title},
+        'R5':{'file':'policy.md','where':'2','text':'库存比例 | 对应客户，滞销库存金额/客户的月平均金额，查不到滞销库存金额时，匹配系数指定1'}}
+    inventory={'sheets':{},'unreadable':{}}
+    first,confirmed=prepared_rule_units(cat,inventory,'2027-01')
+    first_hash=fingerprint(first)
+    assert confirmed and first['R4']['native_reference_axis_contract']['table']=='T1'
+    assert first['T1R2']['native_interval_row_contract']['phase']=='coefficient_policy'
+    again,reconfirmed=prepared_rule_units(cat,inventory,'2027-01')
+    assert fingerprint(again)==first_hash and reconfirmed==confirmed
+    different,new=prepared_rule_units(cat,inventory,'2027-02')
+    assert new=={} and 'current_confirmed_marker_evidence' not in different['R3']
+    assert fingerprint(different)!=first_hash
 
 
 def test_actual_native_interval_rate_rows_use_the_proved_axis_not_model_phase():
@@ -289,3 +313,19 @@ def test_runtime_repair_uses_actual_metric_and_rule_producers():
            'task_owners':{k:'project_policy' for k in ('adaptive/phase/group/a','adaptive/phase/group/b','adaptive/phase/outline')}}
     d={'owner':'project_policy','metric':'A','rules':['r1']};assert select_runtime_repair_tasks(state,d)==['adaptive/phase/group/a']
     assert select_runtime_repair_tasks(state,{'owner':'project_policy','rules':['r2']})==['adaptive/phase/group/b']
+
+
+def test_identical_local_validation_memo_preserves_full_prefix_dependencies_and_proof():
+    from bonus_agent.adaptive_recovery import ExactValidationMemo
+    memo=ExactValidationMemo(limit=4);prefix={'metrics':{'A':{'expr':{'ref':'source:attr'}}}}
+    context={'actual_source':'same hash','period':'202701','upstream':'same digest','rules':['r']}
+    assert memo.restore(context,deepcopy(prefix)) is None
+    expected=({'rate':'0.1'},{'attr':['A']});memo.remember(context,prefix,expected)
+    candidate=deepcopy(prefix);proof=memo.restore(context,candidate)
+    assert candidate==prefix and proof==expected
+    proof[0]['rate']='0.2';proof[1]['attr'].append('B')
+    assert memo.restore(context,deepcopy(prefix))==expected
+    for changed in ({**context,'upstream':'changed'},{**context,'period':'202702'},{**context,'actual_source':'different file'}):
+        assert memo.restore(changed,deepcopy(prefix)) is None
+    candidate['metrics']['A']['expr']={'num':'20'}
+    assert memo.restore(context,candidate) is None

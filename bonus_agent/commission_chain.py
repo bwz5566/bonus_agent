@@ -711,17 +711,16 @@ def retained_complete_basis(stored,reviewer):
 
 
 def replay_retained_basis(catalog,state,candidate,period,reviewer,event):
-    from bonus_agent.adaptive_compiler import replay_basis,canonicalize_reviewed_rule_proposals,_restore_obligations
-    from bonus_agent.adaptive_rules import rule_units
+    from bonus_agent.adaptive_compiler import replay_basis,canonicalize_reviewed_rule_proposals,_restore_obligations,prepared_rule_units
     if not candidate or candidate.get('epoch')!=source_binding_epoch(state) or candidate.get('reviewer')!=reviewer:return None
     saved=candidate['contract']
     if candidate['digest']!=fingerprint(saved):return None
-    units=rule_units(catalog,saved['inventory']);raw=copy.deepcopy(candidate['raw_proposals'])
+    units,_=prepared_rule_units(catalog,saved['inventory'],period);raw=copy.deepcopy(candidate['raw_proposals'])
     for uid in raw:
         if uid not in candidate['rule_proofs'] and not any(units.get(uid,{}).get(k) for k in ('structural_header','administrative_preamble','superseded_entirely')):return None
         if uid in candidate['rule_proofs'] and candidate['rule_proofs'][uid].get('digest')!=fingerprint(units.get(uid)):return None
     _,reviewed_rules,reviewed_decisions=canonicalize_reviewed_rule_proposals(catalog,units,raw)
-    _,stored_rules,stored_decisions=_restore_obligations(catalog,copy.deepcopy(saved))
+    _,stored_rules,stored_decisions=_restore_obligations(catalog,copy.deepcopy(saved),period)
     # Stored phase annotations can predate a deterministic routing upgrade.
     # Both sets must resolve to the same current business obligations and
     # source dispositions; an actual text/meaning/formula change is rejected.
@@ -1118,14 +1117,18 @@ def run_chain(llm,paths,out,*,scenario,period=None,answers=None,resume=True,max_
         if on_step:on_step(len(steps),s)
         checkpoint()
 
-    def guard(*,model_request=False):
+    def guard(*,model_request=False,task=None):
         # A request/cancellation allowance is not a bad business candidate.
         # Keep this exception out of all local formula/binding repair loops.
-        if should_stop and should_stop():raise RunBudgetError('已手动停止，保存已验收节点')
-        if problem:=budget.check(llm):raise RunBudgetError(problem)
-        if adaptive:
-            if model_request:budget.ensure_model_step(max(0,llm.usage.calls-u0.get('calls',0)))
-        elif len(steps)>=max_steps:raise RunBudgetError(f'达到最大步数 {max_steps} 仍未完成')
+        try:
+            if should_stop and should_stop():raise RunBudgetError('已手动停止，保存已验收节点')
+            if problem:=budget.check(llm):raise RunBudgetError(problem)
+            if adaptive:
+                if model_request:budget.ensure_model_step(max(0,llm.usage.calls-u0.get('calls',0)))
+            elif len(steps)>=max_steps:raise RunBudgetError(f'达到最大步数 {max_steps} 仍未完成')
+        except RunBudgetError as exc:
+            if task:exc.request_task=task;exc.request_not_sent=True
+            raise
 
     def question_owner(q):
         return state.get('question_owner_overrides',{}).get(q.id,q.decision_owner or q.related) if adaptive else q.related
@@ -1178,7 +1181,7 @@ def run_chain(llm,paths,out,*,scenario,period=None,answers=None,resume=True,max_
 
     def ask(model,node,data,instructions,*,candidate=None,feedback='',review=False,think=False,owner=None,
             candidate_validation=None,rejected_previous_review=None,review_facet=None,full_candidate=None,split_on_length=False,answer_ids=None):
-        guard()
+        guard(task=node)
         owner=owner or node
         observation_mode=review_facet is not None
         from bonus_agent.adaptive_review_packets import observation_review,observation_review_prompt
@@ -1254,8 +1257,11 @@ def run_chain(llm,paths,out,*,scenario,period=None,answers=None,resume=True,max_
                 from bonus_agent.context import ContextBudgetError,guard_packet
                 messages=[{'role':'system','content':system},{'role':'user','content':dump(payload)}]
                 guard_packet({'messages':messages},target,output_tokens=output_limit if adaptive else max(8192,getattr(target,'think_max_tokens',8192) if think else 8192))
-                guard(model_request=True)
-                raw=model.chat_json(messages,max_tokens=output_limit,think=think)
+                guard(model_request=True,task=node)
+                try:raw=model.chat_json(messages,max_tokens=output_limit,think=think)
+                except (RunBudgetError,LLMError) as exc:
+                    exc.request_task=node
+                    raise
                 if adaptive and review and candidate is not None:
                     if observation_mode:raw=observation_review(raw,owner=owner,task=node)
                     validate_review_protocol(node,full_candidate if review_facet is not None else candidate,raw,data,owner=owner)
@@ -1286,7 +1292,7 @@ def run_chain(llm,paths,out,*,scenario,period=None,answers=None,resume=True,max_
                 if observation_mode:system+='没有差异只输出complete=true和空findings；有实际差异只返回最小真实补丁。'
                 elif review and candidate is not None:system+='独立审核无修改只输出PASS；有实际反例只返回最小真实补丁，不重复整份候选。'
                 else:system+='本轮仍是编制或原文抽取，必须返回当前任务要求的完整必要JSON合同及实际来源；不要只回复PASS，不得省略字段、条款或真实依赖。'
-                guard()
+                guard(task=node)
             except ProgramError as exc:
                 if exc.details.get('failure_code')=='context_budget':raise
                 if not exc.details.get('review_protocol'):raise
@@ -1309,7 +1315,7 @@ def run_chain(llm,paths,out,*,scenario,period=None,answers=None,resume=True,max_
                     system=observation_review_prompt(instructions,facet=review_facet)+common_suffix
                     system+='\n上次回复的结论和内容不一致，原候选未变。根据当前真实原件与程序反例重新独立核验；只返回complete与真实findings，或单独真实questions。不要复述之前的结论，也不要生成空补丁。'
                 else:system+='\n上次独立复核判定和修改/提问协议冲突。原候选未变；未发现错误请明确PASS，有错误请返回REVISE及实际非空补丁或本节点允许的修订结构。'
-                guard()
+                guard(task=node)
             finally:
                 if tag is not None:BASIS_PART_REASONING.reset(tag)
                 if limits is not None:NODE_REQUEST_LIMITS.reset(limits)
@@ -2329,9 +2335,19 @@ def run_chain(llm,paths,out,*,scenario,period=None,answers=None,resume=True,max_
                 state['approval']=approval
             if not rv.approval_matches(state):state.pop('approval',None);state['confirmation_version']=2
             if out:
-                if adaptive:write_adaptive_workbook(out/'总额预核算.xlsx',basis,None,state)
-                else:write_workbook(out/'总额预核算.xlsx',basis,None,specs,state,catalog=catalog)
-                outputs['basis']=out/'总额预核算.xlsx'
+                basis_path=out/'总额预核算.xlsx'
+                if adaptive:
+                    from bonus_agent.adaptive_export import can_reuse_basis_report,basis_report_receipt
+                    if can_reuse_basis_report(basis_path,state):
+                        event('basis_workbook/reuse',True,{'message':'本版合同、逐项目金额、原件和已回读报表文件指纹均相同，保留实际预核算文件，不重复生成。','provider_calls':0})
+                    else:
+                        active_node='export'
+                        event('basis_workbook/local_start',True,{'status':'RUNNING','message':'项目资金已通过审核，正在本地生成预核算底稿及完整追溯、逐项回读；此处不调用模型。','provider_calls':0})
+                        began=time.monotonic();proof=write_adaptive_workbook(basis_path,basis,None,state)
+                        state['basis_report_receipt']=basis_report_receipt(basis_path,state,proof)
+                        event('basis_workbook/readback',True,{'message':'预核算工作簿实际生成并完整回读通过','local_seconds':round(time.monotonic()-began,2),'proof':proof})
+                else:write_workbook(basis_path,basis,None,specs,state,catalog=catalog)
+                outputs['basis']=basis_path
             if not rv.approval_matches(state):
                 if revision and out:outputs.update(rv.write_diff(out,rv.diff_report(rv.baseline(out,revision),basis,None,state,revision)))
                 state['status']='AWAITING_TOTAL_CONFIRMATION';ws.done=True;checkpoint();raise _Waiting()
@@ -2376,7 +2392,10 @@ def run_chain(llm,paths,out,*,scenario,period=None,answers=None,resume=True,max_
                 record_details=compiler.record_details if adaptive else None
                 outcome_details=compiler.outcome_details if adaptive else None
                 if out:
-                    if adaptive:write_adaptive_workbook(out/'result.xlsx',basis,settlement,state,layout=layout,record_details=record_details,outcome_details=outcome_details)
+                    if adaptive:
+                        event('export/local_start',True,{'status':'RUNNING','message':'人员及资金已通过审核，正在本地生成最终底稿及完整追溯、逐项回读；此处不调用模型。','provider_calls':0})
+                        began=time.monotonic();proof=write_adaptive_workbook(out/'result.xlsx',basis,settlement,state,layout=layout,record_details=record_details,outcome_details=outcome_details)
+                        event('export/readback',True,{'message':'最终工作簿实际生成并完整回读通过','local_seconds':round(time.monotonic()-began,2),'proof':proof})
                     else:write_workbook(out/'result.xlsx',basis,settlement,state['specs'],state,catalog=catalog)
                 break
             except ProgramError as exc:
@@ -2413,13 +2432,15 @@ def run_chain(llm,paths,out,*,scenario,period=None,answers=None,resume=True,max_
         error=str(exc)
         if adaptive:
             details=budget.snapshot() if isinstance(exc,(LLMError,RunBudgetError)) else {}
+            request_task=getattr(exc,'request_task',None) or getattr(exc,'prior_program_task',None) or active_node
+            details={**details,'request_task':request_task}
             prior=getattr(exc,'prior_program_diagnostic',None)
             if prior:
                 details={**details,'prior_program_diagnostic':prior,'prior_program_task':getattr(exc,'prior_program_task',active_node)}
             if not isinstance(exc,RunBudgetError) and isinstance(exc,LLMError) and (request_failure:=details.get('request_failure')) and request_failure.get('transport_invoked') and not request_failure.get('response_received'):
                 model=request_failure.get('model','模型');cause=request_failure.get('type','请求中断')
                 execution_stop_context={'guidance_version':1,'category':'provider','failure_code':'provider_outcome_unknown',
-                    'title':'模型接口没有返回完整结果；本次未确认的费用和原有核算进度已保留。','item':getattr(exc,'prior_program_task',active_node),
+                    'title':'模型接口没有返回完整结果；本次未确认的费用和原有核算进度已保留。','item':request_task,
                     'identified':f"{model} 请求中断（{cause}）：{request_failure.get('message','')}。已调用接口，但服务端是否完成及实际用量未知。预留 {details.get('unconfirmed_reserved_tokens',0)} tokens，不等于已确认费用。",
                     'cause':'本次是服务响应/请求墙时故障，不等于材料有误，也不证明之前提交的候选已修好。',
                     'missing':('中断前程序还实际发现：'+str(prior.get('identified',''))+'。仍需修复该确切写法并独立复核。') if prior else '当前节点仍需要有效响应及独立复核。',
@@ -2428,7 +2449,7 @@ def run_chain(llm,paths,out,*,scenario,period=None,answers=None,resume=True,max_
                 if prior:execution_stop_context['prior_program_diagnostic']=prior
             if isinstance(exc,RunBudgetError) and getattr(exc,'request_not_sent',False) and ('时间' in error or '剩余' in error and '秒' in error):
                 execution_stop_context={'guidance_version':1,'category':'budget','failure_code':'request_time_preflight',
-                    'title':'本轮可用时间不足以安全发出下一次请求，已保存进度。','item':getattr(exc,'prior_program_task',active_node),
+                    'title':'本轮可用时间不足以安全发出下一次请求，已保存进度。','item':request_task,
                     'identified':error,'cause':'发送前的时间保护生效，本次请求未发出；不是模型答错或材料问题。',
                     'missing':('下一轮仍需处理已确认的程序反例：'+str(prior.get('identified',''))) if prior else '下一节点尚未获得完整响应。',
                     'impact':'之前通过的合同保留；本次未发送的请求不产生新的模型用量。',
@@ -2444,7 +2465,7 @@ def run_chain(llm,paths,out,*,scenario,period=None,answers=None,resume=True,max_
             if isinstance(exc,RunBudgetError) and error.startswith('达到最大步数'):
                 p=budget.model_step_status(max(0,llm.usage.calls-u0.get('calls',0)));details={**details,'model_request_progress':p,'audit_events':len(steps)}
                 execution_stop_context={'guidance_version':1,'category':'budget','failure_code':'step_budget',
-                    'title':'本轮模型请求次数达到设定上限，已保存进度；不是材料或公式判断失败。','item':next((n['name'] for n in manifest['nodes'] if n['id']==active_node),active_node),
+                    'title':'本轮模型请求次数达到设定上限，已保存进度；不是材料或公式判断失败。','item':next((n['name'] for n in manifest['nodes'] if n['id']==request_task),request_task),
                     'identified':f"实际模型请求 {p['used']} / {p['limit']} 次；已记录 {len(steps)} 条审计事件，后者不占请求额度。已通过 {len(state.get('receipts',{}))} 项实际合同回执。",
                     'cause':'本次运行的请求次数保护生效，下一次模型请求尚未发出。','missing':'需要继续处理尚未通过的节点；之前已通过的原文、绑定和核验记录不会丢失。',
                     'impact':'尚未完成的结果不予发布。累计 token、时间限制以及原业务反例的纠错次数均保留。',
@@ -2510,6 +2531,12 @@ def approve_fixed(out,case,scheme,digest,by,*,parent_authority=None):
     if last.get('status')!='AWAITING_TOTAL_CONFIRMATION' or state.get('status')!='AWAITING_TOTAL_CONFIRMATION' or rv.receipt_token(state)!=digest:
         raise ConfirmError('当前版本没有该待确认总额')
     if state.get('receipts',{}).get('basis_review',{}).get('status')!='PASS':raise ConfirmError('没有实际独立复核通过记录')
+    # Confirmation is tied to the workpaper actually published for this
+    # version, not just a recomputed amount while a corrupted file is shown.
+    if state.get('mode')==ADAPTIVE_MODE:
+        reported=(last.get('outputs') or {}).get('basis');published=Path(out)/'总额预核算.xlsx'
+        if not reported or reported[0]!=published.name or not published.is_file() or cs.sha256(published)!=reported[1]:
+            raise ConfirmError('当前总额预核算Excel与本版已回读发布的文件不一致或缺失，请从原案卷恢复/重新生成后核对，不需要改动财务规则。')
     paths=[Path(x['path']) for x in last['source_inputs']]
     if any(not p.is_file() for p in paths) or cs.fingerprint(paths)!=state['files']:raise ConfirmError('输入文件变化，需要重新核算')
     try:

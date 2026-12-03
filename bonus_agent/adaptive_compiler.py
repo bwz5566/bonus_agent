@@ -4027,13 +4027,24 @@ def _validate_global_bindings(catalog,inventory,obligations,datasets,*,owner,com
                             raise ProgramError(f'{where} 金额字段「{label}」单位 {unit} 与制度金额单位「{a["source"]}」不符',owner=owner,kind='binding',dataset=name,metric=f,location=where,rules=[rid],details={'candidate_unit':unit,'expected_unit':expected})
 
 
-def _restore_obligations(catalog,saved,period=None):
-    units=rule_units(catalog,saved['inventory'])
+def prepared_rule_units(catalog,inventory,period):
+    """One current-source context for initial proofs and exact resume proofs.
+
+    All annotations are reconstructed from actual sources, never inherited
+    from an old model candidate. Source-unit hashes must use the same view.
+    """
+    units=rule_units(catalog,inventory);confirmed={}
     if period is not None:
         from bonus_agent.adaptive_questions import attach_confirmed_marker_notes
-        attach_confirmed_marker_notes(catalog,units,period)
+        confirmed=attach_confirmed_marker_notes(catalog,units,period)
+    annotate_native_reference_axis_contracts(catalog,units)
+    return units,confirmed
+
+
+def _restore_obligations(catalog,saved,period=None):
     if saved.get('source_semantic_version'):
         from bonus_agent.adaptive_source_semantics import SOURCE_SEMANTIC_VERSION
+        units,_=prepared_rule_units(catalog,saved['inventory'],period)
         witness={}
         if saved['source_semantic_version']!=SOURCE_SEMANTIC_VERSION:
             raise ProgramError('原文语义合同版本已更新，须按实际原件重新验证该合同',owner='scope_mapping',kind='coverage')
@@ -4042,6 +4053,12 @@ def _restore_obligations(catalog,saved,period=None):
             raise ProgramError('已保存实际原文义务与当前可证明语义不一致，不能沿用旧计算合同',owner='scope_mapping',kind='coverage',
                 details={'failure_code':'source_semantic_coverage','saved_source_semantics':saved.get('source_semantic_digest'),'actual_source_semantics':witness['digest']})
         return units,obligations,decisions
+    # A legacy frozen contract predates the semantic annotations; preserve
+    # its exact historical interpretation while still checking real sources.
+    units=rule_units(catalog,saved['inventory'])
+    if period is not None:
+        from bonus_agent.adaptive_questions import attach_confirmed_marker_notes
+        attach_confirmed_marker_notes(catalog,units,period)
     obligations,decisions=validate_clause_chunk(units,{'units':saved['clause_proposals']})
     normalize_calculation_phases(catalog,units,obligations)
     normalize_direct_primary_phases(units,obligations)
@@ -4709,12 +4726,11 @@ class AdaptiveCompiler:
             '完整制度规则表使用kind=rule、rule_ranges=[]、rule_cells=[]；程序覆盖所有物理行，表头是否为背景在条款层处理。all_rows若存在表示该短表所有物理行，不要猜测未展示内容。混合表中若说明只在某个侧栏或表头单元格，必须使用rule_cells（例如["L1"]），rule_ranges留空；只有实际整行属于规则才标rule_ranges。sparse_columns列出该列全部实际非空坐标和值，严禁将孤立说明推断为整列或后续数据行。产品组合编码、拼接主键和状态明细仍是数据，不因含有+-/而变成公式。逐张核对真实坐标。'
             '输出{"sheets":{"S编号":上述对象},"unreadable":{}}。无法读取的图像需要真实确认非业务规则或补材料，不能猜。'
             )
-        units=rule_units(cat,inventory);proposals={};rules={}
-        from bonus_agent.adaptive_questions import (attach_confirmed_marker_notes,source_unit_answer_ids,source_unit_answer_key,
+        units,confirmed=prepared_rule_units(cat,inventory,period);proposals={};rules={}
+        from bonus_agent.adaptive_questions import (source_unit_answer_ids,source_unit_answer_key,
             compatible_source_answer_proof,SOURCE_ANSWER_SCOPE_VERSION)
-        if confirmed:=attach_confirmed_marker_notes(cat,units,period):
+        if confirmed:
             self.event('adaptive/rules/confirmed_source_decisions',True,{'actual_confirmations':confirmed,'reason':'当期原件已提供与待确认说明对应的真实财务口径；保留原文，提供明确权威证据，不生成或猜测财务答复'})
-        annotate_native_reference_axis_contracts(cat,units)
         from bonus_agent.adaptive_primary import direct_witness
         direct_grain=direct_witness(units)
         if direct_grain:self.state['adaptive_primary_grain']=direct_grain
@@ -5142,6 +5158,8 @@ class AdaptiveCompiler:
             if reply['bindings']:self.event(task+'/applied',True,{'actual_bindings':reply['bindings'],'remaining':reply['remaining'],
                 'action':'同一实际计算由更多真实原文共同佐证；独立复核后只增加来源证据，已通过公式、参数、金额和审批均不改动'})
             return reply['bindings'],reply['remaining']
+        from bonus_agent.adaptive_recovery import ExactValidationMemo
+        local_validation=ExactValidationMemo()
         def validate_group(v,available,group,*,all_group_rules=False,open_metrics=False):
             _validate_fragment(v,phase,period=self.period)
             if provenance_requirements:
@@ -5225,11 +5243,24 @@ class AdaptiveCompiler:
             # A correct earlier amount does not validate a different new
             # amount in the current group. Start at the actual candidate.
             verify_progressive_amounts(combined['metrics'],combined['schedules'],all_rules,required_ids=group['rules'],financial_ids=set(v['metrics']),owner=phase,catalog=self.catalog)
-            probe_program=_compile_prefix(self.catalog,datasets,scope['population'],combined,self.period,owner=phase)
+            # The same normalized full numeric prefix can be checked before
+            # and after independent review. Avoid executing that identical
+            # prefix twice inside this phase, but still run ALL current
+            # structural, source and coverage validation on every call.
+            context={'period':self.period,'phase':phase,'datasets':datasets,'population':scope['population']}
+            verified=local_validation.restore(context,combined)
+            if verified is None:
+                probe_program=_compile_prefix(self.catalog,datasets,scope['population'],combined,self.period,owner=phase)
+                parameters=probe_program.inputs.parameters
+                categories=observed_category_domains(probe_program)
+            else:
+                parameters,categories=verified
+                observed=self.state.setdefault('adaptive_local_validation_reuse',{});observed[phase]=observed.get(phase,0)+1
             formula_ids=set(group['rules']) if all_group_rules else {r for r in group['rules'] if all_rules[r].get('formula')}
             if formula_ids:
-                coverage(all_rules,{phase:v},phases=[phase],required_ids=formula_ids,formula_bindings=combined['formula_bindings'],metrics=combined['metrics'],parameters=probe_program.inputs.parameters,keys=scope['population']['keys'])
-            self._actual_categories=observed_category_domains(probe_program)
+                coverage(all_rules,{phase:v},phases=[phase],required_ids=formula_ids,formula_bindings=combined['formula_bindings'],metrics=combined['metrics'],parameters=parameters,keys=scope['population']['keys'])
+            self._actual_categories=categories
+            if verified is None:local_validation.remember(context,combined,(parameters,categories))
         # Re-evaluate completed groups against the current dependency prefix
         # before asking for a new outline. An upgrade or an unrelated failed
         # group must not discard actual reviewed upstream calculations.

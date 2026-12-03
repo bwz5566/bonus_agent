@@ -131,6 +131,38 @@ def validate_layout(layout,basis,settlement=None,record_details=None,outcome_det
 def default_layout():return {'columns':[],'sections':{},'rules':[],'formula_bindings':{},'groups':[]}
 
 
+def _basis_report_version(state):
+    from bonus_agent.commission_chain import basis_contract_digest
+    from bonus_agent.commission_revision import receipt_token
+    return {'profile':state['profile'],'identity':state['identity'],'basis_digest':state['basis_digest'],
+            'contract_digest':basis_contract_digest(state),'confirmation_token':receipt_token(state)}
+
+
+def basis_report_receipt(path,state,proof):
+    """Record a successfully read-back preapproval workpaper, not an approval."""
+    from bonus_agent import case as cs
+    if proof.get('format')!=FORMAT or proof.get('people')!=0:raise ProgramError('预核算报表回读凭据不完整',owner='export')
+    return {'version':1,**_basis_report_version(state),'sha256':cs.sha256(path),'readback':proof}
+
+
+def can_reuse_basis_report(path,state):
+    """Same actual financial version AND untouched complete verified bytes.
+
+    The caller must independently replay/review the basis first. The original
+    preapproval workpaper stays exactly as viewed by the approver; the final
+    workpaper and approval ledger carry the later true approval.
+    """
+    from bonus_agent import case as cs
+    receipt=state.get('basis_report_receipt') or {}
+    try:
+        proof=receipt.get('readback') or {}
+        return (receipt.get('version')==1 and state.get('receipts',{}).get('basis_review',{}).get('status')=='PASS'
+                and all(receipt.get(k)==v for k,v in _basis_report_version(state).items())
+                and proof.get('format')==FORMAT and proof.get('people')==0
+                and Path(path).is_file() and cs.sha256(path)==receipt.get('sha256'))
+    except (KeyError,TypeError,ValueError,OSError):return False
+
+
 def verify_explicit_output_fields(layout,basis,settlement,obligations):
     """Recognizable enumerated report columns must actually exist.
 
@@ -323,7 +355,11 @@ def write_adaptive_workbook(path,basis,settlement,state,*,layout=None,record_det
     if 1+len(cols)+2*len(slots)+bool(settlement)>16384:raise ProgramError('报表列数超出Excel容量，不截断数据',owner='export')
     formula_expected=[];project_rows={};person_rows=[];fallbacks=[];summary_checks={};inline_checks={};group_checks=[]
     try:
-        with xlsxwriter.Workbook(str(target),{'strings_to_formulas':False,'strings_to_urls':False}) as book:
+        # Trace sheets can contain hundreds of thousands of physical rows.
+        # Keep only the current row in xlsxwriter instead of retaining every
+        # cell and a workbook-wide shared-string table in RAM. All worksheets
+        # must be written in increasing row order (including inline roles).
+        with xlsxwriter.Workbook(str(target),{'strings_to_formulas':False,'strings_to_urls':False,'constant_memory':True}) as book:
             work=book.add_worksheet('提成奖核算底稿');summary=book.add_worksheet('核算汇总');parameters=book.add_worksheet('参数与来源')
             sources=book.add_worksheet('数据追溯');queries=book.add_worksheet('计算查询');ledger=book.add_worksheet('规则覆盖');receipts=book.add_worksheet('节点验收');versions=book.add_worksheet('版本与审批')
             role_sheet=book.add_worksheet('角色分配') if settlement else None
@@ -445,6 +481,29 @@ def write_adaptive_workbook(path,basis,settlement,state,*,layout=None,record_det
                         if shared:shared_query_refs[query_sig]=qs[fingerprint(q)]
                         qr+=1
                 return qs
+            # Plan the role sheet addresses from its actual frozen rows. A
+            # formula may reference a later-written sheet; it must not revisit
+            # an earlier project row after that row has been streamed to disk.
+            role_ref={};counters=defaultdict(int)
+            if role_sheet:
+                for i,row in enumerate(settlement['rows'],1):
+                    k=(row['project'],row['role_id']);index=counters[k];counters[k]+=1;role_ref[(k[0],k[1],index)]=i
+            def render_inline_roles(key,ri):
+                start=1+len(cols);check_refs=[];raw_values=[]
+                for j,(rid,i,_) in enumerate(slots):
+                    rr=role_ref.get((key,rid,i))
+                    if rr is None:continue
+                    row=role_groups[(key,rid)][i]
+                    formula(work,ri,start+2*j,_ref(role_sheet.name,rr,4),row['name'])
+                    formula(work,ri,start+2*j+1,_ref(role_sheet.name,rr,7),row['raw'])
+                    inline_checks[(ri,start+2*j)]=row['name'];inline_checks[(ri,start+2*j+1)]=row['raw']
+                    check_refs.append(_ref(work.name,ri,start+2*j+1));raw_values.append(Fraction(str(row['raw'])))
+                alloc_ref=_ref(work.name,ri,canonical[('ref',funding['alloc'])]);check_col=start+2*len(slots)
+                allocated=Fraction(str(projects[key]['alloc']));difference=sum(raw_values,Fraction(0))-allocated
+                if abs(difference)>Fraction(1,10**24)*max(1,abs(allocated)):raise ProgramError(f'报表项目角色行金额未覆盖已确认可分配额：{key}',owner='export')
+                cached_difference=D(difference.numerator)/D(difference.denominator)
+                formula(work,ri,check_col,'SUM('+','.join(check_refs or ['0'])+')-'+alloc_ref,cached_difference,moneyfmt)
+                inline_checks[(ri,check_col)]=cached_difference
             for key in order:
                 ri=project_rows[key];p=projects[key];value(work,ri,0,key)
                 refs={name:_ref(work.name,ri,c) for name,c in canonical.items()};qs=render_queries(key,p,refs,basis.get('trace_pool',{}))
@@ -457,37 +516,21 @@ def write_adaptive_workbook(path,basis,settlement,state,*,layout=None,record_det
                     raw=p['key_values'][name] if kind=='key' else p['metrics'][name]
                     if kind=='key':value(work,ri,ci,raw);continue
                     metric_value(work,ri,ci,lambda name=name:excel_expr(metrics[name]['expr'],refs,p_refs,s_refs,qs,state['period']),raw,f'{key}/{name}',moneyfmt if name in money_ids else None)
+                if role_sheet:render_inline_roles(key,ri)
             # Every role amount is an actual project-allocation × role × share
             # formula. Dynamic identity and name columns are separate.
-            role_ref={}
             if role_sheet:
                 head(role_sheet,['项目编号','角色ID','角色','人员ID','姓名/待分配','角色比例','个人比例','角色原值','汇总前金额','去向','来源'])
-                counters=defaultdict(int);person_round=settlement['rounding'];rd=person_round['digits']
+                person_round=settlement['rounding'];rd=person_round['digits']
                 for i,row in enumerate(settlement['rows'],1):
                     role_sheet.write_row(i,0,[row['project'],row['role_id'],row['role'],row['person_id'],row['name']]);value(role_sheet,i,5,row['role_rate']);value(role_sheet,i,6,row['share'])
                     cell=_ref(work.name,project_rows[row['project']],canonical[('ref',funding['alloc'])]);formula(role_sheet,i,7,f'{cell}*F{i+1}*G{i+1}',row['raw'])
                     actual=row['raw'].quantize(D(1).scaleb(-rd),rounding='ROUND_HALF_UP') if person_round['when']=='per_record' else row['raw']
                     formula(role_sheet,i,8,f'ROUND(H{i+1},{rd})' if person_round['when']=='per_record' else f'H{i+1}',actual)
-                    value(role_sheet,i,9,row['destination']);value(role_sheet,i,10,row['source']);k=(row['project'],row['role_id']);index=counters[k];counters[k]+=1;role_ref[(k[0],k[1],index)]=i
+                    value(role_sheet,i,9,row['destination']);value(role_sheet,i,10,row['source'])
                     loc=f'已确认项目归属/{row["project"]}/{row["role_id"]}/{i}'
                     contribution_refs[loc]={f:_ref(role_sheet.name,i,c) for f,c in [('project',0),('role_id',1),('person_id',3),('name',4),('raw',7),('destination',9)]}
                     contribution_refs[loc]['rounded_record']=f'ROUND({_ref(role_sheet.name,i,7)},{rd})'
-                start=1+len(cols)
-                for key in order:
-                    check_refs=[];raw_values=[];ri=project_rows[key]
-                    for j,(rid,i,label) in enumerate(slots):
-                        rr=role_ref.get((key,rid,i));ri=project_rows[key]
-                        if rr is None:continue
-                        row=role_groups[(key,rid)][i];formula(work,ri,start+2*j,_ref(role_sheet.name,rr,4),row['name']);formula(work,ri,start+2*j+1,_ref(role_sheet.name,rr,7),row['raw'])
-                        inline_checks[(ri,start+2*j)]=row['name'];inline_checks[(ri,start+2*j+1)]=row['raw']
-                        check_refs.append(_ref(work.name,ri,start+2*j+1))
-                        raw_values.append(Fraction(str(row['raw'])))
-                    alloc_ref=_ref(work.name,ri,canonical[('ref',funding['alloc'])]);check_col=start+2*len(slots)
-                    allocated=Fraction(str(projects[key]['alloc']));difference=sum(raw_values,Fraction(0))-allocated
-                    if abs(difference)>Fraction(1,10**24)*max(1,abs(allocated)):raise ProgramError(f'报表项目角色行金额未覆盖已确认可分配额：{key}',owner='export')
-                    cached_difference=D(difference.numerator)/D(difference.denominator)
-                    formula(work,ri,check_col,'SUM('+','.join(check_refs or ['0'])+')-'+alloc_ref,cached_difference,moneyfmt)
-                    inline_checks[(ri,check_col)]=cached_difference
             personal_cols=[];personal_canonical={};personal_rows={};person_id_rows={}
             if person_sheet:
                 plan=settlement['person_plan'];pmetrics=plan['program']['metrics'];pseen=set()

@@ -185,7 +185,21 @@ def test_adaptive_formal_entry_full_cold_run_with_local_repair(tmp_path):
     assert workflow['mode']==ADAPTIVE_MODE and all('四键' not in n['name'] for n in workflow['nodes'])
     assert c.corrections==1 and D(state['basis_view']['pool'])==D('108.8')
     assert not (out/'result.xlsx').exists()
-    token=rv.receipt_token(state);cs.confirm_totals(out,SCHEME,token,'测试财务（虚构用例）')
+    token=rv.receipt_token(state);pretotal=out/'总额预核算.xlsx';original=pretotal.read_bytes();original_hash=cs.sha256(pretotal)
+    from bonus_agent.adaptive_export import can_reuse_basis_report
+    assert can_reuse_basis_report(pretotal,state)
+    for field,value in [('profile','other executable'),('identity','other case'),('basis_digest','other amounts'),('basis_revision','new decision epoch')]:
+        changed=deepcopy(state);changed[field]=value
+        assert not can_reuse_basis_report(pretotal,changed)
+    # A displayed workpaper changed after independent verification must not
+    # be approved just because its old financial fingerprint still matches.
+    import pytest
+    pretotal.write_bytes(original+b'tampered report')
+    assert not can_reuse_basis_report(pretotal,state)
+    with pytest.raises(cs.ConfirmError,match='预核算Excel'):
+        cs.confirm_totals(out,SCHEME,token,'测试财务（虚构用例）')
+    pretotal.write_bytes(original)
+    cs.confirm_totals(out,SCHEME,token,'测试财务（虚构用例）')
     from bonus_agent.commission_chain import retained_complete_basis,replay_retained_basis
     retained=retained_complete_basis(state,primary.checker_llm.name)
     assert retained is not None
@@ -196,7 +210,10 @@ def test_adaptive_formal_entry_full_cold_run_with_local_repair(tmp_path):
     calls=len(primary.calls)
     ar=run_agent(primary,paths,out,scenario=scenario,period='2027-01',max_steps=250)
     assert ar.status=='OK',ar.error
-    assert any(e['node']=='adaptive/complete_basis_replay' and e['status']=='PASS' for e in rv.state_of(cs.load_case(out))['events'])
+    events=rv.state_of(cs.load_case(out))['events']
+    assert any(e['node']=='adaptive/complete_basis_replay' and e['status']=='PASS' for e in events)
+    assert any(e['node']=='basis_workbook/reuse' and e['status']=='PASS' for e in events)
+    assert cs.sha256(pretotal)==original_hash
     assert len(primary.calls)-calls==3  # roster mapping, roster, report layout; basis contracts reused
     result=json.loads((out/'commission_details.json').read_text(encoding='utf8'))
     people={(x['destination'],x['id']):D(x['amount']) for x in result['settlement']['people']}
