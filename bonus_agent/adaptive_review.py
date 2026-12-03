@@ -41,7 +41,7 @@ def same_observation(actual,provided):
 
 def source_rule(data,rule_id,quote,*,settlement=False):
     if settlement:
-        rules=dict(data.get('identity_source_rules',{}));rules.update({k:v.get('clause',{}) for k,v in data.get('coverage',{}).items()})
+        rules=dict(data.get('rule_coverage',{}));rules.update(data.get('identity_source_rules',{}));rules.update({k:v.get('clause',{}) for k,v in data.get('coverage',{}).items()})
     else:rules=data.get('rule_coverage',{})
     rule=rules.get(rule_id) if isinstance(rule_id,str) else None
     if not isinstance(rule,dict) or not isinstance(quote,str) or not normalized(quote) or normalized(quote) not in normalized(rule.get('quote','')):
@@ -84,7 +84,7 @@ def _select_project(projects,obj):
 
 def _metric_target(data,target,metrics,labels):
     if not isinstance(target,str) or not target:raise ReviewEvidenceError('需要实际指标ID或唯一标签')
-    target=data.get('metric_directory',{}).get(target,target)
+    target=data.get('personal_metric_directory',{}).get(target,data.get('metric_directory',{}).get(target,target))
     if target in metrics:return target
     same=[k for k,v in labels.items() if v==target and k in metrics]
     if len(same)==1:return same[0]
@@ -164,6 +164,20 @@ def verified_counterexample(data,review,*,basis=None,settlement=None,state=None,
     actual=current_observation(loc,data=data,basis=basis,settlement=settlement,state=state)
     if not same_observation(actual,c['actual']):raise ReviewEvidenceError(f'复核所报当前值与程序实际值不一致：报告 {c["actual"]!r}，实际 {actual!r}；不能据错误反例撤销合同')
     if same_observation(actual,c['expected']):raise ReviewEvidenceError('实际值与建议值相同，不构成差异')
+    if person and loc['kind']=='person' and settlement and settlement.get('person_plan') and settlement.get('person_basis'):
+        # An independently verified literal formula result is not a free
+        # review parameter. A real error may still be in the source binding
+        # or a missing distinct policy; demand that concrete upstream fact.
+        spec=settlement['person_plan'];program=spec['program'];fund=program['funding'];metrics=program['metrics']
+        mid=loc.get('metric') if loc['field']=='metrics' else {'entitled':fund['total'],'raw':fund['total'],'amount':fund['alloc'],'payable':fund['payable'],'attributed':spec['attributed_metric']}.get(loc['field'])
+        bound=(state or {}).get('adaptive_roster_contract',{}).get('formula_bindings',{})
+        candidates=[(rid,b) for rid,b in bound.items() if isinstance(b,dict) and b.get('target')=='person:'+str(mid) and not b.get('path') and rid in settlement.get('rule_coverage',{}) and settlement['rule_coverage'][rid]['clause'].get('formula')]
+        attrib=spec['attributed_metric'];attrib_rules=metrics.get(attrib,{}).get('rules',[])
+        if len(candidates)==1 and (c['rule_id']==candidates[0][0] or mid!=attrib and c['rule_id'] in attrib_rules):
+            rid,binding=candidates[0];row=next(r for r in settlement['people'] if r['id']==loc['id'] and r.get('destination')==loc.get('destination'))
+            operands={symbol:row.get('metrics',{}).get(expr['ref']) if isinstance(expr,dict) and 'ref' in expr else (settlement['person_basis'].get('parameter_evidence',{}).get(expr['param'],{}).get('value') if isinstance(expr,dict) and 'param' in expr else expr) for symbol,expr in binding['symbols'].items()}
+            actual_rule=settlement['rule_coverage'][rid]['clause']['quote']
+            raise ReviewEvidenceError(f'所指人员实际金额由完整字面公式「{actual_rule}」和其本人实际输入 {json.dumps(operands,ensure_ascii=False,default=str)} 经两路算术核验；归属合计与应得/实发并非同一指标。若仍判断有错，请指出真实错误的输入字段、关联路径或另一条未达成的实际规则；不要依据其他人员或初始归属金额直接替换已验证结果。')
     return {**deepcopy(c),'target':loc['target'],'locator':loc,'verified_actual':actual,'rule_source':rule.get('source',{}),'rule_phase':rule.get('phase')}
 
 

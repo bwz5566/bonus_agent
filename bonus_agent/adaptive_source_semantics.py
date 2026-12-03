@@ -18,11 +18,15 @@ from bonus_agent.recovery import fingerprint
 from bonus_core.engine.adaptive import ProgramError,contract
 
 
-SOURCE_SEMANTIC_VERSION='actual_source_effects_v3'
+SOURCE_SEMANTIC_VERSION='actual_source_effects_v7'
+LEGACY_SEMANTIC_VERSIONS=frozenset(('actual_source_effects_v3','actual_source_effects_v4','actual_source_effects_v5','actual_source_effects_v6'))
 PRIMARY_ENTITIES=r'项目|合同|订单|对象|主对象|交易'
 _STAGES={
     'authority':('reference_mapping','source','validation','validation'),
     'reference_scope_observation':('reference_mapping','source','validation','validation'),
+    'primary_field_origin':('scope_mapping','source','binding','policy'),
+    'reference_object_keys':('reference_mapping','source','binding','policy'),
+    'preserve_source_null':('reference_mapping','source','validation','validation'),
     'confirmed_marker_provenance':('reference_mapping','source','validation','validation'),
     'primary_grouping':('scope_mapping','source','population','policy'),
     'primary_sum':('project_policy','primary','calculation','policy'),
@@ -43,6 +47,17 @@ _STAGES={
     'recipient_missing_share':('roster','person','assignment','policy'),
     'recipient_unassigned':('roster','person','assignment','policy'),
     'recipient_role_directory':('roster','person','assignment','policy'),
+    'shared_rounding_contract':('roster','person','validation','validation'),
+    'shared_rounding_display':('roster','person','validation','validation'),
+    'shared_rounding_exclusion':('roster','person','validation','validation'),
+    'declared_source_counts':('reference_mapping','source','validation','validation'),
+    'workbook_manifest':('reference_mapping','source','validation','validation'),
+    'global_layout':('reference_mapping','source','binding','validation'),
+    'current_rule_scope':('reference_mapping','source','validation','validation'),
+    'input_quality_contract':('reference_mapping','source','validation','validation'),
+    'acceptance_checklist':('reference_mapping','source','validation','validation'),
+    'physical_schema_manifest':('reference_mapping','source','validation','validation'),
+    'reference_lookup':('reference_mapping','source','binding','validation'),
 }
 
 
@@ -197,6 +212,8 @@ def _ordinary_effect(raw,start,end,recognizers,*,history_constraint=False):
     if not q:return None
     if auth:=authority_requirement_kind(q):return _effect(raw,a,b,'authority',detail=auth)
     if _reference_scope_observation(q):return _effect(raw,a,b,'reference_scope_observation')
+    if recognizers.get('physical_binding') and (demand:=recognizers['physical_binding'](q)):
+        return _effect(raw,a,b,demand['kind'],detail=demand)
     if recipient:=_recipient_effect_kind(q):return _effect(raw,a,b,recipient)
     if _explicit_grouping(q):return _effect(raw,a,b,'primary_grouping')
     if explicit_primary_sum_sequence(q) or _pure_primary_sum(q):return _effect(raw,a,b,'primary_sum')
@@ -245,7 +262,7 @@ def source_unit_effects(unit,recognizers):
     # separate order/work records. Do not mistake those for the recipient
     # grain or force a coefficient out of its actual direct-primary phase.
     direct=unit.get('primary_grain')=='direct_recipient_primary'
-    def eligible(effect):return effect and (not direct or effect['effect'] in ('authority','reference_scope_observation'))
+    def eligible(effect):return effect and (not direct or effect['effect'] in ('authority','reference_scope_observation','preserve_source_null'))
     if proof:=_confirmed_marker_provenance(unit,raw):
         return [_effect(raw,0,len(raw),'confirmed_marker_provenance',detail=deepcopy(proof))]
     # A heading and its fully proved actual role/duty dictionary are one
@@ -263,6 +280,12 @@ def source_unit_effects(unit,recognizers):
     # duplicate its subclauses under different temporary model IDs.
     effects=[_effect(raw,m.start(),m.end(),'reference_scope_observation') for m in re.finditer(r'[^。\n]+(?:。|$|\n)',raw)
              if _reference_scope_observation(m.group())]
+    if not direct and recognizers.get('shared_rounding'):
+        effects.extend(_effect(raw,a,b,kind,detail=detail) for a,b,kind,detail in recognizers['shared_rounding'](raw))
+    if recognizers.get('source_assertions'):
+        for a,b,kind,detail in recognizers['source_assertions'](raw,unit=unit):
+            lo,hi,_=_span(raw,a,b)
+            if not any(e['span'][0]<hi and lo<e['span'][1] for e in effects):effects.append(_effect(raw,a,b,kind,detail=detail))
     for a,b in pieces:
         lo,hi,_=_span(raw,a,b)
         if any(e['span'][0]<=lo and hi<=e['span'][1] for e in effects):continue
@@ -314,7 +337,7 @@ def _residual_clauses(raw,clause,location,spans):
     return result
 
 
-def canonicalize_source_units(units,reviewed,recognizers):
+def canonicalize_source_units(units,reviewed,recognizers,*,version=SOURCE_SEMANTIC_VERSION):
     """Map actual reviewed source variants to exact, typed source contracts.
 
     Return a separate canonical proposal and auditable source-span witness.
@@ -343,7 +366,7 @@ def canonicalize_source_units(units,reviewed,recognizers):
         proposals[uid]=canonical
         contracts[uid]={'source_digest':fingerprint(raw),'file':unit['file'],'where':unit['where'],'effects':effects}
         if before!=canonical:changes.append({'unit':uid,'raw_reviewed_digest':fingerprint(before),'canonical_digest':fingerprint(canonical),'effects':[e['effect'] for e in effects]})
-    return proposals,{'version':SOURCE_SEMANTIC_VERSION,'units':contracts,'changes':changes,'digest':fingerprint(contracts)}
+    return proposals,{'version':version,'units':contracts,'changes':changes,'digest':fingerprint(contracts)}
 
 
 def actual_source_effect_witness(units,recognizers):

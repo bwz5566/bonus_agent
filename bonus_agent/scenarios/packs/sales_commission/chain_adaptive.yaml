@@ -11,7 +11,7 @@ nodes:
     acceptance: 每条实际原文分类并确定计算层级，主集合、业务键、粒度和物理行覆盖有证据。
   - id: reference_mapping
     name: 补充数据与关联完整性
-    needs: [inventory]
+    needs: [inventory, scope_mapping]
     acceptance: 按实际关联键、期间、单位及重复记录口径绑定补充数据，记录实际缺失或多义反例。
   - id: project_policy
     name: 基础指标与计算规则

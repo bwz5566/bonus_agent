@@ -881,7 +881,7 @@ def explicit_rounding_precisions(quote):
     """
     q=normalized(quote);cn={'零':0,'一':1,'二':2,'两':2,'三':3,'四':4,'五':5,'六':6,'七':7,'八':8}
     result={int(m[1]) if m[1].isdigit() else cn[m[1]] for m in re.finditer(r'(?:四舍五入(?:保留)?|保留)(?:到|至)?(?:小数点后)?([0-8零一二两三四五六七八])位',q)}
-    if re.search(r'保留(?:到|至)分|(?:汇总|累计)(?:值|金额)?(?:保留)?(?:到|至)分',q):result.add(2)
+    if re.search(r'(?:保留|四舍五入)(?:到|至)分|(?:汇总|累计)(?:值|金额)?(?:保留)?(?:到|至)分',q):result.add(2)
     return result
 
 
@@ -1462,6 +1462,62 @@ def validate_independent_obligations(units,proposal,independent):
             details={'failure_code':'semantic_rule_omission','missing_independent_obligations':missing,'actual_source':u.get('active_text',u['text'])})
 
 
+def reconcile_independent_source_candidate(units,proposal,independent,preflight):
+    """Repair only invalid/missing source units from real independent audit.
+
+    The independent audit has already passed the same actual-source schema.
+    Reuse it instead of repeatedly asking the compiler to rediscover those
+    quotes. No additional real quote selected by the compiling model may be
+    lost. Conflicting/overlapping extra obligations still require normal
+    review; this recovery is deliberately conservative.
+    """
+    if not isinstance(proposal,dict) or not isinstance(proposal.get('units'),dict) or set(proposal['units'])-set(units):return None
+    repaired=deepcopy(proposal);changes=[]
+    from bonus_agent.recovery import fingerprint
+    for uid,authoritative in independent.get('units',{}).items():
+        if uid not in units:continue
+        one={uid:units[uid]};prior=repaired['units'].get(uid)
+        try:
+            if not isinstance(prior,dict):raise ValueError('missing actual unit')
+            trial={'units':{uid:deepcopy(prior)}};preflight(one,trial)
+            validate_independent_obligations(one,trial,{'units':{uid:authoritative}})
+            continue
+        except (ProgramError,ValueError,TypeError,KeyError,IndexError):pass
+        audit={'units':{uid:deepcopy(authoritative)}}
+        try:preflight(one,audit)
+        except (ProgramError,ValueError,TypeError,KeyError,IndexError):return None
+        selected=audit['units'][uid];old_quotes=[];old_clauses=[]
+        for c in (prior or {}).get('clauses',[]) if isinstance(prior,dict) else []:
+            if not isinstance(c,dict):continue
+            c=deepcopy(c)
+            try:_source_quote(uid,units[uid],c)
+            except ProgramError:continue  # a fabricated quotation is never a real obligation
+            old_quotes.append(c['quote']);old_clauses.append(c)
+        missing=source_spans_missing(units[uid],selected.get('clauses',[]),old_quotes)
+        if missing:
+            # Keep any entirely separate actual clause that the source-first
+            # auditor didn't extract; never merge overlapping interpretations.
+            raw=normalized(units[uid].get('active_text',units[uid]['text']))
+            def positions(quote):
+                q=normalized(quote);at=raw.find(q);return (at,at+len(q)) if at>=0 else None
+            spans=[positions(c['quote']) for c in selected.get('clauses',[]) if c.get('quote')]
+            extras=[]
+            for c in old_clauses:
+                if not source_spans_missing(units[uid],selected.get('clauses',[]),[c['quote']]):continue
+                loc=positions(c['quote'])
+                if loc and not any(s and loc[0]<s[1] and s[0]<loc[1] for s in spans):extras.append(c);spans.append(loc)
+            if extras:
+                selected['clauses'].extend(extras);selected['disposition']='operative'
+            if source_spans_missing(units[uid],selected.get('clauses',[]),old_quotes):return None
+        repaired['units'][uid]=selected
+        changes.append({'unit':uid,'rejected_candidate':fingerprint(prior),'actual_independent_audit':fingerprint(authoritative),'repaired_unit':fingerprint(selected)})
+    if not changes:return None
+    try:
+        preflight(units,repaired);validate_independent_obligations(units,repaired,independent)
+    except (ProgramError,ValueError,TypeError,KeyError,IndexError):return None
+    return repaired,changes
+
+
 def _validate_unit(uid,source,selected):
     contract(selected,required=('disposition','reason','clauses'),label=f'{uid} 规则覆盖',owner='scope_mapping')
     disposition=selected['disposition'];clauses=selected['clauses']
@@ -1631,19 +1687,24 @@ def parse_literal_formula(formula,symbols,*,require_all=True,used_symbols=None):
     if not isinstance(symbols,dict):raise ProgramError('公式符号绑定需要对象',kind='coverage')
     mapped={normalized(k):v for k,v in symbols.items()}
     if len(mapped)!=len(symbols) or any(not k for k in mapped):raise ProgramError('公式符号重复/为空',kind='coverage')
+    # A model may incorrectly list "0" or "2" in symbols and point it at a
+    # parameter. A source number is not a variable. Preserve compatibility
+    # with old correctly valued parameter leaves, but the exact formula
+    # lexer (and subsequent tree/value comparison) always owns the literal.
+    numeric_aliases={k for k in mapped if re.fullmatch(r'[+-]?(?:\d+(?:\.\d+)?|\.\d+)(?:%|万元|亿元|万|亿|元)?',k)}
     signature_map={}
     for k,v in mapped.items():
         if not isinstance(v,dict) or len(v)!=1 or next(iter(v)) not in ('ref','param','key') or not isinstance(next(iter(v.values())),str):
             raise ProgramError(f'公式原文符号 {k!r} 必须指向真实具名指标/参数',kind='coverage')
-        signature_map[k]=_signature(v)
+        if k not in numeric_aliases:signature_map[k]=_signature(v)
     if len(set(signature_map.values()))!=len(signature_map):raise ProgramError('原文不同公式符号被合并成同一指标，需分别绑定',kind='coverage')
     text=normalized(formula)
     # An original trailing cross-reference is not an arithmetic operand.
     # Strip only a clearly labelled document/line citation appended after
     # an expression without an intervening operator (retain full quote).
     text=re.sub(r'(?<![+*/\-,(])\([^()]{0,30}(?:规则|说明|制度|表格|原文)[^()]{0,20}第\d+(?:行|页|条|列)\)$','',text)
-    tokens=[];i=0;used=set()
-    keys=sorted(mapped,key=len,reverse=True)
+    tokens=[];i=0;used={k for k in numeric_aliases if re.search(r'(?<![\d.])'+re.escape(k)+r'(?![\d.%％万亿元])',text)}
+    keys=sorted(set(mapped)-numeric_aliases,key=len,reverse=True)
     while i<len(text):
         # Function tokens are lexical units. A genuine variable such as R
         # must not consume the first letter of the actual ROUND(...) call.
@@ -1870,7 +1931,7 @@ def verify_parameter_usage(parameters,schedules,expressions,obligations,*,owner)
 
 
 def coverage(obligations,components,*,phases,formula_bindings=None,metrics=None,parameters=None,
-             keys=(),roles=None,validate_literals=True,required_ids=None,financial_metrics=None,person_metrics=None,person_keys=()):
+             keys=(),roles=None,validate_literals=True,required_ids=None,financial_metrics=None,person_metrics=None,person_keys=(),program_evidence=None):
     """Every operative clause must attach to a real component in its phase.
 
     ``components`` contains only compiled datasets, source parameters, metrics,
@@ -1899,6 +1960,15 @@ def coverage(obligations,components,*,phases,formula_bindings=None,metrics=None,
                     continue
                 source_binding=phase in PHASES[:2] and responsible in PHASES[:2] and path and path[0]=='datasets'
                 if responsible==phase or source_binding:links[rid].append({'phase':phase,'path':list(path)})
+    # Receipts are produced only by trusted, actual catalog/schema validators
+    # after reading current inputs. They are never accepted from model JSON.
+    # A rule that validates the entire workbook layout is already executed
+    # even if the reference node has no new data to import.
+    program_evidence=program_evidence or {}
+    for rid,evidence in program_evidence.items():
+        if rid in wanted:
+            for link in evidence['components']:
+                if link not in links[rid]:links[rid].append(link)
     missing=wanted-set(links)
     if missing:
         rid=sorted(missing)[0];clause=obligations[rid]
@@ -2069,4 +2139,4 @@ def coverage(obligations,components,*,phases,formula_bindings=None,metrics=None,
                 if not _same_literal_tree(actual,expected,parameters):raise ProgramError(f'原文完整算式与实际计算树不同：原文 {literal!r} -> {expected!r}，执行 {actual!r}')
             except (ProgramError,KeyError,TypeError,IndexError,ValueError) as exc:
                 raise ProgramError(f'{rid} 公式覆盖失败：{exc}',owner=clause['phase'],kind='coverage',rules=[rid]) from exc
-    return {rid:{'clause':obligations[rid],'components':links[rid]} for rid in sorted(wanted)}
+    return {rid:{'clause':obligations[rid],'components':links[rid],**({'execution_evidence':program_evidence[rid]['execution_evidence']} if rid in program_evidence else {})} for rid in sorted(wanted)}

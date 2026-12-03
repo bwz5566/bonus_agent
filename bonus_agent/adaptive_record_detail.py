@@ -217,6 +217,20 @@ def _failure(message,code='record_detail_contract',**details):
     return ProgramError(message,owner='export',kind='coverage',details={'failure_code':code,**details})
 
 
+def missing_record_query_error(dataset,output_rules,profile,obligations):
+    """A report cannot create a missing financial query. Trace its producer."""
+    subjects={_subject(s.get('name')) for s in profile.get('sources',[])};subjects.discard('')
+    real={rid:r for rid,r in obligations.items() if r.get('phase') in ('project_policy','coefficient_policy','hold_policy','roster')
+          and any(x in r['quote'] for x in subjects)}
+    owners=sorted({r['phase'] for r in real.values()})
+    owner=owners[0] if len(owners)==1 else 'export'
+    return ProgramError(f'原文要求逐条输出实际记录集 {dataset}，但已核算指标未实际读取；不能由报表伪造计入状态，需回查实际计算依赖。',
+        owner=owner,kind='coverage',dataset=dataset,rules=list(real) if len(owners)==1 else list(output_rules),
+        details={'failure_code':'record_detail_missing_query','dataset':dataset,'sources':profile.get('sources',[]),
+            'actual_record_output_rules':list(output_rules),'actual_calculation_rules':{rid:r['quote'] for rid,r in real.items()},
+            'repair_producers':owners,**({'actual_producer':owner} if len(owners)==1 else {})})
+
+
 def validate_view_specs(specs,program,rules):
     if not isinstance(specs,list) or not specs:raise _failure('实际逐条记录输出要求需要明细视图，不能只挂在汇总或追溯章节')
     profiles,required,entries=record_profiles(program,rules);covered=defaultdict(set);seen=set();datasets=set()

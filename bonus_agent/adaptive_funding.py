@@ -16,6 +16,48 @@ from bonus_agent.recovery import fingerprint
 from bonus_core.engine.adaptive import ProgramError,contract
 
 
+def materialize_literal_single_offset(plan,formula_bindings,rules,*,phase,local_metrics=None):
+    """Complete an accounting bridge implied by MAX(total - offset, 0).
+
+    This is the exact difference between two already defined amounts, not
+    a new payment rule. Only a single, explicit named literal subtraction
+    with a zero floor and no other destination is eligible. All original
+    literal formulas and actual per-object funding conservation still run.
+    """
+    f=plan.get('funding',{});metrics=plan.get('metrics',{});total=f.get('total');payable=f.get('payable')
+    if not total or total==payable or total not in metrics or payable not in metrics or f.get('destinations')!={}:return None
+    candidates=[]
+    for rid,b in formula_bindings.items():
+        r=rules.get(rid,{});target=b.get('target') if isinstance(b,dict) else None
+        if not isinstance(target,str) or target.removeprefix('person:')!=payable or b.get('path') or not r.get('formula') or not isinstance(b.get('symbols'),dict):continue
+        try:original=parse_literal_formula(r['formula'],b['symbols'])
+        except ProgramError:continue
+        if original.get('op')!='max' or len(original['args'])!=2:continue
+        from bonus_core.dsl.models import to_decimal
+        args=original['args'];zero=lambda x:isinstance(x,dict) and set(x)=={'num'} and to_decimal(x['num'])==0
+        if zero(args[0]):expr=args[1]
+        elif zero(args[1]):expr=args[0]
+        else:continue
+        if not isinstance(expr,dict) or expr.get('op')!='sub' or len(expr['args'])!=2 or expr['args'][0]!={'ref':total}:continue
+        deducted=expr['args'][1]
+        if not isinstance(deducted,dict) or set(deducted)!={'ref'} or deducted['ref'] not in metrics or deducted['ref']==total:continue
+        labels=[name for name,value in b['symbols'].items() if value==deducted]
+        if len(labels)!=1:continue
+        candidates.append((rid,deducted['ref'],labels[0],original))
+    if len(candidates)!=1:return None
+    rid,deducted,label,original=candidates[0];expr={'op':'sub','args':[{'ref':total},{'ref':payable}]}
+    # Reuse an actual already computed equivalent metric if unique; don't
+    # use numerical equality on the current batch as an identity test.
+    compatible=[k for k,v in metrics.items() if k not in (total,payable,f.get('alloc')) and rid in v.get('rules',[]) and v['expr'] in (expr,{'op':'min','args':[{'ref':deducted},{'ref':total}]},{'op':'min','args':[{'ref':total},{'ref':deducted}]})]
+    mid=compatible[0] if len(compatible)==1 else 'source_funding_offset:'+fingerprint({'rule':rid,'total':total,'payable':payable,'offset':deducted})[:16]
+    if mid not in metrics:
+        metric={'label':str(label)+'实际抵扣','expr':expr,'type':'number','owner':phase,'rules':[rid]}
+        metrics[mid]=metric
+        if local_metrics is not None:local_metrics[mid]=deepcopy(metric)
+    f['destinations']={mid:str(label)+'实际抵扣'};f['rules']=list(dict.fromkeys(f['rules']+[rid]))
+    return {'formula_rule':rid,'actual_formula':rules[rid]['quote'],'verified_original_shape':original,'amount_metric':mid,'total':total,'payable':payable,'deduction_source_metric':deducted}
+
+
 def validate_funding_rounding(program,rules,*,phase='hold_policy',formula_bindings=None):
     """Prove the separate allocation-rounding obligation against real rules.
 

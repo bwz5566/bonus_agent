@@ -77,7 +77,34 @@ def describe_adaptive_failure(diagnostic):
     cause='当前步骤产生了不符合验收条件的结果或定义。'
     problem=text or '该步骤尚未取得通过回执。';example=''
     steps=['先核对当前实际原文、字段及计算依赖。','只修改有实际反例的责任合同，再运行全部受影响对象的检查。']
-    if code.startswith('record_detail_') or code=='outcome_explanation':
+    if code=='source_binding_evidence':
+        category='program';title='材料已经写明取数要求，但当前字段或关联的实际执行依据还没对齐。';cause=text
+        if d.get('actual_source_rule'):facts.append('实际原文：'+_show(d['actual_source_rule'],500)+'。')
+        demand=d.get('demand') or {}
+        if demand.get('heading'):facts.append('要求核对的实际列名：'+str(demand['heading'])+'。')
+        if 'actual_matches' in d:facts.append('当前实际物理列匹配：'+_show(d['actual_matches'],500)+'。')
+        if 'actual_sources' in d:facts.append('当前各参考来源识别：'+_show(d['actual_sources'],500)+'。')
+        problem='先区分有没有找到对应原始列、关联是否完整，还是前置节点已经做了但漏登记这条原文。不能据此要求你再提供同一份材料。'
+        example='例如两个制度段落都要求取当月订单的分类列，实际是一项取数；该物理绑定通过后两条原文可共用凭证。若某个月却绑定到另一个列，不能仅补一个条款编号就通过。'
+        steps=['回到实际负责读取原表的节点核对每个来源的物理列、期间、完整键和空值政策。','已有正确绑定时，只补真实原文执行凭证并重新复核；绑定错误时局部修订实际字段。保留其他已通过合同。','仅当原件确有多种会改变金额的来源或口径且无法由其他材料裁决时，询问财务。']
+    elif code in ('source_assertion_mismatch','source_quality_contract'):
+        category='data' if d.get('actual_material_conflict') else 'program'
+        title='原文规定的输入数据结构、数量或质量检查没有全部通过。';cause=text
+        if d.get('actual_source'):facts.append('原文：'+_show(d['actual_source'],500)+'。')
+        if 'expected' in d or 'actual' in d:facts.append('说明要求：'+_show(d.get('expected'),300)+'；实际核对：'+_show(d.get('actual'),300)+'。')
+        if d.get('missing_fields'):facts.append('实际需要的物理列尚未绑定：'+_show(d['missing_fields'],300)+'。')
+        problem='需要区分原表与规则说明真的不一致，还是程序漏绑定/漏执行了原文对全部表的检查；不能凑数量或填默认值。'
+        example='例如说明写6笔订单，原表实际上7笔；程序不得为了匹配说明而删掉第7笔。如果规定所有费率在0至1，则每张费率表都要执行检查，而不是只检查其中一列。'
+        steps=['若原件数量、工作表或版本确实不一致，确认哪份材料正确并补正，保留真实记录。' if d.get('actual_material_conflict') else '程序按实际文件、字段、关联及真实规则重新校验源绑定；正确的已有约束共用真实执行凭证，不构造空检查。','只有全量输入和实际约束通过才能提交总额。']
+    elif code=='shared_rounding_source':
+        category='program';title='同一原文规定了不同计算层的舍入位置，实际公式或中间归属还不完全一致。';cause=text
+        if d.get('actual_source'):facts.append('原文：'+_show(d['actual_source'],450)+'。')
+        for k,label in (('required_target','指定舍入金额'),('unexpected_metric','多余舍入指标'),('actual_digits','实际舍入位数'),('expected_digits','要求显示位数')):
+            if k in d:facts.append(label+'：'+_show(d[k],200)+'。')
+        problem='金额先舍入、汇总后舍入、显示两位小数是三件不同的事；错误的中间舍入会改变金额。'
+        example='例如两笔1.005元，逐笔到分后合计2.02元，先合计后到分是2.01元。必须在原文规定的金额位置执行。'
+        steps=['程序追溯实际使用ROUND的指标、位数和上下游依赖，保留所有其他中间原值，再按原文重新编译有错的指标。','如果上游金额发生变化，必须重新核算并提交新版本确认；如果只是人员层错误，则保留已确认基础金额。']
+    elif code.startswith('record_detail_') or code=='outcome_explanation':
         category='program';title='材料要求逐条说明记录参与情况或人员最终金额原因，当前报表的真实计算证据没有通过检查。';cause=text
         if code=='record_detail_missing_query':
             problem='不能用人员汇总金额反推工单/质检等原始记录是否计入；需要找到实际已经执行的记录筛选和取值公式。'
