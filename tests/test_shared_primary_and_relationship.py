@@ -141,6 +141,12 @@ def test_explicit_exclusive_terminal_rounding_is_verified_not_recompiled_as_mone
     with pytest.raises(ProgramError,match='提前舍入') as err:
         direct_funding_check(proof,CalculationProgram(inputs,wrong,'2027-01'),rules,bindings)
     assert err.value.metric=='gross'
+    # Both independently reviewed clause segmentation styles must enforce
+    # the same precision constraint without requiring a duplicate formula.
+    combined={'Rfinal':{**rules['Rfinal'],'quote':rules['Rfinal']['quote']+'。'+rules['scope']['quote']}}
+    direct_funding_check(proof,CalculationProgram(inputs,plan,'2027-01'),combined,bindings)
+    with pytest.raises(ProgramError,match='提前舍入'):
+        direct_funding_check(proof,CalculationProgram(inputs,wrong,'2027-01'),combined,bindings)
 
 
 def test_explicit_relationship_window_preserves_history_and_rejects_current_orphan():
@@ -166,6 +172,9 @@ def test_structured_index_can_require_two_independent_tiers_without_fake_selecto
     schedules={'r':{'layout':{'table':'one'}},'f':{'layout':{'table':'two'}}}
     metrics={k:{'expr':{'tier':{'schedule':s,'value':{'ref':'source'},'output':'rate'}}} for k,s in [('rate','r'),('factor','f')]}
     proof=deepcopy(evidence);verify_policy_index_usage(proof,metrics,schedules,set(metrics));assert not proof['R']['execution_evidence']['usage_pending']
+    reverse=deepcopy(evidence);verify_policy_index_usage(reverse,metrics,schedules,list(reversed(list(metrics))))
+    assert reverse==proof
+    assert [x['metric'] for x in proof['R']['execution_evidence']['actual_dispatch']]==sorted(metrics)
     with pytest.raises(ProgramError,match='尚未进入'):verify_policy_index_usage(deepcopy(evidence),metrics,schedules,{'rate'})
     evidence['R']['execution_evidence']['dispatch_required']=True
     with pytest.raises(ProgramError,match='尚未进入'):verify_policy_index_usage(evidence,metrics,schedules,set(metrics))

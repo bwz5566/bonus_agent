@@ -332,21 +332,31 @@ def direct_funding_check(proof,program,obligations,formula_bindings):
                 if program.resolve_metric_alias({'ref':target})!=expected:continue
                 if _text(m['label']).startswith(s) and any(s in _text(obligations.get(r,{}).get('quote','')) for r in m.get('rules',[])):return True
             return False
+        final=_text(proof['final_payable'][0]['quote'])
+        terminal_subject=final.split('=',1)[0] if '=' in final else ''
+        def verify_rounding_scope(rid,digits):
+            from bonus_agent.adaptive_rounding_contract import _round_nodes,_digits,_live_metrics
+            root=f['alloc']
+            while isinstance(program.metrics[root]['expr'],dict) and set(program.metrics[root]['expr'])=={'ref'}:
+                root=program.metrics[root]['expr']['ref']
+            actual=program.metrics[root]['expr']
+            financial=_live_metrics(program,[f[k] for k in ('total','payable','alloc')]+list(f['destinations']))
+            extras=[(mid,path) for mid in sorted(financial) for path,_ in _round_nodes(program.metrics[mid]['expr']) if (mid,path)!=(root,[])]
+            if not isinstance(actual,dict) or actual.get('op')!='round' or _digits(program,actual['args'][1])!=digits or extras:
+                raise ProgramError(f'原文明确定义只有「{terminal_subject}」在员工粒度舍入{digits}位，其余原值保留完整精度；当前资金图没有落实该唯一末端舍入或提前舍入了上游金额。',owner=program.metrics[extras[0][0]].get('owner','hold_policy') if extras else 'hold_policy',kind='coverage',metric=extras[0][0] if extras else root,rules=[rid],details={'failure_code':'direct_terminal_rounding','actual_source':obligations[rid]['quote'],'actual_final_expression':actual,'other_rounding_paths':extras,'required_digits':digits})
+            return {'kind':'exclusive_terminal_rounding','metric':root,'digits':digits,'actual_expression':actual,'extra_financial_rounding_nodes':0,'path':['metrics',root,'expr']}
+        # The model may preserve a formula and its exclusive precision
+        # sentence in one literal source clause. Check that same graph even
+        # then; do not replace the formula's existing frozen coverage path.
+        for rid in terminal_rules:
+            if not obligations[rid].get('formula'):continue
+            for piece in _sentences(obligations[rid]['quote']):
+                if (digits:=direct_terminal_rounding_scope(terminal_subject,piece)) is not None:
+                    verify_rounding_scope(rid,digits)
         for rid in direct_funding_binding_rules(proof,obligations):
             q=_text(obligations[rid]['quote'])
-            final=_text(proof['final_payable'][0]['quote'])
-            subject=final.split('=',1)[0] if '=' in final else ''
-            if (digits:=direct_terminal_rounding_scope(subject,q)) is not None:
-                from bonus_agent.adaptive_rounding_contract import _round_nodes,_digits,_live_metrics
-                root=f['alloc']
-                while isinstance(program.metrics[root]['expr'],dict) and set(program.metrics[root]['expr'])=={'ref'}:
-                    root=program.metrics[root]['expr']['ref']
-                actual=program.metrics[root]['expr']
-                financial=_live_metrics(program,[f[k] for k in ('total','payable','alloc')]+list(f['destinations']))
-                extras=[(mid,path) for mid in sorted(financial) for path,_ in _round_nodes(program.metrics[mid]['expr']) if (mid,path)!=(root,[])]
-                if not isinstance(actual,dict) or actual.get('op')!='round' or _digits(program,actual['args'][1])!=digits or extras:
-                    raise ProgramError(f'原文明确定义只有「{subject}」在员工粒度舍入{digits}位，其余原值保留完整精度；当前资金图没有落实该唯一末端舍入或提前舍入了上游金额。',owner=program.metrics[extras[0][0]].get('owner','hold_policy') if extras else 'hold_policy',kind='coverage',metric=extras[0][0] if extras else root,rules=[rid],details={'failure_code':'direct_terminal_rounding','actual_source':obligations[rid]['quote'],'actual_final_expression':actual,'other_rounding_paths':extras,'required_digits':digits})
-                rounding_proofs[rid]={'kind':'exclusive_terminal_rounding','metric':root,'digits':digits,'actual_expression':actual,'extra_financial_rounding_nodes':0,'path':['metrics',root,'expr']}
+            if (digits:=direct_terminal_rounding_scope(terminal_subject,q)) is not None:
+                rounding_proofs[rid]=verify_rounding_scope(rid,digits)
             for role,label_pattern in roles.items():
                 for match in re.finditer(r'(?:'+label_pattern+r')(?:为|等于|=)([^,，。；;=]{1,30}?)(?:合计|总和|汇总)',q):
                     subject=match[1];candidates=list(f['destinations']) if role=='deduction' else [f[role]]

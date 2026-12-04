@@ -4584,7 +4584,11 @@ def replay_basis(catalog,saved,period):
         if discarded:raise ProgramError('已保存的额外正负值检查没有原文依据，需要重新审核该责任节点',owner=phase,kind='coverage',details={'unbacked_checks':discarded})
         _merge_fragment(fragment,candidate,phase)
     if 'report_query_contract' in saved or 'report_metrics' in parts:
-        from bonus_agent.adaptive_report_counts import compile_report_record_counts
+        from bonus_agent.adaptive_report_counts import compile_report_record_counts,literal_shared_record_count_bindings
+        if 'report_query_literal_proof' in saved:
+            actual=literal_shared_record_count_bindings(obligations,fragment['metrics'],direct_primary=any(u.get('primary_grain') for u in units.values()))
+            if actual is None or actual[1]!=saved['report_query_literal_proof'] or actual[0]['bindings']!=saved.get('report_query_contract',{}).get('bindings'):
+                raise ProgramError('输出记录数的实际同一记录集合证据已变化，须重新绑定审查',owner='hold_policy',kind='coverage',details={'failure_code':'report_record_count'})
         expected=compile_report_record_counts(obligations,fragment['metrics'],saved.get('report_query_contract'),direct_primary=any(u.get('primary_grain') for u in units.values()))
         if parts.get('report_metrics',{}).get('metrics')!=expected:
             raise ProgramError('已保存输出记录数没有复用当前实际已审核的记录集合，需重新绑定并核验',owner='hold_policy',kind='coverage',details={'failure_code':'report_record_count'})
@@ -4667,6 +4671,8 @@ def replay_basis(catalog,saved,period):
     basis['rule_coverage']=proof;basis['data_bindings']=inputs.diagnostics
     if assertion_receipts:basis['source_assertion_proofs']={rid:r['execution_evidence'] for rid,r in assertion_receipts.items()}
     if shared_rounding:basis['shared_rounding_proof']=shared_rounding
+    if 'report_query_literal_proof' in saved:
+        basis['report_count_proof']={'actual_source':saved['report_query_literal_proof'],'compiled_counts':saved['report_query_contract']['compiled_counts']}
     # Roster/output rule decisions are not part of the monetary basis. They
     # are still retained in the full manifest and exported at finalization.
     basis_units={v['unit'] for rid,v in obligations.items() if v['phase'] in BASIS_PHASES or rid in shared_rounding}
@@ -5551,16 +5557,31 @@ class AdaptiveCompiler:
         # Actual required report record counts must be computed before the
         # first financial approval, not discovered after personnel payment.
         # Binding selects a verified membership; the program counts it.
-        from bonus_agent.adaptive_report_counts import (missing_report_record_counts,report_count_candidates,compile_report_record_counts)
+        from bonus_agent.adaptive_report_counts import (missing_report_record_counts,report_count_candidates,compile_report_record_counts,
+            literal_shared_record_count_bindings,compiled_count_evidence)
         if expected_counts:=missing_report_record_counts(rules,aggregate['metrics'],direct_primary=bool(direct_grain)):
             count_sources=report_count_candidates(aggregate['metrics'])
             if not count_sources:raise ProgramError('制度明确要求记录数，但当前没有已核验的实际记录集合可计数；须先编制真实记录关联与筛选',owner='project_policy',kind='coverage',rules=[x['rule'] for x in expected_counts],details={'failure_code':'report_record_count','requested_fields':[x['label'] for x in expected_counts]})
-            def compile_counts(v):return compile_report_record_counts(rules,aggregate['metrics'],v,direct_primary=bool(direct_grain))
-            count_decision=self.ask('adaptive/report_requirements/record_counts','hold_policy',
-                {'period':period,'required_output_fields':[{**x,'quote':rules[x['rule']]['quote']} for x in expected_counts],
-                 'verified_record_sets':{mid:{**v,'actual_source_rules':{rid:rules[rid]['quote'] for rid in v['rules'] if rid in rules}} for mid,v in count_sources.items()}},
-                '只为原文明确要求、尚未生成的记录数输出字段指定真实已核验的同一记录集合。不编制奖金金额、不改变筛选、预算或任何资金公式。程序复用选中的dataset、match、where，逐对象执行count；不能用金额反推数量或将另一个对象的明细算入。'
-                '返回{"bindings":{"实际输出字段名称":{"source_metric":"verified_record_sets中的实际指标ID","reason":"按原文证明是同一批合格/有效记录"}}}。若确实缺少该记录集合的实际筛选证据，明确具体缺失来源/规则，不随意选择。',compile_counts)
+            def compile_counts(v):
+                # compiled_counts is produced exclusively by the program;
+                # the independent reviewer sees the real new COUNT query,
+                # not merely the name of its existing SUM membership.
+                clean={k:x for k,x in v.items() if k!='compiled_counts'} if isinstance(v,dict) else v
+                result=compile_report_record_counts(rules,aggregate['metrics'],clean,direct_primary=bool(direct_grain))
+                v['compiled_counts']=compiled_count_evidence(result);return result
+            task='adaptive/report_requirements/record_counts'
+            if literal:=literal_shared_record_count_bindings(rules,aggregate['metrics'],direct_primary=bool(direct_grain)):
+                count_decision,witness=literal;compile_counts(count_decision)
+                semantic_meta['report_query_literal_proof']=witness
+                receipt={'status':'PASS','inputs':fingerprint(witness),'output':fingerprint(count_decision),'reviewer':'程序','review':'实际原文同一具名记录集合唯一对应；程序按真实数据集、匹配和筛选生成COUNT，完整结果继续独立总额复核','confidence':'literal_shared_record_membership'}
+                self.state.setdefault('specs',{})[task]=deepcopy(count_decision);self.state.setdefault('receipts',{})[task]=receipt;self.state.setdefault('task_owners',{})[task]='hold_policy'
+                self.event(task,True,{'receipt':receipt,'actual_source_proof':witness,'compiled_counts':count_decision['compiled_counts']})
+            else:
+                count_decision=self.ask(task,'hold_policy',
+                    {'period':period,'required_output_fields':[{**x,'quote':rules[x['rule']]['quote']} for x in expected_counts],
+                     'verified_record_sets':{mid:{**v,'actual_source_rules':{rid:rules[rid]['quote'] for rid in v['rules'] if rid in rules}} for mid,v in count_sources.items()}},
+                    '只为原文明确要求、尚未生成的记录数输出字段指定真实已核验的同一记录集合。不编制奖金金额、不改变筛选、预算或任何资金公式。source_metric只定位真实记录集合，即使原指标为sum也不读金额结果。程序复用选中的dataset、match、where生成新COUNT，逐对象计数；独立复核只检查原文同一集合及程序生成的compiled_counts中的实际COUNT条件，不因原指标名为金额而要求一个不存在的新指标ID。'
+                    '返回{"bindings":{"实际输出字段名称":{"source_metric":"verified_record_sets中的实际指标ID","reason":"按原文证明是同一批合格/有效记录"}}}。compiled_counts由程序生成，不要编造或修改。若确实缺少该记录集合的实际筛选证据，明确具体缺失来源/规则，不随意选择。',compile_counts)
             count_metrics=compile_counts(count_decision);parts['report_metrics']={'metrics':count_metrics};semantic_meta['report_query_contract']=count_decision
             self.event('adaptive/report_requirements/record_count_execution',True,{'actual_bindings':count_decision,'metrics':count_metrics,'action':'实际报表所需记录数在总额审批前编译，复用真实记录集合，不改变任何奖金金额'})
         saved={'inventory':inventory,'clause_proposals':proposals,'parts':parts,**semantic_meta,**({'partition_parent_period':self.state['partition_parent_period']} if self.state.get('partition_parent_period') else {})}
@@ -6517,6 +6538,7 @@ class AdaptiveCompiler:
                 'source_counts':{k:{'included':v['included'],'grain':v['grain'],'relationships':v.get('relationships',[])} for k,v in basis['data_bindings'].items()},
                 **({'actual_source_assertions':basis['source_assertion_proofs']} if basis.get('source_assertion_proofs') else {}),
                 **({'actual_shared_rounding_proof':basis['shared_rounding_proof']} if basis.get('shared_rounding_proof') else {}),
+                **({'actual_report_record_count_proof':basis['report_count_proof']} if basis.get('report_count_proof') else {}),
                 'confidence_priority':confidence,'example_metric_ids':[aliases[mid] for mid in example_ids],
                 'review_scope':{'full_project_population_in_payload':len(examples)==len(projects),'total_projects':len(projects),'included_projects':len(examples),
                     'all_objects_program_checked':True,'actual_rule_count':len(basis['rule_coverage']),
@@ -6526,7 +6548,7 @@ class AdaptiveCompiler:
                     'round_delta':p['round_delta'],'source_rows':len(p.get('sources',[])),'source_examples':p.get('sources',[])[:2]} for p in examples]},(
             '独立核对当前资金图、实际规则和全量程序校验。metric_directory把资金图和example_metric_ids的短ID还原为真实指标ID；source_files还原真实文件名。example_metric_ids 是每个 project_examples.metric_values 的准确列顺序。'
             'review_scope若不是全体，代表项目涵盖金额极值、暂扣及低可信度证据；不能把样本之和当全体。totals及funding_sums是所有实际对象的程序双路径复算。规则组件只列代表路径与真实总数，未省略任何实际规则ID或原文。不要按期望答案重选规则。'
-            '若有actual_source_assertions，核查已验证的原件结构、计数与全局输入质量约束及验收重点；仅审核当前基础金额相关事项，人员相关验收重点留下一阶段。若有actual_shared_rounding_proof，按其实际指标和原文核查舍入及其他扣款是否有原文授权。'
+            '若有actual_source_assertions，核查已验证的原件结构、计数与全局输入质量约束及验收重点；仅审核当前基础金额相关事项，人员相关验收重点留下一阶段。若有actual_shared_rounding_proof，按其实际指标和原文核查舍入及其他扣款是否有原文授权。若有actual_report_record_count_proof，核查真实同一记录集合的原文及新生成COUNT查询，而非使用原SUM金额作为数量。'
             '优先核查confidence_priority中的低证据分指标、实际缺失或同值记录；低分本身不是算错，必须用实际规则证据裁决。'
             '输出{"status":"PASS","reason":"真实核验点"}或{"status":"REVISE","owner":"scope_mapping/reference_mapping/project_policy/coefficient_policy/hold_policy","reason":"实际证据","counterexample":{"rule_id":"实际条款ID","quote":"实际连续原文","object":"真实项目或全局合同","target":"实际指标/字段","actual":"当前值","expected":"按原文正确值"}}或questions。')
 

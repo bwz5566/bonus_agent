@@ -454,6 +454,38 @@ def test_reference_retry_revalidates_original_model_draft_then_requires_new_revi
     assert accepted['review']=='本次独立审核真实来源绑定' and accepted['confidence']=='source_verified+independent_model+local_validation'
 
 
+def test_technical_upgrade_of_checkpoint_only_preserves_reviewed_prefix(tmp_path,monkeypatch):
+    """A process may stop before the very first case.json is persisted."""
+    from bonus_agent import commission_chain as chain
+    from copy import deepcopy
+    c=Contracts();c.bad_gross=False;calls=[]
+    def primary(messages):
+        calls.append(json.loads(messages[-1]['content'])['current_node'])
+        return c.primary(messages)
+    llm=FakeLLM(primary,name='fixture-flash');llm.checker_llm=FakeLLM(c.reviewer,name='fixture-pro')
+    paths=_write_sources(tmp_path/'materials');first_out=tmp_path/'first'
+    scenario=SimpleNamespace(execution=ADAPTIVE_MODE,files=[],rule_store=None)
+    first=run_agent(llm,paths,first_out,scenario=scenario,period='2027-01',max_steps=250)
+    assert first.status=='AWAITING_TOTAL_CONFIRMATION',first.error
+    s=deepcopy(rv.state_of(cs.load_case(first_out)));first_pool=str(s['basis_view']['pool'])
+    # Use actual generated fixture contracts, but simulate interruption before
+    # a fully compiled basis or any formal case/approval was committed.
+    for key in ('adaptive_basis_contract','basis_digest','basis_view','basis_view_ref','basis_view_preview','basis_report_receipt','approval','confirmation_version'):
+        s.pop(key,None)
+    s['receipts'].pop('basis_review',None);s['status']='RUNNING'
+    out=tmp_path/'checkpoint_only';out.mkdir()
+    (out/chain.CHECKPOINT).write_text(json.dumps(s,ensure_ascii=False,default=str),encoding='utf8')
+    assert cs.load_case(out) is None
+    calls.clear();old_profile=chain.execution_profile
+    monkeypatch.setattr(chain,'execution_profile',lambda mode=chain.MODE:old_profile(mode)+'-technical-upgrade')
+    resumed=run_agent(llm,paths,out,scenario=scenario,period='2027-01',max_steps=250)
+    assert resumed.status=='AWAITING_TOTAL_CONFIRMATION',resumed.error
+    assert not set(calls)&{'adaptive/source_inventory','scope_mapping','reference_mapping'}
+    restored=rv.state_of(cs.load_case(out))
+    assert 'approval' not in restored and restored['receipts']['reference_mapping']['status']=='PASS'
+    assert str(restored['basis_view']['pool'])==first_pool
+
+
 def test_archived_raw_binding_excludes_stale_versions_and_already_tried_candidates():
     from bonus_agent.commission_chain import revalidate_archived_binding_draft
     from bonus_agent.recovery import fingerprint

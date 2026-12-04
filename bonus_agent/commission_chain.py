@@ -43,6 +43,21 @@ CHECKPOINT='commission_checkpoint.json'
 NODE_ORDER=('scope_mapping','reference_mapping','project_policy','coefficient_policy','hold_policy','basis_review','roster','settlement_review')
 
 
+def _adaptive_profile_sources(root):
+    """All shipped executable modules and static policy/route manifests.
+
+    A new shared helper must not silently escape the calculation version
+    fingerprint simply because a manually maintained filename list omitted
+    it. Only the installed packages are included, never case files, user
+    memory, reference answers or the external secrets directory.
+    """
+    agent=root/'bonus_agent';core=root/'bonus_core'
+    sources={p for package in (agent,core) for p in package.rglob('*.py') if p.is_file()}
+    sources.update(p for p in (agent/'scenarios'/'packs').rglob('*.yaml') if p.is_file())
+    sources.add(agent/'config'/'models.yaml')
+    return sorted(sources)
+
+
 def execution_profile(mode=MODE):
     """Local SHA256 of executable versions only; not a model material list."""
     profile_inputs=[Path(__file__),ADAPTIVE_CONFIG if mode==ADAPTIVE_MODE else CONFIG,Path(__file__).with_name('commission_sources.py'),Path(__file__).with_name('commission_calculation.py'),
@@ -52,12 +67,7 @@ def execution_profile(mode=MODE):
            Path(__file__).parent.parent/'bonus_core'/'data'/'numeric.py',Path(__file__).parent.parent/'bonus_core'/'data'/'table.py',
            Path(__file__).parent.parent/'bonus_core'/'dsl'/'models.py']
     if mode==ADAPTIVE_MODE:
-        profile_inputs.extend(Path(__file__).with_name(n+'.py') for n in ('adaptive_compiler','adaptive_sources','adaptive_rules','adaptive_scope','adaptive_authority','adaptive_source_semantics','adaptive_binding_evidence','adaptive_rounding_contract','adaptive_source_assertions','adaptive_reference_evidence','adaptive_history','adaptive_material_disposition','adaptive_symbols','adaptive_funding','adaptive_role_matrix','adaptive_role_units','adaptive_report_layout','adaptive_export','adaptive_report_contract','adaptive_report_eval','adaptive_record_detail','adaptive_outcome','adaptive_diagnostics','adaptive_review','adaptive_review_packets','adaptive_recovery','adaptive_questions','adaptive_memory','adaptive_risk','adaptive_images','adaptive_primary','commission_artifacts','commission_segments','case_preflight','context','recovery','case','extract_rules','failure'))
-        profile_inputs.extend(Path(__file__).with_name(n) for n in ('llm.py','source_proofs.py','endpoint_policy.py'))
-        profile_inputs.append(Path(__file__).parent.parent/'bonus_core'/'engine'/'adaptive.py')
-        profile_inputs.append(Path(__file__).parent.parent/'bonus_core'/'data'/'period.py')
-        profile_inputs.append(Path(__file__).parent.parent/'bonus_core'/'report'/'xlcalc.py')
-        profile_inputs.extend(Path(__file__).parent/name for name in ('scenarios/context.py','scenarios/identity.py','scenarios/__init__.py','infra/atomic.py','config/models.yaml'))
+        profile_inputs=_adaptive_profile_sources(Path(__file__).parent.parent)
     import sys,importlib.metadata
     versions={}
     for package in ('openpyxl','xlsxwriter','pydantic','openai','pandas'):
@@ -907,6 +917,22 @@ def prior_approved_basis(stored,case):
             'basis_revision':stored.get('basis_revision',''),'revision_findings':copy.deepcopy(stored.get('revision_findings',{}).get('basis_review',[]))}
 
 
+def checkpoint_matches_source(checkpoint,*,mode,files,source_order,period,parent_period,scheme,route,revision_id,active_rules):
+    """An interrupted hot checkpoint can be a real reviewed prefix.
+
+    It must belong to the exact current material/authority/model scope.
+    A code upgrade alone does not invalidate that historical evidence, but
+    the old candidate must still pass the current local validators. An
+    incomplete checkpoint is never a substitute for persisted approval.
+    """
+    return bool(isinstance(checkpoint,dict) and checkpoint.get('mode',MODE)==mode
+        and checkpoint.get('files')==files and checkpoint.get('source_order')==source_order
+        and checkpoint.get('period')==period and checkpoint.get('partition_parent_period')==parent_period
+        and scheme_name(checkpoint)==scheme and checkpoint.get('model_route_fingerprint')==route
+        and checkpoint.get('revision_id','')==revision_id
+        and fingerprint(checkpoint.get('active_rules',[]))==fingerprint(active_rules))
+
+
 def run_chain(llm,paths,out,*,scenario,period=None,answers=None,resume=True,max_tokens=None,
               max_steps=150,run_budget=None,on_step=None,should_stop=None,exclude=(),max_files=30,
               message=None,instruction=None,by='',**kwargs):
@@ -1032,8 +1058,19 @@ def run_chain(llm,paths,out,*,scenario,period=None,answers=None,resume=True,max_
     archive=[]
     if resume:
         stored=(old or {}).get('workspace',{}).get('workflow',{}).get('fixed_commission')
+        cp=None;checkpoint_selected=False
+        if out and (out/CHECKPOINT).exists():
+            from bonus_agent.commission_artifacts import hydrate_state
+            cp=json.loads((out/CHECKPOINT).read_text(encoding='utf-8'))
+            if adaptive and checkpoint_matches_source(cp,mode=mode,files=hashes,source_order=source_order,period=label,parent_period=parent_period,
+                    scheme=scheme,route=route_profile,revision_id=rv.active_id(ledger),active_rules=current_rules) and cp.get('checkpoint_at',0)>(stored or {}).get('checkpoint_at',0):
+                # In particular, a process can stop during its very first
+                # round, before case.json exists. Reuse the actual newer
+                # checkpoint's independently reviewed prefix on a technical
+                # upgrade instead of starting the whole extraction again.
+                stored=hydrate_state(out,cp);checkpoint_selected=True
         if stored and stored.get('identity')==identity:state=copy.deepcopy(stored)
-        elif stored and stored.get('mode',MODE)==mode and stored.get('files')==hashes and stored.get('period')==label and stored.get('partition_parent_period')==parent_period and last.get('model')==llm.name and stored.get('model_route_fingerprint') in (None,route_profile) and (stored.get('source_order') or [x['name'] for x in last.get('source_inputs',[])])==source_order:
+        elif stored and stored.get('mode',MODE)==mode and stored.get('files')==hashes and stored.get('period')==label and stored.get('partition_parent_period')==parent_period and scheme_name(stored)==scheme and (checkpoint_selected or last.get('model')==llm.name) and stored.get('model_route_fingerprint') in (None,route_profile) and (stored.get('source_order') or [x['name'] for x in last.get('source_inputs',[])])==source_order:
             # On a technical upgrade, revalidate the actual previous model
             # proposals against the unchanged source. Never inherit money or
             # approval receipts from a different executable version.
@@ -1081,9 +1118,8 @@ def run_chain(llm,paths,out,*,scenario,period=None,answers=None,resume=True,max_
             # original policy paragraph. The compiler must revalidate exact
             # unchanged source units; all monetary/source contracts are new.
             state['unchanged_rule_candidates']=unchanged_rule_candidates(stored,hashes,getattr(getattr(llm,'checker_llm',None),'name',''))
-        if out and (out/CHECKPOINT).exists():
+        if cp is not None:
             from bonus_agent.commission_artifacts import hydrate_state
-            cp=json.loads((out/CHECKPOINT).read_text(encoding='utf-8'))
             if (cp.get('identity')==identity and cp.get('revision_id','')==rv.active_id(ledger)
                     and cp.get('checkpoint_at',0)>state.get('checkpoint_at',0)):state=hydrate_state(out,cp)
             elif cp.get('mode',MODE)==mode and cp.get('files')==hashes and cp.get('period')==label and not archive and last.get('model')==llm.name and cp.get('model_route_fingerprint') in (None,route_profile) and (cp.get('source_order') or [x['name'] for x in last.get('source_inputs',[])])==source_order:

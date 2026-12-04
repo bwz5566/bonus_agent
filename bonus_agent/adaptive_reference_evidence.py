@@ -312,7 +312,10 @@ def verify_policy_index_usage(receipts,metrics,schedules,financial_ids,parameter
                 for v in x.values():walk(v,mid)
         elif isinstance(x,list):
             for v in x:walk(v,mid)
-    for mid in financial_ids:
+    # A set's iteration order changes across Python processes. This receipt
+    # is part of the published basis fingerprint, so independent axes must
+    # have a stable order even though their financial dependencies form a set.
+    for mid in sorted(financial_ids):
         if mid in metrics:walk(metrics[mid]['expr'],mid)
     def tables(s):
         result=set()
@@ -337,9 +340,9 @@ def verify_policy_index_usage(receipts,metrics,schedules,financial_ids,parameter
                     return set().union(*(refs(x) for x in value.values()))
                 if isinstance(value,list):return set().union(*(refs(x) for x in value))
                 return set()
-            for mid in financial_ids:
+            for mid in sorted(financial_ids):
                 if mid not in metrics:continue
-                for param in refs(metrics[mid]['expr']):
+                for param in sorted(refs(metrics[mid]['expr'])):
                     actual=tables((parameters or {}).get(param,{}));matched=actual&wanted
                     if matched:
                         used|=matched;dispatch.append({'metric':mid,'parameter':param,'tables':sorted(matched)})
