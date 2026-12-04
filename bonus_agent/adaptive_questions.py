@@ -217,6 +217,17 @@ def verified_question_evidence(catalog,claims):
             if len(matches)==1:raw=matches[0]
         if raw is not None and isinstance(quote,str) and normalized(quote) and normalized(quote) in normalized(raw['text']):
             result.append({'file':raw['file']+' / '+raw['where'],'quote':quote,'ok':True,'kind':'original_quote'});continue
+        # Native PPT/DOCX/Excel parameter tables are physical evidence too.
+        # Verify the exact coordinate and value; a model cannot cite a
+        # different rate/heading from the same page to justify a decision.
+        tid=claim.get('table')
+        if isinstance(tid,str) and tid in catalog.tables:
+            t=catalog.tables[tid];r,c=claim.get('row'),claim.get('column')
+            try:
+                actual=t.cell(r,c);given=claim.get('value',quote)
+                if given is None or normalized(str(given))!=normalized(str(actual)):continue
+            except (ValueError,TypeError,IndexError):continue
+            result.append({'file':t.location(r,c),'quote':str(actual),'ok':True,'kind':'physical_cell'});continue
         sheet=claim.get('sheet') or sid
         if not isinstance(sheet,str) or sheet not in catalog.sheets:continue
         s=catalog.sheets[sheet];r=claim.get('row');col=claim.get('column')

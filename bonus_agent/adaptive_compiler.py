@@ -174,7 +174,7 @@ def native_interval_layouts(catalog):
     return result
 
 
-def normalize_calculation_phases(catalog,units,obligations):
+def normalize_calculation_phases(catalog,units,obligations,*,legacy_role_units=False):
     """Route explicit calculation subjects after the actual table is known."""
     tables=native_interval_layouts(catalog)
     reference_axis_titles=native_reference_axis_titles(catalog,units,obligations,tables=tables)
@@ -187,16 +187,22 @@ def normalize_calculation_phases(catalog,units,obligations):
     # description of a single row. Require actual person/allocation purpose
     # AND a complete 100%-conserving native matrix before rerouting.
     role_tables=set()
-    default_context={r:v for r,v in obligations.items() if not units[v['unit']].get('table') and re.search(r'角色|分成|份额|比例',v['quote'])
-                     and re.search(r'未标|未注明|无单位|裸数|默认',v['quote']) and re.search(r'百分数|百分比|%',v['quote'])}
+    from bonus_agent.adaptive_role_units import role_unit_policy,table_policies
+    if legacy_role_units:
+        default_context={r:v for r,v in obligations.items() if not units[v['unit']].get('table') and re.search(r'角色|分成|份额|比例',v['quote'])
+                         and re.search(r'未标|未注明|无单位|裸数|默认',v['quote']) and re.search(r'百分数|百分比|%',v['quote'])}
+    else:
+        default_context={r:v for r,v in obligations.items() if not units[v['unit']].get('table') and not v.get('formula') and role_unit_policy(v['quote'])}
     for tid,t in catalog.tables.items():
         if tid in tables or len(t.rows)<3:continue
         role_context=normalized(t.title+' '+str(t.rows[0]))
         role_labels=' '.join(str(r[0]) for r in t.rows[1:] if r)
-        if not re.search(r'角色|人[员員]|岗位|崗位|分成比例|分配比例|role|allocation',role_context,re.I):continue
-        if not re.search(r'负责人|負責人|执行人|執行人|经理|經理|主管|代表|专员|專員|人[员員]|员工|員工|岗位|role|manager|owner|agent|rep',role_labels,re.I):continue
+        scoped=not legacy_role_units and table_policies(t,default_context)
+        if not scoped:
+            if not re.search(r'角色|人[员員]|岗位|崗位|分成比例|分配比例|role|allocation',role_context,re.I):continue
+            if not re.search(r'负责人|負責人|执行人|執行人|经理|經理|主管|代表|专员|專員|人[员員]|员工|員工|岗位|role|manager|owner|agent|rep',role_labels,re.I):continue
         selected={rid:r for rid,r in obligations.items() if units[r['unit']].get('table')==tid}
-        if selected and recognize_role_matrix(catalog,units,{**default_context,**selected}):role_tables.add(tid)
+        if selected and recognize_role_matrix(catalog,units,{**default_context,**selected},legacy=legacy_role_units):role_tables.add(tid)
     for rid,rule in obligations.items():
         source=units[rule['unit']]
         if source.get('authority'):continue
@@ -1206,6 +1212,7 @@ def compact_review_role_proof(proof):
     result['vectors']={k:{f:v[f] for f in ('table','title','column','category','branch','values') if f in v} for k,v in proof.get('vectors',{}).items()}
     result['role_rows']={k:{f:v[f] for f in ('source_label','label','rules','row') if f in v} for k,v in proof.get('role_rows',{}).items()}
     result['recipient_sources']=proof.get('recipient_sources')
+    if proof.get('unit_evidence'):result['unit_evidence']=proof['unit_evidence']
     return result
 
 
@@ -4268,7 +4275,7 @@ def _restore_obligations(catalog,saved,period=None):
         from bonus_agent.adaptive_questions import attach_confirmed_marker_notes
         attach_confirmed_marker_notes(catalog,units,period)
     obligations,decisions=validate_clause_chunk(units,{'units':saved['clause_proposals']})
-    normalize_calculation_phases(catalog,units,obligations)
+    normalize_calculation_phases(catalog,units,obligations,legacy_role_units=True)
     normalize_direct_primary_phases(units,obligations)
     return units,obligations,decisions
 
@@ -4285,9 +4292,11 @@ def source_semantic_recognizers(version=None):
     from bonus_agent.adaptive_binding_evidence import source_binding_demand
     from bonus_agent.adaptive_rounding_contract import shared_rounding_spans
     from bonus_agent.adaptive_source_assertions import assertion_spans
+    from bonus_agent.adaptive_role_units import role_unit_policy_spans
     return {**({} if version=='actual_source_effects_v3' else {'physical_binding':source_binding_demand}),
             **({} if version in ('actual_source_effects_v3','actual_source_effects_v4') else {'shared_rounding':shared_rounding_spans}),
              **({} if version in ('actual_source_effects_v3','actual_source_effects_v4','actual_source_effects_v5') else {'source_assertions':lambda raw,unit=None:assertion_spans(raw,unit=unit,include_schema_lookup=version!='actual_source_effects_v6')}),
+            **({} if version in LEGACY_SEMANTIC_VERSIONS else {'role_units':role_unit_policy_spans}),
              'group_budget':_group_budget_definition,'reference_ratio':_reference_amount_definition,
             'history_average':_standalone_year_to_object_average,'history_constraint':_history_window_prohibition,
             'literal_category':_literal_category_clause,'elapsed_category':_elapsed_category_clause}
@@ -4300,7 +4309,7 @@ def preflight_rule_candidate(units,proposal):
 
 def canonicalize_reviewed_rule_proposals(catalog,units,proposals,*,semantic_witness=None,semantic_version=None):
     """Derive actual source effects independently of model split/merge forms."""
-    from bonus_agent.adaptive_source_semantics import canonicalize_source_units,apply_source_effects,SOURCE_SEMANTIC_VERSION
+    from bonus_agent.adaptive_source_semantics import canonicalize_source_units,apply_source_effects,SOURCE_SEMANTIC_VERSION,LEGACY_SEMANTIC_VERSIONS
     annotate_native_reference_axis_contracts(catalog,units)
     reviewed=deepcopy(proposals)
     # First corroborate actual model evidence, then normalise in a separate
@@ -4311,7 +4320,7 @@ def canonicalize_reviewed_rule_proposals(catalog,units,proposals,*,semantic_witn
     recognizers=source_semantic_recognizers(version)
     canonical,witness=canonicalize_source_units(units,reviewed,recognizers,version=version)
     obligations,decisions=validate_clause_chunk(units,{'units':canonical})
-    normalize_calculation_phases(catalog,units,obligations)
+    normalize_calculation_phases(catalog,units,obligations,legacy_role_units=version in LEGACY_SEMANTIC_VERSIONS)
     normalize_direct_primary_phases(units,obligations)
     apply_source_effects(obligations,witness)
     for rid,rule in obligations.items():
@@ -4517,8 +4526,10 @@ def replay_settlement(catalog,saved,roster,period,*,basis=None,overrides=(),attr
     if basis is not None and basis is not current and fingerprint(basis)!=fingerprint(current):raise ProgramError('分配前项目金额、规则及来源回执发生变化',owner='roster')
     _merge_map(datasets,roster['datasets'],'名单数据集','roster')
     _validate_data_use(saved['inventory'],datasets,complete=True)
+    from bonus_agent.adaptive_source_semantics import SOURCE_SEMANTIC_VERSION
+    matrix=None;native=roster.get('native_matrix');historical_units=saved.get('source_semantic_version')!=SOURCE_SEMANTIC_VERSION and not (native or {}).get('unit_contract_version')
     if native:=roster.get('native_matrix'):
-        native_rules=_clauses_for(obligations,'roster');matrix=recognize_role_matrix(catalog,rule_units(catalog,saved['inventory']),native_rules)
+        native_rules=_clauses_for(obligations,'roster');matrix=recognize_role_matrix(catalog,rule_units(catalog,saved['inventory']),native_rules,legacy=historical_units)
         if matrix is None:raise ProgramError('当前制度原件不再支持已保存的完整角色比例矩阵',owner='roster',kind='coverage')
         deferred=validate_matrix_scope(matrix,native_rules,datasets,native['scope'])
         rates,source_parameters=compile_matrix_binding(matrix,current,native['binding'])
@@ -4539,6 +4550,10 @@ def replay_settlement(catalog,saved,roster,period,*,basis=None,overrides=(),attr
     # added. The calculation program's original basis contexts are preserved.
     p.inputs=compile_inputs(catalog,datasets,parameters,schedules,period=period,owner='roster')
     p._index.clear();p._query_cache.clear()
+    unit_proofs={}
+    if not historical_units:
+        from bonus_agent.adaptive_role_units import verify_role_unit_consumers
+        unit_proofs=verify_role_unit_consumers(catalog,obligations,roster,matrix)
     roster_plan=canonical_roster({k:roster[k] for k in ('roles','rounding','rules')},period)
     if stated:=roster.get('source_direct_attribution'):
         actual=source_direct_attribution(catalog,saved,obligations,rule_units(catalog,saved['inventory']))
@@ -4596,6 +4611,10 @@ def replay_settlement(catalog,saved,roster,period,*,basis=None,overrides=(),attr
         if shared_rounding:
             proof.update(shared_rounding_coverage(obligations,shared_rounding,'roster'))
             settlement['shared_rounding_proof']=shared_rounding
+        if unit_proofs:
+            settlement['role_unit_proofs']=unit_proofs
+            for rid in {rid for v in unit_proofs.values() for rid in v['policy_rules']}:
+                if rid in proof:proof[rid]['execution_evidence']={'kind':'actual_role_unit_consumers','parameters':{k:v for k,v in unit_proofs.items() if rid in v['policy_rules']}}
         for deferred in roster.get('deferred_rules',[]):
             for rid in deferred['rules']:proof[rid]['applicability']=deferred
         settlement['rule_coverage']=proof
@@ -4603,7 +4622,7 @@ def replay_settlement(catalog,saved,roster,period,*,basis=None,overrides=(),attr
         settlement['deferred_rules']=deepcopy(roster.get('deferred_rules',[]))
         if native:
             settlement['native_role_proof']={'binding':native['binding'],'vectors':matrix['vectors'],'role_rows':matrix['rows'],
-                'recipient_sources':native.get('recipient_sources')}
+                'recipient_sources':native.get('recipient_sources'),**({'unit_evidence':matrix['unit_evidence']} if 'unit_evidence' in matrix else {})}
     settlement['input_parameter_evidence']={k:v for k,v in p.inputs.parameter_evidence.items() if k not in current['parameter_evidence']}
     return p,current,settlement,obligations
 
@@ -4883,6 +4902,7 @@ class AdaptiveCompiler:
     def _compile_native_schedules(self,phase,phase_rules,units):
         fragment=_empty_fragment();covered=set()
         if phase not in ('project_policy','coefficient_policy'):return fragment,covered
+        from bonus_agent.adaptive_role_units import heading_unit
         tables=native_interval_layouts(self.catalog)
         policy={rid:r for rid,r in phase_rules.items() if not units[r['unit']].get('table') and
                 re.search(r'阶梯|累进|端点|边界|负数|负基数|最低档|低于|系数|系數',r['quote'])}
@@ -4893,14 +4913,15 @@ class AdaptiveCompiler:
             # rows and rate columns are compiled by the program, never copied
             # by Flash or the independent review.
             forms={f['id']:f for f in table['forms']}
+            percent_axis=table['percent_axis'] or any(heading_unit(f['axis'])=='percent' for f in forms.values())
             # A phase can contain both progressive award amounts and a
             # separately selected coefficient (especially when the primary
             # object is an employee). An unrelated progressive rule must not
             # turn a score-to-factor table into an accumulated money table.
             factor_axes=all(re.search(r'系数|係数|coefficient|factor',str(f['rate_label']),re.I) for f in forms.values())
             explicit_factor_lookup=factor_axes and bool(re.search(r'判档|判檔|查表|按.{0,24}(?:档|檔)(?:取|确定)|按.{0,24}(?:确定|選取|选取).{0,12}(?:系数|係数)',table['title']))
-            positive_method=('whole' if explicit_factor_lookup or phase=='coefficient_policy' and table['percent_axis'] else
-                'progressive' if not factor_axes and not table['percent_axis'] and any(re.search(r'超额累进|超額累進|累进阶梯',r['quote']) for r in policy.values()) else None)
+            positive_method=('whole' if explicit_factor_lookup or phase=='coefficient_policy' and percent_axis else
+                'progressive' if not factor_axes and not percent_axis and any(re.search(r'超额累进|超額累進|累进阶梯',r['quote']) for r in policy.values()) else None)
             signed=positive_method=='progressive' and any(re.search(r'负(?:数|基数).{0,30}(?:照算|按阶梯|按原)|负的提成',r['quote']) for r in policy.values())
             method_rules=[rid for rid,r in policy.items() if positive_method=='progressive' and re.search(r'超额累进|超額累進|累进阶梯',r['quote']) or signed and re.search(r'负(?:数|基数).{0,30}(?:照算|按阶梯|按原)|负的提成',r['quote'])]
             physical_topic=_source_term(table['title']+' '+' '.join(str(f['axis']) for f in forms.values()))
@@ -4914,13 +4935,20 @@ class AdaptiveCompiler:
                 for name,s in v['schedules'].items():
                     contract(s,required=('bound_unit','rate_unit','method','negative','below','includes'),optional=('rules','layout'),label=f'{name} 阶梯元数据',owner=phase)
                     form=forms[name];s['layout']=deepcopy(form['layout'])
-                    if table['percent_axis']:s['bound_unit']='percent'
+                    declared_axis=heading_unit(form['axis']);declared_rate=heading_unit(form['rate_label'])
+                    if percent_axis:s['bound_unit']='percent'
+                    elif declared_axis=='raw':s['bound_unit']='raw'
                     elif all(re.search(r'万|亿|元|萬|億',str(x)) for x in form['labels']):s['bound_unit']='raw'
                     if method:s['method']=method
                     if signed:s['negative']='signed'
                     if low_rules:s['below']='first'
-                    if all('%' in normalized(x) for x in form['rates']):s['rate_unit']='percent'
-                    elif factor_axes or phase=='coefficient_policy' and table['percent_axis'] and any(re.search(r'系数|系數',phase_rules[rid]['quote']+phase_rules[rid]['meaning']) for rid in rids):
+                    # The axis's percent unit never supplies the coefficient
+                    # value's unit. Explicit physical VALUE header wins over
+                    # the unmarked-factor fallback, and each cell can still
+                    # carry its own explicit suffix.
+                    if declared_rate:s['rate_unit']=declared_rate
+                    elif all('%' in normalized(x) for x in form['rates']):s['rate_unit']='percent'
+                    elif factor_axes or phase=='coefficient_policy' and percent_axis and any(re.search(r'系数|系數',phase_rules[rid]['quote']+phase_rules[rid]['meaning']) for rid in rids):
                         s['rate_unit']='raw'
                     units={'raw':'元','wan':'万','yi':'亿','percent':'%'}
                     if s['bound_unit'] in units:
@@ -4996,6 +5024,8 @@ class AdaptiveCompiler:
         if direct_grain:self.state['adaptive_primary_grain']=direct_grain
         else:self.state.pop('adaptive_primary_grain',None)
         self.state['adaptive_rule_sources']={k:{'file':v['file'],'where':v['where'],'text':v['text']} for k,v in units.items()}
+        from bonus_agent.adaptive_recovery import pending_source_rechecks,mark_source_rechecked
+        source_rechecks=pending_source_rechecks(self.state,units)
         pending={};proofs=self.state.setdefault('adaptive_rule_unit_proofs',{})
         answer_key=fingerprint([(q.get('id'),q.get('answer')) for q in self.state.get('questions',[]) if q.get('related')=='scope_mapping' and q.get('answer') and not q.get('withdrawn')])
         questions=self.state.get('questions',[]);unit_answer_keys={uid:source_unit_answer_key(unit,questions) for uid,unit in units.items()}
@@ -5008,12 +5038,13 @@ class AdaptiveCompiler:
             elif unit.get('administrative_preamble'):
                 from bonus_agent.adaptive_rules import administrative_context_reason
                 proposals[uid]={'disposition':'context','reason':administrative_context_reason(unit),'clauses':[]}
-            elif uid in proofs and proofs[uid].get('digest')==fingerprint(unit) and compatible_source_answer_proof(proofs[uid],unit_answer_keys[uid],answer_key) and proofs[uid].get('receipt',{}).get('status')=='PASS' and (candidate:=self.state['specs'].get(proofs[uid].get('task'),{})) and fingerprint(candidate)==proofs[uid]['receipt'].get('output') and candidate.get('units',{}).get(uid)==proofs[uid]['proposal']:
+            elif uid not in source_rechecks and uid in proofs and proofs[uid].get('digest')==fingerprint(unit) and compatible_source_answer_proof(proofs[uid],unit_answer_keys[uid],answer_key) and proofs[uid].get('receipt',{}).get('status')=='PASS' and (candidate:=self.state['specs'].get(proofs[uid].get('task'),{})) and fingerprint(candidate)==proofs[uid]['receipt'].get('output') and candidate.get('units',{}).get(uid)==proofs[uid]['proposal']:
                 proposals[uid]=deepcopy(proofs[uid]['proposal'])
                 if proofs[uid].get('answer_key')!=answer_key:scoped_reused.append(uid)
             else:pending[uid]=unit
         retained=self.state.get('unchanged_rule_candidates',{});revalidated=[]
         for uid,unit in list(pending.items()):
+            if uid in source_rechecks:continue
             digest=fingerprint(unit);old=retained.get(digest)
             authority=unit.get('authority')
             source_identity=fingerprint(authority) if authority else self.state.get('files',{}).get(unit.get('file'))
@@ -5046,6 +5077,7 @@ class AdaptiveCompiler:
                         reviewed.append((task,ev,selected))
             for old_task,ev,candidate in reversed(reviewed):
                 for uid in list(pending):
+                    if uid in source_rechecks:continue
                     if uid not in candidate['units']:continue
                     actual={'units':{uid:deepcopy(candidate['units'][uid])}}
                     try:validate_clause_chunk({uid:pending[uid]},actual)
@@ -5060,6 +5092,8 @@ class AdaptiveCompiler:
             task='adaptive/rules/'+fingerprint(chunk)[:16]
             visible={uid:{**unit,**({'source_lines':source_lines(unit)} if len(source_lines(unit))>1 else {})} for uid,unit in chunk.items()}
             ids=set().union(*(unit_answer_ids[uid] for uid in chunk));options={'answer_ids':ids};data={'period':period,'units':visible}
+            if rechecks:={u:source_rechecks[u]['diagnostic'] for u in chunk if u in source_rechecks}:
+                data['actual_source_rechecks']=rechecks
             from bonus_agent.adaptive_source_semantics import actual_source_effect_witness,SOURCE_SEMANTIC_VERSION
             if source_effects:=actual_source_effect_witness(chunk,source_semantic_recognizers()):
                 data['program_verified_source_effects']={'version':SOURCE_SEMANTIC_VERSION,'units':source_effects}
@@ -5070,7 +5104,7 @@ class AdaptiveCompiler:
                 and (f:=explicit_formulas(unit.get('active_text',unit['text'])))}
             if actual_literals:data['program_observed_literal_formulas']=actual_literals
             if self.memory is not None:
-                remembered,proof=self.memory.source_candidates(chunk,self.state.get('files',{}))
+                remembered,proof=self.memory.source_candidates({u:v for u,v in chunk.items() if u not in source_rechecks},self.state.get('files',{}))
                 if remembered and set(remembered)==set(chunk):
                     options.update(initial_candidate={'units':remembered},memory_proof=proof)
                 elif remembered:
@@ -5089,12 +5123,14 @@ class AdaptiveCompiler:
         # Do not put unrelated answers in one extraction packet: every unit
         # in a batch must see exactly the same actual answer dependencies.
         scoped_pending=defaultdict(dict)
-        for uid,unit in pending.items():scoped_pending[unit_answer_keys[uid]][uid]=unit
+        for uid,unit in pending.items():scoped_pending[(unit_answer_keys[uid],uid if uid in source_rechecks else None)][uid]=unit
         for _,group in scoped_pending.items():
             for chunk,(task,reply) in reviewed_rule_batches(group,compile_rule_chunk,self.event):
                 proposals.update(reply['units'])
                 for uid,unit in chunk.items():proofs[uid]={'digest':fingerprint(unit),'answer_key':unit_answer_keys[uid],'answer_scope_version':SOURCE_ANSWER_SCOPE_VERSION,
                     'answer_ids':sorted(unit_answer_ids[uid]),'task':task,'proposal':deepcopy(reply['units'][uid]),'receipt':deepcopy(self.state['receipts'][task])}
+                for uid in chunk:
+                    if uid in source_rechecks:mark_source_rechecked(self.state,uid,self.state['receipts'][task])
         # Save the program's canonical responsibility mapping separately
         # from the independently reviewed original proposals/proof digests.
         proposals=self._apply_rule_ownership_overrides(units,proposals,answer_key)
@@ -6028,7 +6064,7 @@ class AdaptiveCompiler:
         def final_contract(v):
             contract(v,required=('rounding','rules','formula_bindings'),label='角色归属全局规则',owner='roster')
             result=deepcopy(combined);result.update(rounding=v['rounding'],rules=sorted(set(v['rules'])|set(scope['global_rules'])),formula_bindings=v['formula_bindings'],
-                distribution_kind='roles',person_program_required=scope['person_program_required'],native_matrix={'scope':scope,'binding':binding,'recipient_sources':native_recipients},deferred_rules=deferred)
+                distribution_kind='roles',person_program_required=scope['person_program_required'],native_matrix={'scope':scope,'binding':binding,'recipient_sources':native_recipients,'unit_contract_version':'role_units_v1'},deferred_rules=deferred)
             return result
         explicit_rounding=infer_person_rounding(rules)
         if explicit_rounding is not None and not scope['person_program_required'] and not any(r.get('formula') for r in rules.values()):

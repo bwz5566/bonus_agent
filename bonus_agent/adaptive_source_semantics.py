@@ -18,8 +18,8 @@ from bonus_agent.recovery import fingerprint
 from bonus_core.engine.adaptive import ProgramError,contract
 
 
-SOURCE_SEMANTIC_VERSION='actual_source_effects_v7'
-LEGACY_SEMANTIC_VERSIONS=frozenset(('actual_source_effects_v3','actual_source_effects_v4','actual_source_effects_v5','actual_source_effects_v6'))
+SOURCE_SEMANTIC_VERSION='actual_source_effects_v8'
+LEGACY_SEMANTIC_VERSIONS=frozenset(('actual_source_effects_v3','actual_source_effects_v4','actual_source_effects_v5','actual_source_effects_v6','actual_source_effects_v7'))
 PRIMARY_ENTITIES=r'项目|合同|订单|对象|主对象|交易'
 _STAGES={
     'authority':('reference_mapping','source','validation','validation'),
@@ -47,6 +47,7 @@ _STAGES={
     'recipient_missing_share':('roster','person','assignment','policy'),
     'recipient_unassigned':('roster','person','assignment','policy'),
     'recipient_role_directory':('roster','person','assignment','policy'),
+    'role_unit_policy':('roster','person','parameter','policy'),
     'shared_rounding_contract':('roster','person','validation','validation'),
     'shared_rounding_display':('roster','person','validation','validation'),
     'shared_rounding_exclusion':('roster','person','validation','validation'),
@@ -273,13 +274,21 @@ def source_unit_effects(unit,recognizers):
     if not direct and len(lines)>=2 and all(explicit_role_dictionary_line(line,raw) for line in lines[1:]):
         return [_effect(raw,0,len(raw),'recipient_role_directory')]
     if not direct and (compound:=_compound_primary(raw)):return compound
-    if eligible(whole:=_ordinary_effect(raw,0,len(raw),recognizers)):return [whole]
+    # Unit declarations describe how the actual role-table values are read,
+    # not a new object-level coefficient or a separate numeric parameter.
+    # The complete source span beats even an independently reviewed but
+    # incorrectly classified model clause; preserve all other source spans.
+    role_units=[]
+    if not direct and recognizers.get('role_units'):
+        role_units=[_effect(raw,a,b,'role_unit_policy',detail=detail) for a,b,detail in recognizers['role_units'](raw)]
+    if not role_units and eligible(whole:=_ordinary_effect(raw,0,len(raw),recognizers)):return [whole]
     pieces=[(m.start(),m.end()) for m in re.finditer(r'[^。；;\n]+(?:[。；;]|$|\n)',raw)]
     # A complete linked source-scope statement may itself contain a
     # semicolon. Preserve the whole verified evidence chain, and do not
     # duplicate its subclauses under different temporary model IDs.
     effects=[_effect(raw,m.start(),m.end(),'reference_scope_observation') for m in re.finditer(r'[^。\n]+(?:。|$|\n)',raw)
              if _reference_scope_observation(m.group())]
+    effects.extend(role_units)
     if not direct and recognizers.get('shared_rounding'):
         effects.extend(_effect(raw,a,b,kind,detail=detail) for a,b,kind,detail in recognizers['shared_rounding'](raw))
     if recognizers.get('source_assertions'):

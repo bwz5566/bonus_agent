@@ -1,0 +1,276 @@
+"""Source-scoped units of institutional role shares, not new money formulas.
+
+The unit scale is an operator property. It is not a business parameter that
+needs a fabricated quotation of 100 or 0.01. Only complete, affirmative source
+declarations about role/position shares are recognized. A table's actual unit
+and the exact cell format take precedence over an applicable default. Nothing
+here changes the general numeric/money/coefficient conversion functions.
+"""
+from __future__ import annotations
+
+from decimal import Decimal
+import re
+import unicodedata
+
+from bonus_core.engine.adaptive import ProgramError
+
+
+def _norm(value):
+    return re.sub(r'\s+', '', unicodedata.normalize('NFKC',str(value)))
+
+
+_SUBJECT=r'(?:制度)?(?:角色|岗位|崗位)(?:分成比例|分配比例|份额|份額|比例|权重|權重)'
+_UNIT=r'百分数(?:\(%\))?|百分數(?:\(%\))?|百分比(?:\(%\))?|%|小数(?:比例|比率)?|小數(?:比例|比率)?|比例原值'
+_TARGET=r'(?:(?P<table>[^。；;\n,，:：|]{1,100}?)表(?:中)?(?:的)?)?'
+_DEFAULT=re.compile(_TARGET+_SUBJECT+r'(?:在)?(?:未标(?:明|注)?单位|未注明单位|未標(?:明|注)?單位|未註明單位|无单位|無單位|没有注明单位|没有标明单位|裸数)(?:时|時|的)?[,，]?(?:一律)?(?:默认|默認)?(?:按|以)(?P<unit>'+_UNIT+r')(?:计算|計算|处理|處理|解释|換算|换算|读取|讀取|录入|錄入|表示|参与分配|參與分配|计|計)?')
+_EXPLICIT=re.compile(_TARGET+_SUBJECT+r'(?:的)?(?:单位(?:为|是|:)|單位(?:為|是|:))(?P<unit>'+_UNIT+r')|'+
+    _TARGET.replace('?P<table>','?P<table2>')+_SUBJECT+r'以(?P<unit2>'+_UNIT+r')(?:表示|录入|錄入)')
+_NUM=r'[+-]?(?:\d+(?:\.\d+)?|\.\d+)'
+_EXAMPLE=re.compile(r'(?:例如[:,：]?|如[:,：]?)?(?:填(?:写|寫)?)?(?P<bare>'+_NUM+r')\s*(?:与|與|和|或)(?:填(?:写|寫)?)?(?P<explicit>'+_NUM+r')%[,，]?(?:均|都|皆)(?:按|为|為|算作|折算为|折算為)(?P<ratio>'+_NUM+r')(?:参与分配|參與分配|计算|計算|处理|處理)?')
+_PRECEDENCE=re.compile(r'(?:数值|數值)(?:、|,)(?:行列表头|行列表頭|行列标题|行列標題|行或列表头|行、列表头)(?:或|及|和)(?:本期|本批|当前|當前)?制度(?:明示|明确|明確)(?:的)?单位(?:时|時)[,，]?(?:按|以)(?:明示|明确|明確)(?:的)?单位(?:计算|計算|为准|為準|处理|處理)')
+
+
+def _unit(text):
+    return 'raw' if text.startswith(('小数','小數','比例原值')) else 'percent'
+
+
+def _declaration(text):
+    q=re.sub(r'^(?:[-*]|\d+[.、)])','',_norm(text)).strip('。；;')
+    # A comparison, exception or example alone is not authority for a unit.
+    if re.match(r'例如|示例|举例|舉例|旧规则|舊規則|草案|废止|假设|假設',q):return None
+    if re.match(r'不得|禁止|不再|如果|若|仅当|僅當|仅在|僅在',q):return None
+    if m:=_DEFAULT.fullmatch(q):return {'target':m['table'],'unit':_unit(m['unit']),'mode':'default'}
+    if m:=_EXPLICIT.fullmatch(q):return {'target':m['table'] or m['table2'],'unit':_unit(m['unit'] or m['unit2']),'mode':'explicit'}
+    return None
+
+
+def role_unit_policy_spans(raw):
+    """Keep a declaration, its equivalent-value example and precedence as
+    one actual source span. Independently meaningful residual clauses survive.
+
+    A contradictory example is retained as evidence, never silently changed.
+    Decimal comparison uses the written numbers, not a particular sample.
+    """
+    parts=list(re.finditer(r'[^。；;\n]+(?:[。；;]|\n|$)',raw));i=0;out=[]
+    while i<len(parts):
+        first=parts[i];policy=_declaration(first.group())
+        if policy is None:i+=1;continue
+        start,end=first.span();i+=1
+        while i<len(parts):
+            text=_norm(parts[i].group()).strip('。；;')
+            if 'example' not in policy and (m:=_EXAMPLE.fullmatch(text)):
+                bare,percent,ratio=(Decimal(m[x]) for x in ('bare','explicit','ratio'))
+                adopted=bare/100 if policy['unit']=='percent' else bare
+                policy['example']={'bare':m['bare'],'explicit_percent':m['explicit']+'%',
+                    'declared_ratio':m['ratio'],'converted_bare':str(adopted),'converted_explicit':str(percent/100),
+                    'consistent':adopted==percent/100==ratio}
+            elif not policy.get('explicit_precedence') and _PRECEDENCE.fullmatch(text):policy['explicit_precedence']=True
+            else:break
+            end=parts[i].end();i+=1
+        out.append((start,end,policy))
+    return out
+
+
+def role_unit_policy(quote):
+    spans=role_unit_policy_spans(quote)
+    if len(spans)!=1:return None
+    a,b,policy=spans[0]
+    if quote[:a].strip(' \t\r\n。；;') or quote[b:].strip(' \t\r\n。；;'):return None
+    return policy
+
+
+def role_table_context(table):
+    """For an unnamed generic declaration, require an actual role-allocation
+    table label. A table merely containing the word 比例 or values summing to
+    100 is not sufficient provenance.
+    """
+    context=_norm(str(table.title)+' '+str(table.rows[0] if table.rows else ''))
+    allocation=re.search(r'分成比例|分配比例|歸屬比例|归属比例|角色(?:份额|份額|分成|分配|比例|权重)|岗位(?:份额|分成|分配|比例)|role(?:share|allocation)|allocation(?:rate|share|ratio)',context,re.I)
+    if not allocation:return False
+    # A project/budget table can also be named "分配比例". Require an
+    # actual role/position subject or actual role labels for generic scope.
+    if re.search(r'角色|岗位|崗位|人员|人員|员工|員工|role|recipient|personnel',context,re.I):return True
+    labels=' '.join(str(row[0]) for row in table.rows[1:] if row)
+    return bool(re.search(r'负责人|負責人|执行人|執行人|经理|經理|主管|代表|专员|專員|顾问|顧問|工程师|工程師|人员|人員|员工|員工|岗位|崗位|[组組岗崗部](?:\s|$)|role|manager|owner|agent|rep',labels,re.I))
+
+
+def _named_table_matches(title,target):
+    # A title can be prefixed with an actual organizational scope, e.g.
+    # "某事业部 奖金分配比例". Do not apply a short table name to a
+    # longer unrelated name or a prose sentence that merely references it.
+    wanted=_norm(target)
+    for part in re.split(r'\s*\|\s*|\n',str(title)):
+        if re.search(r'参照|參照|参考|參考|不同于|不适用|不適用',part):continue
+        label=_norm(part).removesuffix('表')
+        if label==wanted:return True
+        if label.endswith(wanted):
+            prefix=label[:-len(wanted)]
+            if re.search(r'(?:事[业業]部|部[门門]|区域|區域|地[区區]|[区區]|团队|團隊|分公司)$',prefix):return True
+            # Actual whitespace separates a title from its organizational prefix.
+            words=part.strip().split()
+            if any(_norm(' '.join(words[i:])).removesuffix('表')==wanted for i in range(1,len(words))):return True
+    return False
+
+
+def table_policies(table, rules):
+    """Resolve only applicable active declarations. Do not borrow an unrelated
+    rate, a budget-achievement rule, or a numeric example from another table.
+    """
+    selected={}
+    for rid,r in rules.items():
+        p=role_unit_policy(r.get('quote','')) if not r.get('formula') else None
+        if not p:continue
+        if p['target']:
+            # Named scope is literal. Titles can have a regional prefix and
+            # slide context, but never use value similarity to select a table.
+            if not _named_table_matches(table.title,p['target']):continue
+        elif not role_table_context(table):continue
+        selected[rid]={**p,'quote':r['quote'],'source':r.get('source',{})}
+    return selected
+
+
+def heading_unit(value):
+    """A written unit label, not a search for any '%' anywhere in a heading.
+    E.g. '达成率<50%' describes a category, not the table's value unit.
+    """
+    q=_norm(value)
+    m=re.search(r'\(('+_UNIT+r')\)$',q) or re.search(r'(?:单位|單位)[:：]('+_UNIT+r')$',q)
+    if m:return _unit(m[1])
+    if re.fullmatch(_UNIT,q):return _unit(q)
+    if re.search(r'(?:比例|份额|份額|费率|費率|权重|權重|系数|係数|系數|达成率|達成率|提成率)%$',q):return 'percent'
+    return None
+
+
+def heading_label(value):
+    """Remove only a proved terminal unit from a role/category label."""
+    q=unicodedata.normalize('NFKC',str(value)).strip()
+    if not heading_unit(q):return q
+    q=re.sub(r'\s*\(('+_UNIT+r')\)$','',q)
+    q=re.sub(r'\s*(?:单位|單位)[:：]\s*('+_UNIT+r')$','',q)
+    if q.endswith('%') and not re.fullmatch(_UNIT,q):q=q[:-1]
+    return q.strip()
+
+
+def _conflict(table,row,column,reason,policies,**facts):
+    raise ProgramError(reason,owner='roster',kind='material',location=table.location(row,column),rules=list(policies),
+        details={'failure_code':'role_unit_conflict','actual_material_conflict':True,'table':table.id,'title':table.title,
+            'cell':{'row':row,'column':column,'raw':table.cell(row,column)},'actual_policies':policies,**facts})
+
+
+def resolve_role_unit(table,row,column,part,policies):
+    """Return the original unit and its actual source, before any conversion.
+
+    Explicit cell % (including Excel's displayed % handled by the catalog)
+    wins over a default. Conflicting row and column unit labels for a bare
+    cell are evidence of real ambiguity, not permission to choose by closure.
+    """
+    for p in policies.values():
+        if p.get('example',{}).get('consistent') is False:
+            _conflict(table,row,column,'角色份额单位约定与同一原文换算示例相矛盾，需确认采用哪一口径',policies)
+    if part['explicit_percent']:return 'percent','cell'
+    row_unit=heading_unit(table.rows[row-1][0]);column_unit=heading_unit(table.rows[0][column-1])
+    if row_unit and column_unit and row_unit!=column_unit:
+        _conflict(table,row,column,'同一角色份额的行、列表头明示了不同单位，裸数不能据金额猜测',policies,
+                  row_header=table.rows[row-1][0],column_header=table.rows[0][column-1],row_unit=row_unit,column_unit=column_unit)
+    if row_unit or column_unit:
+        header_unit=row_unit or column_unit
+        explicit=[p for p in policies.values() if p['mode']=='explicit']
+        if explicit:
+            specific=max(bool(p['target']) for p in explicit)
+            if any(p['unit']!=header_unit for p in explicit if bool(p['target'])==specific):
+                _conflict(table,row,column,'实际表头明示单位与有效制度的明示单位不一致',policies,
+                          row_header=table.rows[row-1][0],column_header=table.rows[0][column-1],row_unit=row_unit,column_unit=column_unit)
+        return header_unit,'row_header' if row_unit else 'column_header'
+    if not policies:return None,None
+    # Explicit current table policy overrides an unmarked default. More
+    # specific named scope overrides a general declaration of the same kind.
+    priority=lambda p:(p['mode']=='explicit',bool(p['target']))
+    top=max(priority(p) for p in policies.values())
+    active={p['unit'] for p in policies.values() if priority(p)==top}
+    if len(active)!=1:
+        _conflict(table,row,column,'同一角色制度表存在互相冲突的有效单位口径，不能自行选择',policies)
+    return active.pop(),'policy'
+
+
+def is_nonrole_value_suffix(branch):
+    """A physical currency/quantity/multiplier suffix is not a role branch."""
+    return bool(re.match(r'^(?:万元|亿元|元|万|亿|个|件|人|倍|‰)(?:$|\s|\()',branch))
+
+
+def verify_role_unit_consumers(catalog,rules,roster,matrix=None):
+    """A citation alone is not execution of a unit declaration.
+
+    Native matrices prove all actual cells. The general compiler may also
+    bind a rate to a real table cell, but it must preserve that cell's
+    normalized value and must not apply a second implicit scale factor.
+    Unknown layouts remain explicit missing proofs, not guessed numbers.
+    """
+    needed={rid:r for rid,r in rules.items() if r.get('phase')=='roster' and not r.get('formula') and role_unit_policy(r['quote'])}
+    if not needed:return {}
+    evidence={};used=set()
+    if matrix is not None:
+        evidence=matrix.get('unit_evidence',{})
+        used={rid for v in evidence.values() for rid in v['policy_rules']}
+    else:
+        from bonus_agent.adaptive_role_matrix import numeric_rate_line
+        from bonus_agent.adaptive_sources import read_literal,convert_value
+        def references(expr):
+            if isinstance(expr,dict):
+                if isinstance(expr.get('param'),str):return {expr['param']}
+                return set().union(*(references(v) for v in expr.values()))
+            if isinstance(expr,list):return set().union(*(references(v) for v in expr))
+            return set()
+        def selection_only(expr,name):
+            if name not in references(expr):return True
+            if expr=={'param':name}:return True
+            if isinstance(expr,dict) and expr.get('op')=='if' and isinstance(expr.get('args'),list) and len(expr['args'])==3:
+                cond,a,b=expr['args']
+                return name not in references(cond) and selection_only(a,name) and selection_only(b,name)
+            return False
+        active=set().union(*(references(r.get('rate')) for r in roster.get('roles',{}).values()))
+        for name,p in roster.get('parameters',{}).items():
+            src=p.get('source',{})
+            if name not in active or not isinstance(src,dict):continue
+            table_id=src.get('table');r,c=src.get('row'),src.get('column')
+            if table_id in catalog.tables:t=catalog.tables[table_id]
+            elif src.get('sheet') in catalog.sheets:
+                from openpyxl.utils import column_index_from_string
+                sheet=catalog.sheets[src['sheet']];c=column_index_from_string(c) if isinstance(c,str) else c
+                matches=[t for t in catalog.tables.values() if t.file==sheet.file and t.sheet_name==sheet.name and type(r) is int and type(c) is int and
+                    t.row_offset<r<=t.row_offset+len(t.rows) and t.col_offset<c<=t.col_offset+len(t.rows[r-t.row_offset-1])]
+                if len(matches)!=1:continue
+                t=matches[0];r-=t.row_offset;c-=t.col_offset
+            else:continue
+            if not (type(r) is int and type(c) is int and r>=2 and c>=2):continue
+            policies=table_policies(t,needed)
+            if not policies:continue
+            raw=t.cell(r,c);line=src.get('line')
+            if line is not None:
+                lines=str(raw).splitlines()
+                if type(line) is not int or not 1<=line<=len(lines):continue
+                raw=lines[line-1]
+            part=numeric_rate_line(raw)
+            if not part or is_nonrole_value_suffix(part['branch']):continue
+            unit,authority=resolve_role_unit(t,r,c,part,policies)
+            if unit is None:continue
+            expected=part['value']/100 if unit=='percent' else part['value']
+            raw_value,where=read_literal(catalog,src)
+            actual=convert_value(raw_value,{'kind':p.get('kind'),'unit':p.get('unit'),'nullable':False},location=where)
+            if p.get('kind')!='ratio' or actual!=expected:
+                raise ProgramError('实际制度角色份额单位未落实到被引用的参数；须读取原格并按其明示单位或适用默认值转换一次',owner='roster',kind='binding',metric=name,location=where,rules=list(policies),
+                    details={'failure_code':'role_unit_binding','actual_raw':str(raw),'actual_unit':p.get('unit'),'required_unit':unit,'actual_value':str(actual),'required_value':str(expected),'actual_policies':policies})
+            for rid,role in roster.get('roles',{}).items():
+                expr=role.get('rate')
+                if name not in references(expr):continue
+                literal=any(rules.get(rule,{}).get('formula') and binding.get('target')=='role:'+rid and not binding.get('path') for rule,binding in roster.get('formula_bindings',{}).items() if isinstance(binding,dict))
+                if not literal and not selection_only(expr,name):
+                    raise ProgramError('角色率已经按制度单位转换为比例，不能再凭空乘除一个单位折算系数；若另有计奖公式必须有真实公式绑定',owner='roster',kind='coverage',metric=name,location=where,rules=list(policies),
+                        details={'failure_code':'role_unit_binding','actual_rate_expression':expr,'required_value':str(expected),'actual_policies':policies})
+            evidence[name]={'source':where,'raw':str(raw),'unit':unit,'unit_source':authority,'normalized_value':str(expected),'policy_rules':sorted(policies)}
+            used.update(policies)
+    missing=set(needed)-used
+    if missing:
+        raise ProgramError('真实角色份额单位规则尚未连接到实际制度费率来源；只登记条款ID不能证明已按该单位分配',owner='roster',kind='coverage',rules=sorted(missing),
+            details={'failure_code':'role_unit_binding','missing':sorted(missing),'actual_policies':{rid:needed[rid]['quote'] for rid in missing},
+                     'required':'绑定适用的制度表真实费率格，按原单位一次转换并在实际角色率表达式中使用。'})
+    return evidence

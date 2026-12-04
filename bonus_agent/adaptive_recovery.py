@@ -80,6 +80,57 @@ def candidate_progress(value):
     return fingerprint(strip(value))
 
 
+def diagnostic_rule_ids(state,diagnostic):
+    """A rejected parameter/group may not yet have its own rule links.
+
+    Use the actual compiling group and original source-unit diagnostic to
+    recover its real upstream obligations. Never treat a similarly named
+    parameter or an arbitrary model-proposed ID as source evidence.
+    """
+    d=diagnostic.get('details') or {};index=state.get('adaptive_rule_obligation_index',{})
+    group=d.get('failed_group') if isinstance(d.get('failed_group'),dict) else {}
+    ids=[]
+    for values in (diagnostic.get('rules'),d.get('ownership_candidates'),group.get('rules'),d.get('missing')):
+        if isinstance(values,list):ids.extend(r for r in values if isinstance(r,str))
+    uid=d.get('source_unit')
+    if isinstance(uid,str):ids.extend(r for r,v in index.items() if v.get('unit')==uid)
+    return list(dict.fromkeys(ids))
+
+
+def _source_tasks(state,diagnostic):
+    """Actual accepted extraction producers and their relevant source units."""
+    proofs=state.get('adaptive_rule_unit_proofs',{});index=state.get('adaptive_rule_obligation_index',{})
+    d=diagnostic.get('details') or {};units={index.get(r,{}).get('unit',r.split(':',1)[0]) for r in diagnostic_rule_ids(state,diagnostic)}
+    if isinstance(d.get('source_unit'),str):units.add(d['source_unit'])
+    tasks={}
+    for uid in sorted(units):
+        proof=proofs.get(uid,{})
+        if task:=proof.get('task'):tasks.setdefault(task,[]).append(uid)
+    return tasks
+
+
+def pending_source_rechecks(state,units):
+    """Case-local rejected interpretations follow physical source evidence,
+    not a temporary batch ID. An unrelated or changed original never
+    inherits this old feedback. Historical memory itself is not deleted.
+    """
+    result={}
+    for uid,unit in units.items():
+        p=state.get('adaptive_source_rechecks',{}).get(uid,{})
+        if p.get('status')!='RECHECK_REQUIRED':continue
+        if p.get('source_digest')!=fingerprint({k:unit.get(k) for k in ('file','where','text')}):continue
+        if p.get('source_sha')!=state.get('files',{}).get(unit.get('file')):continue
+        result[uid]=deepcopy(p)
+    return result
+
+
+def mark_source_rechecked(state,uid,receipt):
+    if receipt.get('status')!='PASS':return
+    p=state.get('adaptive_source_rechecks',{}).get(uid)
+    if p and p.get('status')=='RECHECK_REQUIRED':
+        p.update(status='RECHECKED',new_source_receipt=fingerprint(receipt))
+
+
 def repair_dependency_snapshot(state,diagnostic,tasks):
     """Fingerprint the real producer chain behind a ticket.
 
@@ -94,10 +145,8 @@ def repair_dependency_snapshot(state,diagnostic,tasks):
     else:add('datasets',diagnostic.get('dataset'))
     add('metrics',diagnostic.get('metric'))
     if diagnostic.get('owner')=='reference_mapping' or 'reference_mapping' in tasks:todo.append('scope_mapping')
-    for rid in diagnostic.get('rules') or []:
-        if isinstance(rid,str):
-            task=state.get('adaptive_rule_unit_proofs',{}).get(rid.split(':',1)[0],{}).get('task')
-            if task:todo.append(task)
+    source_tasks=_source_tasks(state,diagnostic)
+    todo.extend(source_tasks)
     actual_calculation_rules=set((details.get('actual_calculation_rules') or {}).keys()) if isinstance(details.get('actual_calculation_rules'),dict) else set()
     if actual_calculation_rules:
         for task,spec in specs.items():
@@ -124,7 +173,12 @@ def repair_dependency_snapshot(state,diagnostic,tasks):
         task=todo.pop()
         if not isinstance(task,str) or task in seen:continue
         seen.add(task);visit(specs.get(task))
-    return {t:candidate_progress(specs.get(t)) for t in sorted(seen)}
+    def relevant(t):
+        spec=specs.get(t)
+        if t in source_tasks and isinstance(spec,dict) and isinstance(spec.get('units'),dict):
+            return {'units':{u:spec['units'].get(u) for u in source_tasks[t]}}
+        return spec
+    return {t:candidate_progress(relevant(t)) for t in sorted(seen)}
 
 
 def runtime_progress(state,diagnostic,tasks):
@@ -146,10 +200,25 @@ def root_diagnostic_packet(state,diagnostic,*,limit=8):
     if details.get('review_protocol') or diagnostic.get('kind') not in ('binding','coverage','contract','data','check','arithmetic','balance'):return None
     targets=select_runtime_repair_tasks(state,diagnostic);deps=repair_dependency_snapshot(state,diagnostic,targets)
     specs,owners,_=_component_index(state);candidate={};remaining=24000
+    source_tasks=_source_tasks(state,diagnostic);rule_ids=diagnostic_rule_ids(state,diagnostic)
     for task in deps:
         if task in targets or task not in specs or owners.get(task,task) not in EXECUTION_OWNERS:continue
-        if task.startswith('adaptive/rules/') or task=='adaptive/source_inventory':continue
         spec=specs[task];selected={}
+        if task in source_tasks:
+            # A downstream failure is allowed to challenge a previously
+            # accepted source interpretation. Expose only the actual linked
+            # unit(s) and require the original stored independent receipt.
+            receipt=state.get('receipts',{}).get(task,{})
+            if receipt.get('status')!='PASS' or receipt.get('output')!=fingerprint(spec) or not isinstance(spec.get('units'),dict):continue
+            units={u:spec['units'][u] for u in source_tasks[task] if u in spec['units'] and state['adaptive_rule_unit_proofs'][u].get('proposal')==spec['units'][u]}
+            if not units:continue
+            selected={'units':units};encoded=json.dumps(selected,ensure_ascii=False,default=str)
+            if len(encoded)>min(remaining,10000):continue
+            remaining-=len(encoded)
+            candidate[task]={'owner':owners.get(task,task),'contract':selected,'digest':fingerprint(spec),'source_units':list(units)}
+            if len(candidate)>=limit:break
+            continue
+        if task.startswith('adaptive/rules/') or task=='adaptive/source_inventory':continue
         # Give only actual relevant components, with complete values. Never
         # truncate a JSON contract in the middle or merge prior prompts.
         for section in ('datasets','metrics','parameters','schedules'):
@@ -157,7 +226,7 @@ def root_diagnostic_packet(state,diagnostic,*,limit=8):
             if not isinstance(records,dict):continue
             for name,value in records.items():
                 explicit=name in (diagnostic.get('dataset'),diagnostic.get('metric'))
-                linked=any(rid in json.dumps(value,ensure_ascii=False,default=str) for rid in diagnostic.get('rules',[]) if isinstance(rid,str))
+                linked=any(rid in json.dumps(value,ensure_ascii=False,default=str) for rid in rule_ids)
                 if explicit or linked or task=='scope_mapping' and section=='datasets':
                     encoded=json.dumps(value,ensure_ascii=False,default=str)
                     if len(encoded)<=min(remaining,10000):selected.setdefault(section,{})[name]=value;remaining-=len(encoded)
@@ -168,9 +237,10 @@ def root_diagnostic_packet(state,diagnostic,*,limit=8):
         candidate[task]={'owner':owners.get(task,task),'contract':selected,'digest':fingerprint(spec)}
         if len(candidate)>=limit:break
     if not candidate:return None
-    source_rules={rid:state.get('adaptive_rule_sources',{}).get(rid.split(':',1)[0]) for rid in diagnostic.get('rules',[]) if isinstance(rid,str) and rid.split(':',1)[0] in state.get('adaptive_rule_sources',{})}
+    source_rules={rid:state.get('adaptive_rule_sources',{}).get(rid.split(':',1)[0]) for rid in rule_ids if rid.split(':',1)[0] in state.get('adaptive_rule_sources',{})}
     return {'failure':diagnostic,'actual_failed_tasks':targets,'actual_producers':candidate,
-            'actual_source_rules':source_rules,'dependency_snapshot':deps,'action':'仅定位真实依赖中的责任路径，不生成金额、规则或代码；已有合同的变更必须走原编译和独立审核。'}
+            'actual_source_rules':source_rules,'actual_responsibilities':{r:state['adaptive_rule_obligation_index'][r] for r in rule_ids if r in state.get('adaptive_rule_obligation_index',{})},
+            'dependency_snapshot':deps,'action':'仅定位真实依赖中的责任路径，不生成金额、规则或代码；已有合同的变更必须走原编译和独立审核。'}
 
 
 def validate_root_selection(packet,response):
@@ -186,7 +256,10 @@ def validate_root_selection(packet,response):
     except (KeyError,IndexError,TypeError):return None
     from bonus_agent.adaptive_review import same_observation
     if 'actual' not in response or not same_observation(value,response['actual']):return None
-    return {'owner':candidate['owner'],'tasks':[task],'reason':'independently_located_actual_dependency','path':path,'actual':plain(value),'explanation':response['reason']}
+    result={'owner':candidate['owner'],'tasks':[task],'reason':'independently_located_actual_dependency','path':path,'actual':plain(value),'explanation':response['reason']}
+    if candidate.get('source_units'):
+        result['source_units']=[path[1]] if len(path)>1 and path[0]=='units' and path[1] in candidate['source_units'] else candidate['source_units']
+    return result
 
 
 def invalidate_for_repair(state,graph,owner,tasks,diagnostic):
@@ -206,7 +279,22 @@ def invalidate_for_repair(state,graph,owner,tasks,diagnostic):
         state.setdefault('receipts',{}).pop(task,None);state.get('prior_accepted_specs',{}).pop(task,None)
         state.setdefault('feedback',{})[task]=feedback
     if owner=='scope_mapping':
-        state['adaptive_rule_unit_proofs']={k:v for k,v in state.get('adaptive_rule_unit_proofs',{}).items() if v.get('task') not in tasks}
+        selected=(diagnostic.get('details') or {}).get('root_evidence')
+        units=set(selected.get('source_units',[])) if isinstance(selected,dict) else set()
+        if not units:
+            units={uid for t,ids in _source_tasks(state,diagnostic).items() if t in tasks for uid in ids}
+        # Keep the rejected source producer visible for audit but make its
+        # interpretation and independent source audit ineligible for reuse
+        # in the affected source unit, even after a new chunk is formed.
+        for uid,proof in state.get('adaptive_rule_unit_proofs',{}).items():
+            if proof.get('task') not in tasks or units and uid not in units:continue
+            source=state.get('adaptive_rule_sources',{}).get(uid)
+            if not isinstance(source,dict):continue
+            rec={'status':'RECHECK_REQUIRED','source_digest':fingerprint({k:source.get(k) for k in ('file','where','text')}),
+                 'source_sha':state.get('files',{}).get(source.get('file')),'previous_task':proof['task'],
+                 'previous_proposal':fingerprint(proof.get('proposal')),'diagnostic':plain(diagnostic)}
+            state.setdefault('adaptive_source_rechecks',{})[uid]=rec
+        state['adaptive_rule_unit_proofs']={k:v for k,v in state.get('adaptive_rule_unit_proofs',{}).items() if v.get('task') not in tasks or units and k not in units}
     state.setdefault('feedback',{})[owner]=feedback
     for k in affected:
         state.get('node_receipts',{}).pop(k,None)

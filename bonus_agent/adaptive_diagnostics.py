@@ -96,6 +96,17 @@ def describe_adaptive_failure(diagnostic):
         problem='需要区分原表与规则说明真的不一致，还是程序漏绑定/漏执行了原文对全部表的检查；不能凑数量或填默认值。'
         example='例如说明写6笔订单，原表实际上7笔；程序不得为了匹配说明而删掉第7笔。如果规定所有费率在0至1，则每张费率表都要执行检查，而不是只检查其中一列。'
         steps=['若原件数量、工作表或版本确实不一致，确认哪份材料正确并补正，保留真实记录。' if d.get('actual_material_conflict') else '程序按实际文件、字段、关联及真实规则重新校验源绑定；正确的已有约束共用真实执行凭证，不构造空检查。','只有全量输入和实际约束通过才能提交总额。']
+    elif code in ('role_unit_conflict','role_unit_binding','physical_rate_unit'):
+        conflict=code=='role_unit_conflict';category='data' if conflict else 'program'
+        title='制度角色份额的单位说明相互矛盾。' if conflict else '实际档位或费率表的明示单位与候选绑定不一致。' if code=='physical_rate_unit' else '角色份额的单位规则没有连接到实际费率。';cause=text
+        if d.get('cell'):facts.append('实际制度表原格：'+_show(d['cell'],250)+'。')
+        if d.get('row_header') or d.get('column_header'):facts.append('实际行标题：'+_show(d.get('row_header'))+'；列标题：'+_show(d.get('column_header'))+'。')
+        if d.get('actual_policies'):facts.append('当前有效单位原文：'+_show(d['actual_policies'],600)+'。')
+        if d.get('actual_heading'):facts.append('实际参数表头：'+_show(d['actual_heading'])+'；原值：'+_show(d.get('actual_raw'))+'。')
+        if 'required_value' in d:facts.append('按真实单位应读取 '+_show(d['required_value'])+'；当前绑定读取 '+_show(d.get('actual_value'))+'。')
+        problem='原件的明示单位不一致，需要明确哪一份正确。' if conflict else '档位门槛和被选取的费率/系数是两个不同单位，不能因为门槛是百分数就把普通倍数系数也除以100。' if code=='physical_rate_unit' else '同一个制度角色份额应按实际单位读取一次；不能另造转换参数、重复除以100或只登记一个规则编号。'
+        example='例如原值25在百分数列表示0.25，0.25在小数比例列也表示0.25，而25元金额或25倍系数仍是原值。'
+        steps=['由财务更正冲突的原件或正式单位规则，仅重验受影响的份额和人员金额。'] if conflict else ['回到实际制度费率来源，按原格、行列表头及适用的单位说明重建参数合同。','重新核对实际角色率、所有相关资金去向以及人员金额，确认没有重复换算。']
     elif code=='shared_rounding_source':
         category='program';title='同一原文规定了不同计算层的舍入位置，实际公式或中间归属还不完全一致。';cause=text
         if d.get('actual_source'):facts.append('原文：'+_show(d['actual_source'],450)+'。')

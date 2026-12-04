@@ -49,7 +49,7 @@ def execution_profile(mode=MODE):
            Path(__file__).with_name('commission_export.py'),Path(__file__).with_name('commission_report_sources.py'),Path(__file__).with_name('commission_revision.py'),Path(__file__).with_name('commission_history.py'),
            Path(__file__).parent/'parsing'/'docs.py',Path(__file__).parent.parent/'bonus_core'/'engine'/'commission.py',Path(__file__).parent.parent/'bonus_core'/'engine'/'intervals.py']
     if mode==ADAPTIVE_MODE:
-        profile_inputs.extend(Path(__file__).with_name(n+'.py') for n in ('adaptive_compiler','adaptive_sources','adaptive_rules','adaptive_scope','adaptive_authority','adaptive_source_semantics','adaptive_binding_evidence','adaptive_rounding_contract','adaptive_source_assertions','adaptive_symbols','adaptive_funding','adaptive_role_matrix','adaptive_report_layout','adaptive_export','adaptive_record_detail','adaptive_outcome','adaptive_diagnostics','adaptive_review','adaptive_review_packets','adaptive_recovery','adaptive_questions','adaptive_memory','adaptive_risk','adaptive_images','adaptive_primary','commission_artifacts','commission_segments','source_formula','case_preflight','context','recovery','case','extract_rules','failure'))
+        profile_inputs.extend(Path(__file__).with_name(n+'.py') for n in ('adaptive_compiler','adaptive_sources','adaptive_rules','adaptive_scope','adaptive_authority','adaptive_source_semantics','adaptive_binding_evidence','adaptive_rounding_contract','adaptive_source_assertions','adaptive_symbols','adaptive_funding','adaptive_role_matrix','adaptive_role_units','adaptive_report_layout','adaptive_export','adaptive_record_detail','adaptive_outcome','adaptive_diagnostics','adaptive_review','adaptive_review_packets','adaptive_recovery','adaptive_questions','adaptive_memory','adaptive_risk','adaptive_images','adaptive_primary','commission_artifacts','commission_segments','source_formula','case_preflight','context','recovery','case','extract_rules','failure'))
         profile_inputs.append(Path(__file__).with_name('llm.py'))
         profile_inputs.append(Path(__file__).parent.parent/'bonus_core'/'engine'/'adaptive.py')
         profile_inputs.append(Path(__file__).parent.parent/'bonus_core'/'data'/'period.py')
@@ -600,6 +600,12 @@ def source_binding_task(name):
 def scoped_node_feedback(state,name,owner,data,*,adaptive):
     """Use actual local failures, not every historical failure of a phase."""
     feedback=state.get('feedback',{})
+    if adaptive and name.startswith('adaptive/rules/') and isinstance(data.get('units'),dict):
+        from bonus_agent.adaptive_recovery import pending_source_rechecks
+        if rechecks:=pending_source_rechecks(state,data['units']):
+            # Recompilation can split a previous chunk into a new task ID.
+            # An exact source-unit counterexample must follow that unit.
+            return dump(next(iter(rechecks.values()))['diagnostic'])
     if feedback.get(name):return feedback[name]
     inherited=feedback.get(owner,'')
     if not inherited or not adaptive or name==owner:return inherited
@@ -763,6 +769,11 @@ def replay_retained_roster(catalog,state,candidate,period,reviewer,event,prepare
     if not candidate or candidate.get('epoch')!=source_binding_epoch(state) or candidate.get('reviewer')!=reviewer or candidate.get('basis_digest')!=state.get('basis_digest') or not rv.approval_matches(state):return None
     roster=copy.deepcopy(candidate['contract'])
     if fingerprint(roster)!=candidate['digest']:return None
+    # Historical frozen reports remain replayable, but an active service
+    # must not reuse a native allocation contract that predates the scoped
+    # unit proof. Re-enter the current roster compiler and its independent
+    # checks; keep the already verified basis/financial approval intact.
+    if roster.get('native_matrix') and roster['native_matrix'].get('unit_contract_version')!='role_units_v1':return None
     p,basis,settlement,_=replay_settlement(catalog,state['adaptive_basis_contract'],roster,period,basis=prepared[1],overrides=overrides,prepared=prepared)
     state['adaptive_roster_contract']=roster;state['specs'].update(candidate['specs']);state['receipts'].update(candidate['receipts'])
     if candidate.get('review',{}).get('status')=='PASS':
@@ -1493,6 +1504,9 @@ def run_chain(llm,paths,out,*,scenario,period=None,answers=None,resume=True,max_
                 audit_input={'period':label,'units':audit_units}
                 if proved:audit_input['program_verified_source_effects']={'version':claimed.get('version'),'units':proved}
                 if literals:audit_input['program_observed_literal_formulas']=literals
+                source_rechecks=repairs.pending_source_rechecks(state,audit_units)
+                if source_rechecks:
+                    audit_input['actual_source_rechecks']={u:r['diagnostic'] for u,r in source_rechecks.items()}
                 audit_key=fingerprint({'policy':'source-first-v2','profile':ph,'period':label,'source_input':audit_input,
                     'reviewer':checker.name,'answers':inputs_payload['answers']})
                 audit_task='adaptive/source_obligation_audit/'+audit_key[:16]
@@ -1515,6 +1529,7 @@ def run_chain(llm,paths,out,*,scenario,period=None,answers=None,resume=True,max_
                     available=[(k,v,False) for k,v in audits.items()]
                     if same_prior:available.extend((k,v,True) for k,v in prior.get('audits',{}).items())
                     for uid,unit in audit_units.items():
+                        if uid in source_rechecks:continue  # actual rejected interpretation needs fresh independent reading
                         for key,record,historical in reversed(available):
                             p=record.get('proposal');keys=record.get('unit_keys',{})
                             if record.get('reviewer')!=checker.name or not isinstance(p,dict) or record.get('digest')!=fingerprint(p) or uid not in p.get('units',{}):continue
@@ -2207,6 +2222,26 @@ def run_chain(llm,paths,out,*,scenario,period=None,answers=None,resume=True,max_
     def adaptive_repair(exc,*,observed_stage='basis'):
         """A runtime data/metric diagnostic is feedback, not a blind restart."""
         if exc.details.get('blocked_without_request'):raise exc
+        if adaptive and exc.details.get('actual_material_conflict') and exc.details.get('failure_code')=='role_unit_conflict':
+            d=exc.details;table=catalog.tables.get(d.get('table'));cell=d['cell'];claims=[]
+            if table:
+                for r,c in ((cell['row'],cell['column']),(cell['row'],1),(1,cell['column'])):
+                    raw=table.cell(r,c)
+                    if raw not in (None,''):claims.append({'table':table.id,'row':r,'column':c,'value':str(raw)})
+            policies=d.get('actual_policies',{})
+            for rid,p in policies.items():claims.append({'id':rid,'quote':p['quote'],**p.get('source',{})})
+            labels='；'.join(p['quote'] for p in policies.values())
+            location=exc.location or d.get('title','当前制度表')
+            text=f'{location} 的角色份额原值为「{cell["raw"]}」。{exc}。'
+            if d.get('row_header') or d.get('column_header'):text+=f'行标题是「{d.get("row_header","")}」，列标题是「{d.get("column_header","")}」。'
+            if labels:text+='实际制度：'+labels+'。'
+            text+='请确认哪份制度或哪个表头写错，并提供正确口径及其适用范围。'
+            if any(q.text==text and q.answer and not q.withdrawn for q in ws.questions):
+                raise ProgramError('这处单位冲突已有答复，但实际生效材料仍相矛盾；需上传已更正材料或正式修订该规则。本版不能猜测单位。',owner='roster',kind='material',location=exc.location,rules=exc.rules,details=d)
+            question('roster',{'text':text,'identified':'程序已读到同一份额的真实数值、表头及有效单位说明；明确口径之间不一致',
+                'missing':'实际应采用的单位及其适用表、行列范围；需更正冲突来源','impact':'角色金额可能相差100倍，无法在两个有效口径间擅自选择',
+                'decision_type':'material','options':['原表数值或表头写错，我会更正并上传','单位规则说明写错或已过期，我会提交正式规则修订'],
+                'example':'例如1,000元的奖金池，角色原值0.25若写成小数份额，应分250元；若原值的单位为百分数，应分2.50元。两种解释不能混用。','source':claims})
         if adaptive and exc.details.get('actual_material_conflict') and exc.details.get('failure_code')=='source_assertion_mismatch':
             d=exc.details;where=exc.location or '当前计算规则';expected=dump(d.get('expected'));actual=dump(d.get('actual'))
             text=f'{where} 写着「{d["actual_source"]}」，但实际上传的{d.get("subject","工作簿/工作表")}核对结果是 {actual}，说明中要求的是 {expected}。请确认是材料缺失/上传错误，还是规则说明需要更正？'

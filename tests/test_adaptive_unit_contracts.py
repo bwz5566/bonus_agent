@@ -1,0 +1,285 @@
+"""Unit declarations are source contracts, not financial conversion formulas.
+
+Exercise both sides of the boundary: reject the T37-4 style routing error
+and reject a percentage policy borrowed for an unrelated source.
+"""
+from copy import deepcopy
+from decimal import Decimal as D
+
+import pytest
+from hypothesis import given, settings, strategies as st
+
+from bonus_agent.adaptive_compiler import canonicalize_reviewed_rule_proposals
+from bonus_agent.adaptive_role_matrix import recognize_role_matrix
+from bonus_agent.adaptive_sources import convert_value, read_literal, read_parameters
+from bonus_agent.commission_sources import Catalog, ParameterTable
+from bonus_core.engine.adaptive import ProgramError
+
+
+def proposal(quotes, level='primary', operation='adjustment'):
+    return {'disposition':'operative','reason':'原文','clauses':[
+        {'quote':q,'meaning':q,'kind':'policy','level':level,'operation':operation} for q in quotes]}
+
+
+@settings(max_examples=24, deadline=None)
+@given(points=st.integers(0,100), target=st.sampled_from(['售后奖金分配比例','渠道岗位分成比例','协作奖金归属比例']))
+def test_unit_declaration_is_independent_of_model_phase_and_segmentation(points,target):
+    first=f'{target}表中的角色份额未标单位时，默认按百分数（%）计算'
+    second=f'填 {points} 与填 {points}% 均按 {D(points)/100} 参与分配'
+    third='数值、行列表头或本期制度明示单位时，按明示单位计算'
+    text='。'.join([first,second,third])+'。'
+    units={'U':{'file':'policy.md','where':'45','text':text}}
+    variants=[proposal([text]),proposal([first,second,third],'person','parameter'),
+              {'disposition':'context','reason':'错误地认为是说明','clauses':[]}]
+    results=[canonicalize_reviewed_rule_proposals(Catalog([]),units,{'U':v})[:2] for v in variants]
+    assert results[0]==results[1]==results[2]
+    rules=results[0][1]
+    assert len(rules)==1
+    assert rules['U:1']['phase']=='roster' and rules['U:1']['source_effect']=='role_unit_policy'
+    assert not rules['U:1'].get('formula')
+
+
+def matrix_sources(*, title='协作奖金分配比例', heading='项目类别', values=('25','75'), policy=None):
+    cat=Catalog([])
+    cat.tables['T1']=ParameterTable('T1','rules.pptx',1,1,title,[['角色',heading],['支持岗',values[0]],['实施岗',values[1]]])
+    units={'A':{'table':'T1','row':2},'B':{'table':'T1','row':3}}
+    rules={'a':{'unit':'A','quote':'支持岗实际制度比例'},'b':{'unit':'B','quote':'实施岗实际制度比例'}}
+    if policy:
+        units['P']={'file':'rules.md','where':'2','text':policy}
+        rules['p']={'unit':'P','quote':policy}
+    return cat,units,rules
+
+
+def test_default_percent_must_not_leak_to_unrelated_table_or_ordinary_numbers():
+    cat,units,rules=matrix_sources(policy='另一奖金分配比例表中的角色份额未标单位时，默认按百分数计算')
+    assert recognize_role_matrix(cat,units,rules) is None
+    for kind in ('money','number','ratio'):
+        assert convert_value(25,{'kind':kind,'unit':'raw'})==D(25)
+    cat.blocks['P']={'file':'rules.md','where':'2','text':'填 25 与填 25% 均按 0.25 参与分配'}
+    # Do not loosen the actual numeric-citation gate to permit 100/0.01.
+    for invented in (100,'0.01'):
+        with pytest.raises(ProgramError,match='不在精确引用中'):
+            read_literal(cat,{'block':'P','quote':cat.blocks['P']['text'],'value':invented})
+
+
+@settings(max_examples=30,deadline=None)
+@given(points=st.integers(0,1000))
+def test_explicit_decimal_header_and_percent_cell_override_scoped_default_once(points):
+    # A bare decimal in a declared decimal column and an explicit percent
+    # in another cell represent complementary shares. Neither may be
+    # converted a second time simply because the system has a default.
+    fraction=D(points)/1000
+    cat,units,rules=matrix_sources(heading='项目类别（小数）',values=(str(fraction),str((1-fraction)*100)+'%'),
+        policy='协作奖金分配比例表中的角色份额未标单位时，默认按百分数计算')
+    matrix=recognize_role_matrix(cat,units,rules)
+    assert matrix is not None
+    actual,_=read_parameters(cat,matrix['parameters'],owner='roster')
+    assert set(actual.values())=={fraction,1-fraction}
+    assert sum(actual.values())==1
+
+
+def test_unrelated_percent_rule_does_not_grant_a_role_table_default():
+    cat,units,rules=matrix_sources(policy='预算达成比例未标单位时默认按百分数')
+    assert recognize_role_matrix(cat,units,rules) is None
+    cat,units,rules=matrix_sources(title='预算分配比例',policy='角色比例未标单位时默认按百分数')
+    cat.tables['T1'].rows=[['产品','年度'],['产品甲','25'],['产品乙','75']]
+    assert recognize_role_matrix(cat,units,rules) is None
+
+
+def test_conflicting_physical_units_have_coordinates_instead_of_silent_guess():
+    cat,units,rules=matrix_sources(heading='项目类别（小数）',policy='角色比例未标单位时默认按百分数')
+    cat.tables['T1'].rows[1][0]='支持岗（%）'
+    with pytest.raises(ProgramError) as exc:
+        recognize_role_matrix(cat,units,rules)
+    assert exc.value.details['failure_code']=='role_unit_conflict'
+    assert exc.value.location==cat.tables['T1'].location(2,2)
+
+
+def test_root_recovery_can_reopen_actual_source_interpretation_when_parameter_has_no_rule_ids():
+    from bonus_agent.adaptive_recovery import root_diagnostic_packet,validate_root_selection,invalidate_for_repair
+    from bonus_agent.recovery import fingerprint
+    source='制度角色份额未标单位时默认按百分数'
+    u={'file':'rules.md','where':'8','text':source}
+    p=proposal([source]);other=proposal(['其他业务金额按万元记录'])
+    task='adaptive/rules/actual_chunk';contract={'units':{'U':p,'V':other}}
+    state={'specs':{task:contract},'receipts':{task:{'status':'PASS','output':fingerprint(contract)}},
+           'task_owners':{task:'scope_mapping'},'adaptive_rule_unit_proofs':{'U':{'task':task,'proposal':p},'V':{'task':task,'proposal':other}},
+           'adaptive_rule_sources':{'U':u},'adaptive_rule_obligation_index':{'U:1':{'unit':'U','phase':'coefficient_policy','quote':source}}}
+    diagnostic={'owner':'coefficient_policy','kind':'contract','metric':'a_parameter','rules':[],
+        'details':{'failure_code':'parameter_source','source_unit':'U','ownership_candidates':['U:1'],
+                   'local_attempts_exhausted':True,'task':'adaptive/coefficient_policy/group/unit'}}
+    packet=root_diagnostic_packet(state,diagnostic)
+    assert packet is not None and set(packet['actual_producers'])=={task}
+    assert set(packet['actual_producers'][task]['contract']['units'])=={'U'}
+    path=['units','U','clauses',0,'operation']
+    answer={'status':'ROOT','task':task,'path':path,'actual':'adjustment','reason':'单位解释被错归为系数'}
+    selected=validate_root_selection(packet,answer)
+    assert selected and selected['tasks']==[task] and selected['owner']=='scope_mapping'
+    assert validate_root_selection(packet,{**answer,'path':['units','V','clauses',0,'operation']}) is None
+    diagnostic['details']['repair_tasks']=[task]
+    diagnostic['details']['root_evidence']=selected
+    invalidate_for_repair(state,{'reference_mapping':['scope_mapping'],'coefficient_policy':['reference_mapping']},selected['owner'],selected['tasks'],diagnostic)
+    assert task not in state['receipts'] and 'U' not in state['adaptive_rule_unit_proofs']
+    assert state['adaptive_rule_unit_proofs']['V']['proposal']==other
+    assert contract==state['specs'][task]  # audit evidence remains
+    # The actual selected unit can form a different chunk on the next build.
+    # Its real rejected-source feedback must follow it, not its old task ID.
+    from bonus_agent.commission_chain import scoped_node_feedback
+    assert 'a_parameter' in scoped_node_feedback(state,'adaptive/rules/new_chunk','scope_mapping',{'units':{'U':u}},adaptive=True)
+    assert scoped_node_feedback(state,'adaptive/rules/unrelated','scope_mapping',{'units':{'V':{'file':'rules.md','where':'9','text':'其他业务金额按万元记录'}}},adaptive=True)==''
+
+
+def test_role_unit_rule_is_a_real_consumer_obligation_not_just_a_citation():
+    from bonus_agent.adaptive_role_units import verify_role_unit_consumers
+    cat,units,rules=matrix_sources(policy='协作奖金分配比例表中的角色份额未标单位时，默认按百分数计算')
+    rules={k:{**v,'phase':'roster'} for k,v in rules.items()}
+    source={'table':'T1','row':2,'column':2}
+    p={'source':source,'kind':'ratio','unit':'percent','rules':['p','a']}
+    roster={'roles':{'r':{'rate':{'param':'actual_rate'},'rules':['p','a']}},'parameters':{'actual_rate':p}}
+    proof=verify_role_unit_consumers(cat,rules,roster)
+    assert proof['actual_rate']['normalized_value']=='0.25'
+    bad=deepcopy(roster);bad['parameters']['actual_rate']['unit']='raw'
+    with pytest.raises(ProgramError) as exc:verify_role_unit_consumers(cat,rules,bad)
+    assert exc.value.details['required_value']=='0.25' and exc.value.details['actual_value']=='25'
+    bad=deepcopy(roster);bad['roles']['r']['rate']={'op':'if','args':[True,{'param':'actual_rate'},
+        {'op':'div','args':[{'param':'actual_rate'},100]}]}
+    with pytest.raises(ProgramError,match='凭空乘除'):verify_role_unit_consumers(cat,rules,bad)
+    bad=deepcopy(roster);bad['roles']['r']['rate']=1
+    with pytest.raises(ProgramError,match='尚未连接'):verify_role_unit_consumers(cat,rules,bad)
+
+
+def test_current_explicit_table_unit_beats_general_default_without_guessing_ratio_from_magnitude():
+    cat,units,rules=matrix_sources(values=('0.25','0.75'),policy='角色比例未标单位时默认按百分数')
+    assert recognize_role_matrix(cat,units,rules) is None  # not silently assumed decimal
+    units['E']={'file':'current.md','where':'4','text':'协作奖金分配比例表中的角色份额单位为小数'}
+    rules['e']={'unit':'E','quote':units['E']['text']}
+    matrix=recognize_role_matrix(cat,units,rules);assert matrix
+    vals,_=read_parameters(cat,matrix['parameters'],owner='roster')
+    assert set(vals.values())=={D('.25'),D('.75')}
+    # Two genuinely contradictory explicit sources must produce a real
+    # question, not be decided because one interpretation sums to 100%.
+    units['E2']={'file':'another.md','where':'5','text':'协作奖金分配比例表中的角色份额单位为百分数'}
+    rules['e2']={'unit':'E2','quote':units['E2']['text']}
+    with pytest.raises(ProgramError) as exc:recognize_role_matrix(cat,units,rules)
+    assert exc.value.details['actual_material_conflict'] and set(exc.value.rules)=={'p','e','e2'}
+
+
+def test_example_is_not_a_business_parameter_and_contradictory_example_is_not_silently_fixed():
+    from bonus_agent.adaptive_role_units import role_unit_policy
+    from bonus_agent.adaptive_questions import verified_question_evidence
+    text='角色比例未标单位时默认按百分数。填25与填25%均按0.025参与分配。'
+    cat,units,rules=matrix_sources(policy=text)
+    assert role_unit_policy(text)['example']['consistent'] is False
+    with pytest.raises(ProgramError,match='相矛盾'):recognize_role_matrix(cat,units,rules)
+    claim={'table':'T1','row':2,'column':2,'value':'25'}
+    assert verified_question_evidence(cat,[claim])[0]['file']==cat.tables['T1'].location(2,2)
+    assert verified_question_evidence(cat,[{**claim,'value':'0.25'},{**claim,'row':999}])==[]
+
+
+def test_unit_semantics_do_not_consume_non_role_numbers_or_additional_source_obligations():
+    from bonus_agent.adaptive_compiler import source_semantic_recognizers
+    from bonus_agent.adaptive_source_semantics import source_unit_effects
+    from bonus_agent.adaptive_role_units import role_unit_policy
+    for text in ('销售金额未标单位时默认按万元计算','预算达成比例未标单位时默认按百分数',
+                 '角色奖金金额未标单位时默认按百分数','例如角色比例未标单位时默认按百分数',
+                 '角色比例未标单位时默认按百分数，但退货项目另按50%扣减'):
+        assert role_unit_policy(text) is None
+    q='角色比例未标单位时默认按百分数';other='若已退货，项目金额应扣除退货金额'
+    u={'file':'policy.md','where':'2','text':q+'。'+other+'。'}
+    w={};_,rules,_=canonicalize_reviewed_rule_proposals(Catalog([]),{'U':u},{'U':proposal([u['text']])},semantic_witness=w)
+    assert [v['effect'] for v in w['units']['U']['effects']]==['role_unit_policy']
+    assert any(other in r['quote'] for r in rules.values())
+    # A percent in a category label describes the category, not the rate unit.
+    cat,units,rr=matrix_sources(heading='预算达成率<50%')
+    assert recognize_role_matrix(cat,units,rr) is None
+
+
+@pytest.mark.parametrize('header,values',[
+    ('调节系数（%）',('80','120')),('调节系数',('0.8','1.2')),
+])
+def test_native_interval_axis_and_rate_units_are_independent_physical_contracts(header,values):
+    from bonus_agent.adaptive_compiler import AdaptiveCompiler
+    from bonus_agent.adaptive_sources import read_schedules
+    cat=Catalog([]);cat.tables['T1']=ParameterTable('T1','rule.pptx',1,1,'服务质量按档取系数',
+        [['达成率（%）',header],['50以下',values[0]],['50以上',values[1]]])
+    units={'U':{'table':'T1','text':'50以下 | '+values[0]}}
+    rules={'r':{'unit':'U','quote':units['U']['text'],'meaning':'实际调节系数','kind':'table','phase':'coefficient_policy'}}
+    def request(task,data,prompt,validate,**kw):
+        sid,=data['required_schedule_ids'];candidate={'schedules':{sid:{'bound_unit':'raw','rate_unit':'raw',
+            'method':'whole','negative':'error','below':'first','includes':[True,True],'rules':[]}}}
+        validate(candidate);return candidate
+    fragment,_=AdaptiveCompiler(cat,'2027-01',request,lambda *a:None,{})._compile_native_schedules('coefficient_policy',rules,units)
+    actual,_=read_schedules(cat,fragment['schedules']);schedule,=actual.values()
+    assert schedule.steps==((D(0),D('.8'),True),(D('.5'),D('1.2'),True))
+    bad=deepcopy(fragment['schedules']);next(iter(bad.values()))['bound_unit']='raw'
+    with pytest.raises(ProgramError,match='明示单位'):read_schedules(cat,bad)
+    if '%' in header:
+        bad=deepcopy(fragment['schedules']);next(iter(bad.values()))['rate_unit']='raw'
+        with pytest.raises(ProgramError,match='明示单位'):read_schedules(cat,bad)
+
+
+def test_downstream_source_counterexample_reaudits_the_rejected_unit_in_formal_runner(tmp_path,monkeypatch):
+    """Fault injection of an actual omitted source span after total approval.
+
+    Both simulated models initially omit the same real sentence. A later
+    source counterexample must reopen the extraction and its independent
+    source audit, not recycle the old agreement. No paid model or business
+    answer is involved; the actual production scheduler handles the repair.
+    """
+    import json
+    from types import SimpleNamespace
+    from bonus_agent import case as cs,commission_revision as rv
+    from bonus_agent.agent import run_agent
+    from bonus_agent.llm import FakeLLM
+    from bonus_agent.commission_chain import ADAPTIVE_MODE,SCHEME
+    from bonus_agent.adaptive_compiler import AdaptiveCompiler
+    from test_adaptive_commission_workflow import Contracts,_write_sources
+    omitted='人员名单按合同和角色、员工编号精确匹配。'
+    class SourceOmission(Contracts):
+        def __init__(self):
+            super().__init__();self.bad_gross=False;self.source_corrected=False;self.reaudits=0;self.root_requests=0
+        def handle_units(self,data):
+            result=super().handle_units(data)
+            for uid,unit in data['units'].items():
+                if not unit['text'].startswith('合作伙伴角色'):continue
+                if uid in data.get('actual_source_rechecks',{}):self.source_corrected=True;self.reaudits+=1
+                if not self.source_corrected:
+                    clause=result['units'][uid]['clauses'][0];quote=unit['text'].split('。',1)[0]+'。';clause['quote']=quote
+                    self.rules['roles']=(uid+':1',uid,quote)
+            return result
+        def reviewer(self,msg):
+            payload=json.loads(msg[-1]['content']);node=payload['current_node']
+            if node.startswith('adaptive/repair_root/'):
+                self.root_requests+=1;p=payload['input'];uid=self.rules['roles'][1]
+                task=next(t for t,v in p['actual_producers'].items() if uid in v.get('source_units',[]))
+                quote=p['actual_producers'][task]['contract']['units'][uid]['clauses'][0]['quote']
+                return json.dumps({'status':'ROOT','task':task,'path':['units',uid,'clauses',0,'quote'],'actual':quote,
+                    'reason':'实际原文的人员身份关联句被遗漏，应重新独立读取本原文单元'},ensure_ascii=False)
+            return super().reviewer(msg)
+    original=AdaptiveCompiler.build_roster
+    def observe(self,basis,obligations,datasets,fragment,**kwargs):
+        for uid,u in self.state['adaptive_rule_sources'].items():
+            if omitted not in u['text']:continue
+            candidates=[r for r in obligations.values() if r['unit']==uid]
+            if not any(omitted.rstrip('。') in r['quote'] for r in candidates):
+                raise ProgramError('实际原件中的人员身份关联义务没有进入当前执行合同',owner='roster',kind='contract',rules=[r['id'] for r in candidates],
+                    details={'source_unit':uid,'actual_source':u['text'],'missing_actual_quote':omitted,'local_attempts_exhausted':True,'task':'roster'})
+        return original(self,basis,obligations,datasets,fragment,**kwargs)
+    monkeypatch.setattr(AdaptiveCompiler,'build_roster',observe)
+    paths=_write_sources(tmp_path/'materials');out=tmp_path/'case';m=SourceOmission()
+    llm=FakeLLM(m.primary,name='fixture-flash');llm.checker_llm=FakeLLM(m.reviewer,name='fixture-pro')
+    scenario=SimpleNamespace(execution=ADAPTIVE_MODE,files=[],rule_store=None)
+    run=lambda:run_agent(llm,paths,out,scenario=scenario,period='2027-01',max_steps=250)
+    first=run();assert first.status=='AWAITING_TOTAL_CONFIRMATION',first.error
+    before=rv.state_of(cs.load_case(out));uid=m.rules['roles'][1]
+    assert omitted not in before['adaptive_rule_unit_proofs'][uid]['proposal']['clauses'][0]['quote']
+    cs.confirm_totals(out,SCHEME,rv.receipt_token(before),'测试财务（虚构用例）')
+    second=run();assert second.status=='AWAITING_TOTAL_CONFIRMATION',second.error
+    after=rv.state_of(cs.load_case(out));assert m.root_requests==1 and m.source_corrected and m.reaudits>=2
+    assert after['adaptive_source_rechecks'][uid]['status']=='RECHECKED'
+    assert omitted.rstrip('。') in after['adaptive_rule_unit_proofs'][uid]['proposal']['clauses'][0]['quote']
+    assert D(after['basis_view']['pool'])==D(before['basis_view']['pool'])
+    assert not after.get('approval') and not (out/'result.xlsx').exists()
+    cs.confirm_totals(out,SCHEME,rv.receipt_token(after),'测试财务（修订版）')
+    final=run();assert final.status=='OK',final.error
+    assert m.root_requests==1

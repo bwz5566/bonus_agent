@@ -370,7 +370,7 @@ def read_schedules(catalog,specs,*,owner='project_policy'):
             contract(s,required=('bound_unit','rate_unit','method','negative','below','includes','rules'),optional=('bands','layout','interpretation'),label=f'阶梯 {name}',owner=owner)
             if s['bound_unit'] not in UNITS or s['rate_unit'] not in UNITS or s['method'] not in ('whole','progressive') or s['negative'] not in ('signed','zero','error') or s['below'] not in ('first','zero','error'):
                 raise ProgramError(f'{name} 阶梯计算、单位、负值或最低档口径未明确',owner=owner)
-            raw_bands=s.get('bands')
+            raw_bands=s.get('bands');declared_bound=None;declared_rate=None;bound_heading=None;rate_heading=None
             if 'layout' in s:
                 if raw_bands is not None:raise ProgramError(f'{name} 阶梯不能同时声明bands和layout',owner=owner)
                 layout=s['layout'];orientation=layout.get('orientation') if isinstance(layout,dict) else None
@@ -384,12 +384,32 @@ def read_schedules(catalog,specs,*,owner='project_policy'):
                 if len(source)!=1:raise ProgramError(f'{name} layout 必须指向一个实际表',owner=owner)
                 if orientation=='rows':raw_bands=[{'label':{**source,'row':r,'column':layout['band_column']},'rate':{**source,'row':r,'column':layout['rate_column']}} for r in layout['rows']]
                 else:raw_bands=[{'label':{**source,'row':layout['band_row'],'column':c},'rate':{**source,'row':layout['rate_row'],'column':c}} for c in layout['columns']]
+                # Independent revalidation of native physical headers. Do
+                # not borrow the percentage axis for a plain multiplier or
+                # overwrite explicitly suffixed cell values. A workbook
+                # layout without a known native header is not guessed here.
+                if 'table' in source:
+                    from bonus_agent.adaptive_role_units import heading_unit
+                    table=catalog.table(source['table'])
+                    if orientation=='rows' and all(type(r) is int and r>1 for r in layout['rows']):
+                        bound_heading=table.cell(1,layout['band_column']);rate_heading=table.cell(1,layout['rate_column'])
+                    elif orientation=='columns' and all(type(c) is int and c>1 for c in layout['columns']):
+                        bound_heading=table.cell(layout['band_row'],1);rate_heading=table.cell(layout['rate_row'],1)
+                    declared_bound=heading_unit(bound_heading) if bound_heading is not None else None
+                    declared_rate=heading_unit(rate_heading) if rate_heading is not None else None
             if not isinstance(raw_bands,list) or not raw_bands:raise ProgramError(f'{name} 没有实际参数格',owner=owner)
             bands=[];refs=[];intervals=[]
             for band in raw_bands:
                 contract(band,required=('label','rate'),label=f'{name} 档位格',owner=owner)
                 label,loc1=read_literal(catalog,band['label']);raw,loc2=read_literal(catalog,band['rate'])
                 rate=convert_value(raw,{'kind':'number','unit':s['rate_unit'],'nullable':False},location=loc2)
+                if declared_rate:
+                    actual=convert_value(raw,{'kind':'number','unit':declared_rate,'nullable':False},location=loc2)
+                    if actual!=rate:raise ProgramError(f'{loc2} 的值列/行标题「{rate_heading}」明示单位与候选费率不一致',owner=owner,kind='binding',location=loc2,rules=s['rules'],
+                        details={'failure_code':'physical_rate_unit','actual_raw':string(raw),'actual_heading':str(rate_heading),'required_unit':declared_rate,'actual_unit':s['rate_unit'],'required_value':str(actual),'actual_value':str(rate)})
+                if declared_bound and declared_bound!=s['bound_unit'] and not re.search(r'%|万|亿|元',normalized(label)):
+                    raise ProgramError(f'{loc1} 的档位标题「{bound_heading}」明示单位与候选边界单位不一致',owner=owner,kind='binding',location=loc1,rules=s['rules'],
+                        details={'failure_code':'physical_rate_unit','actual_raw':string(label),'actual_heading':str(bound_heading),'required_unit':declared_bound,'actual_unit':s['bound_unit']})
                 mode=s.get('interpretation','intervals')
                 if mode=='intervals':
                     unit={'raw':'元','wan':'万','yi':'亿','percent':'%'}[s['bound_unit']]

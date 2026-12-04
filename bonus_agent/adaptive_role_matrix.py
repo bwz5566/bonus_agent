@@ -43,22 +43,31 @@ def numeric_rate_line(raw):
     return {"token": token + percent, "value": value, "explicit_percent": bool(percent), "branch": branch.strip()}
 
 
-def _cell_parts(raw, default_percent):
+def _cell_parts(raw, default_percent=False, *, table=None, row=None, column=None, policies=None):
     lines = [(i, line) for i, line in enumerate(str(raw).splitlines(), 1) if line.strip()]
     if not lines:
         return None
     result = {}
     for i, line in lines:
         part = numeric_rate_line(line)
-        if part is None or not (part["explicit_percent"] or default_percent):
-            return None
+        if part is None:return None
         branch = part["branch"]
         if (len(lines)>1 and not branch) or branch in result:
             return None
-        value = part["value"]/100
+        if table is None:  # historical frozen role contracts
+            if not (part["explicit_percent"] or default_percent):return None
+            unit,proof='percent','legacy'
+        else:
+            from bonus_agent.adaptive_role_units import resolve_role_unit,is_nonrole_value_suffix
+            # A money/count/multiplier suffix must not masquerade as a
+            # conditional role label (e.g. '25万元' is not a 25% share).
+            if is_nonrole_value_suffix(branch):return None
+            unit,proof=resolve_role_unit(table,row,column,part,policies or {})
+            if unit is None:return None
+        value = part["value"]/100 if unit=='percent' else part['value']
         if value > 1:
             return None
-        result[branch] = {"line": i if branch else None, "rate": str(value)}
+        result[branch] = {"line": i if branch else None, "rate": str(value),'unit':unit,'unit_source':proof,'raw':part['token']}
     # A single labeled line is a conditional cell, not an unconditional rate.
     return result
 
@@ -70,7 +79,7 @@ def _default_percentage(rule):
                 and re.search(r"未标|未注明|无单位|裸数|默认", quote))
 
 
-def recognize_role_matrix(catalog, units, rules):
+def recognize_role_matrix(catalog, units, rules, *, legacy=False):
     """Return a strictly proven, complete native role matrix or no recognition."""
     table_rules = defaultdict(lambda: defaultdict(list))
     for rid, rule in rules.items():
@@ -79,13 +88,19 @@ def recognize_role_matrix(catalog, units, rules):
             table_rules[unit["table"]][unit["row"]].append(rid)
     if not table_rules:
         return None
-    default_rules = sorted(rid for rid, rule in rules.items() if _default_percentage(rule))
-    rows, vectors, parameters, matrix_rules = {}, {}, {}, set(default_rules)
+    from bonus_agent.adaptive_role_units import table_policies,role_table_context,heading_label
+    legacy_defaults = sorted(rid for rid, rule in rules.items() if _default_percentage(rule)) if legacy else []
+    rows, vectors, parameters, matrix_rules = {}, {}, {}, set(legacy_defaults)
+    unit_evidence={}
     expected = None
     for tid, by_row in sorted(table_rules.items()):
         table = catalog.tables.get(tid)
         if table is None or len(table.rows)<3:
             return None
+        policies={} if legacy else table_policies(table,rules)
+        if not legacy and not (policies or role_table_context(table)):return None
+        default_rules=legacy_defaults if legacy else sorted(policies)
+        matrix_rules.update(default_rules)
         header = list(table.rows[0])
         if len(header)<2 or not all(_text(x) for x in header[1:]) or len(set(_label(x) for x in header[1:]))!=len(header)-1:
             return None
@@ -93,7 +108,8 @@ def recognize_role_matrix(catalog, units, rules):
         # quietly turn a non-role table into a distribution matrix.
         if set(by_row) != set(range(2, len(table.rows)+1)):
             return None
-        labels = [_label(row[0]) for row in table.rows[1:] if len(row)==len(header)]
+        role_label=lambda v:_text(v) if legacy else heading_label(v)
+        labels = [_label(role_label(row[0])) for row in table.rows[1:] if len(row)==len(header)]
         if len(labels)!=len(table.rows)-1 or not labels or not all(labels) or len(set(labels))!=len(labels):
             return None
         if expected is None:
@@ -103,12 +119,13 @@ def recognize_role_matrix(catalog, units, rules):
         row_ids = []
         for r, raw_label in enumerate(labels, 2):
             rid = "role_"+fingerprint(raw_label)[:12]
-            role = rows.setdefault(rid, {"source_label": _text(table.rows[r-1][0]), "rules": [], "sources": []})
+            role = rows.setdefault(rid, {"source_label": role_label(table.rows[r-1][0]), "rules": [], "sources": []})
             role["rules"] = sorted(set(role["rules"])|set(by_row[r])|set(default_rules))
             role["sources"].append({"table":tid,"row":r,"label":_text(table.rows[r-1][0])})
             matrix_rules.update(by_row[r]);row_ids.append(rid)
         for c, heading in enumerate(header[1:], 2):
-            parsed = [_cell_parts(table.rows[r-1][c-1], bool(default_rules) or "%" in _text(heading)) for r in range(2,len(table.rows)+1)]
+            parsed = [_cell_parts(table.rows[r-1][c-1], bool(default_rules) or "%" in _text(heading)) if legacy else
+                      _cell_parts(table.rows[r-1][c-1],table=table,row=r,column=c,policies=policies) for r in range(2,len(table.rows)+1)]
             if any(p is None for p in parsed):
                 return None
             conditional = [set(p) for p in parsed if set(p)!={""}]
@@ -125,13 +142,17 @@ def recognize_role_matrix(catalog, units, rules):
                     if part["line"] is not None:
                         source["line"]=part["line"]
                     parameter_id="source_role_rate:"+fingerprint(source)[:16]
-                    parameters[parameter_id]={"source":source,"kind":"ratio","unit":"percent","rules":sorted(set(by_row[r])|set(default_rules))}
+                    parameters[parameter_id]={"source":source,"kind":"ratio","unit":part['unit'],"rules":sorted(set(by_row[r])|set(default_rules))}
+                    if not legacy:
+                        unit_evidence[parameter_id]={'source':table.location(r,c),'raw':part['raw'],'unit':part['unit'],
+                            'unit_source':part['unit_source'],'row_header':str(table.rows[r-1][0]),'column_header':str(heading),
+                            'policy_rules':default_rules,'normalized_value':part['rate']}
                     rates[role_id]=parameter_id;values[role_id]=part["rate"]
                 if sum((Decimal(v) for v in values.values()),Decimal(0))!=1:
                     return None
                 vid="vector_"+fingerprint([tid,c,branch])[:16]
-                vectors[vid]={"table":tid,"title":table.title,"column":c,"category":_text(heading),"branch":branch,"rates":rates,"values":values}
-    return {"rows":rows,"vectors":vectors,"parameters":parameters,"rule_ids":sorted(matrix_rules)}
+                vectors[vid]={"table":tid,"title":table.title,"column":c,"category":_text(heading) if legacy else heading_label(heading),"branch":branch,"rates":rates,"values":values}
+    return {"rows":rows,"vectors":vectors,"parameters":parameters,"rule_ids":sorted(matrix_rules),**({} if legacy else {'unit_evidence':unit_evidence})}
 
 
 def category_domains(basis, limit=24):
