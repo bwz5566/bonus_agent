@@ -777,6 +777,10 @@ def validate_current(out, case, *, final=False):
         else:current=effective_rules(ledger,state.get('rule_store'),state['period']);saved=state.get('active_rules',[])
         if current!=saved:raise cs.ConfirmError('本期适用规则版本已变化，请重新运行对应节点。')
     paths = [Path(x['path']) for x in case['rounds'][-1].get('source_inputs', [])]
+    if (Path(out).parent/'material_view_records').is_dir():
+        from bonus_agent.material_roles import validate_role_inputs
+        try:validate_role_inputs(Path(out).parent,paths)
+        except ValueError as exc:raise cs.ConfirmError(str(exc)) from exc
     if paths and (any(not p.is_file() for p in paths) or cs.fingerprint(paths) != state.get('files')):
         raise cs.ConfirmError('原始材料已变化，请重新核算后确认。')
     qp=Path(out)/'questions.yaml'
@@ -976,7 +980,7 @@ def _material_review_sources(catalog, request):
             for sheet in (matching or sheets)[:4]:
                 for i in sheet.header_candidates(1)[:1]:
                     for r in range(i,min(len(sheet.rows),i+1)+1):
-                        raw = ' | '.join(f'{get_column_letter(c)}={str(sheet.literal(r,c,display=True))[:180]}' for c,v in enumerate(sheet.rows[r-1],1) if v is not None)
+                        raw = ' | '.join(f'{get_column_letter(c)}={str(sheet.preview_cell(r,c))[:180]}' for c,v in enumerate(sheet.rows[r-1],1) if v is not None)
                         if raw:facts.append(f'{sheet.name}!{r}: {raw}')
             for block in list(original.values())[:2]:facts.append(f'{block["where"]}: {block["text"][:800]}')
         sid = register(name,'实际材料修订核验','\n'.join(facts))

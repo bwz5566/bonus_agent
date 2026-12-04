@@ -20,18 +20,20 @@ def _norm(value):
 
 
 _SUBJECT=r'(?:制度)?(?:角色|岗位|崗位)(?:分成比例|分配比例|份额|份額|比例|权重|權重)'
-_UNIT=r'百分数(?:\(%\))?|百分數(?:\(%\))?|百分比(?:\(%\))?|%|小数(?:比例|比率)?|小數(?:比例|比率)?|比例原值'
+_UNIT=r'百分数(?:\(%\))?|百分數(?:\(%\))?|百分比(?:\(%\))?|%|千分数(?:\(‰\))?|千分數(?:\(‰\))?|千分比(?:\(‰\))?|‰|小数(?:比例|比率)?|小數(?:比例|比率)?|比例原值'
 _TARGET=r'(?:(?P<table>[^。；;\n,，:：|]{1,100}?)表(?:中)?(?:的)?)?'
 _DEFAULT=re.compile(_TARGET+_SUBJECT+r'(?:在)?(?:未标(?:明|注)?单位|未注明单位|未標(?:明|注)?單位|未註明單位|无单位|無單位|没有注明单位|没有标明单位|裸数)(?:时|時|的)?[,，]?(?:一律)?(?:默认|默認)?(?:按|以)(?P<unit>'+_UNIT+r')(?:计算|計算|处理|處理|解释|換算|换算|读取|讀取|录入|錄入|表示|参与分配|參與分配|计|計)?')
 _EXPLICIT=re.compile(_TARGET+_SUBJECT+r'(?:的)?(?:单位(?:为|是|:)|單位(?:為|是|:))(?P<unit>'+_UNIT+r')|'+
     _TARGET.replace('?P<table>','?P<table2>')+_SUBJECT+r'以(?P<unit2>'+_UNIT+r')(?:表示|录入|錄入)')
 _NUM=r'[+-]?(?:\d+(?:\.\d+)?|\.\d+)'
-_EXAMPLE=re.compile(r'(?:例如[:,：]?|如[:,：]?)?(?:填(?:写|寫)?)?(?P<bare>'+_NUM+r')\s*(?:与|與|和|或)(?:填(?:写|寫)?)?(?P<explicit>'+_NUM+r')%[,，]?(?:均|都|皆)(?:按|为|為|算作|折算为|折算為)(?P<ratio>'+_NUM+r')(?:参与分配|參與分配|计算|計算|处理|處理)?')
+_EXAMPLE=re.compile(r'(?:例如[:,：]?|如[:,：]?)?(?:填(?:写|寫)?)?(?P<bare>'+_NUM+r')\s*(?:与|與|和|或)(?:填(?:写|寫)?)?(?P<explicit>'+_NUM+r')(?P<mark>[%‰])[,，]?(?:均|都|皆)(?:按|为|為|算作|折算为|折算為)(?P<ratio>'+_NUM+r')(?:参与分配|參與分配|计算|計算|处理|處理)?')
 _PRECEDENCE=re.compile(r'(?:数值|數值)(?:、|,)(?:行列表头|行列表頭|行列标题|行列標題|行或列表头|行、列表头)(?:或|及|和)(?:本期|本批|当前|當前)?制度(?:明示|明确|明確)(?:的)?单位(?:时|時)[,，]?(?:按|以)(?:明示|明确|明確)(?:的)?单位(?:计算|計算|为准|為準|处理|處理)')
 
 
 def _unit(text):
-    return 'raw' if text.startswith(('小数','小數','比例原值')) else 'percent'
+    if text.startswith(('小数','小數','比例原值')):return 'raw'
+    if text.startswith(('千分','‰')):return 'permille'
+    return 'percent'
 
 
 def _declaration(text):
@@ -60,10 +62,11 @@ def role_unit_policy_spans(raw):
             text=_norm(parts[i].group()).strip('。；;')
             if 'example' not in policy and (m:=_EXAMPLE.fullmatch(text)):
                 bare,percent,ratio=(Decimal(m[x]) for x in ('bare','explicit','ratio'))
-                adopted=bare/100 if policy['unit']=='percent' else bare
-                policy['example']={'bare':m['bare'],'explicit_percent':m['explicit']+'%',
-                    'declared_ratio':m['ratio'],'converted_bare':str(adopted),'converted_explicit':str(percent/100),
-                    'consistent':adopted==percent/100==ratio}
+                adopted=bare/100 if policy['unit']=='percent' else bare/1000 if policy['unit']=='permille' else bare
+                explicit=percent/(100 if m['mark']=='%' else 1000)
+                policy['example']={'bare':m['bare'],('explicit_percent' if m['mark']=='%' else 'explicit_permille'):m['explicit']+m['mark'],
+                    'declared_ratio':m['ratio'],'converted_bare':str(adopted),'converted_explicit':str(explicit),
+                    'consistent':adopted==explicit==ratio}
             elif not policy.get('explicit_precedence') and _PRECEDENCE.fullmatch(text):policy['explicit_precedence']=True
             else:break
             end=parts[i].end();i+=1
@@ -137,7 +140,7 @@ def heading_unit(value):
     m=re.search(r'\(('+_UNIT+r')\)$',q) or re.search(r'(?:单位|單位)[:：]('+_UNIT+r')$',q)
     if m:return _unit(m[1])
     if re.fullmatch(_UNIT,q):return _unit(q)
-    if re.search(r'(?:比例|份额|份額|费率|費率|权重|權重|系数|係数|系數|达成率|達成率|提成率)%$',q):return 'percent'
+    if m:=re.search(r'(?:比例|份额|份額|费率|費率|权重|權重|系数|係数|系數|达成率|達成率|提成率)([%‰])$',q):return _unit(m[1])
     return None
 
 
@@ -147,7 +150,7 @@ def heading_label(value):
     if not heading_unit(q):return q
     q=re.sub(r'\s*\(('+_UNIT+r')\)$','',q)
     q=re.sub(r'\s*(?:单位|單位)[:：]\s*('+_UNIT+r')$','',q)
-    if q.endswith('%') and not re.fullmatch(_UNIT,q):q=q[:-1]
+    if q.endswith(('%','‰')) and not re.fullmatch(_UNIT,q):q=q[:-1]
     return q.strip()
 
 
@@ -168,6 +171,7 @@ def resolve_role_unit(table,row,column,part,policies):
         if p.get('example',{}).get('consistent') is False:
             _conflict(table,row,column,'角色份额单位约定与同一原文换算示例相矛盾，需确认采用哪一口径',policies)
     if part['explicit_percent']:return 'percent','cell'
+    if part.get('explicit_permille'):return 'permille','cell'
     row_unit=heading_unit(table.rows[row-1][0]);column_unit=heading_unit(table.rows[0][column-1])
     if row_unit and column_unit and row_unit!=column_unit:
         _conflict(table,row,column,'同一角色份额的行、列表头明示了不同单位，裸数不能据金额猜测',policies,
@@ -253,7 +257,7 @@ def verify_role_unit_consumers(catalog,rules,roster,matrix=None):
             if not part or is_nonrole_value_suffix(part['branch']):continue
             unit,authority=resolve_role_unit(t,r,c,part,policies)
             if unit is None:continue
-            expected=part['value']/100 if unit=='percent' else part['value']
+            expected=part['value']/100 if unit=='percent' else part['value']/1000 if unit=='permille' else part['value']
             raw_value,where=read_literal(catalog,src)
             actual=convert_value(raw_value,{'kind':p.get('kind'),'unit':p.get('unit'),'nullable':False},location=where)
             if p.get('kind')!='ratio' or actual!=expected:

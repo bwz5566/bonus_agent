@@ -395,16 +395,34 @@ def _checked_event(program,basis,entry,obj,dc,fc):
 def _physical_exclusions(catalog,program,dataset):
     from openpyxl.utils import column_index_from_string,get_column_letter
     diag=program.inputs.diagnostics.get(dataset,{});result=[]
+    fields=program.inputs.datasets[dataset].fields
     for item in diag.get('excluded',[]):
         where=item['where'];prefix,sep,n=where.rpartition('!')
-        matches=[s for s in diag.get('sources',[]) if prefix==f'{s["file"]}/{s["name"]}']
-        if not sep or not n.isdigit() or not matches or catalog is None:
+        sources=diag.get('sources',[]);view=item.get('source_view');projection=item.get('projection_column')
+        matches=[s for s in sources if prefix==f'{s["file"]}/{s["name"]}']
+        if type(view) is int:
+            matches=[sources[view]] if 0<=view<len(sources) and sources[view] in matches else []
+        nr=item.get('physical_row') if type(view) is int else int(n) if n.isdigit() else None
+        if not sep or not isinstance(nr,int) or (projection+str(nr) if projection else str(nr))!=n or not matches or catalog is None:
             raise _failure('实际绑定时排除的物理行缺少可核对原始坐标，不能遗漏或编造明细','record_detail_grain',dataset=dataset,source=where)
-        nr=int(n);local=[s for s in matches if s['range'][0]<=nr<=s['range'][1]] or matches
+        local=[s for s in matches if s['range'][0]<=nr<=s['range'][1]] or matches
         if any(s['columns']!=local[0]['columns'] for s in local):raise _failure('排除物理行对应多个不同字段绑定，需准确定位来源',dataset=dataset,source=where)
         src=local[0];sheet=catalog.sheets[src['sheet']];raw={};cells={}
-        for field,col in src['columns'].items():
-            ci=column_index_from_string(col);raw[field]=sheet.literal(nr,ci,display=True);cells[field]=f'{prefix}!{get_column_letter(ci)}{nr}'
+        def take(field,col):
+            ci=column_index_from_string(col)
+            merge='group' if fields[field]['kind'] in ('id','text','date','month') else None
+            ar,ac=sheet.merge_anchor(nr,ci,group_only=True) if merge else (nr,ci)
+            # Excluded records are displayed as original evidence only.
+            # Do not turn an unused formula/error into a required amount.
+            raw[field]=sheet.preview_cell(nr,ci,display=True,merge=merge) if ci<=len(sheet.rows[nr-1]) else None
+            cells[field]=f'{prefix}!{get_column_letter(ac)}{ar}'
+        for field,col in src['columns'].items():take(field,col)
+        for field,proof in src.get('actual_constant_fields',{}).items():raw[field]=proof['value'];cells[field]=proof['source']
+        if u:=src.get('unpivot'):
+            pivot=next((p for p in u['actual_columns'] if p['column']==projection),None)
+            if not pivot:raise _failure('已排除宽表记录缺少真实展开列及表头凭据','record_detail_grain',dataset=dataset,source=where)
+            raw[u['label']]=pivot['label'];cells[u['label']]=pivot['header_source']
+            take(u['value'],projection)
         result.append({'source':where,'fields':raw,'cells':cells,'reason':'原始来源绑定排除：'+str(item['reason'])})
     return result
 

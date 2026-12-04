@@ -182,17 +182,23 @@ def parse_image(path: Path) -> ParsedDoc:
     return ParsedDoc(path.name, [Block(path.name, None, "image", image=path.read_bytes(), mime=mime)])
 
 
+def decode_source_text(raw: bytes) -> str:
+    """Read a supported actual encoding; never replace undecoded rule bytes."""
+    if raw.startswith((b'\xff\xfe\x00\x00',b'\x00\x00\xfe\xff')):
+        encodings=('utf-32',)
+    elif raw.startswith((b'\xff\xfe',b'\xfe\xff')):
+        encodings=('utf-16',)
+    else:encodings=('utf-8-sig','gb18030')
+    for enc in encodings:
+        try:text=raw.decode(enc)
+        except UnicodeDecodeError:continue
+        if '\x00' not in text:return text
+    raise ValueError('文本编码无法完整识别（支持 UTF-8、带 BOM 的 UTF-16/32、GB18030）；请另存为 UTF-8，不能用乱码代替原规则')
+
+
 def parse_text(path: Path) -> ParsedDoc:
     """纯文本类文件（txt / md / json / csv），如财务确认答复、参数说明。"""
-    raw = path.read_bytes()
-    for enc in ("utf-8-sig", "gbk"):
-        try:
-            text = raw.decode(enc)
-            break
-        except UnicodeDecodeError:
-            continue
-    else:
-        text = raw.decode("utf-8", errors="replace")
+    text=decode_source_text(path.read_bytes())
     return ParsedDoc(path.name, [Block(path.name, None, "text", text)])
 
 

@@ -639,6 +639,50 @@ def test_commission_without_declared_or_selected_period_never_starts_model(env):
     assert '材料中未找到明确的本次核算期间' in store.chat(cid)[-1]['text']
 
 
+def test_reference_material_can_be_confirmed_locally_before_model_receives_inputs(env,tmp_path,monkeypatch):
+    from tests.test_material_roles import mixed
+    from bonus_agent.material_roles import reference_file_report,active_material_paths
+    app,store,scripts,c,_=env
+    cid=store.create('混合材料','张会计',scenario='sales_commission',period='2026-09')
+    p=mixed(tmp_path/'incoming')
+    files=[('files',(p.name,p.read_bytes())),('files',('policy.txt','本次仅使用真实订单销售数据。'.encode()))]
+    assert post(c,store,f'/cases/{cid}/chat',{'text':'仅核算本次实际订单'},files=files).status_code==303
+    assert wait(app,cid).result=='NEEDS_MATERIALS' and not scripts
+    d=store.dir(cid);original=d/'materials'/p.name
+    report=reference_file_report(original)
+    page=c.get(f'/cases/{cid}').text
+    assert '材料用途与原件核对' in page and '仅作参考，不参与计算' in page and '提成奖核算底稿' in page
+    assert post(c,store,f'/cases/{cid}/material-role',{'name':p.name,'signature':report['signature'],'role':'reference_only'}).status_code==303
+    assert original.read_bytes()==p.read_bytes()
+    assert [v.name for v in active_material_paths(d)]==['policy.txt']
+    # Observe the actual Runner input list, not only the UI label.
+    seen=[]
+    def record_input(llm,paths,out,**kwargs):
+        assert kwargs['instruction']=='仅核算本次实际订单'
+        seen.extend(paths);raise RuntimeError('test stops at actual agent admission')
+    monkeypatch.setattr('bonus_agent.agent.run_agent',record_input)
+    scripts.append([])
+    assert post(c,store,f'/cases/{cid}/run').status_code==303
+    wait(app,cid)
+    assert [v.name for v in seen]==['policy.txt'] and not scripts
+
+
+def test_distinct_duplicate_upload_names_do_not_overwrite_other_source(env):
+    _,store,_,c,_=env;cid=store.create('同名资料','张会计',period='2026-09')
+    files=[('files',('first/source.txt',b'order a')),('files',('second/source.txt',b'order b'))]
+    assert post(c,store,f'/cases/{cid}/materials',files=files).status_code==303
+    paths=list((store.dir(cid)/'materials').glob('*.txt'))
+    assert len(paths)==2 and {p.read_bytes() for p in paths}=={b'order a',b'order b'}
+
+
+def test_unreadable_excel_returns_actionable_material_status_without_provider(env):
+    app,store,scripts,c,_=env;cid=store.create('损坏文件','张会计',scenario='sales_commission',period='2026-09')
+    assert post(c,store,f'/cases/{cid}/chat',files=[('files',('data.xlsx',b'not workbook'))]).status_code==303
+    assert wait(app,cid).result=='NEEDS_MATERIALS' and not scripts
+    page=c.get(f'/cases/{cid}')
+    assert page.status_code==200 and 'data.xlsx' in page.text and '尚未发送模型请求' in page.text
+
+
 def test_upload_in_chat(env):
     app, store, scripts, c, m = env
     cid = store.create("附件", "张会计")

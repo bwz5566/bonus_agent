@@ -887,9 +887,9 @@ class CalculationProgram:
                 # Explicit name+percentage text is not mixed with fallback
                 # name columns. A malformed text value is a specific data error.
                 for part in re.split(r'[,，、;；\n]+',str(text)):
-                    m=re.fullmatch(r'\s*(.+?)\s*(\d+(?:\.\d+)?)\s*[%％]\s*',part)
+                    m=re.fullmatch(r'\s*(.+?)\s*(\d+(?:\.\d+)?)\s*([%％‰])\s*',part)
                     if not m or not m[1].strip():raise ProgramError(f'{row.source} 无法解析实际人员比例 {part!r}',owner='roster',dataset=spec['dataset'],location=row.source,kind='data')
-                    name=m[1].strip();entries.append((name,name,_native(D(m[2])/100,exact),row.source))
+                    name=m[1].strip();entries.append((name,name,_native(D(m[2])/(1000 if m[3]=='‰' else 100),exact),row.source))
                 continue
             for pair in spec['pairs']:
                 name=raw.get(pair['name']);idval=raw.get(pair.get('id')) if pair.get('id') else name

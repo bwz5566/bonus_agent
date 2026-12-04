@@ -176,10 +176,44 @@ def describe_adaptive_failure(diagnostic):
         problem='需要区分真实零业务、选错期间、关联/筛选错误和缺少原始资料，不能直接把奖金填为0。'
         steps=['先核对实际源表、期间、筛选条件和应提供的完整业务清单。','若材料明确本期没有符合条件的业务即为零，核验该规则和完整来源后输出零；否则请明确缺少的材料或真实业务口径。']
     elif code=='unverified_excel_formula':
-        category='data';title='原始表格中有需要 Excel 运算的单元格，目前不能核对它的真实结果。'
+        category='data';title='本次实际取数依赖一个 Excel 公式，程序还不能核对其真实结果。'
         cause=f"实际公式：{d.get('formula','未知')}；本地核验遇到：{d.get('why','当前算子不支持')}。"
         problem='已有单元格缓存不一定是当前输入和公式算出的值，直接读取可能使奖金不正确。'
-        steps=['请核对上述实际单元格，提供包含正确结果的数值版材料，或换成受支持且完整的本地公式。','原件保留，程序重新核对新的文件指纹及关联值后继续；不会把未核验缓存当成金额。']
+        if d.get('actual_header'):facts.append('当前绑定列标题：'+_show(d['actual_header'])+'。')
+        example='例如实际销售额来自原始销售列，而旁边的外部链接列只供参考，就不应读取外部链接；若业务规则确实必须使用该列，则必须有可核对的真实值。'
+        steps=['先检查本指标是否确实依赖该单元格、原文是否指定另一份可读来源；无关公式不阻断本次计算。','确实必需且无法独立复算时，请提供核对过的值版原件或完整可读依赖。保留原件，不使用未知缓存。']
+    elif code=='source_excel_error':
+        category='data';title='本次实际读取的单元格是 Excel 错误值，不是普通金额。'
+        cause=f"原件实际错误值：{d.get('actual_error','未知')}。";problem=text
+        example='例如 #N/A 可能表示客户未匹配到，不能自动当成销售额为0。'
+        steps=['核对实际需要的字段、来源和关联；若选错列，程序重新绑定正确原件。','若原规则确实要求这个值而原件显示错误，需要补正实际材料或确认原文明确的缺值处理规则。']
+    elif code=='source_month_axis':
+        category='program';title='实际列标题与当前绑定月份或数据时间粒度不一致。'
+        cause=f"实际标题「{d.get('actual_heading','未知')}」，当前计算范围 {d.get('expected_period','未知')}"+(f"，列所属月份 {d['actual_month']}。" if d.get('actual_month') else '；列的独立月份尚不能确定。')
+        problem='不能取8月预算却把它标成9月，也不能把累计金额当作单月金额。'
+        example='例如8月预算100元、9月预算900元，计算9月达成率应使用900元；若制度要求比较8月，应独立绑定8月参考来源。'
+        steps=['根据原件实际表头选择真实月份；多月宽表按实际列或原生月份轴展开。','累计、同期、跨年或其他比较指标必须保留真实时间粒度，不猜测日期或将过去值改名成本月。']
+    elif code=='source_period_scope':
+        category='program';title='程序尚不能证明提前排除的原始记录确实不属于实际核算范围。'
+        cause=text;problem='本期项目范围与后续计算需要的历史范围可能不同；过早删掉历史会使平均值、达成率或累计奖金算错。'
+        if d.get('actual_quotes'):facts.append('当前引用的实际原文：'+_show(d['actual_quotes'],400)+'。')
+        if d.get('historical_quotes'):facts.append('还需保留的历史规则：'+_show(d['historical_quotes'],400)+'。')
+        example='例如只发9月项目提成，但平均出货需要1–9月记录，不能因为只发9月就删掉1–8月历史。'
+        steps=['先明确具体数据集是仅当期、年初至当期还是历史截至；必须引用实际适用的原文。','原文明确排除的源行先按真实日期筛选；仍有历史用途的来源保留并单独核验。']
+    elif code=='source_rectangle_limit':
+        category='material';title='表格实际非空内容分布过远，当前程序不能安全展开完整物理范围。'
+        cause=f"实际最远位置第{d.get('rows','未知')}行、第{d.get('columns','未知')}列；非空格约{d.get('occupied_cells','未知')}个，完整地址数{d.get('workbook_rectangular_cells','未知')}超过容量{d.get('limit','未知')}。"
+        problem='不能为了一次读取就忽略远端可能有效的数据，也不能让无意义的空白占用大量资源。'
+        steps=['确认远端是否包含真实业务记录，保留完整原件。仅无实际内容的格式尾行会自动去除。','实际有效的数据量过大时，按原表的真实业务分区提供多个文件，保留列、记录身份和规则。']
+    elif code in ('source_file_read','source_parser_internal'):
+        category='material' if code=='source_file_read' else 'program';title='尚未完成实际材料读取。'
+        cause=text;problem='这一异常发生在文件解析阶段，还没有证明业务数值或者计算公式本身有错。'
+        if d.get('file'):facts.append('实际文件：'+_show(d['file'])+'。')
+        steps=['核对该原件能否正常打开、是否完整及其真实格式和编码；如文件正常，应定位具体解析实现而非要求修改业务金额。','保留已读取的原件及本轮实际错误类型；不重发无关模型请求，也不把未读内容当成空值。']
+    elif code=='source_image_transcription':
+        category='material';title='实际图像含义仍没有可核对的规则文字或表格。'
+        cause=text;problem='已提问的图片用途不能替代真实规则内容；图片可能包含会改变费率或条件的信息。'
+        steps=['若图像确为无规则装饰，核对原图后明确确认其用途。','若包含制度，需要提供清晰图像转写或原生文字/表格；新材料会重新核验，不反复询问同一个原件。']
     elif code=='context_budget':
         category='program';title='这个步骤要交给模型的内容太多，尚未发送这一次请求。'
         cause=f"预计输入 {d.get('estimated_input_tokens','未知')} tokens，配置允许 {d.get('input_limit','未知')}，并须预留输出空间。"

@@ -2,37 +2,26 @@
 
 Only a bounded, local, explicitly implemented Excel subset is supported.
 Unsupported, volatile, external, array and error results are material
-blockers, never converted into zero or a cached amount. No workbook is edited.
+blockers only when actually consumed, never converted into zero or a cached
+amount. No workbook is edited. Physical discovery lives in source_workbook.
 """
 from __future__ import annotations
 
 import math
 import re
-import zipfile
 from datetime import date, datetime
-from pathlib import Path
-from xml.etree.ElementTree import iterparse
 
-from openpyxl import load_workbook
 from openpyxl.styles.numbers import is_date_format
 from openpyxl.utils.cell import range_boundaries
 from bonus_core.report.xlcalc import Book, Unsupported, XlErr, _Parser, _split_ref
 
 
-def contains_formulas(path):
-    with zipfile.ZipFile(path) as z:
-        for name in z.namelist():
-            if not name.startswith('xl/worksheets/') or not name.endswith('.xml') or '/_rels/' in name:continue
-            with z.open(name) as stream:
-                for _,elem in iterparse(stream,events=('end',)):
-                    if elem.tag.rsplit('}',1)[-1]=='f':return True
-                    elem.clear()
-    return False
-
-
 class CheckedFormulaBook(Book):
     """Restrict the report evaluator to verified input operations and limits."""
     ARITY={'SUM':(1,255),'MIN':(1,255),'MAX':(1,255),'ROUND':(2,2),'ABS':(1,1),'IF':(2,3),'NOT':(1,1)}
+
+    def __init__(self,wb):
+        super().__init__(wb);self.computed_formulas=[]
 
     def value(self,sheet,coord):
         if len(self.busy)>=80:raise Unsupported('公式引用链过深；需要提供已核对值')
@@ -43,7 +32,10 @@ class CheckedFormulaBook(Book):
         if isinstance(cell.value,(date,datetime)) or is_date_format(cell.number_format):
             raise Unsupported('日期型公式或日期引用需要明确的 Excel 日期计算值')
         if isinstance(cell.value,str) and cell.value.startswith('=') and cell.data_type!='f':return cell.value
-        return super().value(sheet,coord)
+        key=(sheet,coord);new_formula=cell.data_type=='f' and key not in self.memo
+        result=super().value(sheet,coord)
+        if new_formula:self.computed_formulas.append(key)
+        return result
 
     def _check(self,e,sheet,depth=0):
         if depth>80:raise Unsupported('公式表达式嵌套过深')
@@ -80,40 +72,3 @@ def _cache_equal(cached,recomputed):
     if isinstance(cached,(int,float)) and isinstance(recomputed,(int,float)):
         return format(cached,'.15g')==format(recomputed,'.15g')
     return type(cached) is type(recomputed) and cached==recomputed
-
-
-def verified_values(path,cached_book):
-    """Return sheet/coordinate values and receipts for all physical formulas."""
-    if not contains_formulas(path):return {},[]
-    from bonus_core.engine.adaptive import ProgramError
-    wb=load_workbook(path,data_only=False,keep_links=False);book=CheckedFormulaBook(wb)
-    results={};proof=[]
-    try:
-        for ws in wb:
-            for row in ws.iter_rows():
-                for cell in row:
-                    if cell.data_type!='f':continue
-                    loc=f'{Path(path).name}/{ws.title}!{cell.coordinate}'
-                    raw=cell.value if isinstance(cell.value,str) else type(cell.value).__name__
-                    try:
-                        value=book.value(ws.title,cell.coordinate)
-                        if isinstance(value,XlErr):raise Unsupported(value.code)
-                        if not isinstance(value,(str,bool,int,float)):raise Unsupported('公式结果类型不支持')
-                        if isinstance(value,float):value=float(format(value,'.15g'))
-                    except (Unsupported,ValueError,TypeError,ArithmeticError,IndexError,RecursionError) as exc:
-                        raise ProgramError(f'{loc} 的公式 {raw} 无法按现有算子独立核验：{exc}。不能使用可能过期的缓存值；请提供该单元格已核对的实际值或支持的公式。',
-                            owner='scope_mapping',kind='material',location=loc,details={'failure_code':'unverified_excel_formula','formula':raw,'why':str(exc)}) from exc
-                    results[(ws.title,cell.coordinate)]=value
-                    proof.append({'location':loc,'formula':raw,'recomputed':value})
-        # A single sequential scan of each cached sheet avoids repeated
-        # random lookups on openpyxl read-only worksheets.
-        by_location={p['location']:p for p in proof}
-        for sheet in cached_book:
-            for row in sheet.iter_rows():
-                for cell in row:
-                    coord=getattr(cell,'coordinate',None);key=(sheet.title,coord)
-                    if key in results:
-                        p=by_location[f'{Path(path).name}/{sheet.title}!{coord}'];p['cached']=cell.value
-                        p['status']='CACHE_MATCH' if _cache_equal(cell.value,results[key]) else 'RECOMPUTED_FROM_ORIGINAL_FORMULA'
-        return results,proof
-    finally:wb.close()

@@ -47,9 +47,10 @@ def execution_profile(mode=MODE):
     """Local SHA256 of executable versions only; not a model material list."""
     profile_inputs=[Path(__file__),ADAPTIVE_CONFIG if mode==ADAPTIVE_MODE else CONFIG,Path(__file__).with_name('commission_sources.py'),Path(__file__).with_name('commission_calculation.py'),
            Path(__file__).with_name('commission_export.py'),Path(__file__).with_name('commission_report_sources.py'),Path(__file__).with_name('commission_revision.py'),Path(__file__).with_name('commission_history.py'),
+           Path(__file__).with_name('source_workbook.py'),Path(__file__).with_name('source_formula.py'),Path(__file__).with_name('source_months.py'),Path(__file__).with_name('material_roles.py'),
            Path(__file__).parent/'parsing'/'docs.py',Path(__file__).parent.parent/'bonus_core'/'engine'/'commission.py',Path(__file__).parent.parent/'bonus_core'/'engine'/'intervals.py']
     if mode==ADAPTIVE_MODE:
-        profile_inputs.extend(Path(__file__).with_name(n+'.py') for n in ('adaptive_compiler','adaptive_sources','adaptive_rules','adaptive_scope','adaptive_authority','adaptive_source_semantics','adaptive_binding_evidence','adaptive_rounding_contract','adaptive_source_assertions','adaptive_symbols','adaptive_funding','adaptive_role_matrix','adaptive_role_units','adaptive_report_layout','adaptive_export','adaptive_report_contract','adaptive_report_eval','adaptive_record_detail','adaptive_outcome','adaptive_diagnostics','adaptive_review','adaptive_review_packets','adaptive_recovery','adaptive_questions','adaptive_memory','adaptive_risk','adaptive_images','adaptive_primary','commission_artifacts','commission_segments','source_formula','case_preflight','context','recovery','case','extract_rules','failure'))
+        profile_inputs.extend(Path(__file__).with_name(n+'.py') for n in ('adaptive_compiler','adaptive_sources','adaptive_rules','adaptive_scope','adaptive_authority','adaptive_source_semantics','adaptive_binding_evidence','adaptive_rounding_contract','adaptive_source_assertions','adaptive_symbols','adaptive_funding','adaptive_role_matrix','adaptive_role_units','adaptive_report_layout','adaptive_export','adaptive_report_contract','adaptive_report_eval','adaptive_record_detail','adaptive_outcome','adaptive_diagnostics','adaptive_review','adaptive_review_packets','adaptive_recovery','adaptive_questions','adaptive_memory','adaptive_risk','adaptive_images','adaptive_primary','commission_artifacts','commission_segments','case_preflight','context','recovery','case','extract_rules','failure'))
         profile_inputs.append(Path(__file__).with_name('llm.py'))
         profile_inputs.append(Path(__file__).parent.parent/'bonus_core'/'engine'/'adaptive.py')
         profile_inputs.append(Path(__file__).parent.parent/'bonus_core'/'data'/'period.py')
@@ -888,14 +889,31 @@ def run_chain(llm,paths,out,*,scenario,period=None,answers=None,resume=True,max_
               max_steps=150,run_budget=None,on_step=None,should_stop=None,exclude=(),max_files=30,
               message=None,instruction=None,by='',**kwargs):
     from bonus_agent.agent import Workspace,AgentResult,Step,_code_version
-    from bonus_agent.auto import build_inventory,collect_files
+    from bonus_agent.auto import Inventory,collect_files
     from bonus_agent.extract_rules import Question
     from bonus_agent.commission_export import write_workbook,result_object
     from bonus_agent.adaptive_export import write_adaptive_workbook
 
     out=Path(out) if out else None
     if out:out.mkdir(parents=True,exist_ok=True)
+    # Web passes the confirmed active file list. CLI users pointing at the
+    # same case's materials directory must respect the identical role proof.
+    role_state=None
+    if out and (out.parent/'material_view_records').is_dir():
+        from bonus_agent.material_roles import material_role_state,active_material_paths
+        role_state=material_role_state(out.parent);material_root=(out.parent/'materials').resolve()
+        local_only=[(out.parent/'material_view_records').resolve(),(out.parent/'expected').resolve()]
+        if role_state['stale'] or role_state['errors']:raise ChainError('实际材料用途、确认记录或已确认输入视图有变化；请重新核对原件用途。本轮尚未发送模型请求。',owner='scope_mapping')
+        filtered=[]
+        for p in map(Path,paths):
+            if p.resolve()==material_root:filtered.extend(active_material_paths(out.parent))
+            elif p.resolve() in role_state['excluded'] or any(p.resolve().is_relative_to(r) for r in local_only):raise ChainError(f'《{p.name}》已确认不属于当前业务输入。本轮尚未发送模型请求。',owner='scope_mapping')
+            else:filtered.append(p)
+        paths=filtered
+        exclude=[*exclude,*local_only]
     files=collect_files(list(paths)+list(scenario.files),exclude=([out] if out else [])+list(exclude),max_files=max_files,strict_formats=True)
+    if role_state and role_state['excluded'].intersection(p.resolve() for p in files):
+        raise ChainError('当前输入列表仍包含已隔离的参考材料或旧视图，本轮尚未发送模型请求。',owner='scope_mapping')
     hashes=cs.fingerprint(files);source_order=[p.name for p in files];source_key=fingerprint(hashes)[:16]
     old=cs.load_case(out) if out else None
     last=(old or {}).get('rounds',[{}])[-1] if (old or {}).get('rounds') else {}
@@ -922,8 +940,8 @@ def run_chain(llm,paths,out,*,scenario,period=None,answers=None,resume=True,max_
     if settings and getattr(scenario,'period_confirmation','')!=settings['signature']:
         raise ChainError(settings_explanation(settings)+'\n请更正期间，或在明确确认本次选择无误后使用该设置签名：'+settings['signature'],owner='scope_mapping')
     if misplaced:=possible_reference_outputs(material_files):
-        evidence='；'.join(f"《{m['file']}》"+'、'.join(f"{x['where']}={x['quote']}" for x in m['evidence']) for m in misplaced)
-        raise ChainError('发现可能的材料上传设置问题：这些文件标明为参考/验收结果，同时有实际输出字段：'+evidence+'。若是核验答案，请移到“期望结果”或CLI的--expected，只在正式核算结束后本地比较。若确是业务输入，请提供明确用途和原始来源的数据版；本轮尚未发送模型请求。',owner='scope_mapping')
+        from bonus_agent.material_roles import reference_explanation
+        raise ChainError('\n'.join(reference_explanation(m) for m in misplaced)+'\n网页可确认实际输入列；CLI请使用独立的实际输入文件及--expected。原件保留，本轮尚未发送模型请求。',owner='scope_mapping')
     rule_store=getattr(scenario,'rule_store',None) or previous.get('rule_store')
     rule_store=str(Path(rule_store).resolve()) if rule_store else None
     ledger=rv.load(out);segments=rv.effective_segments(ledger,rule_store,label)
@@ -952,10 +970,10 @@ def run_chain(llm,paths,out,*,scenario,period=None,answers=None,resume=True,max_
     financial_text=str(message or instruction or '').strip()
     if previous and resume and financial_text and out:
         if rv.is_explanation(financial_text) and hashes==previous.get('files') and label==previous.get('period'):
-            ws=Workspace(llm,build_inventory(files));ws.workflow={'fixed_commission':copy.deepcopy(previous)}
+            ws=Workspace(llm,Inventory(files,[],[],{}));ws.workflow={'fixed_commission':copy.deepcopy(previous)}
             return AgentResult(ws,[],None,None,reply=rv.explanation(out,old,financial_text),round=last['n'])
         if rv.needs_structured_change(financial_text) and hashes==previous.get('files'):
-            ws=Workspace(llm,build_inventory(files));ws.workflow={'fixed_commission':copy.deepcopy(previous)}
+            ws=Workspace(llm,Inventory(files,[],[],{}));ws.workflow={'fixed_commission':copy.deepcopy(previous)}
             return AgentResult(ws,[],None,None,reply='已识别正式变更请求。请在财务版本修订入口明确原规则、新值、适用范围和确认人；不把普通对话当作制度授权。',round=last['n'])
         # Direct CLI/API instructions must not disappear behind a PASS cache.
         # They are objections, not authority to invent new business rules.
@@ -971,7 +989,10 @@ def run_chain(llm,paths,out,*,scenario,period=None,answers=None,resume=True,max_
     budget=run_budget or RunBudget(llm.usage.prompt_tokens+llm.usage.completion_tokens,max_tokens)
     budget.tighten(max_tokens);budget.bind(llm)
     if adaptive:budget.start_model_step_window(max_steps)
-    ws=Workspace(llm,build_inventory(files));ws.period=Period.parse(label);ws.round=rnd['n'];ws.report_required=True
+    # Fixed-chain workspaces store the actual catalogue contract, not the
+    # legacy agent's independent, eagerly cached spreadsheet parser. There
+    # is one authoritative reader for all later source accesses.
+    ws=Workspace(llm,Inventory(files,[],[],{}));ws.period=Period.parse(label);ws.round=rnd['n'];ws.report_required=True
     ws.summary=f'{label} '+('自适应提成核算链路（规则覆盖、动态计算计划、双路径计算）' if adaptive else '固定提成核算链路（模型绑定、程序计算）')
     route_profile=fingerprint(model_route_profile(llm))
     identity=fingerprint({'files':hashes,'source_order':source_order,'period':label,'profile':ph,'model_route':route_profile,
@@ -1150,7 +1171,7 @@ def run_chain(llm,paths,out,*,scenario,period=None,answers=None,resume=True,max_
     def question_owner(q):
         return state.get('question_owner_overrides',{}).get(q.id,q.decision_owner or q.related) if adaptive else q.related
 
-    def question(node,q,*,observed_sources=()):
+    def question(node,q,*,observed_sources=(),observed_cells=()):
         try:q=canonical_business_question(q,strict=adaptive)
         except ValueError as exc:raise ChainError(f'{node} {exc}') from exc
         text=str(q['text']);evidence=[];decision_key='';decision_scope=''
@@ -1163,6 +1184,10 @@ def run_chain(llm,paths,out,*,scenario,period=None,answers=None,resume=True,max_
             for location in observed_sources:
                 if catalog and any(f'{x["file"]}/{x["where"]}'==location for x in catalog.unreadable_blocks):
                     evidence.append({'file':location,'quote':'程序检查：该位置为尚无可核对文字/原生表格的图像。','ok':True,'kind':'program_observation'})
+            if observed_cells:
+                from bonus_agent.source_workbook import actual_unverified_cell
+                for location in observed_cells:
+                    if observation:=actual_unverified_cell(catalog,location):evidence.append(observation)
             if not evidence:raise ChainError(f'{node} 财务问题没有可核对的实际规则引文、单元格或程序确认的材料缺项；先补齐证据，不把程序疑问交给财务')
             decision_scope=question_scope(hashes,label,current_rules,state.get('revision_id',''))
             business_owner=decision_owner(node,q,state) or node
@@ -1803,6 +1828,24 @@ def run_chain(llm,paths,out,*,scenario,period=None,answers=None,resume=True,max_
                 feedback=dump(exc.diagnostic()) if isinstance(exc,ProgramError) else str(exc)
                 event(name+'/经验候选重验',False,{'identified':'历史候选不满足本期真实合同，重新编制','reason':feedback})
         rejected_previous_review=None;fresh_review_used=False
+        def validate_for_current_review(obj):
+            # A local repair here deliberately does not run during archive
+            # receipt recovery. A changed material binding must receive a new
+            # independent review, even when the fix is deterministic.
+            fixed=set()
+            while True:
+                try:return validator(obj)
+                except ProgramError as exc:
+                    if not adaptive or name not in ('scope_mapping','reference_mapping','adaptive/roster/mapping'):raise
+                    from bonus_agent.adaptive_sources import repair_authorized_source_window
+                    proof=repair_authorized_source_window(catalog,obj,exc,state.get('adaptive_rule_obligation_index',{}),period=label)
+                    if not proof:raise
+                    repaired,evidence=proof;identity=(evidence['dataset'],evidence['source_view'])
+                    if identity in fixed:raise
+                    fixed.add(identity)
+                    original=exc.diagnostic();obj.clear();obj.update(repaired)
+                    event(name+'/actual_source_window_repair',True,{'actual_counterexample':original,'actual_authorization':evidence,
+                        'action':'仅按本批真实原文明示范围修复不属于本期的原始行读取；完整合同重验后仍进入独立复核'})
         for attempt in range(3):
             reviewed_original=None;replacement_applied=False;invalid='';validation_error=None
             try:
@@ -1811,7 +1854,7 @@ def run_chain(llm,paths,out,*,scenario,period=None,answers=None,resume=True,max_
                     draft=ask(llm,name,data,instructions+('\n原材料仍需绑定；已授权结构化规则由程序覆盖明确字段，其他字段必须引用原件。' if rules else ''),feedback=feedback,think=False,owner=owner,answer_ids=answer_ids)
                 rejected_raw_digest=fingerprint(draft) if adaptive else None
                 try:
-                    validator(draft)
+                    validate_for_current_review(draft)
                     if unresolved_questions(draft):invalid='候选提出未决业务问题：'+dump(unresolved_questions(draft))
                 except HistoryCoverageError as exc:
                     feedback=str(exc);repair=repair_history(exc,draft)
@@ -2221,9 +2264,25 @@ def run_chain(llm,paths,out,*,scenario,period=None,answers=None,resume=True,max_
             return owner
         raise ChainError(f'{name} 未得到具体独立复核结论：{dump(r)[:1500]}')
 
+    def ask_actual_material_dependency(exc):
+        if not adaptive or exc.details.get('failure_code') not in ('unverified_excel_formula','source_excel_error') or not exc.details.get('local_attempts_exhausted'):return
+        from bonus_agent.source_workbook import actual_unverified_cell
+        observation=actual_unverified_cell(catalog,exc.location)
+        if not observation:return
+        text=f'本次取数多次核对后仍定位到《{exc.location}》：{observation["quote"]}。'
+        if exc.details.get('actual_header'):text+=f'实际列标题「{exc.details["actual_header"]}」。'
+        text+='请确认该列是否确为本指标必需的数据来源；如果制度指定另一份原始数据，请在“其他”说明具体文件、表和列。'
+        if any(q.text==text and q.answer and not q.withdrawn for q in ws.questions):return
+        question(exc.owner,{'text':text,'identified':'已实际定位并核对无法取得可信值的原始单元格，不是根据预期金额推断材料问题。',
+            'missing':'需要可验证的真实数值原件，或者实际规则指定的另一份取数来源。',
+            'impact':'若此列确实参与奖金，错误值或过期缓存会改变金额；未验证的值不参与计算。',
+            'example':'例如当前字段需要客户销售额，若原表公式显示#N/A，不能当成0元；若该列只是附加展示，则应绑定实际销售额列。',
+            'decision_type':'material','options':['该列确为必要输入，我会补正可核对的原件']},observed_cells=[exc.location])
+
     def adaptive_repair(exc,*,observed_stage='basis'):
         """A runtime data/metric diagnostic is feedback, not a blind restart."""
-        if exc.details.get('blocked_without_request'):raise exc
+        if exc.details.get('blocked_without_request'):
+            ask_actual_material_dependency(exc);raise exc
         if adaptive and exc.details.get('actual_material_conflict') and exc.details.get('failure_code')=='role_unit_conflict':
             d=exc.details;table=catalog.tables.get(d.get('table'));cell=d['cell'];claims=[]
             if table:
@@ -2328,6 +2387,7 @@ def run_chain(llm,paths,out,*,scenario,period=None,answers=None,resume=True,max_
                         original=exc.owner;exc=ProgramError(str(exc),owner=selected['owner'],kind=exc.kind,dataset=exc.dataset,metric=exc.metric,key=exc.key,location=exc.location,rules=exc.rules,
                             details={k:v for k,v in exc.details.items() if k not in ('local_attempts_exhausted','task','repair_tasks','early_ownership_review')}|{'repair_tasks':selected['tasks'],'required_by':original,'root_evidence':selected})
         if not adaptive or exc.owner not in (*NODE_ORDER[:5],'roster','export') or exc.details.get('local_attempts_exhausted'):
+            ask_actual_material_dependency(exc)
             raise exc
         owner=exc.owner
         from bonus_agent.adaptive_risk import repair_risk_candidates
@@ -2342,6 +2402,7 @@ def run_chain(llm,paths,out,*,scenario,period=None,answers=None,resume=True,max_
         diagnostic=exc.diagnostic()
         if ticket['status']=='BLOCKED':
             exc.details.update(blocked_without_request=True,local_attempts_exhausted=True)
+            ask_actual_material_dependency(exc)
             raise exc
         affected=repairs.invalidate_for_repair(state,graph,owner,tasks,diagnostic)
         event(owner+'/运行反馈',False,{'diagnostic':diagnostic,'ticket_id':ticket['id'],'tasks':tasks,'downstream':sorted(affected),'action':'保留无关节点，按真实反例修复责任合同后重新求值'})
@@ -2381,10 +2442,17 @@ def run_chain(llm,paths,out,*,scenario,period=None,answers=None,resume=True,max_
         state['source_manifest']=rv.source_manifest(catalog)
         if not adaptive:rv.narrow_material_revision(out,ledger,revision,state,catalog)
         rv.attach_recipient_sources(catalog,overrides,revision)
-        if catalog.formula_evidence:
+        resolvers={id(s.resolver):s.resolver for s in catalog.sheets.values() if s.resolver is not None}
+        formula_count=sum(len(r.cells) for r in resolvers.values())
+        if formula_count:
+            # Keep the live evidence list. Actual reads later in the round
+            # append verified formula dependencies, not guessed cached values.
             state['source_formula_evidence']=catalog.formula_evidence
+            state['source_formula_inventory']={'physical_formulas':formula_count,'policy':'verify_actual_dependency'}
+        else:
+            state.pop('source_formula_evidence',None);state.pop('source_formula_inventory',None)
         event('inventory',True,{'files':len(files),'sheets':len(catalog.sheets),'parameter_tables':len(catalog.tables),'source_blocks':len(catalog.blocks),'period':label,
-            **({'source_formulas':len(catalog.formula_evidence),'recomputed_from_original':sum(x['status']=='RECOMPUTED_FROM_ORIGINAL_FORMULA' for x in catalog.formula_evidence)} if catalog.formula_evidence else {})})
+            **({'source_formulas':formula_count,'verification':'实际取数时核验；未使用的公式不阻断盘点'} if formula_count else {})})
         if adaptive:
             from bonus_agent.adaptive_questions import contradicted_missing_parameter_table
             for q in ws.questions:
@@ -2394,12 +2462,31 @@ def run_chain(llm,paths,out,*,scenario,period=None,answers=None,resume=True,max_
                     event('adaptive/questions/false_missing_material_withdrawn',True,{'question_id':q.id,'actual_source_proof':proof,'action':q.withdrawn})
         pending=[q for q in ws.questions if q.blocking and not q.answer and not q.withdrawn]
         if pending:state['status']='NEEDS_CONFIRMATION';ws.done=True;raise _Waiting()
+        if adaptive:
+            from bonus_agent.source_workbook import actual_unverified_cell
+            for q in ws.questions:
+                if q.withdrawn or q.answer!='该列确为必要输入，我会补正可核对的原件':continue
+                for evidence in q.evidence:
+                    loc=evidence.get('file')
+                    actual=actual_unverified_cell(catalog,loc)
+                    if actual and evidence.get('ok') and actual['quote']==evidence.get('quote'):
+                        raise ProgramError(f'《{loc}》已明确需要补正原件，但当前仍是同一未核验单元格：{actual["quote"]}。等待实际数值或可核对依赖材料；不重复调用模型。',
+                            owner=question_owner(q),kind='material',location=loc,details={'failure_code':'source_file_read','file':loc,'blocked_without_request':True,'answered_question':q.id})
         if adaptive and catalog.unreadable_blocks:
             from bonus_agent.adaptive_images import observe_image,confirmation_question,location,attach_reviewed_images,CONFIRM
             for image in list(catalog.unreadable_blocks):
                 if any(location(image) in v['sources'] for v in catalog.authorized_image_exclusions.values()):continue
-                guard(model_request=True);reading=observe_image(catalog,image,state,llm,checker,budget,event)
-                if reading is None:continue  # exact material question below, with real coordinates
+                reading=observe_image(catalog,image,state,llm,checker,budget,event,before_request=lambda:guard(model_request=True))
+                if reading is None:
+                    loc=location(image)
+                    old=next((q for q in ws.questions if q.answer and not q.withdrawn and any(e.get('ok') and e.get('file')==loc for e in q.evidence)),None)
+                    if old:
+                        raise ProgramError(f'《{loc}》可能含核算规则，当前仍没有可核对的原生文字/表格或完整图像转写。之前已回答该原件用途；请补正实际材料，而不是重复作答。',owner='scope_mapping',kind='material',location=loc,
+                            details={'failure_code':'source_image_transcription','actual_image_digest':image.get('digest'),'answered_question':old.id})
+                    question('scope_mapping',{'text':f'《{image["file"]}》{image["where"]} 有一处无法直接读取规则文字的原始图像。请看该原图：是否只用于装饰或示意、不含提成费率、条件、计算公式等核算规则？',
+                        'identified':'已定位到实体图像；当前配置没有可核验的完整图像文字/表格，不能确认用途。',
+                        'missing':'需要确认该处是否有核算规则，若有则补充可读取原件。','impact':'若图中有实际费率而忽略它，会改变实际金额。',
+                        'decision_type':'material','options':['确认列出的图像仅为装饰或说明，不含核算规则','包含或可能包含规则，需要补充可读取原件']},observed_sources=[loc])
                 if attach_reviewed_images(catalog,state):
                     state['source_manifest']=rv.source_manifest(catalog)
                     event('adaptive/image_evidence_accepted',True,{'source':location(image),'proof_digest':reading['proof_digest'],'reason':'actual image evidence independently agreed or verified by finance'})

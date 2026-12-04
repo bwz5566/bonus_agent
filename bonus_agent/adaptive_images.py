@@ -28,10 +28,17 @@ def _route(model):
 def _parse(raw):
     if not isinstance(raw,dict) or type(raw.get('complete')) is not bool or not isinstance(raw.get('text'),str) or not isinstance(raw.get('uncertain'),list) or any(not isinstance(x,str) for x in raw['uncertain']):return None
     text=raw['text'].strip()
-    return {'text':text,'complete':raw['complete'],'uncertain':raw['uncertain']} if text else None
+    if text:return {'text':text,'complete':raw['complete'],'uncertain':raw['uncertain']}
+    if raw.get('visual_kind')=='empty_decoration' and raw['complete'] and not raw['uncertain'] and isinstance(raw.get('observed'),str) and raw['observed'].strip():
+        return {'text':'','complete':True,'uncertain':[],'visual_kind':'empty_decoration','observed':raw['observed'].strip()}
+    return None
 
 
-def observe_image(catalog,item,state,primary,checker,budget,event):
+def _same_reading(a,b):
+    return a.get('visual_kind')==b.get('visual_kind') and _same_text(a['text'],b['text'])
+
+
+def observe_image(catalog,item,state,primary,checker,budget,event,*,before_request=None):
     ident=image_id(item);records=state.setdefault('image_observations',{});old=records.get(ident)
     valid_old=bool(old and old.get('digest')==item.get('digest') and old.get('proof_digest')==fingerprint(old.get('readings')))
     if valid_old and old.get('finished'):return old
@@ -40,7 +47,7 @@ def observe_image(catalog,item,state,primary,checker,budget,event):
     readings=list(old['readings']) if valid_old else []
     routes=[first]+([second] if second and (second.base_url,second.model)!=(first.base_url,first.model) else [])
     def save(finished):
-        agreed=len(readings)==2 and readings[0].get('route')!=readings[1].get('route') and all(r['complete'] and not r['uncertain'] for r in readings) and _same_text(readings[0]['text'],readings[1]['text'])
+        agreed=len(readings)==2 and readings[0].get('route')!=readings[1].get('route') and all(r['complete'] and not r['uncertain'] for r in readings) and _same_reading(*readings)
         record={'digest':item['digest'],'file':item['file'],'where':item['where'],'readings':readings,'proof_digest':fingerprint(readings),
                 'independent_agreement':agreed,'finished':finished}
         records[ident]=record
@@ -48,7 +55,7 @@ def observe_image(catalog,item,state,primary,checker,budget,event):
     for seer in routes:
         route=fingerprint((seer.base_url,seer.model))
         if any(r.get('route')==route for r in readings):continue
-        messages=[{'role':'system','content':'只逐字读取实际图像原件的全部文字、数值、单位、区间、表格行列和脚注。不要补猜、改写、解释或计算。表格按原始行和列逐行转写为“文字 | 数字”。看不清的地方填uncertain列表，complete=false。只输出JSON {"text":"逐字转写","complete":true或false,"uncertain":[]}。'},
+        messages=[{'role':'system','content':'只逐字读取实际图像原件的全部文字、数值、单位、区间、表格行列和脚注。不要补猜、改写、解释或计算。表格按原始行和列逐行转写为“文字 | 数字”。看不清的地方填uncertain列表，complete=false。仅确实没有任何文字、数值、表格、图表和可能表达业务规则的图形、仅纯装饰时，才额外返回 visual_kind="empty_decoration"、observed="实际看到了何种图形及没有业务内容的观察"，text=""。不能仅根据图片的大小、位置或文件名排除内容。只输出JSON {"text":"逐字转写","complete":true或false,"uncertain":[]}。'},
                   {'role':'user','content':[{'type':'text','text':'实际来源：'+location(item)},image_part(*source)]}]
         try:guard_packet({'messages':messages},seer,output_tokens=8192)
         except ContextBudgetError as exc:
@@ -57,6 +64,7 @@ def observe_image(catalog,item,state,primary,checker,budget,event):
         if problem:=budget.check(primary):
             from bonus_agent.llm import RunBudgetError
             raise RunBudgetError(problem)
+        if before_request:before_request()
         before=vars(seer.usage).copy();raw=seer.chat_json(messages,max_tokens=8192,think=False);parsed=_parse(raw)
         if parsed is None:
             if readings:save(True)
@@ -78,7 +86,13 @@ def attach_reviewed_images(catalog,state):
         human=next((q for q in state.get('questions',[]) if q.get('answer')==CONFIRM and not q.get('withdrawn')
             and q.get('scope_fingerprint')==state.get('question_scope') and proof[:16] in q.get('text','')
             and any(location(item)==e.get('file') and e.get('ok') for e in q.get('evidence',[]))),None)
-        independent=record.get('independent_agreement') and len(readings)==2 and readings[0].get('route') and readings[0]['route']!=readings[1].get('route') and all(r.get('complete') and not r.get('uncertain') for r in readings) and _same_text(readings[0]['text'],readings[1]['text'])
+        independent=record.get('independent_agreement') and len(readings)==2 and readings[0].get('route') and readings[0]['route']!=readings[1].get('route') and all(r.get('complete') and not r.get('uncertain') for r in readings) and _same_reading(*readings)
+        if readings[0].get('visual_kind')=='empty_decoration':
+            if independent and all(r.get('text')=='' and r.get('observed') for r in readings):
+                catalog.decorative_blocks.append({**item,'repeat_count':item.get('repeat_count',1),
+                    'reason':'两条独立视觉路径实际确认无文字/数值/表格/图表，仅装饰','visual_proof':proof})
+                attached.append('Decoration_'+ident);continue
+            remaining.append(item);continue
         if not independent and not human:remaining.append(item);continue
         text=readings[0]['text'];uid='Rimg_'+ident
         catalog.blocks[uid]={'file':item['file'],'where':item['where'],'text':text,
@@ -90,7 +104,11 @@ def attach_reviewed_images(catalog,state):
 
 def confirmation_question(item,record):
     readings=record['readings'];text=readings[0]['text']
-    differences='；另一份独立读取：'+readings[1]['text'] if len(readings)>1 and not _same_text(text,readings[1]['text']) else ''
+    if readings[0].get('visual_kind')=='empty_decoration':
+        return {'text':f"《{item['file']}》{item['where']} 是否仅为装饰、不含核算规则？视觉观察版本 {record['proof_digest'][:16]}："+'；'.join(r.get('observed') or r['text'] for r in readings),
+            'identified':'实际图像已经读取，但没有两条一致的非规则证据。','missing':'需要核对原图用途。','impact':'若图中含费率或条件，忽略会改变奖金；目前不将其假定为无关图像。','decision_type':'material',
+            'options':['确认列出的图像仅为装饰或说明，不含核算规则','包含或可能包含规则，需要补充可读取原件']}
+    differences='；另一份独立读取：'+(readings[1]['text'] or readings[1].get('observed','')) if len(readings)>1 and not _same_reading(*readings) else ''
     uncertain='；看不清：'+'、'.join(readings[0]['uncertain']) if readings[0]['uncertain'] else ''
     return {'text':f"请核对《{item['file']}》{item['where']}的图像转写版本 {record['proof_digest'][:16]}：\n{text}{differences}{uncertain}\n这版转写的文字、数字、区间及表格是否与原图完全一致？",
             'identified':'已经取得实际图像和逐字候选，但没有两份一致且完整的独立读取证据。','missing':'需要实际核对候选转写与图像原件，或补充原生文字/表格。',

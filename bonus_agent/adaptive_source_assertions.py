@@ -126,12 +126,12 @@ def assertion_spans(raw,*,unit=None,include_schema_lookup=True):
 
 
 def _headers(cat,ds,field):
+    from bonus_agent.adaptive_sources import physical_field_columns
     values=[]
     for src in ds['sources']:
-        col=src['columns'].get(field)
-        if not col:continue
-        col=col['column'] if isinstance(col,dict) else col
-        sh=cat.sheets[src['sheet']];values.append((normalized(str(sh.literal(src['header_row'],column_index_from_string(col),display=True))),sh.file+'/'+sh.name+'!'+col+str(src['header_row'])))
+        sh=cat.sheets[src['sheet']]
+        for col in physical_field_columns(src,field):
+            values.append((normalized(str(sh.header_label(src,column_index_from_string(col),verify=True))),sh.file+'/'+sh.name+'!'+col+str(src['header_row'])))
     return values
 
 
@@ -220,7 +220,8 @@ def source_assertion_receipts(cat,inventory,rules,datasets,inputs,layout_receipt
         q=_q(r['quote']);paths=[];evidence={'kind':kind,'actual_source':r['quote']}
         def fail(msg,*,material=False,**detail):raise ProgramError(msg,owner='reference_mapping',kind='material' if material else 'binding',rules=[rid],dataset=detail.get('dataset'),location=r['source']['file']+'/'+r['source']['where'],details={'failure_code':'source_assertion_mismatch','actual_source':r['quote'],'source_unit':r['unit'],'actual_material_conflict':material,**detail})
         def bound_field(ds,heading):
-            matches=[f for f in ds['fields'] if (columns:=_headers(cat,ds,f)) and len(columns)==len(ds['sources']) and all(h==heading for h,_ in columns)]
+            from bonus_agent.adaptive_sources import physical_field_columns
+            matches=[f for f in ds['fields'] if (columns:=_headers(cat,ds,f)) and all(physical_field_columns(src,f) for src in ds['sources']) and all(h==heading for h,_ in columns)]
             return matches[0] if len(matches)==1 else None
         if kind=='global_layout':
             if rid not in layout_receipts:fail('原文全表布局没有实际物理校验回执')

@@ -145,7 +145,7 @@ def sparse_source_columns(sheet, *, limit=8):
             if value in (None,''):continue
             counts[c]+=1
             if counts[c]<=limit:
-                cells[c].append({'cell':f'{get_column_letter(c)}{r}','text':string(sheet.literal(r,c,display=True))[:500]})
+                cells[c].append({'cell':f'{get_column_letter(c)}{r}','text':string(sheet.preview_cell(r,c))[:500]})
     # Entire nonempty row coverage, not a guessed continuation below a note.
     return {get_column_letter(c):{'nonempty_count':n,'cells':cells[c]} for c,n in counts.items()
             if n<=limit and n<len(sheet.rows) and any(len(x['text'])>=12 for x in cells[c])}
@@ -159,7 +159,7 @@ def source_index(catalog):
         # Short tables can be classified from every actual physical row,
         # rather than extrapolating rules from the first few sample rows.
         if len(s.rows)<=24 and sum(len(string(v)) for row in s.rows for v in row)<=5000:
-            profile['all_rows']=[{'row':i,'cells':{get_column_letter(j):string(s.literal(i,j,display=True))[:180]
+            profile['all_rows']=[{'row':i,'cells':{get_column_letter(j):string(s.preview_cell(i,j))[:180]
                 for j,v in enumerate(row,1) if v not in (None,'')}} for i,row in enumerate(s.rows,1)]
         sheets.append(profile)
     docs=defaultdict(lambda:{'text_units':[],'tables':[],'unreadable':[]})
@@ -169,7 +169,8 @@ def source_index(catalog):
     for k,t in catalog.tables.items():
         if not t.sheet_name:docs[t.file]['tables'].append({'id':k,'page':t.page,'title':t.title[:220],'headers':t.rows[:1],'rows':len(t.rows)})
     for item in catalog.unreadable_blocks:docs[item['file']]['unreadable'].append({k:v for k,v in item.items() if k!='digest'})
-    for item in getattr(catalog,'decorative_blocks',[]):docs[item['file']].setdefault('decorative',[]).append({'where':item['where'],'reason':item['reason'],'repeat_count':item['repeat_count']})
+    for item in getattr(catalog,'decorative_blocks',[]):docs[item['file']].setdefault('decorative',[]).append({'where':item['where'],'reason':item['reason'],'repeat_count':item['repeat_count'],
+        **({'visual_proof':item['visual_proof']} if item.get('visual_proof') else {})})
     for path in catalog.paths:docs[path.name]
     # The source inventory decides which sheets carry data/rules. It needs
     # the directory of documents, not every paragraph; the next nodes will

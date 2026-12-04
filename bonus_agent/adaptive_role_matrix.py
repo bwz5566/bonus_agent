@@ -28,11 +28,11 @@ def _label(value):
 def numeric_rate_line(raw):
     """One numeric prefix, optional explicit percent sign and branch label."""
     text = _text(raw)
-    match = re.fullmatch(r"([+-]?(?:\d+(?:\.\d+)?|\.\d+))\s*(%?)\s*(.*?)", text)
+    match = re.fullmatch(r"([+-]?(?:\d+(?:\.\d+)?|\.\d+))\s*([%‰]?)\s*(.*?)", text)
     if not match:
         return None
     token, percent, branch = match.groups()
-    if "%" in branch or not token:
+    if "%" in branch or "‰" in branch or not token:
         return None
     try:
         value = Decimal(token)
@@ -40,7 +40,8 @@ def numeric_rate_line(raw):
         return None
     if not value.is_finite() or value < 0:
         return None
-    return {"token": token + percent, "value": value, "explicit_percent": bool(percent), "branch": branch.strip()}
+    return {"token": token + percent, "value": value, "explicit_percent": percent=='%', "branch": branch.strip(),
+            **({'explicit_permille':True} if percent=='‰' else {})}
 
 
 def _cell_parts(raw, default_percent=False, *, table=None, row=None, column=None, policies=None):
@@ -55,7 +56,7 @@ def _cell_parts(raw, default_percent=False, *, table=None, row=None, column=None
         if (len(lines)>1 and not branch) or branch in result:
             return None
         if table is None:  # historical frozen role contracts
-            if not (part["explicit_percent"] or default_percent):return None
+            if part.get('explicit_permille') or not (part["explicit_percent"] or default_percent):return None
             unit,proof='percent','legacy'
         else:
             from bonus_agent.adaptive_role_units import resolve_role_unit,is_nonrole_value_suffix
@@ -64,7 +65,7 @@ def _cell_parts(raw, default_percent=False, *, table=None, row=None, column=None
             if is_nonrole_value_suffix(branch):return None
             unit,proof=resolve_role_unit(table,row,column,part,policies or {})
             if unit is None:return None
-        value = part["value"]/100 if unit=='percent' else part['value']
+        value = part['value']/100 if unit=='percent' else part['value']/1000 if unit=='permille' else part['value']
         if value > 1:
             return None
         result[branch] = {"line": i if branch else None, "rate": str(value),'unit':unit,'unit_source':proof,'raw':part['token']}
@@ -459,14 +460,15 @@ def recognize_native_recipients(catalog,matrix,rules,datasets,basis):
         start=source.get('start_row',header+1);end=source.get('end_row',len(sheet.rows))
         for n in range(start,end+1):
             if n>len(sheet.rows) or column>len(sheet.rows[n-1]):continue
-            value=sheet.literal(n,column,display=True)
+            try:value=sheet.literal(n,column,display=True)
+            except ProgramError:return None  # optional layout recognition; actual bound reads remain strict
             if value in (None,''):continue
             text=_text(value)
             if not text:continue
-            if not isinstance(value,bool) and re.fullmatch(r'[+-]?(?:\d+(?:\.\d+)?|\.\d+)(?:%)?',text):
+            if not isinstance(value,bool) and re.fullmatch(r'[+-]?(?:\d+(?:\.\d+)?|\.\d+)(?:[%‰])?',text):
                 kinds.add('scalar');continue
             parts=re.split(r'[,，、;；\n]+',text)
-            if parts and all((m:=re.fullmatch(r'\s*(.+?)\s*(\d+(?:\.\d+)?)\s*%\s*',p)) and m[1].strip() for p in parts):
+            if parts and all((m:=re.fullmatch(r'\s*(.+?)\s*(\d+(?:\.\d+)?)\s*[%‰]\s*',p)) and m[1].strip() for p in parts):
                 kinds.add('named');continue
             return None
         return kinds
@@ -489,7 +491,7 @@ def recognize_native_recipients(catalog,matrix,rules,datasets,basis):
                     col=cell.get('column') if isinstance(cell,dict) else cell
                     try:
                         index=column_index_from_string(col) if isinstance(col,str) else col
-                        heading=sheet.literal(header,index,display=True)
+                        heading=sheet.header_label(source,index,verify=True)
                     except (ValueError,TypeError,IndexError):continue
                     fields.append((index,field,_text(heading),ds['fields'][field]['kind']))
                 fields.sort()

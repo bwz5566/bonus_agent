@@ -36,18 +36,18 @@ def _declared_periods(path: Path, size: int, modified_ns: int):
         if path.suffix.lower() in ('.xlsx', '.xlsm'):
             # Only explicit metadata in the header area, never date data rows.
             from openpyxl import load_workbook
-            wb = load_workbook(path, read_only=True, data_only=True)
+            wb = load_workbook(path, read_only=True, data_only=False, keep_links=False)
             try:
                 for sheet in wb:
                     for row in sheet.iter_rows(min_row=1, max_row=8, max_col=min(sheet.max_column or 40, 40)):
                         for i, cell in enumerate(row):
-                            if not isinstance(cell.value, str):
+                            if cell.data_type == 'f' or not isinstance(cell.value, str):
                                 continue
                             label = cell.value.strip()
                             where, original = f'{sheet.title}!{cell.coordinate}', None
                             if label in ('核算期间', '计算期间', '结算期间') and i + 1 < len(row):
                                 other = row[i + 1]
-                                if other.value not in (None, ''):
+                                if other.data_type != 'f' and other.value not in (None, ''):
                                     where += ':' + other.coordinate
                                     original = f'{cell.value} | {other.value}'
                                     label += '：' + str(other.value)
@@ -146,24 +146,5 @@ def possible_reference_outputs(files):
     available. The program never sends a probable acceptance answer for the
     model to reverse-engineer.
     """
-    from openpyxl import load_workbook
-    results=[]
-    role=re.compile(r'标准答案|结果参考|参考答案|期望结果|验收答案|expected[_ -]?(?:result|answer)|reference[_ -]?result',re.I)
-    output=re.compile(r'人员汇总|个人汇总|项目核算底稿|奖金结果|提成结果|应发金额|实发金额|应得金额|可分配金额|(?:employee|recipient).{0,20}(?:summary|amount)|(?:expected|final)\s*(?:amount|commission|bonus)',re.I)
-    for path in map(Path,files):
-        if path.suffix.lower() not in ('.xlsx','.xlsm') or not role.search(path.stem):continue
-        book=load_workbook(path,read_only=True,data_only=True)
-        try:
-            actual=[]
-            for sheet in book:
-                if output.search(sheet.title):actual.append({'where':sheet.title,'quote':sheet.title})
-                for row in sheet.iter_rows(min_row=1,max_row=min(15,sheet.max_row or 15),max_col=min(60,sheet.max_column or 60)):
-                    for cell in row:
-                        if isinstance(cell.value,str) and output.search(cell.value) and len(cell.value)<=100:
-                            actual.append({'where':f'{sheet.title}!{cell.coordinate}','quote':cell.value})
-                            if len(actual)>=5:break
-                    if len(actual)>=5:break
-                if len(actual)>=5:break
-            if actual:results.append({'file':path.name,'evidence':actual,'reason':'文件名称标明结果/验收参考，实际工作表又含结果汇总或发放金额字段'})
-        finally:book.close()
-    return results
+    from bonus_agent.material_roles import reference_file_report
+    return [report for path in files if (report:=reference_file_report(path))]

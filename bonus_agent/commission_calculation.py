@@ -77,10 +77,12 @@ def validate_reference_mapping(catalog,result,period,*,scope=None,allow_current_
     for name in ('region_budget','customer_budget'):
         spec=mapped[name];sheet=catalog.sheet(spec)
         from openpyxl.utils import column_index_from_string
-        header=sheet.rows[spec.get('header_row',1)-1][column_index_from_string(spec['columns']['amount'])-1]
-        hit=re.search(r'(?<!\d)(\d{1,2})月',str(header))
-        if hit and int(hit[1])!=int(period[4:]):
-            raise ChainError(f'{name} 绑定到 {header!r}，核算月为 {period}，请核对预算列，不能用其他月份')
+        header=sheet.literal(spec.get('header_row',1),column_index_from_string(spec['columns']['amount']))
+        from bonus_agent.source_months import month_heading
+        if hit:=month_heading(header):
+            try:actual=hit.value(period)
+            except ValueError as exc:raise ChainError(f'{name} 绑定到 {header!r}：{exc}') from exc
+            if actual!=period:raise ChainError(f'{name} 绑定到 {header!r}，核算月为 {period}，请核对预算列，不能用其他月份')
     check_history_coverage(catalog,mapped['history'],period,scope=scope,allow_current_only=allow_current_only,source_key=source_key)
     return mapped
 

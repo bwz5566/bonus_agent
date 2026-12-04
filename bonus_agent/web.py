@@ -43,7 +43,10 @@ from bonus_agent import review as rv
 from bonus_agent import commission_revision as cr
 from bonus_agent.failure import diagnosis_items, explain as explain_failure, retryable, to_text
 from bonus_agent.parsing.docs import PARSERS
-from bonus_agent.case_preflight import check_period_settings, settings_explanation, material_digest
+from bonus_agent.case_preflight import check_period_files, settings_explanation
+from bonus_agent.material_roles import (active_material_paths, material_role_report, reference_explanation,
+    isolate_reference_material, confirm_changed_input, reference_file_report, role_source_digest)
+from bonus_agent.recovery import fingerprint as evidence_hash
 
 ROLES = {"editor": "传材料、答复问题、运行、按模板计算", "approver": "确认结果、发布规则版本"}
 MODES = {"author": "编制", "compute": "计算"}
@@ -308,7 +311,7 @@ class Runner:
                 required = self.registry.get(meta['scenario']).execution in ('sales_commission_v1', 'sales_commission_v2')
             except ScenarioError:
                 pass  # The normal scenario loader reports the actual configuration error.
-        return check_period_settings(self.store.dir(cid) / 'materials', meta, require_period=required)
+        return check_period_files(active_material_paths(self.store.dir(cid)), meta, require_period=required)
 
     def running(self, cid: str) -> bool:
         j = self.jobs.get(cid)
@@ -445,10 +448,32 @@ class Runner:
             # a model client or spending any model budget. Keep the original
             # instructions if the user changes only the case settings.
             from bonus_agent.infra.atomic import write_text
+            role_file=d/'material_preflight.json'
+            role_pending=json.loads(role_file.read_text(encoding='utf-8')) if role_file.is_file() else {}
+            roles=material_role_report(d)
+            materials=active_material_paths(d)
+            role_wait=bool(roles['reports'] or roles['stale'] or roles['errors'] or not materials)
+            original_digest=role_source_digest(d,roles) if role_wait or role_pending.get('waiting') else None
+            if role_pending.get('waiting') and role_pending.get('original_digest')==original_digest and not new and not instruction and not message:
+                instruction=role_pending.get('instruction');message=role_pending.get('message')
+            if role_wait:
+                lines=[reference_explanation(r) for r in roles['reports']]
+                lines += [f'《{r["source_file"]}》原件、归档或输入视图已变化，旧的材料用途确认不能继续使用。' for r in roles['stale']]
+                lines += [r['message'] for r in roles['errors']]
+                if not materials:lines.append('当前没有可用于本次核算的业务材料。')
+                said='\n'.join(lines)
+                write_text(role_file,json.dumps({'waiting':True,'instruction':instruction,'message':message,'original_digest':original_digest},ensure_ascii=False))
+                if not self.store.chat(job.cid) or self.store.chat(job.cid)[-1].get('text')!=said:
+                    self.store.chat_add(job.cid,'agent','智能体',said)
+                self.store.audit(job.cid,job.by,'材料用途待确认或文件待补正',files=[r['file'] for r in roles['reports']],
+                    stale=[r['source_file'] for r in roles['stale']],errors=[r['file'] for r in roles['errors']],model_requests=0)
+                job.result,job.message,job.status='NEEDS_MATERIALS','先处理实际材料用途或文件问题；未调用模型','done'
+                return
+            if role_pending.get('waiting'):write_text(role_file,json.dumps({'waiting':False}))
             settings_file = d / 'settings_preflight.json'
             pending = json.loads(settings_file.read_text(encoding='utf-8')) if settings_file.is_file() else {}
             settings = self.period_report(job.cid, meta)
-            if pending.get('waiting') and pending.get('materials_digest') == (settings['materials_digest'] if settings else material_digest(d / 'materials')):
+            if pending.get('waiting') and pending.get('materials_digest') == (settings['materials_digest'] if settings else evidence_hash(cs.fingerprint(materials))):
                 if not instruction and not message:
                     instruction = pending.get('instruction')
                     message = pending.get('message')
@@ -467,7 +492,7 @@ class Runner:
             scenario = None
             if meta.get("scenario"):          # 编制模式：带上场景说明、输入模板检查和场景记忆
                 from bonus_agent.scenarios.context import prepare
-                scenario = prepare(self.registry, meta["scenario"], [d / "materials"], use_memory=meta.get("memory", True),
+                scenario = prepare(self.registry, meta["scenario"], materials, use_memory=meta.get("memory", True),
                                    period=meta.get("period"))
                 scenario.period_confirmation=meta.get('period_confirmation','')
             budget_dir = d / ".model_budget"
@@ -480,7 +505,7 @@ class Runner:
                                             llm.usage.prompt_tokens + llm.usage.completion_tokens, max_tokens)
                 if error := budget.check(llm):
                     raise RuntimeError(error)
-                ar = run_agent(llm, [d / "materials"], d / "out", resume=not new, max_steps=self.max_steps,
+                ar = run_agent(llm, materials, d / "out", resume=not new, max_steps=self.max_steps,
                                max_tokens=max_tokens, message=message, by=job.by,
                                chat=self.store.chat(job.cid)[:-1] if message else self.store.chat(job.cid),
                                on_step=lambda n, s: self._step(job, d / "out", n, s), should_stop=lambda: job.cancel,
@@ -494,15 +519,25 @@ class Runner:
                                         f"第 {ar.round} 轮没做完（{to_text(ar.error).splitlines()[0]}），"
                                         f"程序自动接着做第 {ar.round + 1} 轮（自动接续第 {auto} 次，最多 {self.auto_continue} 次）。")
                     self.store.audit(job.cid, job.by, "自动接续", round=ar.round + 1)
-                    ar = run_agent(llm, [d / "materials"], d / "out", resume=True, max_steps=self.max_steps,
+                    ar = run_agent(llm, materials, d / "out", resume=True, max_steps=self.max_steps,
                                    max_tokens=max_tokens, by=job.by, chat=self.store.chat(job.cid),
                                    on_step=lambda n, s: self._step(job, d / "out", n, s), should_stop=lambda: job.cancel,
                                    scenario=scenario, period=meta.get("period"), run_budget=budget)
                 budget.persist()
                 expected = sorted((d / "expected").glob("*.xlsx"))
+                if not expected:
+                    # User-confirmed reference originals are local-only.
+                    # A separately uploaded expected workbook takes priority.
+                    candidates=[d/r['reference_archive'] for r in roles['active'] if r.get('reference_archive')]
+                    if len(candidates)==1:expected=candidates
                 if expected and ar.results:
                     from bonus_agent.compare import compare_expected, report
-                    lines = report(compare_expected(ar.results, expected[0]))
+                    try:lines = report(compare_expected(ar.results, expected[0]))
+                    except Exception as exc:
+                        # This is a separate, local acceptance comparison.
+                        # A malformed/ambiguous expected file cannot erase a
+                        # successful formal calculation, nor certify it.
+                        lines=[f'参考文件《{expected[0].name}》未能完成独立比对：{type(exc).__name__}: {exc}。本次正式金额状态未由此改变；请核对参考文件、人员/项目编号及金额列。']
                     text = "\n".join(lines) + "\n"
                     (d / "out" / "expected_check.txt").write_text(text, encoding="utf-8")
                     hist = d / "out" / "history" / f"第{ar.round}轮"     # 每轮的核对结果随该轮存档
@@ -757,7 +792,7 @@ STATUS = {"OK": ("已出结果，待财务核对", "ok"), "NEEDS_CONFIRMATION": 
           "AWAITING_TOTAL_CONFIRMATION": ("总额已独立复核，等待财务确认后继续人员分配", "warn"),
           "REVISION_PENDING": ("已登记财务异议，旧版交付停止，等待修订", "warn"),
           "APPROVED": ("本版本总额已确认，等待人员核验", "warn"),
-         "FAILED": ("未完成", "bad"), "NEEDS_SETTINGS": ("核算设置等待确认", "warn")}
+         "FAILED": ("未完成", "bad"), "NEEDS_SETTINGS": ("核算设置等待确认", "warn"), "NEEDS_MATERIALS": ("材料用途或原件待确认", "warn")}
 
 
 def e(v) -> str:
@@ -787,6 +822,35 @@ def form(action: str, inner: str, csrf: str, upload: bool = False, inline: bool 
     enc = " enctype='multipart/form-data'" if upload else ""
     enc += " style='display:inline'" if inline else ""
     return f"<form method='post' action='{e(action)}'{enc}><input type='hidden' name='csrf' value='{csrf}'>{inner}</form>"
+
+
+def material_roles_section(cid,d,roles,csrf,editor):
+    if not (roles['reports'] or roles['errors'] or roles['stale'] or roles['active']):return ''
+    action=f'/cases/{cid}/material-role';rows=[]
+    for report in roles['reports']:
+        body=f'<p class="warn">{e(reference_explanation(report))}</p>'
+        if editor:
+            hidden=f'<input type="hidden" name="name" value="{e(report["file"])}"><input type="hidden" name="signature" value="{e(report["signature"])}">'
+            choices=''.join(f'<label class="opt"><input type="checkbox" name="columns" value="{e(c["id"])}"> {e(c["sheet"])}!{e(c["column"])}列「{e(c["heading"])}」</label>' for c in report['raw_candidates'])
+            body+=form(action,hidden+'<p><button name="role" value="reference_only">仅作参考，不参与计算</button></p>'
+                +(('<details><summary><b>本文件也含原始业务数据（选择实际原始列）</b></summary>'
+                   '<p>不是全选。只勾选有独立业务依据的输入列；结果、公式、汇总表不进入模型。未选列及原件继续保留。</p>'
+                   +choices+'<p><button name="role" value="raw_view">确认选中列为原始输入，创建输入视图</button></p></details>') if choices else ''),csrf)
+        rows.append(body)
+    reported={r['file'] for r in roles['reports']};errored={r['file'] for r in roles['errors']}
+    for item in roles['stale']:
+        name=item['source_file'];body=f'<p class="warn">《{e(name)}》的原件、归档或旧输入视图已变化，需要重新确定材料用途。</p>'
+        if editor and name not in reported|errored:
+            present=(d/'materials'/name).is_file();role='raw_original' if present else 'absent'
+            label='确认当前新原件为业务输入，不再使用旧视图' if present else '确认本批不使用已缺失原件和旧视图'
+            body+=form(action,f'<input type="hidden" name="name" value="{e(name)}"><input type="hidden" name="signature" value="{e(evidence_hash(item))}"><button name="role" value="{role}">{label}</button>',csrf)
+        rows.append(body)
+    rows.extend(f'<p class="warn">{e(r["message"])}</p>' for r in roles['errors'])
+    for item in roles['active']:
+        explanation={'reference_only':'只作参考，不进入计算','raw_view':f'仅使用已确认的输入视图《{item.get("derived_file")}》',
+            'raw_original':'当前新原件作为输入','absent':'本批不再使用该原件和旧视图'}[item['role']]
+        rows.append(f'<p class="mut">《{e(item["source_file"])}》：{e(explanation)}。已保存确认记录；系统不删除原件。</p>')
+    return '<section id="material-roles"><h2>材料用途与原件核对</h2>'+''.join(rows)+'</section>'
 
 
 def status_text(case: dict | None) -> str:
@@ -1255,7 +1319,9 @@ def create_app(root: str | Path, llm_factory: Callable[[], object], *, max_paral
                                                         f"{memory} <button>保存核算设置</button>（下一轮起生效）</p>", csrf, inline=True) + "</div>")
         else:
             parts.append(f"<p class='mut'>{e(ptext)}</p>")
-        settings_report = runner.period_report(cid, m)
+        roles=material_role_report(d)
+        role_wait=bool(roles['reports'] or roles['stale'] or roles['errors'])
+        settings_report = None if role_wait else runner.period_report(cid, m)
         settings_wait = bool(settings_report and m.get('period_confirmation') != settings_report['signature'])
         last = (case or {}).get("rounds", [{}])[-1] if case else {}
         fixed_saved=cr.state_of(case)
@@ -1267,6 +1333,7 @@ def create_app(root: str | Path, llm_factory: Callable[[], object], *, max_paral
             pending_confirmations=[]
             try:cr.validate_current(out,case,final=last.get('status')=='OK')
             except cs.ConfirmError as err:current_issue=str(err)
+            if role_wait:current_issue=current_issue or '当前有材料用途或原件尚待确认，原有状态不代表本批有效交付。'
             if not current_issue and fixed_saved.get('status')=='AWAITING_TOTAL_CONFIRMATION':
                 # Avoid hashing the entire basis and validating the original
                 # materials twice in one page render. The actual POST still
@@ -1277,6 +1344,7 @@ def create_app(root: str | Path, llm_factory: Callable[[], object], *, max_paral
         info = f"<p>{status_text(case)}</p>"
         if settings_wait and not busy:
             info += '<p class="warn">当前核算设置需确认；下一次计算不会在确认前发送模型请求。以下保留已有轮次的状态。</p>'
+        if role_wait:info+='<p class="warn">当前有实际材料用途或文件待核对；确认前不发送模型请求。</p>'
         if current_issue:info+=f"<p class='warn'>{e(current_issue)} 历史文件可查看，不是当前有效交付。</p>"
         if not busy and not current_issue and fixed_saved and fixed_saved.get('status')=='FAILED':
             diagnostic=fixed_saved.get('adaptive_diagnostic') or {}
@@ -1325,6 +1393,8 @@ def create_app(root: str | Path, llm_factory: Callable[[], object], *, max_paral
             action = '<p>智能体正在处理，已完成的部分会保存。</p>'
             if editor and job and job.status == 'running':
                 action += form(f'/cases/{cid}/stop', '<button>停止</button>' if not job.cancel else '<p class="mut">正在停止……</p>', csrf)
+        elif role_wait:
+            action='<p>先在<a href="#material-roles">材料用途与原件核对</a>确认文件用途或补正实际原件。程序不会将参考答案当作计算材料。</p>'
         elif settings_wait:
             declared=settings_report['declared']
             action = '<p class="warn"><b>先核对核算期间</b>：'+('材料写的是 '+e('、'.join(declared)) if declared else '材料中未找到明确的本次核算期间')+'，当前设置为 '+e(settings_report['selected'] or '未填写')+'。</p>'
@@ -1354,10 +1424,12 @@ def create_app(root: str | Path, llm_factory: Callable[[], object], *, max_paral
             action += '<p><a href="#questions">查看仍未回答的问题</a></p>'
         if action:
             parts.append(f"<section class='action-panel' id='next-action'><h2>下一步操作</h2>{action}</section>")
+        roles_section=material_roles_section(cid,d,roles,csrf,editor)
+        if roles_section:parts.append(roles_section)
         parts.append(f"<section><h2>状态</h2>{info}</section>")
         # Approval is the primary next action, not buried under revision forms,
         # logs and historical downloads. Viewers can see exactly why it is disabled.
-        if not settings_wait:
+        if not settings_wait and not role_wait:
             parts.append(basis_confirmation_section(cid,out,case,csrf,approver,busy,current_issue,pending=pending_confirmations))
         # Fixed-chain progress uses actual per-node receipts, not number of
         # generic tool calls. A running CLI acceptance writes the same atomic
@@ -1415,6 +1487,11 @@ def create_app(root: str | Path, llm_factory: Callable[[], object], *, max_paral
             notice=settings_explanation(settings_report)
             if not chat_messages or chat_messages[-1].get('text')!=notice:
                 msgs+=f"<div class='msg agent'><div class='mut'>系统 · 当前核算设置检查</div><div class='bubble'>{e(notice)}</div></div>"
+        if role_wait:
+            notice='\n'.join([reference_explanation(r) for r in roles['reports']]+[r['message'] for r in roles['errors']]
+                +[f'《{r["source_file"]}》原件或输入视图已变更，旧材料用途需重新核对。' for r in roles['stale']])
+            if not chat_messages or chat_messages[-1].get('text')!=notice:
+                msgs+=f"<div class='msg agent'><div class='mut'>系统 · 材料原件检查</div><div class='bubble'>{e(notice)}</div></div>"
         if busy and job and job.steps:
             msgs += "<div class='msg agent'><div class='bubble mut'>正在处理……</div></div>"
         box = form(f"/cases/{cid}/chat", "<textarea name='text' rows='3' placeholder='直接问结果（如：E001 的季度奖怎么算的？），"
@@ -1586,6 +1663,29 @@ def create_app(root: str | Path, llm_factory: Callable[[], object], *, max_paral
             if len(data) > MAX_UPLOAD:
                 raise HTTPException(413, f"{name} 超过 {MAX_UPLOAD // 1024 // 1024} MB")
             got.append((name, data))
+        # A browser directory upload may contain a.xlsx from two folders.
+        # Preserve both distinct payloads rather than letting the second
+        # overwrite the first before the source inventory sees either.
+        if area=='materials' and not single:
+            unique=[];allocated={};existing={p.name.casefold():p for p in (d/area).iterdir() if p.is_file()}
+            alias_originals={}
+            for name,data in got:
+                digest=hashlib.sha256(data).hexdigest();original=name
+                if name.casefold() in allocated:
+                    if allocated[name.casefold()]==digest:continue
+                    stem=Path(name).stem;suffix=Path(name).suffix
+                    for width in (12,24,64):
+                        name=f'{stem}-{digest[:width]}{suffix}';key=name.casefold()
+                        if key in allocated and allocated[key]==digest:break
+                        if key not in allocated and (key not in existing or cs.sha256(existing[key])==digest):break
+                    else:raise HTTPException(409,f'《{original}》同名材料冲突，不能覆盖其他文件；请为不同原件指定不同文件名。')
+                key=name.casefold()
+                if key in allocated and allocated[key]==digest:continue
+                if key in existing:name=existing[key].name
+                if name!=original:alias_originals[name]=original
+                allocated[key]=digest;unique.append((name,data))
+            got=unique
+        else:alias_originals={}
         saved = []
         try:
             with cs.case_lock(d/'out'):
@@ -1602,7 +1702,7 @@ def create_app(root: str | Path, llm_factory: Callable[[], object], *, max_paral
                     (d / area / name).write_bytes(data)
                     saved.append(name)
                     store.audit(cid, u["display"], "上传" + ("期望结果" if area == "expected" else "材料"), file=name,
-                                sha256=hashlib.sha256(data).hexdigest(), size=len(data))
+                                sha256=hashlib.sha256(data).hexdigest(), size=len(data),**({'original_name':alias_originals[name]} if name in alias_originals else {}))
         except (cr.RevisionError,cs.CaseBusyError) as err:raise HTTPException(409,str(err)) from None
         return saved
 
@@ -1611,6 +1711,32 @@ def create_app(root: str | Path, llm_factory: Callable[[], object], *, max_paral
         need(u, "editor")
         names = await _upload(request, u, cid, "materials")
         return back(cid, f"已上传 {len(names)} 个文件，点“运行下一轮”处理")
+
+    @app.post('/cases/{cid}/material-role')
+    async def confirm_material_role(cid: str, request: Request, u: dict = Depends(user)):
+        need(u,'editor')
+        d=case_dir(cid);idle(cid);f=await posted(request,u)
+        name=str(f.get('name',''));signature=str(f.get('signature',''));role=str(f.get('role',''))
+        try:
+            if safe_name(name)!=name:raise ValueError('需选择案卷中实际材料')
+            with cs.case_lock(d/'out'):
+                obj=cs.load_case(d/'out')
+                if role in ('raw_original','absent'):
+                    record=confirm_changed_input(d,name,role,signature,by=u['display'])
+                else:
+                    p=inside(d/'materials',name)
+                    report=reference_file_report(p)
+                    if not report or not hmac.compare_digest(report['signature'],signature):raise ValueError('材料内容或候选列已变化，请重新核对。')
+                    if p.resolve() not in {v.resolve() for v in active_material_paths(d)}:raise ValueError('该原件的用途已确认；没有重复修改材料。')
+                    record=isolate_reference_material(d,report,role,f.getlist('columns'),by=u['display'])
+                if cr.state_of(obj):
+                    cr.submit_locked(d/'out',obj,by=u['display'],kind='material_correction',
+                        description=f'财务核对《{name}》的实际用途：{role}。保留原件和确认历史。',source_changes=[d/'materials'/name])
+        except (ValueError,KeyError,cs.CaseBusyError,cr.RevisionError) as err:
+            return back(cid,'未完成本次材料用途确认：'+str(err))
+        store.audit(cid,u['display'],'确认实际材料用途',file=name,role=role,derived=record.get('derived_file'))
+        store.chat_add(cid,'agent','智能体',f'已保存《{name}》的实际用途确认。原件及历史保留；之后只把确认参与核算的材料交给模型。')
+        return back(cid,'材料用途已保存，请在下一步操作开始或继续核算')
 
     @app.post("/cases/{cid}/expected")
     async def upload_expected(cid: str, request: Request, u: dict = Depends(user)):

@@ -27,7 +27,7 @@ def to_decimal(v) -> Decimal:
     if isinstance(v, str):
         s = v.strip().replace(",", "").replace("，", "")
         scale = Decimal(1)
-        for suffix, k in (("%", Decimal("0.01")), ("万", Decimal(10000)), ("亿", Decimal(10) ** 8)):
+        for suffix, k in (("%", Decimal("0.01")), ("‰", Decimal("0.001")), ("万", Decimal(10000)), ("亿", Decimal(10) ** 8)):
             if s.endswith(suffix):
                 s, scale = s[:-len(suffix)].strip(), k
                 break

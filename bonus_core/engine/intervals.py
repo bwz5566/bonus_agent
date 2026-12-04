@@ -22,13 +22,13 @@ class Interval:
     symbol: str | None = None
 
 
-_NUM = r'[+-]?(?:\d+(?:\.\d+)?|\.\d+)(?:%|万元|亿元|万|亿|元)?'
+_NUM = r'[+-]?(?:\d+(?:\.\d+)?|\.\d+)(?:%|‰|万元|亿元|万|亿|元)?'
 _SYMBOL = r'(?:[^\W\d]|_)\w*'
 _CMP = r'(?:<=|>=|<|>)'
 _REVERSE_CMP = {'<': '>', '<=': '>=', '>': '<', '>=': '<='}
 _MARK = r'\((?:不?含)(?:' + _NUM + r')?\)'
-_PART = re.compile(r'([+-]?(?:\d+(?:\.\d+)?|\.\d+))(%|万元|亿元|万|亿|元)?\Z')
-_SCALE = {'%': D('.01'), '元': D(1), '万': D(10000), '万元': D(10000),
+_PART = re.compile(r'([+-]?(?:\d+(?:\.\d+)?|\.\d+))(%|‰|万元|亿元|万|亿|元)?\Z')
+_SCALE = {'%': D('.01'), '‰': D('.001'), '元': D(1), '万': D(10000), '万元': D(10000),
           '亿': D(100000000), '亿元': D(100000000)}
 
 
@@ -48,7 +48,7 @@ def _parts(text):
 def _value(text, percent, default_unit=None):
     n, unit = _parts(text)
     unit = unit or default_unit or ('%' if percent else '元')
-    if unit not in _SCALE or (unit == '%') != percent:
+    if unit not in _SCALE or (unit in ('%','‰')) != percent:
         raise ValueError(f'区间端点 {text!r} 的单位与指标不一致')
     return n * _SCALE[unit]
 

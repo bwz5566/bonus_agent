@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import re
+import unicodedata
 from dataclasses import dataclass, field
 from datetime import date, datetime, timedelta
 from decimal import Decimal, InvalidOperation
@@ -55,13 +56,13 @@ def convert(value, fd: FieldDef):
             d = Decimal(str(value))
         else:
             s = _NUM_CLEAN.sub("", str(value))
-            pct = s.endswith("%")
+            pct = s.endswith(("%", "‰"))
             try:
                 d = Decimal(s[:-1] if pct else s)
             except InvalidOperation:
                 raise ConvertError(f"无法解析为数字: {value!r}") from None
             if pct:
-                d = d / Decimal(100)
+                d = d / Decimal(100 if s.endswith('%') else 1000)
         if not d.is_finite():
             raise ConvertError(f"数值必须是有限数字: {value!r}")
         if t == "money" and fd.unit == "万元":
@@ -96,7 +97,7 @@ def to_bool(value) -> bool:
     raise ConvertError(f"无法解析为是/否: {value!r}")
 
 
-_DATE = re.compile(r"^(\d{4})\s*[-/.年]\s*(\d{1,2})(?:\s*[-/.月]\s*(\d{1,2})\s*日?)?\s*月?")
+_DATE = re.compile(r"(\d{4})\s*[-/.年]\s*(\d{1,2})(?:\s*[-/.月]\s*(\d{1,2})\s*日?)?\s*(?:月份|月)?")
 
 
 def to_date(value) -> date:
@@ -113,10 +114,16 @@ def _to_date(value) -> date:
         if 20000 < value < 80000:  # Excel 序列号
             return date(1899, 12, 30) + timedelta(days=int(value))
         value = str(int(value))
-    s = str(value).strip()
+    s = unicodedata.normalize('NFKC',str(value)).strip()
     if re.fullmatch(r"\d{6}|\d{8}", s):  # 202601 / 20260115
         s = f"{s[:4]}-{s[4:6]}" + (f"-{s[6:]}" if len(s) == 8 else "")
-    m = _DATE.match(s)
+    # Exact ISO timestamps are legitimate dates. Other suffixes, notably a
+    # month range or a budget label, cannot be silently interpreted as its
+    # first date. The separate period parser owns actual date intervals.
+    if re.fullmatch(r'\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?(?:Z|[+-]\d{2}:\d{2})?',s):
+        try:return datetime.fromisoformat(s.replace('Z','+00:00')).date()
+        except ValueError:pass
+    m = _DATE.fullmatch(s)
     if m:
         try:
             return date(int(m[1]), int(m[2]), int(m[3] or 1))

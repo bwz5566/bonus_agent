@@ -113,7 +113,7 @@ def _physical_ids(value):
 def _summary(ds):
     return {'label':ds.get('label'),'purpose':ds.get('purpose'),'fields':deepcopy(ds.get('fields',{})),
             'grain':ds.get('grain'),'relationships':ds.get('relationships',[]),'rules':ds.get('rules',[]),
-            'sources':[{k:deepcopy(v) for k,v in s.items() if k in ('sheet','header_row','start_row','end_row','columns','constants','skip','excluded_ranges','absent_fields','unpivot')} for s in ds.get('sources',[])]}
+            'sources':[{k:deepcopy(v) for k,v in s.items() if k in ('sheet','header_row','header_rows','start_row','end_row','columns','constants','skip','excluded_ranges','absent_fields','unpivot','row_scope')} for s in ds.get('sources',[])]}
 
 
 def mapping_review_facets(data,candidate,*,field_chunk=DEFAULT_FIELD_CHUNK,rule_chunk=12):

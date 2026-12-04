@@ -19,11 +19,12 @@ from bonus_core.dsl.models import to_decimal
 from bonus_core.engine.adaptive import ProgramError,Record,Dataset,Inputs,Schedule,contract,names
 from bonus_core.engine.intervals import parse_interval,ordered_intervals,Interval
 from bonus_agent.adaptive_rules import normalized,explicit_rounding_precisions
+from bonus_agent.source_months import month_heading
 
 
 FIELD_KINDS={'text','id','number','money','ratio','month','date','bool'}
-UNITS={'raw','percent','wan','yi'}
-UNIT_SCALE={'raw':D(1),'percent':D('.01'),'wan':D(10000),'yi':D(100000000)}
+UNITS={'raw','percent','permille','wan','yi'}
+UNIT_SCALE={'raw':D(1),'percent':D('.01'),'permille':D('.001'),'wan':D(10000),'yi':D(100000000)}
 
 
 def convert_value(value,spec,*,location='',unit=None):
@@ -43,11 +44,13 @@ def convert_value(value,spec,*,location='',unit=None):
         if kind not in ('number','money','ratio') or unit not in UNITS:raise ValueError(f'未知字段类型或单位 {kind}/{unit}')
         if isinstance(value,str):
             raw=unicodedata.normalize('NFKC',value).strip()
-            suffix=next((s for s in ('万元','亿元','%','万','亿','元') if raw.endswith(s)),None)
+            suffix=next((s for s in ('万元','亿元','%','‰','万','亿','元') if raw.endswith(s)),None)
             if suffix is not None:
-                if kind=='ratio' and suffix!='%' or kind=='money' and suffix=='%':raise ValueError('数值后缀与指标单位不符')
-                explicit={'万元':'wan','万':'wan','亿元':'yi','亿':'yi','%':'percent','元':'raw'}[suffix]
+                if kind=='ratio' and suffix not in ('%','‰') or kind=='money' and suffix in ('%','‰'):raise ValueError('数值后缀与指标单位不符')
+                explicit={'万元':'wan','万':'wan','亿元':'yi','亿':'yi','%':'percent','‰':'permille','元':'raw'}[suffix]
                 return to_decimal(raw[:-len(suffix)])*UNIT_SCALE[explicit]
+        if kind=='money' and unit in ('percent','permille') or kind=='ratio' and unit in ('wan','yi'):
+            raise ValueError('声明单位与指标类型不符')
         return to_decimal(value)*UNIT_SCALE[unit]
     except (ValueError,TypeError,ChainError,ArithmeticError) as exc:
         raise ProgramError(f'{location} 原值 {value!r} 不能按 {kind}/{unit} 转换：{exc}',owner='scope_mapping',kind='data',location=location) from exc
@@ -70,6 +73,157 @@ def _check_value(value,spec,location,owner):
     if 'allowed' in spec:
         if not isinstance(spec['allowed'],list) or value not in [convert_value(x,{**spec,'nullable':False,'unit':'raw'},location=location) for x in spec['allowed']]:
             raise ProgramError(f'{location} 原值 {value!r} 不在授权值域 {spec["allowed"]}',owner=owner,kind='data',location=location,rules=spec.get('rules',[]))
+
+
+def source_unpivot_columns(source):
+    """Physical column identities of a source-backed one-to-many view."""
+    u=source.get('unpivot')
+    raw=u.get('columns',[]) if isinstance(u,dict) else []
+    return [c.get('column') if isinstance(c,dict) else c for c in raw]
+
+
+def physical_field_columns(source,field):
+    """A field can be produced by actual data columns or actual header cells."""
+    binding=source.get('columns',{}).get(field)
+    if binding is not None:return [binding.get('column') if isinstance(binding,dict) else binding]
+    u=source.get('unpivot')
+    if isinstance(u,dict) and field in (u.get('label'),u.get('value')):return source_unpivot_columns(source)
+    constant=source.get('constants',{}).get(field)
+    if isinstance(constant,dict) and constant.get('sheet')==source.get('sheet') and constant.get('row') in source.get('header_rows',[source.get('header_row')]):
+        col=constant.get('column')
+        return [get_column_letter(col) if type(col) is int else col] if col is not None else []
+    return []
+
+
+def validate_row_scope_authority(datasets,obligations,*,owner='scope_mapping'):
+    """A read-window restriction is operative only with actual reviewed rules.
+
+    This does not infer a partial-year filter from a date column's name.
+    Independent source review still checks the real relation and its scope.
+    """
+    for name,ds in datasets.items():
+        for source in ds.get('sources',[]):
+            scope=source.get('row_scope')
+            if scope is None:continue
+            if not isinstance(scope,dict) or not isinstance(scope.get('rules'),list) or not scope['rules']:
+                raise ProgramError('来源行期间范围须引用本批已审核原文',owner=owner,kind='coverage',dataset=name)
+            actual=[obligations[r] for r in scope['rules'] if r in obligations and obligations[r].get('kind')!='output']
+            if len(actual)!=len(scope['rules']) or any(not str(r.get('quote','')).strip() for r in actual):
+                raise ProgramError('来源行期间范围引用了不存在或非业务计算原文；不能通过未确认的缩小范围绕过取数错误',owner=owner,kind='coverage',dataset=name,rules=scope['rules'])
+            combined='；'.join(normalized(r['quote']) for r in actual)
+            window=scope.get('window')
+            period_words=r'本期|当期|核算期|核算月|本月|当月|所选期间|当前期间|结算期'
+            if window=='period':
+                proved=bool(re.search(rf'(?:仅|只|限于|限定|范围(?:为|是))[^。；]{{0,40}}(?:{period_words})|(?:{period_words})[^。；]{{0,16}}(?:以外|之外).{{0,10}}(?:不参与|不纳入|排除|剔除)',combined))
+                history=[obligations[r]['quote'] for r in ds.get('rules',[]) if r in obligations and requires_history(obligations[r]['quote'])]
+                if history:raise ProgramError('当前数据集还承担实际历史/跨月累计取数义务，不能在材料读取前仅保留本期。保留历史或按真实规则分开当前与历史数据集。',owner=owner,kind='coverage',dataset=name,rules=scope['rules'],
+                    details={'failure_code':'source_period_scope','scope':scope,'actual_quotes':[r['quote'] for r in actual],'historical_quotes':history})
+            elif window=='year_to_date':proved=bool(re.search(r'年初|本年|当年|1月|一月',combined) and re.search(r'累计|至|到',combined))
+            else:proved=bool(re.search(r'此前|以前|截止|截至|历史|累计|至本|到本',combined))
+            if not proved:raise ProgramError('所引用的真实原文没有授权该来源读取窗口；保留历史原始行，或引用适用的明确期间规则后再核验',owner=owner,kind='coverage',dataset=name,rules=scope['rules'],
+                details={'failure_code':'source_period_scope','scope':scope,'actual_quotes':[r['quote'] for r in actual]})
+
+
+def requires_history(quote):
+    text=normalized(quote)
+    return bool(re.search(r'历史(?:数据|明细|期间|月|出货|销售|金额|记录|业务)|跨月|前[一二三四五六七八九十\d]+个?月|上月|上期|往期|滚动|(?:年初|1月|一月|本年|当年).{0,20}(?:累计|至|到)|累计.{0,18}(?:至|到|月|年)|平均(?:出货|销售|收入|交易)',text) and
+        not re.search(r'(?:不得|不使用|不读取|不纳入|排除|不保留|不含).{0,8}历史',text))
+
+
+def repair_authorized_source_window(catalog,candidate,error,obligations,*,period):
+    """One reversible contract repair, only on an actual proven irrelevant row.
+
+    No inference from the accounting month alone. If the batch contains a
+    historical dependency, a human/model must distinguish the sources; this
+    local repair never narrows it. The caller runs the whole validator and
+    sends the changed candidate to independent review before acceptance.
+    """
+    from copy import deepcopy
+    details=error.details;dataset=error.dataset;index=details.get('source_view');row=details.get('physical_row')
+    ds=candidate.get('datasets',{}).get(dataset) if isinstance(candidate,dict) else None
+    if (not isinstance(ds,dict) or type(index) is not int or type(row) is not int or error.kind not in ('data','material')
+        or not isinstance(ds.get('sources'),list) or not 0<=index<len(ds['sources'])
+        or any(requires_history(r.get('quote','')) for r in obligations.values())):return None
+    source=ds['sources'][index]
+    if source.get('row_scope') or source.get('unpivot'):return None
+    fields=ds.get('fields',{});dates=[f for f,c in fields.items() if c.get('kind') in ('month','date') and f in source.get('columns',{})]
+    if len(dates)!=1 or dates[0]==details.get('field'):return None
+    field=dates[0];col=source['columns'][field];col=col.get('column') if isinstance(col,dict) else col
+    try:
+        from bonus_core.data.period import Period
+        sheet=catalog.sheets[source['sheet']];ci=column_index_from_string(col);loc=f'{sheet.file}/{sheet.name}!{col}{row}'
+        actual=convert_value(sheet.literal(row,ci,merge='group'),fields[field],location=loc)
+        selected=Period.parse(period)
+        if selected is None or selected.contains(actual) is not False:return None
+        for rid in ds.get('rules',[]):
+            if rid not in obligations:continue
+            repaired=deepcopy(candidate);target=repaired['datasets'][dataset]['sources'][index]
+            target['row_scope']={'field':field,'window':'period','rules':[rid]}
+            try:
+                validate_row_scope_authority({dataset:repaired['datasets'][dataset]},obligations,owner=error.owner)
+                result,proof=read_datasets(catalog,{dataset:repaired['datasets'][dataset]},period=period,owner=error.owner)
+            except (ProgramError,ChainError):continue
+            excluded=proof[dataset]['excluded']
+            if result[dataset].rows and any(x.get('source_view')==index and x.get('physical_row')==row and x.get('period_scope') for x in excluded):
+                return repaired,{'dataset':dataset,'source_view':index,'row_period_location':loc,'actual_period':str(actual),
+                    'selected_period':selected.label,'actual_scope_rule':{'id':rid,'quote':obligations[rid]['quote']},
+                    'selected_rows':len(result[dataset].rows),'excluded_rows':len(excluded)}
+    except (ProgramError,ChainError,ValueError,KeyError,TypeError,IndexError):return None
+    return None
+
+
+def _unpivot_view(sheet,source,fields,period,owner):
+    if 'unpivot' not in source:return None,[]
+    u=contract(source['unpivot'],required=('columns','label','value'),optional=('label_row','rules'),label='宽表展开',owner=owner)
+    label,value=u['label'],u['value'];columns=source_unpivot_columns(source)
+    if label==value or label not in fields or value not in fields or not columns or any(not isinstance(c,str) or not re.fullmatch(r'[A-Z]{1,3}',c) for c in columns) or len(columns)!=len(set(columns)):
+        raise ProgramError('宽表展开需要实际不重复的物理列、不同的标签字段与数值字段',owner=owner,kind='binding')
+    if 'label_row' in u and u['label_row'] not in sheet.header_indices(source):
+        raise ProgramError('宽表标签必须来自实际选定的表头层，不能自行指定月份或类别',owner=owner,kind='binding')
+    result=[];seen=set()
+    for raw,col in zip(u['columns'],columns):
+        if isinstance(raw,dict):
+            contract(raw,required=('column','unit'),label='宽表单列单位',owner=owner)
+            if raw['unit'] not in UNITS:raise ProgramError('宽表列单位无效',owner=owner)
+        index=column_index_from_string(col)
+        row=u.get('label_row',source['header_row'])
+        actual=sheet.literal(row,index,display=True,merge='header') if 'label_row' in u else sheet.header_label(source,index,verify=True)
+        loc=f'{sheet.file}/{sheet.name}!{col}{row}'
+        if actual in (None,''):raise ProgramError(f'{loc} 宽表列缺实际表头',owner=owner,kind='binding',location=loc)
+        if fields[label]['kind']=='month':
+            heading=month_heading(actual)
+            try:
+                if not heading:raise ValueError('实际标题没有可识别的年月')
+                converted=heading.value(period)
+            except ValueError as exc:raise ProgramError(f'{loc}「{actual}」不能作为独立月份展开：{exc}',owner=owner,kind='binding',location=loc,
+                details={'failure_code':'source_month_axis','actual_heading':str(actual),'expected_period':period}) from exc
+        else:converted=convert_value(actual,fields[label],location=loc)
+        if converted in seen:
+            raise ProgramError(f'{loc} 宽表展开后的实际标签 {converted!r} 重复；须明确区分单位、层级或实际业务粒度',owner=owner,kind='duplicate',location=loc)
+        seen.add(converted)
+        result.append({'column':col,'index':index,'label':converted,'heading':string(actual),'header_source':loc,
+                       'unit':raw.get('unit') if isinstance(raw,dict) else None})
+    return u,result
+
+
+def _source_row_scope(source,ds,fields,period,owner):
+    """An explicit, rule-cited read window, not an implicit month filter.
+
+    Historical datasets remain complete by default. A source-scoped window
+    verifies its date first, then only materializes the selected row fields.
+    The compiler separately proves the authority of the scope rule.
+    """
+    if 'row_scope' not in source:return None,None
+    from bonus_core.data.period import Period
+    scope=contract(source['row_scope'],required=('field','window','rules'),optional=('reason',),label='来源行期间范围',owner=owner)
+    field=scope['field']
+    if field not in fields or fields[field]['kind'] not in ('month','date') or scope['window'] not in ('period','year_to_date','to_date'):
+        raise ProgramError('来源行范围必须使用真实日期/月字段和明确的期间窗口',owner=owner,kind='binding')
+    if not names(scope['rules'],'来源行范围原文',owner) or not set(scope['rules'])<=set(ds['rules']):
+        raise ProgramError('提前限定来源行必须有本数据集实际适用的范围原文，不能为了跳过异常擅自缩小历史数据',owner=owner,kind='coverage')
+    selected=Period.parse(period)
+    if selected is None:raise ProgramError('来源行范围需要真实核算期间',owner=owner,kind='binding')
+    return scope,selected.window(scope['window'])
 
 
 def _explicit_column_mentions(catalog,heading):
@@ -138,7 +292,13 @@ def preserve_explicit_source_columns(catalog,before,after,*,owner):
 
 
 def read_datasets(catalog: Catalog, specs: dict, *, period, owner='scope_mapping'):
-    """Build datasets and an exhaustive physical-row coverage report."""
+    """Build source-backed logical views, retaining actual physical evidence.
+
+    Coverage is relative to the declared physical table, not every side note
+    in a worksheet. Period windows and wide-column labels are resolved before
+    value conversion. A real merged group label may be inherited, whereas
+    a merged monetary value is never multiplied across rows.
+    """
     if not isinstance(specs,dict):raise ProgramError('数据集合同须为对象',owner=owner)
     result={};diagnostics={}
     for name,ds in specs.items():
@@ -147,10 +307,7 @@ def read_datasets(catalog: Catalog, specs: dict, *, period, owner='scope_mapping
             if ds.get('purpose','business') not in ('business','lookup'):raise ProgramError(f'{name} 数据用途无效',owner=owner)
             fields=ds['fields']
             if not isinstance(fields,dict) or not fields:raise ProgramError(f'{name} 缺少语义字段',owner=owner)
-            for f,s in fields.items():_field_spec(s,f,owner)
-            # Missing citation metadata does not supply a business rule.
-            # The actual grain, keys and duplicate policy remain mandatory,
-            # and coverage() still rejects any unbound operative clause.
+            for f,sp in fields.items():_field_spec(sp,f,owner)
             grain=contract(ds['grain'],required=('kind','keys','duplicates'),optional=('rules',),label=f'{name} 数据粒度',owner=owner)
             grain={**grain,'rules':grain.get('rules',[])}
             names(grain['rules'],f'{name} 粒度规则引用',owner,nonempty=False)
@@ -160,12 +317,18 @@ def read_datasets(catalog: Catalog, specs: dict, *, period, owner='scope_mapping
             if not set(keys)<=set(fields):raise ProgramError(f'{name} 粒度键不在字段合同中',owner=owner)
             if not isinstance(ds['sources'],list) or not ds['sources']:raise ProgramError(f'{name} 没有实际材料',owner=owner)
             nowhere={f for f in fields if all(isinstance(src,dict) and isinstance(src.get('absent_fields'),dict) and f in src['absent_fields'] for src in ds['sources'])}
-            rows=[];seen_physical=set();excluded=[];source_summary=[];seen_keys={};ranges_by_sheet=defaultdict(list);headers_by_sheet=defaultdict(set);outside_by_sheet=defaultdict(list)
-            for src in ds['sources']:
-                contract(src,required=('sheet','header_row','columns'),optional=('start_row','end_row','skip','constants','excluded_ranges','absent_fields'),label=f'{name} 物理来源',owner=owner)
-                sheet=catalog.sheet(src);h=src['header_row'];cols=src['columns'];constants=src.get('constants',{});absent=src.get('absent_fields',{})
+            rows=[];seen_physical=set();seen_row_modes={};excluded=[];source_summary=[];seen_keys={}
+            ranges_by_sheet=defaultdict(list);headers_by_sheet=defaultdict(set);outside_by_sheet=defaultdict(list)
+            projected_by_sheet=defaultdict(set);unrelated={}
+            for source_number,src in enumerate(ds['sources']):
+                contract(src,required=('sheet','header_row','columns'),optional=('start_row','end_row','skip','constants','excluded_ranges','absent_fields','header_rows','unpivot','row_scope'),label=f'{name} 物理来源',owner=owner)
+                sheet=catalog.sheet(src);h=src['header_row'];hrows=sheet.header_indices(src)
+                cols=src['columns'];constants=src.get('constants',{});absent=src.get('absent_fields',{})
                 if not all(isinstance(v,dict) for v in (cols,constants,absent)):raise ProgramError(f'{name}/{sheet.id} columns/constants/absent_fields 必须是对象',owner=owner)
-                supplied=set(cols)|set(constants)|set(absent);overlap=(set(cols)&set(constants))|(set(cols)&set(absent))|(set(constants)&set(absent))
+                u,pivots=_unpivot_view(sheet,src,fields,period,owner)
+                generated={u['label'],u['value']} if u else set()
+                groups=[set(cols),set(constants),set(absent),generated]
+                supplied=set().union(*groups);overlap={f for f in supplied if sum(f in g for g in groups)>1}
                 if overlap or supplied!=set(fields):
                     missing=sorted(set(fields)-supplied);extra=sorted(supplied-set(fields))
                     raise ProgramError(f'{name}/{sheet.id} 语义字段绑定不完整：未绑定 {missing}，多余 {extra}，重复 {sorted(overlap)}。若本来源确实没有可空字段，需以 absent_fields 明确实际缺列证据，不能猜测映射或填0。',owner=owner,kind='contract',details={'missing_fields':missing,'extra_fields':extra,'overlap':sorted(overlap),'source':sheet.file+'/'+sheet.name})
@@ -176,12 +339,11 @@ def read_datasets(catalog: Catalog, specs: dict, *, period, owner='scope_mapping
                         units[f]=c['unit'];c=c['column']
                         if units[f] not in UNITS:raise ProgramError(f'{name}.{f} 未知列单位',owner=owner)
                     raw_cols[f]=c
-                sheet.validate({'sheet':sheet.id,'header_row':h,'columns':raw_cols},tuple(raw_cols),allow_empty=True)
+                sheet.validate({**src,'columns':raw_cols},tuple(raw_cols),allow_empty=True)
                 indices={k:column_index_from_string(v) for k,v in raw_cols.items()}
-                # Explicit field constants must be traceable to an actual
-                # document/cell or the selected period, not model inventions.
+                if set(indices.values())&{v['index'] for v in pivots}:raise ProgramError('宽表值列不能同时作为另一个普通字段重复读取',owner=owner,kind='binding')
                 constant_values={};constant_locations={}
-                headers={normalized(string(v)) for v in sheet.rows[h-1] if string(v).strip()}
+                headers={normalized(string(v)) for v in sheet.header_values(src) if string(v).strip()}
                 for f,proof in absent.items():
                     contract(proof,required=('reason','rules'),label=f'{name}.{f} 来源缺列',owner=owner)
                     if not fields[f]['nullable'] or f in keys or not isinstance(proof['reason'],str) or not proof['reason'].strip():
@@ -192,38 +354,66 @@ def read_datasets(catalog: Catalog, specs: dict, *, period, owner='scope_mapping
                         col=other.get('columns',{}).get(f)
                         if isinstance(col,dict):col=col.get('column')
                         if not col:continue
-                        try:known.add(normalized(catalog.sheet(other).literal(other['header_row'],column_index_from_string(col))))
+                        try:known.add(normalized(catalog.sheet(other).header_label(other,column_index_from_string(col))))
                         except (ChainError,ValueError,TypeError,KeyError):continue
                     if headers&known:raise ProgramError(f'{name}/{sheet.id} 声明缺列的 {f} 实际存在已知表头 {sorted(headers&known)}，必须真实绑定',owner=owner,kind='binding')
                     constant_values[f]=None;constant_locations[f]=f'{sheet.file}/{sheet.name}!{h}：来源未提供 {f}；{proof["reason"]}'
+                from bonus_core.data.period import Period
+                window=Period.parse(period)
                 for f,source in constants.items():
                     if source=={'period':'month'}:
-                        from bonus_core.data.period import Period
-                        window=Period.parse(period)
                         if window is None or window.months!=1:raise ProgramError('跨月核算不能把整个期间赋成一个月份常量；必须读取实际期间列或分月源',owner=owner,kind='binding')
                         constant_values[f]=convert_value(window.end.strftime('%Y%m'),fields[f],location=f'{name}.{f} 核算期')
                         constant_locations[f]='本版核算期间'
                     else:
                         literal,loc=read_literal(catalog,source)
+                        # A source-backed month header is different from a
+                        # general date scalar. Resolve its year explicitly.
+                        header_source=(isinstance(source,dict) and source.get('sheet')==sheet.id and source.get('row') in hrows and fields[f]['kind']=='month')
+                        axis=month_heading(literal) if header_source else None
+                        if axis:
+                            try:literal=axis.value(window)
+                            except ValueError as exc:raise ProgramError(f'{loc} 不是可唯一确定的月份：{exc}',owner=owner,kind='binding',location=loc) from exc
                         constant_values[f]=convert_value(literal,fields[f],location=loc)
                         constant_locations[f]=loc
-                # A monthly budget/other wide column with an explicit month
-                # in its header must not be bound to the wrong current period.
+                fixed_months={v for f,v in constant_values.items() if f in constants and fields[f]['kind']=='month' and v is not None}
                 for f,i in indices.items():
-                    heading=string(sheet.literal(h,i,display=True))
-                    hit=re.fullmatch(r'(?:\d{4}年)?\s*(\d{1,2})\s*月(?:预算|计划|实际|金额|销量|销售额)?',heading)
-                    if hit and any(v=={'period':'month'} for v in constants.values()) and int(hit[1])!=window.end.month:
-                        raise ProgramError(f'{sheet.file}/{sheet.name}!{get_column_letter(i)}{h} 的月份与核算期间 {period} 不符',owner=owner,kind='binding')
+                    heading=sheet.header_label(src,i,verify=True);hit=month_heading(heading)
+                    if hit and len(fixed_months)==1:
+                        loc=f'{sheet.file}/{sheet.name}!{get_column_letter(i)}{h}'
+                        expected_month=next(iter(fixed_months))
+                        try:actual=hit.value(window)
+                        except ValueError as exc:
+                            raise ProgramError(f'{loc}「{heading}」不能作为独立当月金额列：{exc}',owner=owner,kind='binding',location=loc,
+                                details={'failure_code':'source_month_axis','actual_heading':str(heading),'expected_period':period}) from exc
+                        if actual!=expected_month:
+                            raise ProgramError(f'{loc}「{heading}」的月份与核算期间 {period} 不符（实际 {actual}，绑定月份 {expected_month}）',owner=owner,kind='binding',location=loc,
+                                details={'failure_code':'source_month_axis','actual_heading':str(heading),'actual_month':actual,'expected_period':period})
+                # Also accept the equivalent explicit single-column monthly
+                # projections when a source contract binds more than one
+                # disjoint month from the same physical wide row. The month
+                # constant must cite the very header of its value column.
+                projection=None
+                if not u and sum(isinstance(v,dict) and v.get('sheet')==sheet.id for v in ds['sources'])>1 and len(fixed_months)==1:
+                    witnesses=[]
+                    for f,c in constants.items():
+                        if fields[f]['kind']!='month' or not isinstance(c,dict) or c.get('sheet')!=sheet.id or c.get('row') not in hrows:continue
+                        col=c.get('column')
+                        col=get_column_letter(col) if type(col) is int else col
+                        if isinstance(col,str) and col in raw_cols.values() and month_heading(sheet.literal(c['row'],column_index_from_string(col),merge='header')):
+                            witnesses.append(col)
+                    if len(set(witnesses))==1:projection=witnesses[0]
+                scope,scope_window=_source_row_scope(src,ds,fields,period,owner)
                 start=src.get('start_row',h+1);end=src.get('end_row',len(sheet.rows))
                 if type(start) is not int or type(end) is not int or not h<start<=end+1 or end>len(sheet.rows):
                     raise ProgramError(f'{name}/{sheet.id} 物理范围 {start}..{end} 无效',owner=owner)
-                ranges_by_sheet[sheet.id].append((start,end));headers_by_sheet[sheet.id].add(h)
+                ranges_by_sheet[sheet.id].append((start,end));headers_by_sheet[sheet.id].update(hrows)
                 for section in src.get('excluded_ranges',[]):
                     contract(section,required=('start','end','reason','rules'),label=f'{name} 源外范围排除',owner=owner)
                     a,b=section['start'],section['end']
                     if type(a) is not int or type(b) is not int or not 1<=a<=b<=len(sheet.rows) or not section['reason']:
                         raise ProgramError(f'{name}/{sheet.id} 排除范围无效',owner=owner)
-                    outside_by_sheet[sheet.id].append((a,b,section['reason']))
+                    outside_by_sheet[sheet.id].append((a,b,section['reason'],source_number))
                 skip=[]
                 for filter_spec in src.get('skip',[]):
                     contract(filter_spec,required=('column','values','reason','rules'),label=f'{name} 排除行',owner=owner)
@@ -231,55 +421,122 @@ def read_datasets(catalog: Catalog, specs: dict, *, period, owner='scope_mapping
                     if index>len(sheet.rows[h-1]) or not isinstance(filter_spec['values'],list) or not filter_spec['reason']:
                         raise ProgramError(f'{name} 排除列/条件无实际依据',owner=owner)
                     skip.append((index,{string(x) for x in filter_spec['values']},filter_spec['reason']))
-                count=0;dupes=0;empty_rows=0
+                used_columns=set(indices.values())|{v['index'] for v in pivots}|{i for i,_,_ in skip}
+                # The physical table rectangle includes intervening columns,
+                # so incomplete real rows within the table are not silently
+                # lost because a key/amount is blank.
+                span=set(range(min(used_columns),max(used_columns)+1)) if used_columns else set()
+                projected_by_sheet[sheet.id].update(span)
+                prefix=f'{sheet.file}/{sheet.name}!'
+                count=0;dupes=0;empty_rows=0;inheritance=[];scope_excluded=0
+                def raw_field(n,raw,f,pivot):
+                    if f in constant_values:return constant_values[f],constant_locations[f],None
+                    if u and f==u['label']:return pivot['label'],pivot['header_source'],None
+                    i=pivot['index'] if u and f==u['value'] else indices[f]
+                    merge='group' if fields[f]['kind'] in ('text','id','month','date') and f not in generated else None
+                    ar,ac=sheet.merge_anchor(n,i,group_only=True) if merge and i<=len(raw) else (n,i)
+                    # Group inheritance is only to existing actual vertical
+                    # merge members, not arbitrary empty fields.
+                    loc=prefix+get_column_letter(ac)+str(ar)
+                    display=fields[f]['kind'] in ('id','ratio','number','money')
+                    try:
+                        cell=sheet.literal(n,i,display=display,merge=merge) if i<=len(raw) else None
+                        val=convert_value(cell,fields[f],location=loc,unit=pivot['unit'] if u and f==u['value'] else units.get(f))
+                    except ProgramError as exc:
+                        exc.owner=owner;exc.dataset=name
+                        exc.details={**exc.details,'source_view':source_number,'source_sheet':sheet.id,'physical_row':n,
+                            'physical_column':get_column_letter(i),'field':f,'expected_field_type':fields[f]['kind'],
+                            'actual_header':string(sheet.header_label(src,i)),
+                            'rule_refs':ds['rules'],'row_scope':scope,'actual_source_rows':[start,end]}
+                        raise
+                    inherited={'field':f,'from':loc,'to':prefix+get_column_letter(i)+str(n)} if (ar,ac)!=(n,i) else None
+                    return val,loc,inherited
                 for n in range(start,end+1):
-                    raw=sheet.rows[n-1];where=f'{sheet.file}/{sheet.name}!{n}'
+                    raw=sheet.rows[n-1];row_where=f'{prefix}{n}'
                     if all(v in (None,'') for v in raw):empty_rows+=1;continue
-                    reason=next((reason for i,values,reason in skip if string(raw[i-1] if i<=len(raw) else None) in values),None)
-                    if reason:
-                        excluded.append({'where':where,'reason':reason});continue
-                    physical=(sheet.id,n)
-                    if physical in seen_physical:raise ProgramError(f'{name} 同一物理行被多次导入：{where}',owner=owner,kind='duplicate',location=where)
-                    seen_physical.add(physical)
-                    vals=dict(constant_values);locations=dict(constant_locations)
-                    for f,i in indices.items():
-                        loc=f'{sheet.file}/{sheet.name}!{get_column_letter(i)}{n}'
-                        # Percent-style Excel cells contain true ratios;
-                        # converting their displayed suffix once retains units.
-                        display=fields[f]['kind'] in ('id','ratio','number','money')
-                        cell=sheet.literal(n,i,display=display) if i<=len(raw) else None
-                        try:vals[f]=convert_value(cell,fields[f],location=loc,unit=units.get(f))
-                        except ProgramError as exc:exc.owner=owner;exc.dataset=name;raise
-                        locations[f]=loc
-                    for f,v in vals.items():_check_value(v,fields[f],locations[f],owner)
-                    if keys:
-                        key=tuple(vals[k] for k in keys)
-                        if any(v is None or v=='' for v in key):raise ProgramError(f'{name} 数据粒度键存在空值 {key}：{where}',owner=owner,kind='data',location=where)
-                        if key in seen_keys:
-                            before=seen_keys[key]
-                            if grain['duplicates']=='identical' and before.values==vals:
-                                dupes+=1;excluded.append({'where':where,'reason':'经明确声明的同键完全相同记录去重','first':before.source});continue
-                            raise ProgramError(f'{name} 数据粒度键 {key} 重复：{before.source} / {where}；不能猜测加总或去重。若真实材料是多条明细对应同一主对象，保留明细粒度并由population分组、公式节点聚合，不得声明已聚合唯一表',owner=owner,kind='duplicate',dataset=name,location=where,
-                                               details={'first':before.source,'second':where,'key':list(key),'first_values':before.values,'second_values':vals})
-                    record=Record(vals,where,locations);rows.append(record);count+=1
-                    if keys:seen_keys[key]=record
-                source_summary.append({'sheet':sheet.id,'file':sheet.file,'name':sheet.name,'header_row':h,'range':[start,end],
-                                       'physical_rows':max(0,end-start+1),'included':count,'blank':empty_rows,'duplicate_identical':dupes,'columns':raw_cols,
-                                       'absent_fields':{f:{**proof,'source':constant_locations[f]} for f,proof in absent.items()}})
+                    if span and not any(i<=len(raw) and raw[i-1] not in (None,'') for i in span):
+                        unrelated[row_where]={'where':row_where,'reason':'所绑定的真实表列范围内没有数据；表外其他原件内容仍保留'};continue
+                    reason=next((reason for i,values,reason in skip if string(sheet.literal(n,i,merge='group') if i<=len(raw) else None) in values),None)
+                    for pivot in pivots or [None]:
+                        physical_column=pivot['column'] if pivot else projection
+                        where=prefix+(physical_column+str(n) if physical_column else str(n))
+                        view_info={'source_view':source_number,'physical_row':n,'projection_column':physical_column} if physical_column or scope else {}
+                        if reason:
+                            excluded.append({'where':where,'reason':reason,**view_info});continue
+                        preliminary={}
+                        if scope:
+                            f=scope['field'];v,loc,inh=raw_field(n,raw,f,pivot)
+                            inside=scope_window.contains(v)
+                            if inside is None:
+                                raise ProgramError(f'{loc} 不能确定实际记录是否在授权来源期间 {scope_window.label} 内',owner=owner,kind='data',location=loc,
+                                    details={'failure_code':'source_period_scope','field':f,'actual_value':str(v),'scope':scope})
+                            if not inside:
+                                scope_excluded+=1;excluded.append({'where':where,'reason':f'实际原文授权的来源期间范围之外：{v}',**view_info,
+                                    'period_scope':dict(scope),'actual_period':str(v)});continue
+                            preliminary[f]=(v,loc,inh)
+                        physical=(sheet.id,n,physical_column)
+                        row_id=(sheet.id,n);mode='cell' if physical_column else 'row'
+                        if physical in seen_physical or row_id in seen_row_modes and seen_row_modes[row_id]!=mode:
+                            label='同一物理值单元格' if physical_column else '同一物理行'
+                            raise ProgramError(f'{name} {label}被多次导入：{where}',owner=owner,kind='duplicate',location=where)
+                        seen_physical.add(physical);seen_row_modes[row_id]=mode
+                        vals=dict(constant_values);locations=dict(constant_locations)
+                        for f in [*indices,*([u['label'],u['value']] if u else [])]:
+                            v,loc,inh=preliminary[f] if f in preliminary else raw_field(n,raw,f,pivot)
+                            vals[f]=v;locations[f]=loc
+                            if inh:inheritance.append(inh)
+                        for f,v in vals.items():_check_value(v,fields[f],locations[f],owner)
+                        if keys:
+                            key=tuple(vals[k] for k in keys)
+                            if any(v is None or v=='' for v in key):raise ProgramError(f'{name} 数据粒度键存在空值 {key}：{where}',owner=owner,kind='data',location=where)
+                            if key in seen_keys:
+                                before=seen_keys[key]
+                                if grain['duplicates']=='identical' and before.values==vals:
+                                    dupes+=1;excluded.append({'where':where,'reason':'经明确声明的同键完全相同记录去重','first':before.source,**view_info});continue
+                                raise ProgramError(f'{name} 数据粒度键 {key} 重复：{before.source} / {where}；不能猜测加总或去重。若真实材料是多条明细对应同一主对象，保留明细粒度并由population分组、公式节点聚合，不得声明已聚合唯一表',owner=owner,kind='duplicate',dataset=name,location=where,
+                                                   details={'first':before.source,'second':where,'key':list(key),'first_values':before.values,'second_values':vals})
+                        record=Record(vals,where,locations);rows.append(record);count+=1
+                        if keys:seen_keys[key]=record
+                summary={'sheet':sheet.id,'file':sheet.file,'name':sheet.name,'header_row':h,'range':[start,end],
+                         'physical_rows':max(0,end-start+1),'included':count,'blank':empty_rows,'duplicate_identical':dupes,'columns':raw_cols,
+                         'absent_fields':{f:{**proof,'source':constant_locations[f]} for f,proof in absent.items()}}
+                if 'header_rows' in src:summary['header_rows']=hrows
+                if u:summary['unpivot']={**u,'actual_columns':pivots}
+                if projection:summary['cell_projection']=projection
+                if scope:summary['row_scope']={**scope,'actual_window':scope_window.label,'excluded':scope_excluded}
+                if (u or projection or scope) and constant_values:
+                    summary['actual_constant_fields']={f:{'value':v,'source':constant_locations[f]} for f,v in constant_values.items()}
+                if inheritance:summary['merged_group_inheritance']=inheritance
+                source_summary.append(summary)
             if nowhere:raise ProgramError(f'{name} 字段 {sorted(nowhere)} 在所有来源均声明缺列，不能当作物理数据字段。若是业务派生指标，删除该物理字段，在后续公式节点由已有真实字段计算；若是实际必需输入，明确材料缺口。absent_fields仅用于部分来源真缺列。',owner=owner,kind='binding',dataset=name,details={'all_sources_absent':sorted(nowhere)})
             for sid,ranges in ranges_by_sheet.items():
-                sheet=catalog.sheets[sid];start=min(headers_by_sheet[sid])+1
+                sheet=catalog.sheets[sid];start=min(headers_by_sheet[sid])+1;span=projected_by_sheet[sid]
                 for n in range(start,len(sheet.rows)+1):
-                    if n in headers_by_sheet[sid] or all(x in (None,'') for x in sheet.rows[n-1]):continue
-                    covered=any(a<=n<=b for a,b in ranges);explicit=next((r for a,b,r in outside_by_sheet[sid] if a<=n<=b),None)
+                    raw=sheet.rows[n-1]
+                    if n in headers_by_sheet[sid] or all(x in (None,'') for x in raw):continue
+                    covered=any(a<=n<=b for a,b in ranges);explicit=[(r,idx) for a,b,r,idx in outside_by_sheet[sid] if a<=n<=b]
+                    where=f'{sheet.file}/{sheet.name}!{n}'
                     if covered and explicit:raise ProgramError(f'{name}/{sheet.id} 第{n}行同时被纳入和排除',owner=owner,kind='binding')
                     if not covered and not explicit:
-                        raise ProgramError(f'{name} 未交代实际数据范围之外的非空行 {sheet.file}/{sheet.name}!{n}；必须绑定或明确排除依据',owner=owner,kind='coverage',dataset=name,location=f'{sheet.file}/{sheet.name}!{n}')
-                    if explicit:excluded.append({'where':f'{sheet.file}/{sheet.name}!{n}','reason':explicit})
+                        if span and not any(i<=len(raw) and raw[i-1] not in (None,'') for i in span):
+                            unrelated[where]={'where':where,'reason':'所绑定的真实表列范围内没有数据；表外其他原件内容仍保留'}
+                            continue
+                        raise ProgramError(f'{name} 未交代实际数据范围之外的非空行 {where}；必须绑定或明确排除依据',owner=owner,kind='coverage',dataset=name,location=where)
+                    if explicit:
+                        emitted=set()
+                        for reason,idx in explicit:
+                            selected=source_summary[idx];actual=(selected.get('unpivot') or {}).get('actual_columns',[])
+                            projections=[c['column'] for c in actual] or [selected.get('cell_projection')]
+                            for col in projections:
+                                if col in emitted:continue
+                                emitted.add(col)
+                                excluded.append({'where':f'{sheet.file}/{sheet.name}!{col}{n}' if col else where,'reason':reason,
+                                    **({'source_view':idx,'physical_row':n,'projection_column':col} if col else {})})
             result[name]=Dataset(fields,tuple(rows),tuple(ds['rules']))
             diagnostics[name]={'grain':grain,'sources':source_summary,'included':len(rows),'excluded':excluded,
                                'sample':[{'source':r.source,'values':r.values} for r in rows[:3]],
                                'null_counts':{k:sum(r.values[k] is None for r in rows) for k in fields}}
+            if unrelated:diagnostics[name]['outside_projection_rows']=list(unrelated.values())
         except ChainError as exc:
             raise ProgramError(str(exc),owner=owner,dataset=name,kind='binding') from exc
         except ProgramError as exc:
@@ -316,8 +573,8 @@ def read_literal(catalog,source):
             if norm(quote) not in norm(raw['text']):raise ProgramError(f'{sid} 引用不在提供的原文中')
             token=norm(value)
             # Never validate 1 by finding the character inside 10 or 0.1.
-            if re.fullmatch(r'[+-]?(?:\d+(?:\.\d+)?|\.\d+)(?:%|万|亿|万元|亿元|元)?',token):
-                contains=bool(re.search(r'(?<![\d.])'+re.escape(token)+r'(?![\d.%％万亿元])',norm(quote)))
+            if re.fullmatch(r'[+-]?(?:\d+(?:\.\d+)?|\.\d+)(?:%|‰|万|亿|万元|亿元|元)?',token):
+                contains=bool(re.search(r'(?<![\d.])'+re.escape(token)+r'(?![\d.%％‰万亿元])',norm(quote)))
                 if not contains:
                     # Decimal formatting is not a different source value:
                     # an exact complete token 8.00元 can prove the base
@@ -407,13 +664,13 @@ def read_schedules(catalog,specs,*,owner='project_policy'):
                     actual=convert_value(raw,{'kind':'number','unit':declared_rate,'nullable':False},location=loc2)
                     if actual!=rate:raise ProgramError(f'{loc2} 的值列/行标题「{rate_heading}」明示单位与候选费率不一致',owner=owner,kind='binding',location=loc2,rules=s['rules'],
                         details={'failure_code':'physical_rate_unit','actual_raw':string(raw),'actual_heading':str(rate_heading),'required_unit':declared_rate,'actual_unit':s['rate_unit'],'required_value':str(actual),'actual_value':str(rate)})
-                if declared_bound and declared_bound!=s['bound_unit'] and not re.search(r'%|万|亿|元',normalized(label)):
+                if declared_bound and declared_bound!=s['bound_unit'] and not re.search(r'%|‰|万|亿|元',normalized(label)):
                     raise ProgramError(f'{loc1} 的档位标题「{bound_heading}」明示单位与候选边界单位不一致',owner=owner,kind='binding',location=loc1,rules=s['rules'],
                         details={'failure_code':'physical_rate_unit','actual_raw':string(label),'actual_heading':str(bound_heading),'required_unit':declared_bound,'actual_unit':s['bound_unit']})
                 mode=s.get('interpretation','intervals')
                 if mode=='intervals':
-                    unit={'raw':'元','wan':'万','yi':'亿','percent':'%'}[s['bound_unit']]
-                    intervals.append(parse_interval(label,percent=s['bound_unit']=='percent',unit=unit))
+                    unit={'raw':'元','wan':'万','yi':'亿','percent':'%','permille':'‰'}[s['bound_unit']]
+                    intervals.append(parse_interval(label,percent=s['bound_unit'] in ('percent','permille'),unit=unit))
                 elif mode=='thresholds':
                     # Explicit lower-threshold schedules are not interval
                     # strings with the upper endpoint thrown away.

@@ -104,13 +104,14 @@ def test_source_first_review_recovers_a_natural_policy_omitted_by_compilation(tm
     from bonus_agent.llm import FakeLLM
     from bonus_agent import case as cs, commission_revision as rv
     class Omitted(Contracts):
-        def __init__(self):super().__init__();self.bad_gross=False;self.repaired=False;self.blind=0
+        def __init__(self):super().__init__();self.bad_gross=False;self.repaired=False;self.blind=0;self.omitted=set()
         def reply(self,msg):
             result=super().reply(msg);payload=json.loads(msg[-1]['content'])
             if payload['current_node'].startswith('adaptive/rules/') and not self.repaired:
                 for uid,u in payload['input']['units'].items():
                     if u['text'].startswith('净销售额等于'):
                         result['units'][uid]={'disposition':'context','reason':'错误地以为只是说明','clauses':[]}
+                        self.omitted.add(uid)
             return result
         def reviewer(self,msg):
             payload=json.loads(msg[-1]['content']);node=payload['current_node']
@@ -128,7 +129,19 @@ def test_source_first_review_recovers_a_natural_policy_omitted_by_compilation(tm
     paths=_write_sources(tmp_path/'materials');out=tmp_path/'case'
     ar=run_agent(flash,paths,out,scenario=SimpleNamespace(execution=ADAPTIVE_MODE,files=[],rule_store=None),period='2027-01',max_steps=250)
     assert ar.status=='AWAITING_TOTAL_CONFIRMATION',ar.error
-    state=rv.state_of(cs.load_case(out));assert c.repaired and c.blind>0
+    state=rv.state_of(cs.load_case(out));assert c.omitted and c.blind>0
+    # Independent source-first evidence can correct the invalid candidate
+    # locally *before* the final Pro review. Do not require a redundant
+    # model replacement response when the same actual obligation has
+    # already been restored. Pro must still approve the complete contract.
+    repairs=[ev for ev in state['events'] if ev['status']=='PASS' and ev['node'].endswith('/source_audit_repair')]
+    if not c.repaired:
+        for uid in c.omitted:
+            actual=next(ev for ev in repairs if uid in ev['result']['actual_rejected']['details']['missing_independent_obligations']
+                and any(x['unit']==uid and x['repaired_unit']==x['actual_independent_audit'] for x in ev['result']['affected_units']))
+            task=actual['node'].removesuffix('/source_audit_repair')
+            assert state['specs'][task]['units'][uid]['disposition']=='operative'
+            assert state['receipts'][task]['status']=='PASS' and state['receipts'][task]['reviewer']=='fixture-pro'
     assert state['source_obligation_audits'] and any(r.get('source_obligation_audit') for r in state['receipts'].values())
     assert D(state['basis_view']['pool'])==D('108.80')
 

@@ -60,20 +60,24 @@ def source_binding_demand(quote):
 
 def _physical_columns(catalog, dataset):
     """Per-partition header proof; a union of names is not sufficient."""
+    from bonus_agent.adaptive_sources import physical_field_columns
     result={}
     for f in dataset.get('fields',{}):
-        columns=[]
+        columns=[];complete=True
         for src in dataset.get('sources',[]):
-            binding=src.get('columns',{}).get(f)
-            if binding is None:break
+            actual_columns=physical_field_columns(src,f)
+            if not actual_columns:complete=False;break
             try:
-                sheet=catalog.sheet(src);h=src['header_row'];col=binding['column'] if isinstance(binding,dict) else binding
-                i=column_index_from_string(col)-1;headers=[normalized(v) if v is not None else '' for v in sheet.rows[h-1]];label=headers[i]
-                actual=label+str(headers[:i+1].count(label)) if headers.count(label)>1 else label
-            except (KeyError,IndexError,ValueError,TypeError,AttributeError):break
-            if not label:break
-            columns.append({'sheet':src['sheet'],'file':sheet.file,'name':sheet.name,'header_row':h,'column':col,'heading':actual})
-        if columns and len(columns)==len(dataset.get('sources',[])):result[f]=columns
+                sheet=catalog.sheet(src);h=src['header_row'];headers=[normalized(v) if v is not None else '' for v in sheet.header_values(src)]
+                for col in actual_columns:
+                    i=column_index_from_string(col)-1;label=headers[i]
+                    if not label:complete=False;break
+                    actual=label+str(headers[:i+1].count(label)) if headers.count(label)>1 else label
+                    columns.append({'sheet':src['sheet'],'file':sheet.file,'name':sheet.name,'header_row':h,'column':col,'heading':actual,
+                        **({'header_rows':src['header_rows']} if 'header_rows' in src else {})})
+            except (KeyError,IndexError,ValueError,TypeError,AttributeError):complete=False;break
+            if not complete:break
+        if columns and complete:result[f]=columns
     return result
 
 
@@ -83,7 +87,7 @@ def _matching_fields(catalog,dataset,heading):
 
 def _has_raw_heading(catalog,dataset,heading):
     for src in dataset.get('sources',[]):
-        sheet=catalog.sheet(src);headers=[normalized(x) if x is not None else '' for x in sheet.rows[src['header_row']-1]]
+        sheet=catalog.sheet(src);headers=[normalized(x) if x is not None else '' for x in sheet.header_values(src)]
         for i,label in enumerate(headers):
             actual=label+str(headers[:i+1].count(label)) if headers.count(label)>1 else label
             if actual==heading:return True

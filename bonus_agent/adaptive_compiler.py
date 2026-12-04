@@ -41,8 +41,8 @@ FRAGMENT_FIELDS=('metrics','parameters','schedules','checks','formula_bindings')
 EXPRESSION_HELP='''表达式是JSON数据，禁止生成Python。形式：数字/文字/bool/null，{"key":"项目键字段"}、{"ref":"已有指标ID"}、{"field":"当前明细行字段"}、{"param":"真实参数ID"}、{"period":"month/start/end/year_start/month_number/year"}；{"op":"mul","args":[{"ref":"x"},{"param":"r"}]}。
 聚合：{"query":{"dataset":"实际数据集ID或$project(本项目明细)/$population(已筛选本期全集)","aggregate":"sum/avg/count/count_distinct/unique/min/max/exists","match":{"该数据集字段":{"key":"项目键"}},"where":{"op":"eq","args":[{"field":"month"},{"key":"实际月份键"}]},"value":{"field":"金额字段"},"empty":"error/null/zero","nulls":"error/ignore","duplicates":"error/identical（仅unique必填）"}}。match={}代表显式全表范围，不能把全表当项目。where可省；count/exists不用value。字段作用域仅query/主集合where内；指标引用用ref。if条件只选一支，coalesce区分空与零。
 期间语义：period.month是整个核算区间的结束月（YYYYMM），不是每个主对象自己的月份。month类型字段也是YYYYMM；month运算只返回月序号，year运算返回年序。跨期若实际规则要求按对象所属月份匹配预算、名单、首发日期、累计历史等，应使用真实对象月份key或已编译的对象日期指标；只有全期统一时点的规则才能引用全局period值。count_distinct必须提供value用于定义去重字段，只有count/exists不需要。原件不存在月份键时不得发明该键。
-阶梯：{"tier":{"schedule":"已编译阶梯ID","value":{"ref":"基数"},"output":"amount/rate"}}。参数仅指向真实格或原文：{"source":{"table":"T编号","row":2,"column":3},"kind":"number/ratio/text/date/month/bool/id/money","unit":"raw/percent/wan/yi","rules":["条款ID"]}；也可source={"sheet":"S编号","row":2,"column":"B"}或{"block":"实际原文单元ID","quote":"原文","value":"确在引文中的单值"}。
-阶梯定义：{"bands":[{"label":实际格坐标,"rate":实际格坐标}],"bound_unit":"raw/percent/wan/yi","rate_unit":"raw/percent","method":"whole/progressive","negative":"signed/zero/error","below":"first/zero/error","includes":[从低到高逐档布尔值],"rules":[条款ID]}；原文为纯数值下限表才可设 interpretation="thresholds"。
+阶梯：{"tier":{"schedule":"已编译阶梯ID","value":{"ref":"基数"},"output":"amount/rate"}}。参数仅指向真实格或原文：{"source":{"table":"T编号","row":2,"column":3},"kind":"number/ratio/text/date/month/bool/id/money","unit":"raw/percent/permille/wan/yi","rules":["条款ID"]}；也可source={"sheet":"S编号","row":2,"column":"B"}或{"block":"实际原文单元ID","quote":"原文","value":"确在引文中的单值"}。
+阶梯定义：{"bands":[{"label":实际格坐标,"rate":实际格坐标}],"bound_unit":"raw/percent/permille/wan/yi","rate_unit":"raw/percent/permille","method":"whole/progressive","negative":"signed/zero/error","below":"first/zero/error","includes":[从低到高逐档布尔值],"rules":[条款ID]}；原文为纯数值下限表才可设 interpretation="thresholds"。
 所有业务运算必须有所在阶段条款ID。未知算子不得省略；用questions说明确切缺口及影响。'''
 EXPRESSION_HELP+='\n支持的op及实参数量：'+', '.join(f'{name}({lo}{"+" if hi is None else "" if hi==lo else "–"+str(hi)})' for name,(lo,hi) in OPERATORS.items())
 EXPRESSION_HELP+='\nin_period严格只接收一个日期或年月表达式，例如 {"op":"in_period","args":[{"field":"实际日期字段"}]}；程序自动使用所选核算期，绝不追加"month"、起止日期或period参数。$project只包含主集合自身的真实行，不含关联明细；例如主集合为员工档案时，工单、质检等必须按已绑定实际明细数据集及人员键match查询。明细行中计算的系数、积分、扣减应在query.value内使用真实field、param、if或tier组合后聚合，不能虚构原始列、把每条记录的不同系数定义成一个员工标量。'
@@ -52,8 +52,8 @@ EXPRESSION_HELP+='\n同一物理阶梯表可用紧凑 layout 替代 bands：纵�
 EXPRESSION_HELP+='\n按类别选择不同制度阶梯：{"tier":{"selectors":[{"ref":"已编译实际类别指标"},{"ref":"另一类别指标"}],"cases":[{"values":["实际源类别值","实际另一类别值"],"schedule":"实际阶梯ID"}],"value":{"ref":"计算基数"},"output":"amount/rate"}}。每个实际取值组合必须精确命中一项；禁止默认阶梯。制度标题与实际源类别不是同一字段，须用actual_categories的实际值和原文适用范围逐项对应；不可用标题猜源表值。使用原文归类时须直接复用已经从物理字段及原字面值编译的source_category指标，不能用近似文字重新归类；按原类别计算的其他指标仍遵守其原文适用范围。actual_categories是当前对象的观测域而非全制度定义：本期没有对象不等于有原文依据的政策分支无效；不得仅为消除观测域外的分支而重复取值或遗漏原文要求的阶梯表。'
 EXPRESSION_HELP+='\n如果available_metrics有source_elapsed_category，这是从明确原文、实际完整项目关联和月差界限编译的类别，选择对应新/旧等实际类别费率时直接引用它。不可重新按不完整键查日期、颠倒months_between或另外发明“月差非负”的业务限制；原文否则分支保留其完整取值域。'
 
-DATASET_HELP='''数据集合同：datasets={"语义ID":{"label":"用途","fields":{"语义字段":{"kind":"id/text/number/money/ratio/month/date/bool","nullable":false,"unit":"raw/percent/wan/yi（可省默认raw）","normalize":"trim/casefold（可省）","minimum":明确下界（可省）, "maximum":明确上界（可省）, "allowed":[明确允许原值]（可省）, "rules":[字段校验条款ID]（可省）}},"sources":[{"sheet":"实际S编号","header_row":实际行号,"columns":{"语义字段":"列字母"},"start_row":首数据行（可省）, "end_row":末行（可省）, "skip":[{"column":"实际判断列","values":[实际排除原值],"reason":"排除理由","rules":[条款ID]}]（可省）}],"grain":{"kind":"detail/unique","keys":[行身份字段，如预算唯一对象或明细单号；明细无唯一号可空],"duplicates":"error/identical","rules":[条款ID]},"relationships":[{"fields":[外键字段],"target":"已定义的目标数据集ID","target_fields":[真实目标键],"cardinality":"exactly_one/at_least_one/optional_unique","rules":[条款ID]}]（可省）,"rules":[条款ID]}}。
-同一语义数据集可绑定多源，每个来源单独列位置/表头；不同来源单位时 columns字段值可为{"column":"实际列","unit":"raw/percent/wan/yi"}。实际标题提供月度的宽表可用 constants:{"月份字段":{"period":"month"}}；不能把不知月份的表当本月。同一语义列恰有一个来源；缺值保持null，0不是缺失。先明确原始明细还是已汇总唯一对象，再定义去重/加总；不要根据金额猜。'''
+DATASET_HELP='''数据集合同：datasets={"语义ID":{"label":"用途","fields":{"语义字段":{"kind":"id/text/number/money/ratio/month/date/bool","nullable":false,"unit":"raw/percent/permille/wan/yi（可省默认raw）","normalize":"trim/casefold（可省）","minimum":明确下界（可省）, "maximum":明确上界（可省）, "allowed":[明确允许原值]（可省）, "rules":[字段校验条款ID]（可省）}},"sources":[{"sheet":"实际S编号","header_row":实际行号,"columns":{"语义字段":"列字母"},"start_row":首数据行（可省）, "end_row":末行（可省）, "skip":[{"column":"实际判断列","values":[实际排除原值],"reason":"排除理由","rules":[条款ID]}]（可省）}],"grain":{"kind":"detail/unique","keys":[行身份字段，如预算唯一对象或明细单号；明细无唯一号可空],"duplicates":"error/identical","rules":[条款ID]},"relationships":[{"fields":[外键字段],"target":"已定义的目标数据集ID","target_fields":[真实目标键],"cardinality":"exactly_one/at_least_one/optional_unique","rules":[条款ID]}]（可省）,"rules":[条款ID]}}。
+同一语义数据集可绑定多源，每个来源单独列位置/表头；多层表头用header_rows:[真实从上到下的行号]，header_row为最后一层。宽表可声明unpivot:{"columns":["真实值列",...],"label":"由实际表头生成的字段ID","value":"实际格值字段ID"}，可选label_row指定表头层、columns单列可带unit；只对真实列生成逻辑记录，标签/value不用再放columns。真实纵向合并区域的身份/日期字段由实际锚格继承，金额不自动重复。若原文明示来源只取当前期或历史窗口，可用row_scope:{"field":"实际日期/月字段","window":"period/year_to_date/to_date","rules":["实际适用条款ID"]}，先核验日期再读本范围数值；无原文不得缩小历史。不同来源单位时 columns字段值可为{"column":"实际列","unit":"raw/percent/permille/wan/yi"}。实际标题提供月度的宽表可用 constants:{"月份字段":{"period":"month"}}；不能把不知月份的表当本月。同一语义列恰有一个来源；缺值保持null，0不是缺失。先明确原始明细还是已汇总唯一对象，再定义去重/加总；不要根据金额猜。'''
 DATASET_HELP+='\n若实际表存在不参与的非空物理行段，必须注明 excluded_ranges:[{"start":实际行,"end":实际行,"reason":"为何不参与","rules":[实际条款ID]}]，不能截断未解释的物理行。制度表若当参数查找数据集使用，dataset.purpose="lookup"；不可由它创建项目主集合。实际原始外键须用relationships校验全表，不只验证有计算结果的匹配行。'
 DATASET_HELP+='\n多来源的同一语义字段若在某一真实来源完全没有列，必须 fields 中声明 nullable:true，且该来源使用 absent_fields:{"该语义字段":{"reason":"实际表头缺少此字段的证据","rules":[相关原文条款ID]}}；程序填真实缺失null并保留缺列来源，不得绑定不相关列、填0或假设业务状态。非空字段与粒度键不能声明缺列；每个来源的columns/constants/absent_fields合计应恰好覆盖语义字段。'
 DATASET_HELP+='\n数据集只读真实物理字段或有明确来源的常量。求和、计数、是否满足出货/资格条件等派生指标应在后续公式节点编译，不能声明成所有来源均absent_fields的原始字段。原始明细可有多个相同项目键；population.keys定义主对象分组，不要把同一批明细重新声明为已经汇总的唯一项目数据集。'
@@ -61,6 +61,7 @@ DATASET_HELP+='\nrelationships匹配数量还支持optional_many：若原文允�
 DATASET_HELP+='\ngrain.kind、实际keys、duplicates均必须明确并经全表校验。grain.rules仅为已有真实条款的引用元数据，未有对应条款可省或为空；不能因此推断或降低粒度、重复检查，也不能用空引用满足已有制度覆盖。'
 DATASET_HELP+='\n主键唯一、空值、原始键匹配由真实grain/fields/relationships自动检查，不要在checks里重复写count/distinct/tuple/all/in_range/matched等伪SQL运算。确有单独字段范围规则时绑定原始字段minimum/maximum；否则保留已验证粒度及关联，不新增无意义检查。'
 DATASET_HELP+='\ntext/id字段读取原始字符串，也能保留数字和文字混合的实际状态值（例如原始0保留为"0"，不等于已付款或缺失）；列名不同或单元格内容类型混合不构成物理缺列。只有实际没有对应列才允许absent_fields，原材料明确提供的原始列不得因复核改名而丢失，可另绑定真实原始字段。'
+DATASET_HELP+='\n材料预览若显示“公式值待核验”或“Excel错误值”，它不是原始空值、比例或字符字段。先根据真实表头/制度选择确需的列，程序仅核验实际依赖；不把未用公式当成材料缺失，不要求用户把整本文件改为数值版。'
 
 
 def _empty_fragment():return {'metrics':{},'parameters':{},'schedules':{},'checks':[],'formula_bindings':{}}
@@ -144,9 +145,12 @@ def native_interval_layouts(catalog):
     result={}
     def intervals(labels,axis):
         if len(labels)<2:return False
-        percent=any('%' in normalized(x) for x in labels)
+        from bonus_agent.adaptive_role_units import heading_unit
+        declared=heading_unit(axis)
+        percent=declared in ('percent','permille') or any(re.search(r'[%‰]',normalized(x)) for x in labels)
+        unit='‰' if declared=='permille' or (any('‰' in normalized(x) for x in labels) and not any('%' in normalized(x) for x in labels)) else '%' if percent else '万' if '万' in str(axis) else '元'
         try:
-            parsed=[parse_interval(x,percent=percent,unit='%' if percent else '万' if '万' in str(axis) else '元') for x in labels]
+            parsed=[parse_interval(x,percent=percent,unit=unit) for x in labels]
             if len({v.symbol for v in parsed if v.symbol is not None})>1:return False
         except (ValueError,TypeError):return False
         return True
@@ -170,7 +174,7 @@ def native_interval_layouts(catalog):
         # Ambiguous layouts stay in the normal model compilation path.
         if bool(forms)==bool(horizontal):continue
         forms=forms or horizontal
-        result[tid]={'table':tid,'title':t.title,'forms':forms,'percent_axis':any('%' in normalized(x) for x in forms[0]['labels'])}
+        result[tid]={'table':tid,'title':t.title,'forms':forms,'percent_axis':any(re.search(r'[%‰]',normalized(x)) for x in forms[0]['labels'])}
     return result
 
 
@@ -1277,7 +1281,7 @@ def literal_category_rules(catalog,scope,obligations,attributes):
     """
     pop=scope['population'];ds=scope['datasets'][pop['dataset']];aliases=defaultdict(set)
     for src in ds['sources']:
-        sheet=catalog.sheet(src);header=[normalized(x) if x is not None else '' for x in sheet.rows[src['header_row']-1]]
+        sheet=catalog.sheet(src);header=[normalized(x) if x is not None else '' for x in sheet.header_values(src)]
         for field,binding in src['columns'].items():
             if ds['fields'][field]['kind'] not in ('text','id'):continue
             col=binding['column'] if isinstance(binding,dict) else binding;i=column_index_from_string(col)-1;label=header[i]
@@ -1339,13 +1343,14 @@ def _elapsed_category_clause(quote):
 
 def _physical_field_names(catalog,data):
     """Actual header names, with a suffix for genuinely repeated columns."""
+    from bonus_agent.adaptive_sources import physical_field_columns
     result=defaultdict(set)
     for src in data.get('sources',[]):
-        sheet=catalog.sheet(src);head=[normalized(v) if v is not None else '' for v in sheet.rows[src['header_row']-1]]
-        for field,binding in src.get('columns',{}).items():
-            col=binding['column'] if isinstance(binding,dict) else binding
-            i=column_index_from_string(col)-1;label=head[i]
-            if label:result[field].add(label+str(head[:i+1].count(label)) if head.count(label)>1 else label)
+        sheet=catalog.sheet(src);head=[normalized(v) if v is not None else '' for v in sheet.header_values(src)]
+        for field in data.get('fields',{}):
+            for col in physical_field_columns(src,field):
+                i=column_index_from_string(col)-1;label=head[i]
+                if label:result[field].add(label+str(head[:i+1].count(label)) if head.count(label)>1 else label)
     return result
 
 
@@ -1535,7 +1540,7 @@ def source_aggregates(catalog,scope,obligations):
     """Compile exact original per-object monetary summation directives."""
     pop=scope['population'];ds=scope['datasets'][pop['dataset']];aliases=defaultdict(set)
     for src in ds['sources']:
-        sheet=catalog.sheet(src);h=src['header_row'];head=[normalized(v) if v is not None else '' for v in sheet.rows[h-1]]
+        sheet=catalog.sheet(src);h=src['header_row'];head=[normalized(v) if v is not None else '' for v in sheet.header_values(src)]
         for field,binding in src['columns'].items():
             if ds['fields'][field]['kind']!='money':continue
             col=binding['column'] if isinstance(binding,dict) else binding;i=column_index_from_string(col)-1;label=head[i]
@@ -1802,7 +1807,7 @@ def source_period_averages(catalog,scope,obligations,period,program,*,history_pe
     if len(fields)!=1:return {},set()
     amount=next(iter(fields));aliases=defaultdict(set)
     for src in ds['sources']:
-        sheet=catalog.sheet(src);head=[normalized(x) if x is not None else '' for x in sheet.rows[src['header_row']-1]]
+        sheet=catalog.sheet(src);head=[normalized(x) if x is not None else '' for x in sheet.header_values(src)]
         for field in pop['keys']:
             if field==month or field not in src['columns']:continue
             col=src['columns'][field];col=col['column'] if isinstance(col,dict) else col;i=column_index_from_string(col)-1;label=head[i]
@@ -1911,12 +1916,8 @@ def source_group_budget_coefficients(catalog,scope,datasets,units,obligations,at
     pop=scope['population'];ds=scope['datasets'][pop['dataset']]
     def physical_aliases(data):
         result=defaultdict(set)
-        for src in data['sources']:
-            sheet=catalog.sheet(src);headers=[normalized(x) if x is not None else '' for x in sheet.rows[src['header_row']-1]]
-            for field,binding in src['columns'].items():
-                col=binding['column'] if isinstance(binding,dict) else binding;i=column_index_from_string(col)-1;label=headers[i]
-                if not label:continue
-                if headers.count(label)>1:label+=str(headers[:i+1].count(label))
+        for field,labels in _physical_field_names(catalog,data).items():
+            for label in labels:
                 result[label].add(field)
                 if data['fields'][field]['kind']=='money':
                     base=re.sub(r'\([^)]*\)$','',label);result[base].add(field);result[base.replace('金额','额')].add(field)
@@ -2655,7 +2656,7 @@ def validate_elapsed_month_direction(catalog,scope,datasets,metrics,available,ob
             if isinstance(col,dict):col=col.get('column')
             if not isinstance(col,str):continue
             try:
-                sheet=catalog.sheet(src);name=normalized(sheet.literal(src['header_row'],column_index_from_string(col),display=True))
+                sheet=catalog.sheet(src);name=normalized(sheet.header_label(src,column_index_from_string(col),verify=True))
                 if name:result.append(name)
             except (ValueError,TypeError,KeyError,IndexError):continue
         return result
@@ -3571,7 +3572,7 @@ def source_direct_attribution(catalog,saved,obligations,units):
             col=src['columns'].get(field)
             if isinstance(col,dict):col=col['column']
             if not col:break
-            sh=catalog.sheets[src['sheet']];h=src['header_row'];label=normalized(sh.literal(h,column_index_from_string(col),display=True))
+            sh=catalog.sheets[src['sheet']];h=src['header_row'];label=normalized(sh.header_label(src,column_index_from_string(col),verify=True))
             if label!=heading:break
             actual.append({'sheet':sh.id,'file':sh.file,'name':sh.name,'column':col,'header_row':h,'heading':label})
         if len(actual)==len(ds['sources']):choices[field]=actual
@@ -3603,7 +3604,7 @@ def _source_context(catalog,units,clauses):
     for uid,u in selected.items():
         m=re.fullmatch(r'(S\d+)R(\d+)',uid)
         if m:
-            s=catalog.sheets[m[1]];row=int(m[2]);cells.append({'sheet':s.id,'row':row,'cells':{get_column_letter(i):str(s.literal(row,i,display=True)) if s.literal(row,i,display=True) is not None else '' for i in range(1,len(s.rows[row-1])+1)}})
+            s=catalog.sheets[m[1]];row=int(m[2]);cells.append({'sheet':s.id,'row':row,'cells':{get_column_letter(i):str(s.preview_cell(row,i)) if s.preview_cell(row,i) is not None else '' for i in range(1,len(s.rows[row-1])+1)}})
             tids.update(t.id for t in catalog.tables.values() if t.file==s.file and t.sheet_name==s.name)
     return {'rules':clauses,'original_units':selected,'parameter_tables':[catalog.table(t).profile() for t in sorted(tids)],'rule_sheet_cells':cells}
 
@@ -3643,7 +3644,7 @@ def apply_literal_source_exclusions(catalog,scope,rules):
             for src in ds.get('sources',[]):
                 sheet=catalog.sheet(src);h=src['header_row']
                 if type(h) is not int or not 1<=h<=len(sheet.rows):continue
-                cols=[get_column_letter(i) for i,v in enumerate(sheet.rows[h-1],1) if v is not None and normalized(v)==normalized(heading)]
+                cols=[get_column_letter(i) for i,v in enumerate(sheet.header_values(src),1) if v is not None and normalized(v)==normalized(heading)]
                 for col in cols:
                     found.append(f'{sheet.id}!{col}{h}')
                     skips=src.setdefault('skip',[])
@@ -3755,7 +3756,7 @@ def validate_explicit_zero_exclusion(catalog,scope,rules,program):
         for field,binding in src['columns'].items():
             if ds['fields'][field]['kind'] not in ('number','money','ratio'):continue
             col=binding['column'] if isinstance(binding,dict) else binding
-            heading=normalized(sheet.literal(h,column_index_from_string(col),display=True))
+            heading=normalized(sheet.header_label(src,column_index_from_string(col),verify=True))
             labels[field].update([heading,re.sub(r'\([^)]*\)$','',heading)])
     def field_refs(expr):
         if isinstance(expr,dict):
@@ -3808,7 +3809,7 @@ def normalize_primary_key_occurrences(catalog,scope,obligations):
         if not isinstance(src,dict) or not isinstance(src.get('columns'),dict):continue
         sheet=catalog.sheet(src);h=src.get('header_row')
         if type(h) is not int or not 1<=h<=len(sheet.rows):continue
-        head=[normalized(x) if x is not None else '' for x in sheet.rows[h-1]]
+        head=[normalized(x) if x is not None else '' for x in sheet.header_values(src)]
         for label in sorted(set(head)-{''}):
             actual=[get_column_letter(i+1) for i,x in enumerate(head) if x==label]
             if len(actual)<2:continue
@@ -3856,7 +3857,7 @@ def explicit_reference_pairs(catalog,scope,reference,obligations):
         result=defaultdict(set)
         for src in ds.get('sources',[]):
             sheet=catalog.sheet(src);h=src['header_row']
-            headings=[normalized(x) if x is not None else '' for x in sheet.rows[h-1]]
+            headings=[normalized(x) if x is not None else '' for x in sheet.header_values(src)]
             for field,binding in src['columns'].items():
                 col=binding['column'] if isinstance(binding,dict) else binding
                 i=column_index_from_string(col)-1;label=headings[i]
@@ -4209,6 +4210,8 @@ def _validate_global_bindings(catalog,inventory,obligations,datasets,*,owner,com
     master before approval is a data-quality check, not calculating any person's
     payout. Existing datasets can be reused by the later attribution program.
     """
+    from bonus_agent.adaptive_sources import validate_row_scope_authority
+    validate_row_scope_authority(datasets,obligations,owner=owner)
     requirements=[(rid,a) for rid,c in obligations.items() for a in c.get('binding_assertions',[])]
     if not requirements:return {}
     receipts=defaultdict(lambda:{'paths':[],'verified':[]})
@@ -4227,10 +4230,13 @@ def _validate_global_bindings(catalog,inventory,obligations,datasets,*,owner,com
                     receipts[rid]['paths'].append(['datasets',name,'sources',source_index,'header_row' if kind=='header_row' or 'start_row' not in src else 'start_row'])
                     receipts[rid]['verified'].append({'file':location,'kind':kind,'actual':actual,'expected':expected})
                 elif kind=='money_unit':
-                    for f,column in src['columns'].items():
+                    bindings=[(f,c,['columns',f]) for f,c in src['columns'].items()]
+                    if u:=src.get('unpivot'):
+                        bindings.extend((u['value'],c,['unpivot','columns',i]) for i,c in enumerate(u['columns']))
+                    for f,column,field_path in bindings:
                         field=ds['fields'][f];col=column['column'] if isinstance(column,dict) else column
                         unit=column.get('unit',field.get('unit','raw')) if isinstance(column,dict) else field.get('unit','raw')
-                        header=sheet.literal(h,column_index_from_string(col),display=True)
+                        header=sheet.header_label(src,column_index_from_string(col),verify=True)
                         # A generic number field with a monetary source label
                         # also cannot bypass an explicit amount-unit rule.
                         money=field['kind']=='money' or field['kind']=='number' and bool(re.search(r'(?:金额|额|amount)(?:\s*[（(][^）)]*[）)])?$',str(header),re.I))
@@ -4238,7 +4244,7 @@ def _validate_global_bindings(catalog,inventory,obligations,datasets,*,owner,com
                             where=f'{location}!{col}{h}';label=field.get('label',f)
                             raise ProgramError(f'{where} 金额字段「{label}」单位 {unit} 与制度金额单位「{a["source"]}」不符',owner=owner,kind='binding',dataset=name,metric=f,location=where,rules=[rid],details={'candidate_unit':unit,'expected_unit':expected})
                         if money:
-                            receipts[rid]['paths'].append(['datasets',name,'sources',source_index,'columns',f]);receipts[rid]['verified'].append({'file':location,'column':col,'heading':str(header),'kind':kind,'actual':unit,'expected':expected})
+                            receipts[rid]['paths'].append(['datasets',name,'sources',source_index,*field_path]);receipts[rid]['verified'].append({'file':location,'column':col,'heading':str(header),'kind':kind,'actual':unit,'expected':expected})
     return dict(receipts)
 
 
@@ -4526,6 +4532,8 @@ def replay_settlement(catalog,saved,roster,period,*,basis=None,overrides=(),attr
     if basis is not None and basis is not current and fingerprint(basis)!=fingerprint(current):raise ProgramError('分配前项目金额、规则及来源回执发生变化',owner='roster')
     _merge_map(datasets,roster['datasets'],'名单数据集','roster')
     _validate_data_use(saved['inventory'],datasets,complete=True)
+    from bonus_agent.adaptive_sources import validate_row_scope_authority
+    validate_row_scope_authority(datasets,obligations,owner='roster')
     from bonus_agent.adaptive_source_semantics import SOURCE_SEMANTIC_VERSION
     matrix=None;native=roster.get('native_matrix');historical_units=saved.get('source_semantic_version')!=SOURCE_SEMANTIC_VERSION and not (native or {}).get('unit_contract_version')
     if native:=roster.get('native_matrix'):
@@ -4917,7 +4925,7 @@ class AdaptiveCompiler:
             # rows and rate columns are compiled by the program, never copied
             # by Flash or the independent review.
             forms={f['id']:f for f in table['forms']}
-            percent_axis=table['percent_axis'] or any(heading_unit(f['axis'])=='percent' for f in forms.values())
+            percent_axis=table['percent_axis'] or any(heading_unit(f['axis']) in ('percent','permille') for f in forms.values())
             # A phase can contain both progressive award amounts and a
             # separately selected coefficient (especially when the primary
             # object is an employee). An unrelated progressive rule must not
@@ -4940,7 +4948,8 @@ class AdaptiveCompiler:
                     contract(s,required=('bound_unit','rate_unit','method','negative','below','includes'),optional=('rules','layout'),label=f'{name} 阶梯元数据',owner=phase)
                     form=forms[name];s['layout']=deepcopy(form['layout'])
                     declared_axis=heading_unit(form['axis']);declared_rate=heading_unit(form['rate_label'])
-                    if percent_axis:s['bound_unit']='percent'
+                    if percent_axis:
+                        s['bound_unit']='permille' if declared_axis=='permille' or (declared_axis is None and any('‰' in normalized(x) for x in form['labels']) and not any('%' in normalized(x) for x in form['labels'])) else 'percent'
                     elif declared_axis=='raw':s['bound_unit']='raw'
                     elif all(re.search(r'万|亿|元|萬|億',str(x)) for x in form['labels']):s['bound_unit']='raw'
                     if method:s['method']=method
@@ -4952,11 +4961,12 @@ class AdaptiveCompiler:
                     # carry its own explicit suffix.
                     if declared_rate:s['rate_unit']=declared_rate
                     elif all('%' in normalized(x) for x in form['rates']):s['rate_unit']='percent'
+                    elif all('‰' in normalized(x) for x in form['rates']):s['rate_unit']='permille'
                     elif factor_axes or phase=='coefficient_policy' and percent_axis and any(re.search(r'系数|系數',phase_rules[rid]['quote']+phase_rules[rid]['meaning']) for rid in rids):
                         s['rate_unit']='raw'
-                    units={'raw':'元','wan':'万','yi':'亿','percent':'%'}
+                    units={'raw':'元','wan':'万','yi':'亿','percent':'%','permille':'‰'}
                     if s['bound_unit'] in units:
-                        iv=[parse_interval(x,percent=s['bound_unit']=='percent',unit=units[s['bound_unit']]) for x in form['labels']]
+                        iv=[parse_interval(x,percent=s['bound_unit'] in ('percent','permille'),unit=units[s['bound_unit']]) for x in form['labels']]
                         iv.sort(key=lambda x:(x.lower is not None,x.lower or to_decimal(0)))
                         requested=s['includes'] if isinstance(s['includes'],list) and len(s['includes'])==len(iv) else [None]*len(iv)
                         for i,interval in enumerate(iv):
@@ -4992,7 +5002,7 @@ class AdaptiveCompiler:
                 {'period':self.period,'actual_table':table,'required_schedule_ids':list(forms),'table_rules':_compact({r:phase_rules[r] for r in rids}),
                  'method_evidence':{rid:{'quote':r['quote'],'meaning':r['meaning']} for rid,r in policy.items()},'program_contract':{'method':positive_method,'negative':'signed' if signed else None,'below':'first' if low_rules else None}},
                 '只处理当前一张原生制度区间表的计算口径，不生成奖金公式，不复制任何档位数值或坐标。程序已确定各费率轴和完整原始单元格。'
-                '每个required_schedule_id返回 {"bound_unit":"raw/percent/wan/yi","rate_unit":"raw/percent","method":"whole/progressive","negative":"signed/zero/error","below":"first/zero/error","includes":[按区间下界从低到高的布尔值],"rules":[实际口径条款ID，可空]}。'
+                '每个required_schedule_id返回 {"bound_unit":"raw/percent/permille/wan/yi","rate_unit":"raw/percent/permille","method":"whole/progressive","negative":"signed/zero/error","below":"first/zero/error","includes":[按区间下界从低到高的布尔值],"rules":[实际口径条款ID，可空]}。'
                 '原始区间明确包含/不含端点时必须遵照实际文字。程序明确的端点归属和超额累进统一共享端点约定由程序负责，无需重复争论。程序确定method或negative时不得另改；区间为百分数时bound_unit=percent。累进金额和整档系数是不同模式。若实际规则确有影响金额而原件未明确的端点/算法，请提供具体业务问题和例子。'
                 '输出 {"schedules":{"实际schedule ID":上述元数据}}。不要输出bands、费率数组、坐标或新增指标。',validate)
             _merge_map(fragment['schedules'],reply['schedules'],'阶梯表',phase);covered.update(rids)
@@ -5890,6 +5900,8 @@ class AdaptiveCompiler:
             contract(v,required=('datasets',),label='人员源绑定',owner='roster')
             try:
                 data=deepcopy(datasets);_merge_map(data,v['datasets'],'人员数据集','roster');_validate_data_use(saved['inventory'],data,complete=True)
+                from bonus_agent.adaptive_sources import validate_row_scope_authority
+                validate_row_scope_authority(data,obligations,owner='roster')
                 read_datasets(self.catalog,v['datasets'],period=self.period,owner='roster')
             except ProgramError as exc:
                 exc.owner='roster';raise

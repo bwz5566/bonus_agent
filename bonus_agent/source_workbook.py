@@ -1,0 +1,228 @@
+"""Physical spreadsheet cells, used bounds and demand-verified formulas.
+
+The physical view never substitutes a cached Excel result for a formula.
+Unknown values are explicit, nonnumeric cells, not blanks. Discovery and
+previews do not evaluate them. An actual column/parameter/condition read
+resolves the cell and its local dependency chain, or reports its origin.
+"""
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+from pathlib import Path
+from xml.etree.ElementTree import iterparse, ParseError
+from zipfile import ZipFile, BadZipFile
+
+from openpyxl import load_workbook
+from openpyxl.utils.cell import coordinate_to_tuple, range_boundaries
+from openpyxl.utils.exceptions import InvalidFileException
+
+from bonus_agent.source_formula import CheckedFormulaBook, _cache_equal
+from bonus_core.report.xlcalc import Unsupported, XlErr
+
+# Dense coordinates remain individually addressable. Reject an actual huge
+# bounding rectangle with evidence rather than exhausting memory, allocating
+# a million empty rows, or silently omitting a distant nonempty cell.
+MAX_WORKBOOK_RECT_CELLS=8_000_000
+
+
+@dataclass(frozen=True)
+class FormulaCell:
+    sheet: str
+    coordinate: str
+    formula: str
+    cached: object = field(default=None, repr=False, compare=False)
+
+    def __str__(self):
+        return f'【公式值待核验：{self.formula}】'
+
+
+@dataclass(frozen=True)
+class ExcelErrorCell:
+    coordinate: str
+    error: str
+
+    def __str__(self):
+        return f'【Excel错误值：{self.error}】'
+
+
+def unresolved(value):
+    return isinstance(value, (FormulaCell, ExcelErrorCell))
+
+
+def actual_unverified_cell(catalog,location):
+    """Program-only physical observation of an unresolved dependency."""
+    if not catalog or not location:return None
+    for sheet in catalog.sheets.values():
+        prefix=f'{sheet.file}/{sheet.name}!'
+        if not location.startswith(prefix):continue
+        coordinate=location[len(prefix):]
+        try:r,c=coordinate_to_tuple(coordinate);value=sheet._physical(r,c)
+        except (ValueError,TypeError,KeyError,IndexError):return None
+        if unresolved(value):
+            return {'file':location,'quote':str(value),'ok':True,'kind':'program_observation'}
+    return None
+
+
+def _tag(element):
+    return element.tag.rsplit('}', 1)[-1]
+
+
+def sheet_layout(archive, member):
+    """Only physically populated cells determine data bounds, not formatting.
+
+    Do not lose row/column coordinates or merge metadata. Empty gaps inside
+    the actual used rectangle remain addressable. A styled cell at row
+    1,048,576 does not force a million empty records into the catalogue.
+    """
+    last_row = last_col = formula_count = occupied = 0
+    merges = []
+    with archive.open(member.lstrip('/')) as stream:
+        for _, element in iterparse(stream, events=('end',)):
+            tag = _tag(element)
+            if tag == 'c':
+                children = {_tag(c): c for c in element}
+                formula = 'f' in children
+                populated = formula or ('v' in children and children['v'].text is not None)
+                if 'is' in children:
+                    populated |= any(t.text for t in children['is'].iter() if _tag(t) == 't')
+                if populated:
+                    r, c = coordinate_to_tuple(element.attrib['r'])
+                    last_row, last_col = max(last_row, r), max(last_col, c)
+                    formula_count += formula
+                    occupied += 1
+                element.clear()
+            elif tag == 'mergeCell':
+                merges.append(range_boundaries(element.attrib['ref']))
+                element.clear()
+            elif tag == 'row':
+                element.clear()
+    return last_row, last_col, tuple(merges), formula_count, occupied
+
+
+class FormulaResolver:
+    """One local, immutable physical workbook; evaluate only demanded cells."""
+
+    def __init__(self, path, evidence):
+        self.path = Path(path)
+        self.identity = self._stat()
+        self.evidence = evidence
+        self.cells = {}
+        self.values = {}
+        self._book = None
+        self._proof_cursor=0
+
+    def _stat(self):
+        stat = self.path.stat()
+        return stat.st_size, stat.st_mtime_ns
+
+    def add(self, ref):
+        self.cells[(ref.sheet, ref.coordinate)] = ref
+        return ref
+
+    def _open(self):
+        if self._stat() != self.identity:
+            raise Unsupported('材料在本次读取过程中发生变化；必须重新盘点原件')
+        if self._book is None:
+            self._book = CheckedFormulaBook(load_workbook(self.path, data_only=False, keep_links=False))
+            if self._stat() != self.identity:
+                raise Unsupported('材料在公式核验时发生变化')
+        return self._book
+
+    def resolve(self, ref):
+        from bonus_core.engine.adaptive import ProgramError
+        key = (ref.sheet, ref.coordinate)
+        loc = f'{self.path.name}/{ref.sheet}!{ref.coordinate}'
+        try:
+            if key in self.values:
+                if self._stat()!=self.identity:raise Unsupported('材料在核验期间发生变化；重新读取本批原件')
+                return self.values[key]
+            book = self._open()
+            actual = book.wb[ref.sheet][ref.coordinate]
+            if actual.data_type != 'f' or (actual.value if isinstance(actual.value, str) else type(actual.value).__name__) != ref.formula:
+                raise Unsupported('公式原件与盘点记录不一致')
+            value = book.value(*key)
+            # Retain evidence for actual formula dependencies as well as the
+            # requested result. Never record a partially evaluated error as
+            # a verified result, including failures caught inside IF branches.
+            for dep in book.computed_formulas[self._proof_cursor:]:
+                computed=book.memo[dep]
+                if dep not in self.cells or dep in self.values:
+                    continue
+                if isinstance(computed, XlErr) or not isinstance(computed, (str, bool, int, float)):
+                    continue
+                if isinstance(computed, float):
+                    computed = float(format(computed, '.15g'))
+                cell = self.cells[dep]
+                self.values[dep] = computed
+                self.evidence.append({'location': f'{self.path.name}/{cell.sheet}!{cell.coordinate}',
+                                      'formula': cell.formula, 'recomputed': computed, 'cached': cell.cached,
+                                      'status': 'CACHE_MATCH' if _cache_equal(cell.cached, computed) else 'RECOMPUTED_FROM_ORIGINAL_FORMULA'})
+            self._proof_cursor=len(book.computed_formulas)
+            if key not in self.values or isinstance(value, XlErr):
+                raise Unsupported(value.code if isinstance(value, XlErr) else '公式结果没有可用的唯一值')
+            return self.values[key]
+        except (Unsupported, ValueError, TypeError, ArithmeticError, IndexError, RecursionError, KeyError) as exc:
+            raise ProgramError(f'{loc} 是当前实际取数依赖；公式 {ref.formula} 无法按现有算子独立核验：{exc}。不能使用可能过期的缓存值；请核对真实依赖或补充已核对原件。',
+                               owner='scope_mapping', kind='material', location=loc,
+                               details={'failure_code': 'unverified_excel_formula', 'formula': ref.formula, 'why': str(exc),
+                                        'demanded_cell': loc, 'dependency_scope': 'actual_read'}) from exc
+
+
+def read_physical_workbook(path,evidence):
+    from bonus_core.engine.adaptive import ProgramError
+    try:yield from _read_physical_workbook(path,evidence)
+    except ProgramError:raise
+    except (BadZipFile,InvalidFileException,ParseError,KeyError,ValueError,OSError) as exc:
+        name=Path(path).name
+        raise ProgramError(f'《{name}》无法完整读取 Excel 原件（{type(exc).__name__}）：{exc}。请核对文件可正常打开、未加密且格式正确；未猜测缺失数据。',
+            owner='scope_mapping',kind='material',location=name,details={'failure_code':'source_file_read','file':name,'error_type':type(exc).__name__}) from exc
+
+
+def _read_physical_workbook(path, evidence):
+    """Yield physical sheets with unresolved formula/error markers.
+
+    Formula-mode values are authoritative for literal cells. The data-only
+    view is optional comparison evidence and is never written into a raw row
+    for a formula. Formula evaluation uses the original local file later.
+    """
+    raw = load_workbook(path, read_only=True, data_only=False, keep_links=False)
+    cached = None
+    resolver = FormulaResolver(path, evidence)
+    try:
+        with ZipFile(path) as z:
+            layouts = {ws.title: sheet_layout(z, ws._worksheet_path) for ws in raw.worksheets}
+        rectangles=sum(v[0]*v[1] for v in layouts.values())
+        if rectangles>MAX_WORKBOOK_RECT_CELLS:
+            from bonus_core.engine.adaptive import ProgramError
+            name,(nr,nc,_,_,occupied)=max(layouts.items(),key=lambda kv:kv[1][0]*kv[1][1])
+            loc=f'{Path(path).name}/{name}'
+            raise ProgramError(f'《{loc}》实际非空单元格分布到第{nr}行、第{nc}列；整份工作簿需要保留{rectangles:,}个地址，超过当前读取容量。请核对是否有表外远端内容，或按真实业务表拆分原件；不会擅自丢掉远端数据。',
+                owner='scope_mapping',kind='material',location=loc,details={'failure_code':'source_rectangle_limit','rows':nr,'columns':nc,'occupied_cells':occupied,'workbook_rectangular_cells':rectangles,'limit':MAX_WORKBOOK_RECT_CELLS})
+        if any(layout[3] for layout in layouts.values()):
+            cached = load_workbook(path, read_only=True, data_only=True, keep_links=False)
+        for ws in raw.worksheets:
+            last_row, last_col, merges, formula_count, _ = layouts[ws.title]
+            if not last_row or not last_col:
+                continue
+            rows, formats = [], {}
+            cache_rows = iter(cached[ws.title].iter_rows(max_row=last_row, max_col=last_col)) if formula_count else None
+            for r, cells in enumerate(ws.iter_rows(max_row=last_row, max_col=last_col), 1):
+                cache_cells = next(cache_rows) if cache_rows is not None else None
+                values = []
+                for j, cell in enumerate(cells, 1):
+                    value = cell.value
+                    if cell.data_type == 'f':
+                        expr = value if isinstance(value, str) else type(value).__name__
+                        value = resolver.add(FormulaCell(ws.title, cell.coordinate, expr, cache_cells[j-1].value))
+                    elif cell.data_type == 'e':
+                        value = ExcelErrorCell(cell.coordinate, str(value))
+                    values.append(value)
+                    fmt = getattr(cell, 'number_format', None)
+                    if fmt and ('%' in fmt or fmt.startswith('0')):
+                        formats[r, j] = fmt
+                rows.append(tuple(values))
+            yield ws.title, rows, formats, merges, resolver
+    finally:
+        raw.close()
+        if cached is not None:
+            cached.close()
