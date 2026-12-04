@@ -6,7 +6,7 @@
 from __future__ import annotations
 
 from datetime import date
-from decimal import Decimal, InvalidOperation
+from decimal import Decimal
 from pathlib import Path
 from typing import Annotated, Literal, Union
 
@@ -16,26 +16,8 @@ from pydantic import BaseModel, ConfigDict, Field, field_validator, model_valida
 
 def to_decimal(v) -> Decimal:
     """把 YAML/JSON 里的数字安全地转成 Decimal（不经过 float 误差）。"""
-    if isinstance(v, Decimal):
-        if not v.is_finite():
-            raise ValueError("规则参数必须是有限数字")
-        return v
-    if isinstance(v, bool):
-        raise ValueError("布尔值不能作为数字")
-    if isinstance(v, (int, float)):
-        return to_decimal(Decimal(str(v)))
-    if isinstance(v, str):
-        s = v.strip().replace(",", "").replace("，", "")
-        scale = Decimal(1)
-        for suffix, k in (("%", Decimal("0.01")), ("‰", Decimal("0.001")), ("万", Decimal(10000)), ("亿", Decimal(10) ** 8)):
-            if s.endswith(suffix):
-                s, scale = s[:-len(suffix)].strip(), k
-                break
-        try:
-            return to_decimal(Decimal(s) * scale if scale != 1 else Decimal(s))
-        except InvalidOperation:    # 不是数字：报成普通的校验错误（原来会让整次运行崩掉，只留下 ConversionSyntax）
-            raise ValueError(f"无法转换为数字: {v!r}（写数字，可带 %、万、亿）") from None
-    raise ValueError(f"无法转换为数字: {v!r}")
+    from bonus_core.data.numeric import normalize_number
+    return normalize_number(v).value
 
 
 class _Base(BaseModel):

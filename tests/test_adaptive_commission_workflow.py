@@ -592,6 +592,44 @@ def test_missing_coverage_reassigns_actual_rule_and_recompiles_dependents_withou
     assert not (out/'总额预核算.xlsx').exists()
 
 
+def test_effect_enum_in_independent_ownership_patch_is_an_executable_route(tmp_path):
+    """The semantic effect shown to the reviewer is not a fourth grain.
+
+    A real incident returned derived_classification in the level path.  Test
+    a different semantic effect and retain the real formula and approval.
+    """
+    class EffectReview(Contracts):
+        def __init__(self):super().__init__();self.route_reviews=0
+        def handle_units(self,data):
+            v=super().handle_units(data)
+            for uid,unit in data['units'].items():
+                if unit['text'].startswith('净销售额等于'):
+                    v['units'][uid]['clauses'][0].update(phase='reference_mapping',level='primary',operation='binding')
+            return v
+        def reply(self,msg):
+            p=json.loads(msg[-1]['content'])
+            if p['current_node'].startswith('adaptive/rule_ownership/'):
+                return {'assignments':{rid:{'level':'primary','operation':'binding','reason':'暂按原字段关联'} for rid in p['input']['missing_rules']}}
+            return super().reply(msg)
+        def reviewer(self,msg):
+            p=json.loads(msg[-1]['content'])
+            if p['current_node'].startswith('adaptive/rule_ownership/'):
+                self.route_reviews+=1
+                rid=next(iter(p['input']['missing_rules']))
+                return json.dumps({'status':'REVISE','reason':'真实汇总计算，不是物理字段绑定','patches':[
+                    {'op':'set','path':['assignments',rid,'level'],'value':'metric'},
+                    {'op':'set','path':['assignments',rid,'operation'],'value':'calculation'},
+                    {'op':'set','path':['assignments',rid,'reason'],'value':'原文明示主对象金额指标'}]})
+            return super().reviewer(msg)
+    paths=_write_sources(tmp_path/'materials');out=tmp_path/'case';c=EffectReview()
+    flash=FakeLLM(c.primary,name='fixture-flash');flash.checker_llm=FakeLLM(c.reviewer,name='fixture-pro')
+    a=run_agent(flash,paths,out,scenario=SimpleNamespace(execution=ADAPTIVE_MODE,files=[],rule_store=None),period='2027-01',max_steps=250)
+    assert a.status=='AWAITING_TOTAL_CONFIRMATION',a.error
+    state=rv.state_of(cs.load_case(out));override=state['adaptive_rule_route_overrides'][c.rid('sales')]
+    assert override['assignment']['level']=='primary' and override['new_phase']=='project_policy'
+    assert c.route_reviews==1 and D(state['basis_view']['pool'])==D('108.80')
+
+
 def test_bad_independent_replacement_rechecks_valid_candidate_without_restarting_flash(tmp_path):
     class ReviewFailsOnce(Contracts):
         def __init__(self):super().__init__();self.bad_gross=False;self.compiles=0;self.reviews=0
@@ -1052,6 +1090,10 @@ class PersonalContracts(Contracts):
 
     def reply(self,msg):
         payload=json.loads(msg[-1]['content']);node=payload['current_node'];data=payload['input']
+        if node=='adaptive/primary_grain':
+            # This fixture states an order/project first, then named employee
+            # earnings. The new source-grain audit must not merge the two.
+            return {'mode':'object_primary','reason':'实际制度写明每笔项目先核算后归属，人员主表汇总属于独立后置计算','evidence':{}}
         if node=='adaptive/roster/mapping':
             def dataset(label,sid,fields,cols,key_,rule):
                 return {'label':label,'fields':{k:{'kind':v,'nullable':False} for k,v in fields.items()},'sources':[{'sheet':sid,'header_row':1,'columns':cols}],

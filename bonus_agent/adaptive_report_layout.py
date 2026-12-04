@@ -54,6 +54,16 @@ def explicit_project_columns(rules):
     return result
 
 
+def _expand_paired_output_label(label):
+    # Only expand an explicit pair of the same quantity. In particular, do
+    # not split arbitrary composite names such as "岗位与职责".
+    if pair:=re.fullmatch(r'(.+?)前后(金额|数值|结果)',label):
+        return [pair[1]+'前'+pair[2],pair[1]+'后'+pair[2]]
+    if pair:=re.fullmatch(r'(应(.+?))与(实际\2)',label):
+        return [pair[1],pair[3]]
+    return [label]
+
+
 def direct_primary_table_fields(rules):
     """Literal output-table lists when the verified main grain is a person.
 
@@ -65,6 +75,22 @@ def direct_primary_table_fields(rules):
     result=[];seen=set()
     for rid,r in rules.items():
         if r.get('phase')!='export':continue
+        # A plain-language output instruction can list real columns in
+        # parentheses instead of a pipe row. Preserve nested field qualifiers
+        # and require an actual delimited list, not a policy/example note.
+        quote=r['quote']
+        for match in re.finditer(r'(?:输出|列示|列出)[^。；;\n]{0,48}?(?:底稿|明细表|核算表|结果表|报表)\s*[（(]',quote):
+            start=match.end();depth=1;end=None
+            for i,ch in enumerate(quote[start:],start):
+                if ch in '（(':depth+=1
+                elif ch in '）)':depth-=1
+                if depth==0:end=i;break
+            if end is None:continue
+            labels=split_fields(quote[start:end])
+            if len(labels)<2 or any(len(x)>62 or re.search(r'必须|不得|应当|按照|需要|如果|[。；;]',x) for x in labels):continue
+            for label in labels:
+                for actual in _expand_paired_output_label(label):
+                    if norm(actual) not in seen:seen.add(norm(actual));result.append({'label':actual,'rule':rid})
         for line in r['quote'].splitlines():
             if '|' not in line or _record_span(line):continue
             cells=[x.strip() for x in line.strip().strip('|').split('|')]
@@ -72,9 +98,7 @@ def direct_primary_table_fields(rules):
             labels=split_fields(cells[1])
             if len(labels)<2 or any(len(x)>62 or re.search(r'必须|不得|应当|按照|需要|如果|[。；;]',x) for x in labels):continue
             for label in labels:
-                pair=re.fullmatch(r'(.+?)前后(金额|数值|结果)',label)
-                expanded=[pair[1]+'前'+pair[2],pair[1]+'后'+pair[2]] if pair else [label]
-                for actual in expanded:
+                for actual in _expand_paired_output_label(label):
                     if norm(actual) in seen:continue
                     seen.add(norm(actual));result.append({'label':actual,'rule':rid})
     return result

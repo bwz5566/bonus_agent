@@ -15,6 +15,7 @@ import unicodedata
 
 from bonus_agent.recovery import fingerprint
 from bonus_core.engine.adaptive import ProgramError, contract, names
+from bonus_core.data.numeric import scale_decimal
 
 
 def _text(value):
@@ -65,7 +66,7 @@ def _cell_parts(raw, default_percent=False, *, table=None, row=None, column=None
             if is_nonrole_value_suffix(branch):return None
             unit,proof=resolve_role_unit(table,row,column,part,policies or {})
             if unit is None:return None
-        value = part['value']/100 if unit=='percent' else part['value']/1000 if unit=='permille' else part['value']
+        value = scale_decimal(part['value'],unit,quotient_representation=True)
         if value > 1:
             return None
         result[branch] = {"line": i if branch else None, "rate": str(value),'unit':unit,'unit_source':proof,'raw':part['token']}

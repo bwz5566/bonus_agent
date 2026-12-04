@@ -142,7 +142,7 @@ def validate_funding_rounding(program,rules,*,phase='hold_policy',formula_bindin
     return {'method':'source_proven_rounding' if rounds else 'no_extra_rounding','precisions':actual,'rules':sorted(witness),'required':mandatory}
 
 
-def recognize_project_rounding(rules):
+def recognize_project_rounding(rules,*,extended=False):
     """Recognize the real post-withholding project amount and its rounding.
 
     The source may put precision and residual in a single clause or in
@@ -157,7 +157,8 @@ def recognize_project_rounding(rules):
         if r.get('formula'):continue
         q=normalized(r['quote'])
         actual=explicit_rounding_precisions(q)
-        if actual and re.search(r'(?:每个|逐个|每笔|逐笔|每项)(?:项目|订单|合同|主对象|对象)[^。；;]{0,35}(?:正常可分配|正常分配|可分配|归属)(?:提成|奖金|金额|奖励)[^。；;]{0,20}(?:四舍五入|保留(?:到|至)分)',q) and not re.search(r'(?:不|不得|禁止|无需)(?:进行)?(?:四舍五入|保留到分)',q):
+        object_prefix=r'(?:每个|逐个|每笔|逐笔|每项)?' if extended else r'(?:每个|逐个|每笔|逐笔|每项)'
+        if actual and re.search(object_prefix+r'(?:项目|订单|合同|主对象|对象)[^。；;]{0,55}(?:正常可分配|正常分配|可分配|归属)(?:提成|奖金|金额|奖励)[^。；;]{0,25}(?:四舍五入|保留(?:到|至)分)',q) and not re.search(r'(?:不|不得|禁止|无需)(?:进行)?(?:四舍五入|保留到分)',q):
             if len(actual)!=1:return None
             precisions[rid]=next(iter(actual))
     if not precisions or len(set(precisions.values()))!=1:return None
@@ -171,7 +172,7 @@ def recognize_project_rounding(rules):
             'rules':list(dict.fromkeys([*precisions,*residuals]))}
 
 
-def recognize_residual_funding(rules,*,diagnostic=None):
+def recognize_residual_funding(rules,*,diagnostic=None,extended=False,allow_partial=False):
     def one(predicate):
         ids=[rid for rid,r in rules.items() if predicate(r)]
         return ids[0] if len(ids)==1 else None
@@ -193,8 +194,8 @@ def recognize_residual_funding(rules,*,diagnostic=None):
     debt_label=re.search(pattern,rules[debt]['quote'])[2]
     legacy=one(lambda r:r.get('formula') and re.search(r'未回款.*冻结.{0,12}[=＝].*总(?:额|金额).*已回款.*冻结.{0,12}[=＝]',r['quote']))
     net=one(lambda r:r.get('formula') and '可分配' in pipe_label(r) and '-' in normalized(r['formula']))
-    rounding=recognize_project_rounding(rules)
-    if not all((legacy,net,rounding)) or not rounding['residual_rules']:return None
+    rounding=recognize_project_rounding(rules,extended=extended)
+    if not all((legacy,net,rounding)) or not extended and not rounding['residual_rules']:return None
     digits=rounding['digits']
     rounding_rules=list(rounding['rules']);freeze_rules=[];summary_rules=[];balance=[];releases=[];alloc_label=pipe_label(rules[net])
     classified={gross,risk,normal,debt,legacy,net,*rounding_rules}
@@ -242,13 +243,49 @@ def recognize_residual_funding(rules,*,diagnostic=None):
             'recognized_rules':sorted(classified),'unclassified_rules':sorted(set(rules)-classified),
             'core_rules':{'gross':gross,'risk':risk,'normal':normal,'debt':debt,'legacy':legacy,'net':net,
                           'rounding':rounding_rules,'freeze':freeze_rules,'balance':balance}})
-    if classified!=set(rules) or not freeze_rules or not balance:return None
+    remaining=sorted(set(rules)-classified)
+    if (remaining and not (extended and allow_partial)) or not freeze_rules or not balance:return None
     ids={name:'source_funding:'+name+':'+fingerprint({'gross':rules[gross]['quote'],'risk':rules[risk]['quote'],'debt':rules[debt]['quote'],'role':name})[:12] for name in ('gross','risk','remainder','debt','freeze','payable','alloc','round_delta')}
-    return {'gross':gross,'risk':risk,'normal':normal,'debt':debt,'legacy':legacy,'net':net,'rounding_rules':rounding_rules,'freeze_rules':freeze_rules,'summary_rules':summary_rules+balance,'release_conditions':releases,'digits':digits,'condition':condition,'ids':ids,'labels':{'gross':gross_label,'risk':risk_label,'debt':debt_label,'normal':normal_label,'net':pipe_label(rules[net]),'alloc':alloc_label},'rules':list(rules)}
+    return {'gross':gross,'risk':risk,'normal':normal,'debt':debt,'legacy':legacy,'net':net,'rounding_rules':rounding_rules,'freeze_rules':freeze_rules,'summary_rules':summary_rules+balance,'release_conditions':releases,'digits':digits,'condition':condition,'ids':ids,'labels':{'gross':gross_label,'risk':risk_label,'debt':debt_label,'normal':normal_label,'net':pipe_label(rules[net]),'alloc':alloc_label},'rules':list(rules),**({'unclassified_rules':remaining} if remaining else {})}
+
+
+def complete_residual_companions(plan,rules,decision):
+    """A separately reviewed source companion must not invent new funding.
+
+    Retain every extra clause. A repeated literal formula uses the same
+    actual risk metric (structural equality is rechecked after symbol
+    binding). A true additional policy returns to the generic compiler.
+    """
+    if not plan.get('unclassified_rules'):return plan
+    contract(decision,required=('assignments',),label='资金原文补充义务合同',owner='hold_policy')
+    assignments=decision['assignments'];need=set(plan['unclassified_rules'])
+    if not isinstance(assignments,dict) or set(assignments)!=need:
+        raise ProgramError('须逐条核对真实未归类资金义务，不得跳过或增加原文',owner='hold_policy',kind='coverage',rules=sorted(need))
+    result=deepcopy(plan);result.pop('unclassified_rules');duplicates=[];separate=False
+    for rid,a in assignments.items():
+        contract(a,required=('quote','effect','reason'),label='资金补充规则责任',owner='hold_policy')
+        r=rules[rid];q=normalized(a['quote']);effect=a['effect']
+        if not isinstance(a['quote'],str) or q!=normalized(r['quote']) or not isinstance(a['reason'],str) or not a['reason'].strip() or effect not in ('same_risk_formula','confirmed_same_graph','signed_values','separate'):
+            raise ProgramError('补充资金义务必须使用完整真实原文及可核对的责任类别',owner='hold_policy',kind='coverage',rules=[rid])
+        if effect=='same_risk_formula':
+            if not r.get('formula'):raise ProgramError('没有真实字面算式，不能宣称与已有扣减公式重复',owner='hold_policy',kind='coverage',rules=[rid])
+            duplicates.append(rid)
+        elif effect=='confirmed_same_graph':
+            if r.get('formula') or not re.search(r'仍按|沿用|以.{1,50}为准|继续按|按原|same|unchanged',q,re.I) or re.search(r'另扣|额外|新增加|例外|除外|改为|仅对|[0-9]+[%‰]',q):
+                raise ProgramError('确认沿用原分类规则不能代替新的资金分支或参数；该条需独立处理',owner='hold_policy',kind='coverage',rules=[rid])
+        elif effect=='signed_values':
+            if r.get('formula') or not re.search(r'负值|负数|负基数|negative',q,re.I) or not re.search(r'同一公式|同样|照算|保留符号|same|sign',q,re.I) or re.search(r'归零|置零|绝对值|不计算|额外|例外',q):
+                raise ProgramError('负值规则不是已证明的同一有符号运算；保留其独立资金义务',owner='hold_policy',kind='coverage',rules=[rid])
+        else:separate=True
+    if separate:return None
+    result['risk_duplicates']=duplicates
+    result['companion_rules']=list(assignments)
+    return result
 
 
 def build_residual_funding(plan,rules,available,binding):
     owner='hold_policy';ids=plan['ids'];labels=plan['labels']
+    if plan.get('unclassified_rules'):raise ProgramError('资金图存在尚未独立核验的真实补充义务',owner=owner,kind='coverage',rules=plan['unclassified_rules'])
     contract(binding,required=('gross_symbols','risk_symbols','freeze_flag'),label='原文资金符号绑定',owner=owner)
     known=available['metrics'];flag=binding['freeze_flag']
     if not isinstance(flag,str) or flag not in known or known[flag].get('type')!='bool' or plan['condition'] not in normalized(known[flag]['label']):
@@ -263,6 +300,9 @@ def build_residual_funding(plan,rules,available,binding):
     numeric={k for k,v in known.items() if v.get('type')=='number'}
     gs=deepcopy(binding['gross_symbols']);rs=deepcopy(binding['risk_symbols'])
     gross_expr=parse(plan['gross'],gs,numeric);risk_expr=parse(plan['risk'],rs,numeric|{ids['gross']})
+    for rid in plan.get('risk_duplicates',[]):
+        if parse(rid,rs,numeric|{ids['gross']})!=risk_expr:
+            raise ProgramError('重复声明的资金算式实际不同，必须分别核算，不能按相似金额或名称处理',owner=owner,kind='coverage',rules=[rid,plan['risk']])
     gross_operands=[symbol for symbol,v in rs.items() if v==ref(ids['gross'])]
     if len(gross_operands)!=1:raise ProgramError('每项目无条件暂扣必须以原文总额为基数',owner=owner,kind='coverage',rules=[plan['risk']])
     # The independent original clauses must agree algebraically; do not
@@ -287,7 +327,7 @@ def build_residual_funding(plan,rules,available,binding):
     def metric(label,expr,rids):return {'label':label,'expr':expr,'type':'number','rules':list(dict.fromkeys(rids)),'owner':owner}
     separation=[r['rule'] for r in plan.get('release_conditions',[]) if r['kind']=='separate_release_conditions']
     metrics={ids['gross']:metric(labels['gross'],gross_expr,[plan['gross']]),
-             ids['risk']:metric(labels['risk'],risk_expr,[plan['risk'],*separation]),
+             ids['risk']:metric(labels['risk'],risk_expr,[plan['risk'],*plan.get('risk_duplicates',[]),*separation]),
              ids['remainder']:metric('无条件暂扣后余额',remainder,[plan['normal']]),
              ids['debt']:metric(labels['debt'],operation('if',ref(flag),ref(ids['remainder']),0),[plan['debt'],*plan['freeze_rules'],*separation]),
              ids['freeze']:metric('全部冻结提成',operation('if',ref(flag),ref(ids['gross']),legacy),[plan['legacy'],*plan['freeze_rules']]),
@@ -296,6 +336,18 @@ def build_residual_funding(plan,rules,available,binding):
              ids['round_delta']:metric('项目舍入对账差额',operation('sub',ref(ids['alloc']),ref(ids['payable'])),plan['rounding_rules'])}
     def formula(rid,mid,symbols,path=()):return rid,{'target':mid,'symbols':symbols,**({'path':list(path)} if path else {})}
     formulas=dict([formula(plan['gross'],ids['gross'],gs),formula(plan['risk'],ids['risk'],rs),formula(plan['normal'],ids['remainder'],ns),formula(plan['legacy'],ids['freeze'],ls,('args',2)),formula(plan['net'],ids['payable'],ps)])
+    for rid in plan.get('risk_duplicates',[]):formulas[rid]={'target':ids['risk'],'symbols':deepcopy(rs)}
+    if pair:=rules[plan['legacy']].get('paired_formula'):
+        # Bind the *whole* complementary condition, not the second branch
+        # only. The two names of the original gross may legitimately be the
+        # same metric in mutually exclusive branches.
+        token=pair['condition_token'];incomplete=[i for i,c in enumerate(pair['conditions']) if '未'+token in c or '不符合'+token in c]
+        if len(incomplete)!=1:raise ProgramError('资金冻结条件的真实互补分支无法确定，需要完整重新审核',owner=owner,kind='coverage',rules=[plan['legacy']])
+        gross_branch=pair['expressions'][incomplete[0]];all_symbols={**ls,gross_branch:ref(ids['gross'])}
+        from bonus_agent.adaptive_rules import verify_paired_literal
+        pair_binding={'target':ids['freeze'],'symbols':all_symbols}
+        verify_paired_literal(pair,pair_binding,metrics[ids['freeze']]['expr'],{**known,**metrics},rules,{},rule_id=plan['legacy'])
+        formulas[plan['legacy']]=pair_binding
     funding={'total':ids['gross'],'payable':ids['payable'],'alloc':ids['alloc'],'destinations':{ids['risk']:labels['risk'],ids['debt']:labels['debt']},'labels':{'total':labels['gross'],'alloc':labels['alloc']},'summary_digits':plan['digits'],'rules':plan['rules']}
     return {'metrics':metrics,'parameters':{},'schedules':{},'checks':[],'formula_bindings':formulas,'funding':funding}
 

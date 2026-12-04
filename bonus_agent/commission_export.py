@@ -18,6 +18,7 @@ from openpyxl.utils import get_column_letter
 from bonus_core.engine.run import Result,NodeResult,ENGINE_VERSION
 from bonus_core.engine.commission import ZERO,rounded
 from bonus_agent.recovery import fingerprint
+from bonus_agent.scenarios.identity import scheme_name
 from bonus_agent.commission_report_sources import build_report_sources, inline_role_slots, REFERENCE_LABELS, REFERENCE_KINDS
 
 
@@ -46,7 +47,7 @@ def result_object(basis,settlement,state):
     reconciliation={'name':'人员与待分配舍入对账','total':str(basis['sums']['alloc']),'allocated':str(settlement['allocated']),
                               'pending':str(settlement['pending']),'residual':str(settlement['residual'])}
     if bridge:=settlement.get('funding_bridge'):reconciliation['funding_bridge']=jsonable_metrics(bridge)
-    return Result('提成奖','adaptive-commission-v2' if adaptive else 'fixed-commission-v1',ENGINE_VERSION,fingerprint({'files':state['files'],'contract':revision_contract,'basis':fingerprint(basis),'settlement':fingerprint(settlement),'profile':state['profile'],'revision':state.get('revision_id','')}),
+    return Result(scheme_name(state),'adaptive-commission-v2' if adaptive else 'fixed-commission-v1',ENGINE_VERSION,fingerprint({'files':state['files'],'contract':revision_contract,'basis':fingerprint(basis),'settlement':fingerprint(settlement),'profile':state['profile'],'revision':state.get('revision_id','')}),
                   str(basis['sums']['alloc']),str(basis['pool']),['项目'],nodes,{}, {},[],data_hash=fingerprint(state['files']),
                   totals=totals,people=people,rounding=[reconciliation],
                   rules_hash=fingerprint(revision_contract))

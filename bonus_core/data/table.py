@@ -5,9 +5,9 @@ import re
 import unicodedata
 from dataclasses import dataclass, field
 from datetime import date, datetime, timedelta
-from decimal import Decimal, InvalidOperation
 
 from bonus_core.dsl.models import DatasetDef, FieldDef, RuleSet
+from bonus_core.data.numeric import normalize_number
 
 
 @dataclass(frozen=True)
@@ -39,9 +39,6 @@ class ConvertError(ValueError):
     pass
 
 
-_NUM_CLEAN = re.compile(r"[,\s¥￥$元]")
-
-
 def convert(value, fd: FieldDef):
     """把单元格的值转换为字段类型。空值返回 None；字段写了 if_empty 时按它处理。"""
     if value is None or (isinstance(value, str) and value.strip() == ""):
@@ -50,23 +47,16 @@ def convert(value, fd: FieldDef):
         value = fd.if_empty
     t = fd.type
     if t in ("money", "number", "int", "ratio"):
-        if isinstance(value, bool):
-            raise ConvertError(f"布尔值不能作为数字: {value!r}")
-        if isinstance(value, (int, float)):
-            d = Decimal(str(value))
-        else:
-            s = _NUM_CLEAN.sub("", str(value))
-            pct = s.endswith(("%", "‰"))
-            try:
-                d = Decimal(s[:-1] if pct else s)
-            except InvalidOperation:
-                raise ConvertError(f"无法解析为数字: {value!r}") from None
-            if pct:
-                d = d / Decimal(100 if s.endswith('%') else 1000)
-        if not d.is_finite():
-            raise ConvertError(f"数值必须是有限数字: {value!r}")
-        if t == "money" and fd.unit == "万元":
-            d = d * Decimal(10000)
+        literal=value
+        if isinstance(value,str):
+            # A currency sign is presentation, not an additional scale.
+            # Never strip commas or currency text from the middle of a token.
+            literal=re.sub(r'^\s*[¥￥$]\s*','',value)
+        try:
+            d=normalize_number(literal,kind='number' if t=='int' else t,
+                               unit='wan' if t=='money' and fd.unit=='万元' else 'raw',quotient_representation=True).value
+        except (ValueError,ArithmeticError) as exc:
+            raise ConvertError(f'无法解析为数字: {value!r}：{exc}') from exc
         if t == "int" and d != d.to_integral_value():
             raise ConvertError(f"应为整数: {value!r}")
         return d
@@ -113,6 +103,8 @@ def _to_date(value) -> date:
     if isinstance(value, (int, float)) and not isinstance(value, bool):
         if 20000 < value < 80000:  # Excel 序列号
             return date(1899, 12, 30) + timedelta(days=int(value))
+        if isinstance(value,float) and not value.is_integer():
+            raise ConvertError(f'无法解析为日期: {value!r}（非整数年月/日期编号）')
         value = str(int(value))
     s = unicodedata.normalize('NFKC',str(value)).strip()
     if re.fullmatch(r"\d{6}|\d{8}", s):  # 202601 / 20260115

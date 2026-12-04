@@ -142,7 +142,8 @@ def normalize_value(field, value):
     try:
         if not re.fullmatch(r'[+-]?(?:\d+(?:\.\d*)?|\.\d+)%?', raw.replace('％','%')):
             raise InvalidOperation()
-        n = Decimal(raw[:-1])/100 if kind == 'share' and raw.endswith(('%', '％')) else Decimal(raw)
+        from bonus_core.data.numeric import scale_decimal
+        n = scale_decimal(Decimal(raw[:-1]),'percent',quotient_representation=True) if kind == 'share' and raw.endswith(('%', '％')) else Decimal(raw)
         if not n.is_finite():
             raise InvalidOperation()
         if kind in ('months', 'digits'):
@@ -263,6 +264,7 @@ def receipt_token(state):
 
 def approval_matches(state):
     a = state.get('approval') or {}
+    if state.get('scheme') and a.get('scheme')!=state['scheme']:return False
     if a.get('contract'):
         from bonus_agent.commission_chain import basis_contract_digest
         if a['contract'] != basis_contract_digest(state):return False
@@ -324,7 +326,8 @@ def parse_recipients(text,*,identities=False):
         if identities and (':' in name or '：' in name):
             pid,name=re.split(r'[:：]',name,maxsplit=1);pid=pid.strip();name=name.strip()
             if not pid or not name:raise RevisionError('人员身份格式应为 编号:姓名70%。')
-        pairs.append({'name':name,'share':str(Decimal(match[2])/100),**({'id':pid} if pid else {})})
+        from bonus_core.data.numeric import scale_decimal
+        pairs.append({'name':name,'share':str(scale_decimal(Decimal(match[2]),'percent',quotient_representation=True)),**({'id':pid} if pid else {})})
     if len({x.get('id',x['name']) for x in pairs}) != len(pairs):
         raise RevisionError('同一角色的姓名重复，请合并为唯一的人员份额。')
     if sum((Decimal(x['share']) for x in pairs), Decimal(0)) > 1:

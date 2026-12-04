@@ -13,14 +13,15 @@ import re
 
 from bonus_agent.adaptive_authority import authority_requirement_kind
 from bonus_agent.adaptive_rules import (normalized, explicit_primary_sum_sequence,
-    explicit_formulas, conditional_literal_definition, source_spans_missing,_primary_money_flow,_source_quote,explicit_role_dictionary_line)
+    explicit_formulas, conditional_literal_definition, literal_branch_pair, source_spans_missing,_primary_money_flow,_source_quote,explicit_role_dictionary_line)
 from bonus_agent.recovery import fingerprint
 from bonus_core.engine.adaptive import ProgramError,contract
 
 
-SOURCE_SEMANTIC_VERSION='actual_source_effects_v9'
+SOURCE_SEMANTIC_VERSION='actual_source_effects_v10'
 LEGACY_ROLE_UNIT_VERSIONS=frozenset(('actual_source_effects_v3','actual_source_effects_v4','actual_source_effects_v5','actual_source_effects_v6','actual_source_effects_v7'))
 LEGACY_SEMANTIC_VERSIONS=LEGACY_ROLE_UNIT_VERSIONS|{'actual_source_effects_v8'}
+SUPPORTED_SEMANTIC_VERSIONS=LEGACY_SEMANTIC_VERSIONS|{'actual_source_effects_v9',SOURCE_SEMANTIC_VERSION}
 PRIMARY_ENTITIES=r'项目|合同|订单|对象|主对象|交易'
 _STAGES={
     'authority':('reference_mapping','source','validation','validation'),
@@ -177,20 +178,9 @@ def _funding_branch_definition(quote,formulas):
     remain in the independent general compilation path.
     """
     if len(formulas)!=1:return False
-    raw=re.sub(r'^(?:[-*]|\d+[.、)])','',_clean(quote));cells=raw.split('|')
-    if len(cells)>2:return False
-    body=cells[-1];branches=body.split(';')
-    if len(branches)!=2:return False
-    parsed=[]
-    for branch in branches:
-        m=re.fullmatch(r'(?P<condition>[^,;=]{2,100})[,，](?P<target>[A-Za-z_\u3400-\u9fff][A-Za-z0-9_\u3400-\u9fff]{0,60})=(?P<rhs>[^;。|]+)',branch)
-        if not m or not re.search(r'存在|全部|所有|满足|不满足|(?:^|时)若|如果|当|没有|无|(?:已|未)(?:支付|付款|回款|结算|结清|验收)|为真|为假',m['condition']):return False
-        rhs=m['rhs'];actual=explicit_formulas(branch)
-        if actual:
-            if len(actual)!=1 or normalized(actual[0])!=rhs:return False
-        elif not re.fullmatch(r'(?:[A-Za-z_\u3400-\u9fff][A-Za-z0-9_\u3400-\u9fff]{0,60}|[+-]?\d+(?:\.\d+)?)',rhs):return False
-        parsed.append(m)
-    return parsed[0]['target']==parsed[1]['target'] and _primary_money_flow(quote,parsed[0]['target'],level='primary',kind='formula')
+    pair=literal_branch_pair(quote,require_complementary=False)
+    if not pair or any(not re.search(r'存在|全部|所有|满足|不满足|(?:^|时)若|如果|当|没有|无|(?:已|未)(?:支付|付款|回款|结算|结清|验收)|为真|为假',condition) for condition in pair['conditions']):return False
+    return _primary_money_flow(quote,pair['target'],level='primary',kind='formula')
 
 
 def _confirmed_marker_provenance(unit,raw):

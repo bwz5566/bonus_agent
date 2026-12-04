@@ -157,7 +157,7 @@ def main(argv=None) -> int:
     p.add_argument("--scenario", help="场景（编制模式）：带上场景说明、输入模板检查和场景记忆；不写按通用流程")
     p.add_argument("--scenario-dir", action="append", default=[], **scen_dir)
     p.add_argument("--no-memory", action="store_true", help="不使用场景记忆（评测时用，避免沿用以前的答复）")
-    p.add_argument("--period", help="核算期间，如 2026-09、2026Q3、2026、2026-07~2026-09；不写沿用上一轮，都没有就不按期间筛选")
+    p.add_argument("--period", help="核算期间，如 2026-09、2026Q3、2026、2026-07~2026-09；新编制必须指定，续跑可沿用上一轮")
     p.add_argument("--period-confirmation", help="只有人工确认材料声明与实际所选核算期间不同仍应按所选期间时，填写程序输出的本版设置签名")
     p.add_argument("--model")
     p.add_argument("--checker", help="交叉验证（独立复读、独立算式）用的另一个模型，如 qwen-a；不写就用主模型自己验证")
@@ -493,16 +493,15 @@ def _agent(a, cfg) -> int:
 
     from bonus_agent import case as cs
     answers = yaml.safe_load(Path(a.answers).read_text(encoding="utf-8")) if a.answers else None
-    scenario = None
-    if a.scenario:
-        from bonus_agent.scenarios import Registry, ScenarioError
-        from bonus_agent.scenarios.context import prepare
-        try:
-            scenario = prepare(Registry(a.scenario_dir), a.scenario, a.paths, use_memory=not a.no_memory, period=a.period)
-            scenario.period_confirmation=getattr(a,'period_confirmation',None) or ''
-        except ScenarioError as e:
-            print(f"失败：{e}")
-            return 1
+    from bonus_agent.scenarios import Registry, ScenarioError
+    from bonus_agent.scenarios.context import prepare_author_case
+    try:
+        scenario = prepare_author_case(Registry(a.scenario_dir),a.scenario,a.paths,a.out,
+            use_memory=not a.no_memory,period=a.period,resume=not a.new)
+        if scenario:scenario.period_confirmation=getattr(a,'period_confirmation',None) or ''
+    except ScenarioError as e:
+        print(f"失败：{e}")
+        return 1
     llm = LLM.from_config(a.model, cfg, a.checker)
     hist = cfg["models"][llm.name].get("max_history_chars", 40000)
     print(f"使用模型 {llm.name}，智能体开始工作 ...", flush=True)

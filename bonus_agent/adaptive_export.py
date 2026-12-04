@@ -411,6 +411,10 @@ def write_adaptive_workbook(path,basis,settlement,state,*,layout=None,record_det
     path=Path(path);path.parent.mkdir(parents=True,exist_ok=True)
     with NamedTemporaryFile(dir=path.parent,suffix='.xlsx',delete=False) as temp:target=Path(temp.name)
     projects=basis['projects'];order=list(projects)
+    from bonus_agent.scenarios.identity import scheme_name,LEGACY_SCHEME
+    legacy_labels=scheme_name(state)==LEGACY_SCHEME
+    object_key_label='项目编号' if legacy_labels else '核算对象键'
+    object_count_label='实际项目数：' if legacy_labels else '实际核算对象数：'
     funding=basis['funding'];digits=funding['summary_digits']
     # A requested layout can rename/reorder columns, not omit actual fields.
     cols=[];seen=set()
@@ -438,7 +442,8 @@ def write_adaptive_workbook(path,basis,settlement,state,*,layout=None,record_det
         # cell and a workbook-wide shared-string table in RAM. All worksheets
         # must be written in increasing row order (including inline roles).
         with xlsxwriter.Workbook(str(target),{'strings_to_formulas':False,'strings_to_urls':False,'constant_memory':True}) as book:
-            work=book.add_worksheet('提成奖核算底稿');summary=book.add_worksheet('核算汇总');parameters=book.add_worksheet('参数与来源')
+            from bonus_agent.scenarios.identity import scheme_workpaper
+            work=book.add_worksheet(scheme_workpaper(state));summary=book.add_worksheet('核算汇总');parameters=book.add_worksheet('参数与来源')
             sources=book.add_worksheet('数据追溯');queries=book.add_worksheet('计算查询');ledger=book.add_worksheet('规则覆盖');receipts=book.add_worksheet('节点验收');versions=book.add_worksheet('版本与审批')
             role_sheet=book.add_worksheet('角色分配') if settlement else None
             personal=(settlement or {}).get('person_basis');person_sheet=book.add_worksheet('人员核算底稿') if personal else None
@@ -514,14 +519,14 @@ def write_adaptive_workbook(path,basis,settlement,state,*,layout=None,record_det
                     sources.write_row(sr,0,[str(location),str(field)]);value(sources,sr,2,raw);value(sources,sr,3,why)
                     src_refs[k]=_ref(sources.name,sr,2);sr+=1
                 return src_refs[k]
-            query_headers=['项目编号','指标ID','真实来源/查询表达式','查询值','首次出现标记','核验说明']
+            query_headers=[object_key_label,'指标ID','真实来源/查询表达式','查询值','首次出现标记','核验说明']
             head(queries,query_headers);qr=1;query_page=1;shared_query_refs={}
             def reserve_query_rows(count):
                 nonlocal queries,qr,query_page
                 if count+1>EXCEL_MAX_ROWS:raise ProgramError('单个真实查询的追溯行数超过Excel单表容量；不能截断来源',owner='export',kind='material',details={'rows':count})
                 if qr+count>EXCEL_MAX_ROWS:
                     query_page+=1;queries=book.add_worksheet(f'计算查询{query_page}');head(queries,query_headers);qr=1
-            headers=['项目编号']+[label for _,_,label in cols]+[label+suffix for _,_,label in slots for suffix in ('','金额')]+(['各角色金额合计核对（差额）'] if settlement else [])
+            headers=[object_key_label]+[label for _,_,label in cols]+[label+suffix for _,_,label in slots for suffix in ('','金额')]+(['各角色金额合计核对（差额）'] if settlement else [])
             # Distinct semantic IDs may have the same label; maintain a unique
             # visible header without changing the supplied first occurrence.
             used=set()
@@ -631,7 +636,7 @@ def write_adaptive_workbook(path,basis,settlement,state,*,layout=None,record_det
             # Every role amount is an actual project-allocation × role × share
             # formula. Dynamic identity and name columns are separate.
             if role_sheet:
-                head(role_sheet,['项目编号','角色ID','角色','人员ID','姓名/待分配','角色比例','个人比例','角色原值','汇总前金额','去向','来源'])
+                head(role_sheet,[object_key_label,'角色ID','角色','人员ID','姓名/待分配','角色比例','个人比例','角色原值','汇总前金额','去向','来源'])
                 person_round=settlement['rounding'];rd=person_round['digits']
                 for i,row in enumerate(settlement['rows'],1):
                     role_sheet.write_row(i,0,[row['project'],row['role_id'],row['role'],row['person_id'],row['name']]);value(role_sheet,i,5,row['role_rate']);value(role_sheet,i,6,row['share'])
@@ -670,8 +675,8 @@ def write_adaptive_workbook(path,basis,settlement,state,*,layout=None,record_det
                 # or numerous. Each index amount links to the actual workpaper
                 # or role cell, never to a new computed business amount.
                 fund_labels=list(monthly[0]['funds'])
-                head(month_index,['核算月','项目编号',*fund_labels])
-                if month_role_index:head(month_role_index,['核算月','项目编号','人员ID','姓名','去向','角色ID','汇总前归属金额'])
+                head(month_index,['核算月',object_key_label,*fund_labels])
+                if month_role_index:head(month_role_index,['核算月',object_key_label,'人员ID','姓名','去向','角色ID','汇总前归属金额'])
                 mpi=mri=1
                 def monthly_value(label,expr,amount,ident=None,destination=None,*,raw=False):
                     nonlocal row
@@ -683,8 +688,8 @@ def write_adaptive_workbook(path,basis,settlement,state,*,layout=None,record_det
                 def amount_span(sheet,start,end,col):return f'SUM({_range(sheet.name,start,end,col)})' if start<=end else '0'
                 for month_group in monthly:
                     month=month_group['month'];first=mpi
-                    summary.write_row(row,0,[month+' 月度核算',None,'实际项目数：'+str(len(month_group['projects'])),None],hfmt)
-                    monthly_checks[row]=((month+' 月度核算',None,'实际项目数：'+str(len(month_group['projects'])),None),False);row+=1
+                    summary.write_row(row,0,[month+' 月度核算',None,object_count_label+str(len(month_group['projects'])),None],hfmt)
+                    monthly_checks[row]=((month+' 月度核算',None,object_count_label+str(len(month_group['projects'])),None),False);row+=1
                     for key in month_group['projects']:
                         if mpi>=EXCEL_MAX_ROWS:raise ProgramError('月度项目索引超过Excel单表行数，不能截断实际项目',owner='export',kind='unsupported',details={'failure_code':'report_output_missing','blocked_without_request':True})
                         month_index.write_row(mpi,0,[month,key]);values=[month,key]
@@ -725,7 +730,7 @@ def write_adaptive_workbook(path,basis,settlement,state,*,layout=None,record_det
             for label,amount in basis['totals'].items():
                 mid=total_ids[label];value(summary,row,0,label);span=_range(work.name,1,len(order),canonical[('ref',mid)]);formula(summary,row,1,f'ROUND(SUM({span}),{digits})',amount,moneyfmt);summary_rows[label]=row;row+=1
             if funding['alloc']!=funding['payable']:
-                delta=sum((p['round_delta'] for p in projects.values()),D(0));value(summary,row,0,'项目舍入对账差额（分配−未舍入）')
+                delta=sum((p['round_delta'] for p in projects.values()),D(0));value(summary,row,0,('项目' if legacy_labels else '核算对象')+'舍入对账差额（分配−未舍入）')
                 a=_range(work.name,1,len(order),canonical[('ref',funding['alloc'])]);b=_range(work.name,1,len(order),canonical[('ref',funding['payable'])])
                 formula(summary,row,1,f'SUM({a})-SUM({b})',delta,moneyfmt);summary_checks[row]=delta;row+=1
             for item in layout.get('project_totals',[]):
@@ -844,7 +849,7 @@ def write_adaptive_workbook(path,basis,settlement,state,*,layout=None,record_det
                 got=list(cached['记录明细索引'].values)[1:]
                 expected=[(v['label'],v['dataset'],v['checks']['physical_records'],v['checks']['included'],v['checks']['source_excluded'],','.join(v['sheets']),v['checks']['row_digest']) for v in record_details['views']]
                 if got!=expected:raise ProgramError('Excel逐条记录明细索引与实际完整记录回执不一致',owner='export',kind='check')
-            w=cached['提成奖核算底稿'];observed=list(w.values)[1:]
+            w=cached[scheme_workpaper(state)];observed=list(w.values)[1:]
             if len(observed)!=len(order):raise ProgramError('Excel项目对象覆盖不一致',owner='export')
             for row,key in zip(observed,order):
                 if row[0]!=key:raise ProgramError('Excel项目唯一键不一致',owner='export')

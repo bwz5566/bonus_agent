@@ -295,6 +295,21 @@ class Context:
     source: str | None = None
 
 
+def validation_program_plan(population,metrics=None,checks=None):
+    """Non-publishable program prefix shared by binding and proof consumers.
+
+    Only the complete material-backed funding contract may be approved.
+    Source readers need the identical population/predicate semantics without
+    depending on the orchestration/compiler module.
+    """
+    values=deepcopy(metrics or {});pid='__validation_only_zero__'
+    if pid in values:raise ProgramError('指标名称使用了内部验证保留ID')
+    values[pid]={'label':'局部验证占位（不发布）','expr':0,'rules':[]}
+    return {'population':population,'metrics':values,'checks':checks or [],
+            'funding':{'total':pid,'payable':pid,'alloc':pid,'destinations':{},
+                       'labels':{'total':'验证总额','alloc':'验证分配'},'summary_digits':2,'rules':[]}}
+
+
 class CalculationProgram:
     def __init__(self,inputs: Inputs,plan: dict,period):
         self.inputs=inputs

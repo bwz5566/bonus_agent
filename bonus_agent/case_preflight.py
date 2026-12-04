@@ -132,7 +132,7 @@ def settings_explanation(report: dict) -> str:
         lines.append(f'照当前设置，本次奖金核算范围是 {actual}，不是材料写的 {intended}。如果只打算算所选期间，多月明细可以继续作为历史计算依据；如果要算整段期间，就是本次期间选错了。')
     else:
         lines.append('本次到底算哪一段时间尚未在案卷里设置。')
-    lines.append('这需要确认的是核算范围，不是更改提成公式。系统不会替你决定期间。')
+    lines.append('这需要确认的是核算范围，不是更改奖金公式。系统不会替你决定期间。')
     if report['memory']:
         lines.append('本案已开启场景记忆。若本次是全新独立自测，这与关闭记忆的测试条件不同；开启本身不是错误，也不代表已经引用某条历史规则。')
     return '\n'.join(lines)

@@ -219,7 +219,7 @@ def _count_subject_matches(cat,ds,subject):
     return False
 
 
-def source_assertion_receipts(cat,inventory,rules,datasets,inputs,layout_receipts,quality_receipts,*,population=None,period=None):
+def source_assertion_receipts(cat,inventory,rules,datasets,inputs,layout_receipts,quality_receipts,*,population=None,period=None,source_checks=None):
     """All current-source declarations checked after complete source import."""
     results={}
     for rid,r in rules.items():
@@ -303,6 +303,11 @@ def source_assertion_receipts(cat,inventory,rules,datasets,inputs,layout_receipt
             evidence.update(review_focus=q.removeprefix('验收重点包括'),requires_independent_basis_and_person_review=True)
             paths=[['review','basis_and_settlement']]
         results[rid]={'components':[{'phase':'reference_mapping','path':p} for p in paths], 'execution_evidence':evidence}
+    if source_checks is not None:
+        from bonus_agent.source_proofs import typed_source_check_receipts
+        typed=typed_source_check_receipts(cat,rules,datasets,inputs,population,period,source_checks)
+        if set(typed)&set(results):raise ProgramError('模型来源检查不能替代已实际核验的来源义务',owner='reference_mapping',kind='coverage',rules=sorted(set(typed)&set(results)))
+        results.update(typed)
     return results
 
 

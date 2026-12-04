@@ -48,6 +48,32 @@ def test_explicit_residual_funding_preserves_signed_total_and_two_destinations()
     assert witness['core_complete'] and witness['unclassified_rules']==['extra']
 
 
+def test_reviewed_residual_companions_prove_whole_conditions_and_duplicate_formula():
+    from bonus_agent.adaptive_funding import complete_residual_companions
+    from bonus_agent.adaptive_rules import literal_branch_pair
+    rules=source_rules();rules['q']['quote']='项目“分配奖金金额”先按正常可分配金额保留到分。'
+    rules['f']['quote']='项目存在未回款，冻结金额=项目奖金总金额；项目全部已回款，冻结金额=奖金总金额*(1-质检系数)+奖金总金额*(1-滞留系数)'
+    rules['f']['paired_formula']=literal_branch_pair(rules['f']['quote']);assert rules['f']['paired_formula']
+    rules['s']['quote']='欠付清单内项目冻结，未列项目不冻结；包括未回款项目。'
+    rules['dup']={**rules['r'],'quote':'质检+滞留暂扣='+rules['r']['formula']+'，按已明确余额分类办法。'}
+    rules['sign']={'quote':'负值按同一公式保留符号。','formula':None,'kind':'policy'}
+    rules['carry']={'quote':'冻结仍按现行分类扣减规则。','formula':None,'kind':'policy'}
+    partial=recognize_residual_funding(rules,extended=True,allow_partial=True)
+    assert partial and set(partial['unclassified_rules'])=={'dup','sign','carry'}
+    decision={'assignments':{rid:{'quote':rules[rid]['quote'],'effect':effect,'reason':'actual reviewed source'} for rid,effect in [('dup','same_risk_formula'),('sign','signed_values'),('carry','confirmed_same_graph')]}}
+    p=complete_residual_companions(partial,rules,decision)
+    upstream={'metrics':{'amount':metric('实际基数',D('-100')),'rate':metric('费率',.1),'qc':metric('质检系数',.9),'storage':metric('滞留系数',.8),'blocked':{**metric('欠付冻结标记',True,'bool'),'rules':['s']}}}
+    binding={'gross_symbols':{'基数':ref('amount'),'费率':ref('rate')},'risk_symbols':{'奖金总额':ref(p['ids']['gross']),'质检系数':ref('qc'),'滞留系数':ref('storage')},'freeze_flag':'blocked'}
+    f=build_residual_funding(p,rules,upstream,binding);replay_residual_funding(p,rules,upstream,f)
+    assert f['formula_bindings']['dup']['target']==f['formula_bindings']['r']['target']
+    assert f['formula_bindings']['f']['paired_condition']['metric']=='blocked' and f['formula_bindings']['f']['path']==[]
+    assert set(rules)<=set(f['funding']['rules'])
+    changed=deepcopy(rules);changed['dup']['formula']='奖金总额*质检系数*滞留系数'
+    with pytest.raises(ProgramError,match='算式实际不同'):build_residual_funding(p,changed,upstream,binding)
+    independent=deepcopy(decision);independent['assignments']['carry']['effect']='separate'
+    assert complete_residual_companions(partial,rules,independent) is None
+
+
 def test_complete_funding_core_reassesses_only_real_extra_obligations_once():
     from bonus_agent.adaptive_compiler import AdaptiveCompiler
     from bonus_agent.commission_sources import Catalog

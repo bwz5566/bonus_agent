@@ -253,9 +253,8 @@ def _loc(sheet,src,field,row):
 
 
 def prove_reference_comparison(cat,datasets,inputs,pop,period,rule,demand,*,authorities=()):
-    """Compute current filtered physical keys under both actual columns."""
-    from bonus_agent.adaptive_compiler import _probe_plan,_empty_fragment
-    from bonus_core.engine.adaptive import CalculationProgram
+    """Compile a literal recognition to the common physical-key proof."""
+    from bonus_agent.source_proofs import execute_key_comparison
     rid=rule['id'];scope={'datasets':datasets,'population':pop};main=datasets[pop['dataset']];keys=pop['keys']
     def fail(msg,*,owner='reference_mapping',**detail):
         raise ProgramError(msg,owner=owner,kind='binding',rules=[rid],details={'failure_code':'source_key_comparison','actual_rule':rule['quote'],'demand':demand,**detail})
@@ -263,27 +262,7 @@ def prove_reference_comparison(cat,datasets,inputs,pop,period,rule,demand,*,auth
     columns=demand['columns'];binding=_comparison_field(main,pop,demand)
     if binding is None:fail('原文要求核对的两列都没有唯一进入真实主对象键',owner='scope_mapping',candidate_columns=columns,actual_key_bindings=[{k:physical_field_columns(s,k) for k in keys} for s in main['sources']])
     field,selected=binding;other=next(x for x in columns if x!=selected)
-    index=keys.index(field);program=CalculationProgram(inputs,_probe_plan(pop,_empty_fragment()),period)
-    groups,_=program.prepare_population();sets={selected:set(groups),other:set()};different=0;examples=[]
-    physical=[]
-    for src in main['sources']:
-        sh=cat.sheet(src);actual=[normalized(sh.header_label(src,column_index_from_string(c),verify=True)) for c in columns]
-        if any(x!=demand['heading'] for x in actual):fail('需要比较的两个实际列标题与原文不一致',owner='scope_mapping',actual_headers=actual,file=sh.file,columns=columns)
-        physical.append((sh,src))
-    for k,rows in groups.items():
-        for row in rows:
-            matches=[(sh,src) for sh,src in physical if row.source.startswith(sh.file+'/'+sh.name+'!')]
-            suffix=row.source.rsplit('!',1)[-1]
-            if len(matches)!=1 or not suffix.isdigit():fail('本次键比较需要唯一可核对的原始物理明细行',actual_row=row.source)
-            sh,src=matches[0];n=int(suffix);loc=_loc(sh,src,field,n)
-            if row.cells.get(field)!=loc:fail('实际主对象键不是原文选定物理值',owner='scope_mapping',actual_row=row.source,column=row.cells.get(field),expected=loc)
-            raw=sh.literal(n,column_index_from_string(other),display=main['fields'][field]['kind']=='id')
-            alt=convert_value(raw,main['fields'][field],location=f'{sh.file}/{sh.name}!{other}{n}')
-            key=(*k[:index],alt,*k[index+1:]);sets[other].add(key)
-            if key!=k:
-                different+=1
-                if len(examples)<4:examples.append({'row':row.source,'selected':k[index],'alternative':alt})
-    paths=[['datasets',pop['dataset'],'fields',field]];observations=[]
+    refs=[]
     for subject in demand['subjects']:
         hits=[(n,d,pairs) for n,d in datasets.items() if n!=pop['dataset'] and _physical_subject(cat,d,subject) and (pairs:=_comparison_pairs(cat,scope,d,demand))]
         if wanted:=_known_recipient_subject(subject,authorities):
@@ -291,14 +270,13 @@ def prove_reference_comparison(cat,datasets,inputs,pop,period,rule,demand,*,auth
             if not actual:fail('当前实际名单键来源不是本批规则明确指定的原件',subject=subject,required_file=wanted,actual_sources=[cat.sheet(s).file for _,d,_ in hits for s in d['sources']])
             hits=[x for x in hits if x[0] in actual]
         if len(hits)!=1:fail('原文要求逐个实际参考来源核对完整键；当前无法唯一找到该来源和键关系',subject=subject,candidate_datasets=[n for n,_,_ in hits])
-        n,d,pairs=hits[0];reverse={k:f for f,k in pairs.items()}
-        ref={tuple(row.values[reverse[k]] for k in keys) for row in inputs.datasets[n].rows}
-        missing=sets[selected]-ref
-        observed={'subject':subject,'dataset':n,'actual_keys':dict(pairs),'matched':{c:len(v&ref) for c,v in sets.items()},
-                  'missing_selected_examples':sorted(missing,key=str)[:5],'reference_sources':[cat.sheet(s).file+'/'+cat.sheet(s).name for s in d['sources']]}
-        if missing:fail('当前真实主对象键并未覆盖原文指定的参考来源，不能按历史观察数量或只贴规则ID通过',**observed,actual_population=len(sets[selected]))
-        observations.append(observed);paths.append(['datasets',n,'grain'])
-    return {'kind':demand['kind'],'actual_rule':rule['quote'],'selected_column':selected,'historically_observed_column':demand['selected'],'actual_key_field':field,'actual_key_counts':{c:len(v) for c,v in sets.items()},'different_rows':different,'different_examples':examples,'references':observations,'recorded_observations_not_targets':demand['recorded_observations']},paths
+        n,d,pairs=hits[0];refs.append({'dataset':n,'key_map':{k:f for f,k in pairs.items()},'subject':subject})
+    observed,paths=execute_key_comparison(cat,datasets,inputs,pop,period,rule,field=field,
+        alternatives={other:{str(i):other for i,_ in enumerate(main['sources'])}},references=refs,
+        selected_label=selected,expected_header=demand['heading'])
+    return {'kind':demand['kind'],'actual_rule':rule['quote'],'selected_column':selected,'historically_observed_column':demand['selected'],'actual_key_field':field,
+        'actual_key_counts':observed['actual_key_counts'],'different_rows':observed['different_rows'][other],
+        'different_examples':observed['different_examples'][other],'references':observed['references'],'recorded_observations_not_targets':demand['recorded_observations']},paths
 
 
 def _label_tokens(label):
@@ -324,7 +302,7 @@ def prove_policy_index(cat,rule,demand):
     return {'kind':demand['kind'],'actual_rule':rule['quote'],'entries':entries,'usage_pending':True},paths
 
 
-def verify_policy_index_usage(receipts,metrics,schedules,financial_ids):
+def verify_policy_index_usage(receipts,metrics,schedules,financial_ids,parameters=None):
     """No final coverage for a source index unless actual money uses it."""
     tiers=[]
     def walk(x,mid):
@@ -349,6 +327,27 @@ def verify_policy_index_usage(receipts,metrics,schedules,financial_ids):
         evidence=item['execution_evidence']
         if evidence['kind']!='policy_source_index':continue
         wanted={e['table'] for e in evidence['entries']};used=set();dispatch=[]
+        if evidence.get('usage_contract')=='parameters':
+            # Other awards may use a fixed amount, limit or coefficient
+            # directly, not a sales tier. Prove actual parameter dependency,
+            # not merely the existence of an indexed table or a same value.
+            def refs(value):
+                if isinstance(value,dict):
+                    if set(value)=={'param'}:return {value['param']}
+                    return set().union(*(refs(x) for x in value.values()))
+                if isinstance(value,list):return set().union(*(refs(x) for x in value))
+                return set()
+            for mid in financial_ids:
+                if mid not in metrics:continue
+                for param in refs(metrics[mid]['expr']):
+                    actual=tables((parameters or {}).get(param,{}));matched=actual&wanted
+                    if matched:
+                        used|=matched;dispatch.append({'metric':mid,'parameter':param,'tables':sorted(matched)})
+            if wanted-used:
+                raise ProgramError('原文索引的制度表没有通过真实参数进入资金依赖，定位成功不代表实际使用',owner='project_policy',kind='coverage',rules=[rid],details={'failure_code':'policy_source_index','missing_actual_tables':sorted(wanted-used),'actual_dispatch':dispatch})
+            evidence.update(usage_pending=False,actual_dispatch=dispatch)
+            item['components'].extend({'phase':'project_policy','path':['metrics',mid,'expr']} for mid in sorted({x['metric'] for x in dispatch}))
+            continue
         for mid,t in tiers:
             cases=t.get('cases',[]) or ([{'schedule':t['schedule'],'values':[]}] if 'schedule' in t else [])
             if not any(tables(schedules.get(case.get('schedule'),{}))&wanted for case in cases):continue
@@ -359,7 +358,12 @@ def verify_policy_index_usage(receipts,metrics,schedules,financial_ids):
                 if len(direct)==1 and direct!=actual:
                     raise ProgramError('实际类别对应的制度页与原文索引冲突，不能仅因费率恰好相同而通过',owner='project_policy',kind='binding',metric=mid,rules=[rid],details={'failure_code':'policy_source_index','actual_values':values,'actual_tables':sorted(actual),'required_tables':sorted(direct)})
                 dispatch.append({'metric':mid,'schedule':case.get('schedule'),'tables':sorted(actual),'values':values,'selectors':t.get('selectors',[])})
-        if wanted-used or len(wanted)>1 and not any(x['selectors'] for x in dispatch):
+        # An explicit generic source index may contain several independent
+        # axes (e.g. a reward rate and a performance factor), not several
+        # categories of one axis. Legacy region dispatch retains its selector
+        # obligation; a typed index can expressly request it too.
+        require_dispatch=not evidence.get('structured_contract') or evidence.get('dispatch_required',False)
+        if wanted-used or require_dispatch and len(wanted)>1 and not any(x['selectors'] for x in dispatch):
             raise ProgramError('原文已定位的制度表尚未进入实际分类阶梯和资金计算，来源定位不等于已执行',owner='project_policy',kind='coverage',rules=[rid],details={'failure_code':'policy_source_index','missing_actual_tables':sorted(wanted-used),'actual_dispatch':dispatch})
         evidence.update(usage_pending=False,actual_dispatch=dispatch)
         item['components'].extend({'phase':'project_policy','path':['metrics',mid,'expr']} for mid in sorted({x['metric'] for x in dispatch}))

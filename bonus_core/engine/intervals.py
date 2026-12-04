@@ -10,6 +10,7 @@ import re
 import unicodedata
 from dataclasses import dataclass
 from decimal import Decimal as D
+from bonus_core.data.numeric import UNIT_SUFFIX, RATIO_UNITS, scale_decimal
 
 
 @dataclass(frozen=True)
@@ -28,8 +29,6 @@ _CMP = r'(?:<=|>=|<|>)'
 _REVERSE_CMP = {'<': '>', '<=': '>=', '>': '<', '>=': '<='}
 _MARK = r'\((?:不?含)(?:' + _NUM + r')?\)'
 _PART = re.compile(r'([+-]?(?:\d+(?:\.\d+)?|\.\d+))(%|‰|万元|亿元|万|亿|元)?\Z')
-_SCALE = {'%': D('.01'), '‰': D('.001'), '元': D(1), '万': D(10000), '万元': D(10000),
-          '亿': D(100000000), '亿元': D(100000000)}
 
 
 def _text(value):
@@ -48,9 +47,9 @@ def _parts(text):
 def _value(text, percent, default_unit=None):
     n, unit = _parts(text)
     unit = unit or default_unit or ('%' if percent else '元')
-    if unit not in _SCALE or (unit in ('%','‰')) != percent:
+    if unit not in UNIT_SUFFIX or (UNIT_SUFFIX[unit] in RATIO_UNITS) != percent:
         raise ValueError(f'区间端点 {text!r} 的单位与指标不一致')
-    return n * _SCALE[unit]
+    return scale_decimal(n, UNIT_SUFFIX[unit])
 
 
 def _marker(mark, a, b, default_side, *, percent, unit):
@@ -77,6 +76,27 @@ def _merge_flags(*flags):
     if len(present) > 1:
         raise ValueError('同一区间端点同时标记包含与不包含')
     return next(iter(present), None)
+
+
+def resolve_inclusions(intervals, proposed, *, default_shared=None, continuous_amount=False):
+    """Resolve sorted physical interval flags from one source policy.
+
+    Explicit adjacent marks win. A continuous progressive amount may use a
+    stable convention only when the actual source is silent; a confirmed
+    convention still matters to rate/category consumers.
+    """
+    rows=sorted(intervals,key=lambda x:(x.lower is not None,x.lower if x.lower is not None else D(0)))
+    requested=list(proposed) if isinstance(proposed,list) and len(proposed)==len(rows) else [None]*len(rows)
+    for i,row in enumerate(rows):
+        flags=[x for x in (row.include_lower,not rows[i-1].include_upper if i and rows[i-1].include_upper is not None else None) if x is not None]
+        if flags and any(x!=flags[0] for x in flags):
+            raise ValueError('原始制度区间对同一端点给出了冲突的明确归属')
+        if flags:requested[i]=flags[0]
+        elif i and default_shared is not None:requested[i]=default_shared
+        elif continuous_amount:requested[i]=True
+    if any(type(x) is not bool for x in requested):
+        raise ValueError('原文未确定的整档端点必须由实际制度或财务确认决定')
+    return requested
 
 
 def parse_interval(label, *, percent=False, unit=None) -> Interval:

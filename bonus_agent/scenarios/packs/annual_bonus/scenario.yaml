@@ -2,3 +2,4 @@
 id: annual_bonus
 name: 年度奖金计算
 description: 计算年度奖金。
+execution: adaptive

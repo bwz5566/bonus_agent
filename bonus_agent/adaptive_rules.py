@@ -745,6 +745,44 @@ def explicit_formula(text):
     return found[0] if found else None
 
 
+def literal_branch_pair(quote,*,require_complementary=True):
+    """Two complete original assignments to the same output.
+
+    A whole conditional is a single formula contract. Distinct source names
+    used in different mutually exclusive branches may refer to the same
+    actual amount; distinct operands inside either branch still cannot be
+    aliased. This recognizer never invents an else branch or its predicate.
+    """
+    q=re.sub(r'^(?:[-*]|\d+[.、)])','',normalized(quote)).strip('。.;；')
+    cells=q.split('|')
+    if len(cells)>2 or len(cells)==2 and re.search(r'示例|举例|废止|旧规则',cells[0]):return None
+    pieces=cells[-1].split(';')
+    if len(pieces)!=2:return None
+    found=[]
+    for part in pieces:
+        m=re.fullmatch(r'(?P<condition>[^,;=]{2,100})[,，](?P<target>[A-Za-z_\u3400-\u9fff][A-Za-z0-9_\u3400-\u9fff]{0,60})=(?P<rhs>[^;。|]+)',part)
+        if not m:return None
+        rhs=m['rhs'];actual=explicit_formulas(part)
+        if actual:
+            if len(actual)!=1 or normalized(actual[0])!=rhs:return None
+        elif not re.fullmatch(r'(?:[A-Za-z_\u3400-\u9fff][A-Za-z0-9_\u3400-\u9fff]{0,60}|[+-]?\d+(?:\.\d+)?)',rhs):return None
+        found.append(m.groupdict())
+    a,b=found
+    if a['target']!=b['target']:return None
+    x,y=a['condition'],b['condition'];token=None
+    # Complementary quantified conditions: same subject and event with at
+    # least one incomplete record vs every record completed. This includes
+    # acceptance, dispatch and other award domains, not just payments.
+    for negative,positive in ((x,y),(y,x)):
+        if m:=re.fullmatch(r'(?P<subject>[^,;=]*?)存在未(?P<action>[^,;=]+)',negative):
+            if positive==m['subject']+'全部已'+m['action']:token=m['action'];break
+        if m:=re.fullmatch(r'(?P<subject>[^,;=]*?)不符合(?P<action>[^,;=]+)',negative):
+            if positive==m['subject']+'符合'+m['action']:token=m['action'];break
+    if y=='否则':token=x
+    if require_complementary and not token:return None
+    return {'target':a['target'],'conditions':[x,y],'expressions':[a['rhs'],b['rhs']],'condition_token':token}
+
+
 def _formula_lhs(quote,formula):
     if not formula:return ''
     text=normalized(quote);at=text.find(formula)
@@ -1010,15 +1048,43 @@ def explicit_reward_aggregate_basis(quote):
 # is also shown to independent responsibility reviewers; it is never a
 # choice of a rate, boundary value, field or financial answer.
 RULE_EFFECT_BOUNDARIES={
-    'population':{'phase':'scope_mapping','effect':'真实业务记录是否进入核算、主对象唯一键及物理主来源；不是给对象增加分类标签'},
-    'reference_binding':{'phase':'reference_mapping','effect':'参考来源、物理关联、粒度/形状/期间/单位及数据完整性；不生成业务主对象'},
-    'derived_classification':{'phase':'project_policy','effect':'根据实际字段、日期、阈值等计算对象类别或计奖条件；不自动删除原业务记录'},
-    'metric':{'phase':'project_policy','effect':'实际基数、归组统计、公式及制度参数的计算合同'},
-    'adjustment':{'phase':'coefficient_policy','effect':'按实际基数、参数及适用范围计算调节指标'},
-    'funding':{'phase':'hold_policy','effect':'项目金额闭合、暂扣或本期可分配；不把人员角色份额当项目暂扣'},
-    'recipient':{'phase':'roster','effect':'角色份额、实际人员或待分配去向、人员汇总及本人归属'},
-    'report':{'phase':'export','effect':'展示且可追溯本次真实已核算结果，不创造新金额'}
+    'population':{'phase':'scope_mapping','level':'source','operation':'population','allowed_operations':['population'],'effect':'真实业务记录是否进入核算、主对象唯一键及物理主来源；不是给对象增加分类标签'},
+    'reference_binding':{'phase':'reference_mapping','level':'source','operation':'binding','allowed_operations':['binding','validation'],'effect':'参考来源、物理关联、粒度/形状/期间/单位及数据完整性；不生成业务主对象'},
+    'derived_classification':{'phase':'project_policy','level':'primary','operation':'calculation','allowed_operations':['calculation','validation'],'effect':'根据实际字段、日期、阈值等计算对象类别或计奖条件；不自动删除原业务记录'},
+    'metric':{'phase':'project_policy','level':'primary','operation':'calculation','allowed_operations':['calculation','validation','parameter'],'effect':'实际基数、归组统计、公式及制度参数的计算合同'},
+    'adjustment':{'phase':'coefficient_policy','level':'primary','operation':'adjustment','allowed_operations':['adjustment'],'effect':'按实际基数、参数及适用范围计算调节指标'},
+    'funding':{'phase':'hold_policy','level':'primary','operation':'funding','allowed_operations':['funding'],'effect':'主对象金额闭合、暂扣或本期可分配；不把人员角色份额当主对象暂扣'},
+    'recipient':{'phase':'roster','level':'person','operation':'assignment','allowed_operations':['assignment','binding','calculation','validation','parameter','adjustment','funding'],'effect':'角色份额、实际人员或待分配去向、人员汇总及本人归属'},
+    'report':{'phase':'export','level':'report','operation':'report','allowed_operations':['report'],'effect':'展示且可追溯本次真实已核算结果，不创造新金额'}
 }
+
+
+def canonical_rule_route(level,operation,*,effect=None,rule_id=None):
+    """Translate the public semantic effect registry into its executable route.
+
+    A reviewer may use an effect name explicitly, or put that exact advertised
+    effect in the level slot. It is a known protocol representation, not an
+    inferred business decision. Incompatible level/action declarations and
+    unknown labels are rejected with the actual received and allowed values.
+    """
+    def fail(message):
+        raise ProgramError(message,owner='scope_mapping',kind='contract',rules=[rule_id] if rule_id else (),
+            details={'failure_code':'rule_assignment_protocol','rule_id':rule_id,
+                'received':{'level':level,'operation':operation,'effect':effect},
+                'allowed_levels':sorted(LEVELS),'allowed_operations':sorted(OPERATIONS),
+                'allowed_effect_routes':{k:{'level':v['level'],'operation':v['operation'],'allowed_operations':v['allowed_operations']} for k,v in RULE_EFFECT_BOUNDARIES.items()}})
+    if isinstance(level,str) and level not in LEVELS and level in RULE_EFFECT_BOUNDARIES:
+        if effect is not None and effect!=level:fail('同一规则返回了互相矛盾的责任效果名称')
+        effect=level;level=None
+    if effect is not None:
+        if not isinstance(effect,str) or effect not in RULE_EFFECT_BOUNDARIES:fail('责任效果名称未在统一规则协议中声明')
+        route=RULE_EFFECT_BOUNDARIES[effect]
+        if level is not None and level!=route['level']:fail('责任效果与返回的计算层级不一致')
+        if operation is not None and operation not in route['allowed_operations']:fail('责任效果与返回的执行动作不一致')
+        level,operation=route['level'],operation or route['operation']
+    if not isinstance(level,str) or level not in LEVELS or not isinstance(operation,str) or operation not in OPERATIONS:
+        fail('条款层级或动作不是实际执行协议中的枚举')
+    return level,operation
 
 
 def explicit_primary_sum_sequence(quote):
@@ -1157,6 +1223,9 @@ def route_clause(clause,source,formula):
     compiled as an order-level adjustment before total confirmation.
     """
     phase=clause.get('phase');level=clause.get('level');operation=clause.get('operation')
+    effect=clause.pop('effect',None)
+    if effect is not None or isinstance(level,str) and level not in LEVELS and level in RULE_EFFECT_BOUNDARIES:
+        level,operation=canonical_rule_route(level,operation,effect=effect)
     authority_owner=(source.get('authority') or {}).get('owner')
     if authority_owner in PHASES:
         # A real financial revision already has an explicit responsible node.
@@ -1167,7 +1236,7 @@ def route_clause(clause,source,formula):
         if operation is not None and operation not in OPERATIONS:raise ProgramError(f'财务确认条款实际动作枚举无效：{operation!r}；责任节点已确定为 {phase}',owner='scope_mapping',kind='contract')
         if operation is None:operation={'scope_mapping':'population','reference_mapping':'binding','project_policy':'calculation','coefficient_policy':'adjustment','hold_policy':'funding','roster':'calculation','export':'report'}[phase]
     elif level is not None or operation is not None:
-        if level not in LEVELS or operation not in OPERATIONS:raise ProgramError(f'条款层级/动作枚举无效：level={level!r}（只能 {sorted(LEVELS)}），operation={operation!r}（只能 {sorted(OPERATIONS)}）；parameter 是动作，不是层级或条款kind',owner='scope_mapping',kind='contract',details={'field_values':{'level':level,'operation':operation},'allowed':{'level':sorted(LEVELS),'operation':sorted(OPERATIONS)}})
+        level,operation=canonical_rule_route(level,operation)
         if level=='report' or operation=='report':phase='export'
         elif level=='person' or operation=='assignment':phase='roster'
         elif level=='source':phase='scope_mapping' if operation=='population' else 'reference_mapping'
@@ -1571,12 +1640,13 @@ def _validate_unit(uid,source,selected):
             if canonical is not None and (canonical if isinstance(canonical,list) else [canonical])!=(supplied if isinstance(supplied,list) else [supplied]):
                 raise ProgramError(f'{uid} source_line/source_lines同时给出不同实际行号',owner='scope_mapping',kind='coverage')
             if canonical is None:c['source_line']=supplied
-        contract(c,required=('meaning','kind'),optional=('quote','source_line','phase','formula','level','operation'),label=f'{uid} 条款',owner='scope_mapping')
+        contract(c,required=('meaning','kind'),optional=('quote','source_line','phase','formula','level','operation','effect'),label=f'{uid} 条款',owner='scope_mapping')
         if c['kind'] not in KINDS:raise ProgramError(f'{uid} 条款kind={c["kind"]!r} 无效，只能 {sorted(KINDS)}；制度参数的kind为table或实际policy，parameter只属于operation',owner='scope_mapping',kind='contract',details={'received_kind':c['kind'],'allowed_kind':sorted(KINDS)})
         if not c['meaning']:raise ProgramError(f'{uid} 条款缺少实际业务含义',owner='scope_mapping',kind='coverage')
         _source_quote(uid,source,c)
-        formulas=explicit_formulas(c['quote']);formula=formulas[0] if len(formulas)==1 else None
-        if len(formulas)>1:raise ProgramError(f'{uid} 一个条款含多个不同算式，请按各公式分别登记完整原文及目标',owner='scope_mapping',kind='coverage')
+        formulas=explicit_formulas(c['quote']);pair=literal_branch_pair(c['quote']);formula=formulas[0] if len(formulas)==1 else None
+        if len(formulas)>1 and not pair:raise ProgramError(f'{uid} 一个条款含多个不同算式，请按各公式分别登记完整原文及目标',owner='scope_mapping',kind='coverage')
+        if pair and not formula:formula=formulas[0] if formulas else pair['expressions'][0]
         if not formula and c.get('formula'):
             proposed=normalized(c['formula'])
             quote_normal=normalized(c['quote'])
@@ -1588,7 +1658,7 @@ def _validate_unit(uid,source,selected):
                 extracted=explicit_formulas(proposed);formula=extracted[0] if extracted else proposed.lstrip('=')
         if formula:
             # Literal original expression is parsed by the program, never invented by the model.
-            c['kind']='formula';c['formula']=formula;found_formulas.append(formula)
+            c['kind']='formula';c['formula']=formula;found_formulas.extend(formulas if pair and formulas else [formula])
         else:
             c.pop('formula',None)
             if c['kind']=='formula':c['kind']='policy'
@@ -1698,7 +1768,6 @@ def parse_literal_formula(formula,symbols,*,require_all=True,used_symbols=None):
         if not isinstance(v,dict) or len(v)!=1 or next(iter(v)) not in ('ref','param','key') or not isinstance(next(iter(v.values())),str):
             raise ProgramError(f'公式原文符号 {k!r} 必须指向真实具名指标/参数',kind='coverage')
         if k not in numeric_aliases:signature_map[k]=_signature(v)
-    if len(set(signature_map.values()))!=len(signature_map):raise ProgramError('原文不同公式符号被合并成同一指标，需分别绑定',kind='coverage')
     text=normalized(formula)
     # An original trailing cross-reference is not an arithmetic operand.
     # Strip only a clearly labelled document/line citation appended after
@@ -1719,6 +1788,8 @@ def parse_literal_formula(formula,symbols,*,require_all=True,used_symbols=None):
         if op is None:raise ProgramError(f'原文公式仍有未绑定符号：{text[i:i+60]!r}',kind='coverage')
         tokens.append((op,op));i+=len(op)
     if require_all and set(mapped)-used:raise ProgramError(f'公式绑定了原件中不存在的符号 {sorted(set(mapped)-used)}',kind='coverage')
+    active_signatures=[signature_map[k] for k in used if k in signature_map]
+    if len(set(active_signatures))!=len(active_signatures):raise ProgramError('原文同一算式的不同符号被合并成同一指标，需分别绑定',kind='coverage')
     if used_symbols is not None:used_symbols.update(used)
     cursor=0;precedence={'=':1,'==':1,'!=':1,'<>':1,'>':1,'>=':1,'<':1,'<=':1,'+':2,'-':2,'*':3,'/':3}
     op_names={'+':'add','-':'sub','*':'mul','/':'div','=':'eq','==':'eq','!=':'ne','<>':'ne','>':'gt','>=':'ge','<':'lt','<=':'le'}
@@ -1868,6 +1939,63 @@ def conditional_binding_symbols(definition,binding,actual):
     return symbols
 
 
+def verify_paired_literal(definition,binding,actual,metrics,obligations,parameters,*,rule_id):
+    """Prove actual complementary branches and a real condition consumer.
+
+    Separate branch lexing is essential: a source's two names for the same
+    amount in different branches do not imply two independent inputs. A
+    reuse of an existing metric is valid only if its real expression tree
+    equals the original branch; matching numeric samples is insufficient.
+    """
+    if not isinstance(actual,dict) or actual.get('op')!='if' or len(actual.get('args',[]))!=3:
+        raise ProgramError('原文明确同一个金额的两个互补分支，必须绑定完整条件公式，不能只绑定其中一个分支')
+    predicate,yes,no=actual['args'];symbols=binding['symbols'];used=set()
+    branches=[parse_literal_formula(x,symbols,require_all=False,used_symbols=used) for x in definition['expressions']]
+    if {normalized(k) for k in symbols}!=used:raise ProgramError('条件公式含未出现在任一实际原文分支中的符号')
+    def equal_branch(tree,expected):
+        seen=set()
+        while True:
+            if _same_literal_tree(tree,expected,parameters):return True
+            mid=tree.get('ref') if isinstance(tree,dict) and set(tree)=={'ref'} else None
+            if mid is None or mid in seen or mid not in metrics:return False
+            seen.add(mid);tree=metrics[mid]['expr']
+    orders=[]
+    if equal_branch(yes,branches[0]) and equal_branch(no,branches[1]):orders.append(0)
+    if equal_branch(yes,branches[1]) and equal_branch(no,branches[0]):orders.append(1)
+    if not orders:raise ProgramError('实际IF的两个金额分支与原文完整算式不同，不能以同名或同额代替')
+    pred=predicate
+    if isinstance(pred,dict) and pred.get('op')=='not' and len(pred.get('args',[]))==1:pred=pred['args'][0]
+    if isinstance(pred,dict) and pred.get('op') in ('eq','ne') and len(pred.get('args',[]))==2:
+        a,b=pred['args'];pred=a if isinstance(b,bool) else b if isinstance(a,bool) else pred
+    mid=pred.get('ref') if isinstance(pred,dict) and set(pred)=={'ref'} else None
+    metric=metrics.get(mid,{})
+    token=definition['condition_token'];sources=[obligations[r]['quote'] for r in metric.get('rules',[]) if r in obligations]
+    if metric.get('type')!='bool' or not sources or not any(normalized(token) in normalized(q) for q in sources):
+        raise ProgramError('完整双分支公式须使用有当前实际原文依据的布尔判断；不能凭指标名称、未绑定原始字段或金额相似认定条件')
+    # When the original positively authorizes membership of an incomplete
+    # class, an actual exists-query's truth direction can also be proved
+    # structurally. In other condition families the independent reviewer
+    # must check the recorded true/false source meanings.
+    member=metric.get('expr',{});query=member.get('query') if isinstance(member,dict) and set(member)=={'query'} else None
+    incomplete='未'+token
+    if query and query.get('aggregate')=='exists' and any(re.search(r'(?:包括|纳入|列入|标记)[^。；;]{0,80}'+re.escape(incomplete),normalized(q)) for q in sources) and not any('全部已'+token in normalized(q) for q in sources):
+        positive=predicate=={'ref':mid}
+        if isinstance(predicate,dict) and predicate.get('op')=='not' and predicate.get('args')==[{'ref':mid}]:positive=False
+        if isinstance(predicate,dict) and predicate.get('op') in ('eq','ne') and len(predicate.get('args',[]))==2:
+            left,right=predicate['args'];flag=right if left=={'ref':mid} and isinstance(right,bool) else left if right=={'ref':mid} and isinstance(left,bool) else None
+            if flag is not None:positive=flag==(predicate['op']=='eq')
+        if len(orders)==1 and ((incomplete in definition['conditions'][orders[0]])!=positive):
+            raise ProgramError('实际名单布尔判断的真/假方向与原文互补条件颠倒，不能交换两个金额分支')
+    # The branch predicate meaning/orientation is reviewed from the full
+    # original conditions and actual named Boolean producer, not guessed by
+    # matching numbers. Record the actual binding for independent review.
+    actual_condition={'metric':mid,'predicate':predicate,'true_source_condition':definition['conditions'][orders[0]],'false_source_condition':definition['conditions'][1-orders[0]],'source_rules':[r for r in metric.get('rules',[]) if r in obligations]}
+    if 'paired_condition' in binding and binding['paired_condition']!=actual_condition:
+        raise ProgramError('同一原文条件的已登记实际布尔来源与当前执行公式不一致')
+    binding['paired_condition']=actual_condition;binding['path']=[]
+    return actual
+
+
 def _walk(value,path=()):
     if isinstance(value,dict):
         yield path,value
@@ -1982,7 +2110,7 @@ def coverage(obligations,components,*,phases,formula_bindings=None,metrics=None,
             b=formula_bindings.get(rid)
             if b is None:raise ProgramError(f'{rid} 明示原文公式 {literal!r} 尚未绑定到实际表达式',owner=clause['phase'],kind='coverage',rules=[rid])
             try:
-                contract(b,required=('target','symbols'),optional=('path',),label=f'{rid} 公式绑定',owner=clause['phase'])
+                contract(b,required=('target','symbols'),optional=('path','paired_condition'),label=f'{rid} 公式绑定',owner=clause['phase'])
                 target=b['target']
                 if target in metrics:
                     if rid not in metrics[target]['rules'] and clause['phase']!='export':raise ProgramError('公式目标没有对应原文条款')
@@ -2010,11 +2138,14 @@ def coverage(obligations,components,*,phases,formula_bindings=None,metrics=None,
                 path=b.get('path',[])
                 if not isinstance(path,list) or any(not isinstance(part,(str,int)) or isinstance(part,bool) for part in path):
                     raise ProgramError('公式子树路径必须由实际字段名和数组索引组成，不能包含表达式')
-                conditional=conditional_literal_definition(clause)
+                paired=clause.get('paired_formula')
+                conditional=None if paired else conditional_literal_definition(clause)
                 row_value_scope=False
-                zero_denominator=None if conditional else explicit_zero_denominator_definition(clause)
-                eligibility_zero=not conditional and not zero_denominator and explicit_eligibility_zero_definition(clause)
-                if conditional:
+                zero_denominator=None if conditional or paired else explicit_zero_denominator_definition(clause)
+                eligibility_zero=not paired and not conditional and not zero_denominator and explicit_eligibility_zero_definition(clause)
+                if paired:
+                    symbols=b['symbols'];actual=full_actual
+                elif conditional:
                     if path not in ([],['args',1]):raise ProgramError('条件公式必须对应整个原文条件及两个分支')
                     symbols=conditional_binding_symbols(conditional,b,actual)
                 elif zero_denominator or eligibility_zero:
@@ -2075,7 +2206,7 @@ def coverage(obligations,components,*,phases,formula_bindings=None,metrics=None,
                     if not isinstance(expr,dict) or len(expr)!=1:raise ProgramError(f'{sym} 未绑定单一指标')
                     k,v=next(iter(expr.items()))
                     if k=='path':
-                        if conditional or not row_value_scope or not isinstance(v,list) or not v or any(type(part) not in (str,int) for part in v):
+                        if paired or conditional or not row_value_scope or not isinstance(v,list) or not v or any(type(part) not in (str,int) for part in v):
                             raise ProgramError(f'{sym} 行级公式因子必须绑定真实聚合query.value内的非空相对子树路径')
                         leaf=actual
                         try:
@@ -2104,7 +2235,7 @@ def coverage(obligations,components,*,phases,formula_bindings=None,metrics=None,
                     binding=formula_bindings.get(definition);bound={normalized(k):v for k,v in b['symbols'].items()}.get(sym)
                     if binding is None or bound!={'ref':binding.get('target')}:
                         raise ProgramError(f'原文已将「{sym}」定义为一个完整金额指标，必须引用 {definition} 的定义目标，不可拆成其他加减项')
-                expected=compile_conditional_literal(conditional,symbols) if conditional else parse_literal_formula(literal,parser_symbols)
+                expected=verify_paired_literal(paired,b,actual,symbol_metrics,obligations,parameters,rule_id=rid) if paired else compile_conditional_literal(conditional,symbols) if conditional else parse_literal_formula(literal,parser_symbols)
                 if row_symbols:
                     def substitute(value):
                         if isinstance(value,dict):

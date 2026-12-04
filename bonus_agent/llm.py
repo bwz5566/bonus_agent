@@ -542,7 +542,26 @@ def image_part(data: bytes | str | Path, mime: str | None = None) -> dict:
     return {"type": "image_url", "image_url": {"url": f"data:{mime or 'image/png'};base64,{b64}"}}
 
 
-def parse_json(text: str):
+def _remove_json_trailing_commas(text):
+    """Syntax-only recovery: no strings, values or keys are changed."""
+    out=[];inside=False;escaped=False;removed=0
+    for i,ch in enumerate(text):
+        if inside:
+            out.append(ch)
+            if escaped:escaped=False
+            elif ch=='\\':escaped=True
+            elif ch=='"':inside=False
+            continue
+        if ch=='"':inside=True
+        if ch==',':
+            j=i+1
+            while j<len(text) and text[j].isspace():j+=1
+            if j<len(text) and text[j] in ('}',']'):removed+=1;continue
+        out.append(ch)
+    return ''.join(out),removed
+
+
+def parse_json(text: str,*,diagnostics=None):
     """容错解析：去掉代码块围栏，取第一个完整的 JSON 对象。"""
     s = text.strip()
     s = re.sub(r"^```(?:json)?\s*|\s*```$", "", s, flags=re.S)
@@ -557,7 +576,19 @@ def parse_json(text: str):
         value,_=json.JSONDecoder().raw_decode(s,start)
         return value
     except json.JSONDecodeError as exc:
-        raise LLMError(f"模型输出的 JSON 不完整或解析失败（位置 {exc.pos}）") from exc
+        # A comma immediately before a closing object/array is an
+        # unambiguous syntax error; retain every other source character.
+        # Never append missing brackets, fill fields or guess lost values.
+        repaired,count=_remove_json_trailing_commas(s)
+        if count:
+            try:
+                value,_=json.JSONDecoder().raw_decode(repaired,start)
+                if diagnostics is not None:diagnostics['json_syntax_normalized']={'kind':'trailing_comma','removed':count}
+                return value
+            except json.JSONDecodeError:pass
+        error=LLMError(f"模型输出的 JSON 不完整或解析失败（位置 {exc.pos}）")
+        error.json_diagnostic={'position':exc.pos,'char_count':len(s),'parser_message':exc.msg}
+        raise error from exc
 
 
 @dataclass
@@ -971,7 +1002,7 @@ class LLM:
         return resp.choices[0].message.content or ""
 
     def chat_json(self, messages: list[dict], **kw):
-        return parse_json(self.chat(messages, json_out=True, **kw))
+        return parse_json(self.chat(messages, json_out=True, **kw),diagnostics=self.last_call)
 
     def _record_call(self, resp, think):
         reason = getattr(resp.choices[0], 'finish_reason', None)

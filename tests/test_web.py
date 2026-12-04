@@ -255,7 +255,11 @@ def test_web_rounds_confirm_and_template(env):
     as_(c, "alice")
     assert c.post("/cases", data={"name": "Q3", "csrf": "x"}).status_code == 403   # 防伪码不对
     r = post(c, store, "/cases", {"name": "2026 Q3 季度奖"})
-    cid = r.headers["location"].split("/")[-1].split("?")[0]
+    fresh = r.headers["location"].split("/")[-1].split("?")[0]
+    assert store.meta(fresh)['execution']=='adaptive'
+    # The rest is the legacy-author/confirmed-template compatibility
+    # journey; a new public case no longer chooses that historical runner.
+    cid = store.create('历史自由编制季度奖','张会计')
     files = [("files", (p.name, p.read_bytes())) for p in sorted(m.iterdir())]
     assert post(c, store, f"/cases/{cid}/materials", files=files).status_code == 303
     assert post(c, store, f"/cases/{cid}/materials", files=[("files", ("a.exe", b"x"))]).status_code == 400

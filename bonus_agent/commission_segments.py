@@ -568,12 +568,13 @@ def write_combined(path,basis,settlement=None):
 
 def approve_segmented(out,case,scheme,digest,by):
     from bonus_agent import case as cs,commission_revision as rv
-    from bonus_agent.commission_chain import SCHEME,execution_profile,basis_contract_digest,ADAPTIVE_MODE
+    from bonus_agent.commission_chain import execution_profile,basis_contract_digest,ADAPTIVE_MODE
+    from bonus_agent.scenarios.identity import scheme_name
     from bonus_agent.infra.atomic import write_text
     from datetime import datetime
     import time
     state=rv.state_of(case);rv.validate_current(out,case)
-    if scheme!=SCHEME or not by.strip() or state.get('profile')!=execution_profile(ADAPTIVE_MODE):raise cs.ConfirmError('需要本版正式财务确认，当前程序或方案已变化')
+    if scheme!=scheme_name(state) or not by.strip() or state.get('profile')!=execution_profile(ADAPTIVE_MODE):raise cs.ConfirmError('需要本版正式财务确认，当前程序或方案已变化')
     if state.get('status')!='AWAITING_TOTAL_CONFIRMATION' or rv.receipt_token(state)!=digest or state.get('receipts',{}).get('basis_review',{}).get('status')!='PASS':raise cs.ConfirmError('没有本版完整待确认的跨期总额')
     try:
         branches=[(r,*replay_branch(out,r)) for r in state['segment_records']]
@@ -600,8 +601,9 @@ def run_segmented(llm,files,material_files,out,*,scenario,period,segments,ledger
     from types import SimpleNamespace
     from bonus_agent import case as cs,commission_revision as rv
     from bonus_agent.agent import AgentResult,Workspace,run_agent,_code_version
-    from bonus_agent.auto import build_inventory
+    from bonus_agent.auto import Inventory
     from bonus_agent.commission_chain import ADAPTIVE_MODE,SCHEME,execution_profile,model_route_profile,basis_contract_digest,prior_approved_basis,approve_fixed
+    from bonus_agent.scenarios.identity import scheme_for_run,scheme_name
     from bonus_agent.commission_export import result_object
     from bonus_agent.extract_rules import Question
     from bonus_agent.recovery import RunBudget
@@ -610,7 +612,8 @@ def run_segmented(llm,files,material_files,out,*,scenario,period,segments,ledger
     from bonus_agent.llm import LLMError,RunBudgetError
     if out is None:raise ProgramError('不同规则生效期间需要可恢复的案卷目录',owner='scope_mapping',kind='contract')
     out=Path(out);previous=rv.state_of(old) or {};hashes=cs.fingerprint(files);profile=execution_profile(ADAPTIVE_MODE)
-    identity=fingerprint({'files':hashes,'period':period,'segments':segments,'profile':profile,'model':model_route_profile(llm),'revision':rv.active_id(ledger)})
+    scheme=scheme_for_run(scenario,previous,resume=resume);scheme_identity={'scheme':scheme} if scheme!=SCHEME else {}
+    identity=fingerprint({'files':hashes,'period':period,'segments':segments,'profile':profile,'model':model_route_profile(llm),'revision':rv.active_id(ledger),**scheme_identity})
     revision=rv.active(ledger);rnd=cs.new_round(old,hashes);budget=run_budget or RunBudget(llm.usage.prompt_tokens+llm.usage.completion_tokens,max_tokens)
     budget.tighten(max_tokens);budget.bind(llm);started=time.monotonic();u0=vars(llm.usage).copy();steps=[];outputs={};results={};error='';diagnosis={}
     if resume and previous.get('identity')==identity and previous.get('segment_plan')==segments:state=deepcopy(previous)
@@ -618,10 +621,10 @@ def run_segmented(llm,files,material_files,out,*,scenario,period,segments,ledger
         state={'mode':ADAPTIVE_MODE,'profile':profile,'identity':identity,'period':period,'files':hashes,'source_order':[p.name for p in files],
             'rule_store':rule_store,'segment_plan':deepcopy(segments),'segment_records':[], 'segment_questions':{},'questions':[],
             'active_rules':list({v['id']:v for seg in segments for v in seg['rules']}.values()),'revision_id':rv.active_id(ledger),
-            'specs':{},'receipts':{},'node_receipts':{},'events':[],'confirmation_version':2}
+            'specs':{},'receipts':{},'node_receipts':{},'events':[],'confirmation_version':2,**scheme_identity}
         for segment in segments:
             sid=fingerprint([identity,segment])[:20];state['segment_records'].append({**deepcopy(segment),'id':sid,'relative':f'segments/{sid}','parent_period':period})
-    ws=Workspace(llm,build_inventory(files));ws.workflow={'fixed_commission':state};ws.round=rnd['n'];ws.summary=f'{period} 按实际制度生效区间分段、全期人员原值累计核算';ws.report_required=True
+    ws=Workspace(llm,Inventory(files,[],[],{}));ws.workflow={'fixed_commission':state};ws.round=rnd['n'];ws.summary=f'{period} 按实际制度生效区间分段、全期人员原值累计核算';ws.report_required=True
     approved=bool(prior_approved_basis(state,old) and rv.approval_matches(state));state['status']='RUNNING'
     questions={q['id']:Question.model_validate(q) for q in state.get('questions',[])}
     if answers is None and (out/'questions.yaml').is_file() and resume:answers=yaml.safe_load((out/'questions.yaml').read_text('utf8')) or []
@@ -645,7 +648,7 @@ def run_segmented(llm,files,material_files,out,*,scenario,period,segments,ledger
         child=_branch(out,record);child.mkdir(parents=True,exist_ok=True)
         rules_path=child/'effective_rule_versions.json';write_text(rules_path,json.dumps({'versions':record['rules']},ensure_ascii=False,default=str))
         child_scenario=SimpleNamespace(id=getattr(scenario,'id','sales_commission'),execution=ADAPTIVE_MODE,files=[],rule_store=rules_path,use_memory=getattr(scenario,'use_memory',False),
-            memory_store=getattr(scenario,'memory_store',None),memory_requested=getattr(scenario,'memory_requested',None),period_confirmation=getattr(scenario,'period_confirmation',''))
+            memory_store=getattr(scenario,'memory_store',None),memory_requested=getattr(scenario,'memory_requested',None),period_confirmation=getattr(scenario,'period_confirmation',''),award_scheme=scheme_name(state))
         child_answers=[]
         for qid,link in state['segment_questions'].items():
             q=questions.get(qid)
@@ -691,7 +694,7 @@ def run_segmented(llm,files,material_files,out,*,scenario,period,segments,ledger
                             child_case=cs.load_case(child);child_state=rv.state_of(child_case)
                             authority={'parent_period':period,'parent_identity':state['identity'],'parent_token':state['approval']['token'],'parent_basis_digest':digest,
                                        'approved_segment_digest':record['basis_digest'],'human':state['approval']['by'],'at':state['approval']['at']}
-                            approve_fixed(child,child_case,SCHEME,rv.receipt_token(child_state),state['approval']['by'],parent_authority=authority)
+                            approve_fixed(child,child_case,scheme_name(child_state),rv.receipt_token(child_state),state['approval']['by'],parent_authority=authority)
                     if child_state.get('status')!='OK':
                         result,child_state=run_child(record)
                         if result.status!='OK':state['status']=result.status;error=result.error;diagnosis=result.failure_context;break
@@ -705,9 +708,9 @@ def run_segmented(llm,files,material_files,out,*,scenario,period,segments,ledger
                         state['receipts']['settlement_review'].update(reviewer='各区间独立复核同一人员合同+全期人员程序双路径精确复算',
                             review='按实际原文全期累计归属后执行一次共同人员计奖、抵扣和舍入合同；不累计任何区间人员实发',person_window_proof=scope,final_digest=fingerprint(settlement))
                     outputs['excel']=out/'result.xlsx';write_combined(outputs['excel'],basis,settlement)
-                    final=result_object(basis,settlement,state);results={SCHEME:{'R0':final}}
+                    final=result_object(basis,settlement,state);results={scheme_name(state):{'R0':final}}
                     outputs['details']=out/'commission_details.json';write_text(outputs['details'],json.dumps({'basis':basis,'settlement':settlement},ensure_ascii=False,default=str,separators=(',',':')))
-                    for name,obj in [('engine_results',{SCHEME:{'R0':final.to_dict()}}),('results',cs.digest(results))]:
+                    for name,obj in [('engine_results',{scheme_name(state):{'R0':final.to_dict()}}),('results',cs.digest(results))]:
                         outputs[name]=out/(name+'.json');write_text(outputs[name],json.dumps(obj,ensure_ascii=False,default=str))
                     state['status']='OK';ws.done=True
     except (ProgramError,LLMError,RunBudgetError,ValueError,OSError) as exc:

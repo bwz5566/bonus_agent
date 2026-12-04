@@ -1,0 +1,5 @@
+id: other_bonus
+name: 其他奖金计算（自适应）
+description: 按本批实际奖金制度、业务数据及人员归属核算；不套用提成奖的制度与指标。
+execution: adaptive
+memory: false

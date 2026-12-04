@@ -164,7 +164,7 @@ class Store:
         return d
 
     def create(self, name: str, by: str, scenario: str | None = None, mode: str = "author", memory: bool = True,
-               period: str | None = None) -> str:
+               period: str | None = None, execution: str | None = None) -> str:
         """scenario 为空：通用流程（不分场景）。mode：author 编制（智能体起草规则）/ compute 计算（按已发布的规则版本）。"""
         if mode not in MODES or (mode == "compute" and not scenario):
             raise ValueError("计算模式要选场景")
@@ -174,6 +174,7 @@ class Store:
             (d / sub).mkdir(parents=True)
         meta = {"name": name, "created": now(), "created_by": by,
                 **({"scenario": scenario, "mode": mode, "memory": memory} if scenario else {}),
+                **({'execution':execution} if execution and mode=='author' else {}),
                 **({"period": period} if period else {})}
         (d / "meta.json").write_text(json.dumps(meta, ensure_ascii=False), encoding="utf-8")
         self.audit(cid, by, "新建案卷", name=name, **({"scenario": scenario, "mode": MODES[mode]} if scenario else {}))
@@ -305,12 +306,21 @@ class Runner:
 
     def period_report(self, cid: str, meta: dict) -> dict | None:
         from bonus_agent.scenarios import ScenarioError
-        required = False
+        from bonus_agent.scenarios.identity import is_adaptive_execution
+        required = meta.get('execution')=='adaptive'
         if meta.get('scenario'):
             try:
-                required = self.registry.get(meta['scenario']).execution in ('sales_commission_v1', 'sales_commission_v2')
+                required = required or is_adaptive_execution(self.registry.get(meta['scenario']).execution)
             except ScenarioError:
                 pass  # The normal scenario loader reports the actual configuration error.
+        if required and not meta.get('period') and (self.store.dir(cid)/'out'/cs.CASE_FILE).is_file():
+            # A migrated/imported historical workflow retains its actual
+            # old approval contract, even if its surrounding case metadata
+            # was created by the new author UI. No new adaptive calculation
+            # is initiated without an explicit period.
+            old=cs.load_case(self.store.dir(cid)/'out',lightweight=True) or {}
+            workspace=old.get('workspace') or {}
+            if workspace and not workspace.get('workflow',{}).get('fixed_commission'):required=False
         return check_period_files(active_material_paths(self.store.dir(cid)), meta, require_period=required)
 
     def running(self, cid: str) -> bool:
@@ -490,10 +500,11 @@ class Runner:
             if pending.get('waiting'):
                 write_text(settings_file, json.dumps({'waiting': False}, ensure_ascii=False))
             scenario = None
-            if meta.get("scenario"):          # 编制模式：带上场景说明、输入模板检查和场景记忆
-                from bonus_agent.scenarios.context import prepare
-                scenario = prepare(self.registry, meta["scenario"], materials, use_memory=meta.get("memory", True),
-                                   period=meta.get("period"))
+            if meta.get('execution')=='adaptive' or meta.get('scenario') or new:
+                from bonus_agent.scenarios.context import prepare_author_case
+                scenario = prepare_author_case(self.registry,meta.get('scenario'),materials,d/'out',use_memory=meta.get('memory',True),
+                    period=meta.get('period'),resume=not new)
+            if scenario:
                 scenario.period_confirmation=meta.get('period_confirmation','')
             budget_dir = d / ".model_budget"
             self._progress(job, '等待后台执行资源')
@@ -893,7 +904,7 @@ def pending_basis_confirmations(case: dict, out=None):
 
     flow = case.get('workspace', {}).get('workflow', {})
     if fixed := flow.get('fixed_commission'):
-        from bonus_agent.commission_chain import SCHEME
+        from bonus_agent.scenarios.identity import scheme_name
         if out:
             try:cr.validate_current(out,case)
             except cs.ConfirmError:return
@@ -906,7 +917,7 @@ def pending_basis_confirmations(case: dict, out=None):
         if (fixed.get('status')=='AWAITING_TOTAL_CONFIRMATION' and basis and digest
                 and fixed.get('receipts',{}).get('basis_review',{}).get('status')=='PASS'
                 and not cr.approval_matches(fixed) and shown_current):
-            yield SCHEME,basis,cr.receipt_token(fixed)
+            yield scheme_name(fixed),basis,cr.receipt_token(fixed)
         return
     if not flow.get('enabled'):
         return
@@ -1214,11 +1225,11 @@ def create_app(root: str | Path, llm_factory: Callable[[], object], *, max_paral
                         f"<td class='mut'>{e(sc.description)}</td></tr>" for sc in scs)
         options = "".join(f"<option value='{e(sc.id)}'>{e(sc.name)}</option>" for sc in scs)
         new = form("/cases", "<p><input type='text' name='name' placeholder='如 2026 年 9 月提成' required></p>"
-                             "<p>场景 <select name='scenario'>" + options + "<option value=''>通用（不分场景）</option></select> "
+                             "<p>场景 <select name='scenario'>" + options + "<option value=''>通用（不分场景，自适应）</option></select> "
                              "<label><input type='radio' name='mode' value='author' checked> 编制：智能体读材料起草规则</label> "
                              "<label><input type='radio' name='mode' value='compute'> 计算：按已发布的规则版本直接算</label></p>"
                              f"<p>核算期间 <input type='text' name='period' placeholder='{PH}' style='max-width:22em'> "
-                             "<span class='mut'>提成奖金场景必须明确核算期间。可先填写，也可在上传后采用材料中明确写出的期间；其他场景按实际要求填写。</span></p>"
+                             "<span class='mut'>所有新编制奖金使用同一自适应流程，必须明确本次核算期间。可先填写，也可在上传后采用材料中明确写出的期间。</span></p>"
                              "<p><label class='mut'><input type='checkbox' name='memory' value='1' checked> 编制时参考场景记忆"
                              "（以前确认过的口径；评测时可取消）</label></p>"
                              "<p><button>新建案卷</button></p>", u["csrf"]) if "editor" in u["roles"] else ""
@@ -1244,7 +1255,7 @@ def create_app(root: str | Path, llm_factory: Callable[[], object], *, max_paral
                 registry.get(sid)
                 if mode == "compute":
                     rl.get_release(registry, sid)
-            cid = store.create(name, u["display"], sid, mode, memory=f.get("memory") == "1", period=period)
+            cid = store.create(name, u["display"], sid, mode, memory=f.get("memory") == "1", period=period,execution='adaptive' if mode=='author' else None)
         except (ScenarioError, ValueError) as err:
             raise HTTPException(400, str(err)) from None
         return back(cid)
@@ -1461,7 +1472,7 @@ def create_app(root: str | Path, llm_factory: Callable[[], object], *, max_paral
                 passed=cr.approval_matches(fixed) if node=='confirm_basis' else r.get('status')=='PASS'
                 text='已核验' if passed else '有反例' if r.get('status')=='FAIL' else '等待执行/确认'
                 lines.append(f"<tr><td>{e(label)}</td><td class='{'ok' if passed else 'warn'}'>{e(text)}</td><td>{e(r.get('reviewer') or r.get('model') or '程序')}</td></tr>")
-            parts.append("<section><h2>"+('自适应提成核算节点' if adaptive_view else '固定提成核算节点')+"</h2><p class='mut'>节点通过代表已保存本版本验收回执；实际财务金额仍须独立核对。</p>"
+            parts.append("<section><h2>"+('自适应奖金核算节点' if adaptive_view else '固定提成核算节点')+"</h2><p class='mut'>节点通过代表已保存本版本验收回执；实际财务金额仍须独立核对。</p>"
                          "<div class='wrap'><table><thead><tr><th>节点</th><th>状态</th><th>处理者</th></tr></thead><tbody>"+''.join(lines)+"</tbody></table></div>"
                          +(f"<details><summary class='mut'>本轮技术诊断</summary><pre>{e(fixed['error'])}</pre></details>" if fixed.get('status')=='FAILED' and fixed.get('error') else '')+"</section>")
         if fixed:
@@ -1604,7 +1615,7 @@ def create_app(root: str | Path, llm_factory: Callable[[], object], *, max_paral
                     + ("……" if len(r["adjustments"]) > 5 else "") + "</label></p>" for r in opts["revisions"])
             fixed=(case or {}).get('workspace',{}).get('workflow',{}).get('fixed_commission')
             if fixed:
-                cbody += form(f"/cases/{cid}/confirm", "<p>固定提成链路已逐节点验收。后续每期重新绑定材料，不使用旧版自由编制模板。</p>"
+                cbody += form(f"/cases/{cid}/confirm", "<p>本版奖金核算链路已逐节点验收。后续每期重新绑定当前材料和规则，不使用旧版自由编制模板。</p>"
                               "<p><input type='text' name='note' placeholder='确认说明（可选）'></p>"
                               f"<button name='save' value='result'>确认第 {e(last['n'])} 轮核算结果</button>",csrf)
             else:
@@ -1615,7 +1626,7 @@ def create_app(root: str | Path, llm_factory: Callable[[], object], *, max_paral
             st = rv.status(out)
             cbody += (f"<p class='{'ok' if not st['pending'] else 'warn'}'>口径单：已确认 {st['confirmed']} / {st['total']} 行"
                       + (f"，{len(st['wrong'])} 行有误" if st["wrong"] else "") + "（全部确认后才能确认结果）</p>")
-        cbody += ("<p class='mut'>固定提成确认绑定本版规则、对象、金额及来源。以后更换规则或材料须重新绑定并核验。</p>" if fixed_saved else "<p class='mut'>确认前会核对口径单已逐条确认、输出文件没被改过，并按模板复算、与该轮结果逐分一致。确认后每期换数据直接按模板计算，不再调用大模型。</p>")
+        cbody += ("<p class='mut'>本版确认绑定当前奖金规则、核算对象、金额及来源。以后更换规则或材料须重新绑定并核验。</p>" if fixed_saved else "<p class='mut'>确认前会核对口径单已逐条确认、输出文件没被改过，并按模板复算、与该轮结果逐分一致。确认后每期换数据直接按模板计算，不再调用大模型。</p>")
         parts.append(f"<section><h2>确认</h2>{cbody}</section>")
         if m.get("scenario") and conf and (out / "template" / "manifest.yaml").exists():
             pub = [x for x in m.get("published") or [] if x.get("confirmed_at") == conf.get("at")]
@@ -2153,7 +2164,8 @@ def create_app(root: str | Path, llm_factory: Callable[[], object], *, max_paral
         if mem and approver:
             mrows = form(f"/scenarios/{sid}/memory/delete", mrows + "<p><button>删除选中的记忆</button></p>", u["csrf"])
         adaptive_summary=''
-        if sc.execution in ('sales_commission_v1','sales_commission_v2'):
+        from bonus_agent.scenarios.identity import is_adaptive_execution
+        if is_adaptive_execution(sc.execution):
             from bonus_agent.adaptive_memory import AdaptiveMemory,memory_record_problem,memory_record_time
             stored_memory=AdaptiveMemory(registry.data_dir(sid)/'adaptive_memory.json',sid)
             active_sources=sum(not memory_record_problem('sources',x) for x in stored_memory.data['sources'].values());active_repairs=sum(not memory_record_problem('repairs',x) for x in stored_memory.data['repairs'].values())
@@ -2200,7 +2212,8 @@ def create_app(root: str | Path, llm_factory: Callable[[], object], *, max_paral
         need(u,'approver');f=await posted(request,u)
         try:sc=registry.get(sid)
         except ScenarioError as err:raise HTTPException(404,str(err)) from None
-        if sc.execution not in ('sales_commission_v1','sales_commission_v2'):raise HTTPException(400,'本场景没有自适应历史经验')
+        from bonus_agent.scenarios.identity import is_adaptive_execution
+        if not is_adaptive_execution(sc.execution):raise HTTPException(400,'本场景没有自适应历史经验')
         from bonus_agent.adaptive_memory import AdaptiveMemory
         selections=[]
         for raw in f.getlist('entry'):

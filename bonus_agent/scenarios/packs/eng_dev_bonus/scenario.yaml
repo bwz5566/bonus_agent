@@ -2,3 +2,4 @@
 id: eng_dev_bonus
 name: 开发奖金计算
 description: 计算研发项目的开发奖金。
+execution: adaptive

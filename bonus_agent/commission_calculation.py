@@ -95,8 +95,9 @@ def _rate(text, *, percent=False, where=''):
     s=string(text).replace('％','%')
     if not re.fullmatch(r'[+-]?\d+(?:\.\d+)?\s*%?',s):
         raise ChainError(f'{where}：比例/系数单元格不是单一数字 {text!r}')
+    from bonus_core.data.numeric import scale_decimal
     n=D(s.rstrip('%').strip())
-    return n/D(100) if percent or s.endswith('%') else n
+    return scale_decimal(n,'percent' if percent or s.endswith('%') else 'raw',quotient_representation=True)
 
 
 def _business_family(text):
@@ -514,7 +515,8 @@ def _parse_shares(value,names,policy,spec,where):
         for part in parts:
             match=re.fullmatch(r'\s*(.+?)\s*(\d+(?:\.\d+)?)\s*[%％]\s*',part)
             if not match:raise ChainError(f'{where}：无法解析带姓名比例 {part!r}，不能猜测',finance=True)
-            parsed.append((match[1].strip(),D(match[2])/100))
+            from bonus_core.data.numeric import scale_decimal
+            parsed.append((match[1].strip(),scale_decimal(D(match[2]),'percent',quotient_representation=True)))
         return parsed
     if not names:return []
     if len(names)>1:

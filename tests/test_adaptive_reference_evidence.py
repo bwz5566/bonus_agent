@@ -68,6 +68,44 @@ def test_source_comparison_is_canonical_across_wrong_model_clause_segmentation()
     assert reference_observation(r['quote'].replace('不作为预设行数或验收目标','必须保留888个对象')) is None
 
 
+@settings(max_examples=18,deadline=None)
+@given(st.integers(1,12),st.integers(0,12))
+def test_structured_key_proof_executes_other_wording_and_different_headers(count,partial):
+    cat,data,pop,r=sample(count,min(count,partial),subject='人员')
+    # The model proposes actual coordinates and key contracts; no grammar
+    # requires historical counts, the same Chinese name, or a sentence mold.
+    r={k:v for k,v in r.items() if k!='source_effect'}
+    r.update(quote='本期对象身份取第三列而非备用编号；用名单和考核表检查全部本期身份关联。上述数量只以实际材料为准。',level='source',operation='validation',kind='validation',formula=None)
+    assert reference_observation(r['quote']) is None
+    cat.sheets['S1'].rows[0]=('期间','备用员工号','实际人员ID','交易金额')
+    checks={'U:1':{'kind':'key_coverage_comparison','quote':r['quote'],'key_field':'key',
+        'alternatives':{'备用编号':{'0':'B'}},'references':[{ 'dataset':name,'key_map':{'m':'p','key':'k'}} for name in ('recipients','discount')]}}
+    from bonus_agent.adaptive_source_assertions import source_assertion_receipts
+    inp=compile_inputs(cat,data,{}, {},period='2027-01')
+    proof=source_assertion_receipts(cat,{}, {'U:1':r},data,inp,{}, {},population=pop,period='2027-01',source_checks=checks)['U:1']['execution_evidence']
+    assert proof['actual_key_counts']=={'current':count,'备用编号':count}
+    assert proof['different_rows']=={'备用编号':count-min(count,partial)}
+    assert all(x['matched']=={'current':count,'备用编号':min(count,partial)} for x in proof['references'])
+    # A missing real reference must block regardless of the proposed quote.
+    cat.sheets['S3'].rows.pop();inp=compile_inputs(cat,data,{}, {},period='2027-01')
+    with pytest.raises(ProgramError) as exc:
+        source_assertion_receipts(cat,{}, {'U:1':r},data,inp,{}, {},population=pop,period='2027-01',source_checks=checks)
+    assert exc.value.details['failure_code']=='source_key_comparison'
+
+
+def test_structured_evidence_cannot_claim_other_rule_or_fabricate_column():
+    cat,data,pop,r=sample(4,1);r={k:v for k,v in r.items() if k!='source_effect'}
+    r.update(quote='按选定真实工号核查所有名单身份。',level='source',operation='validation',kind='validation',formula=None)
+    spec={'kind':'key_coverage_comparison','quote':r['quote'],'key_field':'key','alternatives':{'other':{'0':'B'}},'references':[{'dataset':'discount','key_map':{'m':'p','key':'k'}}]}
+    from bonus_agent.adaptive_source_assertions import source_assertion_receipts
+    inp=compile_inputs(cat,data,{}, {},period='2027-01')
+    def run(rule,check):return source_assertion_receipts(cat,{}, {'U:1':rule},data,inp,{}, {},population=pop,period='2027-01',source_checks={'U:1':check})
+    with pytest.raises(ProgramError):run(r,{**spec,'quote':'模型自己编的文字'})
+    with pytest.raises(ProgramError):run({**r,'phase':'hold_policy','formula':'奖金=金额*比例'},spec)
+    with pytest.raises(ProgramError):run(r,{**spec,'alternatives':{'other':{'0':'ZZ'}}})
+    with pytest.raises(ProgramError):run(r,{**spec,'references':[{'dataset':'discount','key_map':{'key':'k'}}]})
+
+
 def test_new_material_can_have_the_other_correct_physical_column():
     cat,data,pop,r=sample(4,0)
     # This is an observational source note, not a financial mandate to keep

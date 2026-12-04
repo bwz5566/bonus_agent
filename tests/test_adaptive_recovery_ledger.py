@@ -59,6 +59,8 @@ def test_rejected_local_contract_is_visible_to_root_and_not_accepted():
     assert p['actual_producers'][task]['review']['patches']
     selection={'status':'ROOT','task':task,'path':['checks'],'actual':[],'reason':'实际校验未登记'}
     assert validate_root_selection(p,selection)['tasks']==[task]
+    assert validate_root_selection(p,{**selection,'path':['contract','checks']})['tasks']==[task]
+    assert validate_root_selection(p,{**selection,'path':['contract','nonexistent']}) is None
     assert validate_root_selection(p,{**selection,'actual':['fabricated']}) is None
     changed=deepcopy(state);changed['files']['new.xlsx']='new bytes'
     assert root_diagnostic_packet(changed,d) is None

@@ -34,7 +34,9 @@ INPUTS = [
 def make_pack(root: Path, sid="demo_quarter", acceptance=True, **extra) -> Path:
     d = root / sid
     (d / "acceptance").mkdir(parents=True)
-    spec = {"id": sid, "name": "季度奖金（示例）", "description": "合成样例的季度、过程、年度奖金", "inputs": INPUTS, **extra}
+    # This fixture deliberately exercises pre-existing free-author templates.
+    # New formal author cases are separately tested on the adaptive route.
+    spec = {"id": sid, "name": "季度奖金（示例）", "description": "合成样例的季度、过程、年度奖金", "execution":"generic", "inputs": INPUTS, **extra}
     if acceptance:
         shutil.copy(run_case.XLSX, d / "acceptance" / "业务输入.xlsx")
         shutil.copy(EXPECTED, d / "acceptance" / "期望结果.xlsx")

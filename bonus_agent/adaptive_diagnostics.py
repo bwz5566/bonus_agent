@@ -33,6 +33,7 @@ def failure_code(diagnostic):
     if d.get('record_scope_replan'):return 'record_scope'
     if d.get('operator') and 'received_arguments' in d:return 'operator_arity'
     if '完整中间值' in text or '同一实际中间量' in text:return 'named_intermediate_formula'
+    if re.search(r'完整(?:双分支|互补条件)|两个互补分支|两个金额分支|实际IF的两个|条件公式.*原文分支',text):return 'paired_formula'
     if '有资格者使用算式、无资格者为0' in text:return 'eligibility_zero_branch'
     if d.get('unknown_refs') and d.get('group_id'):return 'plan_unresolved_ref'
     if 'Excel' in text and '回读不一致' in text:return 'report_readback'
@@ -77,7 +78,85 @@ def describe_adaptive_failure(diagnostic):
     cause='当前步骤产生了不符合验收条件的结果或定义。'
     problem=text or '该步骤尚未取得通过回执。';example=''
     steps=['先核对当前实际原文、字段及计算依赖。','只修改有实际反例的责任合同，再运行全部受影响对象的检查。']
-    if code=='source_key_comparison':
+    if code=='primary_grain_evidence':
+        category='program';title='程序尚未把核算对象的判断绑定到原件的真实段落。';cause='模型引用了不存在的原文段落，或把几段文字拼成了一句；不是材料缺失。'
+        if d.get('unit'):facts.append('实际原文单元：'+str(d['unit']))
+        if d.get('span') is not None:facts.append('当前引用段号：'+str(d['span'])+'；实际可选段号：'+_show(d.get('actual_spans')))
+        if d.get('quote'):facts.append('本次未核对上的引文：'+_show(d['quote'],300))
+        problem='应先区分员工自己计奖，还是订单/项目先计奖再分给员工；不能让错误引用决定核算对象。'
+        example='例如“每人独立计奖”与“每笔订单先算金额再汇总到员工”是两种不同链路。程序需重新选实际段号，不需要财务编写公式。'
+        steps=['直接从原件取真实段落坐标，重新独立审核对象及归属方式。','只有真实规则冲突、确需业务选择才向用户提问。']
+    elif code=='direct_primary_population':
+        category='program';title='制度要求保留的本期员工没有全部进入核算。';cause='把计奖资格或是否有奖励记录当成了删除人员的条件，或者把不同人员合并。'
+        facts.append('实际应核对人员行：'+_show(d.get('source_rows'))+'；已进入主集合：'+_show(d.get('population_rows'))+'；已计算对象：'+_show(d.get('calculated_people')))
+        problem='应该先保留本期每名人员的真实编号，资格只控制应发金额，不能删除人员。'
+        example='例如员工甲有奖励100元、员工乙不合格，底稿仍需两人，乙应发0元；重名也不能合并。'
+        steps=['返回主集合和资格指标，恢复全部实际本期人员。','逐人核验资格、金额和唯一身份后再执行资金计算。']
+    elif code=='direct_primary_funding':
+        category='program';title='人员自己的计奖金额、真实扣抵和最终实发尚未正确区分。';cause=text
+        if d.get('required_subject'):facts.append('原文要求汇总：'+str(d['required_subject']))
+        if d.get('actual_funding'):facts.append('当前实际资金映射：'+_show(d['actual_funding'],400))
+        problem='没有共享奖金池只代表金额归本人，不代表没有预发、扣款或舍入。必须按本批原文分别连接实际总额、扣抵、未舍入余额和实发。'
+        example='例如计奖100元、已预发30元，实发70元；不能把100元称为本期实发，也不能把计奖总额改成70元。'
+        steps=['核对实际原文的各金额定义及已编译指标。','用同一资金守恒和舍入检查重新逐人核验，不增加没有来源的扣款。']
+    elif code=='group_aggregation_grain':
+        category='program';title='把单笔/单项目金额错当成一整组金额。';cause='实际分组比当前主对象更大，正在查询的范围不正确。'
+        if d.get('actual_quote'):facts.append('实际原文：'+_show(d['actual_quote'],500))
+        facts.append('原文要求分组字段：'+_show(d.get('required_group_fields'))+'；当前核算对象键：'+_show(d.get('actual_primary_keys')))
+        problem='要在本期符合条件的真实明细里，按原文各分组字段合计，再与同一分组、同一期间的预算或标准对应。'
+        example=d.get('example') or '例如同组有60元和40元，应先合计100元再算达成率，不是各自除以整组预算。'
+        steps=['重新绑定实际分组键、原始金额和同期间的预算/标准。','逐组复算并核验所有下游系数；不根据目标金额逆推。']
+    elif code=='premature_final_metric':
+        category='program';title='同一个最终实发金额被安排在两个计算阶段。';cause='上游已生成终点金额，后面的真实终点规则又需要同一指标，导致重复定义。'
+        if d.get('current_metric'):facts.append('本次提前声明的实际指标：'+str(d['current_metric']))
+        if d.get('actual_final_source'):facts.append('实际终点原文：'+_show(d['actual_final_source'],400))
+        problem='中间应发原值与按规则舍入后的最终实发不是同一个步骤；应保留中间值，只在实际终点编译最终金额一次。'
+        example='例如未舍入余额100.125元，最终到分为100.13元；不能在前一节点提前舍入，再在后一节点重新计算另一个“最终实发”。'
+        steps=['按实际规则归属撤下上游重复指标，重编受影响的原值和终点合同。','重新核验同一实际公式、资金去向及个人金额，保留无关已通过结果。']
+    elif code=='direct_terminal_rounding':
+        category='program';title='原文要求只在最后实发舍入，但当前中间金额被提前舍入或末端舍入不正确。';cause=text
+        facts.append('原文：'+_show(d.get('actual_source'),400)+'；要求位数：'+_show(d.get('required_digits')))
+        if d.get('other_rounding_paths'):facts.append('提前舍入的实际指标位置：'+_show(d['other_rounding_paths'],300))
+        problem='上游原值须按本批制度保留完整精度，真实最终支付才按规定舍入。无须再复制一个终点金额或整批合计。'
+        example='例如先把10.235元舍入成10.24元再乘比例，可能和保留10.235元到最后才舍入得到不同结果。'
+        steps=['重新核验实际终点及上游依赖，修正提前舍入或遗漏末端舍入的责任节点。','重新验证全部受影响的金额和资金闭合。']
+    elif code=='report_record_count':
+        category='program';title='报表要求的真实记录数还没有绑定到实际筛选后的明细集合。';cause=text
+        if d.get('requested_field') or d.get('requested_fields'):facts.append('实际要求的输出字段：'+_show(d.get('requested_field') or d.get('requested_fields')))
+        problem='金额合计不能代替记录数量。必须按同一实际对象、月份、身份及原文状态条件统计真正入选记录。'
+        example='例如两条合格记录分别是60元、40元，合格金额100元、合格记录2条；不能按100元反推多少条。'
+        steps=['核对真实过滤及匹配合同，复用已经独立审核的同一记录集合执行计数。','总额审批前生成要求的实际字段；没有来源证据时返回真实责任节点，不在报表中补造值。']
+    elif code=='relationship_scope':
+        category='program';title='关联完整性检查的期间与制度规定未对齐。';cause=text
+        if d.get('actual_quotes'):facts.append('实际关联范围规则：'+_show(d['actual_quotes'],500))
+        if d.get('conflicting_quotes'):facts.append('另有全期/历史要求：'+_show(d['conflicting_quotes'],500))
+        problem='只允许把原文明确要求的本期身份关系校验限定到本期；历史明细仍应保留，本期真实缺失身份绝不能忽略。'
+        example='例如本月员工表只包含11月名册，10月历史记录未匹配不能自动当本月缺失；11月记录未匹配则必须核对。'
+        steps=['核对关联双方真实月份及身份键、原文校验范围。','程序纠正关系范围，不擅自删历史、不放过本期失配。']
+    elif code=='rule_assignment_protocol':
+        category='program';title='模型返回的规则责任字段和实际执行协议不一致。';cause=text
+        if d.get('received'):facts.append('实际返回：'+_show(d['received']))
+        problem='这是模型与程序之间的责任协议问题，并非财务口径缺失；须按实际原文的作用对象和动作重新定位。'
+        example='例如“参数”是执行动作，不是核算对象。把它放错字段会导致程序找不到负责节点。'
+        steps=['规范化已知等价字段，未知或矛盾声明重新独立审核。','仅重编受影响节点和依赖，不询问用户内部协议。']
+    elif code in ('endpoint_policy_conflict','endpoint_policy_binding'):
+        category='data' if d.get('actual_material_conflict') else 'program';title='真实制度的档位边界或当前执行的端点归属不一致。';cause=text
+        if d.get('actual_quotes'):facts.append('实际冲突原文：'+_show(d['actual_quotes'],400))
+        if d.get('actual_table'):facts.append('实际制度表：'+_show(d['actual_table']))
+        problem='原表明确的上下界优先；原件没写且会改变金额时才需要用户确认。不能因为本批恰好没有边界值就认为正确。'
+        example='例如档位为100以下、100以上，整好100元的归属需要真实比较符号或明确口径。'
+        steps=['逐档读取真实上下界和比较符号，核验实际适用的共享端点。','有真实冲突时列出两段原文让用户决定；技术绑定问题自行更正。']
+    elif code=='structured_source_proof_changed':
+        category='program';title='已保存的取数证明与当前材料不再一致。';cause=text
+        problem='来源内容或绑定方式变化后，原有匹配回执不能直接继承。'
+        example='例如换了客户编号列后，即使最终合计一样，也需要重新逐项匹配。'
+        steps=['重读实际有效原件和真实键，重新生成来源证据。','独立复核当前版本后才继续金额计算。']
+    elif code=='paired_formula':
+        category='program';title='同一金额的完整条件和两条原文公式未一起落实。';cause=text
+        problem='应使用同一个实际条件源分别执行原文真/假分支；不能只计算其中一个分支，也不能假造另一个条件。'
+        example='例如有欠款冻结全额，无欠款只扣风险金额；应核验同一条件和两种分支，而不是凭金额相似改公式。'
+        steps=['核对两条真实条件、条件对应来源和原文算式。','对两类真实对象复算并验证实际资金去向。']
+    elif code=='source_key_comparison':
         category='program';title='当前项目键没有完成全部真实参考表的匹配核验。';cause=text
         if d.get('actual_rule'):facts.append('本批原文：'+_show(d['actual_rule'],500))
         if d.get('subject'):facts.append('发生在：'+str(d['subject']))
@@ -557,6 +636,11 @@ def semantic_failure_identity(diagnostic):
         keys['observations']={k:d[k] for k in ('source_row_count','matched_before_filter','selected_row_count','usable_value_count','null_value_count','values') if k in d}
     elif code=='review_disagreement':
         keys['counterexample']=d.get('counterexample')
+    elif code in ('primary_grain_evidence','rule_assignment_protocol','group_aggregation_grain','relationship_scope','direct_primary_population','direct_primary_funding','endpoint_policy_conflict','endpoint_policy_binding'):
+        # Distinguish different concrete span, grain or funding failures;
+        # the repeated-message breaker must not conflate all errors in a
+        # newly introduced semantic contract.
+        keys['observations']={k:d[k] for k in ('unit','span','quote','actual_spans','received','received_phase','required_group_fields','actual_primary_keys','actual_query','actual_quotes','conflicting_quotes','source_rows','population_rows','calculated_people','required_subject','funding_role','actual_funding','actual_axis','actual_table','actual_includes','required_includes') if k in d}
     elif code in ('numeric_null','numeric_type','raw_required_null','raw_type','zero_denominator','tier_below_first','negative_base_policy','funding_balance'):
         keys['observations']={k:d[k] for k in ('actual_value','actual_type','numerator','denominator','first_boundary','negative_policy','below_policy','total','payable','difference') if k in d}
         if not keys['observations']:keys['actual_error']=diagnostic.get('identified','')

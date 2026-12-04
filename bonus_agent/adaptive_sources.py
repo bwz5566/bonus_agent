@@ -9,13 +9,12 @@ from __future__ import annotations
 from collections import defaultdict
 from decimal import Decimal as D
 import re
-import unicodedata
 
 from openpyxl.utils import column_index_from_string,get_column_letter
 
 from bonus_agent.commission_sources import Catalog,ChainError,string,month
 from bonus_core.data.table import to_date,to_bool
-from bonus_core.dsl.models import to_decimal
+from bonus_core.data.numeric import UNITS,normalize_number
 from bonus_core.engine.adaptive import ProgramError,Record,Dataset,Inputs,Schedule,contract,names
 from bonus_core.engine.intervals import parse_interval,ordered_intervals,Interval
 from bonus_agent.adaptive_rules import normalized,explicit_rounding_precisions
@@ -23,8 +22,6 @@ from bonus_agent.source_months import month_heading
 
 
 FIELD_KINDS={'text','id','number','money','ratio','month','date','bool'}
-UNITS={'raw','percent','permille','wan','yi'}
-UNIT_SCALE={'raw':D(1),'percent':D('.01'),'permille':D('.001'),'wan':D(10000),'yi':D(100000000)}
 
 
 def convert_value(value,spec,*,location='',unit=None):
@@ -41,17 +38,7 @@ def convert_value(value,spec,*,location='',unit=None):
         if kind=='month':return month(value,location)
         if kind=='date':return to_date(value)
         if kind=='bool':return to_bool(value)
-        if kind not in ('number','money','ratio') or unit not in UNITS:raise ValueError(f'未知字段类型或单位 {kind}/{unit}')
-        if isinstance(value,str):
-            raw=unicodedata.normalize('NFKC',value).strip()
-            suffix=next((s for s in ('万元','亿元','%','‰','万','亿','元') if raw.endswith(s)),None)
-            if suffix is not None:
-                if kind=='ratio' and suffix not in ('%','‰') or kind=='money' and suffix in ('%','‰'):raise ValueError('数值后缀与指标单位不符')
-                explicit={'万元':'wan','万':'wan','亿元':'yi','亿':'yi','%':'percent','‰':'permille','元':'raw'}[suffix]
-                return to_decimal(raw[:-len(suffix)])*UNIT_SCALE[explicit]
-        if kind=='money' and unit in ('percent','permille') or kind=='ratio' and unit in ('wan','yi'):
-            raise ValueError('声明单位与指标类型不符')
-        return to_decimal(value)*UNIT_SCALE[unit]
+        return normalize_number(value,kind=kind,unit=unit).value
     except (ValueError,TypeError,ChainError,ArithmeticError) as exc:
         raise ProgramError(f'{location} 原值 {value!r} 不能按 {kind}/{unit} 转换：{exc}',owner='scope_mapping',kind='data',location=location) from exc
 
@@ -102,6 +89,9 @@ def validate_row_scope_authority(datasets,obligations,*,owner='scope_mapping'):
     Independent source review still checks the real relation and its scope.
     """
     for name,ds in datasets.items():
+        for rel in ds.get('relationships',[]):
+            if (scope:=rel.get('scope')) is not None:
+                _validate_relationship_scope_authority(name,ds,rel,scope,obligations,owner=owner)
         for source in ds.get('sources',[]):
             scope=source.get('row_scope')
             if scope is None:continue
@@ -128,6 +118,49 @@ def requires_history(quote):
     text=normalized(quote)
     return bool(re.search(r'历史(?:数据|明细|期间|月|出货|销售|金额|记录|业务)|跨月|前[一二三四五六七八九十\d]+个?月|上月|上期|往期|滚动|(?:年初|1月|一月|本年|当年).{0,20}(?:累计|至|到)|累计.{0,18}(?:至|到|月|年)|平均(?:出货|销售|收入|交易)',text) and
         not re.search(r'(?:不得|不使用|不读取|不纳入|排除|不保留|不含).{0,8}历史',text))
+
+
+def _period_integrity_rule(quote):
+    q=normalized(quote)
+    return bool(re.search(r'本期|当期|本月|当月|核算期|当前期间|所选期间|currentperiod|currentmonth',q,re.I)
+        and re.search(r'匹配|关联|对应|外键|身份|match|link|referential',q,re.I)
+        and re.search(r'未|无|没有|找不到|必须|应当|不得|须|异常|问题|核验|校验|must|required|unmatched|missing',q,re.I)
+        and not requires_history(q))
+
+
+def _validate_relationship_scope_authority(name,ds,rel,scope,obligations,*,owner):
+    contract(scope,required=('field','window','rules'),label='关联校验期间',owner=owner)
+    field=scope['field'];rules=scope['rules']
+    if field not in ds['fields'] or ds['fields'][field].get('kind') not in ('month','date') or scope['window']!='period' or not names(rules,'关联校验期间依据',owner) or not set(rules)<=set(rel['rules']):
+        raise ProgramError('关联的当前期间限制必须是该关联真实日期字段、period及同一关联实际原文，不能为跳过缺失键任意缩小范围',owner=owner,kind='coverage',dataset=name)
+    actual=[obligations.get(r,{}).get('quote','') for r in rules]
+    opposite=[obligations[r]['quote'] for r in rel['rules'] if r in obligations and (requires_history(obligations[r]['quote']) or
+        re.search(r'(?:所有|全部|每条|每笔|每行).{0,50}(?:必须|均须|都须|不得缺|须).{0,20}(?:匹配|对应|关联)',normalized(obligations[r]['quote'])) and not _period_integrity_rule(obligations[r]['quote']))]
+    if not actual or not all(_period_integrity_rule(q) for q in actual) or opposite:
+        raise ProgramError('原文没有明确把这条关联校验限定于本期，或另有全期/历史完整性要求；不能忽略实际失配记录',owner=owner,kind='coverage',dataset=name,rules=rules,details={'failure_code':'relationship_scope','actual_quotes':actual,'conflicting_quotes':opposite})
+
+
+def normalize_relationship_scopes(datasets,obligations,*,owner='reference_mapping'):
+    """Limit only a real period-specific FK check, never the historical rows.
+
+    Normalize an independently reviewed explicit period-specific integrity
+    obligation when the actual relationship already contains a unique date
+    key.  All source records remain available for other calculation windows.
+    """
+    changes=[]
+    for name,ds in datasets.items():
+        for rel in ds.get('relationships',[]):
+            if rel.get('scope') is not None:
+                _validate_relationship_scope_authority(name,ds,rel,rel['scope'],obligations,owner=owner);continue
+            if rel.get('cardinality') not in ('exactly_one','at_least_one'):continue
+            dates=[f for f in rel.get('fields',[]) if ds.get('fields',{}).get(f,{}).get('kind') in ('month','date')]
+            ids=[r for r in rel.get('rules',[]) if r in obligations and _period_integrity_rule(obligations[r]['quote'])]
+            if len(dates)!=1 or not ids:continue
+            scope={'field':dates[0],'window':'period','rules':ids}
+            try:_validate_relationship_scope_authority(name,ds,rel,scope,obligations,owner=owner)
+            except ProgramError:continue
+            rel['scope']=scope;changes.append({'dataset':name,'target':rel['target'],'scope':scope,'actual_quotes':[obligations[r]['quote'] for r in ids]})
+    return changes
 
 
 def repair_authorized_source_window(catalog,candidate,error,obligations,*,period):
@@ -624,7 +657,7 @@ def read_schedules(catalog,specs,*,owner='project_policy'):
     if not isinstance(specs,dict):raise ProgramError('阶梯表合同必须是对象',owner=owner)
     for name,s in specs.items():
         try:
-            contract(s,required=('bound_unit','rate_unit','method','negative','below','includes','rules'),optional=('bands','layout','interpretation'),label=f'阶梯 {name}',owner=owner)
+            contract(s,required=('bound_unit','rate_unit','method','negative','below','includes','rules'),optional=('bands','layout','interpretation','endpoint_policy'),label=f'阶梯 {name}',owner=owner)
             if s['bound_unit'] not in UNITS or s['rate_unit'] not in UNITS or s['method'] not in ('whole','progressive') or s['negative'] not in ('signed','zero','error') or s['below'] not in ('first','zero','error'):
                 raise ProgramError(f'{name} 阶梯计算、单位、负值或最低档口径未明确',owner=owner)
             raw_bands=s.get('bands');declared_bound=None;declared_rate=None;bound_heading=None;rate_heading=None
@@ -680,6 +713,12 @@ def read_schedules(catalog,specs,*,owner='project_policy'):
                 else:raise ValueError(f'未知档位表含义 {mode}')
                 bands.append(rate);refs.append({'label':string(label),'band_source':loc1,'rate_source':loc2,'raw_rate':string(raw),'rate':rate})
             includes=s['includes']
+            if policy:=s.get('endpoint_policy'):
+                from bonus_core.engine.intervals import resolve_inclusions
+                contract(policy,required=('default_shared','rule_ids'),label=f'{name} 端点证明',owner=owner)
+                ids=names(policy['rule_ids'],f'{name} 端点规则',owner)
+                if type(policy['default_shared']) is not bool or not set(ids)<=set(s['rules']) or includes!=resolve_inclusions(intervals,includes,default_shared=policy['default_shared']):
+                    raise ProgramError('实际阶梯端点未执行已绑定口径或缺少当前原文ID',owner=owner,kind='coverage',metric=name,rules=ids)
             if s.get('interpretation')=='thresholds':
                 order=sorted(range(len(intervals)),key=lambda i:intervals[i].lower)
                 bounds=[intervals[i].lower for i in order]
@@ -700,11 +739,11 @@ def read_schedules(catalog,specs,*,owner='project_policy'):
     return result,proof
 
 
-def check_relationships(datasets,specs,*,allow_unbound=False,owner='reference_mapping'):
+def check_relationships(datasets,specs,*,period=None,allow_unbound=False,owner='reference_mapping'):
     result={}
     for name,ds in specs.items():
         for i,rel in enumerate(ds.get('relationships',[])):
-            contract(rel,required=('fields','target','target_fields','cardinality','rules'),label=f'{name} 关联关系',owner=owner)
+            contract(rel,required=('fields','target','target_fields','cardinality','rules'),optional=('scope',),label=f'{name} 关联关系',owner=owner)
             target=rel['target'];keys=names(rel['fields'],f'{name} 外键',owner);target_keys=names(rel['target_fields'],f'{name} 目标键',owner)
             if len(keys)!=len(target_keys) or not set(keys)<=set(datasets[name].fields) or rel['cardinality'] not in ('exactly_one','at_least_one','optional_unique','optional_many'):
                 raise ProgramError(f'{name} 关联关系键/匹配数量无效',owner=owner)
@@ -714,13 +753,24 @@ def check_relationships(datasets,specs,*,allow_unbound=False,owner='reference_ma
             if not set(target_keys)<=set(datasets[target].fields):raise ProgramError(f'{target} 缺少实际关联目标字段',owner=owner,dataset=target,kind='binding')
             index=defaultdict(list)
             for row in datasets[target].rows:index[tuple(row.values[k] for k in target_keys)].append(row.source)
-            matched=0;optional_missing=0
+            matched=0;optional_missing=0;outside=0;window=None;scope=rel.get('scope')
+            if scope is not None:
+                from bonus_core.data.period import Period
+                contract(scope,required=('field','window','rules'),label='关联校验期间',owner=owner)
+                window=Period.parse(period)
+                if window is None or scope['window']!='period' or datasets[name].fields.get(scope['field'],{}).get('kind') not in ('month','date'):
+                    raise ProgramError('关联校验期间需要实际核算期间与真实日期字段',owner=owner,kind='binding',dataset=name)
             for row in datasets[name].rows:
+                if window is not None:
+                    inside=window.contains(row.values[scope['field']])
+                    if inside is None:raise ProgramError(f'{row.source} 无法确定此行是否属于关联校验期间',owner=owner,kind='data',dataset=name,location=row.source,rules=scope['rules'])
+                    if not inside:outside+=1;continue
                 key=tuple(row.values[k] for k in keys);hits=index.get(key,[]) if not any(v is None or v=='' for v in key) else []
                 n=len(hits);mode=rel['cardinality'];ok=n==1 if mode=='exactly_one' else n>=1 if mode=='at_least_one' else n<=1 if mode=='optional_unique' else True
                 if not ok:raise ProgramError(f'{row.source} 关联 {target} 的键 {key} 实际匹配 {n} 行，不符合 {mode}',owner=owner,dataset=name,location=row.source,kind='data',rules=rel['rules'],details={'target':target,'key':list(key),'actual_matches':hits})
                 matched+=bool(n);optional_missing+=not n
             result[f'{name}:{i}']={'target':target,'matched':matched,'optional_missing':optional_missing,'cardinality':rel['cardinality'],'rules':rel['rules']}
+            if scope:result[f'{name}:{i}']['scope']={**scope,'actual_period':window.label,'outside_scope':outside}
     return result
 
 
@@ -735,7 +785,7 @@ def compile_inputs(catalog, datasets, parameters, schedules, *, period, owner='s
             d,q=read_schedules(catalog,{name:s},owner=owners.get('schedules',{}).get(name,'project_policy'));tables.update(d);t.update(q)
     else:
         data,diag=read_datasets(catalog,datasets,period=period,owner=owner);values,p=read_parameters(catalog,parameters,owner=owner);tables,t=read_schedules(catalog,schedules,owner=owner)
-    rels=check_relationships(data,datasets,allow_unbound=allow_unbound,owner='roster' if owner=='roster' else 'reference_mapping')
+    rels=check_relationships(data,datasets,period=period,allow_unbound=allow_unbound,owner='roster' if owner=='roster' else 'reference_mapping')
     for name,rep in rels.items():diag[name.split(':',1)[0]].setdefault('relationships',[]).append(rep)
     if set(values)&set(tables):raise ProgramError('参数与阶梯表ID重复')
     return Inputs(data,values,tables,{**p,**t},diag)

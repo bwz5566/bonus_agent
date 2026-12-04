@@ -7,6 +7,7 @@ from pathlib import Path
 
 from bonus_agent.scenarios import InputTable, Registry, Scenario, ScenarioError
 from bonus_agent.scenarios.inputs import check_inputs, template_text
+from bonus_agent.scenarios.identity import is_adaptive_execution,LEGACY_SCHEME
 
 
 def guide_file(reg: Registry, sc: Scenario) -> Path | None:
@@ -77,6 +78,7 @@ class AgentScenario:
     memory_store: Path | None = None
     memory_requested: bool | None = None
     period_confirmation: str = ''
+    award_scheme: str = ''
 
 
 def expand(paths: list[str | Path]) -> list[Path]:
@@ -110,17 +112,41 @@ def _matching_confirmations(sc, materials, guide, period):
 
 
 def prepare(reg: Registry, scenario_id: str, materials: list[str | Path], *, use_memory: bool = True,
-            period: str | None = None) -> AgentScenario:
+            period: str | None = None, execution_override=None, native_preparation=False, include_input_contract=False) -> AgentScenario:
     sc = reg.get(scenario_id)
     guide = guide_file(reg, sc)
     output = _stage_document(reg, sc, f"场景输出要求（{sc.name}）.md", sc.outputs.strip())
     confirmations = _matching_confirmations(sc, materials, guide, period)
     supplements = ([output] if output else []) + confirmations
+    execution=execution_override or sc.execution
+    if native_preparation and is_adaptive_execution(execution) and include_input_contract and sc.inputs:
+        # The current input authority is an actual scene document, not an
+        # eager legacy table-detection/cache check and never a polluting
+        # hidden history prompt. It must be bound against physical sources.
+        source=_stage_document(reg,sc,f'场景输入要求（{sc.name}）.md',template_text(sc))
+        if source:supplements.append(source)
     cases = [{"id": c.id, "files": [str(sc.file(f)) for f in c.data], "expected": str(sc.file(c.expected)), "period": c.period}
              for c in sc.acceptance]
-    brief = agent_brief(reg, sc, expand(materials), use_memory=use_memory,
-                        confirmations=confirmations, output_source=output)
+    brief = (f'【场景】{sc.name}；按当前实际规则、材料及本批答复核算。' if native_preparation and is_adaptive_execution(execution)
+             else agent_brief(reg, sc, expand(materials), use_memory=use_memory,confirmations=confirmations, output_source=output))
     return AgentScenario(sc.id, brief, ([guide] if guide else []) + supplements,
-                         sc.outputs.strip(), cases, sc.inputs, supplements, sc.execution,
-                         reg.data_dir(sc.id) / 'commission_rules' / 'versions.json' if sc.execution in ('sales_commission_v1','sales_commission_v2') else None,
-                         bool(use_memory and sc.memory),reg.data_dir(sc.id)/'adaptive_memory.json',bool(use_memory))
+                         sc.outputs.strip(), cases, sc.inputs, supplements, execution,
+                         reg.data_dir(sc.id) / 'commission_rules' / 'versions.json' if is_adaptive_execution(execution) else None,
+                         bool(use_memory and sc.memory),reg.data_dir(sc.id)/'adaptive_memory.json',bool(use_memory),
+                         award_scheme=LEGACY_SCHEME if sc.id=='sales_commission' else sc.name)
+
+
+def prepare_author_case(reg: Registry, scenario_id, materials, out, *,use_memory=True,period=None,resume=True):
+    """One formal new-author route for Web/CLI, retain actual old contracts."""
+    from bonus_agent import case as cs
+    old=cs.load_case(Path(out),lightweight=True) if out and resume else None
+    workspace=(old or {}).get('workspace') or {}
+    legacy=bool(workspace and not workspace.get('workflow',{}).get('fixed_commission'))
+    if not scenario_id:
+        if legacy:return None
+        return AgentScenario('','按本批真实奖金制度和材料核算；不开启跨案场景记忆。',execution='adaptive',award_scheme='奖金核算')
+    last=((old or {}).get('rounds') or [{}])[-1]
+    include_template=not workspace or any(str(name).startswith('场景输入要求（') for name in last.get('files',{}))
+    return prepare(reg,scenario_id,materials,use_memory=use_memory,period=period,
+        execution_override='generic' if legacy else 'adaptive',native_preparation=not legacy,
+        include_input_contract=include_template)

@@ -13,6 +13,7 @@ import re
 import unicodedata
 
 from bonus_core.engine.adaptive import ProgramError
+from bonus_core.data.numeric import scale_decimal,UNIT_SUFFIX
 
 
 def _norm(value):
@@ -62,8 +63,8 @@ def role_unit_policy_spans(raw):
             text=_norm(parts[i].group()).strip('。；;')
             if 'example' not in policy and (m:=_EXAMPLE.fullmatch(text)):
                 bare,percent,ratio=(Decimal(m[x]) for x in ('bare','explicit','ratio'))
-                adopted=bare/100 if policy['unit']=='percent' else bare/1000 if policy['unit']=='permille' else bare
-                explicit=percent/(100 if m['mark']=='%' else 1000)
+                adopted=scale_decimal(bare,policy['unit'],quotient_representation=True)
+                explicit=scale_decimal(percent,UNIT_SUFFIX[m['mark']],quotient_representation=True)
                 policy['example']={'bare':m['bare'],('explicit_percent' if m['mark']=='%' else 'explicit_permille'):m['explicit']+m['mark'],
                     'declared_ratio':m['ratio'],'converted_bare':str(adopted),'converted_explicit':str(explicit),
                     'consistent':adopted==explicit==ratio}
@@ -257,7 +258,7 @@ def verify_role_unit_consumers(catalog,rules,roster,matrix=None):
             if not part or is_nonrole_value_suffix(part['branch']):continue
             unit,authority=resolve_role_unit(t,r,c,part,policies)
             if unit is None:continue
-            expected=part['value']/100 if unit=='percent' else part['value']/1000 if unit=='permille' else part['value']
+            expected=scale_decimal(part['value'],unit,quotient_representation=True)
             raw_value,where=read_literal(catalog,src)
             actual=convert_value(raw_value,{'kind':p.get('kind'),'unit':p.get('unit'),'nullable':False},location=where)
             if p.get('kind')!='ratio' or actual!=expected:
