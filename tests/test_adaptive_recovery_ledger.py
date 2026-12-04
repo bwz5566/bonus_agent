@@ -45,6 +45,64 @@ def test_local_repair_attempts_survive_roundtrip_and_only_same_inputs_block():
     assert state['repair_tickets'][t['id']]['status']=='SUPERSEDED'
 
 
+def test_rejected_local_contract_is_visible_to_root_and_not_accepted():
+    from bonus_agent.adaptive_recovery import remember_rejected_candidate,root_diagnostic_packet,validate_root_selection
+    from bonus_agent.commission_chain import source_binding_epoch
+    task='reference_mapping';candidate={'datasets':{'aux':{'fields':{'actual':{'kind':'text'}}}},'checks':[]}
+    state={'profile':'code-v1','period':'2027-01','files':{'new.xlsx':'hash'},'task_inputs':{task:'inputs'},'task_owners':{task:task},'specs':{}}
+    d=ProgramError('有效规则尚未进入任何执行组件：U:1',owner=task,kind='coverage',rules=['U:1'],details={'missing':['U:1'],'task':task,'local_attempts_exhausted':True}).diagnostic()
+    remember_rejected_candidate(state,task,candidate,d,inputs='inputs',epoch=source_binding_epoch(state),round_number=2,review={'status':'REVISE','patches':[{'op':'remove','path':['datasets','aux','unused']}]})
+    state=json.loads(json.dumps(state,ensure_ascii=False))
+    p=root_diagnostic_packet(state,d)
+    assert p['actual_producers'][task]['status']=='REJECTED'
+    assert p['actual_producers'][task]['contract']==candidate and task not in state['specs']
+    assert p['actual_producers'][task]['review']['patches']
+    selection={'status':'ROOT','task':task,'path':['checks'],'actual':[],'reason':'实际校验未登记'}
+    assert validate_root_selection(p,selection)['tasks']==[task]
+    assert validate_root_selection(p,{**selection,'actual':['fabricated']}) is None
+    changed=deepcopy(state);changed['files']['new.xlsx']='new bytes'
+    assert root_diagnostic_packet(changed,d) is None
+    changed=deepcopy(state);changed['task_inputs'][task]='different inputs'
+    assert root_diagnostic_packet(changed,d) is None
+
+
+def test_distinct_real_local_failures_have_bounded_independent_repair_space():
+    from bonus_agent.adaptive_recovery import LocalFailureProgress
+    p=LocalFailureProgress()
+    def issue(code):
+        return ProgramError(code,owner='reference_mapping',kind='binding',details={'failure_code':code}).diagnostic()
+    # Three different executable configurations exposed three different real
+    # defects. The next local attempt must be available, not cut off by a
+    # flat three-attempt counter. Cosmetic changes and the same defect do
+    # not earn extensions, and there is still a finite global envelope.
+    assert p.observe(issue('duplicate_column'),{'column':'A'})
+    assert p.observe(issue('required_formula'),{'column':'B'})
+    assert p.observe(issue('missing_coverage'),{'column':'C'})
+    assert p.can_attempt(3)
+    assert p.observe(issue('missing_coverage'),{'column':'D'})
+    assert not p.observe(issue('missing_coverage'),{'column':'D','reason':'new wording'})
+    q=LocalFailureProgress()
+    for i in range(8):
+        if not q.can_attempt(i):break
+        q.observe(issue('different_'+str(i)),{'column':str(i)})
+    assert not q.can_attempt(8)
+
+
+def test_upgrade_recovers_actual_reviewer_patch_only_as_new_candidate():
+    from bonus_agent.commission_chain import revalidate_archived_binding_draft
+    base={'checks':['invalid'],'datasets':{'a':{}}};review={'status':'REVISE','patches':[{'op':'set','path':['checks'],'value':[]}]}
+    events=[{'node':'reference_mapping/解析','model':'flash','status':'PASS','source_binding_epoch':'same','result':base,'round':1},
+            {'node':'reference_mapping/独立复核','model':'pro','status':'PASS','source_binding_epoch':'same','result':review,'review_base':base,'review_base_digest':fingerprint(base),'round':1}]
+    def validator(v):
+        if v['checks']:raise ProgramError('actual invalid',owner='reference_mapping')
+    assert revalidate_archived_binding_draft(events,'reference_mapping',validator,epoch='same')==(None,None)
+    candidate,proof=revalidate_archived_binding_draft(events,'reference_mapping',validator,epoch='same',include_review_patches=True)
+    assert candidate['checks']==[] and proof['original_status']=='REVISE' and proof['new_independent_review_required']
+    assert revalidate_archived_binding_draft(events,'reference_mapping',validator,epoch='other',include_review_patches=True)==(None,None)
+    tampered=deepcopy(events);tampered[-1]['review_base']['checks'].append('not original')
+    assert revalidate_archived_binding_draft(tampered,'reference_mapping',validator,epoch='same',include_review_patches=True)==(None,None)
+
+
 def test_runtime_funding_failure_goes_to_metric_producer_and_can_finish(tmp_path):
     from bonus_agent.agent import run_agent
     from bonus_agent.llm import FakeLLM

@@ -189,6 +189,91 @@ def runtime_progress(state,diagnostic,tasks):
     return fingerprint({'dependencies':dependencies,'rejected_candidate':observed}),dependencies
 
 
+class LocalFailureProgress:
+    """Finite local work: new real defects earn room, not new wording.
+
+    The durable handoff/runtime ledger still limits repeated sessions of
+    the same counterexample. This envelope distinguishes a sequence of
+    different concrete compiler failures within a single invocation.
+    """
+    hard_limit=8
+    def __init__(self,*,extend_on_executable_progress=True):
+        self.allowance=3;self.failures={};self.last=None;self.observations=0
+        self.extend_on_executable_progress=extend_on_executable_progress
+
+    def can_attempt(self,index):return index<min(self.allowance,self.hard_limit)
+
+    def observe(self,diagnostic,candidate):
+        issue=fingerprint(semantic_failure_identity(diagnostic))
+        progress=candidate_progress(candidate);key=(issue,progress)
+        self.observations+=1
+        previous=self.failures.get(issue,[])
+        repeated=progress in previous
+        if self.extend_on_executable_progress and not previous and self.last is not None and self.last[1]!=progress:
+            self.allowance=min(self.hard_limit,self.allowance+1)
+        self.failures.setdefault(issue,[]).append(progress);self.last=key
+        return (not repeated and len(self.failures[issue])<3
+                and self.observations<self.hard_limit)
+
+
+def remember_rejected_candidate(state,task,candidate,diagnostic,*,inputs,epoch,round_number,review=None,raw_digest=None):
+    """Retain the actual locally rejected bytes, never a passing contract.
+
+    Store only the latest candidate per task, with its real source/answer
+    epoch, execution profile and task input. Events retain earlier attempts.
+    The root reviewer may inspect this record, but zero approvals/results
+    are derived from it; any correction goes through normal compilation.
+    """
+    if not isinstance(candidate,dict):return None
+    actual=plain(candidate);record={'task':task,'owner':diagnostic.get('owner'),'candidate':actual,
+        'digest':fingerprint(actual),'inputs':inputs,'epoch':epoch,'profile':state.get('profile'),
+        'round':round_number,'diagnostic':plain(diagnostic),'failure':fingerprint(semantic_failure_identity(diagnostic)),
+        'raw_candidate_digest':raw_digest}
+    if isinstance(review,dict):record['review']=plain({k:v for k,v in review.items() if k in ('status','reason','patches')})
+    stored=state.setdefault('adaptive_rejected_candidates',{})
+    stored.pop(task,None);stored[task]=record
+    # Keep the active fault set bounded; the original request/review/failure
+    # events are the durable underlying audit, not a growing prompt cache.
+    while len(stored)>16:stored.pop(next(iter(stored)))
+    return record
+
+
+def current_rejected_candidate(state,task,diagnostic=None):
+    from bonus_agent.commission_chain import source_binding_epoch
+    row=state.get('adaptive_rejected_candidates',{}).get(task,{})
+    if (not isinstance(row.get('candidate'),dict) or row.get('profile')!=state.get('profile')
+            or row.get('epoch')!=source_binding_epoch(state) or row.get('inputs')!=state.get('task_inputs',{}).get(task)
+            or row.get('digest')!=fingerprint(row['candidate'])):return None
+    if diagnostic is not None and row.get('failure')!=fingerprint(semantic_failure_identity(diagnostic)):return None
+    return deepcopy(row)
+
+
+def _bounded_failed_contract(record,remaining):
+    actual=record['candidate'];encoded=json.dumps(actual,ensure_ascii=False,default=str)
+    if len(encoded)<=min(remaining,16000):return actual,[]
+    selected={};omitted=[];budget=min(remaining,16000)
+    # Whole actual subobjects, never sliced JSON or a synthetic replacement
+    # for a missing field. Explicitly include empty checks and other lists.
+    diag=record.get('diagnostic',{});details=diag.get('details') or {};ids=diagnostic_rule_ids({},diag)
+    targets={diag.get('dataset'),diag.get('metric')};priority=('checks','population') if diag.get('kind')=='coverage' else ('population','checks')
+    keys=sorted(actual,key=lambda k:(priority.index(k) if k in priority else len(priority),list(actual).index(k)))
+    for key in keys:
+        value=actual[key]
+        if key in ('datasets','metrics','parameters','schedules') and isinstance(value,dict):
+            selected[key]={}
+            names=sorted(value,key=lambda n:(0 if n in targets else 1 if any(r in json.dumps(value[n],ensure_ascii=False,default=str) for r in ids) else 2,list(value).index(n)))
+            for name in names:
+                component=value[name]
+                cost=len(json.dumps(component,ensure_ascii=False,default=str))+len(str(name))+16
+                if cost<=budget:selected[key][name]=component;budget-=cost
+                else:omitted.append([key,name])
+        else:
+            cost=len(json.dumps(value,ensure_ascii=False,default=str))+len(str(key))+16
+            if cost<=budget:selected[key]=value;budget-=cost
+            else:omitted.append([key])
+    return selected,omitted
+
+
 def root_diagnostic_packet(state,diagnostic,*,limit=8):
     """Bounded technical escalation across actual dependencies only.
 
@@ -201,7 +286,20 @@ def root_diagnostic_packet(state,diagnostic,*,limit=8):
     targets=select_runtime_repair_tasks(state,diagnostic);deps=repair_dependency_snapshot(state,diagnostic,targets)
     specs,owners,_=_component_index(state);candidate={};remaining=24000
     source_tasks=_source_tasks(state,diagnostic);rule_ids=diagnostic_rule_ids(state,diagnostic)
+    # The failed consumer itself may never have made it into specs. Passing
+    # only accepted upstream producers makes same-node root repair impossible.
+    observed=details.get('observed_task') or details.get('task') or owner
+    if observed in targets and (failed:=current_rejected_candidate(state,observed,diagnostic)):
+        selected,omitted=_bounded_failed_contract(failed,remaining)
+        if selected:
+            review=failed.get('review',{})
+            if len(json.dumps(review,ensure_ascii=False,default=str))>4000:
+                review={'status':review.get('status'),'digest':fingerprint(review),'omitted':'完整审核补丁已保存于案卷；此诊断包仅提供实际修订后的合同'}
+            candidate[observed]={'owner':failed['owner'],'contract':selected,'digest':failed['digest'],
+                'status':'REJECTED','omitted_paths':omitted,'review':review,'actual_round':failed['round']}
+            remaining-=len(json.dumps(candidate[observed],ensure_ascii=False,default=str))
     for task in deps:
+        if len(candidate)>=limit or remaining<=0:break
         if task in targets or task not in specs or owners.get(task,task) not in EXECUTION_OWNERS:continue
         spec=specs[task];selected={}
         if task in source_tasks:
@@ -240,13 +338,15 @@ def root_diagnostic_packet(state,diagnostic,*,limit=8):
     source_rules={rid:state.get('adaptive_rule_sources',{}).get(rid.split(':',1)[0]) for rid in rule_ids if rid.split(':',1)[0] in state.get('adaptive_rule_sources',{})}
     return {'failure':diagnostic,'actual_failed_tasks':targets,'actual_producers':candidate,
             'actual_source_rules':source_rules,'actual_responsibilities':{r:state['adaptive_rule_obligation_index'][r] for r in rule_ids if r in state.get('adaptive_rule_obligation_index',{})},
-            'dependency_snapshot':deps,'action':'仅定位真实依赖中的责任路径，不生成金额、规则或代码；已有合同的变更必须走原编译和独立审核。'}
+            'dependency_snapshot':{**deps,**{t:v['digest'] for t,v in candidate.items() if v.get('status')=='REJECTED'}},
+            'action':'REJECTED为真实失败候选而非通过合同。优先核对本身缺失的实际执行组件及审核补丁；也可定位真实上游依赖。仅定位责任路径，不生成金额、规则或代码；修改须回到原编译和独立审核。'}
 
 
 def validate_root_selection(packet,response):
     if not isinstance(response,dict) or response.get('status')!='ROOT':return None
     task=response.get('task');path=response.get('path');candidate=packet['actual_producers'].get(task)
     if not candidate or not isinstance(path,list) or not path or not isinstance(response.get('reason'),str) or not response['reason'].strip():return None
+    if any(path[:len(p)]==p or p[:len(path)]==path for p in candidate.get('omitted_paths',[])):return None
     value=candidate['contract']
     try:
         for p in path:
@@ -451,6 +551,8 @@ def resolve_local(state,task,inputs,*,receipt,round_number):
         if t.get('kind')=='local_contract' and t.get('task')==task and t.get('inputs')==inputs and t.get('status') in ('OPEN','BLOCKED'):
             t.update(status='VERIFIED',verified_round=round_number,resolution={'type':'local_contract_revalidated','receipt':fingerprint(receipt)})
     state.get('local_repair_handoffs',{}).pop(task,None)
+    if state.get('adaptive_rejected_candidates',{}).get(task,{}).get('inputs')==inputs:
+        state['adaptive_rejected_candidates'].pop(task,None)
 
 
 def repair_coverage_satisfied(ticket,proof):

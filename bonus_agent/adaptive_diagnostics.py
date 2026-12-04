@@ -77,7 +77,46 @@ def describe_adaptive_failure(diagnostic):
     cause='当前步骤产生了不符合验收条件的结果或定义。'
     problem=text or '该步骤尚未取得通过回执。';example=''
     steps=['先核对当前实际原文、字段及计算依赖。','只修改有实际反例的责任合同，再运行全部受影响对象的检查。']
-    if code=='source_binding_evidence':
+    if code=='source_key_comparison':
+        category='program';title='当前项目键没有完成全部真实参考表的匹配核验。';cause=text
+        if d.get('actual_rule'):facts.append('本批原文：'+_show(d['actual_rule'],500))
+        if d.get('subject'):facts.append('发生在：'+str(d['subject']))
+        if d.get('matched'):facts.append('实际各候选列匹配数：'+_show(d['matched']))
+        if d.get('missing_selected_examples'):facts.append('实际未匹配项目例子：'+_show(d['missing_selected_examples'],500))
+        problem='原文记录的历史匹配数量只用于说明如何判断取数列，不是固定核算目标。需要重新计算当前实际键和每张参考表的完整匹配。'
+        example='例如同一份订单有两列客户简称，甲列匹配8个、乙列匹配10个；程序必须用实际原件和当期范围检查，不能硬认历史10个项目。'
+        steps=['已有正确字段时生成实际全量匹配凭证；有缺项时只修真实字段、范围或参考键。','不补造项目、不改变实际财务口径；仅有无法裁决的来源冲突才请财务确认。']
+    elif code=='policy_source_index':
+        category='data' if d.get('actual_material_conflict') else 'program';title='制度来源页或实际档位调用还没有闭合。';cause=text
+        if d.get('actual_rule'):facts.append('原文：'+_show(d['actual_rule'],500))
+        if d.get('declared'):facts.append('要求查找的实际页与类别：'+_show(d['declared']))
+        if d.get('missing_actual_tables'):facts.append('尚未进入实际资金计算的表：'+_show(d['missing_actual_tables']))
+        problem='找到制度页不等于已经正确使用制度。须核对真实页标题、费率坐标、类别及最终金额的调用关系。'
+        example='例如两个地区的费率恰好相同，仍不能把甲地区的制度表误绑定为乙地区。'
+        steps=['先核实原件页标题和参数表，再检查实际分类选择和资金公式。','保留所有现行原文要求的分支；不凭相同结果确认错误来源。']
+    elif code=='recipient_source_authority':
+        category='data' if d.get('actual_material_conflict') else 'program';title='实际人员取数来源与本批已经写明的名单原件不一致。';cause=text
+        if d.get('required_file'):facts.append('规则指定：'+str(d['required_file']))
+        if d.get('actual_sources'):facts.append('模型当前绑定：'+_show(d['actual_sources'],450))
+        problem='历史工作表中的旧金额不能自动代替本期实际姓名和比例。'
+        example='例如某份历史底稿的Q列是旧金额，本期业务名单Q列却是姓名加50%份额；必须读本期制度指定列。'
+        steps=['只核对实际需要的项目键、姓名和原文份额字段，参考阶段不读取无关的旧人员金额。','按已有财务来源决定修正真实映射，再重新独立核验。']
+    elif code=='source_disposition':
+        category='program';title='还有材料的实际用途没有核对清楚。';cause=text
+        if d.get('missing_sheets'):facts.append('尚未登记用途的实际工作表：'+_show(d['missing_sheets']))
+        if d.get('sheet'):facts.append('当前待核对工作表：'+str(d['sheet']))
+        problem='需要确定是真正缺少计算输入，还是同一业务已有当前权威来源、另一张表仅用于追溯。不能为通过而乱读旧报表，也不能把未使用资料直接忽略。'
+        example='例如旧名单和库存表都有“金额”列，但不是同一个业务含义，不能互相代替。只有实际制度已指定本期名单且真实份额字段已经绑定，旧金额才可作为辅助资料。'
+        steps=['程序先核对实际来源指向和同类真实字段；独立复核确认辅助用途。','如果该表还有独立业务义务，回到实际责任节点绑定；两份原件冲突且无法裁决时向用户明确说明。']
+    elif code=='source_history_coverage':
+        category='data' if d.get('actual_material_conflict') else 'program';title='月平均出货需要的历史资料还没有完整核对。';cause=text
+        if d.get('actual_months'):facts.append('当前已核实月份：'+_show(d['actual_months']))
+        if d.get('missing_months'):facts.append('尚未核实月份：'+_show(d['missing_months']))
+        if d.get('observed_alternatives'):facts.append('实际发现的历史来源：'+_show(d['observed_alternatives'],600))
+        problem='不能把只核算一个月误认为只需要这个月的数据，也不能把没有资料当作没有销售。'
+        example='例如某客户1月出货100元、2月200元，2月平均出货为150元，而不是200元。'
+        steps=['先核对真实历史表的月份、分组键和出货金额，并与当期实际交易逐组对账。','若原件确实缺少历史月份，请财务补材料或明确确认这些月份无应计算的记录；不重复猜测。']
+    elif code=='source_binding_evidence':
         category='program';title='材料已经写明取数要求，但当前字段或关联的实际执行依据还没对齐。';cause=text
         if d.get('actual_source_rule'):facts.append('实际原文：'+_show(d['actual_source_rule'],500)+'。')
         demand=d.get('demand') or {}

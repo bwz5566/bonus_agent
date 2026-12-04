@@ -197,6 +197,17 @@ class Sheet:
                 for a,b in sorted(spans)[:6]]
         return result
 
+    @cached_property
+    def unresolved_columns(self):
+        """Physical, non-evaluated formula/error inventory for field planning."""
+        found={}
+        for r,row in enumerate(self.rows,1):
+            for c,value in enumerate(row,1):
+                if not unresolved(value):continue
+                col=get_column_letter(c);item=found.setdefault(col,{'column':col,'formula_cells':0,'excel_error_cells':0,'first_coordinate':f'{col}{r}'})
+                item['formula_cells' if isinstance(value,FormulaCell) else 'excel_error_cells']+=1
+        return list(found.values())
+
     def validate(self, spec, fields, *, allow_empty=False):
         if not isinstance(spec, dict) or spec.get('sheet') != self.id:
             raise ChainError(f'{self.id}：映射必须指向实际工作表 ID')

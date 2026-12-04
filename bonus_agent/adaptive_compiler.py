@@ -1166,7 +1166,9 @@ def _compact(rules):return {k:{'meaning':v['meaning'],'kind':v['kind'],'phase':v
 def _binding_context(catalog,inventory,stage):
     # Provide actual header/coordinate candidates for every data or mixed
     # source. Names and language do not decide whether it is visible.
-    return [dict(s.profile(1,compact=True),material_kind=inventory['sheets'][sid]['kind']) for sid,s in catalog.sheets.items() if inventory['sheets'][sid]['kind'] in ('data','mixed','rule')]
+    return [dict(s.profile(1,compact=True),material_kind=inventory['sheets'][sid]['kind'],
+                 **({'formula_or_error_columns':s.unresolved_columns[:32],'formula_or_error_column_count':len(s.unresolved_columns)} if s.unresolved_columns else {}))
+            for sid,s in catalog.sheets.items() if inventory['sheets'][sid]['kind'] in ('data','mixed','rule')]
 
 
 def _schema_summary(data,*,physical=False):
@@ -1202,6 +1204,11 @@ def compact_review_coverage(records,*,nested=False,source_files=None):
         if phases and phases!=[clause.get('phase')]:evidence['component_phases']=phases
         result[rid]={'clause':source,**evidence} if nested else {**source,**evidence}
         if item.get('applicability'):result[rid]['applicability']=item['applicability']
+        actual=item.get('execution_evidence',{})
+        if actual.get('kind')=='reference_key_comparison':
+            result[rid]['actual_source_evidence']={k:actual[k] for k in ('selected_column','actual_key_counts','different_rows','references')}
+        elif actual.get('kind')=='policy_source_index':
+            result[rid]['actual_source_evidence']={k:actual[k] for k in ('entries','usage_pending','actual_dispatch') if k in actual}
     return result
 
 
@@ -1782,7 +1789,7 @@ def _standalone_year_to_object_average(quote):
                 and all(_history_window_prohibition(x) for x in parts[1:]))
 
 
-def source_period_averages(catalog,scope,obligations,period,program,*,history_period=None):
+def source_period_averages(catalog,scope,obligations,period,program,*,history_period=None,history_binding=None):
     """Compile explicit year-to-object-month averages at the actual grain.
 
     Only an original definition with a real distinct-activity-month
@@ -1791,6 +1798,25 @@ def source_period_averages(catalog,scope,obligations,period,program,*,history_pe
     Partial historical inputs or ambiguous dimensions stay on the normal
     binding/clarification path.
     """
+    if history_binding:
+        from bonus_agent.adaptive_history import history_axes
+        axes=history_axes(catalog,scope,obligations)
+        if not axes or history_binding.get('axes')!=axes:
+            raise ProgramError('实际历史来源合同与当前原文月份、分组或销售金额字段不一致',owner='reference_mapping',kind='binding',details={'failure_code':'source_history_coverage'})
+        month,group,amount=axes['month'],axes['group'],axes['amount']
+        definitions={rid:obligations[rid] for rid in axes['definition_rules']}
+        conditions=[{'op':'eq','args':[{'op':'year','args':[{'field':month}]},{'op':'year','args':[{'key':month}]}]},
+                    {'op':'le','args':[{'field':month},{'key':month}]},
+                    {'op':'ne','args':[{'field':amount},0]}]
+        if history_binding['where'] is not True:conditions.insert(0,history_binding['where'])
+        shared={'dataset':history_binding['dataset'],'match':{group:{'key':group}},'where':{'op':'and','args':conditions},'empty':'zero','nulls':'error'}
+        expr={'op':'div','args':[{'query':{**shared,'aggregate':'sum','value':{'field':amount}}},
+                                {'query':{**shared,'aggregate':'count_distinct','value':{'field':month}}}]}
+        ident=f'source_period_average:{scope["population"]["dataset"]}:{group}:{month}:{amount}'
+        linked={rid for rid,definition in _linked_history_window_constraints(obligations).items() if definition in definitions and obligations[rid]['phase']=='coefficient_policy'}
+        pure={rid for rid,r in definitions.items() if any(re.match(r'^(?:\d+[.、]\s*)?月平均出货',text) for text in _explicit_rule_texts(r['quote'])) and not re.search(r'快照|暂扣|冻结',r['quote'])}
+        pure.update(rid for rid,r in definitions.items() if _standalone_year_to_object_average(r['quote']))
+        return {ident:{'label':f'{group} 本年累计至对象月的实际出货月份平均金额','expr':expr,'type':'number','rules':list(definitions)+sorted(linked),'owner':'coefficient_policy'}},pure|linked
     window=Period.parse(history_period or period);pop=scope['population'];ds=scope['datasets'][pop['dataset']]
     if window is None or (window.start.month,window.start.day)!=(1,1) or window.end.day!=monthrange(window.end.year,window.end.month)[1]:return {},set()
     months=[k for k in pop['keys'] if ds['fields'][k]['kind']=='month']
@@ -4189,7 +4215,7 @@ def _financial_metrics(program):
     return found
 
 
-def _validate_data_use(inventory,datasets,*,complete=False):
+def _validate_data_use(inventory,datasets,*,complete=False,context_sources=()):
     used={s['sheet'] for d in datasets.values() for s in d['sources']}
     for dataset,d in datasets.items():
         for source in d['sources']:
@@ -4199,8 +4225,8 @@ def _validate_data_use(inventory,datasets,*,complete=False):
             if kind not in ('data','mixed') and not (kind=='rule' and d.get('purpose')=='lookup'):
                 raise ProgramError(f'数据集错误使用非数据材料 {sid}；制度表仅可明示为lookup参数关联源',owner='scope_mapping',kind='coverage')
     if complete:
-        missing={sid for sid,v in inventory['sheets'].items() if v['kind'] in ('data','mixed')}-used
-        if missing:raise ProgramError(f'已识别业务数据表尚未绑定：{sorted(missing)}；需核对是否遗漏指标/人员或重新认定材料用途',owner='reference_mapping',kind='coverage')
+        missing={sid for sid,v in inventory['sheets'].items() if v['kind'] in ('data','mixed')}-used-set(context_sources)
+        if missing:raise ProgramError(f'已识别业务数据表尚未绑定：{sorted(missing)}；需核对是否遗漏指标/人员，或提交有原文及实际生产者证明的辅助材料用途供独立复核',owner='reference_mapping',kind='coverage',details={'failure_code':'source_disposition','missing_sheets':sorted(missing),'actual_bound_sheets':sorted(used)})
 
 
 def _validate_global_bindings(catalog,inventory,obligations,datasets,*,owner,complete=False):
@@ -4294,15 +4320,15 @@ def normalize_direct_primary_phases(units,obligations):
 
 
 def source_semantic_recognizers(version=None):
-    from bonus_agent.adaptive_source_semantics import LEGACY_SEMANTIC_VERSIONS
+    from bonus_agent.adaptive_source_semantics import LEGACY_SEMANTIC_VERSIONS,LEGACY_ROLE_UNIT_VERSIONS
     from bonus_agent.adaptive_binding_evidence import source_binding_demand
     from bonus_agent.adaptive_rounding_contract import shared_rounding_spans
     from bonus_agent.adaptive_source_assertions import assertion_spans
     from bonus_agent.adaptive_role_units import role_unit_policy_spans
     return {**({} if version=='actual_source_effects_v3' else {'physical_binding':source_binding_demand}),
             **({} if version in ('actual_source_effects_v3','actual_source_effects_v4') else {'shared_rounding':shared_rounding_spans}),
-             **({} if version in ('actual_source_effects_v3','actual_source_effects_v4','actual_source_effects_v5') else {'source_assertions':lambda raw,unit=None:assertion_spans(raw,unit=unit,include_schema_lookup=version!='actual_source_effects_v6')}),
-            **({} if version in LEGACY_SEMANTIC_VERSIONS else {'role_units':role_unit_policy_spans}),
+             **({} if version in ('actual_source_effects_v3','actual_source_effects_v4','actual_source_effects_v5') else {'source_assertions':lambda raw,unit=None:assertion_spans(raw,unit=unit,include_schema_lookup=version!='actual_source_effects_v6',include_reference_evidence=version not in LEGACY_SEMANTIC_VERSIONS)}),
+             **({} if version in LEGACY_ROLE_UNIT_VERSIONS else {'role_units':role_unit_policy_spans}),
              'group_budget':_group_budget_definition,'reference_ratio':_reference_amount_definition,
             'history_average':_standalone_year_to_object_average,'history_constraint':_history_window_prohibition,
             'literal_category':_literal_category_clause,'elapsed_category':_elapsed_category_clause}
@@ -4315,7 +4341,7 @@ def preflight_rule_candidate(units,proposal):
 
 def canonicalize_reviewed_rule_proposals(catalog,units,proposals,*,semantic_witness=None,semantic_version=None):
     """Derive actual source effects independently of model split/merge forms."""
-    from bonus_agent.adaptive_source_semantics import canonicalize_source_units,apply_source_effects,SOURCE_SEMANTIC_VERSION,LEGACY_SEMANTIC_VERSIONS
+    from bonus_agent.adaptive_source_semantics import canonicalize_source_units,apply_source_effects,SOURCE_SEMANTIC_VERSION,LEGACY_ROLE_UNIT_VERSIONS
     annotate_native_reference_axis_contracts(catalog,units)
     reviewed=deepcopy(proposals)
     # First corroborate actual model evidence, then normalise in a separate
@@ -4326,7 +4352,7 @@ def canonicalize_reviewed_rule_proposals(catalog,units,proposals,*,semantic_witn
     recognizers=source_semantic_recognizers(version)
     canonical,witness=canonicalize_source_units(units,reviewed,recognizers,version=version)
     obligations,decisions=validate_clause_chunk(units,{'units':canonical})
-    normalize_calculation_phases(catalog,units,obligations,legacy_role_units=version in LEGACY_SEMANTIC_VERSIONS)
+    normalize_calculation_phases(catalog,units,obligations,legacy_role_units=version in LEGACY_ROLE_UNIT_VERSIONS)
     normalize_direct_primary_phases(units,obligations)
     apply_source_effects(obligations,witness)
     for rid,rule in obligations.items():
@@ -4378,7 +4404,13 @@ def replay_basis(catalog,saved,period):
     partition_proof=validate_primary_source_month_partitions(catalog,rechecked,obligations)
     rechecked['population']['rules']=list(dict.fromkeys(rechecked['population']['rules']+primary_population_invariants(scope_rules)+list(partition_proof)))
     if rechecked!=scope:raise ProgramError('已保存主集合的物理筛选或真实来源字段/参考关联未满足当前明示原文，需要重新绑定',owner='scope_mapping',kind='coverage')
-    ref_rechecked=deepcopy(reference);reference_links=apply_actual_source_rule_links(catalog,scope,ref_rechecked['datasets'],obligations)
+    ref_rechecked=deepcopy(reference)
+    from bonus_agent.adaptive_reference_evidence import prepare_authoritative_key_views,verify_policy_index_usage
+    prepare_authoritative_key_views(catalog,scope,ref_rechecked,obligations)
+    if saved.get('source_semantic_version')=='actual_source_effects_v9':
+        from bonus_agent.adaptive_history import prepare_history_contract
+        prepare_history_contract(catalog,saved['inventory'],obligations,period,scope,ref_rechecked,parent_period=saved.get('partition_parent_period'))
+    reference_links=apply_actual_source_rule_links(catalog,scope,ref_rechecked['datasets'],obligations)
     normalize_reference_relationships(scope,ref_rechecked,obligations,catalog=catalog);normalize_unbacked_reference_domains(scope,ref_rechecked,obligations,catalog=catalog);normalize_unbacked_sign_checks(ref_rechecked,obligations);normalize_reference_checks(scope,ref_rechecked,obligations,catalog=catalog)
     apply_quality_contracts(catalog,ref_rechecked['datasets'],obligations,owner='reference_mapping')
     from bonus_agent.adaptive_authority import source_authority_proofs
@@ -4430,7 +4462,7 @@ def replay_basis(catalog,saved,period):
     expected_elapsed,_=literal_elapsed_categories(catalog,scope,datasets,obligations,attrs)
     if any(parts['project_policy']['metrics'].get(k)!=v for k,v in expected_elapsed.items()):
         raise ProgramError('已保存日期分类未采用当前真实唯一完整键、原文月差方向与阈值，需要在阶梯选择前重编译',owner='project_policy',kind='coverage')
-    expected_history,_=source_period_averages(catalog,scope,obligations,period,scope_probe,history_period=saved.get('partition_parent_period'))
+    expected_history,_=source_period_averages(catalog,scope,obligations,period,scope_probe,history_period=saved.get('partition_parent_period'),history_binding=reference.get('history_contract'))
     if any(parts['coefficient_policy']['metrics'].get(k)!=v for k,v in expected_history.items()):
         raise ProgramError('已保存客户/主对象历史平均指标与实际原文明示窗口、金额及活动月份定义不一致',owner='coefficient_policy',kind='coverage')
     grouped,_,grouped_proof=source_group_budget_coefficients(catalog,scope,datasets,units,obligations,attrs,parts['coefficient_policy']['schedules'],period,scope_probe)
@@ -4482,8 +4514,9 @@ def replay_basis(catalog,saved,period):
     unused_native=[mid for mid in p.metrics if mid.startswith(('source_progressive_amount:','source_project_factor:')) and mid not in financial_ids]
     if unused_native:raise ProgramError('已独立绑定且由程序生成的实际金额/分类系数未进入最终资金图，不能改用重复替代指标',
         owner='hold_policy',kind='coverage',details={'unused_actual_metrics':unused_native})
-    assertion_receipts=source_assertion_receipts(catalog,saved['inventory'],obligations,datasets,inputs,global_layout_receipts,quality_receipts,population=scope['population'])
+    assertion_receipts=source_assertion_receipts(catalog,saved['inventory'],obligations,datasets,inputs,global_layout_receipts,quality_receipts,population=scope['population'],period=period)
     validate_reference_lookup_usage(p,obligations,fragment['formula_bindings'],assertion_receipts)
+    verify_policy_index_usage(assertion_receipts,p.metrics,fragment['schedules'],financial_ids)
     proof=coverage(obligations,{ph:parts[ph] for ph in BASIS_PHASES},phases=BASIS_PHASES,
                    formula_bindings=fragment['formula_bindings'],metrics=fragment['metrics'],parameters=inputs.parameters,
                    keys=p.keys,financial_metrics=_financial_metrics(p),program_evidence=assertion_receipts)
@@ -4531,11 +4564,13 @@ def replay_settlement(catalog,saved,roster,period,*,basis=None,overrides=(),attr
         if getattr(p,'_basis',None) is not current:raise ProgramError('人员续算上下文不是当前完整核验的项目快照',owner='roster')
     if basis is not None and basis is not current and fingerprint(basis)!=fingerprint(current):raise ProgramError('分配前项目金额、规则及来源回执发生变化',owner='roster')
     _merge_map(datasets,roster['datasets'],'名单数据集','roster')
-    _validate_data_use(saved['inventory'],datasets,complete=True)
+    from bonus_agent.adaptive_material_disposition import validate_context_sources
+    context_proof=validate_context_sources(catalog,saved['inventory'],datasets,obligations,roster.get('context_sources',{}))
+    _validate_data_use(saved['inventory'],datasets,complete=True,context_sources=context_proof)
     from bonus_agent.adaptive_sources import validate_row_scope_authority
     validate_row_scope_authority(datasets,obligations,owner='roster')
-    from bonus_agent.adaptive_source_semantics import SOURCE_SEMANTIC_VERSION
-    matrix=None;native=roster.get('native_matrix');historical_units=saved.get('source_semantic_version')!=SOURCE_SEMANTIC_VERSION and not (native or {}).get('unit_contract_version')
+    from bonus_agent.adaptive_source_semantics import LEGACY_ROLE_UNIT_VERSIONS
+    matrix=None;native=roster.get('native_matrix');historical_units=saved.get('source_semantic_version') in ({None}|LEGACY_ROLE_UNIT_VERSIONS) and not (native or {}).get('unit_contract_version')
     if native:=roster.get('native_matrix'):
         native_rules=_clauses_for(obligations,'roster');matrix=recognize_role_matrix(catalog,rule_units(catalog,saved['inventory']),native_rules,legacy=historical_units)
         if matrix is None:raise ProgramError('当前制度原件不再支持已保存的完整角色比例矩阵',owner='roster',kind='coverage')
@@ -4563,6 +4598,9 @@ def replay_settlement(catalog,saved,roster,period,*,basis=None,overrides=(),attr
         from bonus_agent.adaptive_role_units import verify_role_unit_consumers
         unit_proofs=verify_role_unit_consumers(catalog,obligations,roster,matrix)
     roster_plan=canonical_roster({k:roster[k] for k in ('roles','rounding','rules')},period)
+    if saved.get('source_semantic_version')=='actual_source_effects_v9':
+        from bonus_agent.adaptive_reference_evidence import validate_named_recipient_contract
+        validate_named_recipient_contract(catalog,obligations,datasets,roster_plan['roles'])
     if stated:=roster.get('source_direct_attribution'):
         actual=source_direct_attribution(catalog,saved,obligations,rule_units(catalog,saved['inventory']))
         if actual!=stated or any(roster[k]!=v for k,v in proven_direct_roster(stated,current).items() if k in ('roles','rounding','rules','distribution_kind','person_program_required')):
@@ -4632,6 +4670,7 @@ def replay_settlement(catalog,saved,roster,period,*,basis=None,overrides=(),attr
             settlement['native_role_proof']={'binding':native['binding'],'vectors':matrix['vectors'],'role_rows':matrix['rows'],
                 'recipient_sources':native.get('recipient_sources'),**({'unit_evidence':matrix['unit_evidence']} if 'unit_evidence' in matrix else {})}
     settlement['input_parameter_evidence']={k:v for k,v in p.inputs.parameter_evidence.items() if k not in current['parameter_evidence']}
+    if context_proof:settlement['source_dispositions']=context_proof
     return p,current,settlement,obligations
 
 
@@ -4708,10 +4747,19 @@ def validate_scope_contract(cat,inventory,rules,period,v,*,parent_period=None,ev
     return p,scope_proofs
 
 
-def validate_reference_contract(cat,inventory,rules,period,scope,v,*,authority_proofs=None,event=None):
+def validate_reference_contract(cat,inventory,rules,period,scope,v,*,authority_proofs=None,event=None,parent_period=None):
     """Real reference binding gate, including executable source authority evidence."""
     event=event or (lambda *args,**kwargs:None);datasets=deepcopy(scope['datasets'])
-    contract(v,required=('datasets','checks'),optional=('structural_checks','authority_proofs'),label='参考源绑定',owner='reference_mapping')
+    contract(v,required=('datasets','checks'),optional=('structural_checks','authority_proofs','history_contract'),label='参考源绑定',owner='reference_mapping')
+    from bonus_agent.adaptive_reference_evidence import prepare_authoritative_key_views,explicit_recipient_sources
+    absent=[a for a in explicit_recipient_sources(cat,rules) if not a['source_present']]
+    if absent:
+        raise ProgramError('本批实际人员规则指定的名单原件没有出现在当前材料中，不能改用旧底稿的金额或名单',owner='reference_mapping',kind='material',rules=[a['rule'] for a in absent],details={'failure_code':'recipient_source_authority','actual_material_conflict':True,'required_file':absent[0]['file'],'missing_sources':absent})
+    if projected:=prepare_authoritative_key_views(cat,scope,v,rules):
+        event('reference_mapping/authoritative_key_projection',True,{'proofs':projected,'action':'根据实际人员来源原文修正参考键视图；未编制个人份额或金额，完整当前合同仍需独立复核'})
+    from bonus_agent.adaptive_history import prepare_history_contract
+    if history:=prepare_history_contract(cat,inventory,rules,period,scope,v,parent_period=parent_period):
+        event('reference_mapping/actual_history_coverage',True,{'proof':history,'action':'独立核对历史原件真实月份、当期分组销售和必要字段；后续按每个实际对象月执行累计与实际活动月份分母'})
     links=apply_actual_source_rule_links(cat,scope,v['datasets'],rules)
     if physical:={x['rule']:x['physical_binding_evidence'] for x in links if x.get('physical_binding_evidence')}:
         event('reference_mapping/physical_binding_evidence',True,{'proofs':physical,'reason':'已核验全部实际来源、物理列、键和原始空值策略；同一绑定可证明多条规则'})
@@ -4754,7 +4802,7 @@ def validate_reference_contract(cat,inventory,rules,period,scope,v,*,authority_p
     if v['checks']:
         probe=_empty_fragment();probe['checks']=v['checks'];compiled=_compile_prefix(cat,data,scope['population'],probe,period,owner='reference_mapping');inputs=compiled.inputs
     else:inputs=compile_inputs(cat,data,{}, {},period=period,owner='reference_mapping')
-    receipts=source_assertion_receipts(cat,inventory,rules,data,inputs,layout_receipts,quality,population=scope['population'])
+    receipts=source_assertion_receipts(cat,inventory,rules,data,inputs,layout_receipts,quality,population=scope['population'],period=period)
     if receipts:event('reference_mapping/source_assertion_receipts',True,{'proofs':receipts,'reason':'使用实际全量数据和当前程序验证回执，既不复制绑定也不造恒真检查'})
     coverage(rules,{'scope_mapping':scope,'reference_mapping':v},phases=['reference_mapping'],program_evidence=receipts)
 
@@ -5194,16 +5242,23 @@ class AdaptiveCompiler:
             self.state['adaptive_source_authority_proofs']=deepcopy(authority_proofs)
             self.event('reference_mapping/authority_evidence',True,{'proofs':authority_proofs,'action':'只用实际当期授权证明程序性来源约束；真实业务决定保留在各自计算节点，不构造恒真检查'})
         ref_rules={rid:r for rid,r in ref_rules.items() if rid not in authority_proofs and rid not in owned_assertions}
+        from bonus_agent.adaptive_reference_evidence import explicit_recipient_sources
+        from bonus_agent.adaptive_history import history_axes,history_months
+        recipient_authorities=explicit_recipient_sources(cat,rules)
+        historical_axes=history_axes(cat,scope,rules)
         def validate_ref(v):
-            return validate_reference_contract(cat,inventory,rules,period,scope,v,authority_proofs=authority_proofs,event=self.event)
+            return validate_reference_contract(cat,inventory,rules,period,scope,v,authority_proofs=authority_proofs,event=self.event,parent_period=self.state.get('partition_parent_period'))
         reference=self.ask('reference_mapping','reference_mapping',{'period':period,'physical_sheets':profiles,'rules':ref_rules,
                 'global_binding_assertions':{k:v['binding_assertions'] for k,v in rules.items() if v.get('binding_assertions')},
                 'required_basis_metrics':_compact({k:v for k,v in rules.items() if v['phase'] in METRIC_PHASES and re.search(r'表|明细|清单|资料|数据|匹配|关联|查询|取值',v['quote'])}), 'already_bound':_schema_summary(datasets,physical=True),'population':scope['population'],
                 'actual_population_boundary':{rid:rules[rid]['quote'] for rid in primary_population_invariants(rules)},
                 'program_owned_source_checks':validate_primary_source_month_partitions(cat,scope,rules),
                 'program_verified_authority_requirements':authority_proofs,
+                **({'actual_recipient_source_authorities':recipient_authorities} if recipient_authorities else {}),
+                **({'actual_history_requirement':{'axes':historical_axes,'required_months':sorted(history_months(period)),'note':'程序按实际历史表与当前销售逐组勾稽；只核算当期不等于仅需当期历史'}} if historical_axes else {}),
                 **({'program_owned_source_assertions':owned_assertions} if owned_assertions else {})},
             '只绑定补充、历史、预算、考核等真实参考数据。已有主数据集不要重复声明。按当前规则确定期段、单位、粒度、重复记录含义；历史和当期来源不能混淆。所有已声明原始外键的真实目标表均需在本节点完成绑定及实际校验；有适用于全部业务表的明确布局/单位约束时，把全部业务表（含后续人员主表与人员层参数原表）预先绑定并校验，不执行人员金额。'
+            '逐项核对实际所需字段：每个非键取数都应对应当前真实指标、全局数据质量或明确归属义务，fields.rules写实际依据。不要复制整张原表的金额、备注、历史结果和匹配列。只有键核对需要时先绑定真正名单的键视图，人员姓名、份额在归属节点单独读取，不能把历史底稿金额当作本期计算输入。formula_or_error_columns只是原件结构观察，明确必要的公式才实际求值；无对应实际义务的字段不要绑定。存在多个候选源时按真实原文指定的文件和用途选择，不能从标题或历史金额猜测。'
             +DATASET_HELP+'\n原始材料字段绑定不编辑单元格值；财务已更正的材料以当前物理原件为准。含姓名及比例的复合文字字段仍为text，后续人员节点依据实际规则解析；单一数值比例才为ratio。已有already_bound含实际字段、粒度、物理绑定、规则引用和relationships；程序直接执行这些已登记的关系、字段约束、表头及单位检查。actual_population_boundary中的原文是本版真实授权主集合边界：允许仅存在于参考数据的记录不参与本次核算，不能把反向可选关联改为每个参考源行必须有销售单。program_owned_source_checks已完成的实际文件月份及物理范围不重新构造检查。'
             '\nprogram_verified_authority_requirements中的明确当期授权范围和来源证明由程序独立重验，仅作只读证据；不用将其编成数据字段、公式、恒真检查或authority_proofs修改。实际业务决定仍在其责任计算节点执行。'
             'program_owned_source_assertions由程序在全量物理输入上校验表清单、数量、布局和真实字段约束；验收重点留给实际独立复核，不为这些说明新增空数据集或恒真检查。'
@@ -5384,7 +5439,7 @@ class AdaptiveCompiler:
             self._actual_categories=observed_category_domains(_compile_prefix(self.catalog,datasets,scope['population'],probe,self.period,owner=phase))
         if phase=='coefficient_policy':
             scope_probe=_compile_prefix(self.catalog,scope['datasets'],scope['population'],_empty_fragment(),self.period,calculate=False,allow_unbound=True)
-            history,history_covered=source_period_averages(self.catalog,scope,all_rules,self.period,scope_probe,history_period=self.state.get('partition_parent_period'))
+            history,history_covered=source_period_averages(self.catalog,scope,all_rules,self.period,scope_probe,history_period=self.state.get('partition_parent_period'),history_binding=self.state.get('specs',{}).get('reference_mapping',{}).get('history_contract'))
             if history:
                 prepared['metrics'].update(history);table_covered.update(history_covered)
                 task='adaptive/coefficient_policy/source_period_average'
@@ -5897,16 +5952,26 @@ class AdaptiveCompiler:
         def valid_map(v):
             # Non-executable explanatory text is not a new dataset field.
             if isinstance(v,dict) and isinstance(v.get('notes'),str):v.pop('notes')
-            contract(v,required=('datasets',),label='人员源绑定',owner='roster')
+            contract(v,required=('datasets',),optional=('context_sources',),label='人员源绑定',owner='roster')
             try:
-                data=deepcopy(datasets);_merge_map(data,v['datasets'],'人员数据集','roster');_validate_data_use(saved['inventory'],data,complete=True)
+                from bonus_agent.adaptive_material_disposition import validate_context_sources
+                data=deepcopy(datasets);_merge_map(data,v['datasets'],'人员数据集','roster')
+                context_proof=validate_context_sources(self.catalog,saved['inventory'],data,obligations,v.get('context_sources',{}))
+                _validate_data_use(saved['inventory'],data,complete=True,context_sources=context_proof)
                 from bonus_agent.adaptive_sources import validate_row_scope_authority
                 validate_row_scope_authority(data,obligations,owner='roster')
                 read_datasets(self.catalog,v['datasets'],period=self.period,owner='roster')
             except ProgramError as exc:
                 exc.owner='roster';raise
-        mapping=self.ask('adaptive/roster/mapping','roster',{'period':self.period,'rules':_compact(rules),'physical_sheets':profile,'already_bound':_schema_summary(datasets),'project_keys':basis['key_fields']},
-            '只绑定尚未登记的人员及份额真实来源。总额已经确认，不修改项目规则或人员金额。已有数据集中实际人员主表、参数和身份字段应直接复用，不重复绑定。可按人员唯一ID或明确的姓名口径，支持长表、宽表、多个名单源和各角色不同粒度。'+DATASET_HELP+'\n输出{"datasets":{...}}；已有全部所需数据或制度明确待分配，可返回空 datasets。',valid_map)
+        from bonus_agent.adaptive_material_disposition import context_source_options
+        from bonus_agent.adaptive_reference_evidence import explicit_recipient_sources
+        context_options=context_source_options(self.catalog,saved['inventory'],datasets,obligations)
+        named_recipients=explicit_recipient_sources(self.catalog,obligations)
+        mapping=self.ask('adaptive/roster/mapping','roster',{'period':self.period,'rules':_compact(rules),'physical_sheets':profile,'already_bound':_schema_summary(datasets),'project_keys':basis['key_fields'],
+            **({'actual_recipient_source_authorities':named_recipients} if named_recipients else {}),**({'unbound_material_purpose_options':context_options} if context_options else {})},
+            '只绑定尚未登记的人员及份额真实来源。总额已经确认，不修改项目规则或人员金额。已有数据集中实际人员主表、参数和身份字段应直接复用，不重复绑定。原先只有项目键视图时可建立同一实际原件的独立完整姓名/份额投影视图，不能使用历史底稿金额，也不要读取未使用的公式列。可按人员唯一ID或明确的姓名口径，支持长表、宽表、多个名单源和各角色不同粒度。'
+            '对于还有未绑定的工作表，先核对其真实用途；若是本期原文未要求直接读取、且已有实际数据集完成对应取数的辅助表，可以提交context_sources:{实际S编号:{"reason":"核对实际原件和规则，具体解释为何只是辅助资料，不声明金额相等","covered_by":[真实已绑定数据集ID],"rule_ids":[对应真实取数条款ID]}}。程序检查所有真实表、原文、实际共同字段和数据集；独立审核须明确核对每个辅助用途，存在真正来源冲突时交财务或回责任节点修复，绝不能排除原文指定的表、全表质量义务或借此删减必要数据。'
+            +DATASET_HELP+'\n输出{"datasets":{...},"context_sources":{...}}；没有辅助判定可省context_sources，已有全部所需数据或制度明确待分配，可返回空 datasets。',valid_map)
         data=deepcopy(datasets);_merge_map(data,mapping['datasets'],'人员数据集','roster')
         validated={}
         # A role list is dynamic. The policy phase needs its own complete
@@ -5937,7 +6002,7 @@ class AdaptiveCompiler:
                     if len(pairs)==1 and not pairs[0].get('share') and rec.get('missing')=='error' and role.get('rate')==1:
                         rec['missing_share']='single';rec['default_share']=1
                 coverage(obligations,{'roster':v},phases=['roster'],required_ids=set(attribution_rules),formula_bindings=v['formula_bindings'],roles=v['roles'],metrics=fragment['metrics'],parameters=fragment['parameters'],keys=basis['key_fields'])
-            candidate={**v,'datasets':mapping['datasets'],**({'source_direct_attribution':source_direct} if source_direct else {})}
+            candidate={**v,'datasets':mapping['datasets'],**({'context_sources':mapping['context_sources']} if mapping.get('context_sources') else {}),**({'source_direct_attribution':source_direct} if source_direct else {})}
             result=replay_settlement(self.catalog,saved,candidate,self.period,basis=basis,overrides=overrides,attribution_only=v.get('person_program_required',False),prepared=prepared)
             if not v.get('person_program_required',False):validated.clear();validated[fingerprint(candidate)]=result
         role_context=_source_context(self.catalog,units,attribution_rules)
@@ -5955,7 +6020,7 @@ class AdaptiveCompiler:
             '\n输出{"roles":{"角色ID":{"label":"角色名称","rate":真实角色系数表达式,"rules":[条款ID],"recipients":{"kind":"rows/columns","dataset":"实际名单数据集","match":{"名单字段":{"key":"项目键"}},"where":可选行条件,"pairs":[{"name":"姓名字段","id":"可选员工唯一ID字段","share":"可选个人比例字段"}],"text_share":"可选姓名加百分比优先文字字段","missing_share":"single/equal/remaining_equal/error","default_share":仅single必填的比例表达式,"missing":"pending/error","duplicates":"error/identical/sum","pending_label":"仅missing=pending时必填，实际待分配名称","rules":[条款ID]}}},"rounding":{"when":"after_sum/per_record/none","digits":整数,"rules":[条款ID]},"rules":[全局分配规则ID],"parameters":{...},"schedules":{...},"formula_bindings":{...}}。'
             '额外字段：distribution_kind="roles/direct"、person_program_required=true/false。归属阶段无独立舍入规则时rounding.when="none"。确无实名名单的角色可用 recipients={"kind":"pending","label":"实际待分配类别","rules":[条款ID]}。每个角色都要明确缺值和剩余份额，不能默认按旧名单。明示项目金额×角色率×个人比例的公式可绑定target="settlement_contribution"，symbols分别引用@alloc/@role_rate/@share。'
             '若stage_contract.separate_direct_person_calculation=true，只编制当前实际单一归属，distribution_kind=direct、person_program_required=true，禁止把后续人员公式或全员汇总写进本节点。若有program_proved_direct_attribution，程序已按真实原文及唯一物理对象证明直接归属合同；审查实际物理键和身份即可，不新增分配权重、人员公式或参数。若归属源只有员工唯一编号，可将真实编号字段同时用作当前贡献记录的name/id，后续人员主表提供真实姓名。每个主对象须按实际键精准匹配其本人，不把全表当名单。无明示归属算式时formula_bindings={}；不要把已确定的后续步骤当业务问题。',valid_roster,**({'archive_epoch':'direct-attribution-stage-v3' if source_direct else 'direct-attribution-stage-v2'} if separate else {}))
-        full={**roster,'datasets':mapping['datasets'],**({'source_direct_attribution':source_direct} if source_direct else {})}
+        full={**roster,'datasets':mapping['datasets'],**({'context_sources':mapping['context_sources']} if mapping.get('context_sources') else {}),**({'source_direct_attribution':source_direct} if source_direct else {})}
         if full.get('person_program_required'):
             _,_,attribution,_=replay_settlement(self.catalog,saved,full,self.period,basis=basis,overrides=overrides,attribution_only=True,prepared=prepared)
             def person_contract(v):
@@ -6257,6 +6322,7 @@ class AdaptiveCompiler:
                  'global_settlement_totals':{k:settlement[k] for k in ('allocated','pending','residual') if k in settlement},
                  'recipient_amount_examples':person_summary if len(person_summary)<=40 else person_summary[:12],
                  'separate_event_rules':settlement.get('deferred_rules',[]),
+                 **({'actual_supporting_source_dispositions':settlement['source_dispositions']} if settlement.get('source_dispositions') else {}),
                  'native_role_source_proof':compact_review_role_proof(settlement.get('native_role_proof')),
                  'role_row_fields':list(role_fields),
                  'complete_projects':[{'key':k,'alloc':basis['projects'][k]['alloc'],'rows':[[row.get(f) for f in role_fields] for row in by_project[k]]} for k in selected],

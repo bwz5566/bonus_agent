@@ -469,6 +469,86 @@ def test_archived_raw_binding_excludes_stale_versions_and_already_tried_candidat
     assert revalidate_archived_binding_draft(events,'reference_mapping',validate,epoch='current',excluded=[fingerprint(good)])==(None,None)
 
 
+def test_actual_mapping_can_repair_three_different_compiler_errors_in_one_run(tmp_path):
+    class DistinctFailures(Contracts):
+        def __init__(self):super().__init__();self.attempts=0;self.real_feedback=0
+        def reply(self,msg):
+            payload=json.loads(msg[-1]['content']);v=super().reply(msg)
+            if payload['current_node']=='reference_mapping':
+                self.attempts+=1;d=v['datasets']['collection']
+                if self.attempts>1:
+                    assert payload.get('specific_counterexample') and payload.get('candidate');self.real_feedback+=1
+                if self.attempts==1:d['sources'][0]['columns']['ratio']='A'
+                elif self.attempts==2:d['sources'][0]['columns']['ratio']='ZZ'
+                elif self.attempts==3:d['fields']['ratio']['kind']='not_a_real_kind'
+            return v
+    paths=_write_sources(tmp_path/'materials');out=tmp_path/'case';c=DistinctFailures()
+    flash=FakeLLM(c.primary,name='fixture-flash');flash.checker_llm=FakeLLM(c.reviewer,name='fixture-pro')
+    a=run_agent(flash,paths,out,scenario=SimpleNamespace(execution=ADAPTIVE_MODE,files=[],rule_store=None),period='2027-01',max_steps=300)
+    assert a.status=='AWAITING_TOTAL_CONFIRMATION',a.error
+    state=rv.state_of(cs.load_case(out));assert c.attempts==4 and c.real_feedback==3
+    assert state['node_receipts']['reference_mapping']['status']=='PASS' and 'reference_mapping' not in state.get('adaptive_rejected_candidates',{})
+    assert D(state['basis_view']['pool'])==D('108.80')
+
+
+def test_root_reviewer_can_return_to_the_rejected_consumer_itself(tmp_path):
+    class LocateRejected(Contracts):
+        def __init__(self):super().__init__();self.located=False;self.repaired=False
+        def reply(self,msg):
+            payload=json.loads(msg[-1]['content']);v=super().reply(msg)
+            if payload['current_node']=='reference_mapping':
+                if not self.located:v['datasets']['collection']['sources'][0]['columns']['ratio']='A'
+                else:
+                    assert payload['candidate']['datasets']['collection']['sources'][0]['columns']['ratio']=='A'
+                    self.repaired=True
+            return v
+        def reviewer(self,msg):
+            p=json.loads(msg[-1]['content'])
+            if p['current_node'].startswith('adaptive/repair_root/'):
+                actual=p['input']['actual_producers']['reference_mapping'];assert actual['status']=='REJECTED'
+                assert actual['contract']['datasets']['collection']['sources'][0]['columns']['ratio']=='A'
+                self.located=True
+                return json.dumps({'status':'ROOT','task':'reference_mapping','path':['datasets','collection','sources',0,'columns','ratio'],'actual':'A','reason':'实际重复列位置，应恢复原始比例列'})
+            return super().reviewer(msg)
+    paths=_write_sources(tmp_path/'materials');out=tmp_path/'case';c=LocateRejected()
+    flash=FakeLLM(c.primary,name='fixture-flash');flash.checker_llm=FakeLLM(c.reviewer,name='fixture-pro')
+    a=run_agent(flash,paths,out,scenario=SimpleNamespace(execution=ADAPTIVE_MODE,files=[],rule_store=None),period='2027-01',max_steps=300)
+    assert a.status=='AWAITING_TOTAL_CONFIRMATION',a.error
+    state=rv.state_of(cs.load_case(out));assert c.located and c.repaired
+    assert state['node_receipts']['reference_mapping']['status']=='PASS' and D(state['basis_view']['pool'])==D('108.80')
+
+
+def test_supporting_old_workbook_can_be_independently_disposed_without_importing_amounts(tmp_path):
+    paths=_write_sources(tmp_path/'materials');policy=next(p for p in paths if p.suffix=='.md')
+    source=next(p for p in paths if p.name=='quality.xlsx')
+    policy.write_text(policy.read_text(encoding='utf8').replace('回款及时率按合同关联','回款及时率按《quality.xlsx》合同关联'),encoding='utf8')
+    extra=tmp_path/'materials'/'old_quality.xlsx';w=load_workbook(source);w.active['B2']='1%';w.save(extra);w.close();paths.append(extra)
+    class Supporting(Contracts):
+        def __init__(self):super().__init__();self.sid=None;self.checked=False
+        def reply(self,msg):
+            p=json.loads(msg[-1]['content']);v=super().reply(msg)
+            if p['current_node']=='adaptive/source_inventory':self.sid=next(x['id'] for x in p['input']['sheets'] if x['file']==extra.name)
+            if p['current_node']=='adaptive/roster/mapping':
+                assert self.sid in p['input']['unbound_material_purpose_options']
+                v['context_sources']={self.sid:{'reason':'真实原文指定quality.xlsx为当前回款率；旧表仅供追溯，不宣称金额相等','covered_by':['collection'],'rule_ids':[self.rid('ref')]}}
+            return v
+        def reviewer(self,msg):
+            p=json.loads(msg[-1]['content'])
+            if p['current_node']=='settlement_review':
+                assert self.sid in p['input']['actual_supporting_source_dispositions'];self.checked=True
+            return super().reviewer(msg)
+    c=Supporting();flash=FakeLLM(c.primary,name='fixture-flash');flash.checker_llm=FakeLLM(c.reviewer,name='fixture-pro');out=tmp_path/'case'
+    scenario=SimpleNamespace(execution=ADAPTIVE_MODE,files=[],rule_store=None)
+    a=run_agent(flash,paths,out,scenario=scenario,period='2027-01',max_steps=300)
+    assert a.status=='AWAITING_TOTAL_CONFIRMATION',a.error
+    state=rv.state_of(cs.load_case(out));cs.confirm_totals(out,SCHEME,rv.receipt_token(state),'测试财务')
+    a=run_agent(flash,paths,out,scenario=scenario,period='2027-01',max_steps=300)
+    assert a.status=='OK',a.error
+    assert c.checked
+    details=json.loads((out/'commission_details.json').read_text(encoding='utf8'))
+    assert c.sid in details['settlement']['source_dispositions'] and D(details['basis']['pool'])==D('108.80')
+
+
 def test_missing_coverage_reassigns_actual_rule_and_recompiles_dependents_without_human(tmp_path):
     """A misclassified real calculation rule cannot be repaired by inventing
     another source binding. The formal runner must revisit only its owner."""

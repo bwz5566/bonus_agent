@@ -18,8 +18,9 @@ from bonus_agent.recovery import fingerprint
 from bonus_core.engine.adaptive import ProgramError,contract
 
 
-SOURCE_SEMANTIC_VERSION='actual_source_effects_v8'
-LEGACY_SEMANTIC_VERSIONS=frozenset(('actual_source_effects_v3','actual_source_effects_v4','actual_source_effects_v5','actual_source_effects_v6','actual_source_effects_v7'))
+SOURCE_SEMANTIC_VERSION='actual_source_effects_v9'
+LEGACY_ROLE_UNIT_VERSIONS=frozenset(('actual_source_effects_v3','actual_source_effects_v4','actual_source_effects_v5','actual_source_effects_v6','actual_source_effects_v7'))
+LEGACY_SEMANTIC_VERSIONS=LEGACY_ROLE_UNIT_VERSIONS|{'actual_source_effects_v8'}
 PRIMARY_ENTITIES=r'项目|合同|订单|对象|主对象|交易'
 _STAGES={
     'authority':('reference_mapping','source','validation','validation'),
@@ -59,6 +60,8 @@ _STAGES={
     'acceptance_checklist':('reference_mapping','source','validation','validation'),
     'physical_schema_manifest':('reference_mapping','source','validation','validation'),
     'reference_lookup':('reference_mapping','source','binding','validation'),
+    'reference_key_comparison':('reference_mapping','source','validation','validation'),
+    'policy_source_index':('reference_mapping','source','validation','validation'),
 }
 
 

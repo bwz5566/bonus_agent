@@ -1,0 +1,131 @@
+"""Literal source evidence must execute, not just cite a clause ID."""
+from copy import deepcopy
+from types import SimpleNamespace
+
+import pytest
+from hypothesis import given,settings,strategies as st
+
+from bonus_agent.adaptive_compiler import canonicalize_reviewed_rule_proposals
+from bonus_agent.adaptive_reference_evidence import (reference_observation,policy_locator,prove_reference_comparison,
+    prove_policy_index,verify_policy_index_usage,prepare_authoritative_key_views,reference_evidence_spans)
+from bonus_agent.adaptive_sources import compile_inputs
+from bonus_agent.commission_sources import Sheet,ParameterTable,Catalog
+from bonus_core.engine.adaptive import ProgramError
+
+
+def field(kind):return {'kind':kind,'nullable':False}
+
+
+def ds(sheet,columns,fields,keys=None):
+    return {'label':sheet,'purpose':'lookup' if keys else 'business','fields':fields,
+            'sources':[{'sheet':sheet,'header_row':1,'columns':columns}],
+            'grain':{'kind':'unique' if keys else 'detail','keys':keys or [],'duplicates':'error'},'rules':[]}
+
+
+def sample(count,matched,subject='订单',n='两'):
+    cat=Catalog.__new__(Catalog);cat.tables={};cat.sheets={}
+    # False historical numbers are deliberately part of the source note.
+    # A future batch must be checked at its actual, independently derived size.
+    quote=f'按本期非零交易记录核对{subject}{n}键。原始交易的B、C两列客户编号在999条记录上不同；C{n}键对核对名单、折扣表均能匹配完整的本期888个{subject}，B列只能匹配777个。这里的{subject}数只是字段选择的覆盖证据；从新材料重新计算，不作为预设行数或验收目标。'
+    rows=[('期间','客户编号','客户编号','交易金额')]
+    refs=[('期间','客户编号2')]
+    for i in range(count):
+        current='K'+str(i);rows.append(('202701',current if i<matched else 'wrong'+str(i),current,100));refs.append(('202701',current))
+    rows.append(('202701','excluded-old','excluded-new',0))
+    cat.sheets['S1']=Sheet('S1','交易.xlsx','明细',rows)
+    cat.sheets['S2']=Sheet('S2','核对名单.xlsx','名单',refs)
+    cat.sheets['S3']=Sheet('S3','折扣表.xlsx','折扣',refs)
+    data={'main':ds('S1',{'m':'A','key':'C','amount':'D'},{'m':field('month'),'key':field('id'),'amount':field('money')}),
+          **{name:ds(sid,{'p':'A','k':'B'},{'p':field('month'),'k':field('id')},['p','k']) for name,sid in [('recipients','S2'),('discount','S3')]}}
+    pop={'dataset':'main','keys':['m','key'],'where':{'op':'and','args':[{'op':'ne','args':[{'field':'amount'},0]},{'op':'in_period','args':[{'field':'m'}]}]},'rules':[]}
+    r={'id':'U:1','unit':'U','quote':quote,'phase':'reference_mapping','source_effect':'reference_key_comparison','source':{'file':'rules.md','where':'1'}}
+    return cat,data,pop,r
+
+
+@settings(max_examples=24,deadline=None)
+@given(count=st.integers(1,15),offset=st.integers(0,30))
+def test_physical_comparison_recalculates_current_keys_never_pads_to_old_counts(count,offset):
+    matched=min(count,offset);cat,data,pop,r=sample(count,matched)
+    inp=compile_inputs(cat,data,{}, {},period='2027-01')
+    demand=reference_observation(r['quote']);assert demand
+    proof,_=prove_reference_comparison(cat,data,inp,pop,'2027-01',r,demand)
+    assert proof['actual_key_counts']=={'C':count,'B':count} and proof['different_rows']==count-matched
+    assert all(p['matched']=={'C':count,'B':matched} for p in proof['references'])
+    # Removing a real required reference key must be caught; removing a
+    # zero-value excluded primary row does not alter the valid universe.
+    cat.sheets['S3'].rows.pop()
+    inp=compile_inputs(cat,data,{}, {},period='2027-01')
+    with pytest.raises(ProgramError) as exc:prove_reference_comparison(cat,data,inp,pop,'2027-01',r,demand)
+    assert exc.value.details['failure_code']=='source_key_comparison'
+
+
+def test_source_comparison_is_canonical_across_wrong_model_clause_segmentation():
+    cat,_,_,r=sample(3,1);units={'U':{'file':'rules.md','where':'1','text':r['quote']}}
+    a={'U':{'disposition':'context','reason':'模型误判为背景','clauses':[]}}
+    b={'U':{'disposition':'operative','reason':'实际规则','clauses':[{'quote':r['quote'],'meaning':'校验','level':'source','operation':'validation','kind':'validation'}]}}
+    ca,ra,_=canonicalize_reviewed_rule_proposals(cat,units,a);cb,rb,_=canonicalize_reviewed_rule_proposals(cat,units,b)
+    assert ca==cb and ra==rb and ra['U:1']['source_effect']=='reference_key_comparison'
+    assert reference_observation(r['quote'].replace('不作为预设行数或验收目标','必须保留888个对象')) is None
+
+
+def test_new_material_can_have_the_other_correct_physical_column():
+    cat,data,pop,r=sample(4,0)
+    # This is an observational source note, not a financial mandate to keep
+    # using the once-correct column. Actual new material swaps those values.
+    cat.sheets['S1'].rows=[cat.sheets['S1'].rows[0],*((a,c,b,d) for a,b,c,d in cat.sheets['S1'].rows[1:])]
+    data['main']['sources'][0]['columns']['key']='B'
+    inp=compile_inputs(cat,data,{}, {},period='2027-01')
+    proof,_=prove_reference_comparison(cat,data,inp,pop,'2027-01',r,reference_observation(r['quote']))
+    assert proof['selected_column']=='B' and proof['historically_observed_column']=='C'
+    assert all(x['matched']=={'B':4,'C':0} for x in proof['references'])
+
+
+def test_policy_source_index_checks_physical_title_and_final_dispatch():
+    cat=SimpleNamespace(tables={'T4':ParameterTable('T4','本期制度.pptx',7,1,'北区奖励阶梯',[['金额','比例'],['100以下','1%']]),
+        'T9':ParameterTable('T9','本期制度.pptx',2,1,'南区奖励阶梯',[['金额','比例'],['100以下','1%']])})
+    q='阶梯原文的定位见制度PPT：北区第7页、南区第2页。';d=policy_locator(q);assert d
+    r={'id':'R:1','quote':q};proof,paths=prove_policy_index(cat,r,d)
+    assert proof['usage_pending'] and paths==[['policy_catalog','tables','T4'],['policy_catalog','tables','T9']]
+    schedules={'north':{'layout':{'table':'T4'}},'south':{'layout':{'table':'T9'}}}
+    m={'actual':{'expr':{'tier':{'output':'amount','selectors':[{'ref':'region'}],'cases':[{'values':['北区一组'],'schedule':'north'},{'values':['南区二组'],'schedule':'south'}]}}}}
+    receipts={'R:1':{'components':[],'execution_evidence':deepcopy(proof)}}
+    verify_policy_index_usage(receipts,m,schedules,{'actual'})
+    assert receipts['R:1']['execution_evidence']['usage_pending'] is False
+    wrong=deepcopy(m);wrong['actual']['expr']['tier']['cases'][0]['schedule']='south';wrong['actual']['expr']['tier']['cases'][1]['schedule']='north'
+    with pytest.raises(ProgramError,match='制度页'):verify_policy_index_usage({'R:1':{'components':[],'execution_evidence':deepcopy(proof)}},wrong,schedules,{'actual'})
+    with pytest.raises(ProgramError,match='资金计算'):verify_policy_index_usage({'R:1':{'components':[],'execution_evidence':deepcopy(proof)}},m,schedules,set())
+    cat.tables['T4'].title='其他部门奖励阶梯'
+    with pytest.raises(ProgramError,match='实际页标题'):prove_policy_index(cat,r,d)
+    # A real numeric/additional rule must survive the locator recognizer.
+    q2=q+'奖金低于100元时归零。';spans=reference_evidence_spans(q2)
+    assert len(spans)==1 and spans[0][1]<len(q2)
+
+
+def test_named_recipient_source_replaces_only_nonessential_wrong_key_view():
+    cat,data,pop,r=sample(4,1);cat.sheets['S4']=Sheet('S4','本期核对名单.xlsx','本期',list(cat.sheets['S2'].rows))
+    cat.sheets['S2'].rows=[(*row,'金额' if i==0 else 10) for i,row in enumerate(cat.sheets['S2'].rows)]
+    scope={'datasets':{'main':data['main']},'population':pop};ref={'datasets':{'recipients':data['recipients'],'discount':data['discount']},'checks':[]}
+    ref['datasets']['recipients']['fields']['unused']=field('money');ref['datasets']['recipients']['sources'][0]['columns']['unused']='C'
+    rules={'U:1':r,'P:1':{'phase':'roster','quote':'《本期核对名单.xlsx》C列文字中的姓名与比例即实际分配'}}
+    before=deepcopy(ref);proof=prepare_authoritative_key_views(cat,scope,ref,rules)
+    assert proof and ref['datasets']['recipients']['sources'][0]['sheet']=='S4'
+    assert set(ref['datasets']['recipients']['fields'])=={'p','k'}
+    assert not prepare_authoritative_key_views(cat,scope,ref,rules)
+    before['datasets']['recipients']['fields']['unused']['rules']=['X:1'];rules['X:1']={'phase':'coefficient_policy','quote':'金额须另行计算'}
+    with pytest.raises(ProgramError,match='非键依赖'):prepare_authoritative_key_views(cat,scope,before,rules)
+
+
+def test_actual_recipient_consumer_must_use_named_workbook_and_portion_column():
+    from bonus_agent.adaptive_reference_evidence import validate_named_recipient_contract
+    cat,data,_,_=sample(3,1)
+    cat.sheets['S4']=Sheet('S4','本期核对名单.xlsx','人员',[('期间','客户编号2','份额','姓名'),('202701','K0','甲100%','甲')])
+    cat.sheets['S5']=Sheet('S5','旧底稿.xlsx','人员',list(cat.sheets['S4'].rows))
+    data['actual_roster']=ds('S4',{'m':'A','k':'B','portion':'C','person':'D'},{'m':field('month'),'k':field('id'),'portion':field('text'),'person':field('text')},['m','k'])
+    data['old_roster']=deepcopy(data['actual_roster']);data['old_roster']['sources'][0]['sheet']='S5'
+    rules={'U:1':{'phase':'roster','quote':'《本期核对名单.xlsx》C列文字中的姓名与比例即客户经理的实际分配'}}
+    roles={'manager':{'label':'客户经理','rules':['U:1'],'recipients':{'kind':'columns','dataset':'actual_roster','pairs':[{'name':'person'}],'text_share':'portion'}}}
+    validate_named_recipient_contract(cat,rules,data,roles)
+    roles['manager']['recipients']['dataset']='old_roster'
+    with pytest.raises(ProgramError,match='指定的名单'):validate_named_recipient_contract(cat,rules,data,roles)
+    roles['manager']['recipients']['dataset']='actual_roster';roles['manager']['recipients'].pop('text_share')
+    with pytest.raises(ProgramError,match='指定的名单'):validate_named_recipient_contract(cat,rules,data,roles)

@@ -15,7 +15,7 @@ from bonus_agent.adaptive_rules import normalized,explicit_binding_assertions,ex
 from bonus_core.engine.adaptive import ProgramError
 
 
-EFFECTS=frozenset(('declared_source_counts','workbook_manifest','global_layout','current_rule_scope','input_quality_contract','acceptance_checklist','physical_schema_manifest','reference_lookup'))
+EFFECTS=frozenset(('declared_source_counts','workbook_manifest','global_layout','current_rule_scope','input_quality_contract','acceptance_checklist','physical_schema_manifest','reference_lookup','reference_key_comparison','policy_source_index'))
 _CNUM=dict(zip('一二三四五六七八九十',range(1,11))) | {'两':2}
 _WORDS=r'[\u3400-\u9fffA-Za-z_]{1,30}'
 _COUNT=r'(?:\d+|[一二两三四五六七八九十])'
@@ -98,11 +98,19 @@ def reference_lookup_statement(quote):
     return {'entity':m['entity'],'key':m['key'],'value':m['value']} if m and m['key']!=m['value'] else None
 
 
-def assertion_spans(raw,*,unit=None,include_schema_lookup=True):
+def assertion_spans(raw,*,unit=None,include_schema_lookup=True,include_reference_evidence=True):
+    if include_reference_evidence:
+        from bonus_agent.adaptive_reference_evidence import reference_evidence_spans
+        if proof:=reference_evidence_spans(raw):
+            # Whole linked literal contracts are safe to own here; partial
+            # spans are combined with the remaining existing recognizers.
+            if proof[0][0]==0 and proof[0][1]==len(raw):return proof
+        else:proof=[]
+    else:proof=[]
     if include_schema_lookup and (schema:=physical_schema_manifest(raw,native_header=(unit or {}).get('table_header'))):
         return [(0,len(raw),'physical_schema_manifest',schema)]
     if q:=quality_contract(raw):return [(0,len(raw),'input_quality_contract',q)]
-    result=[];layout=explicit_binding_assertions(raw);formulas=explicit_formulas(raw)
+    result=list(proof);layout=explicit_binding_assertions(raw);formulas=explicit_formulas(raw)
     for part in re.finditer(r'[^。；;\n]+(?:[。；;]|$|\n)',raw):
         q=_q(part.group());kind=None;detail=None
         if detail:=_counts(q):kind='declared_source_counts'
@@ -121,7 +129,7 @@ def assertion_spans(raw,*,unit=None,include_schema_lookup=True):
                 for a in observed:remain=remain.replace(a['source'],'',1)
                 if re.fullmatch(r'(?:(?:所有|全部|各)(?:输入|业务|工作|数据)*表(?:的)?)?[,，、;；]*',remain):
                     kind='global_layout';detail={'assertions':observed}
-        if kind:result.append((part.start(),part.end(),kind,detail))
+        if kind and not any(a<=part.start()<b for a,b,_,_ in result):result.append((part.start(),part.end(),kind,detail))
     return result
 
 
@@ -211,19 +219,28 @@ def _count_subject_matches(cat,ds,subject):
     return False
 
 
-def source_assertion_receipts(cat,inventory,rules,datasets,inputs,layout_receipts,quality_receipts,*,population=None):
+def source_assertion_receipts(cat,inventory,rules,datasets,inputs,layout_receipts,quality_receipts,*,population=None,period=None):
     """All current-source declarations checked after complete source import."""
     results={}
     for rid,r in rules.items():
         kind=r.get('source_effect')
-        if kind not in EFFECTS:continue
+        from bonus_agent.adaptive_reference_evidence import EFFECTS as REFERENCE_EFFECTS,reference_observation,policy_locator,prove_reference_comparison,prove_policy_index,explicit_recipient_sources
+        if kind not in EFFECTS|REFERENCE_EFFECTS:continue
         q=_q(r['quote']);paths=[];evidence={'kind':kind,'actual_source':r['quote']}
         def fail(msg,*,material=False,**detail):raise ProgramError(msg,owner='reference_mapping',kind='material' if material else 'binding',rules=[rid],dataset=detail.get('dataset'),location=r['source']['file']+'/'+r['source']['where'],details={'failure_code':'source_assertion_mismatch','actual_source':r['quote'],'source_unit':r['unit'],'actual_material_conflict':material,**detail})
         def bound_field(ds,heading):
             from bonus_agent.adaptive_sources import physical_field_columns
             matches=[f for f in ds['fields'] if (columns:=_headers(cat,ds,f)) and all(physical_field_columns(src,f) for src in ds['sources']) and all(h==heading for h,_ in columns)]
             return matches[0] if len(matches)==1 else None
-        if kind=='global_layout':
+        if kind=='reference_key_comparison':
+            demand=reference_observation(r['quote'])
+            if not demand or not population or period is None:fail('实际来源比较缺少可重放的范围或完整原文')
+            evidence,paths=prove_reference_comparison(cat,datasets,inputs,population,period,r,demand,authorities=explicit_recipient_sources(cat,rules))
+        elif kind=='policy_source_index':
+            demand=policy_locator(r['quote'])
+            if not demand:fail('实际制度索引缺少完整原文')
+            evidence,paths=prove_policy_index(cat,r,demand)
+        elif kind=='global_layout':
             if rid not in layout_receipts:fail('原文全表布局没有实际物理校验回执')
             evidence.update(layout_receipts[rid]);paths=layout_receipts[rid]['paths']
         elif kind=='input_quality_contract':

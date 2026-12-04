@@ -50,7 +50,7 @@ def execution_profile(mode=MODE):
            Path(__file__).with_name('source_workbook.py'),Path(__file__).with_name('source_formula.py'),Path(__file__).with_name('source_months.py'),Path(__file__).with_name('material_roles.py'),
            Path(__file__).parent/'parsing'/'docs.py',Path(__file__).parent.parent/'bonus_core'/'engine'/'commission.py',Path(__file__).parent.parent/'bonus_core'/'engine'/'intervals.py']
     if mode==ADAPTIVE_MODE:
-        profile_inputs.extend(Path(__file__).with_name(n+'.py') for n in ('adaptive_compiler','adaptive_sources','adaptive_rules','adaptive_scope','adaptive_authority','adaptive_source_semantics','adaptive_binding_evidence','adaptive_rounding_contract','adaptive_source_assertions','adaptive_symbols','adaptive_funding','adaptive_role_matrix','adaptive_role_units','adaptive_report_layout','adaptive_export','adaptive_report_contract','adaptive_report_eval','adaptive_record_detail','adaptive_outcome','adaptive_diagnostics','adaptive_review','adaptive_review_packets','adaptive_recovery','adaptive_questions','adaptive_memory','adaptive_risk','adaptive_images','adaptive_primary','commission_artifacts','commission_segments','case_preflight','context','recovery','case','extract_rules','failure'))
+        profile_inputs.extend(Path(__file__).with_name(n+'.py') for n in ('adaptive_compiler','adaptive_sources','adaptive_rules','adaptive_scope','adaptive_authority','adaptive_source_semantics','adaptive_binding_evidence','adaptive_rounding_contract','adaptive_source_assertions','adaptive_reference_evidence','adaptive_history','adaptive_material_disposition','adaptive_symbols','adaptive_funding','adaptive_role_matrix','adaptive_role_units','adaptive_report_layout','adaptive_export','adaptive_report_contract','adaptive_report_eval','adaptive_record_detail','adaptive_outcome','adaptive_diagnostics','adaptive_review','adaptive_review_packets','adaptive_recovery','adaptive_questions','adaptive_memory','adaptive_risk','adaptive_images','adaptive_primary','commission_artifacts','commission_segments','case_preflight','context','recovery','case','extract_rules','failure'))
         profile_inputs.append(Path(__file__).with_name('llm.py'))
         profile_inputs.append(Path(__file__).parent.parent/'bonus_core'/'engine'/'adaptive.py')
         profile_inputs.append(Path(__file__).parent.parent/'bonus_core'/'data'/'period.py')
@@ -648,21 +648,34 @@ def source_binding_epoch(state):
         'answers':[(q.get('id'),q.get('answer'),q.get('withdrawn')) for q in state.get('questions',[]) if q.get('answer')]})
 
 
-def revalidate_archived_binding_draft(events,name,validator,*,epoch,legacy_stable=False,excluded=()):
+def revalidate_archived_binding_draft(events,name,validator,*,epoch,legacy_stable=False,excluded=(),include_review_patches=False):
     """Find an original, locally valid source binding for *new* review.
 
     Never turn the previous review's rejected changes into an approval.
     Old extractions can be reconsidered only for the same actual financial
     and source version; old untagged events need an unchanged decision-free
-    history. Prefer the first complete valid extraction, not schema churn
-    produced in response to an already-corrected validator error.
+    history. On an executable-only upgrade, a verifiable actual review
+    patch can provide the latest local correction as a new draft; otherwise
+    prefer the first complete valid extraction, not sampled schema churn.
     """
-    seen=set(excluded)
-    for ev in list(events):
-        if ev.get('node')!=name+'/解析' or ev.get('status')!='PASS' or not ev.get('model'):continue
+    seen=set(excluded);events=list(events)
+    # After an executable-only upgrade prefer the most recent actual
+    # reviewer-corrected candidate. It can contain a known, useful local
+    # fix missing from an older raw extraction. It still has no PASS until
+    # it receives a new independent review of the fully revalidated bytes.
+    ordered=([(e,True) for e in reversed(events)] if include_review_patches else [])+[(e,False) for e in events]
+    for ev,patched in ordered:
+        if ev.get('node')!=name+('/独立复核' if patched else '/解析') or ev.get('status')!='PASS' or not ev.get('model'):continue
         origin=ev.get('source_binding_epoch')
-        if origin!=epoch and not (origin is None and legacy_stable):continue
-        raw=ev.get('result')
+        if origin!=epoch and not (origin is None and legacy_stable and not patched):continue
+        patch_proof={}
+        if patched:
+            review=ev.get('result');base=ev.get('review_base')
+            if not isinstance(review,dict) or review.get('status')!='REVISE' or not isinstance(base,dict) or ev.get('review_base_digest')!=fingerprint(base) or unresolved_questions(review):continue
+            try:raw=apply_review_patches(base,review.get('patches'),owner='roster' if name.startswith('adaptive/roster/') else name)
+            except (ChainError,KeyError,TypeError,ValueError,IndexError):continue
+            patch_proof={'actual_review_base_digest':ev['review_base_digest'],'actual_patch_digest':fingerprint(review['patches']),'original_status':'REVISE','new_independent_review_required':True}
+        else:raw=ev.get('result')
         if not isinstance(raw,dict) or unresolved_questions(raw):continue
         digest=fingerprint(raw)
         if digest in seen:continue
@@ -671,7 +684,7 @@ def revalidate_archived_binding_draft(events,name,validator,*,epoch,legacy_stabl
         except (ChainError,KeyError,TypeError,ValueError,IndexError):continue
         if unresolved_questions(candidate):continue
         return candidate,{'original_round':ev.get('round'),'original_model':ev['model'],
-                          'raw_candidate_digest':digest,'validated_candidate_digest':fingerprint(candidate),'source_binding_epoch':epoch}
+                          'raw_candidate_digest':digest,'validated_candidate_digest':fingerprint(candidate),'source_binding_epoch':epoch,**patch_proof}
     return None,None
 
 
@@ -1755,7 +1768,7 @@ def run_chain(llm,paths,out,*,scenario,period=None,answers=None,resume=True,max_
                     # the review returns still permits a resume.
                     reviewed_rounds={e.get('round') for e in state.get('events',[]) if (e.get('node')==name+'/独立复核' or e.get('node','').startswith(name+'/review_facets/') and e.get('node','').endswith('/独立复核')) and isinstance(e.get('result'),dict) and e['result'].get('status') in ('PASS','REVISE')}
                     excluded={e['result']['raw_candidate_digest'] for e in state.get('events',[]) if e.get('node')==name+'/archived_binding_revalidation' and isinstance(e.get('result'),dict) and e['result'].get('inputs')==inputs and e.get('round') in reviewed_rounds and 'raw_candidate_digest' in e['result']}
-                    draft,proof=revalidate_archived_binding_draft(history,name,validator,epoch=epoch,legacy_stable=legacy_stable,excluded=excluded)
+                    draft,proof=revalidate_archived_binding_draft(history,name,validator,epoch=epoch,legacy_stable=legacy_stable,excluded=excluded,include_review_patches=same_source_binding)
                     if draft is not None:
                         event(name+'/archived_binding_revalidation',True,{**proof,'inputs':inputs,'review_status':'PENDING',
                             'action':'真实旧编制候选已按当前原件及物理约束重验；不继承旧拒绝意见或通过回执，进入新的独立复核'})
@@ -1846,12 +1859,19 @@ def run_chain(llm,paths,out,*,scenario,period=None,answers=None,resume=True,max_
                     original=exc.diagnostic();obj.clear();obj.update(repaired)
                     event(name+'/actual_source_window_repair',True,{'actual_counterexample':original,'actual_authorization':evidence,
                         'action':'仅按本批真实原文明示范围修复不属于本期的原始行读取；完整合同重验后仍进入独立复核'})
-        for attempt in range(3):
-            reviewed_original=None;replacement_applied=False;invalid='';validation_error=None
+        # Structural outline churn is not progress on an executable
+        # contract; keep its existing finite three-attempt planning gate.
+        local_progress=repairs.LocalFailureProgress(extend_on_executable_progress=not structure_only) if adaptive else None
+        for attempt in range(local_progress.hard_limit if local_progress else 3):
+            if local_progress and not local_progress.can_attempt(attempt):break
+            reviewed_original=None;replacement_applied=False;invalid='';validation_error=None;review=None;rejected_raw_digest=None
             try:
                 if draft is None:
                     rejected_previous_review=None
-                    draft=ask(llm,name,data,instructions+('\n原材料仍需绑定；已授权结构化规则由程序覆盖明确字段，其他字段必须引用原件。' if rules else ''),feedback=feedback,think=False,owner=owner,answer_ids=answer_ids)
+                    rejected=repairs.current_rejected_candidate(state,name) if adaptive and feedback else None
+                    repair_base=rejected['candidate'] if rejected and len(dump(rejected['candidate']))<=16000 else None
+                    draft=ask(llm,name,data,instructions+('\n原材料仍需绑定；已授权结构化规则由程序覆盖明确字段，其他字段必须引用原件。' if rules else '')
+                        + ('\n当前candidate是本任务真实未通过的合同，不是批准版本。使用具体反例局部纠正，保留其余实际有效组件，返回本任务完整合同；仍需独立复核。' if repair_base is not None else ''),candidate=repair_base,feedback=feedback,think=False,owner=owner,answer_ids=answer_ids)
                 rejected_raw_digest=fingerprint(draft) if adaptive else None
                 try:
                     validate_for_current_review(draft)
@@ -1867,6 +1887,7 @@ def run_chain(llm,paths,out,*,scenario,period=None,answers=None,resume=True,max_
                         # must travel with the failure to the global repair.
                         exc.details={**exc.details,'observed_task':name,
                             'candidate_progress':repairs.candidate_progress(draft),'raw_candidate_digest':rejected_raw_digest}
+                        repairs.remember_rejected_candidate(state,name,draft,exc.diagnostic(),inputs=inputs,epoch=source_binding_epoch(state),round_number=rnd['n'],raw_digest=rejected_raw_digest)
                         if exc.details.get('actual_material_conflict'):
                             raise  # independently observed physical mismatch, not a model candidate retry
                     if not adaptive or exc.owner!=owner:raise
@@ -1898,7 +1919,7 @@ def run_chain(llm,paths,out,*,scenario,period=None,answers=None,resume=True,max_
                     feedback=invalid;state.setdefault('feedback',{})[name]=feedback
                     event(name+'/typed_symbol_preflight',False,{'diagnostic':validation_error.diagnostic(),
                         'action':'先由编制者按真实字段范围修复；不发送已知不可执行的候选给独立复核','attempt':attempt+1})
-                    if attempt>=2:
+                    if not local_progress.observe(validation_error.diagnostic(),draft) or not local_progress.can_attempt(attempt+1):
                         validation_error.details={**d,'task':name,'local_attempts_exhausted':True,'no_progress_signature':typed}
                         raise validation_error
                     if typed in seen_typed_symbols:
@@ -2031,6 +2052,9 @@ def run_chain(llm,paths,out,*,scenario,period=None,answers=None,resume=True,max_
                 feedback=str(exc);draft=repair_history(exc,draft)
                 event(name,False,{'identified':name,'missing':feedback,'impact':'独立复核未接受实际历史覆盖；只修复本节点','attempt':attempt+1})
             except ProgramError as exc:
+                if adaptive and isinstance(draft,dict):
+                    exc.details={**exc.details,'observed_task':name,'candidate_progress':repairs.candidate_progress(draft),'raw_candidate_digest':rejected_raw_digest}
+                    repairs.remember_rejected_candidate(state,name,draft,exc.diagnostic(),inputs=inputs,epoch=source_binding_epoch(state),round_number=rnd['n'],review=review,raw_digest=rejected_raw_digest)
                 if not adaptive or exc.owner!=owner:raise
                 if exc.details.get('uncompiled_plan_dependencies') or exc.details.get('record_scope_replan') or exc.details.get('early_ownership_review'):
                     event(name,False,{'diagnostic':exc.diagnostic(),'action':'实际前置依赖或子记录粒度已有程序证据，交由程序重新调度；不再次请求模型或提问财务'})
@@ -2054,6 +2078,9 @@ def run_chain(llm,paths,out,*,scenario,period=None,answers=None,resume=True,max_
                             continue
                     raise
                 last_program_error=exc;feedback=dump(exc.diagnostic());event(name,False,{'diagnostic':exc.diagnostic(),'attempt':attempt+1})
+                if not local_progress.observe(exc.diagnostic(),draft):
+                    exc.details={**exc.details,'task':name,'local_attempts_exhausted':True}
+                    raise
                 if reviewed_original is not None and replacement_applied:
                     signature=fingerprint({'original':reviewed_original,'rejected_replacement':draft,'counterexample':feedback})
                     if signature in seen_review_failures:
@@ -2068,6 +2095,10 @@ def run_chain(llm,paths,out,*,scenario,period=None,answers=None,resume=True,max_
             except (ChainError,KeyError,TypeError,ValueError,IndexError) as exc:
                 if locked_contract:raise rv.RevisionError(f'{name} 已授权的精确规则候选不能通过复核：{exc}') from exc
                 feedback=str(exc);event(name,False,{'identified':name,'missing':feedback,'impact':'该节点候选未保存；只重新处理此节点','attempt':attempt+1})
+                if local_progress and validation_error is not None:
+                    if not local_progress.observe(validation_error.diagnostic(),draft):
+                        validation_error.details={**validation_error.details,'task':name,'local_attempts_exhausted':True}
+                        raise validation_error
                 draft=reviewed_original if adaptive and reviewed_original is not None else None
                 if draft is not None:
                     rejected_previous_review={'diagnostic':feedback,'current_candidate_digest':fingerprint(draft),'status':'REJECTED_NOT_APPLIED'}
@@ -2303,6 +2334,30 @@ def run_chain(llm,paths,out,*,scenario,period=None,answers=None,resume=True,max_
                 'missing':'实际应采用的单位及其适用表、行列范围；需更正冲突来源','impact':'角色金额可能相差100倍，无法在两个有效口径间擅自选择',
                 'decision_type':'material','options':['原表数值或表头写错，我会更正并上传','单位规则说明写错或已过期，我会提交正式规则修订'],
                 'example':'例如1,000元的奖金池，角色原值0.25若写成小数份额，应分250元；若原值的单位为百分数，应分2.50元。两种解释不能混用。','source':claims})
+        if adaptive and exc.details.get('actual_material_conflict') and exc.details.get('failure_code')=='source_history_coverage' and exc.details.get('confirmation_option'):
+            d=exc.details;actual=d.get('actual_months',[]);missing=d.get('missing_months',[])
+            rule=next((state.get('adaptive_rule_obligation_index',{}).get(r) for r in exc.rules if r in state.get('adaptive_rule_obligation_index',{})),None)
+            if rule:
+                text=d['confirmation_marker']+'：规则要求用年初至项目所属月份的实际出货计算月平均。目前能够与本期销售核对一致的历史表只有以下实际月份：'+ '、'.join(actual)+'；尚无'+ '、'.join(missing)+'的出货记录。请确认这些月份确实没有出货，还是历史资料不完整。'
+                question('reference_mapping',{'text':text,'options':[d['confirmation_option'],'需要补充或更正历史出货资料'],
+                    'identified':'实际原文要求累计出货；已核对当前销售及现有历史月份','missing':'缺失月份：'+'、'.join(missing),
+                    'impact':'缺少的历史月份可能改变平均出货、库存/逾期系数和可分配奖金。例：本月100元，若前一月200元，则两个月平均150元；不能只用100元。',
+                    'decision_type':'policy','source':[{'id':rule['unit'],'quote':rule['quote']}]},
+                    observed_sources=[f'{catalog.sheet(s).file}/{catalog.sheet(s).name}' for s in d.get('actual_sources',[])])
+        if adaptive and exc.details.get('failure_code')=='source_history_coverage' and exc.details.get('history_choice_options'):
+            d=exc.details;rule=next((state.get('adaptive_rule_obligation_index',{}).get(r) for r in exc.rules if r in state.get('adaptive_rule_obligation_index',{})),None)
+            if rule:
+                sample=d.get('history_choice_example') or {}
+                question('reference_mapping',{'text':d['history_choice_marker']+'：以下原件都能与本期实际销售逐组对上，但它们此前月份的金额或出货月份不同。请确认采用哪份实际历史出货资料。实际冲突例子：'+dump(sample),
+                    'options':d['history_choice_options'],'identified':'已核对真实历史来源和当期销售，发现历史记录实际冲突','missing':'缺少本批历史来源的明确选择','impact':'不同历史出货会改变客户或主对象月平均分母，进而影响库存/逾期等系数和最终金额。','decision_type':'binding','source':[{'id':rule['unit'],'quote':rule['quote']}]},
+                    observed_sources=[f'{catalog.sheet(s).file}/{catalog.sheet(s).name}' for s in d.get('actual_sources',[])])
+        if adaptive and exc.details.get('actual_material_conflict') and exc.details.get('failure_code') in ('policy_source_index','recipient_source_authority'):
+            d=exc.details;rule=next((state.get('adaptive_rule_obligation_index',{}).get(r) for r in exc.rules if r in state.get('adaptive_rule_obligation_index',{})),None)
+            if rule:
+                policy=d['failure_code']=='policy_source_index'
+                problem='制度索引与实际上传的制度页不一致。要求：'+dump(d.get('declared') or d.get('document'))+'；原件实际情况：'+dump(d.get('actual_tables') or d.get('actual_files')) if policy else '本批规则指定名单《'+str(d.get('required_file'))+'》，当前材料中未找到此原件。'
+                question('reference_mapping',{'text':problem+' 请补正实际材料或本批确认规则，不能凭其他相似资料继续计算。','options':['补充或更正制度文件','更正本批制度索引'] if policy else ['补充规则指定的实际名单','更正本批名单来源说明'],
+                    'identified':problem,'missing':'需要当前正确来源及适用口径','impact':'例：若不同制度表费率不同，或名单实际人员不同，直接套用其他资料会使奖金金额或归属错误。','decision_type':'material','source':[{'id':rule['unit'],'quote':rule['quote']}]})
         if adaptive and exc.details.get('actual_material_conflict') and exc.details.get('failure_code')=='source_assertion_mismatch':
             d=exc.details;where=exc.location or '当前计算规则';expected=dump(d.get('expected'));actual=dump(d.get('actual'))
             text=f'{where} 写着「{d["actual_source"]}」，但实际上传的{d.get("subject","工作簿/工作表")}核对结果是 {actual}，说明中要求的是 {expected}。请确认是材料缺失/上传错误，还是规则说明需要更正？'
@@ -2376,7 +2431,7 @@ def run_chain(llm,paths,out,*,scenario,period=None,answers=None,resume=True,max_
                     history[root_key]={'status':'REQUESTED','failure':exc.diagnostic()}
                     try:
                         response=ask(checker,'adaptive/repair_root/'+root_key[:14],packet,
-                            '当前局部修复已经用尽。只根据实际错误、真实依赖合同和原文信息定位可能的上游生产任务，不能猜一个新金额、删除原文、重新分配角色或修改程序代码。若有确切可核对的责任位置，返回 {"status":"ROOT","task":"actual_producers中的真实任务ID","path":[实际合同路径],"actual":该路径当前真实值,"reason":"为什么这个依赖需要重验，证据是什么"}；无证据返回 {"status":"UNRESOLVED","reason":"已识别什么，具体缺什么"}。',review=True,think=True,owner=exc.owner)
+                            '当前局部修复已经用尽。先核对actual_producers中标为REJECTED的真实失败合同（含实际已执行的审核补丁、具体反例及省略路径），再核对其他真实上游生产任务。合同自身缺检查、字段或关联时，允许定位其实际父对象/列表，不得编造缺失字段的当前值。不能猜一个新金额、删除原文、重新分配角色或修改程序代码。若有确切可核对的责任位置，返回 {"status":"ROOT","task":"actual_producers中的真实任务ID","path":[实际合同路径],"actual":该路径当前真实值,"reason":"为什么这个依赖需要重验，证据是什么"}；无证据返回 {"status":"UNRESOLVED","reason":"已识别什么，具体缺什么"}。',review=True,think=True,owner=exc.owner)
                     except (LLMError,RunBudgetError) as stop:
                         stop.prior_program_diagnostic=exc.diagnostic();stop.prior_program_task=exc.details.get('observed_task') or exc.owner
                         raise
