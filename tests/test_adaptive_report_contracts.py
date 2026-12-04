@@ -1,0 +1,301 @@
+"""Report-only counterexamples: approved money can be right while Excel is wrong."""
+from copy import deepcopy
+from decimal import Decimal as D
+
+import pytest
+from hypothesis import given, settings, strategies as st, example
+from openpyxl import Workbook, load_workbook
+
+from bonus_agent.adaptive_export import excel_expr, write_adaptive_workbook
+from bonus_agent.recovery import fingerprint
+from bonus_core.engine.adaptive import CalculationProgram, Dataset, Inputs, Record, Schedule, ProgramError
+from bonus_core.engine.commission import tier_amount, bracket
+from bonus_agent.adaptive_report_eval import ReportFormulaBook as Book
+
+
+def ref(v):return {'ref':v}
+def op(name,*args):return {'op':name,'args':list(args)}
+def unique(field):return {'query':{'dataset':'$project','aggregate':'unique','match':{},'value':{'field':field},'empty':'error','nulls':'error','duplicates':'error'}}
+def metric(label,expr,kind='number'):return {'label':label,'expr':expr,'type':kind,'rules':[],'owner':'project_policy'}
+
+
+def example_report(*,frozen=True,casefold=False,period='2027-11~2027-12'):
+    """Different names/months, real typed selectors, two deductions and a real role allocation."""
+    fields={k:{'kind':v,'nullable':False} for k,v in [('accounting_cycle','month'),('agreement','id'),
+        ('amount','money'),('service','text'),('blocked','bool')]}
+    records=[
+        Record({'accounting_cycle':'202711','agreement':'A','amount':D('1000.01'),'service':'Retail','blocked':frozen},'orders!2'),
+        Record({'accounting_cycle':'202711','agreement':'B','amount':D('2000.03'),'service':'Retail','blocked':False},'orders!3'),
+        Record({'accounting_cycle':'202712','agreement':'C','amount':D('1200.01'),'service':'retail','blocked':False},'orders!4'),
+    ]
+    schedules={
+        'small':Schedule(((D(0),D('.1'),True),(D(500),D('.2'),True)),method='progressive',negative='signed',below='first'),
+        'large':Schedule(((D(0),D('.3'),True),),method='whole',negative='signed',below='first')}
+    evidence={sid:{'kind':'schedule','method':s.method,'negative':s.negative,'below':s.below,'rules':[],
+        'bands':[{'label':str(lo),'lower':lo,'rate':rate,'inclusive':inc,'band_source':'制度!A'+str(i+2),
+                  'rate_source':'制度!B'+str(i+2),'rules':[]} for i,(lo,rate,inc) in enumerate(s.steps)]} for sid,s in schedules.items()}
+    ms={
+        'base':metric('合同基数',unique('amount')),'service':metric('业务类别',op('casefold',unique('service')) if casefold else unique('service'),'text'),
+        'blocked':metric('欠付标记',unique('blocked'),'bool'),
+        'gross':metric('奖金总金额',{'tier':{'value':ref('base'),'output':'amount','selectors':[ref('service')],
+            'cases':[{'values':['Retail'],'schedule':'small'},{'values':['retail'],'schedule':'large'}]}}),
+        'quality':metric('质检暂扣',op('mul',ref('gross'),{'num':'0.1'})),
+        'intermediate':metric('无条件暂扣后余额',op('sub',ref('gross'),ref('quality'))),
+        'arrears':metric('客户欠付暂扣',op('if',ref('blocked'),ref('intermediate'),0)),
+        'payable':metric('本次可分配奖金（未舍入）',op('sub',ref('intermediate'),ref('arrears'))),
+        'alloc':metric('可分配奖金',op('round',ref('payable'),2)),
+    }
+    pop={'dataset':'orders','keys':['accounting_cycle','agreement'],'where':op('in_period',{'field':'accounting_cycle'}),'rules':[]}
+    funding={'total':'gross','payable':'payable','alloc':'alloc','destinations':{'quality':'质检暂扣','arrears':'客户欠付暂扣'},
+        'labels':{'total':'奖金总金额','alloc':'可分配奖金'},'summary_digits':2,'rules':[]}
+    program=CalculationProgram(Inputs({'orders':Dataset(fields,tuple(records))},schedules=schedules,parameter_evidence=evidence),
+        {'population':pop,'metrics':ms,'funding':funding},period)
+    basis=program.basis()
+    roles={'a':{'label':'服务归属','rate':{'num':'.333'},'recipients':{'kind':'pending','label':'服务待分配','rules':[]},'rules':[]},
+           'b':{'label':'支持归属','rate':{'num':'.667'},'recipients':{'kind':'pending','label':'支持待分配','rules':[]},'rules':[]}}
+    roster={'roles':roles,'rounding':{'when':'after_sum','digits':2,'rules':[]},'rules':[]}
+    settlement=program.settlement(roster,basis)
+    texts=[
+        '原始列：合同号、合同基数。',
+        '计算列（每列都写成 Excel 公式）：',
+        '业务类别、奖金总额（质检暂扣之前）、质检暂扣、应付款、欠付不发放、可分配奖金。',
+        '核算汇总（按月；多个月时每月一块，再加合计）',
+        '分配人员 | 分配金额：每个人一行，各待分配项分别列示。',
+    ]
+    proposals={f'R{i}':{'clauses':[{'quote':text,'phase':'export','kind':'output'}]} for i,text in enumerate(texts,1)}
+    index={f'R{i}:1':{'unit':f'R{i}','quote':text,'phase':'export','source':{'file':'report.md','where':f'第{i}行'}} for i,text in enumerate(texts,1)}
+    state={'adaptive_basis_contract':{'parts':{'scope_mapping':{'population':pop,'datasets':{'orders':{'fields':fields}}},
+        'project_policy':{'metrics':ms}},'clause_proposals':proposals},'adaptive_rule_obligation_index':index,
+        'adaptive_roster_contract':roster,'period':period,'profile':'fixture','basis_digest':fingerprint(basis),
+        'identity':'fixture','receipts':{},'specs':{},'basis_revision':'','revision_id':''}
+    aliases={'合同号':{'key':'agreement'},'合同基数':ref('base'),'业务类别':ref('service'),
+        '奖金总额（质检暂扣之前）':ref('gross'),'质检暂扣':ref('quality'),
+        '应付款':ref('payable'),'欠付不发放':ref('arrears'),'可分配奖金':ref('alloc')}
+    layout={'columns':[{'label':k,'source':v,'rules':['R3:1']} for k,v in aliases.items()],
+        'sections':{},'rules':list(index),'formula_bindings':{},'groups':[]}
+    return basis,settlement,state,layout
+
+
+def test_actual_report_binding_stage_not_amount_equality(tmp_path):
+    b,s,state,layout=example_report()
+    f=tmp_path/'result.xlsx';write_adaptive_workbook(f,b,s,state,layout=layout)
+    w=load_workbook(f,data_only=True,read_only=True)
+    try:
+        rows=list(w['提成奖核算底稿'].values);h=rows[0]
+        used=next(r for r in rows[1:] if r[h.index('合同号')]=='A')
+        assert used[h.index('应付款')]==pytest.approx(float(next(p['metrics']['intermediate'] for p in b['projects'].values() if p['key_values']['agreement']=='A')))
+        assert used[h.index('可分配奖金')]==0
+    finally:w.close()
+
+
+def test_month_blocks_and_cumulative_identity(tmp_path):
+    b,s,state,layout=example_report()
+    f=tmp_path/'result.xlsx';write_adaptive_workbook(f,b,s,state,layout=layout)
+    w=load_workbook(f,data_only=True,read_only=True)
+    try:
+        values=list(w['核算汇总'].values)
+        assert any('202711' in str(r[0]) for r in values)
+        assert any('202712' in str(r[0]) for r in values)
+        actual={r[2]:D(str(r[1])) for r in values if len(r)>3 and r[3]=='pending'}
+        assert actual=={r['id']:r['amount'] for r in s['people']}
+    finally:w.close()
+
+
+def test_formula_requested_cannot_be_silently_materialized(tmp_path):
+    b,s,state,layout=example_report()
+    # A genuine program expression which Excel could not previously translate.
+    # The output must contain an equivalent formula or give a real diagnosis,
+    # never a success receipt for a silent materialized value.
+    f=tmp_path/'result.xlsx';write_adaptive_workbook(f,b,s,state,layout=layout)
+    w=load_workbook(f,data_only=False,read_only=True)
+    try:
+        rows=iter(w['提成奖核算底稿'].values);h=next(rows)
+        for r in rows:assert r[h.index('奖金总额（质检暂扣之前）')].startswith('=')
+    finally:w.close()
+
+
+def test_static_unsupported_required_formula_stops_without_model_retry_or_amount_change(tmp_path):
+    b,s,state,layout=example_report(casefold=True);before=fingerprint((b,s))
+    f=tmp_path/'result.xlsx'
+    with pytest.raises(ProgramError) as caught:write_adaptive_workbook(f,b,s,state,layout=layout)
+    e=caught.value
+    assert e.owner=='export' and e.details['failure_code']=='report_formula_unsupported'
+    assert e.details['column']=='业务类别' and e.details['blocked_without_request']
+    assert not f.exists() and fingerprint((b,s))==before
+
+
+def test_intermediate_stage_proof_not_chosen_by_coincident_amounts():
+    from bonus_agent.adaptive_report_contract import derive_report_requirements,report_rules_from_state,report_context,enforce_report_requirements
+    b,s,state,layout=example_report(frozen=False);m,scope=report_context(state)
+    assert all(p['metrics']['intermediate']==p['metrics']['payable'] for p in b['projects'].values())
+    req=derive_report_requirements(report_rules_from_state(state),b,s,m,scope,state['period'])
+    original=fingerprint((b,s));changes=enforce_report_requirements(layout,b,s,req,m)
+    assert any(x['column']=='应付款' and x['after']==ref('intermediate') for x in changes)
+    assert fingerprint((b,s))==original
+    # A deliberately corrupted accepted display must fail the executable
+    # report gate even when all of the displayed amounts happen to be equal.
+    next(c for c in layout['columns'] if c['label']=='应付款')['source']=ref('payable')
+    with pytest.raises(ProgramError,match='实际应有的业务阶段'):
+        enforce_report_requirements(layout,b,s,req,m,repair=False)
+
+
+def test_explicit_metric_label_for_final_payable_does_not_get_overwritten_by_position():
+    from bonus_agent.adaptive_report_contract import derive_report_requirements,report_rules_from_state,report_context
+    b,s,state,_=example_report();m,scope=report_context(state)
+    # In a different financial policy this same phrase is explicitly the
+    # final payable; that genuine definition outranks a display order.
+    b['metric_fields']['payable']='应付款';m['payable']['label']='应付款'
+    req=derive_report_requirements(report_rules_from_state(state),b,s,m,scope,state['period'])
+    bound=next(x for x in req['bindings'] if x['label']=='应付款')
+    assert bound['source']==ref('payable') and bound['kind']=='actual_metric_label'
+
+
+def test_month_partition_includes_valid_empty_month_and_preserves_collection_precision():
+    from bonus_agent.adaptive_report_contract import derive_report_requirements,report_rules_from_state,report_context,monthly_summary
+    b,s,state,_=example_report(period='2027-10~2027-12');m,scope=report_context(state)
+    req=derive_report_requirements(report_rules_from_state(state),b,s,m,scope,state['period'])
+    groups=monthly_summary(b,s,req['monthly'],state['period'])
+    assert [g['month'] for g in groups]==['202710','202711','202712']
+    assert groups[0]['projects']==[] and groups[0]['recipients']==[]
+    assert all(v['raw']==0 for v in groups[0]['funds'].values())
+    for person in s['people']:
+        raw=sum((x['amount'] for g in groups for x in g['recipients'] if x['id']==person['id'] and x['destination']==person['destination']),D(0))
+        assert raw==person['raw']
+    assert sum(len(g['projects']) for g in groups)==len(b['projects'])
+    assert sum(len(x['rows']) for g in groups for x in g['recipients'])==len(s['rows'])
+
+
+def test_report_local_candidate_repair_is_used_by_actual_compiler():
+    from bonus_agent.adaptive_compiler import AdaptiveCompiler,_empty_fragment
+    from bonus_agent.adaptive_report_contract import report_rules_from_state
+    from bonus_agent.commission_sources import Catalog
+    b,s,state,layout=example_report()
+    parts=state['adaptive_basis_contract']['parts']
+    parts['project_policy']={**_empty_fragment(),**parts['project_policy']}
+    parts['coefficient_policy']=_empty_fragment();parts['hold_policy']=_empty_fragment()
+    # Give the two actual project key aliases explicitly; all other candidate
+    # refs are real, but the model's intermediate balance is wrong.
+    candidates={c['label']:c['source'] for c in layout['columns']};calls=[];events=[]
+    def request(name,data,prompt,validator,**kw):
+        calls.append(name);assert name=='adaptive/export/column_aliases'
+        reply={'aliases':deepcopy(candidates)}
+        validator(reply)
+        assert reply['aliases']['应付款']==ref('intermediate')
+        return reply
+    compiler=AdaptiveCompiler(Catalog([]),state['period'],request,lambda *x:events.append(x),state)
+    final=compiler.build_report(b,s,report_rules_from_state(state))
+    assert calls==['adaptive/export/column_aliases']
+    assert any(c['label']=='应付款' and c['source']==ref('intermediate') for c in final['columns'])
+    assert final['report_requirements']['monthly']['months']==['202711','202712']
+    assert any(e[0]=='adaptive/export/semantic_normalization' for e in events)
+
+
+def test_actual_inline_formula_heading_preserves_all_named_fields():
+    from bonus_agent.adaptive_report_layout import report_plan
+    from bonus_agent.adaptive_report_contract import derive_report_requirements,report_context
+    b,s,state,_=example_report();m,scope=report_context(state)
+    rules={'R1:1':{'phase':'export','quote':'计算列（全部使用 Excel 公式）：业务类别、可分配奖金。'}}
+    plan=report_plan(rules)
+    assert plan and {x['label'] for x in plan['base']}=={'业务类别','可分配奖金'}
+    requirements=derive_report_requirements(rules,b,s,m,scope,state['period'])
+    assert {x['label'] for x in requirements['formula_columns']}=={'业务类别','可分配奖金'}
+
+
+@settings(max_examples=60,deadline=None)
+@given(rows=st.lists(st.tuples(st.integers(10,12),st.integers(-100000,100000)),min_size=1,max_size=12),
+       thousandths=st.integers(0,1000),rounding=st.sampled_from(['after_sum','per_record','none']))
+@example(rows=[(11,1),(12,1)],thousandths=500,rounding='after_sum')
+def test_month_groups_partition_actual_contributions_without_changing_final_person_rounding(rows,thousandths,rounding):
+    from bonus_agent.adaptive_report_contract import derive_report_requirements,monthly_summary
+    from decimal import ROUND_HALF_UP
+    fields={'when':{'kind':'month','nullable':False},'id':{'kind':'id','nullable':False},'amount':{'kind':'money','nullable':False}}
+    records=tuple(Record({'when':f'2027{month:02d}','id':str(i),'amount':D(cents)/100},f'source!{i+1}') for i,(month,cents) in enumerate(rows))
+    metrics={'amount':metric('计奖总额',unique('amount'))}
+    funding={'total':'amount','payable':'amount','alloc':'amount','destinations':{},'labels':{'total':'计奖总额','alloc':'可分配'},'summary_digits':2,'rules':[]}
+    pop={'dataset':'source','keys':['when','id'],'where':True,'rules':[]}
+    program=CalculationProgram(Inputs({'source':Dataset(fields,records)}),{'population':pop,'metrics':metrics,'funding':funding},'2027-10~2027-12')
+    b=program.basis();rate=D(thousandths)/1000
+    roles={label:{'label':label,'rate':{'num':str(weight)},'recipients':{'kind':'pending','label':label,'rules':[]},'rules':[]} for label,weight in [('A',rate),('B',1-rate)]}
+    s=program.settlement({'roles':roles,'rounding':{'when':rounding,'digits':2,'rules':[]},'rules':[]},b)
+    rules={'r':{'phase':'export','quote':'核算汇总按月分别输出，另加全期合计。'}}
+    req=derive_report_requirements(rules,b,s,metrics,{'population':pop,'datasets':{'source':{'fields':fields}}},'2027-10~2027-12')
+    before=fingerprint((b,s));groups=monthly_summary(b,s,req['monthly'],'2027-10~2027-12')
+    assert [g['month'] for g in groups]==['202710','202711','202712']
+    assert {k for g in groups for k in g['projects']}==set(b['projects'])
+    assert sum(len(g['projects']) for g in groups)==len(rows)
+    for item in s['people']:
+        raw=sum((x['amount'] for g in groups for x in g['recipients'] if x['id']==item['id']),D(0))
+        expected=raw if rounding=='none' else raw.quantize(D('.01'),rounding=ROUND_HALF_UP)
+        assert expected==item['amount']
+    assert fingerprint((b,s))==before
+
+
+def test_unmatched_excel_route_is_error_not_default_schedule():
+    from bonus_core.report.xlcalc import XlErr
+    formula=excel_expr({'tier':{'selectors':[ref('category')],'cases':[{'values':['known'],'schedule':'A'}],
+        'value':ref('amount'),'output':'amount'}},{('ref','category'):'A1',('ref','amount'):'B1'},{},
+        {'A':{'bands':[('0','0.1',True)],'below':'first','negative':'signed','method':'whole'}},{},'2027-11')
+    w=Workbook();s=w.active;s['A1']='unknown';s['B1']=100;s['C1']='='+formula
+    try:assert Book(w).value(s.title,'C1')==XlErr('#N/A')
+    finally:w.close()
+
+
+def test_financial_formula_audit_checks_currency_precision_not_only_relative_error():
+    from bonus_agent.adaptive_export import _verify_scalar_formula
+    expected=D('1000000000000.00')
+    with pytest.raises(ProgramError) as caught:
+        _verify_scalar_formula('A1+0.01',expected,{"'S'!A1":expected},'S',{'label':'实际金额','rules':[]},'S!A2',money_digits=2)
+    assert caught.value.details['failure_code']=='report_formula_mismatch'
+
+
+def test_required_actual_output_fields_are_not_satisfied_by_citing_the_rule():
+    from bonus_agent.adaptive_report_contract import derive_report_requirements,enforce_report_requirements,report_context
+    b,s,state,layout=example_report();m,scope=report_context(state)
+    rules={'X:1':{'phase':'export','quote':'项目字段：合同号、无法绑定的审核字段。'}}
+    req=derive_report_requirements(rules,b,s,m,scope,state['period'])
+    with pytest.raises(ProgramError) as caught:enforce_report_requirements(layout,b,s,req,m)
+    assert caught.value.details['failure_code']=='report_output_missing'
+    assert '无法绑定的审核字段' in caught.value.details['missing_columns']
+
+
+def test_report_only_invalidation_preserves_executed_money_and_approval():
+    from bonus_agent.adaptive_recovery import invalidate_for_repair
+    state={'approval':{'status':'PASS','digest':'approved'},'basis_digest':'approved',
+        'adaptive_basis_contract':{'parts':'actual'},'adaptive_roster_contract':{'actual':'roster'},
+        'adaptive_output_contract':{'wrong':'old'},'adaptive_output_coverage':{'old':'coverage'},
+        'adaptive_report_validation':{'status':'PASS'},'receipts':{'basis_review':{'status':'PASS'},'settlement_review':{'status':'PASS'},
+        'adaptive/export/column_aliases':{'status':'PASS'}},'node_receipts':{'basis':{'status':'PASS'},'settlement':{'status':'PASS'},'export':{'status':'PASS'}}}
+    original=deepcopy(state)
+    invalidate_for_repair(state,{'export':['settlement_review']},'export',['adaptive/export/column_aliases'],
+        {'owner':'export','kind':'binding','details':{'failure_code':'report_semantic_binding'}})
+    for k in ('approval','basis_digest','adaptive_basis_contract','adaptive_roster_contract'):
+        assert state[k]==original[k]
+    assert state['receipts']['basis_review']==original['receipts']['basis_review']
+    assert state['receipts']['settlement_review']==original['receipts']['settlement_review']
+    assert 'adaptive_output_contract' not in state and 'adaptive_report_validation' not in state
+    assert state['node_receipts']['basis']==original['node_receipts']['basis']
+
+
+@settings(max_examples=70,deadline=None)
+@given(base=st.integers(-10000,20000),boundary=st.integers(1,500),r1=st.integers(0,100),
+       r2=st.integers(0,100),other=st.integers(0,100),selector=st.sampled_from(['Retail','retail',1,'1',True]),
+       whole=st.booleans(),inclusive=st.booleans(),output=st.sampled_from(['rate','amount']))
+@example(base=100,boundary=100,r1=20,r2=40,other=70,selector='Retail',whole=True,inclusive=False,output='rate')
+def test_excel_routed_schedule_matches_engine(base,boundary,r1,r2,other,selector,whole,inclusive,output):
+    values=['Retail','retail',1,'1',True]
+    steps=((D(0),D(r1)/100,True),(D(boundary),D(r2)/100,inclusive))
+    other_steps=((D(0),D(other)/100,True),)
+    method='whole' if whole else 'progressive'
+    schedules={'A':{'bands':[(str(lo),str(rate),inc) for lo,rate,inc in steps],'method':method,'below':'first','negative':'signed'},
+               'B':{'bands':[(str(lo),str(rate),inc) for lo,rate,inc in other_steps],'method':'whole','below':'first','negative':'signed'}}
+    cases=[{'values':[v],'schedule':'A' if type(v)is str and v=='Retail' or type(v)is int else 'B'} for v in values]
+    expr={'tier':{'value':ref('amount'),'output':output,'selectors':[ref('class')],'cases':cases}}
+    formula=excel_expr(expr,{('ref','amount'):'A1',('ref','class'):'B1'},{},schedules,{},'2027-11')
+    w=Workbook();ws=w.active;ws['A1']=base;ws['B1']=selector;ws['C1']='='+formula
+    try:
+        actual=Book(w).value(ws.title,'C1')
+        is_a=type(selector)is str and selector=='Retail' or type(selector)is int
+        selected=steps if is_a else other_steps
+        want=bracket(D(base),selected)[1] if output=='rate' else tier_amount(D(base),selected,method if is_a else 'whole','signed')
+        assert actual==pytest.approx(float(want),abs=1e-8)
+    finally:w.close()

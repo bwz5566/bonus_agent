@@ -25,7 +25,9 @@ from openpyxl.utils.datetime import to_excel
 from bonus_agent.recovery import fingerprint
 from bonus_core.data.period import Period
 from bonus_core.engine.adaptive import ProgramError,contract,names
-from bonus_agent.adaptive_report_layout import validate_display_expr,display_value
+from bonus_agent.adaptive_report_layout import validate_display_expr,display_value,norm as report_norm
+from bonus_agent.adaptive_report_contract import (derive_report_requirements,enforce_report_requirements,
+    report_rules_from_state,report_context,monthly_summary,VERSION as REPORT_CONTRACT_VERSION)
 
 
 FORMAT='adaptive-commission-workpaper-v1'
@@ -61,7 +63,7 @@ def validate_layout(layout,basis,settlement=None,record_details=None,outcome_det
         if totals:=layout.pop('person_totals',[]):layout.setdefault('project_totals',[]).extend(totals)
         for group in layout.get('groups',[]):
             if group.get('layer')=='person':group['layer']='project'
-    contract(layout,required=('columns','sections','rules','formula_bindings'),optional=('groups','person_columns','person_totals','project_totals','display_metrics','record_views'),label='输出布局',owner='export')
+    contract(layout,required=('columns','sections','rules','formula_bindings'),optional=('groups','person_columns','person_totals','project_totals','display_metrics','record_views','report_requirements'),label='输出布局',owner='export')
     if layout.get('record_views') or record_details is not None:
         from bonus_agent.adaptive_record_detail import verify_record_details
         verify_record_details(record_details,layout.get('record_views',[]))
@@ -238,6 +240,35 @@ def literal(x):
     return '"'+str(x).replace('"','""')+'"'
 
 
+def _excel_category(x,value):
+    """The engine's category equality is typed and case-sensitive."""
+    v=literal(value)
+    if value is None:return f'({x}="")'
+    if isinstance(value,bool):return f'AND(ISLOGICAL({x}),{x}={v})'
+    if isinstance(value,(int,float,D,date)):return f'AND(ISNUMBER({x}),{x}={v})'
+    return f'AND(ISTEXT({x}),EXACT({x},{v}))'
+
+
+def _excel_schedule(v,schedule,output):
+    bands=schedule['bands'];method=schedule['method'];rate=bands[0][1]
+    for low,r,inc in bands[1:]:rate=f'IF({v}{">=" if inc else ">"}{low},{r},{rate})'
+    if output=='rate':
+        if schedule['below'] in ('zero','error'):rate=f'IF({v}<{bands[0][0]},{0 if schedule["below"]=="zero" else "NA()"},{rate})'
+        return rate
+    if method=='whole':out=f'({v}*{rate})'
+    else:
+        parts=[]
+        for i,(low,r,_) in enumerate(bands):
+            top=f'MIN({v},{bands[i+1][0]})' if i+1<len(bands) else v
+            parts.append(f'MAX(0,{top}-{low})*{r}')
+        out='SUM('+','.join(parts)+')'
+    if schedule['below'] in ('zero','error'):
+        out=f'IF(AND({v}>=0,{v}<{bands[0][0]}),{0 if schedule["below"]=="zero" else "NA()"},{out})'
+    neg=schedule['negative']
+    out=f'IF({v}<0,'+('0' if neg=='zero' else f'{v}*{bands[0][1]}' if neg=='signed' else 'NA()')+','+out+')'
+    return out
+
+
 def excel_expr(expr,refs,params,schedules,queries,period,fields=None):
     """Translate the supported scalar subset, preserving typed references."""
     def go(x):return excel_expr(x,refs,params,schedules,queries,period,fields)
@@ -284,22 +315,26 @@ def excel_expr(expr,refs,params,schedules,queries,period,fields=None):
         if key not in queries:raise _NotExcel('当前条件未执行此查询，不能假造未选分支的Excel来源')
         return queries[key]
     if kind=='tier':
-        v=go(x['value']);schedule=schedules[x['schedule']];bands=schedule['bands'];method=schedule['method']
-        rate=bands[0][1]
-        for low,r,inc in bands[1:]:rate=f'IF({v}{">=" if inc else ">"}{low},{r},{rate})'
-        if x['output']=='rate':
-            if schedule['below']=='zero':rate=f'IF({v}<{bands[0][0]},0,{rate})'
-            return rate
-        if method=='whole':out=f'({v}*{rate})'
-        else:
-            parts=[]
-            for i,(low,r,_) in enumerate(bands):
-                top=f'MIN({v},{bands[i+1][0]})' if i+1<len(bands) else v
-                parts.append(f'MAX(0,{top}-{low})*{r}')
-            out='SUM('+','.join(parts)+')'
-        if schedule['below']=='zero':out=f'IF(AND({v}>=0,{v}<{bands[0][0]}),0,{out})'
-        neg=schedule['negative']
-        if neg in ('zero','signed'):out=f'IF({v}<0,'+('0' if neg=='zero' else f'{v}*{bands[0][1]}')+','+out+')'
+        v=go(x['value'])
+        if 'schedule' in x:return _excel_schedule(v,schedules[x['schedule']],x['output'])
+        selectors=[go(s) for s in x['selectors']];groups=defaultdict(list);identities={}
+        for case in x['cases']:
+            values=case['values'];sid=case['schedule']
+            if len(values)!=len(selectors):raise _NotExcel('分类阶梯条件维数与制度合同不一致')
+            # Excel cannot distinguish a missing value from an empty text
+            # result, or a date serial from the identical numeric category.
+            # Do not silently choose a different table in these rare cases.
+            identity=tuple(('empty',) if a is None or a=='' else ('bool',a) if isinstance(a,bool)
+                           else ('number',str(D(str(to_excel(a) if isinstance(a,date) else a)).normalize())) if isinstance(a,(int,float,D,date))
+                           else ('text',a) for a in values)
+            if identity in identities and identities[identity]!=sid:raise _NotExcel('分类阶梯存在Excel无法区分的真实类别值')
+            identities[identity]=sid
+            terms=[_excel_category(s,a) for s,a in zip(selectors,values)]
+            groups[sid].append(terms[0] if len(terms)==1 else 'AND('+','.join(terms)+')')
+        out='NA()'  # No default schedule in the approved program.
+        for sid,conditions in reversed(list(groups.items())):
+            condition=conditions[0] if len(conditions)==1 else 'OR('+','.join(conditions)+')'
+            out=f'IF({condition},{_excel_schedule(v,schedules[sid],x["output"])},{out})'
         return out
     raise _NotExcel(f'不能生成 {kind} 的Excel表达式')
 
@@ -328,13 +363,54 @@ def _money_equal(a,b,digits):
     except Exception:return False
 
 
+def _verify_scalar_formula(expression,expected,leaves,sheet,requirement,location,*,money_digits=None):
+    """Independent evaluation of the actual rendered Excel expression.
+
+    Query selections/values and parameters already have real source proofs.
+    Use those frozen leaves, not the writer's cached result, to check the
+    translation of the requested scalar formula before publishing it.
+    """
+    from bonus_core.report.xlcalc import Unsupported,XlErr
+    from bonus_agent.adaptive_report_eval import ReportFormulaBook
+    class FrozenLeaves(ReportFormulaBook):
+        def __init__(self):pass
+        def value(self,s,coord):
+            value=leaves[_ref_key(s,coord)]
+            if isinstance(value,D):return float(value)
+            if isinstance(value,date):return to_excel(value)
+            return value
+    def _ref_key(s,coord):return "'"+s+"'!"+coord
+    try:
+        actual=FrozenLeaves().formula(expression,sheet)
+    except (Unsupported,XlErr,KeyError,ValueError,TypeError,OverflowError) as exc:
+        raise ProgramError(f'报表计算列「{requirement["label"]}」的Excel公式无法独立复算：{location}。{exc}',owner='export',kind='unsupported',
+            rules=requirement['rules'],location=location,details={'failure_code':'report_formula_unsupported','column':requirement['label'],
+            'reason':str(exc),'formula':expression[:600],'blocked_without_request':True}) from exc
+    wanted=to_excel(expected) if isinstance(expected,date) else expected
+    valid=(type(actual)is bool and actual==wanted if type(wanted)is bool else
+           _money_equal(actual,wanted,money_digits) if money_digits is not None and isinstance(wanted,D) else _equal(actual,wanted))
+    if not valid:
+        raise ProgramError(f'报表计算列「{requirement["label"]}」的实际Excel公式与已经核验的指标不一致：{location}',owner='export',kind='arithmetic',
+            rules=requirement['rules'],location=location,details={'failure_code':'report_formula_mismatch','column':requirement['label'],
+            'actual':actual,'expected':wanted,'formula':expression[:600],'blocked_without_request':True})
+
+
 def write_adaptive_workbook(path,basis,settlement,state,*,layout=None,record_details=None,outcome_details=None):
-    layout=validate_layout(layout or default_layout(),basis,settlement,record_details,outcome_details)
+    final=settlement is not None or layout is not None
+    contract_state=state['adaptive_basis_contract'];metrics,scope=report_context(state)
+    layout=layout or default_layout();requirements=None;report_changes=[]
+    if final:
+        actual_rules=report_rules_from_state(state)
+        requirements=derive_report_requirements(actual_rules,basis,settlement,metrics,scope,state['period'])
+        # Legacy layout/re-export can have provable misbindings. An active
+        # compiler receipt must already include the exact current contract.
+        report_changes=enforce_report_requirements(layout,basis,settlement,requirements,metrics,repair='report_requirements' not in layout)
+    layout=validate_layout(layout,basis,settlement,record_details,outcome_details)
+    monthly=monthly_summary(basis,settlement,(requirements or {}).get('monthly'),state['period'])
+    required_columns={report_norm(x['label']):x for x in (requirements or {}).get('formula_columns',[])}
     path=Path(path);path.parent.mkdir(parents=True,exist_ok=True)
     with NamedTemporaryFile(dir=path.parent,suffix='.xlsx',delete=False) as temp:target=Path(temp.name)
-    projects=basis['projects'];order=list(projects);metrics={}
-    contract_state=state['adaptive_basis_contract']
-    for part in contract_state['parts'].values():metrics.update(part.get('metrics',{}))
+    projects=basis['projects'];order=list(projects)
     funding=basis['funding'];digits=funding['summary_digits']
     # A requested layout can rename/reorder columns, not omit actual fields.
     cols=[];seen=set()
@@ -345,6 +421,7 @@ def write_adaptive_workbook(path,basis,settlement,state,*,layout=None,record_det
     canonical={}
     for i,(kind,k,label) in enumerate(cols,1):canonical.setdefault((kind,k),i)
     money_ids={funding[k] for k in ('total','payable','alloc')}|set(funding['destinations'])
+    money_ids.update(b['source']['ref'] for b in (requirements or {}).get('bindings',[]) if b['kind']=='verified_intermediate_balance')
     role_groups=defaultdict(list);slots=[]
     if settlement:
         for row in settlement['rows']:role_groups[(row['project'],row['role_id'])].append(row)
@@ -353,7 +430,8 @@ def write_adaptive_workbook(path,basis,settlement,state,*,layout=None,record_det
             count=max((len(role_groups[(k,rid)]) for k in order),default=0)
             slots.extend((rid,i,r['label']+(str(i+1) if count>1 else '')) for i in range(count))
     if 1+len(cols)+2*len(slots)+bool(settlement)>16384:raise ProgramError('报表列数超出Excel容量，不截断数据',owner='export')
-    formula_expected=[];project_rows={};person_rows=[];fallbacks=[];summary_checks={};inline_checks={};group_checks=[]
+    formula_expected=[];required_formula_cells={};project_rows={};person_rows=[];fallbacks=[];summary_checks={};inline_checks={};group_checks=[]
+    mandatory_scalar_checks=0;monthly_checks={};month_project_rows=[];month_role_rows=[]
     try:
         # Trace sheets can contain hundreds of thousands of physical rows.
         # Keep only the current row in xlsxwriter instead of retaining every
@@ -365,6 +443,8 @@ def write_adaptive_workbook(path,basis,settlement,state,*,layout=None,record_det
             role_sheet=book.add_worksheet('角色分配') if settlement else None
             personal=(settlement or {}).get('person_basis');person_sheet=book.add_worksheet('人员核算底稿') if personal else None
             grouped=book.add_worksheet('分组汇总') if layout.get('groups') else None
+            month_index=book.add_worksheet('月度项目索引') if monthly else None
+            month_role_index=book.add_worksheet('月度归属索引') if monthly and settlement else None
             hfmt=book.add_format({'bold':True,'bg_color':'#214963','font_color':'white','text_wrap':True});moneyfmt=book.add_format({'num_format':'#,##0.'+'0'*max(digits,2)})
             datefmt=book.add_format({'num_format':'yyyy-mm-dd'});prec=book.add_format({'num_format':'0.##########'})
             def head(ws,labels):
@@ -384,19 +464,30 @@ def write_adaptive_workbook(path,basis,settlement,state,*,layout=None,record_det
                     sheet=book.add_worksheet(name);head(sheet,headers);sheet.set_column(4,4,58)
                     for ri,row in enumerate(records,1):
                         for ci,item in enumerate(row):value(sheet,ri,ci,item)
-            def formula(ws,r,c,expr,v,fmt=None):
+            def formula(ws,r,c,expr,v,fmt=None,*,mandatory=False):
                 if len(expr)>8190:raise _NotExcel('公式超过Excel长度限制')
                 if isinstance(v,D):cache=float(v)
                 elif isinstance(v,date):cache=to_excel(v);fmt=datefmt
                 elif v is None:cache=''
                 else:cache=v
                 ws.write_formula(r,c,'='+expr,fmt,cache);formula_expected.append((ws.name,r,c))
-            def metric_value(ws,r,c,expr,raw,loc,fmt=None):
-                try:formula(ws,r,c,expr(),raw,fmt)
+                if mandatory:required_formula_cells[(ws.name,r,c)]='='+expr
+            def metric_value(ws,r,c,expr,raw,loc,fmt=None,*,requirement=None,leaves=None,money_digits=None):
+                nonlocal mandatory_scalar_checks
+                try:
+                    expression=expr()
+                    if requirement:
+                        _verify_scalar_formula(expression,raw,leaves,ws.name,requirement,loc,money_digits=money_digits);mandatory_scalar_checks+=1
+                    formula(ws,r,c,expression,raw,fmt,mandatory=bool(requirement))
                 except (_NotExcel,KeyError,ValueError,TypeError) as exc:
+                    if isinstance(exc,ProgramError):raise
+                    if requirement:
+                        raise ProgramError(f'原文要求「{requirement["label"]}」使用Excel公式，但实际表达式尚不能等价导出：{loc}。{exc}',owner='export',kind='unsupported',
+                            rules=requirement['rules'],location=loc,details={'failure_code':'report_formula_unsupported','column':requirement['label'],
+                            'reason':str(exc),'blocked_without_request':True}) from exc
                     value(ws,r,c,raw,fmt);fallbacks.append({'location':loc,'reason':str(exc)})
             head(parameters,['参数ID','类型/原文区间','实际数值/下限','费率','含下界','来源','适用规则'])
-            p_refs={};s_refs={};pr=1
+            p_refs={};s_refs={};pr=1;parameter_leaves={}
             proofs=dict(basis['parameter_evidence'])
             if settlement:
                 # Additional roster parameters are resolved from its real
@@ -407,10 +498,11 @@ def write_adaptive_workbook(path,basis,settlement,state,*,layout=None,record_det
                     b=[]
                     for band in item['bands']:
                         parameters.write_row(pr,0,[name,band['label']]);value(parameters,pr,2,band['lower']);value(parameters,pr,3,band['rate']);value(parameters,pr,4,band['inclusive']);value(parameters,pr,5,band['band_source']+'；'+band['rate_source']);value(parameters,pr,6,_json(item['rules']))
-                        b.append((_ref(parameters.name,pr,2),_ref(parameters.name,pr,3),band['inclusive']));pr+=1
+                        a,r=_ref(parameters.name,pr,2),_ref(parameters.name,pr,3)
+                        b.append((a,r,band['inclusive']));parameter_leaves.update({a:band['lower'],r:band['rate']});pr+=1
                     s_refs[name]={**item,'bands':b}
                 else:
-                    parameters.write_row(pr,0,[name,item.get('raw','')]);value(parameters,pr,2,item['value']);value(parameters,pr,5,item['source']);value(parameters,pr,6,_json(item['rules']));p_refs[name]=_ref(parameters.name,pr,2);pr+=1
+                    parameters.write_row(pr,0,[name,item.get('raw','')]);value(parameters,pr,2,item['value']);value(parameters,pr,5,item['source']);value(parameters,pr,6,_json(item['rules']));p_refs[name]=_ref(parameters.name,pr,2);parameter_leaves[p_refs[name]]=item['value'];pr+=1
             source_headers=['实际源坐标','语义字段','原始标准化值','用途/说明']
             head(sources,source_headers);src_refs={};sr=1;source_page=1
             def source_cell(location,field,raw,why=''):
@@ -440,7 +532,7 @@ def write_adaptive_workbook(path,basis,settlement,state,*,layout=None,record_det
             head(work,headers);work.set_column(0,0,72)
             for ri,key in enumerate(order,1):project_rows[key]=ri
             contribution_refs={}
-            def render_queries(key,p,refs,pool):
+            def render_queries(key,p,refs,pool,leaves=None):
                 nonlocal qr,queries
                 qs={}
                 for name,traces in p['traces'].items():
@@ -455,7 +547,9 @@ def write_adaptive_workbook(path,basis,settlement,state,*,layout=None,record_det
                             queries.write_row(qr,0,[key,name,'共享真实查询 '+query_sig[:16]])
                             formula(queries,qr,3,shared_query_refs[query_sig],t['result'])
                             value(queries,qr,5,f'匹配同一批 {t["selected"]} 行；完整物理行证据见所引用查询')
-                            qs[fingerprint(q)]=_ref(queries.name,qr,3);qr+=1;continue
+                            qs[fingerprint(q)]=_ref(queries.name,qr,3)
+                            if leaves is not None:leaves[qs[fingerprint(q)]]=t['result']
+                            qr+=1;continue
                         reserve_query_rows(len(t['items'])+1)
                         first=qr;distinct=set()
                         for item in t['items']:
@@ -478,6 +572,7 @@ def write_adaptive_workbook(path,basis,settlement,state,*,layout=None,record_det
                             elif agg=='unique':e=_ref(queries.name,first,3)
                             else:e=f'{agg.upper() if agg!="avg" else "AVERAGE"}({span})'
                         formula(queries,qr,3,e,result);qs[fingerprint(q)]=_ref(queries.name,qr,3)
+                        if leaves is not None:leaves[qs[fingerprint(q)]]=result
                         if shared:shared_query_refs[query_sig]=qs[fingerprint(q)]
                         qr+=1
                 return qs
@@ -506,17 +601,33 @@ def write_adaptive_workbook(path,basis,settlement,state,*,layout=None,record_det
                 inline_checks[(ri,check_col)]=cached_difference
             for key in order:
                 ri=project_rows[key];p=projects[key];value(work,ri,0,key)
-                refs={name:_ref(work.name,ri,c) for name,c in canonical.items()};qs=render_queries(key,p,refs,basis.get('trace_pool',{}))
-                for ci,(kind,name,_) in enumerate(cols,1):
-                    if kind=='identity':formula(work,ri,ci,_ref(work.name,ri,0),key);continue
-                    if kind=='explanation':value(work,ri,ci,outcome_details['rows'][key]['reason']);continue
+                refs={name:_ref(work.name,ri,c) for name,c in canonical.items()}
+                leaves=dict(parameter_leaves)
+                if required_columns:
+                    leaves.update({cell:(p['key_values'] if kind=='key' else p['metrics'])[mid] for (kind,mid),cell in refs.items() if kind in ('key','ref')})
+                qs=render_queries(key,p,refs,basis.get('trace_pool',{}),leaves if required_columns else None)
+                for ci,(kind,name,label) in enumerate(cols,1):
+                    requirement=required_columns.get(report_norm(label))
+                    if kind=='identity':
+                        if requirement:mandatory_scalar_checks+=1
+                        formula(work,ri,ci,_ref(work.name,ri,0),key,mandatory=bool(requirement));continue
+                    if kind=='explanation':
+                        if requirement:raise ProgramError('计算列被错误绑定为纯文字说明',owner='export',kind='binding',
+                            rules=requirement['rules'],details={'failure_code':'report_semantic_binding','column':label})
+                        value(work,ri,ci,outcome_details['rows'][key]['reason']);continue
                     if kind=='display':
                         display=layout['display_metrics'][name];raw=display_value(display['expr'],p)
-                        formula(work,ri,ci,excel_expr(display['expr'],refs,p_refs,s_refs,qs,state['period']),raw,prec);continue
+                        metric_value(work,ri,ci,lambda:excel_expr(display['expr'],refs,p_refs,s_refs,qs,state['period']),raw,f'{key}/{label}',prec,requirement=requirement,leaves=leaves);continue
                     raw=p['key_values'][name] if kind=='key' else p['metrics'][name]
-                    if kind=='key':value(work,ri,ci,raw);continue
-                    metric_value(work,ri,ci,lambda name=name:excel_expr(metrics[name]['expr'],refs,p_refs,s_refs,qs,state['period']),raw,f'{key}/{name}',moneyfmt if name in money_ids else None)
+                    if kind=='key':
+                        if requirement:raise ProgramError(f'原文要求计算列「{label}」使用公式，但当前绑定的是原始业务键',owner='export',kind='binding',
+                            rules=requirement['rules'],details={'failure_code':'report_semantic_binding','column':label,'actual':{'key':name}})
+                        value(work,ri,ci,raw);continue
+                    metric_value(work,ri,ci,lambda name=name:excel_expr(metrics[name]['expr'],refs,p_refs,s_refs,qs,state['period']),raw,f'{key}/{name}',moneyfmt if name in money_ids else None,requirement=requirement,leaves=leaves,money_digits=digits if name in money_ids else None)
                 if role_sheet:render_inline_roles(key,ri)
+            if mandatory_scalar_checks!=len(required_columns)*len(order):
+                raise ProgramError('原文要求的所有计算列尚未逐项目生成并独立复算公式',owner='export',kind='coverage',
+                    details={'failure_code':'report_output_missing','expected':len(required_columns)*len(order),'actual':mandatory_scalar_checks})
             # Every role amount is an actual project-allocation × role × share
             # formula. Dynamic identity and name columns are separate.
             if role_sheet:
@@ -553,6 +664,63 @@ def write_adaptive_workbook(path,basis,settlement,state,*,layout=None,record_det
                         if kind=='key':value(person_sheet,ri,ci,raw)
                         else:metric_value(person_sheet,ri,ci,lambda name=name:excel_expr(pmetrics[name]['expr'],refs,p_refs,s_refs,qs,state['period']),raw,f'人员/{pid}/{name}')
             head(summary,['名称','金额','人员ID/附注','去向']);summary_rows={};row=1
+            if monthly:
+                # Contiguous, explicitly verified index ranges keep formulas
+                # bounded even if original project/role rows were unordered
+                # or numerous. Each index amount links to the actual workpaper
+                # or role cell, never to a new computed business amount.
+                fund_labels=list(monthly[0]['funds'])
+                head(month_index,['核算月','项目编号',*fund_labels])
+                if month_role_index:head(month_role_index,['核算月','项目编号','人员ID','姓名','去向','角色ID','汇总前归属金额'])
+                mpi=mri=1
+                def monthly_value(label,expr,amount,ident=None,destination=None,*,raw=False):
+                    nonlocal row
+                    value(summary,row,0,label)
+                    formula(summary,row,1,expr,amount,prec if raw else moneyfmt,mandatory=True)
+                    if ident is not None:value(summary,row,2,ident)
+                    if destination is not None:value(summary,row,3,destination)
+                    monthly_checks[row]=((label,amount,ident,destination),raw);row+=1
+                def amount_span(sheet,start,end,col):return f'SUM({_range(sheet.name,start,end,col)})' if start<=end else '0'
+                for month_group in monthly:
+                    month=month_group['month'];first=mpi
+                    summary.write_row(row,0,[month+' 月度核算',None,'实际项目数：'+str(len(month_group['projects'])),None],hfmt)
+                    monthly_checks[row]=((month+' 月度核算',None,'实际项目数：'+str(len(month_group['projects'])),None),False);row+=1
+                    for key in month_group['projects']:
+                        if mpi>=EXCEL_MAX_ROWS:raise ProgramError('月度项目索引超过Excel单表行数，不能截断实际项目',owner='export',kind='unsupported',details={'failure_code':'report_output_missing','blocked_without_request':True})
+                        month_index.write_row(mpi,0,[month,key]);values=[month,key]
+                        for ci,label in enumerate(fund_labels,2):
+                            mid=month_group['funds'][label]['metric'];amount=projects[key]['metrics'][mid]
+                            formula(month_index,mpi,ci,_ref(work.name,project_rows[key],canonical[('ref',mid)]),amount,mandatory=True);values.append(amount)
+                        month_project_rows.append(tuple(values));mpi+=1
+                    for ci,label in enumerate(fund_labels,2):
+                        amount=month_group['funds'][label]['amount'];expr=f'ROUND({amount_span(month_index,first,mpi-1,ci)},{digits})'
+                        monthly_value(label,expr,amount)
+                    if month_role_index:
+                        # This is monthly upstream attribution BEFORE any
+                        # all-period personal rounding or personal adjustment.
+                        # The original full-period actual payment is still
+                        # the authoritative cumulative settlement below.
+                        note='月度归属（汇总前金额；不是全期实际实发）'
+                        summary.write_row(row,0,[note,'金额','人员ID','去向'],hfmt)
+                        monthly_checks[row]=((note,'金额','人员ID','去向'),False);row+=1
+                        begin=mri
+                        for item in month_group['recipients']:
+                            first_role=mri
+                            for index in item['rows']:
+                                if mri>=EXCEL_MAX_ROWS:raise ProgramError('月度归属索引超过Excel单表行数，不能截断实际角色',owner='export',kind='unsupported',details={'failure_code':'report_output_missing','blocked_without_request':True})
+                                actual=settlement['rows'][index-1];raw=actual['raw']
+                                contribution=raw.quantize(D(1).scaleb(-settlement['rounding']['digits']),rounding='ROUND_HALF_UP') if settlement['rounding']['when']=='per_record' else raw
+                                fields=[month,actual['project'],actual['person_id'],actual['name'],actual['destination'],actual['role_id']]
+                                month_role_index.write_row(mri,0,fields);formula(month_role_index,mri,6,_ref(role_sheet.name,index,8),contribution,mandatory=True)
+                                month_role_rows.append(tuple(fields+[contribution]));mri+=1
+                            monthly_value(item['name'],amount_span(month_role_index,first_role,mri-1,6),item['amount'],item['id'],'month_'+item['destination'],raw=True)
+                        attributed_row=row;monthly_value('本月归属金额合计',amount_span(month_role_index,begin,mri-1,6),month_group['attributed'],raw=True)
+                        alloc_col=fund_labels.index(funding['labels']['alloc'])+2
+                        expr=amount_span(month_index,first,mpi-1,alloc_col)+'-'+_ref(summary.name,attributed_row,1)
+                        monthly_value('本月归属核对差额',expr,month_group['residual'],raw=True)
+                    row+=1
+                summary.write_row(row,0,['全期合计',None,'全期人员按已确认舍入规则汇总，不累加各月展示舍入值',None],hfmt)
+                monthly_checks[row]=(('全期合计',None,'全期人员按已确认舍入规则汇总，不累加各月展示舍入值',None),False);row+=1
             total_ids={funding['labels']['alloc']:funding['alloc'],funding['labels']['total']:funding['total'],**{v:k for k,v in funding['destinations'].items()}}
             for label,amount in basis['totals'].items():
                 mid=total_ids[label];value(summary,row,0,label);span=_range(work.name,1,len(order),canonical[('ref',mid)]);formula(summary,row,1,f'ROUND(SUM({span}),{digits})',amount,moneyfmt);summary_rows[label]=row;row+=1
@@ -644,6 +812,13 @@ def write_adaptive_workbook(path,basis,settlement,state,*,layout=None,record_det
                 ledger.write_row(lr,0,[uid,item['disposition'],item['reason'],item['file']+'/'+item['where'],'来源已覆盖']);lr+=1
             for fallback in fallbacks:
                 ledger.write_row(lr,0,[fallback['location'],'程序公式','已按程序表达式执行并独立数值验证；Excel采用冻结程序值',fallback['reason'],'不可编辑计算语义']);lr+=1
+            if requirements:
+                for binding in requirements['bindings']:
+                    ledger.write_row(lr,0,[_json(binding['rules']),'报表语义',binding['label'],_json(binding),'实际指标含义已核验']);lr+=1
+                for item in requirements['formula_columns']:
+                    ledger.write_row(lr,0,[_json(item['rules']),'报表公式',item['label'],'实际Excel公式独立复算及回读','已核验']);lr+=1
+                if monthly:
+                    ledger.write_row(lr,0,[_json(requirements['monthly']['rules']),'月度汇总','按实际月份完整分组',_json(requirements['monthly']),'月度与全期资金核对']);lr+=1
             confidence=book.add_worksheet('指标可信度');head(confidence,['计算层','指标ID','指标名称','最低证据分','需复核对象数','实际风险示例']);cr=1
             for level,current in [('项目',basis)]+([('人员',personal)] if personal else []):
                 for mid,item in sorted(current.get('indicator_confidence',{}).items(),key=lambda x:(x[1]['min_score'],x[0])):
@@ -684,6 +859,19 @@ def write_adaptive_workbook(path,basis,settlement,state,*,layout=None,record_det
             for (ri,ci),expected in inline_checks.items():
                 if not _equal(observed[ri-1][ci],expected):raise ProgramError('Excel项目内联人员/角色金额回读不同',owner='export')
             sum_sheet=list(cached['核算汇总'].values)
+            if monthly:
+                for ri,(want,raw) in monthly_checks.items():
+                    actual=tuple(sum_sheet[ri][:4])
+                    if actual[:1]!=want[:1] or actual[2:]!=want[2:] or not (_equal(actual[1],want[1]) if raw or not isinstance(want[1],D) else _money_equal(actual[1],want[1],digits)):
+                        raise ProgramError('实际月度汇总字段、月份或金额回读不一致',owner='export',kind='check',location=f'核算汇总!{ri+1}',
+                            details={'failure_code':'report_readback','actual':actual,'expected':want})
+                for name,expected in [('月度项目索引',month_project_rows),*([('月度归属索引',month_role_rows)] if settlement else [])]:
+                    from itertools import zip_longest
+                    for got,want in zip_longest(list(cached[name].values)[1:],expected):
+                        if got is None or want is None or len(got)!=len(want) or not all(_equal(a,b) for a,b in zip(got,want)):
+                            raise ProgramError(f'Excel {name} 的实际完整对象、身份或金额回读不一致',owner='export',kind='check',details={'failure_code':'report_readback'})
+                if len(month_project_rows)!=len(projects) or settlement and len(month_role_rows)!=len(settlement['rows']):
+                    raise ProgramError('报表月度分组没有覆盖全部实际项目及角色',owner='export',kind='coverage',details={'failure_code':'report_month_balance'})
             for name,ri in summary_rows.items():
                 if not _money_equal(sum_sheet[ri][1],basis['totals'][name],digits):raise ProgramError(f'Excel汇总 {name} 回读不一致',owner='export')
             for ri,item in person_rows:
@@ -719,9 +907,19 @@ def write_adaptive_workbook(path,basis,settlement,state,*,layout=None,record_det
                 seen=set()
                 for ri,row in enumerate(formulas[name].iter_rows()):
                     for ci,cell in enumerate(row):
-                        if (ri,ci) in required_cells and cell.data_type=='f':seen.add((ri,ci))
+                        if (ri,ci) in required_cells and cell.data_type=='f':
+                            seen.add((ri,ci))
+                            expected=required_formula_cells.get((name,ri,ci))
+                            if expected is not None and cell.value!=expected:
+                                raise ProgramError(f'Excel {name}!{cell.coordinate} 的实际公式与已验证公式不同',owner='export',kind='check',
+                                    details={'failure_code':'report_formula_mismatch','actual':cell.value,'expected':expected})
                 if seen!=required_cells:raise ProgramError(f'Excel {name} 实际公式缺失',owner='export')
         finally:formulas.close()
         target.replace(path)
-        return {'format':FORMAT,'formula_count':len(formula_expected),'program_value_count':len(fallbacks),'projects':len(order),'people':len(person_rows)}
+        return {'format':FORMAT,'formula_count':len(formula_expected),'program_value_count':len(fallbacks),'projects':len(order),'people':len(person_rows),
+                **({'report_contract_version':REPORT_CONTRACT_VERSION,'report_contract_digest':fingerprint(requirements),
+                    'semantic_bindings_checked':len(requirements['bindings']),'mandatory_formula_checks':mandatory_scalar_checks,
+                    'mandatory_formula_readback':len(required_formula_cells),'monthly_blocks':len(monthly),
+                    'monthly_project_rows':len(month_project_rows),'monthly_role_rows':len(month_role_rows),
+                    'report_corrections':report_changes} if requirements is not None else {})}
     finally:target.unlink(missing_ok=True)

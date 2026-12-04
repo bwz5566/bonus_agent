@@ -43,7 +43,7 @@ def explicit_project_columns(rules):
     for rid,rule in rules.items():
         quote=rule["quote"].strip()
         if "|" in quote or re.search(r"每个角色|每个员工|每个人|人员合计|核算类型|分组汇总|工作表|模块放在|表格放在",quote):continue
-        prefix=re.search(r"(?:原始列|计算列|备注列|项目列|输出列|项目字段|订单字段|合同字段)[：:]",quote)
+        prefix=re.search(r"(?:原始列|计算列|计算字段|备注列|项目列|输出列|项目字段|订单字段|合同字段)(?:\s*[（(][^）)\n]*[）)])?\s*[：:]",quote)
         raw=quote[prefix.end():] if prefix else quote
         if not prefix and (":" in raw or "：" in raw or "、" not in raw or re.search(r"因为|必须|按照|不得|若|如果|补发|需要|每个|每笔|列示|汇总",raw)):continue
         labels=split_fields(raw)

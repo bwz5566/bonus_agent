@@ -1,5 +1,6 @@
 """Output-contract regressions, independent from today's actual finance data."""
 import json
+from copy import deepcopy
 from decimal import Decimal as D
 from types import SimpleNamespace
 
@@ -81,3 +82,31 @@ def test_report_manifest_detects_tampering_and_historical_financial_versions(tmp
     p.write_bytes(b'tampered')
     with pytest.raises(cs.ConfirmError,match='指纹不符'):read_report(p)
     assert reports_for_case(out,c)==[]
+
+
+def test_report_evidence_is_part_of_published_report_integrity(tmp_path):
+    p=tmp_path/'report-test'/'result.xlsx';p.parent.mkdir();p.write_bytes(b'workbook')
+    evidence=p.parent/'report_evidence.json';evidence.write_text('{"verified":true}',encoding='utf8')
+    m={'id':'report-test','status':'PASS','workbook':'result.xlsx','workbook_sha256':cs.sha256(p),
+       'report_evidence_sha256':cs.sha256(evidence)}
+    (p.parent/'manifest.json').write_text(json.dumps(m),encoding='utf8')
+    assert read_report(p)==m
+    evidence.write_text('{"verified":false}',encoding='utf8')
+    with pytest.raises(cs.ConfirmError,match='验收证据指纹不符'):read_report(p)
+
+
+def test_historical_record_report_can_correct_flags_but_never_raw_sources_or_identity():
+    from bonus_agent.commission_report import _record_revision_evidence
+    row={'source':'source.xlsx/Orders!2','fields':{'id':'A','amount':'100.00'},'record_key':['A'],
+         'source_excluded':False,'object':'customer','included':False,'reason':'错误引用纯检查查询','values':{'amount':'100.00'}}
+    view={'id':'orders','dataset':'orders','label':'业务明细','record_keys':['id'],'fields':{'id':{'kind':'id'},'amount':{'kind':'money'}},
+          'anchor':{'query':'check','mode':'selected'},'rows':[row],'checks':{'included':0,'row_digest':'old'}}
+    before={'views':[view]};after=deepcopy(before)
+    v=after['views'][0];v['anchor']['query']='real_funding_query';v['rows'][0].update(included=True,reason='实际计入资金查询')
+    v['checks']={'included':1,'row_digest':'new'}
+    proof=_record_revision_evidence(before,after)[0]
+    assert proof['raw_sources_and_values_unchanged'] and proof['previous_included']==0 and proof['current_included']==1
+    wrong=deepcopy(after);wrong['views'][0]['rows'][0]['fields']['amount']='100.01'
+    with pytest.raises(cs.ConfirmError,match='原始值或身份变化'):_record_revision_evidence(before,wrong)
+    wrong=deepcopy(after);wrong['views'][0]['rows'][0]['source']='source.xlsx/Orders!3'
+    with pytest.raises(cs.ConfirmError,match='物理记录集合变化'):_record_revision_evidence(before,wrong)

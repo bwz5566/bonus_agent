@@ -263,6 +263,31 @@ def describe_adaptive_failure(diagnostic):
         if 'payable' in d:facts.append('未舍入余额 '+_show(d['payable'])+'；当前分配 '+_show(d.get('allocated'))+'；按合同应得 '+_show(d.get('expected_allocation'))+'。')
         if 'required_precisions' in d:facts.append('实际规则要求位数：'+_show(d['required_precisions'])+'；当前舍入位数：'+_show(d.get('actual_precisions'))+'。')
         steps=['先核对真正的扣减后余额及原文舍入对象、时点、位数。','仅修正负责最终金额的公式；额外扣款、调整或补发必须登记为独立真实资金去向。','重新执行受影响的所有对象，核对实际余额与舍入结果；不能用尾差掩盖错付金额。']
+    elif code in ('report_semantic_binding','report_output_missing','report_month_grain','report_month_balance','report_formula_unsupported','report_formula_mismatch'):
+        category='program';problem=text
+        if d.get('column'):facts.append('实际报表字段：'+_show(d['column'])+'。')
+        if d.get('actual_source_quote'):facts.append('原文输出要求：'+_show(d['actual_source_quote'],500)+'。')
+        if 'actual' in d or 'expected' in d:facts.append('当前绑定或数值：'+_show(d.get('actual'),240)+'；应有绑定或数值：'+_show(d.get('expected'),240)+'。')
+        if d.get('actual_keys'):facts.append('当前已核算对象键：'+_show(d['actual_keys'],240)+'。')
+        if code=='report_semantic_binding':
+            title='核算报表列的业务含义没有对齐，不能仅凭金额存在就通过。'
+            cause='报表可能把一个真实金额放进另一个计算阶段的列，而不是财务材料一定写错。'
+            example='例如总额1000元，质检扣100元，欠款冻结900元；欠款前应发900元，最终分配才是0元。两列不能互换。'
+        elif code.startswith('report_month'):
+            title='按月汇总的实际月份或金额去向还未核验完整。'
+            cause='月度报表需要每个已核算对象的真实所属月；跨月总额不能按比例猜拆或把全期人员舍入改为逐月舍入。'
+            example='例如同一人两个月的未舍入归属都是0.005元，全期先合计再到分为0.01元，不能把两个月分别到分后相加成0.02元。'
+        elif code.startswith('report_formula'):
+            title='原文要求的Excel公式尚未正确生成或独立复算，不能用结果常量冒充公式。'
+            cause='已核算的实际表达式还未被导出器等价翻译，或者真实Excel表达式与程序金额不一致。'
+            if d.get('reason'):facts.append('具体无法导出的原因：'+_show(d['reason'],240)+'。')
+            if d.get('formula'):facts.append('实际生成公式片段：'+_show(d['formula'],350)+'。')
+            example='例如制度按业务类别选择不同阶梯，报表必须选择实际那张表，不能直接填入已有结果或默认选第一档。'
+        else:
+            title='输出要求尚未完整实现，不能将缺少的列或汇总只登记为已覆盖。'
+            cause='程序没有把实际输出原文落实成报表结构和可检查的工件。'
+        steps=['保留已核验的项目和人员金额及真实审批，先定位输出合同、真实字段和原文要求。','仅修复报表节点，重新导出后核验字段语义、月份覆盖及实际公式；禁止修改金额、省略公式或用整批合计掩盖报表错误。']
+        if d.get('blocked_without_request'):steps.append('同一静态导出能力缺口不会通过反复调用模型解决；需支持实际表达式或取得明确的输出口径修订。')
     elif code in ('named_intermediate_formula','eligibility_zero_branch','plan_unresolved_ref','report_readback'):
         category='program'
         if code=='named_intermediate_formula':

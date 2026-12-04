@@ -49,7 +49,7 @@ def execution_profile(mode=MODE):
            Path(__file__).with_name('commission_export.py'),Path(__file__).with_name('commission_report_sources.py'),Path(__file__).with_name('commission_revision.py'),Path(__file__).with_name('commission_history.py'),
            Path(__file__).parent/'parsing'/'docs.py',Path(__file__).parent.parent/'bonus_core'/'engine'/'commission.py',Path(__file__).parent.parent/'bonus_core'/'engine'/'intervals.py']
     if mode==ADAPTIVE_MODE:
-        profile_inputs.extend(Path(__file__).with_name(n+'.py') for n in ('adaptive_compiler','adaptive_sources','adaptive_rules','adaptive_scope','adaptive_authority','adaptive_source_semantics','adaptive_binding_evidence','adaptive_rounding_contract','adaptive_source_assertions','adaptive_symbols','adaptive_funding','adaptive_role_matrix','adaptive_role_units','adaptive_report_layout','adaptive_export','adaptive_record_detail','adaptive_outcome','adaptive_diagnostics','adaptive_review','adaptive_review_packets','adaptive_recovery','adaptive_questions','adaptive_memory','adaptive_risk','adaptive_images','adaptive_primary','commission_artifacts','commission_segments','source_formula','case_preflight','context','recovery','case','extract_rules','failure'))
+        profile_inputs.extend(Path(__file__).with_name(n+'.py') for n in ('adaptive_compiler','adaptive_sources','adaptive_rules','adaptive_scope','adaptive_authority','adaptive_source_semantics','adaptive_binding_evidence','adaptive_rounding_contract','adaptive_source_assertions','adaptive_symbols','adaptive_funding','adaptive_role_matrix','adaptive_role_units','adaptive_report_layout','adaptive_export','adaptive_report_contract','adaptive_report_eval','adaptive_record_detail','adaptive_outcome','adaptive_diagnostics','adaptive_review','adaptive_review_packets','adaptive_recovery','adaptive_questions','adaptive_memory','adaptive_risk','adaptive_images','adaptive_primary','commission_artifacts','commission_segments','source_formula','case_preflight','context','recovery','case','extract_rules','failure'))
         profile_inputs.append(Path(__file__).with_name('llm.py'))
         profile_inputs.append(Path(__file__).parent.parent/'bonus_core'/'engine'/'adaptive.py')
         profile_inputs.append(Path(__file__).parent.parent/'bonus_core'/'data'/'period.py')
@@ -166,7 +166,9 @@ def _adaptive_failure_context(diagnostic,state,manifest,*,catalog=None):
         if columns:line+='；涉及原始列：'+'、'.join(columns)
         identified+='\n'+line+'。'
     if guidance['facts']:identified+='\n'+'\n'.join(guidance['facts'])
+    money_ready=owner=='export' and rv.approval_matches(state) and state.get('receipts',{}).get('settlement_review',{}).get('status')=='PASS'
     impact=('已确认的上游金额不等于人员实发；本版人员层未通过，不能发布正式结果。' if owner in ('roster','settlement','settlement_review') else
+            '本版项目及人员金额已通过，待修复的是报表；保留已有金额与真实审批，不要求重新决定业务口径。' if money_ready else
             '正式报表的来源/回读未通过，不能作为本版最终交付。' if owner=='export' else
             '本版主对象及总额的计算或复核尚未通过，不能确认总额或进入正式人员核算。')
     return {'item':item,'identified':identified,'cause':guidance['cause'],'missing':guidance['problem'],'repair':guidance['repair'],'impact':impact,
@@ -2546,6 +2548,8 @@ def run_chain(llm,paths,out,*,scenario,period=None,answers=None,resume=True,max_
                     if adaptive:
                         event('export/local_start',True,{'status':'RUNNING','message':'人员及资金已通过审核，正在本地生成最终底稿及完整追溯、逐项回读；此处不调用模型。','provider_calls':0})
                         began=time.monotonic();proof=write_adaptive_workbook(out/'result.xlsx',basis,settlement,state,layout=layout,record_details=record_details,outcome_details=outcome_details)
+                        state['adaptive_report_validation']={'status':'PASS','basis_digest':state['basis_digest'],
+                            'settlement_digest':fingerprint(settlement),'readback':proof}
                         event('export/readback',True,{'message':'最终工作簿实际生成并完整回读通过','local_seconds':round(time.monotonic()-began,2),'proof':proof})
                     else:write_workbook(out/'result.xlsx',basis,settlement,state['specs'],state,catalog=catalog)
                 break
@@ -2565,8 +2569,10 @@ def run_chain(llm,paths,out,*,scenario,period=None,answers=None,resume=True,max_
             save_json(outputs['results'],cs.digest({SCHEME:{'R0':final}}))
             save_json(out/'commission_details.json',{'basis':basis,'settlement':settlement,**({'record_details':record_details} if record_details is not None else {}),**({'outcome_explanations':outcome_details} if outcome_details is not None else {})})
             outputs['details']=out/'commission_details.json'
+        if adaptive:
+            repairs.resolve_runtime(state,('export',),epoch=source_binding_epoch(state),profile=ph,round_number=rnd['n'],proof={'layout':fingerprint(layout),'verified_rule_ids':sorted(verified_coverage),'verified_coverage':verified_coverage,'workbook_readback':'PASS','report_validation':state.get('adaptive_report_validation')})
+            require_repair_closure(('export',))
         results={SCHEME:{'R0':final}};state['status']='OK';ws.done=True
-        if adaptive:repairs.resolve_runtime(state,('export',),epoch=source_binding_epoch(state),profile=ph,round_number=rnd['n'],proof={'layout':fingerprint(layout),'verified_rule_ids':sorted(verified_coverage),'verified_coverage':verified_coverage,'workbook_readback':'PASS'})
         event('export',True,{'objects':len(basis['projects']),'people':len(settlement['people']),'workbook_readback':'PASS',**({'record_detail_proof':state['adaptive_record_detail_proof']} if record_details is not None else {}),**({'outcome_proof':state['adaptive_outcome_proof']} if outcome_details is not None else {})})
         if adaptive and memory is not None:
             from bonus_agent.adaptive_compiler import prepared_rule_units

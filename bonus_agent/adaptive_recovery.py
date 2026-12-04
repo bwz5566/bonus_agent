@@ -299,6 +299,9 @@ def invalidate_for_repair(state,graph,owner,tasks,diagnostic):
     for k in affected:
         state.get('node_receipts',{}).pop(k,None)
         if k in ('basis_review','settlement_review'):state.setdefault('receipts',{}).pop(k,None)
+    if 'export' in affected:
+        for key in ('adaptive_output_contract','adaptive_output_coverage','adaptive_report_validation'):
+            state.pop(key,None)
     if execution_stage(owner)=='basis':
         for key in ('approval','prior_approved_basis','basis_view','basis_digest','basis_report_receipt','adaptive_basis_contract','adaptive_roster_contract','prior_settlement_review','retained_complete_basis','retained_complete_roster'):
             state.pop(key,None)

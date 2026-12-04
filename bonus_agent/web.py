@@ -1278,6 +1278,12 @@ def create_app(root: str | Path, llm_factory: Callable[[], object], *, max_paral
         if settings_wait and not busy:
             info += '<p class="warn">当前核算设置需确认；下一次计算不会在确认前发送模型请求。以下保留已有轮次的状态。</p>'
         if current_issue:info+=f"<p class='warn'>{e(current_issue)} 历史文件可查看，不是当前有效交付。</p>"
+        if not busy and not current_issue and fixed_saved and fixed_saved.get('status')=='FAILED':
+            diagnostic=fixed_saved.get('adaptive_diagnostic') or {}
+            if diagnostic.get('owner')=='export' and fixed_saved.get('receipts',{}).get('settlement_review',{}).get('status')=='PASS':
+                from bonus_agent.commission_revision import approval_matches
+                if approval_matches(fixed_saved):
+                    info+='<p class="warn"><b>项目和人员金额已核验通过；报表待修复。</b>保留本版总额确认和人员核算，修复输出后再交付，不需要重新猜测业务口径。</p>'
         if last.get("summary"):
             info += f"<p class='mut'>方案概述：{e(last['summary'])}</p>"
         failed = (job.status == "failed" if job and not busy else False) or (last.get("status") == "FAILED" and not busy)
