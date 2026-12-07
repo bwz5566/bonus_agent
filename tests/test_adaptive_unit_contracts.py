@@ -202,7 +202,7 @@ def test_native_interval_axis_and_rate_units_are_independent_physical_contracts(
     from bonus_agent.adaptive_sources import read_schedules
     cat=Catalog([]);cat.tables['T1']=ParameterTable('T1','rule.pptx',1,1,'服务质量按档取系数',
         [['达成率（%）',header],['50以下',values[0]],['50以上',values[1]]])
-    units={'U':{'table':'T1','text':'50以下 | '+values[0]}}
+    units={'U':{'table':'T1','row':2,'text':'50以下 | '+values[0]}}
     rules={'r':{'unit':'U','quote':units['U']['text'],'meaning':'实际调节系数','kind':'table','phase':'coefficient_policy'}}
     def request(task,data,prompt,validate,**kw):
         sid,=data['required_schedule_ids'];candidate={'schedules':{sid:{'bound_unit':'raw','rate_unit':'raw',
@@ -284,3 +284,32 @@ def test_downstream_source_counterexample_reaudits_the_rejected_unit_in_formal_r
     cs.confirm_totals(out,SCHEME,rv.receipt_token(after),'测试财务（修订版）')
     final=run();assert final.status=='OK',final.error
     assert m.root_requests==1
+
+
+def test_horizontal_native_rate_axes_keep_distinct_actual_row_obligations():
+    from bonus_agent.adaptive_compiler import AdaptiveCompiler
+    from bonus_agent.adaptive_sources import read_schedules
+    cat=Catalog([]);cat.tables['T']=ParameterTable('T','real_axes.pptx',1,1,'达成系数',
+        [['达成率','50%以下','50%以上'],['一组系数','0.8','1.2'],['二组系数','0.6','1.1']])
+    units={'A':{'table':'T','row':2,'text':'一组系数 | 0.8 | 1.2'},
+           'B':{'table':'T','row':3,'text':'二组系数 | 0.6 | 1.1'},
+           'C':{'text':'缺少实际达成率时系数为1'},
+           'N':{'table':'T','row':4,'text':'其他非费率的真实附加规则'}}
+    rules={k+':1':{'unit':k,'quote':u['text'],'meaning':u['text'],'phase':'coefficient_policy','kind':'table' if u.get('table') else 'policy'} for k,u in units.items()}
+    def request(task,data,prompt,validate,**kw):
+        ids=data['required_schedule_ids'];own=data['program_contract']['actual_form_rule_ownership']
+        assert own=={'interval_T_r2':['A:1'],'interval_T_r3':['B:1']}
+        result={'schedules':{sid:{'bound_unit':'raw','rate_unit':'raw','method':'whole','negative':'signed','below':'first',
+             'includes':[True,True],'rules':['A:1','B:1','C:1','N:1']} for sid in ids}}
+        validate(result)
+        # Normalization may never re-introduce a sibling native row, including
+        # after an independent reviewer makes the precise requested correction.
+        assert result['schedules']['interval_T_r2']['rules']==['A:1','C:1']
+        assert result['schedules']['interval_T_r3']['rules']==['B:1','C:1']
+        expected=deepcopy(result);validate(result);assert result==expected
+        return result
+    f,covered=AdaptiveCompiler(cat,'2027-01',request,lambda *a:None,{})._compile_native_schedules('coefficient_policy',rules,units)
+    assert covered=={'A:1','B:1'}  # N still belongs to real remaining-rule compilation
+    raw,_=read_schedules(cat,f['schedules'])
+    assert [x[1] for x in raw['interval_T_r2'].steps]==[D('.8'),D('1.2')]
+    assert [x[1] for x in raw['interval_T_r3'].steps]==[D('.6'),D('1.1')]

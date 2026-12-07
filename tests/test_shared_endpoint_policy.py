@@ -33,10 +33,10 @@ def test_native_schedule_covers_confirmed_endpoint_scope_and_linked_rules_withou
     cat.tables['T2']=ParameterTable('T2','fictional.pptx',2,1,'其他金额奖励表',[
         ['其他金额阶梯','奖金率'],['100元以下','4%'],['100元以上','7%']])
     units={};rules={}
-    def put(uid,quote,table=None,rid=None):
-        units.setdefault(uid,{'table':table} if table else {})
+    def put(uid,quote,table=None,rid=None,row=None):
+        units.setdefault(uid,{'table':table,'row':row} if table else {})
         rules[rid or uid+':1']={'unit':uid,'quote':quote,'meaning':quote,'phase':'project_policy','kind':'policy'}
-    put('T1R2','5%',table='T1');put('T2R2','4%',table='T2')
+    put('T1R2','5%',table='T1',row=2);put('T2R2','4%',table='T2',row=2)
     put('A','金额采用超额累进，负基数照算')
     put('B','对本批制度阶梯表中未注明比较符号的相邻节约金额档位，区间为左开右闭：等于上界归本档。')
     put('B','原文已经明确比较符号或边界的，以该条原文为准。',rid='B:2')

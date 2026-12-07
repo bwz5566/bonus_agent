@@ -452,3 +452,25 @@ def test_identical_local_validation_memo_preserves_full_prefix_dependencies_and_
         assert memo.restore(changed,deepcopy(prefix)) is None
     candidate['metrics']['A']['expr']={'num':'20'}
     assert memo.restore(context,candidate) is None
+
+
+@settings(max_examples=32,deadline=None)
+@given(count=st.integers(2,9),horizontal=st.booleans(),offset=st.integers(2,5))
+def test_native_rate_rule_ownership_is_actual_axis_not_whole_table(count,horizontal,offset):
+    from bonus_agent.adaptive_compiler import native_interval_form_rules
+    tid='ANY';rows=list(range(offset,offset+count))
+    if horizontal:
+        forms=[{'id':f'form{i}','layout':{'table':tid,'orientation':'columns','columns':[2,3],'band_row':1,'rate_row':r}} for i,r in enumerate(rows)]
+    else:
+        forms=[{'id':f'form{i}','layout':{'table':tid,'orientation':'rows','rows':rows,'band_column':1,'rate_column':i+2}} for i in range(3)]
+    table={'table':tid,'forms':forms};units={};rules={}
+    for row in [1,*rows,offset+count+1]:
+        uid=f'real-source-{row}';rid=f'rule-{row}'
+        units[uid]={'table':tid,'row':row,'text':str(row)}
+        rules[rid]={'unit':uid}
+    all_table,assigned=native_interval_form_rules(table,rules,units)
+    assert set(all_table)==set(rules)
+    for i,f in enumerate(forms):
+        expected=({f'rule-{rows[i]}','rule-1'} if horizontal else {f'rule-{r}' for r in rows})
+        assert set(assigned[f['id']])==expected
+    assert all(f'rule-{offset+count+1}' not in ids for ids in assigned.values())

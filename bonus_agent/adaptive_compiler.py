@@ -199,6 +199,37 @@ def native_interval_layouts(catalog):
     return result
 
 
+def native_interval_form_rules(table,phase_rules,units):
+    # Native vertical forms share the actual band rows but use different
+    # rate columns; horizontal forms share the band row but own their own
+    # physical rate row. A row's source obligation cannot be copied to its
+    # sibling rate form merely because they are on the same page.
+    tid=table['table'];forms={f['id']:f['layout'] for f in table['forms']}
+    assigned={name:[] for name in forms}
+    table_rules=[]
+    for rid,r in phase_rules.items():
+        unit=units[r['unit']]
+        if unit.get('table')!=tid:continue
+        table_rules.append(rid);row=unit.get('row')
+        if type(row) is not int:continue
+        for name,layout in forms.items():
+            physical_rows=set(layout.get('rows',[]))
+            if layout.get('orientation')=='columns':
+                physical_rows.update(x for x in (layout.get('rate_row'),layout.get('band_row')) if type(x) is int)
+            # Actual row contracts independently record which physical
+            # layouts contain the original native rate row.
+            proof=unit.get('native_interval_row_contract')
+            verified=bool(proof and proof.get('table')==tid and proof.get('physical_row')==row
+                          and proof.get('source_digest')==fingerprint(unit['text']))
+            if row not in physical_rows:continue
+            if verified and layout not in proof['layouts'] and row!=layout.get('band_row'):continue
+            assigned[name].append(rid)
+    # An operative native note outside the physical rate cells remains a
+    # separate rule for the later group compiler; it is never hidden by a
+    # blanket table-level link.
+    return table_rules,assigned
+
+
 def normalize_calculation_phases(catalog,units,obligations,*,legacy_role_units=False):
     """Route explicit calculation subjects after the actual table is known."""
     tables=native_interval_layouts(catalog)
@@ -5204,8 +5235,9 @@ class AdaptiveCompiler:
         policy={rid:r for rid,r in phase_rules.items() if not units[r['unit']].get('table') and
                 re.search(r'阶梯|累进|端点|边界|负数|负基数|最低档|低于|系数|系數',r['quote'])}
         for tid,table in tables.items():
-            rids=[rid for rid,r in phase_rules.items() if units[r['unit']].get('table')==tid]
-            if not rids:continue
+            rids,physical_form_rules=native_interval_form_rules(table,phase_rules,units)
+            actual_native_ids={rid for ids in physical_form_rules.values() for rid in ids}
+            if not actual_native_ids:continue
             # One physical table, one concise metadata contract. Its actual
             # rows and rate columns are compiled by the program, never copied
             # by Flash or the independent review.
@@ -5225,7 +5257,7 @@ class AdaptiveCompiler:
             low_rules=[rid for rid,r in policy.items() if positive_method=='whole' and re.search(r'低于最低档.{0,40}(?:取|采用)(?:最低档|第一档)',r['quote'])
                        and (topic:=re.match(r'\s*(?:\d+[.、]\s*)?([^，。；:：]{2,20})[：:]',r['quote'])) and _source_term(topic[1]) in physical_topic]
             method_rules=list(dict.fromkeys([*method_rules,*low_rules]))
-            def validate(v,forms=forms,rids=rids,method=positive_method,signed=signed,method_rules=method_rules,low_rules=low_rules):
+            def validate(v,forms=forms,rids=rids,physical_form_rules=physical_form_rules,method=positive_method,signed=signed,method_rules=method_rules,low_rules=low_rules):
                 contract(v,required=('schedules',),label='独立物理阶梯表元数据',owner=phase)
                 if not isinstance(v['schedules'],dict) or set(v['schedules'])!=set(forms):
                     raise ProgramError(f'必须为每个实际费率轴提供独立阶梯元数据，实际需要 {sorted(forms)}',owner=phase,kind='coverage')
@@ -5256,16 +5288,21 @@ class AdaptiveCompiler:
                         if type(e['default_shared']) is not bool or not set(ids)<=set(unresolved_endpoints):
                             raise ProgramError('结构化端点约定必须选择本阶段真实尚未绑定的端点原文；不能替代其他业务义务',owner=phase,kind='coverage',metric=name,rules=ids)
                         endpoint={'default_shared':e['default_shared'],'rules':ids,'labels':form['labels']}
-                    units={'raw':'元','wan':'万','yi':'亿','percent':'%','permille':'‰'}
-                    if s['bound_unit'] in units:
-                        iv=[parse_interval(x,percent=s['bound_unit'] in ('percent','permille'),unit=units[s['bound_unit']]) for x in form['labels']]
+                    unit_labels={'raw':'元','wan':'万','yi':'亿','percent':'%','permille':'‰'}
+                    if s['bound_unit'] in unit_labels:
+                        iv=[parse_interval(x,percent=s['bound_unit'] in ('percent','permille'),unit=unit_labels[s['bound_unit']]) for x in form['labels']]
                         iv.sort(key=lambda x:(x.lower is not None,x.lower or to_decimal(0)))
                         try:s['includes']=resolve_inclusions(iv,s['includes'],default_shared=endpoint.get('default_shared') if endpoint else None,continuous_amount=s['method']=='progressive' and not unresolved_endpoints)
                         except ValueError as exc:raise ProgramError(str(exc),owner=phase,kind='material' if '冲突' in str(exc) else 'coverage',metric=name) from exc
                         if iv[0].lower is None:s['below']='first'
                     selected=names(s.get('rules',[]),f'{name} 规则证据',phase,nonempty=False)
                     if not set(selected)<=set(phase_rules):raise ProgramError(f'{name} 阶梯元数据引用非本阶段规则',owner=phase,kind='coverage')
-                    s['rules']=list(dict.fromkeys([*rids,*method_rules,*selected]))
+                    own=physical_form_rules[name]
+                    foreign=[rid for rid in selected if units[phase_rules[rid]['unit']].get('table') and units[phase_rules[rid]['unit']].get('table')!=form['layout']['table']]
+                    if foreign:raise ProgramError('该费率轴引用了其他实际制度表的原生行，不能用别表费率原文证明本表数值；分类派发在后续实际指标绑定',owner=phase,kind='coverage',metric=name,rules=foreign,
+                        details={'failure_code':'native_form_rule_ownership','actual_layout':form['layout'],'actual_form_rules':own})
+                    nonnative=[rid for rid in selected if rid not in rids]
+                    s['rules']=list(dict.fromkeys([*own,*method_rules,*nonnative]))
                     if endpoint:enforce_endpoint_schedule(s,endpoint,owner=phase,schedule_id=name)
                 read_schedules(self.catalog,v['schedules'],owner=phase)
             task=f'adaptive/{phase}/schedule/{tid}'
@@ -5288,12 +5325,13 @@ class AdaptiveCompiler:
                 self.event(task,True,{'receipt':receipt,'proof':proof})
             else:reply=self.ask(task,phase,
                 {'period':self.period,'actual_table':table,'required_schedule_ids':list(forms),'table_rules':_compact({r:phase_rules[r] for r in rids}),
-                 'method_evidence':{rid:{'quote':r['quote'],'meaning':r['meaning']} for rid,r in policy.items()},'unresolved_endpoint_rules':_compact(unresolved_endpoints),'program_contract':{'method':positive_method,'negative':'signed' if signed else None,'below':'first' if low_rules else None,'actual_endpoint_policies':{name:endpoints[name] for name in forms if name in endpoints}}},
+                 'method_evidence':{rid:{'quote':r['quote'],'meaning':r['meaning']} for rid,r in policy.items()},'unresolved_endpoint_rules':_compact(unresolved_endpoints),'program_contract':{'method':positive_method,'negative':'signed' if signed else None,'below':'first' if low_rules else None,'actual_endpoint_policies':{name:endpoints[name] for name in forms if name in endpoints},'actual_form_rule_ownership':physical_form_rules}},
                 '只处理当前一张原生制度区间表的计算口径，不生成奖金公式，不复制任何档位数值或坐标。程序已确定各费率轴和完整原始单元格。'
                 '每个required_schedule_id返回 {"bound_unit":"raw/percent/permille/wan/yi","rate_unit":"raw/percent/permille","method":"whole/progressive","negative":"signed/zero/error","below":"first/zero/error","includes":[按区间下界从低到高的布尔值],"rules":[实际口径条款ID，可空]}。若unresolved_endpoint_rules的实际原文明示适用于本表的未标注共享端点口径，可附加endpoint_policy:{"default_shared":下档包含端点为true、上档包含为false,"rule_ids":[实际原文ID]}；程序按真实物理区间重算并核验，不需要生成恒真指标。独立复核必须核对该原文是否适用于此表，不能因金额连续就丢掉实际端点。'
+                'program_contract.actual_form_rule_ownership是按当前原生表实际行列生成的每个费率轴的只读原文义务，表格纵向共享档位行可以共享原文，横向不同费率行不互相串绑。选择实际额外公共/专属口径即可，不手工把全部table_rules复制到每个费率轴。'
                 '原始区间明确包含/不含端点时必须遵照实际文字。程序明确的端点归属和超额累进统一共享端点约定由程序负责，无需重复争论。程序确定method或negative时不得另改；区间为百分数时bound_unit=percent。累进金额和整档系数是不同模式。若实际规则确有影响金额而原件未明确的端点/算法，请提供具体业务问题和例子。'
                 '输出 {"schedules":{"实际schedule ID":上述元数据}}。不要输出bands、费率数组、坐标或新增指标。',validate)
-            _merge_map(fragment['schedules'],reply['schedules'],'阶梯表',phase);covered.update(rids)
+            _merge_map(fragment['schedules'],reply['schedules'],'阶梯表',phase);covered.update(actual_native_ids)
             covered.update(rid for s in reply['schedules'].values() for rid in s.get('endpoint_policy',{}).get('rule_ids',[]))
         return fragment,covered
 

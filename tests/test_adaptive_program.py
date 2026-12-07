@@ -1499,9 +1499,9 @@ def test_native_interval_schedules_are_compiled_by_actual_axis_not_copied_rates(
         [['毛利率范围','质量系数'],['10%以下','0.7'],['10%以上','1.2']])
     tables=native_interval_layouts(c)
     assert set(tables)=={'T1','T2'} and len(tables['T1']['forms'])==2
-    units={'T1R2':{'table':'T1','text':'100元以下 | 1% | 0.5%'},
+    units={'T1R2':{'table':'T1','row':2,'text':'100元以下 | 1% | 0.5%'},
            'R1':{'text':'按超额累进方式计算阶梯提成，负基数按阶梯照算。'},
-           'T2R2':{'table':'T2','text':'10%以下 | 0.7'},
+           'T2R2':{'table':'T2','row':2,'text':'10%以下 | 0.7'},
            'R2':{'text':'奖金总额 | 阶梯金额×质量系数'}}
     ob={'T1R2:1':{'unit':'T1R2','quote':units['T1R2']['text'],'meaning':'真实费率','phase':'project_policy','level':'primary','operation':'parameter'},
         'R1:1':{'unit':'R1','quote':units['R1']['text'],'meaning':'累计规则','phase':'project_policy','level':'primary','operation':'calculation'},
@@ -1527,7 +1527,7 @@ def test_named_factor_table_is_whole_lookup_even_inside_a_progressive_amount_pha
     from bonus_agent.adaptive_sources import read_schedules
     c=Catalog([]);c.tables['T1']=ParameterTable('T1','factors.docx',None,1,'检测系数按完整精度判档',
         [['检测分数','检测系数'],['X≥95','1.2'],['80≤X<95','1.0'],['X<80','0.5']])
-    units={'U':{'table':'T1','text':'X≥95 | 1.2'},'P':{'text':'任务金额按超额累进方式计算。'}}
+    units={'U':{'table':'T1','row':2,'text':'X≥95 | 1.2'},'P':{'text':'任务金额按超额累进方式计算。'}}
     rules={'r1':{'unit':'U','quote':units['U']['text'],'meaning':'系数','kind':'table','phase':'project_policy'},
            'r2':{'unit':'P','quote':units['P']['text'],'meaning':'累进金额','kind':'policy','phase':'project_policy'}}
     def request(task,data,prompt,validate,**kw):
