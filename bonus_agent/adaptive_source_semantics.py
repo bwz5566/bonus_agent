@@ -448,10 +448,51 @@ def verified_recipient_roster_collections(units):
         body=re.sub(r'^(?:[-*]|\d+[.、)])','',normalized(raw)).rstrip('。.;；')
         if not explicit_roster_collection(raw) or explicit_formulas(raw):continue
         if re.search(r'[。；;!！?？%=×÷]|扣(?:除|减|款)|冻结|停发|不发|暂扣|金额|费率|系数|比例|剔除|排除|不纳入|不参与|不收[取集]|不得|否则|除非|如果|若有|只有',body):continue
+        if re.search(r'(?:不|无需|无须|不用|免于|取消|禁止|停止|暂停)[^，,。；;]{0,8}(?:收取|收集|获取|取得|提供)',body):continue
         result[uid]={'file':u['file'],'where':u['where'],'actual_quote':raw,'source_digest':fingerprint(raw),
             'review_level':'person','review_allowed_operations':['population','binding','assignment'],
             'execution_route':{'phase':'roster','level':'person','operation':'assignment'},
             'meaning':'实际人员名单收集义务；只准备后续归属所需人员范围或名单关联，不产生金额，不改变主业务对象集合'}
+    return result
+
+
+def verified_report_formula_contexts(units):
+    """Identify exact output formula requirements already handled by the
+    report engine. This is routing evidence, NOT permission to omit a formula
+    or infer a financial rule from a column label.
+    """
+    from bonus_agent.adaptive_report_layout import report_plan
+    result={}
+    for uid,u in units.items():
+        if any(u.get(k) for k in ('superseded_entirely','structural_header','administrative_preamble','authority')):continue
+        raw=u.get('active_text',u['text'])
+        if context:=u.get('report_field_list'):
+            # The report plan itself proves that every operand is an actual
+            # named column of this physical list.
+            heading=context.get('text','')
+            if re.search(r'计算(?:列|字段)',heading) and re.search(r'Excel\s*公式|每列.{0,25}公式',heading,re.I):
+                plan=report_plan({uid:{'quote':raw,'formula':None}})
+                if plan and plan['derived']:
+                    result[uid]={'file':u['file'],'where':u['where'],'actual_quote':raw,'source_digest':fingerprint(raw),
+                        'actual_report_heading':deepcopy(context),'derived_columns':deepcopy(plan['derived']),
+                        'execution':'export_display_metric','meaning':'按已核算的实际字段公式生成报表展示列，并验证Excel公式；不另设项目奖金计算或改变资金总额'}
+                    continue
+        # A standard role-contribution formula explicitly specified as an
+        # output column is already emitted from the actual confirmed amount,
+        # role rate and individual share. Do not recognize other formulas
+        # (e.g. extra numerical adjustments) as this equivalence.
+        body=normalized(raw)
+        if not re.match(r'^(?:\d+[.、])?(?:分配列|人员分配列|角色分配列|角色金额列)[:：]',body):continue
+        m=re.search(r'(?:金额|原值)(?:写成|列示为|显示为|以)公式[（(]([^）)]+)[）)]',body)
+        if not m:continue
+        factors=re.split(r'[*×]',m[1])
+        alloc=r'(?:项目|合同|订单)?(?:正常|本期)?(?:可分配|分配)(?:提成|奖金|奖励)?金额'
+        role=r'(?:制度)?(?:角色|岗位)(?:比例|费率|份额)'
+        share=r'(?:名单|个人|人员|员工)(?:分配)?(?:比例|份额)'
+        if len(factors)!=3 or not all(any(re.fullmatch(pattern,x) for x in factors) for pattern in (alloc,role,share)):continue
+        result[uid]={'file':u['file'],'where':u['where'],'actual_quote':raw,'source_digest':fingerprint(raw),
+            'actual_formula':m[1],'execution':'export_verified_role_contribution',
+            'meaning':'实际报表展示已确认资金归属账的角色贡献公式；归属引擎和Excel回读必须核对同一金额、制度角色比例及名单个人份额，不新增一笔资金或第二道分配'}
     return result
 
 

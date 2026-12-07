@@ -783,7 +783,7 @@ class LLM:
     def _client(self, think: bool = False):
         timeout = self.think_timeout if think else self.timeout
         if limits:=NODE_REQUEST_LIMITS.get():
-            timeout=limits[0] if len(limits)>2 and limits[2]=='authorized_timeout_recovery' else min(timeout,limits[0])
+            timeout=limits[0] if len(limits)>2 and limits[2] in ('authorized_timeout_recovery','adaptive_progress_window') else min(timeout,limits[0])
         if self.run_budget is not None:
             timeout = self.run_budget.request_timeout(timeout)
         client = openai_client(self.base_url, self.api_key, timeout)

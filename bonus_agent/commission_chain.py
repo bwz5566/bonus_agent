@@ -28,6 +28,7 @@ from bonus_agent.commission_calculation import (SCOPE_FIELDS, REF_FIELDS, KEY, R
     calculate_basis, calculate_settlement)
 from bonus_agent.infra.atomic import write_text
 from bonus_agent.recovery import RunBudget, fingerprint
+from bonus_agent.adaptive_limits import DEFAULT_MODEL_STEPS
 from bonus_agent.llm import LLMError, RunBudgetError, BASIS_PART_REASONING, NODE_REQUEST_LIMITS
 from bonus_core.data.period import Period
 from bonus_core.engine.commission import rounded
@@ -1010,7 +1011,7 @@ def checkpoint_matches_source(checkpoint,*,mode,files,source_order,period,parent
 
 
 def run_chain(llm,paths,out,*,scenario,period=None,answers=None,resume=True,max_tokens=None,
-              max_steps=150,run_budget=None,on_step=None,should_stop=None,exclude=(),max_files=30,
+              max_steps=DEFAULT_MODEL_STEPS,run_budget=None,on_step=None,should_stop=None,exclude=(),max_files=30,
               message=None,instruction=None,by='',**kwargs):
     from bonus_agent.agent import Workspace,AgentResult,Step,_code_version
     from bonus_agent.auto import Inventory,collect_files
@@ -1462,11 +1463,14 @@ def run_chain(llm,paths,out,*,scenario,period=None,answers=None,resume=True,max_
         # Program-only validation of exact arithmetic/format is separate.
         # Actual model reviews use high reasoning on bounded current evidence,
         # not the previous global low-effort override.
-        # Transport/JSON truncation and an incoherent independent verdict are
-        # distinct protocol failures. Each has one bounded retry on the SAME
-        # candidate; neither spends a Flash/business reconstruction attempt.
-        protocol_retries=set();expanded_output=False
-        for protocol_attempt in range(3):
+        # Protocol recovery is separate from business correction. An actual
+        # length cutoff earns more output room, while a malformed response
+        # earns a compact/rebuilt response, without weakening the reviewer.
+        from bonus_agent.adaptive_limits import (request_allowance,next_output_floor,PROTOCOL_ATTEMPTS,
+            JSON_RECOVERY_ATTEMPTS,VERDICT_RECOVERY_ATTEMPTS)
+        protocol_retries=set();length_floor=0;json_retries=0;verdict_retries=0
+        protocol_limit=PROTOCOL_ATTEMPTS if adaptive else 3
+        for protocol_attempt in range(protocol_limit):
             target=model;seen_routes=set()
             while think and getattr(target,'think_llm',None) is not None and id(target) not in seen_routes:
                 seen_routes.add(id(target));target=target.think_llm
@@ -1475,25 +1479,19 @@ def run_chain(llm,paths,out,*,scenario,period=None,answers=None,resume=True,max_
                     details={'failure_code':'review_thinking_required','task':node,'actual_model':target.name,'blocked_without_request':True})
             thought_body=getattr(target,'think_body',None) or {}
             tag=BASIS_PART_REASONING.set((target,'high' if semantic_check else 'low')) if think and 'reasoning_effort' in thought_body else None
-            # A scoped contract review must not consume the entire case window
-            # in one 900-second request. The job budget still takes precedence;
-            # unknown provider usage remains reserved and is not auto-retried.
+            # The original 16K clamp truncated real Pro reasoning, and the
+            # purported expansion returned exactly the same 16K. Increase
+            # the actual allowance and request window, while keeping the
+            # job's hard time/token budget and known context/model limits.
+            messages=[{'role':'system','content':system},{'role':'user','content':dump(payload)}]
             output_limit=8192
             if adaptive:
-                # Do not impose the old 8k hard ceiling on all tasks or
-                # unconditionally enlarge every response. The configured
-                # reasoning budget (bounded to 16k) and one actual length
-                # counterexample determine the allowance. The provider's
-                # known output maximum, context and job budget still win.
-                if think:output_limit=max(output_limit,min(16384,int(getattr(target,'think_max_tokens',8192))))
-                if expanded_output:output_limit=16384
-                if advertised:=getattr(target,'_max_output_tokens',None):output_limit=min(output_limit,int(advertised))
-            limits=NODE_REQUEST_LIMITS.set((300 if semantic_check else 240 if think else 180,output_limit)) if adaptive else None
+                wall,output_limit=request_allowance(target,think=think,semantic=semantic_check,packet={'messages':messages},length_floor=length_floor)
+            limits=NODE_REQUEST_LIMITS.set((wall,output_limit,'adaptive_progress_window')) if adaptive else None
             before=vars(model.usage).copy()
             def delta():return {k:getattr(model.usage,k,0)-before.get(k,0) for k in ('prompt_tokens','completion_tokens','latency_s')}
             try:
                 from bonus_agent.context import ContextBudgetError,guard_packet
-                messages=[{'role':'system','content':system},{'role':'user','content':dump(payload)}]
                 guard_packet({'messages':messages},target,output_tokens=output_limit if adaptive else max(8192,getattr(target,'think_max_tokens',8192) if think else 8192))
                 guard(model_request=True,task=node)
                 try:raw=model.chat_json(messages,max_tokens=output_limit,think=think)
@@ -1526,29 +1524,31 @@ def run_chain(llm,paths,out,*,scenario,period=None,answers=None,resume=True,max_
                 # the structured response; split eligible oversized facets.
                 if not re.search(r'finish_reason=length|没有 JSON 对象|JSON.*(?:解析|不完整)',str(exc),re.I):raise
                 length='finish_reason=length' in str(exc);budget_stop=bool(budget.check(llm))
-                # A complete-looking non-review response can still be
-                # malformed JSON. After one compact retry, change the
-                # actual route to the configured reasoning model for THIS
-                # node, never replay the whole case. The resulting candidate
-                # still receives the normal full local + independent review.
-                alternate=bool(adaptive and not review and not length and not budget_stop and 'json' in protocol_retries and 'json_alternate' not in protocol_retries and getattr(model,'think_llm',None) is not None)
-                exhausted=budget_stop or 'json' in protocol_retries and not alternate
-                split=adaptive and length and split_on_length
+                alternate=bool(adaptive and not review and not length and not budget_stop and json_retries>=1 and 'json_alternate' not in protocol_retries and getattr(model,'think_llm',None) is not None)
+                actual_output=int(model.last_call.get('requested_output_tokens') or output_limit)
+                grown_floor=next_output_floor(actual_output) if adaptive and length else length_floor
+                grown_limit=request_allowance(target,think=think,semantic=semantic_check,packet={'messages':messages},length_floor=grown_floor)[1] if adaptive and length else actual_output
+                growth=adaptive and length and grown_limit>actual_output
+                split=adaptive and length and split_on_length and (not growth and json_retries>=1 or json_retries>=JSON_RECOVERY_ATTEMPTS)
+                exhausted=(budget_stop or protocol_attempt+1>=protocol_limit or json_retries>=(JSON_RECOVERY_ATTEMPTS if adaptive else 1)
+                    or length and json_retries>=1 and not growth and not split)
                 details={'node':node,'model':model.name,'finish_reason':model.last_call.get('finish_reason'),'input_tokens':model.last_call.get('actual_input_tokens'),
                          'output_tokens':delta()['completion_tokens'],'requested_output_tokens':model.last_call.get('requested_output_tokens',output_limit),
                          'candidate_digest':fingerprint(full_candidate if review_facet is not None else candidate) if candidate is not None else None,
-                         'thinking':think,'split_requested':split,**getattr(exc,'json_diagnostic',{}),
+                         'thinking':think,'split_requested':split,'next_output_limit':grown_limit if growth else None,**getattr(exc,'json_diagnostic',{}),
                          **({'alternate_model':model.think_llm.name} if alternate else {})}
                 exc.protocol_details=details
                 event(node+'/协议恢复',False,{'error':str(exc),'actual_protocol':details,'action':'保持原候选，按真实审核职责拆片' if split else '输出协议恢复已耗尽，保留候选和已通过回执' if exhausted else '重复收到畸形JSON；当前最小编制任务切换已配置的思考模型，仍需完整程序校验和独立审核' if alternate else '同一最小任务仅重试短完整JSON；实际长度截断时适当增加输出余量'+('，保持独立深度思考' if semantic_check else '，关闭额外思考')},model=model,request=dict(model.last_call),usage_delta=delta(),review_base=candidate if review else None)
                 if split or exhausted:raise
+                json_retries+=1
                 if alternate:
                     protocol_retries.add('json_alternate');think=True
                     payload['output_protocol_recovery']={'previous_model':model.name,'actual_parse_failure':getattr(exc,'json_diagnostic',{}),'constraint':'只重建当前完整JSON合同，不改变任何真实规则、金额或来源；不得输出审批结论'}
                     system+='\n当前任务两次真实回复无法解析。请按同一实际证据独立重建一个完整JSON对象，仔细配对括号、分隔符和引号；不添加无依据字段，不省略原文义务。'
                     guard(task=node);continue
-                protocol_retries.add('json');expanded_output=adaptive and length
-                think=semantic_check;system+='\n上次响应截断/不是完整JSON。本次只输出所需短JSON，不输出长分析或与当前节点无关内容。'
+                protocol_retries.add('json')
+                if growth:length_floor=grown_floor
+                think=semantic_check or 'json_alternate' in protocol_retries;system+='\n上次响应截断/不是完整JSON。本次只输出所需短JSON，不输出长分析或与当前节点无关内容。'
                 if observation_mode:system+='没有差异输出complete=true、空findings和简短assessment；有实际差异返回最小真实补丁及复验方案。'
                 elif review and candidate is not None:system+='独立审核无修改输出PASS及具体核验依据；有实际反例只返回最小真实补丁及复验方案，不重复整份候选。'
                 elif review:system+='保持本节点独立审核协议，简明说明实际证据、结论及真实错误时的修改和复验方案。'
@@ -1557,14 +1557,14 @@ def run_chain(llm,paths,out,*,scenario,period=None,answers=None,resume=True,max_
             except ProgramError as exc:
                 if exc.details.get('failure_code')=='context_budget':raise
                 if not exc.details.get('review_protocol'):raise
-                exhausted='review' in protocol_retries or bool(budget.check(llm))
+                exhausted=verdict_retries>=(VERDICT_RECOVERY_ATTEMPTS if adaptive else 1) or protocol_attempt+1>=protocol_limit or bool(budget.check(llm))
                 event(node+'/协议恢复',False,{'error':str(exc),'response':raw,
                     'action':'独立复核协议重试已耗尽，保留原候选' if exhausted else '保留原候选，仅要求独立复核给出明确判定或实际补丁'},
                     model=model,request=dict(model.last_call),review_base=candidate,usage_delta=delta())
                 if exhausted:
                     exc.details={**exc.details,'local_attempts_exhausted':True,'candidate_digest':fingerprint(candidate)}
                     raise
-                protocol_retries.add('review');think=semantic_check or bool(adaptive and review and candidate is not None)
+                protocol_retries.add('review');verdict_retries+=1;think=semantic_check or bool(adaptive and review and candidate is not None)
                 payload['review_protocol_error']={'identified':str(exc),'received_status':raw.get('status') if isinstance(raw,dict) else None,
                     'candidate_digest':fingerprint(candidate),'actual_path_evidence':exc.details.get('cause')}
                 if adaptive and review and candidate is not None:
@@ -1602,14 +1602,14 @@ def run_chain(llm,paths,out,*,scenario,period=None,answers=None,resume=True,max_
         pending=state.setdefault('adaptive_mapping_pending',{})
         root_input=state['task_inputs'][name]
         saved=pending.get(name,{})
-        seen={fingerprint(work)};revisions=0;split_count=0
+        seen={repairs.candidate_progress(work)};revisions=0;split_count=0
         if saved.get('inputs')==root_input and saved.get('digest')==fingerprint(work) and saved.get('identity')==identity:
             chunk_size=max(1,min(DEFAULT_FIELD_CHUNK,int(saved.get('field_chunk',DEFAULT_FIELD_CHUNK))))
             rule_chunk=max(1,min(12,int(saved.get('rule_chunk',12))))
-            revisions=int(saved.get('revisions',0));split_count=int(saved.get('split_count',0));seen.update(saved.get('seen',[]))
+            revisions=int(saved.get('revisions',0));split_count=int(saved.get('split_count',0));seen.update(saved.get('progress_digests',[]))
         def save_pending():
             pending[name]={'inputs':root_input,'identity':identity,'reviewer':checker.name,'candidate':copy.deepcopy(work),
-                'digest':fingerprint(work),'field_chunk':chunk_size,'rule_chunk':rule_chunk,'revisions':revisions,'split_count':split_count,'seen':sorted(seen)}
+                'digest':fingerprint(work),'field_chunk':chunk_size,'rule_chunk':rule_chunk,'revisions':revisions,'split_count':split_count,'progress_digests':sorted(seen)}
             event(name+'/分片待审核合同',True,{'inputs':root_input,'candidate_digest':pending[name]['digest'],'field_chunk':chunk_size,'rule_chunk':rule_chunk,
                 'actual_revisions':revisions,'action':'仅保存本地校验通过、尚待完整独立复核的真实合同；不会继承财务或模型通过判定'})
         save_pending()
@@ -1651,7 +1651,7 @@ def run_chain(llm,paths,out,*,scenario,period=None,answers=None,resume=True,max_
                         # facet. Split the actual field/rule group, not the
                         # same full contract or its financial formula.
                         too_large=isinstance(exc,LLMError) and 'finish_reason=length' in str(exc) or isinstance(exc,ProgramError) and exc.details.get('failure_code')=='context_budget'
-                        if too_large and split_count<3 and ((facet['kind']=='fields' and chunk_size>1) or (facet['kind']=='global' and rule_chunk>1 and len(facet['rule_ids'])>1)):
+                        if too_large and ((facet['kind']=='fields' and chunk_size>1) or (facet['kind']=='global' and rule_chunk>1 and len(facet['rule_ids'])>1)):
                             old_sizes=(chunk_size,rule_chunk)
                             if facet['kind']=='fields':chunk_size=max(1,chunk_size//2)
                             else:rule_chunk=max(1,rule_chunk//2)
@@ -1660,9 +1660,6 @@ def run_chain(llm,paths,out,*,scenario,period=None,answers=None,resume=True,max_
                         raise
                     if unresolved_questions(response):return work,response,None
                     if response.get('status')=='REVISE':
-                        if revisions>=3:
-                            raise ProgramError('独立分片审核已达到有限实质修订次数，仍有真实反例；保留最新实际合同和未解决审核意见',owner=owner,kind='contract',
-                                details={'failure_code':'review_facet_no_progress','facet':fid,'task':name,'local_attempts_exhausted':True,'actual_candidate_digest':fingerprint(work),'actual_review':response})
                         validate_facet_review(facet,response,work,owner=owner)
                         revised=reviewed_candidate(task,work,response,facet['input'],owner=owner,adaptive=True)
                         plan=build_repair_plan(graph,owner,[name],advice=review_advice(response,owner=owner,task=task),
@@ -1670,11 +1667,11 @@ def run_chain(llm,paths,out,*,scenario,period=None,answers=None,resume=True,max_
                         event(task+'/审核修复方案',True,{'plan':plan,'status':'PROPOSED','action':'真实分片修改先重验完整合同，再深度复核受影响片段'})
                         preserve_explicit_source_columns(catalog,work,revised,owner=owner)
                         validator(revised)
-                        digest=fingerprint(revised)
-                        if digest in seen:
+                        digest=fingerprint(revised);progress=repairs.candidate_progress(revised)
+                        if progress in seen:
                             raise ProgramError('分片审核补丁没有产生新的可验证合同或回到已尝试版本；不能把重复修订当成通过',owner=owner,kind='contract',
                                 details={'failure_code':'review_facet_no_progress','facet':fid,'task':name,'local_attempts_exhausted':True,'actual_candidate_digest':digest,'actual_review':response})
-                        seen.add(digest);revisions+=1;work=revised;changed=True
+                        seen.add(progress);revisions+=1;work=revised;changed=True
                         event(task+'/补丁重验',True,{'review_input':key,'actual_patches':response['patches'],'new_candidate_digest':digest,'repair_plan':plan,
                             'action':'完整合同实际校验通过；重新独立核对受影响片段后才可产生最终PASS'});save_pending();break
                     proof={'status':'PASS','reviewer':checker.name,'task':task,'input':key,'fragment_digest':fingerprint(facet['candidate']),
@@ -1686,9 +1683,9 @@ def run_chain(llm,paths,out,*,scenario,period=None,answers=None,resume=True,max_
             if len(final_proofs)!=len(facets):raise ProgramError('分片独立复核缺少实际片段回执',owner=owner,kind='coverage')
             finalized=fingerprint(work);validator(work)
             if fingerprint(work)!=finalized:
-                digest=fingerprint(work)
-                if digest in seen or revisions>=3:raise ProgramError('完整合同在有限修订后仍不稳定，不能保存独立审核通过',owner=owner,kind='contract',details={'failure_code':'review_facet_no_progress','task':name,'local_attempts_exhausted':True})
-                seen.add(digest);revisions+=1;save_pending();continue
+                progress=repairs.candidate_progress(work)
+                if progress in seen:raise ProgramError('完整合同规范化回到已审核或尝试的相同执行版本，不能保存独立审核通过',owner=owner,kind='contract',details={'failure_code':'review_facet_no_progress','task':name,'local_attempts_exhausted':True})
+                seen.add(progress);revisions+=1;save_pending();continue
             if any(not p.get('semantic_review') for p in final_proofs):raise ProgramError('分片复核缺少本版实际深度审核请求证据',owner=owner,kind='coverage')
             final={'candidate_digest':fingerprint(work),'reviewer':checker.name,'facets':[{'id':f['id'],'task':p['task'],'input':p['input'],'response_digest':p['response_digest'],'rules':f['rule_ids'],'semantic_review':p['semantic_review']} for f,p in zip(facets,final_proofs)]}
             final['digest']=fingerprint(final);state.setdefault('adaptive_mapping_reviews',{})[name]=final
@@ -1706,7 +1703,7 @@ def run_chain(llm,paths,out,*,scenario,period=None,answers=None,resume=True,max_
                 return {},{}  # A different real counterexample is not a repeated failure.
         old_error=copy.deepcopy(handoff['diagnostic']);count=handoff.get('repeat_count',1)
         old_details=dict(old_error.get('details') or {})
-        if count>=2:
+        if handoff.get('status')=='BLOCKED' or not handoff.get('status') and count>=2:
             # A click alone cannot constitute a new repair. A new source,
             # actual answer, rule, task or executable version changes inputs.
             old_details.update(local_attempts_exhausted=True,blocked_without_request=True,repeat_count=count,task=name)
@@ -1720,7 +1717,16 @@ def run_chain(llm,paths,out,*,scenario,period=None,answers=None,resume=True,max_
         # Reuse only exact current node execution+sources, not mere successful
         # status from a previous amount or unverified candidate.
         owner=owner or name
+        from bonus_agent.adaptive_limits import SOURCE_REVIEW_ATTEMPTS
         from bonus_agent.adaptive_audit import VERSION as AUDIT_VERSION,review_evidence
+        def check_source_retry(seen,exc,raw,attempt,task):
+            from bonus_agent.adaptive_diagnostics import semantic_failure_identity
+            sig=fingerprint({'issue':semantic_failure_identity(exc.diagnostic()),'candidate':repairs.candidate_progress(raw)})
+            if sig in seen or attempt+1>=SOURCE_REVIEW_ATTEMPTS:
+                exc.details={**exc.details,'task':task,'local_attempts_exhausted':True,'no_progress_signature':sig,
+                    'actual_audit_attempts':attempt+1}
+                raise exc
+            seen.add(sig)
         if adaptive and name=='adaptive/source_inventory':
             from bonus_agent.adaptive_questions import inventory_answer_ids
             answer_ids=inventory_answer_ids(ws.questions)
@@ -1759,6 +1765,7 @@ def run_chain(llm,paths,out,*,scenario,period=None,answers=None,resume=True,max_
                 claimed_links=data.get('program_verified_nonexecuting_source_links',{});proved_links={u:e for u,e in claimed_links.get('units',{}).items() if u in audit_units}
                 claimed_notations=data.get('program_verified_formula_notations',{});proved_notations={u:e for u,e in claimed_notations.get('units',{}).items() if u in audit_units}
                 claimed_collections=data.get('program_verified_recipient_roster_collections',{});proved_collections={u:e for u,e in claimed_collections.get('units',{}).items() if u in audit_units}
+                claimed_report_formulas=data.get('program_verified_report_formula_contexts',{});proved_report_formulas={u:e for u,e in claimed_report_formulas.get('units',{}).items() if u in audit_units}
                 literals={u:f for u,f in data.get('program_observed_literal_formulas',{}).items() if u in audit_units}
                 destination_routes={u:v for u,v in data.get('program_verified_recipient_destinations',{}).items() if u in audit_units}
                 audit_input={'period':label,'units':audit_units}
@@ -1766,6 +1773,7 @@ def run_chain(llm,paths,out,*,scenario,period=None,answers=None,resume=True,max_
                 if proved_links:audit_input['program_verified_nonexecuting_source_links']={'version':claimed_links.get('version'),'units':proved_links}
                 if proved_notations:audit_input['program_verified_formula_notations']={'version':claimed_notations.get('version'),'units':proved_notations}
                 if proved_collections:audit_input['program_verified_recipient_roster_collections']={'version':claimed_collections.get('version'),'units':proved_collections}
+                if proved_report_formulas:audit_input['program_verified_report_formula_contexts']={'version':claimed_report_formulas.get('version'),'units':proved_report_formulas}
                 if literals:audit_input['program_observed_literal_formulas']=literals
                 if destination_routes:audit_input['program_verified_recipient_destinations']=destination_routes
                 source_rechecks=repairs.pending_source_rechecks(state,audit_units)
@@ -1783,7 +1791,8 @@ def run_chain(llm,paths,out,*,scenario,period=None,answers=None,resume=True,max_
                     **({'recipient_destination_routes':destination_routes[uid]} if uid in destination_routes else {}),
                     **({'nonexecuting_source_link':proved_links[uid]} if uid in proved_links else {}),
                     **({'reference_formula_notation':proved_notations[uid]} if uid in proved_notations else {}),
-                    **({'recipient_roster_collection':proved_collections[uid]} if uid in proved_collections else {})}) for uid,u in audit_units.items()}
+                    **({'recipient_roster_collection':proved_collections[uid]} if uid in proved_collections else {}),
+                    **({'report_formula_context':proved_report_formulas[uid]} if uid in proved_report_formulas else {})}) for uid,u in audit_units.items()}
                 prior_audit=audits.get(audit_key,{})
                 if prior_audit.get('audit_policy')==AUDIT_VERSION and prior_audit.get('digest')==fingerprint(prior_audit.get('proposal')) and isinstance(prior_audit.get('proposal'),dict):
                     source_audit=copy.deepcopy(prior_audit['proposal']);preflight_rule_candidate(audit_units,source_audit)
@@ -1823,11 +1832,13 @@ def run_chain(llm,paths,out,*,scenario,period=None,answers=None,resume=True,max_
                         if proved_links:audit_input['program_verified_nonexecuting_source_links']={'version':claimed_links.get('version'),'units':{u:v for u,v in proved_links.items() if u in pending}}
                         if proved_notations:audit_input['program_verified_formula_notations']={'version':claimed_notations.get('version'),'units':{u:v for u,v in proved_notations.items() if u in pending}}
                         if proved_collections:audit_input['program_verified_recipient_roster_collections']={'version':claimed_collections.get('version'),'units':{u:v for u,v in proved_collections.items() if u in pending}}
+                        if proved_report_formulas:audit_input['program_verified_report_formula_contexts']={'version':claimed_report_formulas.get('version'),'units':{u:v for u,v in proved_report_formulas.items() if u in pending}}
                         if literals:audit_input['program_observed_literal_formulas']={u:v for u,v in literals.items() if u in pending}
                         if destination_routes:audit_input['program_verified_recipient_destinations']={u:v for u,v in destination_routes.items() if u in pending}
                     _,old_failure=prior_local_repair(audit_task,owner,audit_key)
                     audit_feedback=dump(old_failure) if old_failure else ''
-                    for audit_attempt in range(2) if pending else ():
+                    audit_failures=set()
+                    for audit_attempt in range(SOURCE_REVIEW_ATTEMPTS) if pending else ():
                         # Not supplied with `candidate` or a previous answer.
                         # The independent reviewer derives its own duties from
                         # the actual source quotes before seeing Flash's work.
@@ -1843,7 +1854,7 @@ def run_chain(llm,paths,out,*,scenario,period=None,answers=None,resume=True,max_
                             except ProgramError as exc:
                                 if exc.details.get('failure_code') not in ('already_authorized_source_decision','false_parameter_table_absence'):raise
                                 audit_feedback=dump(exc.diagnostic());event(audit_task,False,{'diagnostic':exc.diagnostic(),'attempt':audit_attempt+1,'action':'当前实际原件已提供问题所称缺项，只重编本规则片段，不需要财务答复'})
-                                if audit_attempt:raise
+                                check_source_retry(audit_failures,exc,raw,audit_attempt,audit_task)
                                 continue
                         raw.pop('questions',None)
                         try:
@@ -1852,8 +1863,7 @@ def run_chain(llm,paths,out,*,scenario,period=None,answers=None,resume=True,max_
                         except ProgramError as exc:
                             audit_feedback=dump(exc.diagnostic())
                             event(audit_task,False,{'diagnostic':exc.diagnostic(),'attempt':audit_attempt+1})
-                            if audit_attempt:
-                                exc.details={**exc.details,'task':audit_task,'local_attempts_exhausted':True};raise
+                            check_source_retry(audit_failures,exc,raw,audit_attempt,audit_task)
                             continue
                         audits[audit_key]={'proposal':jsonable(source_audit),'digest':fingerprint(source_audit),'reviewer':checker.name,'unit_keys':unit_keys,'recovered_unit_receipts':recovered_evidence,
                             'actual_source_effect_digest':source_proof.get('digest') if isinstance(source_proof,dict) else None,'audit_policy':AUDIT_VERSION,'semantic_review':source_review_proof}
@@ -1915,8 +1925,8 @@ def run_chain(llm,paths,out,*,scenario,period=None,answers=None,resume=True,max_
                         if uid in proved:packet['program_verified_source_effects']={'version':claimed.get('version'),'units':{uid:proved[uid]}}
                         if uid in literals:packet['program_observed_literal_formulas']={uid:literals[uid]}
                         if uid in destination_routes:packet['program_verified_recipient_destinations']={uid:destination_routes[uid]}
-                        audit_feedback=''
-                        for attempt in range(2):
+                        audit_feedback='';audit_failures=set()
+                        for attempt in range(SOURCE_REVIEW_ATTEMPTS):
                             raw=ask(checker,task,packet,instructions+'\n【原文审核结论冲突，回到实际证据生产者】两份独立审核对同一实际原文是否产生核算义务意见相反。'
                                 '不能默认较早或较晚的判断正确，也不能把审核建议当作财务授权。重新核对本单元完整真实原文及相邻来源，区分条件、公式、费率、实际业务义务、标题和图表标签。'
                                 'actual_native_parameter_tables是与本原文同页或实际关联的原生表格证据。标题可能确定费率表的比较口径，即使不是单独公式，也必须保留该参数表实际对象、条件和关系，不能将其当成无关装饰。'
@@ -1934,13 +1944,13 @@ def run_chain(llm,paths,out,*,scenario,period=None,answers=None,resume=True,max_
                                 except ProgramError as exc:
                                     if exc.details.get('failure_code') not in ('already_authorized_source_decision','false_parameter_table_absence'):raise
                                     audit_feedback=dump(exc.diagnostic())
-                                    if attempt:raise
+                                    check_source_retry(audit_failures,exc,raw,attempt,task)
                                     continue
                             trial=copy.deepcopy(raw);trial.pop('questions',None)
                             try:preflight_rule_candidate({uid:unit},trial)
                             except ProgramError as exc:
                                 audit_feedback=dump(exc.diagnostic());event(task,False,{'actual_counterexample':exc.diagnostic(),'attempt':attempt+1})
-                                if attempt:raise
+                                check_source_retry(audit_failures,exc,raw,attempt,task)
                                 continue
                             selected=trial['units'][uid]
                             source_resolution_records[key]={'policy':SOURCE_RECONCILIATION_POLICY,'source_digest':fingerprint(unit),'unit':uid,
@@ -2033,7 +2043,8 @@ def run_chain(llm,paths,out,*,scenario,period=None,answers=None,resume=True,max_
                 try:
                     recovered=copy.deepcopy(pending['candidate']);validator(recovered)
                     if fingerprint(recovered)==pending['digest']:
-                        draft=recovered;pending_deep_review=pending;semantic_revisions=int(pending.get('revision_count',1));revised_versions.add(repairs.candidate_progress(recovered))
+                        draft=recovered;pending_deep_review=pending;semantic_revisions=int(pending.get('revision_count',1))
+                        revised_versions.update(pending.get('progress_digests',[]));revised_versions.add(repairs.candidate_progress(recovered))
                         event(name+'/修复后审核接续',True,{'plan':pending['plan'],'candidate_digest':pending['digest'],'action':'同源实际修改已通过程序校验，只续跑独立深度复核，不重复编制'})
                 except (ProgramError,ChainError,ValueError,TypeError,KeyError,IndexError):pass
                 if pending_deep_review and pending_deep_review.get('route_reconciliation_exhausted'):
@@ -2239,11 +2250,18 @@ def run_chain(llm,paths,out,*,scenario,period=None,answers=None,resume=True,max_
                     original=exc.diagnostic();obj.clear();obj.update(repaired)
                     event(name+'/actual_source_window_repair',True,{'actual_counterexample':original,'actual_authorization':evidence,
                         'action':'仅按本批真实原文明示范围修复不属于本期的原始行读取；完整合同重验后仍进入独立复核'})
-        # Structural outline churn is not progress on an executable
-        # contract; keep its existing finite three-attempt planning gate.
+        # Valid, genuinely new reviewer corrections are not local failures.
+        # They may continue within the actual job's resource budget. Failed
+        # compilation has a separate wider, progress-aware allowance.
+        from bonus_agent.adaptive_limits import STRUCTURAL_ATTEMPTS
         local_progress=repairs.LocalFailureProgress(extend_on_executable_progress=not structure_only) if adaptive else None
-        for attempt in range(local_progress.hard_limit+3 if local_progress else 3):
-            if local_progress and pending_deep_review is None and not local_progress.can_attempt(max(0,attempt-semantic_revisions)):break
+        attempt=-1;initial_semantic_revisions=semantic_revisions
+        while True:
+            attempt+=1
+            local_attempt_index=max(0,attempt-(semantic_revisions-initial_semantic_revisions))
+            if not adaptive and attempt>=3:break
+            if adaptive and not local_progress.can_attempt(local_attempt_index):break
+            if structure_only and local_attempt_index>=STRUCTURAL_ATTEMPTS:break
             reviewed_original=None;replacement_applied=False;invalid='';validation_error=None;review=None;rejected_raw_digest=None
             try:
                 if draft is None:
@@ -2300,7 +2318,7 @@ def run_chain(llm,paths,out,*,scenario,period=None,answers=None,resume=True,max_
                     feedback=invalid;state.setdefault('feedback',{})[name]=feedback
                     event(name+'/typed_symbol_preflight',False,{'diagnostic':validation_error.diagnostic(),
                         'action':'先由编制者按真实字段范围修复；不发送已知不可执行的候选给独立复核','attempt':attempt+1})
-                    if not local_progress.observe(validation_error.diagnostic(),draft) or not local_progress.can_attempt(attempt+1):
+                    if not local_progress.observe(validation_error.diagnostic(),draft) or not local_progress.can_attempt(local_attempt_index+1):
                         validation_error.details={**d,'task':name,'local_attempts_exhausted':True,'no_progress_signature':typed}
                         raise validation_error
                     if typed in seen_typed_symbols:
@@ -2474,13 +2492,14 @@ def run_chain(llm,paths,out,*,scenario,period=None,answers=None,resume=True,max_
                 if adaptive and review.get('status')=='REVISE':
                     digest=fingerprint(draft);semantic_revisions+=1
                     effective_digest=repairs.candidate_progress(draft)
-                    if semantic_revisions>3 or effective_digest in revised_versions and not (route_conflicts or effective_conflicts):
-                        raise ProgramError('深度审核的有限修订未形成新的实际候选；保留具体方案，不反复应用同一修改',owner=owner,kind='contract',
+                    if reviewed_original is not None:revised_versions.add(repairs.candidate_progress(reviewed_original))
+                    if effective_digest in revised_versions and not (route_conflicts or effective_conflicts):
+                        raise ProgramError('深度审核没有形成新的实际执行候选，或回到已经尝试的版本；保留具体方案，不重复应用同一修改',owner=owner,kind='contract',
                             details={'failure_code':'review_repair_no_progress','task':name,'local_attempts_exhausted':True,'repair_plan':plan})
                     revised_versions.add(effective_digest)
                     prior_conflicts=(pending_deep_review or {}).get('route_reconciliation',[])
                     prior_effective=(pending_deep_review or {}).get('effective_repair_reconciliation',[])
-                    pending_deep_review={'inputs':inputs,'epoch':source_binding_epoch(state),'candidate':jsonable(draft),'digest':digest,'plan':plan,'revision_count':semantic_revisions,
+                    pending_deep_review={'inputs':inputs,'epoch':source_binding_epoch(state),'candidate':jsonable(draft),'digest':digest,'plan':plan,'revision_count':semantic_revisions,'progress_digests':sorted(revised_versions),
                         **({'route_reconciliation':prior_conflicts+route_conflicts} if prior_conflicts or route_conflicts else {}),
                         **({'effective_repair_reconciliation':prior_effective+effective_conflicts} if prior_effective or effective_conflicts else {})}
                     state.setdefault('adaptive_review_pending',{})[name]=pending_deep_review
@@ -2519,7 +2538,7 @@ def run_chain(llm,paths,out,*,scenario,period=None,answers=None,resume=True,max_
                     actual_error.details={**actual_error.details,'actual_output_protocol':exc.protocol_details,'task':name}
                     feedback=dump(actual_error.diagnostic());draft=None;rejected_previous_review=None
                     event(name,False,{'diagnostic':actual_error.diagnostic(),'actual_protocol':exc.protocol_details,'action':'保留此前真实程序反例；按实际责任重新编制/调整公式分组，不把后续半截回复当成新的材料问题','attempt':attempt+1})
-                    if attempt<2:continue
+                    if local_progress.can_attempt(local_attempt_index+1):continue
                     actual_error.details['local_attempts_exhausted']=True
                     raise actual_error from exc
                 if adaptive and actual_error is not None:
@@ -2551,7 +2570,7 @@ def run_chain(llm,paths,out,*,scenario,period=None,answers=None,resume=True,max_
                     event(name,False,{'diagnostic':exc.diagnostic(),'action':'实际前置依赖或子记录粒度已有程序证据，交由程序重新调度；不再次请求模型或提问财务'})
                     raise
                 if exc.details.get('local_attempts_exhausted'):
-                    if exc.details.get('review_protocol') and attempt<2:
+                    if exc.details.get('review_protocol') and local_attempt_index<STRUCTURAL_ATTEMPTS-1:
                         if invalid and reviewed_original is None:
                             # The actual candidate failed independently of
                             # the review envelope. Preserve THAT concrete
@@ -2598,12 +2617,13 @@ def run_chain(llm,paths,out,*,scenario,period=None,answers=None,resume=True,max_
             last_program_error.details={**last_program_error.details,'task':name,'local_attempts_exhausted':True}
             raise last_program_error
         if adaptive and feedback and not str(feedback).startswith(('已手动停止','达到最大步数')):
-            raise ProgramError(f'{name}：三次局部候选校验未通过，最后反例：{feedback}',owner=owner,kind='contract',
+            raise ProgramError(f'{name}：局部候选未取得可验证进展（实际尝试 {attempt} 次），最后反例：{feedback}',owner=owner,kind='contract',
                 details={'local_attempts_exhausted':True,'task':name,'counterexample':feedback})
         raise ChainError(f'{name}：三次局部候选校验未通过，最后反例：{feedback}')
 
     def independent_review(name,data,instructions):
         review_tickets=[];repair_epoch=''
+        from bonus_agent.adaptive_limits import FINAL_REVIEW_PROTOCOL_ATTEMPTS,RUNTIME_DISTINCT_REPAIR_LIMIT
         from bonus_agent.adaptive_audit import deep_receipt,review_evidence,review_advice
         if adaptive:
             from bonus_agent.adaptive_review import (current_review_tickets,verified_counterexample,ReviewEvidenceError,
@@ -2690,7 +2710,13 @@ def run_chain(llm,paths,out,*,scenario,period=None,answers=None,resume=True,max_
             if not adaptive:raise ChainError(issue)
             raise ProgramError(issue,owner=name,kind='contract',
                 details={'review_protocol':True,'task':name,'local_attempts_exhausted':True,'last_review':review})
-        for attempt in range(2):
+        final_review_limit=FINAL_REVIEW_PROTOCOL_ATTEMPTS if adaptive else 2
+        rejected_protocols=set()
+        def check_final_retry(issue,r,attempt):
+            sig=fingerprint({'issue':issue,'response':repairs.candidate_progress(r)})
+            if sig in rejected_protocols or attempt+1>=final_review_limit:review_protocol_stop(issue,r)
+            rejected_protocols.add(sig)
+        for attempt in range(final_review_limit):
             r=ask(checker,name,data,instructions,review=True,think=True,feedback=feedback)
             issue='';verified=None;resolutions=[];advice=None
             if unresolved_questions(r):
@@ -2722,7 +2748,7 @@ def run_chain(llm,paths,out,*,scenario,period=None,answers=None,resume=True,max_
                 feedback=issue+(' 已提供真实资金图、rule_coverage、全对象校验与代表项目；核对实际证据而非假定遗漏。' if name=='basis_review' else ' 已提供实际 review_scope、identity_source_rules 和 identity_checks；只核对真实对象及其原文，不因抽样或允许的同名而重做名单。')
                 event(name+'/复核反例证据',False,{'identified':r.get('reason',''),'missing':issue,'impact':'未撤销已通过的责任合同；只重新核实本次复核意见'})
                 protocol_retry=True
-                if attempt:review_protocol_stop(feedback,r)
+                check_final_retry(feedback,r,attempt)
                 continue
             if r.get('status')!='PASS' or not requests:break
             try:
@@ -2730,7 +2756,7 @@ def run_chain(llm,paths,out,*,scenario,period=None,answers=None,resume=True,max_
                 break
             except rv.RevisionError as exc:
                 feedback=str(exc)
-                if attempt:review_protocol_stop(feedback,r)
+                check_final_retry(feedback,r,attempt)
                 # Source-ID/format errors are protocol errors, not a reason to
                 # send the entire financial context through deeper reasoning.
                 protocol_retry=True
@@ -2767,7 +2793,11 @@ def run_chain(llm,paths,out,*,scenario,period=None,answers=None,resume=True,max_
             else:
                 count=state['revisions'].get(owner,0)+1;state['revisions'][owner]=count
                 tasks=[owner];state.setdefault('feedback',{})[owner]=r['reason']
-            if count>2:
+            repeated=False
+            if adaptive:
+                current=ticket['attempts'][-1]
+                repeated=any(a.get('contract_digests')==current.get('contract_digests') and a.get('observed')==current.get('observed') for a in ticket['attempts'][:-1])
+            if repeated or count>(RUNTIME_DISTINCT_REPAIR_LIMIT if adaptive else 2):
                 if adaptive:
                     c=verified;ticket['status']='BLOCKED'
                     raise ProgramError(f'{owner} 独立复核的有限责任修订仍未取得一致：{r["reason"]}',owner=name,kind='contract',

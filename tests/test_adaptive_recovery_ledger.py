@@ -84,10 +84,23 @@ def test_distinct_real_local_failures_have_bounded_independent_repair_space():
     assert p.observe(issue('missing_coverage'),{'column':'D'})
     assert not p.observe(issue('missing_coverage'),{'column':'D','reason':'new wording'})
     q=LocalFailureProgress()
-    for i in range(8):
+    for i in range(q.hard_limit):
         if not q.can_attempt(i):break
         q.observe(issue('different_'+str(i)),{'column':str(i)})
-    assert not q.can_attempt(8)
+    assert not q.can_attempt(q.hard_limit)
+
+
+def test_actual_distinct_contracts_across_rounds_continue_but_cycles_block():
+    state={};d=diagnostic()
+    for i in range(1,6):
+        assert record(state,d,i,contract=f'actual-contract-{i}')['status']=='OPEN'
+    assert record(state,d,6,contract='actual-contract-2')['status']=='BLOCKED'
+    local={};d=diagnostic()
+    for i in range(1,5):
+        d['details']['candidate_progress']=f'local-real-{i}'
+        assert record(local,d,i,'local_contract',contract=None)['status']=='OPEN'
+    d['details']['candidate_progress']='local-real-2'
+    assert record(local,d,5,'local_contract',contract=None)['status']=='BLOCKED'
 
 
 def test_upgrade_recovers_actual_reviewer_patch_only_as_new_candidate():

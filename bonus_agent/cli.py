@@ -31,6 +31,7 @@
 from __future__ import annotations
 
 import argparse
+from bonus_agent.adaptive_limits import DEFAULT_MODEL_STEPS
 import json
 import math
 import os
@@ -141,7 +142,7 @@ def main(argv=None) -> int:
     p.add_argument("--model")
     p.add_argument("--checker", help="交叉验证（独立复读、独立算式）用的另一个模型，如 qwen-a；不写就用主模型自己验证")
     p.add_argument("--max-parallel", type=int, default=2, help="同时最多运行几个案卷")
-    p.add_argument("--max-steps", type=int, default=600, help="每轮最多多少次模型请求（自适应核算；审计日志不计入），默认 600；累计token和时间上限仍生效")
+    p.add_argument("--max-steps", type=int, default=DEFAULT_MODEL_STEPS, help=f"每轮最多多少次模型请求（自适应核算；审计日志不计入），默认 {DEFAULT_MODEL_STEPS}；累计token和时间上限仍生效")
     p.add_argument("--max-tokens", type=int, default=8_000_000,
                    help="每个网页案卷的累计 token 上限，默认 800 万，跨续跑和服务重启保留用量")
     p.add_argument("--no-timeout-recovery", action="store_true",help="关闭有预算的单请求墙时自动恢复；默认仅确证的墙时超时可额外请求一次，原未知额度保留")
@@ -167,7 +168,7 @@ def main(argv=None) -> int:
     p.add_argument("--out", required=True, help="案卷目录：每轮的输出、问题和工作区都在这里，下一轮接着用")
     p.add_argument("--new", action="store_true", help="忽略案卷目录里上一轮的工作，从头开始")
     p.add_argument("--max-files", type=int, default=30, help="一批最多处理的文件数，防止误传整个目录")
-    p.add_argument("--max-steps", type=int, default=150, help="安全上限：自适应核算每轮实际模型请求数，其他工作流为工具步数；完成即停")
+    p.add_argument("--max-steps", type=int, default=DEFAULT_MODEL_STEPS, help=f"安全上限：自适应核算每轮实际模型请求数，其他工作流为工具步数；默认 {DEFAULT_MODEL_STEPS}，完成即停")
     p.add_argument("--max-tokens", type=int, default=4_000_000, help="模型费用上限；普通CLI默认新增窗口，网页案卷默认累计，以--budget-scope为准")
     p.add_argument("--budget-scope", choices=('case','window'), help="case=案卷累计额度；window=本次新增额度。两者均保留此前已用及未确认预留记录")
     p.add_argument("--max-seconds", type=float, help="本次作业的秒数上限，覆盖主模型、独立复核和纠错请求")

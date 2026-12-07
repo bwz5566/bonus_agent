@@ -47,6 +47,7 @@ from bonus_agent.case_preflight import check_period_files, settings_explanation
 from bonus_agent.material_roles import (active_material_paths, material_role_report, reference_explanation,
     isolate_reference_material, confirm_changed_input, reference_file_report, role_source_digest)
 from bonus_agent.recovery import fingerprint as evidence_hash
+from bonus_agent.adaptive_limits import DEFAULT_MODEL_STEPS, MAX_STEP_CONTINUATIONS
 
 ROLES = {"editor": "传材料、答复问题、运行、按模板计算", "approver": "确认结果、发布规则版本"}
 MODES = {"author": "编制", "compute": "计算"}
@@ -290,8 +291,8 @@ class Job:
 class Runner:
     """每个案卷同时只跑一轮；全局最多同时跑 max_parallel 轮（大模型调用量大）。"""
 
-    def __init__(self, store: Store, llm_factory: Callable[[], object], max_parallel: int = 2, max_steps: int = 600,
-                 max_tokens: int = 4_000_000, auto_continue: int = 2, registry=None, *,
+    def __init__(self, store: Store, llm_factory: Callable[[], object], max_parallel: int = 2, max_steps: int = DEFAULT_MODEL_STEPS,
+                 max_tokens: int = 4_000_000, auto_continue: int = MAX_STEP_CONTINUATIONS, registry=None, *,
                  unlimited_case_tokens: Iterable[str] = (),auto_timeout_recovery: bool=True):
         from bonus_agent.scenarios import Registry
         self.store, self.llm_factory = store, llm_factory
@@ -537,7 +538,7 @@ class Runner:
                                instruction=instruction, scenario=scenario, period=meta.get("period"), run_budget=budget)
                 auto = 0
                 # 仅步数用完允许续跑；重复失败和无进展是终止条件，不能在外层清零重试。
-                while not message and not instruction and auto < self.auto_continue and retryable(ar.error) and not job.cancel:
+                while not message and not instruction and self.max_steps>0 and auto < self.auto_continue and retryable(ar.error) and not job.cancel and not budget.check(llm):
                     auto += 1
                     self.store.audit(job.cid, job.by, "本轮结束", round=ar.round, status=ar.status, error=ar.error)
                     self.store.chat_add(job.cid, "agent", "智能体",
@@ -1097,7 +1098,7 @@ def review_section(cid: str, out: Path, csrf: str, can_mark: bool) -> str:
 
 
 def create_app(root: str | Path, llm_factory: Callable[[], object], *, max_parallel: int = 2, model_name: str = "",
-               max_steps: int = 600, max_tokens: int = 4_000_000, scenario_dirs: list[str | Path] | None = None,
+               max_steps: int = DEFAULT_MODEL_STEPS, max_tokens: int = 4_000_000, scenario_dirs: list[str | Path] | None = None,
                unlimited_case_tokens: Iterable[str] = (),auto_timeout_recovery: bool=True):
     """scenario_dirs：另外的场景目录（如财务维护的共享目录）；数据目录下的 scenarios/ 总会用上，规则版本和记忆默认写在那里。"""
     from fastapi import Depends, FastAPI, HTTPException, Request

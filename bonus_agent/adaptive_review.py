@@ -217,7 +217,8 @@ def open_review_ticket(state,review_name,owner,counterexample,*,epoch,round_numb
     # Durable state is JSON. Preserve decimal precision as the same string
     # representation used by the existing case ledger, never as float.
     counterexample=json.loads(json.dumps(counterexample,ensure_ascii=False,default=str))
-    attempts.append({'round':round_number,'observed':counterexample['verified_actual'],'contract_digests':{k:fingerprint(state.get('specs',{}).get(k)) for k in tasks},'reason':reason})
+    from bonus_agent.adaptive_recovery import candidate_progress
+    attempts.append({'round':round_number,'observed':counterexample['verified_actual'],'contract_digests':{k:candidate_progress(state.get('specs',{}).get(k)) for k in tasks},'reason':reason})
     ticket={'id':key,'kind':'independent_counterexample','review':review_name,'epoch':epoch,'owner':owner,'tasks':tasks,'counterexample':counterexample,
         'initial_observation':old.get('initial_observation',counterexample['verified_actual']),'attempts':attempts,'status':'OPEN'}
     if advice is not None:

@@ -31,6 +31,7 @@ from bonus_agent import case as cs, clauses as cl, failure, fixes, lint
 from bonus_agent import facts as fx
 from bonus_agent.extract_rules import Extraction, Question, check_quotes, prompt
 from bonus_agent.llm import LLM, LLMError, RunBudgetError, image_part, parse_json
+from bonus_agent.adaptive_limits import DEFAULT_MODEL_STEPS
 from bonus_core.data.mapping import DatasetMapping, apply_mapping
 from bonus_core.data.population import prepare as apply_patches
 from bonus_core.data.table_detect import (ROW_ID, add_row_ids, combine_columns, normalize_unpivot_share_columns,
@@ -5247,7 +5248,7 @@ def _answers_text(answers: list[dict] | None) -> str:
 
 
 def _run_agent(llm: LLM, paths: list[str | Path], out_dir: str | Path | None = None, *,
-              answers: list[dict] | None = None, max_steps: int = 150, max_history_chars: int | None = None,
+              answers: list[dict] | None = None, max_steps: int = DEFAULT_MODEL_STEPS, max_history_chars: int | None = None,
               max_files: int = MAX_FILES, max_tokens: int | None = 4_000_000, exclude: list[str | Path] = (),
               on_step: Callable[[int, Step], None] | None = None, resume: bool = True,
               should_stop: Callable[[], bool] | None = None, instruction: str | None = None,

@@ -267,6 +267,8 @@ def test_recipient_collection_review_aliases_do_not_change_canonical_execution(e
     '收取订单奖金分配名单；销售人员奖金=合同金额×实际比例',
     '只有资格人员才能收取项目提成分配名单',
     '收取订单奖金分配名单后按50%分配金额',
+    '无需收集订单奖金分配名单',
+    '不需要获取合同奖金分配名单',
 ])
 def test_monetary_and_eligibility_rules_are_not_collection_review_aliases(raw):
     from bonus_agent.adaptive_source_semantics import verified_recipient_roster_collections

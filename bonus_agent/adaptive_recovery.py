@@ -199,11 +199,14 @@ def record_source_semantic_failure(state,chunk,diagnostic,*,epoch,profile,round_
     key=fingerprint({'epoch':epoch,'profile':profile,'sources':sorted(w['digest'] for w in witnesses),'failure':fact})[:24]
     records=state.setdefault('repair_tickets',{});old=records.get(key,{})
     attempts=list(old.get('attempts',[]))
-    attempts.append({'round':round_number,'task':d.get('task'),'diagnostic':plain(diagnostic)})
+    from bonus_agent.adaptive_limits import LOCAL_SAME_INPUT_ROUND_LIMIT
+    progress=d.get('candidate_progress')
+    repeated=any(a.get('progress')==progress for a in attempts)
+    attempts.append({'round':round_number,'task':d.get('task'),'diagnostic':plain(diagnostic),'progress':progress})
     t={'id':key,'kind':'source_semantic','profile':profile,'epoch':epoch,'task':d.get('task') or 'scope_mapping',
        'owner':'scope_mapping','failure_code':failure_code(diagnostic),'source_witnesses':witnesses,
        'diagnostic':plain(diagnostic),'attempts':attempts,
-       'status':'BLOCKED' if len(attempts)>=2 or d.get('effective_repair_exhausted') or d.get('blocked_without_request') else 'OPEN'}
+       'status':'BLOCKED' if repeated or len(attempts)>LOCAL_SAME_INPUT_ROUND_LIMIT or d.get('effective_repair_exhausted') or d.get('blocked_without_request') else 'OPEN'}
     records[key]=t
     return t
 
@@ -342,23 +345,25 @@ class LocalFailureProgress:
     the same counterexample. This envelope distinguishes a sequence of
     different concrete compiler failures within a single invocation.
     """
-    hard_limit=8
+    from bonus_agent.adaptive_limits import LOCAL_FAILURE_BACKSTOP as hard_limit
     def __init__(self,*,extend_on_executable_progress=True):
-        self.allowance=3;self.failures={};self.last=None;self.observations=0
+        from bonus_agent.adaptive_limits import LOCAL_INITIAL_ATTEMPTS
+        self.allowance=LOCAL_INITIAL_ATTEMPTS;self.failures={};self.last=None;self.observations=0
         self.extend_on_executable_progress=extend_on_executable_progress
 
     def can_attempt(self,index):return index<min(self.allowance,self.hard_limit)
 
     def observe(self,diagnostic,candidate):
+        from bonus_agent.adaptive_limits import LOCAL_DISTINCT_VERSIONS_PER_ISSUE
         issue=fingerprint(semantic_failure_identity(diagnostic))
         progress=candidate_progress(candidate);key=(issue,progress)
         self.observations+=1
         previous=self.failures.get(issue,[])
         repeated=progress in previous
-        if self.extend_on_executable_progress and not previous and self.last is not None and self.last[1]!=progress:
+        if self.extend_on_executable_progress and not repeated and self.last is not None and self.last[1]!=progress:
             self.allowance=min(self.hard_limit,self.allowance+1)
         self.failures.setdefault(issue,[]).append(progress);self.last=key
-        return (not repeated and len(self.failures[issue])<3
+        return (not repeated and len(self.failures[issue])<LOCAL_DISTINCT_VERSIONS_PER_ISSUE
                 and self.observations<self.hard_limit)
 
 
@@ -636,6 +641,8 @@ def record_contract_failure(state,diagnostic,*,task,inputs,epoch,profile,round_n
     extra attempt. A changed rule/source/executable version is a new scope.
     """
     if kind not in ('local_contract','runtime_contract'):raise ValueError('unknown repair kind')
+    from bonus_agent.adaptive_limits import RUNTIME_DISTINCT_REPAIR_LIMIT,LOCAL_SAME_INPUT_ROUND_LIMIT,EPISODE_DISTINCT_REPAIR_LIMIT
+    if kind=='local_contract' and contract is None:contract=(diagnostic.get('details') or {}).get('candidate_progress')
     key=semantic_ticket_id(profile=profile,epoch=epoch,task=task,diagnostic=diagnostic,kind=kind)
     records=state.setdefault('repair_tickets',{});old=records.get(key,{})
     if kind=='local_contract' and old.get('inputs')!=inputs:
@@ -649,13 +656,14 @@ def record_contract_failure(state,diagnostic,*,task,inputs,epoch,profile,round_n
             attempts=[{'round':legacy.get('round',0),'inputs':inputs,'contract':None,'diagnostic':plain(legacy.get('diagnostic',diagnostic)),'migration':True} for _ in range(legacy.get('repeat_count',0))]
     attempt={'round':round_number,'inputs':inputs,'contract':contract,'diagnostic':plain(diagnostic)}
     if dependencies is not None:attempt['dependencies']=deepcopy(dependencies)
-    unchanged=bool(attempts and attempts[-1].get('contract')==contract and kind=='runtime_contract')
     same_observation=bool(attempts and attempts[-1].get('round')==round_number and attempts[-1].get('inputs')==inputs and attempts[-1].get('contract')==contract)
+    unchanged=(kind=='runtime_contract' or not same_observation) and any(a.get('contract')==contract for a in attempts)
     if not same_observation or kind=='runtime_contract':attempts.append(attempt)
-    limit=2
-    # Runtime: 1st detection can initiate a repair; a repeated identical
-    # contract immediately stops, otherwise at most two actual repair paths.
-    blocked=unchanged or (len(attempts)>limit if kind=='runtime_contract' else len(attempts)>=limit)
+    # A real new contract version earns additional repair capacity; a
+    # repeated executable version (including A -> B -> A) is still a stop.
+    # Unknown progress is not evidence that clicking retry changed anything.
+    limit=RUNTIME_DISTINCT_REPAIR_LIMIT if kind=='runtime_contract' else LOCAL_SAME_INPUT_ROUND_LIMIT
+    blocked=unchanged or len(attempts)>limit or same_observation and old.get('status')=='BLOCKED'
     t={'id':key,'kind':kind,'profile':profile,'epoch':epoch,'task':task,'inputs':inputs,
        'owner':diagnostic.get('owner'),'tasks':list(tasks) or [task], 'failure_code':failure_code(diagnostic),
        'signature':fingerprint(semantic_failure_identity(diagnostic)),'diagnostic':plain(diagnostic),
@@ -674,7 +682,7 @@ def record_contract_failure(state,diagnostic,*,task,inputs,epoch,profile,round_n
         episode_id=fingerprint({'epoch':epoch,'profile':profile,'actual_failure':fact})[:24]
         episode=state.setdefault('repair_episodes',{}).setdefault(episode_id,{'attempts':[],'status':'OPEN'})
         episode['attempts'].append({'ticket':key,'owner':diagnostic.get('owner'),'tasks':list(t['tasks']),'contract':contract})
-        if len(episode['attempts'])>4:
+        if len(episode['attempts'])>EPISODE_DISTINCT_REPAIR_LIMIT:
             t['status']='BLOCKED';episode['status']='BLOCKED'
         t['episode_id']=episode_id
     records[key]=t
@@ -686,7 +694,7 @@ def record_contract_failure(state,diagnostic,*,task,inputs,epoch,profile,round_n
 def handoff_view(ticket):
     return {'inputs':ticket['inputs'],'signature':ticket['signature'],'round':ticket['attempts'][-1]['round'],
         'repeat_count':len(ticket['attempts']),'failure_code':ticket['failure_code'],'diagnostic':deepcopy(ticket['diagnostic']),
-        'ticket_id':ticket['id']}
+        'ticket_id':ticket['id'],'status':ticket['status']}
 
 
 def local_handoff(state,task,inputs):

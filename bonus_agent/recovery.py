@@ -231,7 +231,7 @@ def _feedback_report(result):
 
 _TABLE_SOURCE_ERRORS = {'parameter.ref', 'parameter.order'}
 _OPTIONAL_BUDGET = ContextVar('optional_model_budget', default=(None, None))
-DEFAULT_JOB_SECONDS = 120 * 60
+from bonus_agent.adaptive_limits import DEFAULT_JOB_SECONDS, TIMEOUT_RECOVERIES_PER_JOB, MAX_RECOVERY_WALL_SECONDS
 
 
 def unacknowledged_read_timeout(failure):
@@ -532,8 +532,9 @@ class RunBudget:
         Do not release the original uncertain reservation, replay a late
         response, reset an allowance, or clear any other budget/usage error.
         This policy is explicitly enabled by interactive finite-budget jobs.
-        A repeated timeout on the same real packet (or four recoveries in a
-        job) is still a stopping condition. No provider switch is inferred.
+        A repeated timeout on the same real packet (or the job-wide allowance of
+        distinct, separately reserved recoveries) is still a stopping condition.
+        No provider switch is inferred.
         """
         with self._lock:
             if not self.auto_timeout_recovery or not self.max_tokens or not self.max_seconds:return None
@@ -544,14 +545,14 @@ class RunBudget:
             actual=self._last_unknown_reservation
             if actual.get('sequence')!=failure.get('budget_request_sequence') or not actual.get('amount'):return None
             key=fingerprint({'model':model,'packet':packet})
-            if key in self._timeout_recovery_keys or len(self._timeout_recoveries)>=4:return None
+            if key in self._timeout_recovery_keys or len(self._timeout_recoveries)>=TIMEOUT_RECOVERIES_PER_JOB:return None
             current=self.snapshot();remaining=current['remaining_seconds'];tokens=current['remaining_tokens']
             progress=self.model_step_status()
             if progress['limit'] is not None and progress['used']>=progress['limit']:return None
             if tokens is None or tokens<actual['amount'] or remaining is None:return None
             # A longer bounded window is a materially different strategy,
             # not another identical five-minute retry. Keep the job deadline.
-            new_deadline=min(600.0,float(deadline)*2,remaining-5.0)
+            new_deadline=min(float(MAX_RECOVERY_WALL_SECONDS),float(deadline)*2,remaining-5.0)
             if new_deadline<float(deadline)+30:return None
             rec={'model':model,'packet_digest':key,'actual_request_failure':copy.deepcopy(failure),
                  'original_deadline_seconds':deadline,'new_deadline_seconds':new_deadline,

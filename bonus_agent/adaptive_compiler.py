@@ -5432,7 +5432,7 @@ class AdaptiveCompiler:
             if rechecks:={u:source_rechecks[u]['diagnostic'] for u in chunk if u in source_rechecks}:
                 data['actual_source_rechecks']=rechecks
             from bonus_agent.adaptive_source_semantics import (actual_source_effect_witness,verified_nonexecuting_source_links,
-                verified_reference_formula_notations,verified_recipient_roster_collections,SOURCE_SEMANTIC_VERSION)
+                verified_reference_formula_notations,verified_recipient_roster_collections,verified_report_formula_contexts,SOURCE_SEMANTIC_VERSION)
             if source_effects:=actual_source_effect_witness(chunk,source_semantic_recognizers()):
                 links=verified_nonexecuting_source_links(chunk,source_effects)
                 if links:data['program_verified_nonexecuting_source_links']={'version':'source_review_links_v1','units':links}
@@ -5442,6 +5442,8 @@ class AdaptiveCompiler:
                 data['program_verified_formula_notations']={'version':'source_review_notations_v1','units':notations}
             if collections:=verified_recipient_roster_collections(chunk):
                 data['program_verified_recipient_roster_collections']={'version':'source_review_roster_collection_v1','units':collections}
+            if report_formulas:=verified_report_formula_contexts(chunk):
+                data['program_verified_report_formula_contexts']={'version':'source_review_report_formulas_v1','units':report_formulas}
             if recipient_routes:=verified_recipient_destination_routes(chunk):
                 data['program_verified_recipient_destinations']=recipient_routes
             # Even where a formula's ultimate responsibility needs semantic
@@ -5461,6 +5463,7 @@ class AdaptiveCompiler:
                 'program_verified_nonexecuting_source_links 是当前实物表格、原文标题和唯一完整公式之间已证明的关联，只需输出context、clauses=[]；程序在真实计算合同中保留关联并只执行同一公式一次，不是删除真实系数条件。核对关系是否有实际反例，不要把内部覆盖义务误判成新增计算。\n'
                 'program_verified_formula_notations 是实际原文明确声明的参考工作簿公式结构。其kind可表述为formula或policy，二者在本类真实来源中不改变计算；不要要求把参考表列地址直接绑定为当前输入字段。保留实际舍入/计算口径原文，真正可执行的公式由当前材料和变量绑定编制。\n'
                 'program_verified_recipient_roster_collections 是原件中已证明的纯人员分配名单收集。保持person层级，审核可用population、binding或assignment描述该名单义务，程序保留同一个roster覆盖责任；不增加一笔金额归属，不改变主业务对象范围。只对实际名单收集适用，不扩展到有金额、扣减或比例条件的条款。\n'
+                'program_verified_report_formula_contexts 是当前原件明确要求以Excel公式列示的报表字段，程序依据真实输出标题、表达式、已有字段或标准角色原值公式证明其执行位置。仍完整保留公式及输出义务，按实际字段绑定、计算、写入并核验公式；审核保留report/report及export（真实核对可用report/validation），不要因附带算式把报表说明重复提升为主对象计奖或第二次人员分配。若其他实际业务规则确未定义资金或归属，指出缺的真实规则和责任，而非删除公式或重分类已证明的报表义务。\n'
                 '枚举严格分开：level只有source、primary、person、report；kind只有policy、formula、table、validation、output；parameter只属于operation。表格比例行通常是kind=table；实际适用到的主对象或人员决定level，而不是因为来源是参数表就归source。繁简混排的多行文字可用source_line（从1计的实际行号或连续行号列表）代替quote，程序直接取原件；不要改写引文。\n'
                 '若单元已包含真实财务authority.owner，它仅表示财务正式指定的责任节点；程序会按该节点确定phase和level，你只需提取实际原文义务及其操作，不需要另行更改内部路由。原生制度表的table_header及title是实际上下文；区间表头仅表示结构，制度费率、角色份额、考核系数必须进入各自真实计算，而非原始业务表绑定。提成/奖金总额、可分配及暂扣资金公式在前置指标完成后归资金层；人员汇总另属人员层。\n'
                 '层级：source只表示原始表、关联键、主集合及数据完整性；primary是在订单/项目/实际主对象上计算金额、比率、汇总、舍入；person是确认上游归属后按实际员工/收款人汇总，计奖系数、预发抵扣、人员应得与实发、零人员覆盖和全部角色名单，也包含一单仅归属一个人的直接归属。report只表示输出要求。人员层运算不能放到项目层。实际逐对象求和不能只登记原始数据绑定。\n'

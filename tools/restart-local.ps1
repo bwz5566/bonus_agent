@@ -1,7 +1,7 @@
 param(
     [ValidatePattern('^[A-Za-z0-9_.-]+$')][string]$Model = 'deepseek-flash',
     [string]$DataDir = 'D:\bonus_data',
-    [ValidateRange(1,10000)][int]$MaxSteps = 600
+    [ValidateRange(1,10000)][int]$MaxSteps = 2000
 )
 $ErrorActionPreference = 'Stop'
 $project = (Get-Item -LiteralPath (Join-Path $PSScriptRoot '..')).FullName

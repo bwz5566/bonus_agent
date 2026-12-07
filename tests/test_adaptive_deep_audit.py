@@ -98,6 +98,8 @@ def test_formal_entry_requests_high_thinking_from_first_review_through_repair_re
     assert c.patch_rechecked and c.corrections==1
     assert checker.packets and all(think and packet['extra_body']=={'thinking':{'type':'enabled'},'reasoning_effort':'high'} for _,packet,think in checker.packets)
     assert len([p for p in checker.packets if p[0]=='reference_mapping'])==2  # length retry did not downgrade
+    outputs=[packet['max_tokens'] for node,packet,_ in checker.packets if node=='reference_mapping']
+    assert outputs[0]>=32768 and outputs[1]>outputs[0]  # a real cutoff gets real extra room
     s=rv.state_of(cs.load_case(out));assert deep_receipt(s['receipts']['basis_review'])
     assert s['adaptive_review_plans']['adaptive/hold_policy/group/amounts']['status']=='VERIFIED'
     assert deep_receipt(s['receipts']['adaptive/hold_policy/group/amounts'])
@@ -150,3 +152,33 @@ def test_interrupted_post_patch_review_resumes_same_validated_candidate(tmp_path
     assert second.status=='AWAITING_TOTAL_CONFIRMATION' and c.resumed,second.error
     assert c.compiles==compiles
     s=rv.state_of(cs.load_case(out));assert deep_receipt(s['receipts'][node]) and node not in s['adaptive_review_pending']
+
+
+def test_more_than_three_distinct_valid_report_revisions_complete_formal_run(tmp_path):
+    class ManyCorrections(Contracts):
+        def __init__(self):
+            super().__init__();self.bad_gross=False;self.reports=0
+        def reviewer(self,msg):
+            p=json.loads(msg[-1]['content'])
+            if p['current_node']=='adaptive/export/layout' and self.reports<5:
+                current=deepcopy(p['candidate'])
+                # Each iteration adds a real already-computed field, not
+                # cosmetic wording or an invented amount.
+                mid=['sales_net','collect_factor','gross','reserve','net'][self.reports]
+                label=self.plan['metrics'][mid]['label']+'（独立核验列）'
+                current['columns'].append({'label':label,'source':{'ref':mid},'rules':[self.rid('output')]})
+                self.reports+=1
+                return json.dumps({'status':'REVISE','reason':f'实际已核算字段 {mid} 的输出核验列需补齐',
+                    'replacement':current},ensure_ascii=False)
+            return super().reviewer(msg)
+    c=ManyCorrections();m=FakeLLM(c.primary,name='fixture-flash');m.checker_llm=FakeLLM(c.reviewer,name='fixture-pro')
+    paths=_write_sources(tmp_path/'materials');out=tmp_path/'case';scenario=SimpleNamespace(execution=ADAPTIVE_MODE,files=[],rule_store=None)
+    first=run_agent(m,paths,out,scenario=scenario,period='2027-01',max_steps=300)
+    assert first.status=='AWAITING_TOTAL_CONFIRMATION',first.error
+    s=rv.state_of(cs.load_case(out));cs.confirm_totals(out,SCHEME,rv.receipt_token(s),'虚构验收审批')
+    final=run_agent(m,paths,out,scenario=scenario,period='2027-01',max_steps=300)
+    assert final.status=='OK',final.error
+    s=rv.state_of(cs.load_case(out));node='adaptive/export/layout'
+    assert c.reports==5 and deep_receipt(s['receipts'][node])
+    assert sum(e['node']==node+'/修复待深度复核' for e in s['events'])==5
+    assert len([c for c in s['specs'][node]['columns'] if '独立核验列' in c['label']])==5
