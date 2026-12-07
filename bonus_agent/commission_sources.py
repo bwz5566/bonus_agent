@@ -272,6 +272,7 @@ class ParameterTable:
     row_offset: int = 0
     col_offset: int = 0
     physical_sheet: Sheet | None = None
+    source_location: str = ''
 
     def cell(self, row, col):
         if type(row) is not int or type(col) is not int or not (1 <= row <= len(self.rows)) or not (1 <= col <= len(self.rows[row-1])):
@@ -283,6 +284,8 @@ class ParameterTable:
     def location(self, row, col):
         if self.sheet_name:
             return f'{self.file}/{self.sheet_name}!{get_column_letter(col+self.col_offset)}{row+self.row_offset}'
+        if self.source_location:
+            return f'{self.file}/{self.source_location}/R{row}.C{col}'
         return f'{self.file}/P{self.page}.T{self.table}.R{row}.C{col}'
 
     def profile(self):
@@ -413,11 +416,11 @@ class Catalog:
                     doc = parse_any(path)
                     title=''
                     for idx, block in enumerate(doc.blocks,1):
-                        place=str(block.page if block.page is not None else idx)
+                        place=block.where or str(block.page if block.page is not None else idx)
                         self._block(path.name,place,str(block.text or ''))
                         if block.kind=='text':title=block.text[:240]
                         if block.kind in ('table','chart') and block.cells:
-                            deferred_tables.append((path.name,block.page or idx,idx,title,[[string(x) for x in r] for r in block.cells]))
+                            deferred_tables.append((path.name,block.page or idx,idx,title,[[string(x) for x in r] for r in block.cells],block.where or ''))
                         if block.kind=='image':
                             # Keep the actual bytes out of the text/model inventory.
                             if block.image:
@@ -437,8 +440,8 @@ class Catalog:
                       for i in range(h,len(sheet.rows)+1)]
                 tid=f'T{len(self.tables)+1}'
                 self.tables[tid]=ParameterTable(tid,sheet.file,0,1,f'{sheet.file} / {sheet.name}',rows,sheet.name,h-1,physical_sheet=sheet)
-        for file,page,index,title,rows in deferred_tables:
-            tid=f'T{len(self.tables)+1}';self.tables[tid]=ParameterTable(tid,file,page,index,title,rows)
+        for file,page,index,title,rows,*locations in deferred_tables:
+            tid=f'T{len(self.tables)+1}';self.tables[tid]=ParameterTable(tid,file,page,index,title,rows,source_location=locations[0] if locations else '')
         for file,place,text in deferred_blocks:self._block(file,place,text)
 
     def _block(self, file, place, text):

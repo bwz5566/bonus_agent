@@ -22,9 +22,12 @@ class Block:
     # Preserve physical cells as well as the human-readable Markdown. The
     # numerical rule compiler must not re-extract values from rendered text.
     cells: list[list] | None = None
+    # OOXML has no reliable physical page numbers. For recovered nested
+    # structures use the actual body/table/cell path instead of inventing one.
+    where: str | None = None
 
     def label(self) -> str:
-        loc = f"{self.doc}" + (f" 第{self.page}页" if self.page else "")
+        loc = f"{self.doc}" + (f" / {self.where}" if self.where else f" 第{self.page}页" if self.page else "")
         return f"[{loc} · {self.kind}]"
 
 
@@ -54,24 +57,57 @@ def parse_docx(path: Path) -> ParsedDoc:
 
     d = docx.Document(str(path))
     out = ParsedDoc(path.name)
-    body = d.element.body
-    for el in body.iterchildren():
-        if el.tag == qn("w:p"):
-            p = docx.text.paragraph.Paragraph(el, d)
-            txt = p.text.strip()
-            if txt:
-                style = (p.style.name or "") if p.style is not None else ""
-                prefix = "#" * int(style[-1]) + " " if style.startswith("Heading") and style[-1:].isdigit() else ""
-                out.blocks.append(Block(path.name, None, "text", prefix + txt))
-            for blip in el.iter(qn("a:blip")):
-                rid = blip.get(qn("r:embed"))
-                part = d.part.related_parts.get(rid)
-                if part is not None:
-                    out.blocks.append(Block(path.name, None, "image", image=part.blob, mime=part.content_type))
-        elif el.tag == qn("w:tbl"):
-            t = docx.table.Table(el, d)
+    def pictures(el, where=None):
+        for i, blip in enumerate(el.iter(qn("a:blip")), 1):
+            part = d.part.related_parts.get(blip.get(qn("r:embed")))
+            if part is not None:
+                out.blocks.append(Block(path.name, None, "image", image=part.blob,
+                                        mime=part.content_type, where=f"{where}/图片{i}" if where else None))
+
+    def paragraph(el, parent, where=None, *, emit_text=True):
+        p = docx.text.paragraph.Paragraph(el, parent)
+        txt = p.text.strip()
+        if emit_text and txt:
+            style = (p.style.name or "") if p.style is not None else ""
+            prefix = "#" * int(style[-1]) + " " if style.startswith("Heading") and style[-1:].isdigit() else ""
+            out.blocks.append(Block(path.name, None, "text", prefix + txt, where=where))
+        pictures(el, where)
+
+    def walk_cell(tc, parent, where, *, emit_text):
+        cell = docx.table._Cell(tc, parent)
+        for i, child in enumerate(tc.iterchildren(), 1):
+            if child.tag == qn("w:p"):
+                paragraph(child, cell, f"{where}/段落{i}", emit_text=emit_text)
+            elif child.tag == qn("w:tbl"):
+                table(child, cell, f"{where}/表{i}", explicit_location=True)
+
+    def table(el, parent, where, *, explicit_location=False):
+        t = docx.table.Table(el, parent)
+        nested = bool(el.xpath(".//w:tbl"))
+        rows = list(el.findall(qn("w:tr")))
+        physical = [list(row.findall(qn("w:tc"))) for row in rows]
+        # A one-cell layout container is not a parameter matrix. Preserve its
+        # prose and all child tables in document order. Real multi-cell data
+        # tables keep their existing logical grid, including merged values.
+        wrapper = nested and len(physical) == 1 and len(physical[0]) == 1
+        if not wrapper:
             cells = [[c.text for c in r.cells] for r in t.rows]
-            out.blocks.append(Block(path.name, None, "table", md_table(cells), cells=cells))
+            out.blocks.append(Block(path.name, None, "table", md_table(cells), cells=cells,
+                                    where=where if explicit_location or nested else None))
+        # Traverse actual XML cells once, never the repeated logical cells of
+        # row.cells: a merged cell may otherwise duplicate an entire subtable.
+        # Plain cell text already appears in a real data matrix; only layout
+        # containers emit that text separately. Embedded images are retained.
+        if nested or any(el.iter(qn("a:blip"))):
+            for r, row in enumerate(physical, 1):
+                for c, tc in enumerate(row, 1):
+                    walk_cell(tc, t, f"{where}/行{r}/单元格{c}", emit_text=wrapper)
+
+    for i, el in enumerate(d.element.body.iterchildren(), 1):
+        if el.tag == qn("w:p"):
+            paragraph(el, d)
+        elif el.tag == qn("w:tbl"):
+            table(el, d, f"正文/表{i}")
     return out
 
 

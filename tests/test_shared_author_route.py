@@ -79,6 +79,9 @@ def test_new_web_other_award_upload_and_approved_result_one_user(tmp_path):
                     if isinstance(x,list):return list(map(remap,x))
                     return x
                 self.ds,self.params,self.plan,self.roster=map(remap,self.original)
+            if p['current_node'].startswith('adaptive/award_scope/'):
+                return {'groups':{gid:{'relation':'target','award':p['input']['target_award'],
+                    'quote':next(iter(g['members'].values())),'reason':'该测试的唯一独立合同奖励规则'} for gid,g in p['input']['groups'].items()}}
             return super().reply(msg)
     contracts=WebContracts();contracts.bad_gross=False
     def models():
@@ -91,10 +94,11 @@ def test_new_web_other_award_upload_and_approved_result_one_user(tmp_path):
     assert client.post('/login',data={'username':'owner','password':'password-123'},follow_redirects=False).status_code==303
     token=client.cookies['bonus_session'];csrf=store.csrf(token)
     def post(url,data=None,files=None):return client.post(url,data={'csrf':csrf,**(data or {})},files=files,follow_redirects=False)
-    response=post('/cases',{'name':'新通用奖金','scenario':'other_bonus','mode':'author','period':'2027-01'})
+    assert post('/cases',{'name':'未指定奖项','scenario':'other_bonus','mode':'author','period':'2027-01'}).status_code==400
+    response=post('/cases',{'name':'新通用奖金','scenario':'other_bonus','mode':'author','period':'2027-01','award_target':'合同奖励'})
     assert response.status_code==303
     cid=response.headers['location'].split('/')[-1].split('?')[0];meta=store.meta(cid)
-    assert meta['execution']=='adaptive' and meta['scenario']=='other_bonus'
+    assert meta['execution']=='adaptive' and meta['scenario']=='other_bonus' and meta['award_target']=='合同奖励' and not meta['memory']
     inputs=_write_sources(tmp_path/'materials');out=store.dir(cid)/'out'
     assert post(f'/cases/{cid}/materials',files=[('files',(p.name,p.read_bytes())) for p in inputs]).status_code==303
     assert post(f'/cases/{cid}/run').status_code==303

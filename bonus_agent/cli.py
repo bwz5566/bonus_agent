@@ -159,6 +159,7 @@ def main(argv=None) -> int:
     p.add_argument("--no-memory", action="store_true", help="不使用场景记忆（评测时用，避免沿用以前的答复）")
     p.add_argument("--period", help="核算期间，如 2026-09、2026Q3、2026、2026-07~2026-09；新编制必须指定，续跑可沿用上一轮")
     p.add_argument("--period-confirmation", help="只有人工确认材料声明与实际所选核算期间不同仍应按所选期间时，填写程序输出的本版设置签名")
+    p.add_argument("--award", help="其他奖编制时明确本次独立奖项名称；不会将其他制度或历史奖金一并计入")
     p.add_argument("--model")
     p.add_argument("--checker", help="交叉验证（独立复读、独立算式）用的另一个模型，如 qwen-a；不写就用主模型自己验证")
     p.add_argument("--answers", help="财务答复文件（默认读案卷目录里的 questions.yaml）")
@@ -497,7 +498,7 @@ def _agent(a, cfg) -> int:
     from bonus_agent.scenarios.context import prepare_author_case
     try:
         scenario = prepare_author_case(Registry(a.scenario_dir),a.scenario,a.paths,a.out,
-            use_memory=not a.no_memory,period=a.period,resume=not a.new)
+            use_memory=not a.no_memory,period=a.period,resume=not a.new,award_target=getattr(a,'award',None),require_award=True)
         if scenario:scenario.period_confirmation=getattr(a,'period_confirmation',None) or ''
     except ScenarioError as e:
         print(f"失败：{e}")

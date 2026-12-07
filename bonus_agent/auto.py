@@ -72,7 +72,9 @@ def collect_files(paths: list[str | Path], exclude: list[str | Path] = (), max_f
                 continue
             out.append(rf)
     if strict_formats and unsupported:
-        raise ValueError(f'本批包含未支持的输入文件 {unsupported[:20]}；不能在未读取全部材料时发布财务结果，请转换为受支持格式或从本批输入明确移除。')
+        old = [n for n in unsupported if Path(n).suffix.lower() in ('.doc','.xls','.ppt')]
+        hint = ' 旧版 Office 文件 '+str(old[:20])+' 请在 Office/WPS 中打开后另存为 .docx/.xlsx/.pptx（不是只改扩展名），保留原件。' if old else ''
+        raise ValueError(f'本批包含未支持的输入文件 {unsupported[:20]}；不能在未读取全部材料时发布财务结果，请转换为受支持格式或从本批输入明确移除。'+hint)
     if not out and unsupported:
         old = [n for n in unsupported if Path(n).suffix.lower() in (".doc", ".xls", ".ppt")]
         raise FileNotFoundError(f"找到 {len(unsupported)} 个文件，但格式都不支持：{unsupported[:10]}"

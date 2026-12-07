@@ -401,6 +401,13 @@ def _verify_scalar_formula(expression,expected,leaves,sheet,requirement,location
 def write_adaptive_workbook(path,basis,settlement,state,*,layout=None,record_details=None,outcome_details=None):
     final=settlement is not None or layout is not None
     contract_state=state['adaptive_basis_contract'];metrics,scope=report_context(state)
+    scope_rows=[]
+    if award_scope:=contract_state.get('award_scope_contract'):
+        for gid, decision in award_scope['groups'].items():
+            loc=award_scope['locations'][gid]
+            scope_rows.append((award_scope['target'],gid,loc['file'],loc['where'],
+                {'target':'本奖项','shared':'共同适用','context':'保留背景','other':'其他奖项（不计入）'}[decision['relation']],
+                decision['award'][:32760],decision['quote'][:32760],decision['reason'][:32760]))
     layout=layout or default_layout();requirements=None;report_changes=[]
     if final:
         actual_rules=report_rules_from_state(state)
@@ -463,6 +470,10 @@ def write_adaptive_workbook(path,basis,settlement,state,*,layout=None,record_det
                 elif isinstance(v,(int,float,D)):ws.write_number(r,c,float(v),fmt or prec)
                 elif isinstance(v,date):ws.write_datetime(r,c,v,datefmt)
                 else:ws.write_string(r,c,str(v)[:32760],fmt)
+            if scope_rows:
+                award_sheet=book.add_worksheet('奖项范围');head(award_sheet,['本次奖项','原件组ID','来源文件','真实位置','适用判断','所属奖项或范围','原文证据','审核判断依据'])
+                for ri,row in enumerate(scope_rows,1):
+                    for ci,item in enumerate(row):value(award_sheet,ri,ci,item)
             if record_details is not None:
                 from bonus_agent.adaptive_record_detail import workbook_record_pages
                 index=book.add_worksheet('记录明细索引');head(index,['实际明细名称','实际数据集','完整物理记录数','实际计入数','源绑定排除数','明细工作表','物理记录指纹'])
@@ -852,6 +863,7 @@ def write_adaptive_workbook(path,basis,settlement,state,*,layout=None,record_det
         # Independent readback of the complete dynamic financial contract.
         cached=load_workbook(target,read_only=True,data_only=True)
         try:
+            if scope_rows and list(cached['奖项范围'].values)[1:]!=scope_rows:raise ProgramError('Excel奖项范围及排除依据回读不一致',owner='export',kind='check')
             actual_modes=[(row[0],row[4]) for row in list(cached['节点验收'].values)[1:]]
             if actual_modes!=review_mode_rows:raise ProgramError('Excel真实审核方式回读不一致',owner='export',kind='check')
             if audit_rows:

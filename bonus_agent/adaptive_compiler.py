@@ -4374,7 +4374,11 @@ def prepared_rule_units(catalog,inventory,period):
 def _restore_obligations(catalog,saved,period=None):
     if saved.get('source_semantic_version'):
         from bonus_agent.adaptive_source_semantics import SUPPORTED_SEMANTIC_VERSIONS
+        from bonus_agent.award_scope import restore_catalog,apply_scope
+        restore_catalog(catalog)
         units,_=prepared_rule_units(catalog,saved['inventory'],period)
+        if scope:=saved.get('award_scope_contract'):
+            units=apply_scope(catalog,units,scope)
         if 'primary_grain_contract' in saved:
             from bonus_agent.adaptive_primary import apply_primary_contract
             apply_primary_contract(units,saved['primary_grain_contract'])
@@ -5261,6 +5265,8 @@ class AdaptiveCompiler:
 
     def build_basis(self):
         cat=self.catalog;period=self.period
+        from bonus_agent.award_scope import restore_catalog,compile_scope
+        restore_catalog(cat)
         unsupported=[f'{x["file"]}/{x["where"]}' for x in cat.unreadable_blocks if not any(f'{x["file"]}/{x["where"]}' in v['sources'] for v in cat.authorized_image_exclusions.values())]
         if unsupported:raise ProgramError('图像型材料缺少可读取规则或真实排除授权',owner='scope_mapping',kind='material',details={'sources':unsupported})
         idx=source_index(cat)
@@ -5270,7 +5276,9 @@ class AdaptiveCompiler:
             '完整制度规则表使用kind=rule、rule_ranges=[]、rule_cells=[]；程序覆盖所有物理行，表头是否为背景在条款层处理。all_rows若存在表示该短表所有物理行，不要猜测未展示内容。混合表中若说明只在某个侧栏或表头单元格，必须使用rule_cells（例如["L1"]），rule_ranges留空；只有实际整行属于规则才标rule_ranges。sparse_columns列出该列全部实际非空坐标和值，严禁将孤立说明推断为整列或后续数据行。产品组合编码、拼接主键和状态明细仍是数据，不因含有+-/而变成公式。逐张核对真实坐标。'
             '输出{"sheets":{"S编号":上述对象},"unreadable":{}}。无法读取的图像需要真实确认非业务规则或补材料，不能猜。'
             )
-        units,confirmed=prepared_rule_units(cat,inventory,period);proposals={};rules={}
+        units,confirmed=prepared_rule_units(cat,inventory,period);proposals={};rules={};award_scope=None
+        if target:=self.state.get('award_target'):
+            units,award_scope=compile_scope(self,units,target)
         # Source locations must be available even if the first semantic
         # grain review itself fails. Do not make early errors anonymous.
         self.state['adaptive_rule_sources']={k:{'file':v['file'],'where':v['where'],'text':v['text']} for k,v in units.items()}
@@ -5438,7 +5446,7 @@ class AdaptiveCompiler:
         # source effects still decide their own phase in the final pass.
         adjusted=self._apply_rule_ownership_overrides(units,proposals,answer_key)
         if adjusted!=proposals:proposals,rules,decisions=canonicalize_reviewed_rule_proposals(cat,units,adjusted,semantic_witness=semantic_witness)
-        semantic_meta={'source_semantic_version':semantic_witness['version'],'source_semantic_digest':semantic_witness['digest'],**({'primary_grain_contract':primary_decision} if primary_decision is not None else {})}
+        semantic_meta={'source_semantic_version':semantic_witness['version'],'source_semantic_digest':semantic_witness['digest'],**({'primary_grain_contract':primary_decision} if primary_decision is not None else {}),**({'award_scope_contract':award_scope} if award_scope else {})}
         self.state['adaptive_source_semantics']=deepcopy(semantic_witness)
         self.event('adaptive/rules/source_semantic_contracts',True,{'version':semantic_witness['version'],'digest':semantic_witness['digest'],
             'actual_units':len(semantic_witness['units']),'changes':semantic_witness['changes'],

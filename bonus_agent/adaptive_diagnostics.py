@@ -78,7 +78,15 @@ def describe_adaptive_failure(diagnostic):
     cause='当前步骤产生了不符合验收条件的结果或定义。'
     problem=text or '该步骤尚未取得通过回执。';example=''
     steps=['先核对当前实际原文、字段及计算依赖。','只修改有实际反例的责任合同，再运行全部受影响对象的检查。']
-    if code=='primary_grain_evidence':
+    if code=='award_scope':
+        title='本次选中的奖项还没有完成制度适用范围核对。';cause=text
+        if d.get('target'):facts.append('本案选定奖项：'+_show(d['target']))
+        if d.get('where'):facts.append('实际原件位置：'+_show(d['where'],300))
+        if d.get('group'):facts.append('未通过的原件组：'+_show(d['group']))
+        problem='只可以按本次奖项及真实共同适用的条款算钱，不能把其他奖项的金额表、提成公式或历史审批一起算入。'
+        example='例如同一制度有首单奖励和销售提成；本次只算首单奖励时，销售提成比例不应增加首单的奖金。'
+        steps=['重新核对所选奖项、实际原文位置及全部共同条件，确定遗漏或不适用的规则。','由独立深度审核确认完整范围。不同奖项写在同一不可分割的规则表时，先明确适用范围或提供单奖项规则表，不猜测金额。']
+    elif code=='primary_grain_evidence':
         category='program';title='程序尚未把核算对象的判断绑定到原件的真实段落。';cause='模型引用了不存在的原文段落，或把几段文字拼成了一句；不是材料缺失。'
         if d.get('unit'):facts.append('实际原文单元：'+str(d['unit']))
         if d.get('span') is not None:facts.append('当前引用段号：'+str(d['span'])+'；实际可选段号：'+_show(d.get('actual_spans')))

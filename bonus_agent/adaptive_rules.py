@@ -619,7 +619,10 @@ def rule_units(catalog,inventory):
         if unit['file'] in complete and (proof:=verified_material_version_declaration(unit,catalog,actual)):
             unit.update(verified_material_version=proof,administrative_preamble=True)
             catalog.blocks[uid]=unit
-    return units
+    # Scoped other-award runs retain the complete original source proof, but
+    # subsequent roster/replay readers must never regenerate excluded rules.
+    from bonus_agent.award_scope import restrict_units
+    return restrict_units(catalog,units)
 
 
 def segment_long_rule_units(units,*,target=4200):

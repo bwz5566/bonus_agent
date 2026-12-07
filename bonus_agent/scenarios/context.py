@@ -79,6 +79,7 @@ class AgentScenario:
     memory_requested: bool | None = None
     period_confirmation: str = ''
     award_scheme: str = ''
+    award_target: str = ''  # explicit one-award scope, case-local, not a financial rule
 
 
 def expand(paths: list[str | Path]) -> list[Path]:
@@ -136,12 +137,33 @@ def prepare(reg: Registry, scenario_id: str, materials: list[str | Path], *, use
                          award_scheme=LEGACY_SCHEME if sc.id=='sales_commission' else sc.name)
 
 
-def prepare_author_case(reg: Registry, scenario_id, materials, out, *,use_memory=True,period=None,resume=True):
+def prepare_author_case(reg: Registry, scenario_id, materials, out, *,use_memory=True,period=None,resume=True,award_target=None,require_award=False):
     """One formal new-author route for Web/CLI, retain actual old contracts."""
     from bonus_agent import case as cs
     old=cs.load_case(Path(out),lightweight=True) if out and resume else None
     workspace=(old or {}).get('workspace') or {}
     legacy=bool(workspace and not workspace.get('workflow',{}).get('fixed_commission'))
+    from bonus_agent.award_scope import normalize_target
+    prior=workspace.get('workflow',{}).get('fixed_commission') or {}
+    try:target=normalize_target(award_target)
+    except ValueError as exc:raise ScenarioError(str(exc)) from None
+    previous_target=prior.get('award_target','')
+    if target and workspace and target!=previous_target:
+        raise ScenarioError('本案卷原有核算奖项不同。请为新奖项新建案卷，保留原合同及审批。')
+    target=target or previous_target
+    if target:
+        if scenario_id not in (None,'other_bonus') or legacy:
+            raise ScenarioError('指定独立其他奖项时，请使用其他奖金的编制案卷；不能覆盖原有提成奖或旧规则。')
+        scenario_id='other_bonus'
+    if require_award and scenario_id=='other_bonus' and not workspace and not target:
+        raise ScenarioError('其他奖请先明确本次要核算的一个奖项名称，例如“首单突破奖”或“专项改善奖”；完整制度可包含其他奖项，系统会独立审核适用范围。')
+    if target:
+        reg.get('other_bonus')
+        # This generic scene can be used for wholly different departments and
+        # awards. Only the actual materials uploaded for this case apply;
+        # do not inject a previous scene guide, confirmations or input schema.
+        return AgentScenario('other_bonus','只核算本案已选奖项，按实际材料审核范围。',execution='adaptive',
+            award_scheme='其他奖·'+target,award_target=target,use_memory=False,memory_requested=False)
     if not scenario_id:
         if legacy:return None
         return AgentScenario('','按本批真实奖金制度和材料核算；不开启跨案场景记忆。',execution='adaptive',award_scheme='奖金核算')

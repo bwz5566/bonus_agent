@@ -164,7 +164,7 @@ class Store:
         return d
 
     def create(self, name: str, by: str, scenario: str | None = None, mode: str = "author", memory: bool = True,
-               period: str | None = None, execution: str | None = None) -> str:
+               period: str | None = None, execution: str | None = None, award_target: str = '') -> str:
         """scenario 为空：通用流程（不分场景）。mode：author 编制（智能体起草规则）/ compute 计算（按已发布的规则版本）。"""
         if mode not in MODES or (mode == "compute" and not scenario):
             raise ValueError("计算模式要选场景")
@@ -175,6 +175,7 @@ class Store:
         meta = {"name": name, "created": now(), "created_by": by,
                 **({"scenario": scenario, "mode": mode, "memory": memory} if scenario else {}),
                 **({'execution':execution} if execution and mode=='author' else {}),
+                **({'award_target':award_target} if award_target else {}),
                 **({"period": period} if period else {})}
         (d / "meta.json").write_text(json.dumps(meta, ensure_ascii=False), encoding="utf-8")
         self.audit(cid, by, "新建案卷", name=name, **({"scenario": scenario, "mode": MODES[mode]} if scenario else {}))
@@ -256,6 +257,9 @@ def safe_name(name: str) -> str:
     if not n or n.startswith((".", "~$")) or n in ("..",):
         raise ValueError(f"文件名不合法：{name}")
     if Path(n).suffix.lower() not in PARSERS:
+        formats={'.doc':'.docx','.xls':'.xlsx','.ppt':'.pptx'}
+        if Path(n).suffix.lower() in formats:
+            raise ValueError(f'《{n}》是旧版Office文件。请在Word、Excel、PowerPoint或WPS中打开后另存为 {formats[Path(n).suffix.lower()]}，不要只改文件扩展名；保留原件以便核对。')
         raise ValueError(f"不支持的格式：{n}（支持 {' '.join(sorted(PARSERS))}）")
     return n
 
@@ -511,7 +515,7 @@ class Runner:
             if meta.get('execution')=='adaptive' or meta.get('scenario') or new:
                 from bonus_agent.scenarios.context import prepare_author_case
                 scenario = prepare_author_case(self.registry,meta.get('scenario'),materials,d/'out',use_memory=meta.get('memory',True),
-                    period=meta.get('period'),resume=not new)
+                    period=meta.get('period'),resume=not new,award_target=meta.get('award_target'))
             if scenario:
                 scenario.period_confirmation=meta.get('period_confirmation','')
             budget_dir = d / ".model_budget"
@@ -1236,6 +1240,8 @@ def create_app(root: str | Path, llm_factory: Callable[[], object], *, max_paral
                              "<p>场景 <select name='scenario'>" + options + "<option value=''>通用（不分场景，自适应）</option></select> "
                              "<label><input type='radio' name='mode' value='author' checked> 编制：智能体读材料起草规则</label> "
                              "<label><input type='radio' name='mode' value='compute'> 计算：按已发布的规则版本直接算</label></p>"
+                             "<p>本次奖项 <input type='text' name='award_target' maxlength='100' placeholder='其他奖时填写一个具体奖项名称'> "
+                             "<span class='mut'>选择其他奖编制时必填。只核算该奖项，独立审核完整制度中的适用和不适用规则；不沿用其他奖的记忆。</span></p>"
                              f"<p>核算期间 <input type='text' name='period' placeholder='{PH}' style='max-width:22em'> "
                              "<span class='mut'>所有新编制奖金使用同一自适应流程，必须明确本次核算期间。可先填写，也可在上传后采用材料中明确写出的期间。</span></p>"
                              "<p><label class='mut'><input type='checkbox' name='memory' value='1' checked> 编制时参考场景记忆"
@@ -1258,12 +1264,18 @@ def create_app(root: str | Path, llm_factory: Callable[[], object], *, max_paral
             raise HTTPException(400, "请填写名称")
         sid, mode = str(f.get("scenario", "")).strip() or None, str(f.get("mode", "author"))
         try:
+            from bonus_agent.award_scope import normalize_target
+            target=normalize_target(f.get('award_target'))
+            if mode=='author' and sid=='other_bonus' and not target:
+                raise ValueError('其他奖请填写本次要核算的一个具体奖项名称，避免把整份制度中的多个奖金重复计算。')
+            if target and (sid!='other_bonus' or mode!='author'):
+                raise ValueError('独立奖项名称只用于其他奖金编制；提成奖仍按原场景核算。')
             period = norm_period(f.get("period"))
             if sid:
                 registry.get(sid)
                 if mode == "compute":
                     rl.get_release(registry, sid)
-            cid = store.create(name, u["display"], sid, mode, memory=f.get("memory") == "1", period=period,execution='adaptive' if mode=='author' else None)
+            cid = store.create(name, u["display"], sid, mode, memory=f.get("memory") == "1" and not target, period=period,execution='adaptive' if mode=='author' else None,award_target=target)
         except (ScenarioError, ValueError) as err:
             raise HTTPException(400, str(err)) from None
         return back(cid)
@@ -1313,6 +1325,8 @@ def create_app(root: str | Path, llm_factory: Callable[[], object], *, max_paral
         editor, approver, busy = "editor" in u["roles"], "approver" in u["roles"], runner.running(cid)
         msg = request.query_params.get("msg", "")
         parts = [f"<h1>{e(m['name'])}</h1>"]
+        if m.get('award_target'):
+            parts.append(f"<p class='mut'>本案卷仅核算：<strong>{e(m['award_target'])}</strong> · 不共享其他奖项的规则记忆和审批</p>")
         if msg:
             parts.append(f"<section class='warn'>{e(msg)}</section>")
         if busy and job:

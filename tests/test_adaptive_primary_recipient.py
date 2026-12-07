@@ -77,7 +77,8 @@ def test_person_report_columns_alias_actual_primary_recipient_metrics():
     verify_explicit_output_fields(checked,basis,program.settlement(roster,basis),{'R4:1':{'phase':'export','quote':'输出人员字段：员工编号、实际应发'}})
 
 
-def test_formal_direct_primary_no_second_person_program(tmp_path):
+@pytest.mark.parametrize('scoped',[False,True])
+def test_formal_direct_primary_no_second_person_program(tmp_path,scoped):
     import json
     from types import SimpleNamespace
     from bonus_agent import case as cs,commission_revision as rv
@@ -86,7 +87,18 @@ def test_formal_direct_primary_no_second_person_program(tmp_path):
     from bonus_agent.llm import FakeLLM
     _,plan,role=fixture();units=source_units();policy=tmp_path/'policy.md';data=tmp_path/'recipients.csv'
     texts=[u['text'] for u in units.values()]+['实际计奖基数取员工数据中的真实计奖基数。']
-    policy.write_text('\n'.join(texts),encoding='utf8');data.write_text('员工编号,员工姓名,计奖基数\nE1,重名,1.235\nE2,重名,0\n',encoding='utf8')
+    if scoped:
+        from docx import Document
+        doc=Document();outer=doc.add_table(rows=1,cols=1).cell(0,0)
+        outer.paragraphs[0].text=texts[0]
+        for txt in texts[1:]:outer.add_paragraph(txt)
+        outer.add_paragraph('另设独立竞赛奖，与专项核定奖无关。')
+        table=outer.add_table(rows=2,cols=2)
+        table.cell(0,0).text,table.cell(0,1).text='竞赛奖等级','独立固定奖励（元）'
+        table.cell(1,0).text,table.cell(1,1).text='第一名','9999'
+        policy=policy.with_suffix('.docx');doc.save(policy)
+    else:policy.write_text('\n'.join(texts),encoding='utf8')
+    data.write_text('员工编号,员工姓名,计奖基数\nE1,重名,1.235\nE2,重名,0\n',encoding='utf8')
     class Models:
         def __init__(self):self.ids={}
         def clauses(self,data):
@@ -103,6 +115,14 @@ def test_formal_direct_primary_no_second_person_program(tmp_path):
         def main(self,msg):
             p=json.loads(msg[-1]['content']);node=p['current_node'];d=p['input'];rid=self.ids
             if node=='adaptive/source_inventory':return {'sheets':{s['id']:{'kind':'data','reason':'actual employee master','rule_ranges':[]} for s in d['sheets']},'unreadable':{}}
+            if node.startswith('adaptive/award_scope/'):
+                choices={}
+                for gid,g in d['groups'].items():
+                    quote=next(iter(g['members'].values()))
+                    other=bool(g.get('table')) or quote not in texts
+                    choices[gid]={'relation':'other' if other else 'target','award':'独立竞赛奖' if other else d['target_award'],
+                        'quote':quote,'reason':'独立竞赛评奖规则不参与人员专项核定奖' if other else '本次专项核定奖原件中的实际计算或归属规则'}
+                return {'groups':choices}
             if node.startswith('adaptive/rules/'):return self.clauses(d)
             if node=='scope_mapping':
                 fields={k:{'label':label,'kind':typ,'nullable':False} for k,label,typ in [('id','员工编号','id'),('name','员工姓名','text'),('base','计奖基数','money')]}
@@ -125,12 +145,21 @@ def test_formal_direct_primary_no_second_person_program(tmp_path):
         def review(self,msg):
             p=json.loads(msg[-1]['content'])
             return self.clauses(p['input']) if p['current_node'].startswith('adaptive/source_obligation_audit/') else {'status':'PASS','reason':'independent fixture review'}
-    model=Models();sc=SimpleNamespace(id='fictional',execution=ADAPTIVE_MODE,files=[],rule_store=None);out=tmp_path/'out'
+    model=Models();sc=SimpleNamespace(id='other_bonus' if scoped else 'fictional',execution=ADAPTIVE_MODE,files=[],rule_store=None,award_target='专项核定奖' if scoped else '');out=tmp_path/'out'
     def run():
         llm=FakeLLM(lambda m:json.dumps(model.main(m),ensure_ascii=False),name='fixture-flash');llm.checker_llm=FakeLLM(lambda m:json.dumps(model.review(m),ensure_ascii=False),name='fixture-pro')
         return run_agent(llm,[data,policy],out,scenario=sc,period='2027-01',max_steps=300)
     first=run();assert first.status=='AWAITING_TOTAL_CONFIRMATION',first.error
     s=rv.state_of(cs.load_case(out));assert s['basis_view']['primary_grain_proof']['mode']==DIRECT and D(s['basis_view']['pool'])==D('1.24')
-    cs.confirm_totals(out,SCHEME,rv.receipt_token(s),'虚构测试财务')
+    if scoped:
+        assert s['scheme']=='其他奖·专项核定奖' and s['award_target']=='专项核定奖'
+        scope=s['adaptive_basis_contract']['award_scope_contract'];assert any(v['relation']=='other' for v in scope['groups'].values())
+        assert '9999' not in json.dumps(s['adaptive_basis_contract']['clause_proposals'],ensure_ascii=False)
+    cs.confirm_totals(out,s.get('scheme',SCHEME),rv.receipt_token(s),'虚构测试财务')
     final=run();assert final.status=='OK',final.error
     details=json.loads((out/'commission_details.json').read_text('utf8'));assert {r['id']:D(r['amount']) for r in details['settlement']['people']}=={'E1':D('1.24'),'E2':D(0)}
+    if scoped:
+        from openpyxl import load_workbook
+        book=load_workbook(out/'result.xlsx',read_only=True,data_only=True)
+        try:assert any(row[4]=='其他奖项（不计入）' for row in list(book['奖项范围'].values)[1:])
+        finally:book.close()

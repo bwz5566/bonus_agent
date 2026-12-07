@@ -898,6 +898,12 @@ def basis_contract_digest(state):
             'basis_clauses':{uid:[c for c in v.get('clauses',[]) if c.get('phase') in NODE_ORDER[:5]]
                 for uid,v in saved.get('clause_proposals',{}).items() if any(c.get('phase') in NODE_ORDER[:5] for c in v.get('clauses',[]))}}
         if saved.get('partition_parent_period'):contract['adaptive_basis_contract']['partition_parent_period']=saved['partition_parent_period']
+        if scope:=saved.get('award_scope_contract'):
+            # Bind approval to actual applicability, not nondeterministic
+            # wording of a deep reviewer or just the sum of the awards.
+            contract['adaptive_basis_contract']['award_scope']={
+                'target':scope['target'],'source_digest':scope['source_digest'],
+                'relations':{gid:v['relation'] for gid,v in scope['groups'].items()}}
     else:contract['specs']={k:state.get('specs',{}).get(k) for k in NODE_ORDER[:5]}
     if rules:=rv.basis_rules(state.get('active_rules',[])):contract['rule_versions']=rules
     return fingerprint(contract)
@@ -971,6 +977,12 @@ def run_chain(llm,paths,out,*,scenario,period=None,answers=None,resume=True,max_
     old=cs.load_case(out) if out else None
     last=(old or {}).get('rounds',[{}])[-1] if (old or {}).get('rounds') else {}
     previous=rv.state_of(old) or {}
+    from bonus_agent.award_scope import normalize_target
+    requested_award=normalize_target(getattr(scenario,'award_target',''))
+    previous_award=previous.get('award_target','') if resume else ''
+    if requested_award and previous and resume and requested_award!=previous_award:
+        raise ChainError('本次奖项与案卷原有目标不同，请新建案卷，不覆盖原有奖金合同或审批。',owner='scope_mapping')
+    award_target=requested_award or previous_award
     # Fresh commission cases use the adaptive compiler. Existing v1 cases stay
     # on their original executable contract until the user starts a new case.
     mode=previous.get('mode',MODE) if previous and resume else ADAPTIVE_MODE
@@ -986,7 +998,7 @@ def run_chain(llm,paths,out,*,scenario,period=None,answers=None,resume=True,max_
         if not set(rv.period_months(label))<=set(rv.period_months(parent_period)):raise ChainError('规则区间超出已选择父核算期',owner='scope_mapping')
         material_files=[Path(p) for p in kwargs['partition_material_files']]
         if any(p not in files for p in material_files):raise ChainError('分段材料不属于本次原始输入',owner='scope_mapping')
-    memory_requested=getattr(scenario,'memory_requested',None)
+    memory_requested=False if award_target else getattr(scenario,'memory_requested',None)
     settings=check_period_files(material_files,{'period':parent_period or label,'scenario':getattr(scenario,'id',''),
         'memory':getattr(scenario,'use_memory',False) if memory_requested is None else memory_requested},require_period=True,
         hashes={p.name:hashes[p.name] for p in material_files})
@@ -995,10 +1007,12 @@ def run_chain(llm,paths,out,*,scenario,period=None,answers=None,resume=True,max_
     if misplaced:=possible_reference_outputs(material_files):
         from bonus_agent.material_roles import reference_explanation
         raise ChainError('\n'.join(reference_explanation(m) for m in misplaced)+'\n网页可确认实际输入列；CLI请使用独立的实际输入文件及--expected。原件保留，本轮尚未发送模型请求。',owner='scope_mapping')
-    rule_store=getattr(scenario,'rule_store',None) or previous.get('rule_store')
+    rule_store=None if award_target else getattr(scenario,'rule_store',None) or previous.get('rule_store')
     rule_store=str(Path(rule_store).resolve()) if rule_store else None
     ledger=rv.load(out);segments=rv.effective_segments(ledger,rule_store,label)
     if adaptive and len(segments)>1:
+        if award_target:
+            raise ChainError('本次其他奖涉及不同规则生效区间。请先明确一次性计奖事件适用哪个版本、历史已发记录及跨区间是否可以合并；当前不能按销售提成的逐月拆分默认累计，以免重复发奖。',finance=True,owner='scope_mapping')
         if parent_period:raise ChainError('内部规则分段后仍存在不同有效版本，不能重叠执行',owner='scope_mapping')
         from bonus_agent.commission_segments import run_segmented
         return run_segmented(llm,files,material_files,out,scenario=scenario,period=label,segments=segments,ledger=ledger,rule_store=rule_store,
@@ -1047,9 +1061,10 @@ def run_chain(llm,paths,out,*,scenario,period=None,answers=None,resume=True,max_
     # is one authoritative reader for all later source accesses.
     ws=Workspace(llm,Inventory(files,[],[],{}));ws.period=Period.parse(label);ws.round=rnd['n'];ws.report_required=True
     ws.summary=f'{label} '+('自适应奖金核算链路（规则覆盖、动态计算计划、双路径计算）' if adaptive else '固定提成核算链路（模型绑定、程序计算）')
-    scheme=scheme_for_run(scenario,previous,resume=resume)
+    scheme='其他奖·'+award_target if award_target else scheme_for_run(scenario,previous,resume=resume)
     route_profile=fingerprint(model_route_profile(llm))
     scheme_identity={'scheme':scheme} if scheme!=SCHEME else {}
+    if award_target:scheme_identity['award_target']=award_target
     identity=fingerprint({'files':hashes,'source_order':source_order,'period':label,'profile':ph,'model_route':route_profile,**scheme_identity,
         **({'partition_parent_period':parent_period} if parent_period else {})})
     manifest=workflow_manifest(mode)
@@ -1147,7 +1162,7 @@ def run_chain(llm,paths,out,*,scenario,period=None,answers=None,resume=True,max_
     state['recipient_overrides']=overrides
     memory=None
     if adaptive:
-        if getattr(scenario,'use_memory',False) and getattr(scenario,'memory_store',None):
+        if not award_target and getattr(scenario,'use_memory',False) and getattr(scenario,'memory_store',None):
             from bonus_agent.adaptive_memory import AdaptiveMemory
             memory=AdaptiveMemory(scenario.memory_store,getattr(scenario,'id','sales_commission'))
         state['adaptive_memory']={'enabled':memory is not None,'source_candidates':len(memory.data['sources']) if memory else 0,
