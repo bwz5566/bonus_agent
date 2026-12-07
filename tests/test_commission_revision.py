@@ -118,6 +118,20 @@ def test_pending_amendments_do_not_lose_or_reapply_superseded_feedback(tmp_path)
     assert len(cr.load(out)['revisions'])==3
 
 
+def test_repeated_material_image_answer_uses_actual_digest_bound_authority_only():
+    answer='确认列出的图像仅为装饰或说明，不含核算规则';loc='policy.pptx/第3页/图片 1'
+    catalog=SimpleNamespace(blocks={'R1':{'text':'同页的实际奖金额公式仍有效'}},
+        authorized_image_exclusions={'q-actual':{'answer':answer,'scope_fingerprint':'actual-scope','source_digests':{loc:'digest-one'}}},
+        finance_excluded_blocks=[{'file':'policy.pptx','where':'第3页/图片 1','digest':'digest-one','authority':'q-actual'}])
+    request={'id':'r1','kind':'discrepancy','description':answer}
+    evidence,groups=cr.confirmed_image_feedback_sources(catalog,request)
+    assert len(evidence)==len(groups)==1 and set(groups[0])==set(evidence)
+    block=next(iter(evidence.values()));assert loc in block['text'] and 'digest-one' in block['text'] and '不排除同页实际可读文字' in block['text']
+    assert cr.confirmed_image_feedback_sources(catalog,{**request,'observed':'应改同页公式'})==({},[])
+    catalog.finance_excluded_blocks[0]['digest']='new-bytes'
+    assert cr.confirmed_image_feedback_sources(catalog,request)==({},[])
+
+
 def test_specific_feedback_must_have_actual_findings_and_literal_evidence():
     catalog=SimpleNamespace(blocks={'R1':{'text':'毛利缺值系数为1'},'R2':{'text':'不相关原文'}})
     requests=[{'id':'r1'}]

@@ -126,3 +126,13 @@ def test_finance_question_card_shows_actual_locations_conflict_and_example():
     html=render_business_question_details(q)
     assert all(x in html for x in ('规则甲.docx / 第4行','规则乙.pdf / 第2页','每次扣3元','每次扣5元','系统已经识别到','现在还不能确定','举个例子','一次返工','不作为决定依据'))
     assert '运行下一轮' not in html and 'JSON' not in html
+def test_internal_final_packet_question_is_not_a_business_decision():
+    from bonus_agent.adaptive_questions import internal_review_packet_question
+    question={'text':'本片没有 financial_revision.requests，请提供 required_evidence_ids 或确认可豁免 feedback_findings。',
+        'diagnosis':{'missing':'本片缺少 financial_revision.requests 和 required_evidence_ids'},
+        'options':['提供 financial_revision.requests','豁免 feedback_findings']}
+    assert internal_review_packet_question(question,'basis_review')
+    assert not internal_review_packet_question(question,'project_policy')
+    genuine={**question,'text':'源材料A列和B列金额不同，financial_revision 中要使用哪个？',
+             'diagnosis':{'missing':'确认实际订单金额使用A还是B'},'options':['按A列原值','按B列原值']}
+    assert not internal_review_packet_question(genuine,'basis_review')

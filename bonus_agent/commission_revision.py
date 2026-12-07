@@ -998,6 +998,27 @@ def _material_review_sources(catalog, request):
     return blocks, required
 
 
+def confirmed_image_feedback_sources(catalog,request):
+    """An exact repeated material answer is scoped to verified image bytes.
+
+    Do not treat the same phrase submitted as a discrepancy as permission to
+    ignore the original slide's native text or tables. Never invent an answer.
+    """
+    if request.get('kind')!='discrepancy' or any(request.get(k) for k in ('project_keys','observed','evidence')):return {},[]
+    blocks={};required=[]
+    excluded={f'{v["file"]}/{v["where"]}':v for v in getattr(catalog,'finance_excluded_blocks',[])}
+    for qid,authority in getattr(catalog,'authorized_image_exclusions',{}).items():
+        answer=authority.get('answer');digests=authority.get('source_digests',{})
+        if not answer or request.get('description','').strip()!=answer or not authority.get('scope_fingerprint') or not digests:continue
+        if any(loc not in excluded or excluded[loc].get('authority')!=qid or excluded[loc].get('digest')!=digest for loc,digest in digests.items()):continue
+        block={'file':'本批实际已确认图像','where':f'财务答复 {qid} / 当前原件字节验证',
+               'text':f'实际财务答复：{answer}\n当前实际材料范围：{authority["scope_fingerprint"]}\n仅已核对的图像位置和SHA256：\n'+
+                      '\n'.join(f'{loc} SHA256={digest}' for loc,digest in sorted(digests.items()))+
+                      '\n程序已逐一核对本批实际原件与排除回执；此答复仅确认这些图像，不排除同页实际可读文字或原生制度表。'}
+        sid='I'+fingerprint(block)[:20];catalog.blocks[sid]=block;blocks[sid]=block;required.append([sid])
+    return blocks,required
+
+
 def review_context(catalog, scoped, node, basis, settlement, overrides):
     """Give reviewers actual counterexamples, not an aggregate or all chat.
 
@@ -1086,6 +1107,11 @@ def review_context(catalog, scoped, node, basis, settlement, overrides):
             ruleid=str((request.get('rule') or {}).get('id',rid))
             ids=[sid for sid in ('Rrev_'+ruleid,'V'+ruleid) if sid in sources]
             if ids:required[rid]=[ids]
+        elif kind=='discrepancy':
+            evidence,groups=confirmed_image_feedback_sources(catalog,request)
+            if groups:
+                sources.update(evidence);required[rid]=groups
+                request['actual_material_decision']={'kind':'verified_image_exclusion_reply','scope':'仅当前原件已验证的图像位置与字节指纹；同页原生文字和制度表继续核算','source_ids':list(evidence)}
     scoped['required_evidence_ids'] = required
     scoped['source_evidence'] = sources
     scoped['target_keys_missing_from_current_basis'] = sorted(keys-set(projects))

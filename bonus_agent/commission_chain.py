@@ -1368,7 +1368,9 @@ def run_chain(llm,paths,out,*,scenario,period=None,answers=None,resume=True,max_
         business_owner=node
         if adaptive:
             from bonus_agent.adaptive_questions import (verified_question_evidence,question_scope,decision_identity,same_business_decision,
-                decision_owner,contradicted_missing_parameter_table,already_confirmed_marker_question,already_confirmed_endpoint_question)
+                decision_owner,contradicted_missing_parameter_table,already_confirmed_marker_question,already_confirmed_endpoint_question,internal_review_packet_question)
+            if packet_issue:=internal_review_packet_question(q,node):
+                raise ChainError(f'{node} {packet_issue["reason"]}：{packet_issue["internal_fields"]}；不需要财务提供程序字段。')
             evidence=verified_question_evidence(catalog,q.get('evidence') or q.get('source') or [])
             # Only the program, not a model-supplied envelope, may add a
             # verified inventory observation for an unreadable source.
@@ -2690,7 +2692,7 @@ def run_chain(llm,paths,out,*,scenario,period=None,answers=None,resume=True,max_
         raise ChainError(f'{name}：三次局部候选校验未通过，最后反例：{feedback}')
 
     def independent_review(name,data,instructions):
-        review_tickets=[];repair_epoch=''
+        review_tickets=[];repair_epoch='';repair_contract_instructions='';feedback_contract_instructions=''
         from bonus_agent.adaptive_limits import FINAL_REVIEW_PROTOCOL_ATTEMPTS,RUNTIME_DISTINCT_REPAIR_LIMIT
         from bonus_agent.adaptive_audit import deep_receipt,review_evidence,review_advice
         if adaptive:
@@ -2701,7 +2703,7 @@ def run_chain(llm,paths,out,*,scenario,period=None,answers=None,resume=True,max_
             if review_tickets:data={**data,'repair_tickets':review_tickets}
             instructions+='\n真实反例的object须为本次真实项目键、人员唯一ID（必要时同时写destination对象）或{project,role_id,person_id}记录。target用实际指标ID/简写或真实字段；actual必须准确对应当前程序值。全局合同反例用object={kind:"contract",task:"真实任务ID",path:[实际键或数组下标]}；不要虚构当前对象/值。建议值仅用于核查，不是已授权金额。'
             if review_tickets:
-                instructions+='\nrepair_tickets为上一审核已定位的实际问题。若本次PASS，必须对全部ID返回repair_resolutions:[{id,status:"corrected"或"retained_with_evidence",current:该同一对象实际当前值,reason:实际处理及依据,rule_id:真实规则ID,quote:连续原文}]。纠正须证明实际反例已变化；原值确实正确则引用不同的实际原文证据解释为何早先意见不成立。不能以裸PASS取消未解决反例。'
+                repair_contract_instructions='\nrepair_tickets为上一审核已定位的实际问题。若本次PASS，必须对全部ID返回repair_resolutions:[{id,status:"corrected"或"retained_with_evidence",current:该同一对象实际当前值,reason:实际处理及依据,rule_id:真实规则ID,quote:连续原文}]。纠正须证明实际反例已变化；原值确实正确则引用不同的实际原文证据解释为何早先意见不成立。不能以裸PASS取消未解决反例。';instructions+=repair_contract_instructions
         semantic_data={k:v for k,v in data.items() if k!='repair_tickets'}
         semantic_inp=fingerprint({'identity':identity,'node':name,'data':semantic_data})
         scoped=rv.feedback_context(out,revision,name,state,data)
@@ -2760,7 +2762,7 @@ def run_chain(llm,paths,out,*,scenario,period=None,answers=None,resume=True,max_
         # judgment about the correctness of source meaning and financial flow.
         requests=scoped.get('requests',[])
         if requests:
-            instructions+='\n逐一回应 financial_revision.requests。PASS 必须附 feedback_findings 数组，每条 {id,identified,checked,disposition:"corrected/retained/verified",conclusion,evidence:["实际提供的来源ID"]}。证据ID只能从 source_evidence 的键选择；required_evidence_ids 中每个事项的每组至少选择一个ID。程序会逐字装入实际来源，无须抄写 quote；不要将反馈ID或条款子ID当成来源ID。材料更正核对实际文件版本及单元格，只能声称已提供的真实证据能证明的内容。全局规则核验基于真实合同、全对象程序检查及代表项目，不从样本推断总额。解释变化或保持原因，不用期望值选规则。仍缺口径返回已识别内容、缺项、影响及示例的 questions。'
+            feedback_contract_instructions='\n逐一回应 financial_revision.requests。PASS 必须附 feedback_findings 数组，每条 {id,identified,checked,disposition:"corrected/retained/verified",conclusion,evidence:["实际提供的来源ID"]}。证据ID只能从 source_evidence 的键选择；required_evidence_ids 中每个事项的每组至少选择一个ID。程序会逐字装入实际来源，无须抄写 quote；不要将反馈ID或条款子ID当成来源ID。材料更正核对实际文件版本及单元格，只能声称已提供的真实证据能证明的内容。全局规则核验基于真实合同、全对象程序检查及代表项目，不从样本推断总额。解释变化或保持原因，不用期望值选规则。仍缺口径返回已识别内容、缺项、影响及示例的 questions。';instructions+=feedback_contract_instructions
         feedback='';protocol_retry=False
         allowed_owners=NODE_ORDER[:5] if name=='basis_review' else (*NODE_ORDER[:5],'roster') if adaptive else ('roster',)
         if adaptive and name=='settlement_review':
@@ -2782,9 +2784,10 @@ def run_chain(llm,paths,out,*,scenario,period=None,answers=None,resume=True,max_
         rejected_protocols=set()
         from bonus_agent.context import estimate_tokens
         split_final=bool(adaptive and estimate_tokens(data)>18000)
-        final_facet_evidence=None
+        final_facet_evidence=None;failed_final_facet=None
         def split_independent_review(current_feedback):
-            from bonus_agent.adaptive_final_review_packets import final_review_facets,combined_final_review_evidence
+            nonlocal failed_final_facet
+            from bonus_agent.adaptive_final_review_packets import final_review_facets,combined_final_review_evidence,owned_review_rows
             target_tokens=14000
             cache=state.setdefault('final_review_facet_cache',{})
             while True:
@@ -2793,39 +2796,51 @@ def run_chain(llm,paths,out,*,scenario,period=None,answers=None,resume=True,max_
                     'action':'真实审核原文、公式、实际对象证据按责任分片，全部片段独立深度复核后才可确认；不截断或汇总伪造通过'})
                 resplit=False
                 for facet in facets:
-                    task=name+'/facet/'+facet['id'];owned={p[0] for p in facet['owned_paths']}
-                    # A protocol error in another facet does not invalidate a
-                    # real PASS for the exact same input. Only actual feedback
-                    # resolution owners need a new receipt when their response
-                    # has to address a previously invalid resolution.
+                    task=name+'/facet/'+facet['id'];meta=facet['input']['final_review_facet']
+                    feedback_ids=meta['feedback_request_ids'];ticket_ids=meta['repair_ticket_ids']
+                    criteria=instructions
+                    if feedback_contract_instructions and not feedback_ids:criteria=criteria.replace(feedback_contract_instructions,'')
+                    if repair_contract_instructions and not ticket_ids:criteria=criteria.replace(repair_contract_instructions,'')
+                    criteria+='\n【当前独立片段】只核对final_review_facet.owned_paths列出的实际原文、金额或证据及相关只读上下文。其他原文/对象由其他片段审核，不可把本片未展示的条款当作项目缺失，不可用样本之和代替全量资金。完成本片返回PASS和实际依据，实际差异仍按上面REVISE反例协议提交。'
+                    criteria+=('本片仅负责真实反馈ID '+str(feedback_ids)+'；原请求及required_evidence_ids在financial_revision，实际可引用原件在financial_feedback_context.source_evidence，必须且仅输出这些ID的feedback_findings。' if feedback_ids else '本片没有真实反馈请求。只审核自己实际拥有的证据；不返回feedback_findings，不虚构ID，不因本片没有financial_revision.requests向财务提问。')
+                    criteria+=('本片仅负责真实反例ID '+str(ticket_ids)+'；必须且仅返回这些ID的repair_resolutions。' if ticket_ids else '本片不拥有历史反例关闭事项，不返回repair_resolutions。')
+                    facet_feedback=current_feedback if failed_final_facet==facet['id'] or (failed_final_facet is None and (feedback_ids or ticket_ids)) else ''
+                    # A child is cached only after validating its exact own
+                    # response IDs and sources, so other failures cannot reopen it.
                     key=fingerprint({'review':inp,'facet':facet['input_digest'],'reviewer':checker.name,'route':state.get('model_route_fingerprint'),
-                        'instructions':instructions,'resolution_feedback':current_feedback if owned.intersection({'financial_revision','repair_tickets'}) else ''})
+                        'instructions':criteria})
                     child=cache.get(key);raw=child.get('response') if isinstance(child,dict) else None
                     if not (isinstance(child,dict) and child.get('input_digest')==facet['input_digest'] and deep_receipt(child) and isinstance(raw,dict) and raw.get('status')=='PASS' and child['semantic_review'].get('response_digest')==fingerprint(raw)):
-                        criteria=instructions+'\n【当前独立片段】只核对final_review_facet.owned_paths列出的实际原文、金额或证据及相关只读上下文。其他原文/对象由其他片段审核，不可把本片未展示的条款当作项目缺失，不可用样本之和代替全量资金。完成本片返回PASS和实际依据，实际差异仍按上面REVISE反例协议提交。'+(
-                            '本片拥有实际财务修订输入，请处理本片真实请求并返回对应feedback_findings。' if 'financial_revision' in owned else '本片不拥有财务修订事项，不要返回其他片的feedback_findings。')+(
-                            '本片拥有真实repair_tickets，请逐一返回对应repair_resolutions。' if 'repair_tickets' in owned else '本片不拥有历史反例关闭事项，不替其他片返回repair_resolutions。')
-                        try:raw=ask(checker,task,facet['input'],criteria,review=True,think=True,owner=name,feedback=current_feedback)
+                        try:raw=ask(checker,task,facet['input'],criteria,review=True,think=True,owner=name,feedback=facet_feedback)
                         except (ProgramError,LLMError) as exc:
                             too_large=(isinstance(exc,ProgramError) and exc.details.get('failure_code')=='context_budget') or isinstance(exc,LLMError) and 'finish_reason=length' in str(exc)
                             if not too_large or target_tokens<=2500:raise
                             target_tokens=max(2500,target_tokens//2);resplit=True
                             event(task+'/细分',True,{'next_primary_token_target':target_tokens,'action':'真实实际审核片段仍超限，减小原文路径分组；不省略证据，不放松财务门槛'});break
                         if unresolved_questions(raw) or raw.get('status')!='PASS' or not isinstance(raw.get('reason'),str) or not raw['reason'].strip() or raw.get('patches') or raw.get('replacement') or raw.get('counterexample'):
-                            return raw,None
+                            failed_final_facet=facet['id'];return raw,None
+                        try:
+                            findings=owned_review_rows(facet,raw,'feedback_findings');resolutions=owned_review_rows(facet,raw,'repair_resolutions')
+                            if findings:
+                                local=facet['input']['financial_revision'];allowed=set(facet['input']['financial_feedback_context']['source_evidence'])
+                                rv.relevant_findings(catalog,name,{'feedback_findings':findings},local['requests'],allowed,local.get('required_evidence_ids'))
+                            if resolutions:
+                                validate_review_resolutions(data,{'repair_resolutions':resolutions},facet['input']['repair_tickets'],person=name=='settlement_review')
+                        except (ProgramError,rv.RevisionError,ReviewEvidenceError) as exc:
+                            failed_final_facet=facet['id'];return {**raw,'facet_protocol_issue':str(exc)},None
                         evidence=review_evidence(state['events'],task,raw)
                         child={'id':facet['id'],'input_digest':facet['input_digest'],'status':'PASS','reviewer':checker.name,'response':copy.deepcopy(raw),'semantic_review':evidence}
                         if not deep_receipt(child):raise ProgramError('最终审核片段缺少真实深度审核回执',owner=name,kind='coverage',details={'failure_code':'review_thinking_required','task':task})
                         cache[key]=child
                         event(task+'/实际片段通过',True,{'receipt':{k:v for k,v in child.items() if k!='response'},'owned_paths':facet['owned_paths']})
-                    children.append(child);responses.append((owned,raw))
+                    children.append(child);responses.append((facet,raw))
                 if resplit:continue
                 proof=combined_final_review_evidence(data,facets,children,owner=name)
                 result={'status':'PASS','reason':f'{len(facets)} 个独立片段均通过真实深度审核：'+'；'.join(r['reason'][:180] for _,r in responses)}
-                for field,root in (('feedback_findings','financial_revision'),('repair_resolutions','repair_tickets')):
-                    values=[v for owned,r in responses if root in owned for v in (r.get(field) if isinstance(r.get(field),list) else [])]
+                for field in ('feedback_findings','repair_resolutions'):
+                    values=[v for facet,r in responses for v in owned_review_rows(facet,r,field)]
                     if values:result[field]=values
-                return result,proof
+                failed_final_facet=None;return result,proof
         def check_final_retry(issue,r,attempt):
             sig=fingerprint({'issue':issue,'response':repairs.candidate_progress(r)})
             if sig in rejected_protocols or attempt+1>=final_review_limit:review_protocol_stop(issue,r)
@@ -2838,7 +2853,7 @@ def run_chain(llm,paths,out,*,scenario,period=None,answers=None,resume=True,max_
                 except ProgramError as exc:
                     if not adaptive or exc.details.get('failure_code')!='context_budget':raise
                     split_final=True;r,final_facet_evidence=split_independent_review(feedback)
-            issue='';verified=None;resolutions=[];advice=None
+            issue=r.get('facet_protocol_issue','');verified=None;resolutions=[];advice=None
             if unresolved_questions(r):
                 try:question(name,unresolved_questions(r)[0])
                 except ChainError as exc:
@@ -3236,9 +3251,13 @@ def run_chain(llm,paths,out,*,scenario,period=None,answers=None,resume=True,max_
         event('inventory',True,{'files':len(files),'sheets':len(catalog.sheets),'parameter_tables':len(catalog.tables),'source_blocks':len(catalog.blocks),'period':label,
             **({'source_formulas':formula_count,'verification':'实际取数时核验；未使用的公式不阻断盘点'} if formula_count else {})})
         if adaptive:
-            from bonus_agent.adaptive_questions import contradicted_missing_parameter_table,already_confirmed_endpoint_question
+            from bonus_agent.adaptive_questions import contradicted_missing_parameter_table,already_confirmed_endpoint_question,internal_review_packet_question
             for q in ws.questions:
                 if q.answer or q.withdrawn or not q.blocking:continue
+                if packet_issue:=internal_review_packet_question(q.model_dump(),q.related):
+                    q.withdrawn='程序核对：此前的问题要求财务补程序内部审核字段，不涉及真实业务口径；已由程序修正审核责任分片并撤回，未填写或推定财务答复。'
+                    event('adaptive/questions/internal_review_packet_withdrawn',True,{'question_id':q.id,'actual_protocol_issue':packet_issue,'action':q.withdrawn})
+                    continue
                 if q.scope_fingerprint==state.get('question_scope'):
                     scoped_endpoint_policies=state.get('adaptive_endpoint_source_policies',{} if state.get('award_target') else None)
                     if endpoint:=already_confirmed_endpoint_question(catalog,q.model_dump(),q.evidence,label,verified_policies=scoped_endpoint_policies):

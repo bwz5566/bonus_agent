@@ -251,6 +251,23 @@ def contradicted_missing_parameter_table(catalog,question):
     return candidates[0] if len(candidates)==1 else None
 
 
+def internal_review_packet_question(question,node):
+    """A missing reviewer packet is a program problem, never a finance choice.
+
+    Require explicit machine-only review fields and requests for them. Merely
+    mentioning a technical ID in a genuine source/amount question is not enough.
+    """
+    if node not in ('basis_review','settlement_review'):return None
+    fields=re.compile(r'\b(?:financial_revision(?:\.requests|\.source_evidence)?|required_evidence_ids|feedback_findings|repair_tickets|repair_resolutions|final_review_facet|owned_paths|specific_counterexample)\b')
+    text=str(question.get('text',''));missing=str(question.get('missing') or (question.get('diagnosis') or {}).get('missing',''))
+    options=question.get('options') or [];options=[options] if isinstance(options,str) else options
+    actual=sorted(set(fields.findall(text+' '+missing+' '+' '.join(map(str,options)))))
+    if not fields.search(text) or not fields.search(missing) or not re.search(r'本片|片段|审核输入|复核输入|请求清单|返回.{0,12}字段',text+' '+missing):return None
+    if options and not all(fields.search(str(o)) for o in options):return None
+    if not re.search(r'提供|补齐|豁免|缺少|没有|未见|返回',text+' '+missing):return None
+    return {'node':node,'internal_fields':actual,'reason':'审核分片缺少内部请求、证据或回执协议；这不是业务材料或奖金口径，必须由程序重新组装'}
+
+
 def verified_question_evidence(catalog,claims):
     """Only actual continuous quotes or real physical cell values are proof."""
     if isinstance(claims,dict):claims=[claims]

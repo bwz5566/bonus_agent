@@ -6,6 +6,7 @@ All facets need actual independent deep receipts for the same full input.
 """
 from collections import defaultdict
 from copy import deepcopy
+import re
 from bonus_agent.context import estimate_tokens
 from bonus_agent.recovery import fingerprint
 from bonus_core.engine.adaptive import ProgramError
@@ -62,6 +63,54 @@ def _rule_context(data,rule_ids):
             'project_examples':examples}
 
 
+def _resolution_ids(primary):
+    return ([r['id'] for r in primary.get('financial_revision',{}).get('requests',[])],
+            [r['id'] for r in primary.get('repair_tickets',[])])
+
+
+def _feedback_source_context(scoped,requests,required,*,target_tokens):
+    """Every true request keeps its own indispensable original sources.
+
+    Other raw source paths are still independently covered by evidence-only
+    facets. A source can be read-only context for multiple request owners.
+    """
+    sources=scoped.get('source_evidence',{});chosen={}
+    query=' '.join(str(r.get(k,'')) for r in requests for k in ('description','evidence','observed'))
+    terms=set(re.findall(r'[A-Za-z0-9_.-]+',query))|{query[i:i+2] for i in range(max(0,len(query)-1)) if all('\u4e00'<=c<='\u9fff' for c in query[i:i+2])}
+    def rank(sid):
+        block=sources[sid];text=str(block.get('file',''))+' '+str(block.get('where',''))+' '+str(block.get('text',''))
+        return (-int(sid in terms),-sum(t in text for t in terms),sid)
+    for request in requests:
+        for group in required.get(request['id'],[]):
+            candidates=[k for k in group if k in sources]
+            if not candidates:raise ProgramError('真实财务反馈的必需原件证据未进入审核输入',owner='basis_review',kind='coverage',details={'request':request['id'],'required_source_ids':group})
+            # Every independent required group has actual original evidence;
+            # alternatives may be added below if the bounded packet permits.
+            k=min(candidates,key=rank);chosen[k]=deepcopy(sources[k])
+    # An exact material-specific decision must not be broadened to native
+    # rules from the same page. Other evidence remains in its own audit.
+    scoped_image_reply=bool(chosen) and all(r.get('actual_material_decision',{}).get('kind')=='verified_image_exclusion_reply' for r in requests)
+    if not scoped_image_reply:
+        for k in sorted(sources,key=rank):
+            if k in chosen:continue
+            if estimate_tokens(chosen)+estimate_tokens({k:sources[k]})>target_tokens and chosen:continue
+            chosen[k]=deepcopy(sources[k])
+    result={'source_evidence':chosen}
+    for key in ('revision','constraint','current_totals','previous_totals','project_review_scope','previous_target_projects','actual_project_indicators','actual_target_role_rows','actual_people','target_keys_missing_from_current_basis'):
+        if key in scoped and estimate_tokens(result)+estimate_tokens({key:scoped[key]})<=target_tokens:result[key]=deepcopy(scoped[key])
+    return result
+
+
+def owned_review_rows(facet,response,field):
+    """Only an actual request/ticket owner may return its final finding."""
+    meta=facet['input']['final_review_facet'];expected=meta['feedback_request_ids' if field=='feedback_findings' else 'repair_ticket_ids']
+    if not expected:return []
+    rows=response.get(field)
+    if not isinstance(rows,list) or any(not isinstance(x,dict) for x in rows) or len(rows)!=len(expected) or {x.get('id') for x in rows}!=set(expected):
+        raise ProgramError(f'当前独立片段必须且仅回应其实际ID {expected} 的 {field}，不得虚构或遗漏其他ID',owner='basis_review',kind='contract')
+    return rows
+
+
 def verify_final_partition(data,facets,*,owner='basis_review'):
     paths=[tuple(p) for f in facets for p in f['owned_paths']]
     if not paths or len(paths)!=len(set(paths)) or any(a!=b and (a==b[:len(a)] or b==a[:len(b)]) for i,a in enumerate(paths) for b in paths[i+1:]):
@@ -73,6 +122,15 @@ def verify_final_partition(data,facets,*,owner='basis_review'):
         primary=_select(data,[tuple(p) for p in f['owned_paths']]);meta=f['input']['final_review_facet']
         if meta['full_input_digest']!=full or meta['primary_digest']!=fingerprint(primary) or meta['id']!=f['id'] or meta['owned_paths']!=f['owned_paths'] or meta['facet_count']!=len(facets) or fingerprint(f['input'])!=f['input_digest'] or any(f['input'].get(k)!=v for k,v in primary.items()):
             raise ProgramError('最终审核片段与实际输入指纹或原文值不一致',owner=owner,kind='coverage')
+        feedback_ids,ticket_ids=_resolution_ids(primary)
+        if meta.get('feedback_request_ids')!=feedback_ids or meta.get('repair_ticket_ids')!=ticket_ids:
+            raise ProgramError('最终审核片段的反馈/反例ID不属于实际拥有的请求',owner=owner,kind='coverage')
+        if feedback_ids:
+            scoped=data['financial_revision'];context=f['input'].get('financial_feedback_context',{});sources=context.get('source_evidence',{})
+            if (not isinstance(sources,dict) or any(k not in scoped.get('source_evidence',{}) or scoped['source_evidence'][k]!=v for k,v in sources.items()) or
+                any(k!='source_evidence' and scoped.get(k)!=v for k,v in context.items()) or
+                any(not set(group).intersection(sources) for rid in feedback_ids for group in scoped.get('required_evidence_ids',{}).get(rid,[]))):
+                raise ProgramError('财务反馈片段缺少真实必需来源或其只读证据与实际原件不一致',owner=owner,kind='coverage')
     return full
 
 
@@ -91,12 +149,30 @@ def final_review_facets(data,*,target_tokens=14000):
         elif k in SHARED or k in GLOBAL:add('global_financial_flow',(k,))
         elif k in PERSON:add('recipient_attribution',(k,))
         elif k in ('source_counts','actual_handoff_rules','confidence_priority','separate_event_rules'):add('source_and_handoff',(k,))
-        elif k in ('financial_revision','repair_tickets','unresolved_dispute','authorized_recipient_overrides'):add('financial_feedback',(k,))
+        elif k=='financial_revision' and isinstance(v,dict) and v.get('requests'):
+            # Requests and their required groups are indivisible identities.
+            # All other paths retain their own (possibly split) evidence audit.
+            required=v.get('required_evidence_ids',{});owned_ids=set()
+            for i,request in enumerate(v['requests']):
+                rid=request['id'];owned_ids.add(rid);group='financial_feedback_request:'+fingerprint(rid)[:12]
+                buckets[group].append((k,'requests',i))
+                if rid in required:buckets[group].append((k,'required_evidence_ids',rid))
+            for field,value in v.items():
+                if field=='requests':continue
+                if field=='required_evidence_ids' and value:
+                    for rid in value:
+                        if rid not in owned_ids:add('financial_feedback_evidence',(k,field,rid))
+                else:add('financial_feedback_evidence',(k,field))
+        elif k=='repair_tickets' and isinstance(v,list) and v:
+            for i,ticket in enumerate(v):buckets['repair_ticket_request:'+fingerprint(ticket['id'])[:12]].append((k,i))
+        elif k in ('financial_revision','repair_tickets','unresolved_dispute','authorized_recipient_overrides'):add('financial_feedback_evidence',(k,))
         else:add('other_actual_evidence',(k,))
     # Exact order is stable; first review the whole actual funding closure.
     groups=sorted(buckets,key=lambda k:(0 if k=='global_financial_flow' else 1 if k.startswith('rules:') else 2,k))
     raw=[]
     for group in groups:
+        if group.startswith(('financial_feedback_request:','repair_ticket_request:')):
+            raw.append((group,buckets[group]));continue
         batch=[];cost=0
         for path in buckets[group]:
             size=estimate_tokens({'path':path,'value':_get(data,path)})
@@ -125,9 +201,18 @@ def final_review_facets(data,*,target_tokens=14000):
         elif group=='recipient_attribution':
             for name in ('identity_source_rules','native_role_source_proof','approved_project_amounts','role_row_fields'):
                 if name in data:context({name:data[name]})
+        elif group.startswith('financial_feedback_request:'):
+            local=primary['financial_revision'];packet['financial_feedback_context']=_feedback_source_context(data['financial_revision'],local['requests'],local.get('required_evidence_ids',{}),target_tokens=max(2500,target_tokens))
+        elif group.startswith('repair_ticket_request:'):
+            rule_ids={t.get('counterexample',{}).get('rule_id') for t in primary['repair_tickets']}
+            context(_rule_context(data,rule_ids))
+            for name in ('rule_coverage','coverage','identity_source_rules'):
+                if name in data:context({name:data[name]})
         fid=group.replace(':','_')+'_'+fingerprint(paths)[:12]
+        feedback_ids,ticket_ids=_resolution_ids(primary)
         meta={'id':fid,'scope':group,'full_input_digest':full,'primary_digest':fingerprint(primary),'owned_paths':[list(p) for p in paths],
             'facet_count':len(raw),'read_only_context_keys':sorted(set(packet)-set(primary)),
+            'feedback_request_ids':feedback_ids,'repair_ticket_ids':ticket_ids,
             'instruction':'只核对本片拥有的真实路径及相关只读上下文。列表若分片按owned_paths的真实原始下标，不是全表；其他原文/对象由其他片独立审核。全部片段才构成完整财务复核。'}
         packet['final_review_facet']=meta
         facets.append({'id':fid,'owned_paths':meta['owned_paths'],'input':packet,'input_digest':fingerprint(packet)})

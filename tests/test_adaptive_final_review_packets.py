@@ -66,3 +66,64 @@ def test_formal_adaptive_final_audit_does_not_approve_an_incomplete_partition(tm
         assert len(proof['facets'])==len(set(observed))
         if reject_last=='retry_once':
             assert rejected and all(n==1+(key in rejected) for key,n in Counter(observed).items())
+@given(st.integers(min_value=4,max_value=70))
+@settings(deadline=None,max_examples=25)
+def test_financial_feedback_facets_keep_each_real_request_with_required_sources(n):
+    from bonus_agent.adaptive_final_review_packets import owned_review_rows
+    data={'totals':{'amount':100},'financial_revision':{
+        'requests':[{'id':'first','description':'核查修改的订单金额'}, {'id':'second','description':'核查人员身份'}],
+        'required_evidence_ids':{'first':[['S0'],[f'S{n-1}']],'second':[['S1']]},
+        'source_evidence':{f'S{i}':{'file':f'资料{i}.xlsx','text':'真实原件核验'*180} for i in range(n)},
+        'actual_project_indicators':[{'key':str(i),'amount':i} for i in range(n)]},
+        'repair_tickets':[{'id':'r1','actual_current':10},{'id':'r2','actual_current':20}]}
+    facets=final_review_facets(data,target_tokens=1200);verify_final_partition(data,facets)
+    actual_ids=[];ticket_ids=[]
+    for f in facets:
+        p=f['input'];meta=p['final_review_facet'];ids=meta['feedback_request_ids'];tickets=meta['repair_ticket_ids']
+        actual_ids+=ids;ticket_ids+=tickets
+        if ids:
+            assert len(ids)==1 and [r['id'] for r in p['financial_revision']['requests']]==ids
+            required=p['financial_revision']['required_evidence_ids'][ids[0]]
+            evidence=p['financial_feedback_context']['source_evidence']
+            assert all(any(s in evidence for s in g) for g in required)
+            assert all(v==data['financial_revision']['source_evidence'][k] for k,v in evidence.items())
+            assert owned_review_rows(f,{'feedback_findings':[{'id':ids[0]}]},'feedback_findings')==[{'id':ids[0]}]
+            with pytest.raises(ProgramError):owned_review_rows(f,{'feedback_findings':[{'id':'invented'}]},'feedback_findings')
+        else:
+            assert owned_review_rows(f,{'feedback_findings':[{'id':'invented'}]},'feedback_findings')==[]
+    assert sorted(actual_ids)==['first','second'] and sorted(ticket_ids)==['r1','r2']
+
+
+def test_formal_feedback_only_retries_own_invalid_response_and_ignores_unowned_findings(tmp_path,monkeypatch):
+    from bonus_agent import case as cs,commission_revision as rv
+    from bonus_agent.agent import run_agent
+    from bonus_agent.commission_chain import ADAPTIVE_MODE
+    from bonus_agent.llm import FakeLLM
+    from test_adaptive_commission_workflow import Contracts,_write_sources
+    req={'id':'actual_request','kind':'discrepancy','description':'核查真实业务金额','project_keys':[]}
+    def scoped(out,revision,node,state,data,**kw):return {'revision':'test','requests':[req]} if node=='basis_review' else {}
+    def context(cat,local,node,basis,settlement,overrides):
+        sources={f'X{i}':{'file':'fixture.md','where':str(i),'text':('实际原件'+str(i))*350} for i in range(35)}
+        cat.blocks.update(sources)
+        return {**local,'source_evidence':sources,'required_evidence_ids':{'actual_request':[['X0'],['X34']]}}
+    monkeypatch.setattr(rv,'feedback_context',scoped);monkeypatch.setattr(rv,'review_context',context)
+    fixture=Contracts();counts=Counter();owner_calls=0
+    def reviewer(messages):
+        nonlocal owner_calls
+        p=json.loads(messages[-1]['content']);node=p['current_node']
+        if node.startswith('basis_review/facet/'):
+            meta=p['input']['final_review_facet'];counts[meta['id']]+=1
+            raw={'status':'PASS','reason':'实际测试原文及金融结果已核对'}
+            if meta['feedback_request_ids']:
+                owner_calls+=1
+                raw['feedback_findings']=[{'id':'invented' if owner_calls==1 else 'actual_request','identified':'核查实际订单业务金额','checked':'读取测试原件两组证据','disposition':'verified','conclusion':'依据当前实际订单规则核算正确','evidence':['X0','X34']}]
+            else:
+                assert '本片没有真实反馈请求' in messages[0]['content']
+                raw['feedback_findings']=[{'id':'not_owned'}]
+            return json.dumps(raw,ensure_ascii=False)
+        return fixture.reviewer(messages)
+    llm=FakeLLM(fixture.primary,name='fixture-flash');llm.checker_llm=FakeLLM(reviewer,name='fixture-pro')
+    out=tmp_path/'case';result=run_agent(llm,_write_sources(tmp_path/'materials'),out,scenario=SimpleNamespace(execution=ADAPTIVE_MODE,files=[],rule_store=None),period='2027-01',max_steps=300)
+    assert result.status=='AWAITING_TOTAL_CONFIRMATION',result.error
+    state=rv.state_of(cs.load_case(out));assert [r['id'] for r in state['revision_findings']['basis_review']]==['actual_request']
+    assert owner_calls==2 and list(counts.values()).count(2)==1 and max(counts.values())==2
