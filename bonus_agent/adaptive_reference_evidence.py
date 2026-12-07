@@ -370,3 +370,58 @@ def verify_policy_index_usage(receipts,metrics,schedules,financial_ids,parameter
             raise ProgramError('原文已定位的制度表尚未进入实际分类阶梯和资金计算，来源定位不等于已执行',owner='project_policy',kind='coverage',rules=[rid],details={'failure_code':'policy_source_index','missing_actual_tables':sorted(wanted-used),'actual_dispatch':dispatch})
         evidence.update(usage_pending=False,actual_dispatch=dispatch)
         item['components'].extend({'phase':'project_policy','path':['metrics',mid,'expr']} for mid in sorted({x['metric'] for x in dispatch}))
+
+
+def current_policy_index_review(proofs,projects,rules):
+    """Distinguish a declared financial route from its actual execution.
+
+    Only complete, real per-object engine traces support a zero-use finding.
+    This is review evidence for this population, not a financial rule, an
+    authorization for future populations or a change to the accepted basis.
+    """
+    from bonus_core.engine.adaptive import _category_value
+    result=deepcopy(proofs)
+    for proof in result.values():
+        if proof.get('kind')!='policy_source_index' or not proof.get('actual_dispatch'):continue
+        proof['dispatch_semantics']='actual_dispatch列出实际合同声明的查表/参数依赖，包括本批未触发的条件；current_execution由全部当前对象的实际引擎轨迹核对。零命中不代表新材料也没有命中，不授权未决规则。'
+        for entry in proof.get('entries',[]):
+            # Cite the actual same-page clause, not the source-index rule ID
+            # or a guessed physical cell containing a slide's title/notes.
+            related=[];title=normalized(str(entry.get('actual_title','')))
+            for rid,item in rules.items():
+                clause=item.get('clause',{});source=clause.get('source',{});quote=clause.get('quote','')
+                where=str(source.get('where',''))
+                page=re.search(r'第\s*(\d+)\s*页|(?:^|[/\s])(?:P|page|slide)\s*(\d+)(?=[.\s/]|$)',where,re.I)
+                if (source.get('file')==entry.get('file') and page and
+                    int(next(g for g in page.groups() if g is not None))==entry.get('page') and
+                    isinstance(quote,str) and normalized(quote) and normalized(quote) in title):
+                    related.append({'id':rid,'quote':quote,'source':deepcopy(source),'phase':clause.get('phase')})
+            if related:entry['related_original_rules']=related
+        for route in proof['actual_dispatch']:
+            mid=route['metric'];selectors=route.get('selectors',[]);expected=tuple(_category_value(v) for v in route.get('values',[]))
+            if selectors:
+                scope='classified_route'
+                def match(e):return (e.get('kind')=='schedule_selection' and e.get('selectors')==selectors and
+                                    e.get('schedule')==route.get('schedule') and isinstance(e.get('values'),list) and
+                                    tuple(_category_value(v) for v in e['values'])==expected)
+            elif 'parameter' in route:
+                scope='parameter_read'
+                def match(e):return e.get('kind')=='parameter' and e.get('id')==route['parameter']
+            else:
+                scope='schedule_read'
+                def match(e):return e.get('kind')=='schedule' and e.get('id')==route.get('schedule')
+            available=observed=calls=0;example=None
+            for key,project in projects.items():
+                trace=project.get('traces',{}).get(mid)
+                if mid not in project.get('metrics',{}) or not isinstance(trace,list) or not all(isinstance(e,dict) for e in trace):continue
+                available+=1;count=sum(bool(match(e)) for e in trace)
+                if count:
+                    observed+=1;calls+=count
+                    if example is None:example=key
+            complete=available==len(projects)
+            observation={'scope':scope,'population_projects':len(projects),'available_project_traces':available,
+                         'all_project_traces_available':complete,'observed_projects':observed if complete else None,
+                         'observed_calls':calls if complete else None}
+            if example is not None:observation['example_project']=example
+            route['current_execution']=observation
+    return result

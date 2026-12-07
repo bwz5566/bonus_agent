@@ -139,6 +139,64 @@ def test_policy_source_index_checks_physical_title_and_final_dispatch():
     assert len(spans)==1 and spans[0][1]<len(q2)
 
 
+@given(st.lists(st.sampled_from(['首次','续期','特殊']),max_size=40))
+def test_policy_source_review_uses_complete_executed_routes_not_declared_categories(categories):
+    from bonus_agent.adaptive_reference_evidence import current_policy_index_review
+    selector=[{'ref':'contract_type'}];mid='fee'
+    cases=[{'metric':mid,'schedule':f'fee_{i}','tables':['T1'],'values':[category],'selectors':selector}
+           for i,category in enumerate(('首次','续期','特殊'))]
+    proofs={'R1':{'kind':'policy_source_index','actual_dispatch':cases,'entries':[]}}
+    projects={str(i):{'metrics':{mid:1},'traces':{mid:[{'kind':'schedule_selection','selectors':selector,
+          'values':[category],'schedule':next(c['schedule'] for c in cases if c['values']==[category])}]}}
+          for i,category in enumerate(categories)}
+    before=deepcopy(proofs);result=current_policy_index_review(proofs,projects,{})['R1']
+    assert proofs==before
+    for declared,actual in zip(cases,result['actual_dispatch']):
+        observed=actual['current_execution'];expected=categories.count(declared['values'][0])
+        assert observed['all_project_traces_available'] and observed['population_projects']==len(categories)
+        assert observed['observed_projects']==observed['observed_calls']==expected
+        assert observed['scope']=='classified_route'
+        assert {k:v for k,v in actual.items() if k!='current_execution'}==declared
+    if projects:
+        projects['0']['traces'].pop(mid)
+        incomplete=current_policy_index_review(proofs,projects,{})['R1']
+        assert all(not c['current_execution']['all_project_traces_available'] and c['current_execution']['observed_projects'] is None
+                   for c in incomplete['actual_dispatch'])
+
+
+def test_policy_source_review_links_only_actual_same_page_rule_and_distinguishes_dormant_branch():
+    from bonus_agent.adaptive_reference_evidence import current_policy_index_review
+    entry={'file':'policy.pptx','page':4,'table':'T1','actual_title':'北区｜特别事项按新费率执行','header':['金额','新费率','旧费率']}
+    selector=[{'ref':'kind'}]
+    proof={'R':{'kind':'policy_source_index','entries':[entry],'actual_dispatch':[
+        {'metric':'fee','schedule':'old','tables':['T1'],'values':['旧'],'selectors':selector},
+        {'metric':'fee','schedule':'new','tables':['T1'],'values':['新'],'selectors':selector}]}}
+    rule=lambda file,where,quote:{'clause':{'source':{'file':file,'where':where},'quote':quote,'phase':'project_policy'}}
+    rules={'A':rule('policy.pptx','第4页','特别事项按新费率执行'),
+           'B':rule('policy.pptx','第5页','特别事项按新费率执行'),
+           'C':rule('other.pptx','第4页','特别事项按新费率执行'),
+           'D':rule('policy.pptx','第4页','没有原文的假规则')}
+    projects={'1':{'metrics':{'fee':10},'traces':{'fee':[{'kind':'schedule_selection','selectors':selector,'values':['新'],'schedule':'new'}]}}}
+    result=current_policy_index_review(proof,projects,rules)['R']
+    assert [r['id'] for r in result['entries'][0]['related_original_rules']]==['A']
+    assert result['actual_dispatch'][0]['current_execution']['observed_projects']==0
+    assert result['actual_dispatch'][1]['current_execution']['observed_projects']==1
+    # The same route is no longer dormant after a change in actual material.
+    projects['2']={'metrics':{'fee':5},'traces':{'fee':[{'kind':'schedule_selection','selectors':selector,'values':['旧'],'schedule':'old'}]}}
+    assert current_policy_index_review(proof,projects,rules)['R']['actual_dispatch'][0]['current_execution']['observed_projects']==1
+
+
+def test_policy_source_review_does_not_equate_same_schedule_with_same_classification():
+    from decimal import Decimal
+    from bonus_agent.adaptive_reference_evidence import current_policy_index_review
+    selector=[{'ref':'code'}];route=lambda value:{'metric':'fee','schedule':'shared','tables':['T1'],'values':[value],'selectors':selector}
+    proofs={'R':{'kind':'policy_source_index','entries':[],'actual_dispatch':[route(1),route('1'),route(2)]}}
+    event=lambda value,axes=selector:{'kind':'schedule_selection','selectors':axes,'values':[value],'schedule':'shared'}
+    projects={'A':{'metrics':{'fee':10},'traces':{'fee':[event(Decimal('1.0')),event(1),event('1',[{'ref':'other'}])]}}}
+    routes=current_policy_index_review(proofs,projects,{})['R']['actual_dispatch']
+    assert [(r['current_execution']['observed_projects'],r['current_execution']['observed_calls']) for r in routes]==[(1,2),(0,0),(0,0)]
+
+
 def test_named_recipient_source_replaces_only_nonessential_wrong_key_view():
     cat,data,pop,r=sample(4,1);cat.sheets['S4']=Sheet('S4','本期核对名单.xlsx','本期',list(cat.sheets['S2'].rows))
     cat.sheets['S2'].rows=[(*row,'金额' if i==0 else 10) for i,row in enumerate(cat.sheets['S2'].rows)]
