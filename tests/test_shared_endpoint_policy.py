@@ -76,3 +76,38 @@ def test_cross_node_endpoint_question_is_resolved_only_by_actual_current_source_
     cat.tables['T2'].rows[0][0]=axis+'阶梯（元）'
     cat.blocks['conflict']={'file':'another.md','where':'第9行','text':f'对本批制度阶梯表中未注明比较符号的相邻{axis}档位，区间为'+('左开右闭' if left_closed else '左闭右开')+'。'}
     assert not already_confirmed_endpoint_question(cat,question,evidence,'202703')
+
+
+@settings(max_examples=40,deadline=None)
+@given(bounds=st.lists(st.integers(10,400),min_size=2,max_size=5,unique=True).map(sorted),upper=st.lists(st.booleans(),min_size=5,max_size=5))
+def test_native_explicit_endpoints_own_current_lower_not_previous_upper(bounds,upper):
+    from decimal import Decimal
+    from types import SimpleNamespace
+    from bonus_agent.adaptive_interval_evidence import native_boundary_evidence,verify_native_boundary_execution
+    from bonus_core.engine.commission import bracket
+    labels=[f'<{bounds[0]}%'+(' (含)' if upper[0] else '')]
+    for i in range(1,len(bounds)):
+        labels.append(f'{bounds[i-1]}-{bounds[i]}% '+('(含)' if upper[i] else '(不含)'))
+    labels.append(f'{bounds[-1]}%+')
+    form={'labels':labels,'rates':[str(i+1) for i in range(len(labels))]}
+    proof=native_boundary_evidence(form,'percent')
+    assert proof and proof['all_lower_flags_determined']
+    assert proof['fixed_lower_inclusions']==[True,*[not x for x in upper[:len(bounds)]]]
+    steps=tuple((x,Decimal(i+1),flag) for i,(x,flag) in enumerate(zip([Decimal(0),*[Decimal(b)/100 for b in bounds]],proof['fixed_lower_inclusions'])))
+    verify_native_boundary_execution(SimpleNamespace(steps=steps),proof,owner='coefficient_policy',schedule_id='actual')
+    for i,b in enumerate(bounds):
+        x=Decimal(b)/100;expected=i if upper[i] else i+1
+        assert bracket(x,steps)==steps[expected]
+        assert proof['exact_boundary_probes'][i]['selected_original_label']==labels[expected]
+
+
+def test_native_ambiguous_shared_endpoints_remain_editable_unless_actual_authority():
+    from bonus_agent.adaptive_interval_evidence import native_boundary_evidence
+    form={'labels':['100%以下','100-200%','200%以上'],'rates':['0.7','0.8','0.9']}
+    raw=native_boundary_evidence(form,'percent');assert raw['fixed_lower_inclusions']==[True,None,None]
+    assert not raw['all_lower_flags_determined'] and not raw['exact_boundary_probes']
+    current=native_boundary_evidence(form,'percent',endpoint={'default_shared':False,'rules':['actual_authority']})
+    assert current['fixed_lower_inclusions']==[True,False,False] and current['actual_endpoint_rule_ids']==['actual_authority']
+    not_overridden=native_boundary_evidence({'labels':['<100%','100-200% (含)','200%+'],'rates':['0.7','0.8','0.9']},'percent',
+        endpoint={'default_shared':True,'rules':['actual_authority']})
+    assert not_overridden['fixed_lower_inclusions']==[True,True,False]

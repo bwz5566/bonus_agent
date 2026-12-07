@@ -315,3 +315,25 @@ def test_horizontal_native_rate_axes_keep_distinct_actual_row_obligations():
     raw,_=read_schedules(cat,f['schedules'])
     assert [x[1] for x in raw['interval_T_r2'].steps]==[D('.8'),D('1.2')]
     assert [x[1] for x in raw['interval_T_r3'].steps]==[D('.6'),D('1.1')]
+
+
+def test_program_proven_native_boundary_array_is_readonly_with_actual_bracket_probes():
+    from bonus_agent.adaptive_compiler import AdaptiveCompiler
+    from bonus_agent.adaptive_sources import read_schedules
+    from bonus_core.engine.commission import bracket
+    cat=Catalog([]);cat.tables['T']=ParameterTable('T','interval_policy.pptx',1,1,'库存系数',
+        [['达成率','<25%','25-50% (含)','50-75% (含)','75%+'],['库存系数','1.2','1.0','0.8','0.6']])
+    units={'R':{'table':'T','row':2,'text':'库存系数 | 1.2 | 1.0 | 0.8 | 0.6'}}
+    rules={'R:1':{'unit':'R','quote':units['R']['text'],'meaning':units['R']['text'],'kind':'table','phase':'coefficient_policy'}}
+    def request(task,data,prompt,validate,**kw):
+        sid,=data['required_schedule_ids'];proof=data['program_contract']['actual_interval_lower_bound_evidence'][sid]
+        assert proof['fixed_lower_inclusions']==[True,True,False,False]
+        protected=next(x for x in kw['review_readonly_fields'] if x['path'][-1]=='includes')
+        assert protected['value']==proof['fixed_lower_inclusions']
+        assert proof['exact_boundary_probes'][-1]['selected_physical_raw_rate']=='0.8'
+        obj={'schedules':{sid:{'bound_unit':'percent','rate_unit':'raw','method':'whole','negative':'signed','below':'first','includes':[False,True,True,True],'rules':[]}}}
+        validate(obj);assert obj['schedules'][sid]['includes']==protected['value']
+        return obj
+    f,_=AdaptiveCompiler(cat,'2027-01',request,lambda *a:None,{})._compile_native_schedules('coefficient_policy',rules,units)
+    actual,_=read_schedules(cat,f['schedules']);schedule,=actual.values()
+    assert bracket(D('.50'),schedule.steps)[1]==D('1.0') and bracket(D('.75'),schedule.steps)[1]==D('.8')

@@ -5227,6 +5227,7 @@ class AdaptiveCompiler:
         if phase not in ('project_policy','coefficient_policy'):return fragment,covered
         from bonus_agent.adaptive_role_units import heading_unit
         from bonus_agent.endpoint_policy import endpoint_contracts,possible_endpoint_obligation,enforce_endpoint_schedule
+        from bonus_agent.adaptive_interval_evidence import determined_native_bound_unit,native_boundary_evidence,verify_native_boundary_execution
         from bonus_core.engine.intervals import resolve_inclusions
         tables=native_interval_layouts(self.catalog)
         endpoints=endpoint_contracts(phase_rules,units,tables)
@@ -5257,6 +5258,11 @@ class AdaptiveCompiler:
             low_rules=[rid for rid,r in policy.items() if positive_method=='whole' and re.search(r'低于最低档.{0,40}(?:取|采用)(?:最低档|第一档)',r['quote'])
                        and (topic:=re.match(r'\s*(?:\d+[.、]\s*)?([^，。；:：]{2,20})[：:]',r['quote'])) and _source_term(topic[1]) in physical_topic]
             method_rules=list(dict.fromkeys([*method_rules,*low_rules]))
+            physical_boundary_proofs={}
+            for name,f in forms.items():
+                if (bound:=determined_native_bound_unit(f,percent_axis)) and (w:=native_boundary_evidence(f,bound,endpoint=endpoints.get(name),
+                    continuous_amount=positive_method=='progressive' and not unresolved_endpoints)):
+                    physical_boundary_proofs[name]=w
             def validate(v,forms=forms,rids=rids,physical_form_rules=physical_form_rules,method=positive_method,signed=signed,method_rules=method_rules,low_rules=low_rules):
                 contract(v,required=('schedules',),label='独立物理阶梯表元数据',owner=phase)
                 if not isinstance(v['schedules'],dict) or set(v['schedules'])!=set(forms):
@@ -5264,11 +5270,8 @@ class AdaptiveCompiler:
                 for name,s in v['schedules'].items():
                     contract(s,required=('bound_unit','rate_unit','method','negative','below','includes'),optional=('rules','layout','endpoint_policy'),label=f'{name} 阶梯元数据',owner=phase)
                     form=forms[name];s['layout']=deepcopy(form['layout'])
-                    declared_axis=heading_unit(form['axis']);declared_rate=heading_unit(form['rate_label'])
-                    if percent_axis:
-                        s['bound_unit']='permille' if declared_axis=='permille' or (declared_axis is None and any('‰' in normalized(x) for x in form['labels']) and not any('%' in normalized(x) for x in form['labels'])) else 'percent'
-                    elif declared_axis=='raw':s['bound_unit']='raw'
-                    elif all(re.search(r'万|亿|元|萬|億',str(x)) for x in form['labels']):s['bound_unit']='raw'
+                    declared_rate=heading_unit(form['rate_label'])
+                    if bound:=determined_native_bound_unit(form,percent_axis):s['bound_unit']=bound
                     if method:s['method']=method
                     if signed:s['negative']='signed'
                     if low_rules:s['below']='first'
@@ -5292,9 +5295,16 @@ class AdaptiveCompiler:
                     if s['bound_unit'] in unit_labels:
                         iv=[parse_interval(x,percent=s['bound_unit'] in ('percent','permille'),unit=unit_labels[s['bound_unit']]) for x in form['labels']]
                         iv.sort(key=lambda x:(x.lower is not None,x.lower or to_decimal(0)))
-                        try:s['includes']=resolve_inclusions(iv,s['includes'],default_shared=endpoint.get('default_shared') if endpoint else None,continuous_amount=s['method']=='progressive' and not unresolved_endpoints)
+                        proposed=list(s['includes']) if isinstance(s['includes'],list) and len(s['includes'])==len(iv) else [None]*len(iv)
+                        if iv[0].lower is None:
+                            # An unbounded first band is always the first
+                            # actual result below the calculation origin.
+                            proposed[0]=True;s['below']='first'
+                        if proof:=physical_boundary_proofs.get(name):
+                            for i,flag in enumerate(proof['fixed_lower_inclusions']):
+                                if type(flag) is bool:proposed[i]=flag
+                        try:s['includes']=resolve_inclusions(iv,proposed,default_shared=endpoint.get('default_shared') if endpoint else None,continuous_amount=s['method']=='progressive' and not unresolved_endpoints)
                         except ValueError as exc:raise ProgramError(str(exc),owner=phase,kind='material' if '冲突' in str(exc) else 'coverage',metric=name) from exc
-                        if iv[0].lower is None:s['below']='first'
                     selected=names(s.get('rules',[]),f'{name} 规则证据',phase,nonempty=False)
                     if not set(selected)<=set(phase_rules):raise ProgramError(f'{name} 阶梯元数据引用非本阶段规则',owner=phase,kind='coverage')
                     own=physical_form_rules[name]
@@ -5304,7 +5314,8 @@ class AdaptiveCompiler:
                     nonnative=[rid for rid in selected if rid not in rids]
                     s['rules']=list(dict.fromkeys([*own,*method_rules,*nonnative]))
                     if endpoint:enforce_endpoint_schedule(s,endpoint,owner=phase,schedule_id=name)
-                read_schedules(self.catalog,v['schedules'],owner=phase)
+                compiled,_=read_schedules(self.catalog,v['schedules'],owner=phase)
+                for name,w in physical_boundary_proofs.items():verify_native_boundary_execution(compiled[name],w,owner=phase,schedule_id=name)
             task=f'adaptive/{phase}/schedule/{tid}'
             explicit_progressive=bool(not unresolved_endpoints and positive_method=='progressive' and signed and all(
                 all(re.search(r'万|亿|元|萬|億',str(x)) for x in f['labels']) and all('%' in normalized(x) for x in f['rates']) and
@@ -5325,15 +5336,18 @@ class AdaptiveCompiler:
                 self.event(task,True,{'receipt':receipt,'proof':proof})
             else:reply=self.ask(task,phase,
                 {'period':self.period,'actual_table':table,'required_schedule_ids':list(forms),'table_rules':_compact({r:phase_rules[r] for r in rids}),
-                 'method_evidence':{rid:{'quote':r['quote'],'meaning':r['meaning']} for rid,r in policy.items()},'unresolved_endpoint_rules':_compact(unresolved_endpoints),'program_contract':{'method':positive_method,'negative':'signed' if signed else None,'below':'first' if low_rules else None,'actual_endpoint_policies':{name:endpoints[name] for name in forms if name in endpoints},'actual_form_rule_ownership':physical_form_rules}},
+                 'method_evidence':{rid:{'quote':r['quote'],'meaning':r['meaning']} for rid,r in policy.items()},'unresolved_endpoint_rules':_compact(unresolved_endpoints),'program_contract':{'method':positive_method,'negative':'signed' if signed else None,'below':'first' if low_rules else None,'actual_endpoint_policies':{name:endpoints[name] for name in forms if name in endpoints},'actual_form_rule_ownership':physical_form_rules,'actual_interval_lower_bound_evidence':physical_boundary_proofs}},
                 '只处理当前一张原生制度区间表的计算口径，不生成奖金公式，不复制任何档位数值或坐标。程序已确定各费率轴和完整原始单元格。'
-                '每个required_schedule_id返回 {"bound_unit":"raw/percent/permille/wan/yi","rate_unit":"raw/percent/permille","method":"whole/progressive","negative":"signed/zero/error","below":"first/zero/error","includes":[按区间下界从低到高的布尔值],"rules":[实际口径条款ID，可空]}。若unresolved_endpoint_rules的实际原文明示适用于本表的未标注共享端点口径，可附加endpoint_policy:{"default_shared":下档包含端点为true、上档包含为false,"rule_ids":[实际原文ID]}；程序按真实物理区间重算并核验，不需要生成恒真指标。独立复核必须核对该原文是否适用于此表，不能因金额连续就丢掉实际端点。'
+                '每个required_schedule_id返回 {"bound_unit":"raw/percent/permille/wan/yi","rate_unit":"raw/percent/permille","method":"whole/progressive","negative":"signed/zero/error","below":"first/zero/error","includes":[按区间下界从低到高的布尔值，只表示本档是否含下界，绝非上界],"rules":[实际口径条款ID，可空]}。若unresolved_endpoint_rules的实际原文明示适用于本表的未标注共享端点口径，可附加endpoint_policy:{"default_shared":下档包含端点为true、上档包含为false,"rule_ids":[实际原文ID]}；程序按真实物理区间重算并核验，不需要生成恒真指标。独立复核必须核对该原文是否适用于此表，不能因金额连续就丢掉实际端点。'
                 'program_contract.actual_form_rule_ownership是按当前原生表实际行列生成的每个费率轴的只读原文义务，表格纵向共享档位行可以共享原文，横向不同费率行不互相串绑。选择实际额外公共/专属口径即可，不手工把全部table_rules复制到每个费率轴。'
                 '原始区间明确包含/不含端点时必须遵照实际文字。程序明确的端点归属和超额累进统一共享端点约定由程序负责，无需重复争论。程序确定method或negative时不得另改；区间为百分数时bound_unit=percent。累进金额和整档系数是不同模式。若实际规则确有影响金额而原件未明确的端点/算法，请提供具体业务问题和例子。'
                 '输出 {"schedules":{"实际schedule ID":上述元数据}}。不要输出bands、费率数组、坐标或新增指标。',validate,
-                review_instructions='独立核对本张真实制度区间表的可编辑元数据：每个实际费率轴的bound_unit、rate_unit、method、negative、below、includes、真实规则ID及实际端点口径。program_owned_candidate_fields中的每份layout是程序从当前物理表准确重建的必需执行坐标，已经提供为只读证据；不是编制模型输出，不应删除或补写。实际费率数值、物理档位与列/行对应由actual_table.forms及该布局共同证明，检查是否忠实原件。横向每行只承担其实际原生规则，公共口径另绑定。缺失/零预算等业务兜底还须在后续实际系数公式中执行；这里只审核费率元数据，不以规则编号替代实际计算。发现元数据有实际错误，按当前原文仅修改可编辑值；无差异明确PASS。',
+                review_instructions='独立核对本张真实制度区间表的可编辑元数据：每个实际费率轴的bound_unit、rate_unit、method、negative、below、includes、真实规则ID及实际端点口径。program_owned_candidate_fields中的每份layout是程序从当前物理表准确重建的必需执行坐标，已经提供为只读证据；不是编制模型输出，不应删除或补写。实际费率数值、物理档位与列/行对应由actual_table.forms及该布局共同证明，检查是否忠实原件。横向每行只承担其实际原生规则，公共口径另绑定。缺失/零预算等业务兜底还须在后续实际系数公式中执行；这里只审核费率元数据，不以规则编号替代实际计算。每个includes索引只表示本档下界是否包含，不是上界。actual_interval_lower_bound_evidence逐项给出本档下界、前一档上界及实际恰好等于该端点的选档和费率原格；原文已确定的端点由程序实际编译并逐边界试算，全部确定的includes为只读。只有尚未由物理原文或真实授权证明的端点可提出实际业务疑问或可编辑修订，不能用上界含义改写下界布尔值。发现元数据有实际错误，按当前原文仅修改可编辑值；无差异明确PASS。',
                 review_readonly_fields=[{'path':['schedules',name,'layout'],'value':deepcopy(f['layout']),
-                    'source':{'kind':'actual_native_interval_layout','physical_table':tid,'actual_layout':deepcopy(f['layout']),'axis':f['axis'],'rate_label':f['rate_label']}} for name,f in forms.items()])
+                    'source':{'kind':'actual_native_interval_layout','physical_table':tid,'actual_layout':deepcopy(f['layout']),'axis':f['axis'],'rate_label':f['rate_label']}} for name,f in forms.items()]+
+                    [{'path':['schedules',name,'includes'],'value':w['fixed_lower_inclusions'],
+                      'source':{'kind':'program_verified_actual_interval_lower_endpoints','physical_table':tid,**w}}
+                      for name,w in physical_boundary_proofs.items() if w['all_lower_flags_determined']])
             _merge_map(fragment['schedules'],reply['schedules'],'阶梯表',phase);covered.update(actual_native_ids)
             covered.update(rid for s in reply['schedules'].values() for rid in s.get('endpoint_policy',{}).get('rule_ids',[]))
         return fragment,covered
