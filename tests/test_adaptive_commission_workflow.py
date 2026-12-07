@@ -751,7 +751,7 @@ def test_mapping_length_recovery_splits_actual_contract_and_rereviews_real_patch
     scenario=SimpleNamespace(execution=ADAPTIVE_MODE,files=[],rule_store=None)
     ar=run_agent(primary,paths,out,scenario=scenario,period='2027-01',max_steps=250)
     assert ar.status=='AWAITING_TOTAL_CONFIRMATION',ar.error
-    assert c.scope_calls==2 and [cap for n,cap in checker.outputs if n=='scope_mapping']==[16384,16384]
+    assert c.scope_calls==2 and [cap for n,cap in checker.outputs if n=='scope_mapping']==[32768,65536]
     assert c.changed and len(c.field_reviews)>=2 and c.field_reviews[0]!=c.field_reviews[-1]
     state=rv.state_of(cs.load_case(out));proof=state['adaptive_mapping_reviews']['scope_mapping']
     assert state['receipts']['scope_mapping']['facet_review_digest']==proof['digest'] and proof['candidate_digest']==fingerprint(state['specs']['scope_mapping'])

@@ -836,6 +836,8 @@ class LLM:
             recovery=self.run_budget.recover_scoped_timeout(self.last_call.get('request_error'),model=self.model,packet=kwargs,deadline=limits[0]) if limits else None
             if not recovery:raise
             self.last_call['timeout_recovery']=recovery
+            if recovery.get('interruption_kind')=='remote_disconnect':
+                self.last_call['transport_recovery']=recovery
             token=NODE_REQUEST_LIMITS.set((recovery['new_deadline_seconds'],limits[1],'authorized_timeout_recovery'))
             try:return dispatch()
             finally:NODE_REQUEST_LIMITS.reset(token)

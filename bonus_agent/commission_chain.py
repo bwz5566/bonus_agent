@@ -1468,7 +1468,7 @@ def run_chain(llm,paths,out,*,scenario,period=None,answers=None,resume=True,max_
         # earns a compact/rebuilt response, without weakening the reviewer.
         from bonus_agent.adaptive_limits import (request_allowance,next_output_floor,PROTOCOL_ATTEMPTS,
             JSON_RECOVERY_ATTEMPTS,VERDICT_RECOVERY_ATTEMPTS)
-        protocol_retries=set();length_floor=0;json_retries=0;verdict_retries=0
+        protocol_retries=set();length_floor=0;json_retries=0;verdict_retries=0;verdict_failure_signatures=set()
         protocol_limit=PROTOCOL_ATTEMPTS if adaptive else 3
         for protocol_attempt in range(protocol_limit):
             target=model;seen_routes=set()
@@ -1538,7 +1538,7 @@ def run_chain(llm,paths,out,*,scenario,period=None,answers=None,resume=True,max_
                          'thinking':think,'split_requested':split,'next_output_limit':grown_limit if growth else None,**getattr(exc,'json_diagnostic',{}),
                          **({'alternate_model':model.think_llm.name} if alternate else {})}
                 exc.protocol_details=details
-                event(node+'/协议恢复',False,{'error':str(exc),'actual_protocol':details,'action':'保持原候选，按真实审核职责拆片' if split else '输出协议恢复已耗尽，保留候选和已通过回执' if exhausted else '重复收到畸形JSON；当前最小编制任务切换已配置的思考模型，仍需完整程序校验和独立审核' if alternate else '同一最小任务仅重试短完整JSON；实际长度截断时适当增加输出余量'+('，保持独立深度思考' if semantic_check else '，关闭额外思考')},model=model,request=dict(model.last_call),usage_delta=delta(),review_base=candidate if review else None)
+                event(node+'/协议恢复',False,{'error':str(exc),'actual_protocol':details,'action':'保持原候选，按真实审核职责拆片' if split else '输出协议恢复已耗尽，保留候选和已通过回执' if exhausted else '重复收到畸形JSON；当前最小编制任务切换已配置的思考模型，仍需完整程序校验和独立审核' if alternate else '同一最小任务仅重试短完整JSON；实际长度截断时适当增加输出余量'+('，保持当前必要思考' if semantic_check or 'json_alternate' in protocol_retries or think and length and growth else '，关闭额外思考')},model=model,request=dict(model.last_call),usage_delta=delta(),review_base=candidate if review else None)
                 if split or exhausted:raise
                 json_retries+=1
                 if alternate:
@@ -1548,7 +1548,7 @@ def run_chain(llm,paths,out,*,scenario,period=None,answers=None,resume=True,max_
                     guard(task=node);continue
                 protocol_retries.add('json')
                 if growth:length_floor=grown_floor
-                think=semantic_check or 'json_alternate' in protocol_retries;system+='\n上次响应截断/不是完整JSON。本次只输出所需短JSON，不输出长分析或与当前节点无关内容。'
+                think=semantic_check or 'json_alternate' in protocol_retries or bool(think and length and growth);system+='\n上次响应截断/不是完整JSON。本次只输出所需短JSON，不输出长分析或与当前节点无关内容。'
                 if observation_mode:system+='没有差异输出complete=true、空findings和简短assessment；有实际差异返回最小真实补丁及复验方案。'
                 elif review and candidate is not None:system+='独立审核无修改输出PASS及具体核验依据；有实际反例只返回最小真实补丁及复验方案，不重复整份候选。'
                 elif review:system+='保持本节点独立审核协议，简明说明实际证据、结论及真实错误时的修改和复验方案。'
@@ -1557,14 +1557,18 @@ def run_chain(llm,paths,out,*,scenario,period=None,answers=None,resume=True,max_
             except ProgramError as exc:
                 if exc.details.get('failure_code')=='context_budget':raise
                 if not exc.details.get('review_protocol'):raise
-                exhausted=verdict_retries>=(VERDICT_RECOVERY_ATTEMPTS if adaptive else 1) or protocol_attempt+1>=protocol_limit or bool(budget.check(llm))
+                signature=fingerprint({'candidate':repairs.candidate_progress(full_candidate if review_facet is not None else candidate),
+                    'response':repairs.candidate_progress(raw)})
+                repeated=signature in verdict_failure_signatures
+                exhausted=repeated or verdict_retries>=(VERDICT_RECOVERY_ATTEMPTS if adaptive else 1) or protocol_attempt+1>=protocol_limit or bool(budget.check(llm))
                 event(node+'/协议恢复',False,{'error':str(exc),'response':raw,
                     'action':'独立复核协议重试已耗尽，保留原候选' if exhausted else '保留原候选，仅要求独立复核给出明确判定或实际补丁'},
                     model=model,request=dict(model.last_call),review_base=candidate,usage_delta=delta())
                 if exhausted:
                     exc.details={**exc.details,'local_attempts_exhausted':True,'candidate_digest':fingerprint(candidate)}
                     raise
-                protocol_retries.add('review');verdict_retries+=1;think=semantic_check or bool(adaptive and review and candidate is not None)
+                protocol_retries.add('review');verdict_retries+=1;verdict_failure_signatures.add(signature)
+                think=semantic_check or bool(adaptive and review and candidate is not None)
                 payload['review_protocol_error']={'identified':str(exc),'received_status':raw.get('status') if isinstance(raw,dict) else None,
                     'candidate_digest':fingerprint(candidate),'actual_path_evidence':exc.details.get('cause')}
                 if adaptive and review and candidate is not None:

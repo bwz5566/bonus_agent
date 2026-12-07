@@ -527,21 +527,30 @@ class RunBudget:
             self.persist()
 
     def recover_scoped_timeout(self,failure,*,model,packet,deadline):
-        """Authorize ONE fresh, fully reserved request for an actual wall timeout.
+        """Authorize ONE fresh, fully reserved request for a scoped interruption.
 
         Do not release the original uncertain reservation, replay a late
         response, reset an allowance, or clear any other budget/usage error.
         This policy is explicitly enabled by interactive finite-budget jobs.
-        A repeated timeout on the same real packet (or the job-wide allowance of
+        Only an observed wall deadline or an explicitly observed remote
+        disconnect before a response qualifies; generic connection errors,
+        invalid usage, TLS/auth and other unknown outcomes do not.
+        A repeated interruption on the same real packet (or the job-wide allowance of
         distinct, separately reserved recoveries) is still a stopping condition.
         No provider switch is inferred.
         """
         with self._lock:
             if not self.auto_timeout_recovery or not self.max_tokens or not self.max_seconds:return None
             if (not isinstance(failure,dict) or failure!=self._request_failure or
-                    failure.get('type')!='ScopedRequestDeadline' or failure.get('model')!=model or
+                    failure.get('model')!=model or
                     failure.get('transport_invoked') is not True or failure.get('response_received') is not False or
                     not self._halted.startswith('模型请求用量未确认') or self._reserved):return None
+            wall_timeout=failure.get('type')=='ScopedRequestDeadline'
+            disconnect=(failure.get('type')=='APIConnectionError' and any(
+                isinstance(c,dict) and c.get('type')=='RemoteProtocolError'
+                and str(c.get('message','')).strip()=='Server disconnected without sending a response.'
+                for c in failure.get('causes',[])))
+            if not (wall_timeout or disconnect):return None
             actual=self._last_unknown_reservation
             if actual.get('sequence')!=failure.get('budget_request_sequence') or not actual.get('amount'):return None
             key=fingerprint({'model':model,'packet':packet})
@@ -550,14 +559,22 @@ class RunBudget:
             progress=self.model_step_status()
             if progress['limit'] is not None and progress['used']>=progress['limit']:return None
             if tokens is None or tokens<actual['amount'] or remaining is None:return None
-            # A longer bounded window is a materially different strategy,
-            # not another identical five-minute retry. Keep the job deadline.
-            new_deadline=min(float(MAX_RECOVERY_WALL_SECONDS),float(deadline)*2,remaining-5.0)
-            if new_deadline<float(deadline)+30:return None
+            if wall_timeout:
+                # A longer bounded window is a materially different strategy.
+                new_deadline=min(float(MAX_RECOVERY_WALL_SECONDS),float(deadline)*2,remaining-5.0)
+                if new_deadline<float(deadline)+30:return None
+                strategy='one_new_reserved_request_with_longer_wall_window'
+            else:
+                # The old connection has actually closed. A fresh transport
+                # with its own full reservation is distinct from repeating
+                # an unknown still-in-flight call or accepting a late reply.
+                new_deadline=min(float(deadline),remaining-5.0)
+                if new_deadline<min(float(deadline),300.):return None
+                strategy='one_new_reserved_request_with_fresh_transport_after_remote_disconnect'
             rec={'model':model,'packet_digest':key,'actual_request_failure':copy.deepcopy(failure),
                  'original_deadline_seconds':deadline,'new_deadline_seconds':new_deadline,
                  'this_unknown_reservation':actual['amount'],'preserved_unknown_tokens':self._uncertain_tokens,
-                 'strategy':'one_new_reserved_request_with_longer_wall_window'}
+                 'strategy':strategy,'interruption_kind':'wall_timeout' if wall_timeout else 'remote_disconnect'}
             self._timeout_recovery_keys.add(key);self._timeout_recoveries.append(rec)
             self._request_failure={};self._halted=''
             self.persist()

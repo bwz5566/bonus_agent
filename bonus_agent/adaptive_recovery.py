@@ -348,22 +348,36 @@ class LocalFailureProgress:
     from bonus_agent.adaptive_limits import LOCAL_FAILURE_BACKSTOP as hard_limit
     def __init__(self,*,extend_on_executable_progress=True):
         from bonus_agent.adaptive_limits import LOCAL_INITIAL_ATTEMPTS
-        self.allowance=LOCAL_INITIAL_ATTEMPTS;self.failures={};self.last=None;self.observations=0
+        # A wrong planning-only outline can fall back to deterministic
+        # residual planning; do not pay six times for renamed wrong groups.
+        self.allowance=LOCAL_INITIAL_ATTEMPTS if extend_on_executable_progress else 3
+        self.failures={};self.last=None;self.observations=0
         self.extend_on_executable_progress=extend_on_executable_progress
 
     def can_attempt(self,index):return index<min(self.allowance,self.hard_limit)
 
     def observe(self,diagnostic,candidate):
-        from bonus_agent.adaptive_limits import LOCAL_DISTINCT_VERSIONS_PER_ISSUE
-        issue=fingerprint(semantic_failure_identity(diagnostic))
+        from bonus_agent.adaptive_limits import LOCAL_DISTINCT_VERSIONS_PER_ISSUE,STRUCTURAL_ATTEMPTS
+        fact=semantic_failure_identity(diagnostic)
+        if not self.extend_on_executable_progress:
+            d=diagnostic.get('details') or {}
+            # Actual wrong/remaining rule IDs establish a stable planning
+            # defect even when the model invents a fresh group identifier.
+            if 'invalid_rule_ids' in d and 'remaining_rule_ids' in d:
+                fact.pop('actual_error',None)
+                fact['invalid_rule_ids']=d['invalid_rule_ids']
+                fact['remaining_rule_ids']=d['remaining_rule_ids']
+        issue=fingerprint(fact)
         progress=candidate_progress(candidate);key=(issue,progress)
         self.observations+=1
         previous=self.failures.get(issue,[])
         repeated=progress in previous
         if self.extend_on_executable_progress and not repeated and self.last is not None and self.last[1]!=progress:
             self.allowance=min(self.hard_limit,self.allowance+1)
+        elif not self.extend_on_executable_progress and not previous and self.last is not None and self.last[1]!=progress:
+            self.allowance=min(STRUCTURAL_ATTEMPTS,self.allowance+1)
         self.failures.setdefault(issue,[]).append(progress);self.last=key
-        return (not repeated and len(self.failures[issue])<LOCAL_DISTINCT_VERSIONS_PER_ISSUE
+        return (not repeated and len(self.failures[issue])<(LOCAL_DISTINCT_VERSIONS_PER_ISSUE if self.extend_on_executable_progress else 3)
                 and self.observations<self.hard_limit)
 
 

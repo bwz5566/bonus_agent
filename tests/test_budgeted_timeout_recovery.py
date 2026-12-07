@@ -1,4 +1,4 @@
-"""Only an actual scoped wall timeout may receive one budgeted new request."""
+"""Only confirmed scoped timeout or remote disconnect receives a reserved retry."""
 from pathlib import Path
 import json
 
@@ -60,3 +60,32 @@ def test_missing_usage_is_not_a_retryable_scoped_timeout(monkeypatch,tmp_path):
     client,llm,budget,_,_=configured(monkeypatch,tmp_path,[response(reported=False),response()])
     with pytest.raises(RunBudgetError):ask(llm)
     assert budget.error and len(client.requests)==1 and budget.snapshot()['unconfirmed_reserved_tokens']>0
+
+
+def remote_disconnect(message='Server disconnected without sending a response.'):
+    from openai import APIConnectionError
+    import httpx
+    err=APIConnectionError(request=httpx.Request('POST','https://example.invalid/v1/chat/completions'))
+    err.__cause__=httpx.RemoteProtocolError(message)
+    return err
+
+
+def test_actual_remote_disconnect_recovers_once_with_unknown_reserve_retained(monkeypatch,tmp_path):
+    client,llm,budget,deadlines,ledger=configured(monkeypatch,tmp_path,[remote_disconnect(),response()])
+    assert ask(llm)=={}
+    assert len(client.requests)==2 and deadlines==[300,300]
+    s=budget.snapshot()
+    assert not budget.error and s['actual_used_tokens']==150 and s['unconfirmed_reserved_tokens']>0
+    assert llm.last_call['transport_recovery']['interruption_kind']=='remote_disconnect'
+    assert s['timeout_recoveries'][0]['preserved_unknown_tokens']==s['unconfirmed_reserved_tokens']
+    assert len(llm.last_call['request_attempts'])==2 and budget.model_step_status()['used']==2
+    assert json.loads(ledger.read_text('utf8'))['unconfirmed_reserved_tokens']==s['unconfirmed_reserved_tokens']
+
+
+def test_repeated_remote_disconnect_or_other_unconfirmed_connection_errors_do_not_loop(monkeypatch,tmp_path):
+    client,llm,budget,_,_=configured(monkeypatch,tmp_path,[remote_disconnect(),remote_disconnect(),response()])
+    with pytest.raises(LLMError):ask(llm)
+    assert len(client.requests)==2 and budget.error and budget.snapshot()['unconfirmed_reserved_tokens']>0
+    client,llm,budget,_,_=configured(monkeypatch,tmp_path/'another',[remote_disconnect('Other protocol failure'),response()])
+    with pytest.raises(LLMError):ask(llm)
+    assert len(client.requests)==1 and budget.error

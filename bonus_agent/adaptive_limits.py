@@ -45,9 +45,11 @@ def request_allowance(model, *, think, semantic, packet=None, length_floor=0):
         from bonus_agent.context import estimate_tokens
         estimated=math.ceil(estimate_tokens(packet)*max(1.,getattr(model,'_context_token_ratio',0)*1.2))
         available=int(window)-estimated
-        if available>0:output=min(output,available)
+        if available>=min(4096,output):output=min(output,available)
         # When the input already exceeds the window, the ordinary guard will
-        # request decomposition. Never manufacture room by dropping evidence.
+        # request decomposition. Also avoid sending a knowingly tiny answer
+        # window for a large structured review. Never manufacture room by
+        # dropping evidence.
     configured_wall=getattr(model,'think_timeout' if think else 'timeout',0) or 0
     wall=max(600 if semantic else 420 if think else 300,float(configured_wall))
     return wall,max(1,output)

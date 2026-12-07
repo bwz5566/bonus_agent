@@ -496,6 +496,36 @@ def verified_report_formula_contexts(units):
     return result
 
 
+def _report_formula_expressions(proof):
+    return ([proof['actual_formula']] if proof.get('actual_formula') else
+            [v['formula'] for v in proof.get('derived_columns',[])])
+
+
+def _project_verified_report_formula_review(units,working,canonical,contexts,witness):
+    """Permit 'formula' as an accurate review label for actual report math.
+
+    Only the exact source expression and a canonical *export* obligation
+    qualify. No current calculation formula property or duplicated monetary
+    obligation is introduced. The final execution contract still revalidates
+    the source and uses the existing report display/role formula machinery.
+    """
+    for uid,proof in contexts.items():
+        expressions=[normalized(x) for x in _report_formula_expressions(proof)]
+        if uid in witness['units'] or not expressions:continue
+        if canonical[uid].get('disposition')!='output':continue
+        for c in canonical[uid].get('clauses',[]):
+            if c.get('kind') not in ('policy','output') or c.get('formula') or c.get('level')!='report' or c.get('phase')!='export':continue
+            if not any(e in normalized(c.get('quote','')) for e in expressions):continue
+            for orig in working[uid].get('clauses',[]):
+                if not isinstance(orig,dict) or orig.get('kind')!='formula' or orig.get('level')!='report' or orig.get('operation') not in ('report','validation','calculation'):continue
+                quoted=deepcopy(orig)
+                try:_source_quote(uid,units[uid],quoted)
+                except ProgramError:continue
+                if normalized(quoted['quote'])==normalized(c['quote']):
+                    c['kind']='formula';break
+    if contexts:witness['verified_report_formula_contexts']=contexts
+
+
 def _project_recipient_collection_review(units,working,canonical,witness):
     collections=verified_recipient_roster_collections(units)
     for uid,proof in collections.items():
@@ -578,6 +608,7 @@ def preflight_source_candidate(units,proposal,recognizers):
     source_echoes=normalize_verified_source_echoes(units,proposal)
     working=deepcopy(proposal['units']);known=actual_source_effect_witness(units,recognizers);rejected=[]
     notations=verified_reference_formula_notations(units)
+    report_contexts=verified_report_formula_contexts(units)
     for uid,observed in notations.items():
         # A model may echo the exact reference expression in the executable
         # field. Preserve its source citation/classification, but never bind
@@ -586,6 +617,14 @@ def preflight_source_candidate(units,proposal,recognizers):
         for c in selected.get('clauses',[]) if isinstance(selected,dict) else []:
             if isinstance(c,dict) and isinstance(c.get('formula'),str) and any(
                     normalized(c['formula']).lstrip('=')==normalized(v['expression']) for v in observed):
+                c.pop('formula')
+    for uid,proof in report_contexts.items():
+        if explicit_formulas(units[uid].get('active_text',units[uid]['text'])):continue
+        selected=working[uid]
+        expressions={normalized(v) for v in _report_formula_expressions(proof)}
+        for c in selected.get('clauses',[]) if isinstance(selected,dict) else []:
+            if (isinstance(c,dict) and c.get('level')=='report' and isinstance(c.get('formula'),str)
+                    and normalized(c['formula']).lstrip('=') in expressions):
                 c.pop('formula')
     for uid,selected in working.items():
         _restore_literal_row_label(units[uid],selected)
@@ -650,6 +689,7 @@ def preflight_source_candidate(units,proposal,recognizers):
                     if normalized(quoted['quote'])==normalized(c['quote']):c['kind']='formula';break
         witness['verified_formula_notations']=notations
     _project_recipient_collection_review(units,working,canonical,witness)
+    _project_verified_report_formula_review(units,working,canonical,report_contexts,witness)
     proposal['units']=canonical
     if rejected:witness['rejected_model_quotes']=rejected
     if source_echoes:witness['verified_source_echoes']=source_echoes

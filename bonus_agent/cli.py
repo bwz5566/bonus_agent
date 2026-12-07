@@ -145,7 +145,7 @@ def main(argv=None) -> int:
     p.add_argument("--max-steps", type=int, default=DEFAULT_MODEL_STEPS, help=f"每轮最多多少次模型请求（自适应核算；审计日志不计入），默认 {DEFAULT_MODEL_STEPS}；累计token和时间上限仍生效")
     p.add_argument("--max-tokens", type=int, default=8_000_000,
                    help="每个网页案卷的累计 token 上限，默认 800 万，跨续跑和服务重启保留用量")
-    p.add_argument("--no-timeout-recovery", action="store_true",help="关闭有预算的单请求墙时自动恢复；默认仅确证的墙时超时可额外请求一次，原未知额度保留")
+    p.add_argument("--no-timeout-recovery", action="store_true",help="关闭有预算的单请求中断自动恢复；默认仅确证的墙时超时或服务端断连可额外请求一次，原未知额度保留")
     p.add_argument("--unlimited-case-tokens", action="append", default=[], metavar="CASE_ID",
                    help="为指定案卷解除累计 token 上限，继续记账；可以重复传入案卷编号")
     p = sub.add_parser("user")
@@ -172,7 +172,7 @@ def main(argv=None) -> int:
     p.add_argument("--max-tokens", type=int, default=4_000_000, help="模型费用上限；普通CLI默认新增窗口，网页案卷默认累计，以--budget-scope为准")
     p.add_argument("--budget-scope", choices=('case','window'), help="case=案卷累计额度；window=本次新增额度。两者均保留此前已用及未确认预留记录")
     p.add_argument("--max-seconds", type=float, help="本次作业的秒数上限，覆盖主模型、独立复核和纠错请求")
-    p.add_argument("--no-timeout-recovery", action="store_true",help="关闭有预算的单请求墙时自动恢复；原未知用量不退款")
+    p.add_argument("--no-timeout-recovery", action="store_true",help="关闭有预算的单请求墙时或确证服务端断连自动恢复；原未知用量不退款")
     p.add_argument("--expected", help="期望结果 Excel，只在算完后用来逐个对象核对，不会交给智能体；不要放在输入文件夹里")
     p.add_argument("--expected-column", help="期望结果中应得金额的列名（自动识别不出或有几列时指定）")
     p.add_argument("--pipeline", action="store_true", help="使用固定流程（规划 → 抽取 → 计算），不让模型自主调度")
