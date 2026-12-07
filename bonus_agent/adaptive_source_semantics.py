@@ -376,6 +376,53 @@ def actual_source_effect_witness(units,recognizers):
     return {uid:effects for uid,unit in units.items() if (effects:=source_unit_effects(unit,recognizers))}
 
 
+def verified_nonexecuting_source_links(units,effects):
+    """A proved comparison axis is source linkage, not another calculation.
+
+    The same actual unit may have an internal execution-coverage alias, but
+    the independent source reader must not be asked to call that alias a
+    separate executable adjustment. Only a complete, physically derived
+    native-table/unique-definition proof qualifies; never suppress a real
+    formula, a partial clause or an unproved title.
+    """
+    links={}
+    for uid,values in effects.items():
+        if len(values)!=1 or values[0]['effect']!='reference_axis_title':continue
+        unit=units[uid];e=values[0];actual=unit.get('active_text',unit['text']);proof=e.get('detail',{})
+        if normalized(e['quote'])!=normalized(actual) or not proof.get('table') or not proof.get('definition'):continue
+        definition=proof.get('definition_source',{})
+        if not definition.get('quote') or definition.get('digest')!=fingerprint(definition['quote']):continue
+        links[uid]={'effect':'reference_axis_title','actual_quote':e['quote'],'actual_table':proof['table'],
+                    'actual_definition_unit':proof['definition'],'actual_definition_source':definition,
+                    'review_disposition':'context','execution_role':'由程序把本标题的实际原文证据关联到同一个已定义比例及其原生系数表；不增加独立运算，不丢弃系数表或缺省分支'}
+    return links
+
+
+def normalize_verified_source_echoes(units,proposal):
+    """Remove exact read-only source echoes, not changes to actual evidence.
+
+    Models sometimes copy the displayed file/location/text along with their
+    proposed interpretation. Verify those bytes against the current source
+    first; a wrong quotation/location remains a real validation error.
+    """
+    if not isinstance(proposal,dict) or not isinstance(proposal.get('units'),dict):return []
+    echoes=[]
+    from bonus_agent.adaptive_rules import source_lines
+    for uid,selected in proposal['units'].items():
+        if uid not in units or not isinstance(selected,dict):continue
+        source=units[uid];readonly={**source,'source_lines':source_lines(source)}
+        fields=sorted((set(selected)-{'disposition','reason','clauses'}).intersection(readonly))
+        for field in fields:
+            if fingerprint(selected[field])!=fingerprint(readonly[field]):
+                raise ProgramError(f'{uid} 修订中的只读原文字段 {field} 与实际材料不一致，不能把模型返回的文字当原件',
+                    owner='scope_mapping',kind='coverage',rules=[uid],location=f'{source["file"]} / {source["where"]}',
+                    details={'failure_code':'source_echo_mismatch','source_unit':uid,'actual_field':field,
+                             'actual_source':readonly[field],'received_source':selected[field]})
+        for field in fields:selected.pop(field)
+        if fields:echoes.append({'unit':uid,'verified_readonly_fields':fields,'actual_source_digest':fingerprint(source)})
+    return echoes
+
+
 def _restore_literal_row_label(unit,selected):
     """Restore a literal source-row subject without changing its meaning.
 
@@ -413,6 +460,7 @@ def preflight_source_candidate(units,proposal,recognizers):
     from bonus_agent.adaptive_rules import validate_clause_chunk
     contract(proposal,required=('units',),label='原文义务编制',owner='scope_mapping')
     if not isinstance(proposal['units'],dict) or set(proposal['units'])!=set(units):return validate_clause_chunk(units,proposal)
+    source_echoes=normalize_verified_source_echoes(units,proposal)
     working=deepcopy(proposal['units']);known=actual_source_effect_witness(units,recognizers);rejected=[]
     for uid,selected in working.items():
         _restore_literal_row_label(units[uid],selected)
@@ -450,8 +498,20 @@ def preflight_source_candidate(units,proposal,recognizers):
     for rid,r in obligations.items():
         if not r.get('source_effect'):continue
         canonical[r['unit']]['clauses'][int(rid.rsplit(':',1)[1])-1].update(phase=r['phase'],level=r['level'],operation=r['operation'])
+    # Deliberately separate model-visible source meaning from the canonical
+    # execution obligation. The full actual source effect and table/ratio
+    # link is still reconstructed by canonicalize_reviewed_rule_proposals.
+    # Keeping the old internal adjustment enum in the review proposal leads
+    # to an endless valid context repair -> normalization -> REVISE cycle.
+    links=verified_nonexecuting_source_links(units,known)
+    for uid in links:
+        canonical[uid]={'disposition':'context','reason':'实际原生比例表的关联标题，程序保留完整原文及唯一比例定义、费率表的关系；不是独立公式或新增调整。真实计算由关联定义和参数表承担。','clauses':[]}
+    if links:
+        validate_clause_chunk(units,{'units':canonical})
+        witness['verified_nonexecuting_source_links']=links
     proposal['units']=canonical
     if rejected:witness['rejected_model_quotes']=rejected
+    if source_echoes:witness['verified_source_echoes']=source_echoes
     return witness
 
 

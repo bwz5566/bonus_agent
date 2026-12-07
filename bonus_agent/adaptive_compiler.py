@@ -5431,9 +5431,12 @@ class AdaptiveCompiler:
                     for t in failures if t['status']=='OPEN'][:3]
             if rechecks:={u:source_rechecks[u]['diagnostic'] for u in chunk if u in source_rechecks}:
                 data['actual_source_rechecks']=rechecks
-            from bonus_agent.adaptive_source_semantics import actual_source_effect_witness,SOURCE_SEMANTIC_VERSION
+            from bonus_agent.adaptive_source_semantics import actual_source_effect_witness,verified_nonexecuting_source_links,SOURCE_SEMANTIC_VERSION
             if source_effects:=actual_source_effect_witness(chunk,source_semantic_recognizers()):
-                data['program_verified_source_effects']={'version':SOURCE_SEMANTIC_VERSION,'units':source_effects}
+                links=verified_nonexecuting_source_links(chunk,source_effects)
+                if links:data['program_verified_nonexecuting_source_links']={'version':'source_review_links_v1','units':links}
+                executable={u:v for u,v in source_effects.items() if u not in links}
+                if executable:data['program_verified_source_effects']={'version':SOURCE_SEMANTIC_VERSION,'units':executable}
             if recipient_routes:=verified_recipient_destination_routes(chunk):
                 data['program_verified_recipient_destinations']=recipient_routes
             # Even where a formula's ultimate responsibility needs semantic
@@ -5450,6 +5453,7 @@ class AdaptiveCompiler:
                     data['current_source_memory_hints']={'units':remembered,'note':'仅为同一实际原件的历史候选规则；必须依据本期资料及独立复核重验，不是授权口径或金额'}
             reply=self.ask(task,'scope_mapping',data,
                 '只覆盖当前一小组原文，不构造公式合同或节点名称。program_verified_source_effects是程序按本组真实连续原文证明的义务，必须保留；不要重复猜测这些阶段。program_observed_literal_formulas是实际原文中的完整字面算式，仍须核对全部条件及责任，不可漏摘或以另一条近似算式代替。其余实际原文仍需独立完整分析。逐个真实unit ID返回 {"disposition":"operative/context/output","reason":"实际理由","clauses":[{"quote":"unit.text 或 active_text 内真实连续原文，不许引用title上下文","meaning":"一个可验证业务义务","level":"source/primary/person/report","operation":"population/binding/calculation/adjustment/funding/assignment/validation/parameter/report","kind":"policy/formula/table/validation/output"}]}。\n'
+                'program_verified_nonexecuting_source_links 是当前实物表格、原文标题和唯一完整公式之间已证明的关联，只需输出context、clauses=[]；程序在真实计算合同中保留关联并只执行同一公式一次，不是删除真实系数条件。核对关系是否有实际反例，不要把内部覆盖义务误判成新增计算。\n'
                 '枚举严格分开：level只有source、primary、person、report；kind只有policy、formula、table、validation、output；parameter只属于operation。表格比例行通常是kind=table；实际适用到的主对象或人员决定level，而不是因为来源是参数表就归source。繁简混排的多行文字可用source_line（从1计的实际行号或连续行号列表）代替quote，程序直接取原件；不要改写引文。\n'
                 '若单元已包含真实财务authority.owner，它仅表示财务正式指定的责任节点；程序会按该节点确定phase和level，你只需提取实际原文义务及其操作，不需要另行更改内部路由。原生制度表的table_header及title是实际上下文；区间表头仅表示结构，制度费率、角色份额、考核系数必须进入各自真实计算，而非原始业务表绑定。提成/奖金总额、可分配及暂扣资金公式在前置指标完成后归资金层；人员汇总另属人员层。\n'
                 '层级：source只表示原始表、关联键、主集合及数据完整性；primary是在订单/项目/实际主对象上计算金额、比率、汇总、舍入；person是确认上游归属后按实际员工/收款人汇总，计奖系数、预发抵扣、人员应得与实发、零人员覆盖和全部角色名单，也包含一单仅归属一个人的直接归属。report只表示输出要求。人员层运算不能放到项目层。实际逐对象求和不能只登记原始数据绑定。\n'

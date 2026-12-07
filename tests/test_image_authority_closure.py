@@ -21,7 +21,8 @@ from test_adaptive_commission_workflow import Contracts,_write_sources
 ANSWER='确认列出的图像仅为装饰或说明，不含核算规则'
 
 
-def test_two_independent_picture_questions_are_saved_and_real_workflow_continues(tmp_path):
+@pytest.mark.parametrize('switch_model',[False,True])
+def test_two_independent_picture_questions_are_saved_and_real_workflow_continues(tmp_path,switch_model):
     paths=_write_sources(tmp_path/'materials')
     a=tmp_path/'blue.png';b=tmp_path/'green.png'
     Image.new('RGB',(80,40),'blue').save(a);Image.new('RGB',(70,35),'green').save(b)
@@ -42,6 +43,10 @@ def test_two_independent_picture_questions_are_saved_and_real_workflow_continues
     assert len(q)==2 and all(len(v['evidence'])==3 for v in q)
     assert all(e.get('image_digest') for v in q for e in v['evidence'])
     answers=[{'id':v['id'],'answer':ANSWER,'answered_by':'虚构材料确认人'} for v in q]
+    if switch_model:
+        # Changing the executing/checking model must not invalidate actual
+        # source-bound finance decisions. All model contracts are recompiled.
+        llm=FakeLLM(fixture.primary,name='other-flash');llm.checker_llm=FakeLLM(fixture.reviewer,name='other-pro')
     second=run(answers);assert second.status=='AWAITING_TOTAL_CONFIRMATION',second.error
     s=rv.state_of(cs.load_case(out))
     assert len(s['questions'])==2 and all(v['answer']==ANSWER for v in s['questions'])

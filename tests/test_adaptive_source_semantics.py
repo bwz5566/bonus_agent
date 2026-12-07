@@ -165,6 +165,44 @@ def test_native_comparison_caption_uses_actual_physical_axis_and_complete_ratio_
     assert 'native_reference_axis_contract' not in duplicate['C']
 
 
+def test_review_projection_of_proved_axis_does_not_create_a_second_adjustment():
+    """The actual production annotation (not just a bare text) is essential."""
+    from bonus_agent.adaptive_compiler import annotate_native_reference_axis_contracts,native_reference_axis_titles
+    cat=Catalog([]);title='库存金额 \vVS \v客户月平均金额'
+    cat.tables['T']=ParameterTable('T','policy.pptx',1,1,title,[['','<100%','100%以上'],['客户月平均金额','1','0.8']])
+    q='库存比例 | 对应客户，滞销库存金额/客户的月平均金额，查不到滞销库存金额时，匹配系数指定1'
+    units={'C':{'file':'policy.pptx','where':'第1页','text':title},'D':{'file':'rules.xlsx','where':'Sheet1!2','text':q}}
+    annotate_native_reference_axis_contracts(cat,units)
+    assert units['C']['native_reference_axis_contract']['definition']=='D'
+    old={'C':proposal([title],'primary','adjustment'),'D':proposal([q])}
+    requested={'units':{'C':{'disposition':'context','reason':'标题关联真实参数表而非另一道公式','clauses':[]},'D':proposal([q])}}
+    result=deepcopy(requested);w=preflight_rule_candidate(units,result)
+    assert result['units']['C']['disposition']=='context' and result['units']['C']['clauses']==[]
+    assert w['units']['C']['effects'][0]['effect']=='reference_axis_title'
+    historical=deepcopy({'units':old});preflight_rule_candidate(units,historical)
+    assert historical['units']['C']==result['units']['C']
+    # Full canonical execution is unchanged and contains exactly one link to
+    # the actual ratio definition, not an additional factor or a lost rule.
+    a,r1,_=canonicalize_reviewed_rule_proposals(cat,units,old)
+    b,r2,_=canonicalize_reviewed_rule_proposals(cat,units,result['units'])
+    assert a==b and r1==r2
+    assert native_reference_axis_titles(cat,units,r2)['C:1']=={'definition':'D:1','table':'T','quote':title}
+    unmatched=deepcopy(units['C']);unmatched.pop('native_reference_axis_contract')
+    retained={'units':{'C':proposal([title],'primary','adjustment')}}
+    preflight_rule_candidate({'C':unmatched},retained)
+    assert retained['units']['C']['disposition']=='operative'
+
+
+def test_verified_read_only_source_echo_in_reviewer_patch_is_not_a_rule_change():
+    text='实际客户按本期订单金额汇总'
+    u={'file':'new_rules.md','where':'第5行','text':text,'source_lines':{'1':text}}
+    declared=proposal([text]);v={'units':{'R1':{**u,**declared}}}
+    preflight_rule_candidate({'R1':u},v)
+    assert not set(u).intersection(v['units']['R1'])
+    bad={'units':{'R1':{**u,**declared,'text':'不同的原件'}}}
+    with pytest.raises(ProgramError):preflight_rule_candidate({'R1':u},bad)
+
+
 def test_full_actual_team_directory_is_recipient_structure_not_primary_population():
     lines=['服务团队结构','项目负责人（项目沟通与协调）','履约执行人（安排服务与跟进）','质量主管（检查服务质量）']
     raw='\n'.join(lines);units={'U':{'file':'policy.pptx','where':'第1页','text':raw}}

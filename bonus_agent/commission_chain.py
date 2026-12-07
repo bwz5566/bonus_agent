@@ -1123,6 +1123,21 @@ def run_chain(llm,paths,out,*,scenario,period=None,answers=None,resume=True,max_
                 # checkpoint's independently reviewed prefix on a technical
                 # upgrade instead of starting the whole extraction again.
                 stored=hydrate_state(out,cp);checkpoint_selected=True
+        # A different model/settings route invalidates model-authored
+        # contracts, not the user's decisions about the same actual financial
+        # sources. Retain only the bound questions and their authority epoch;
+        # the new route still recompiles/reviews every actual contract. Never
+        # carry decisions into changed files, period, award or rule revision.
+        if (adaptive and stored and stored.get('mode')==mode and stored.get('files')==hashes
+                and stored.get('period')==label and stored.get('partition_parent_period')==parent_period
+                and scheme_name(stored)==scheme and stored.get('revision_id','')==rv.active_id(ledger)
+                and fingerprint(stored.get('active_rules',[]))==fingerprint(current_rules)
+                and (stored.get('source_order') or [x['name'] for x in last.get('source_inputs',[])])==source_order
+                and stored.get('model_route_fingerprint') not in (None,route_profile)):
+            state['questions']=copy.deepcopy(stored.get('questions',[]))
+            for k in ('basis_revision','revision_id','revision_owners','revision_affected','question_scope'):
+                if k in stored:state[k]=copy.deepcopy(stored[k])
+            state['financial_question_recovery']={'count':len(state['questions']),'reason':'仅模型路由改变，同一实际财务版本的答复保留；模型合同全部重新核验'}
         if stored and stored.get('identity')==identity:state=copy.deepcopy(stored)
         elif stored and stored.get('mode',MODE)==mode and stored.get('files')==hashes and stored.get('period')==label and stored.get('partition_parent_period')==parent_period and scheme_name(stored)==scheme and (checkpoint_selected or last.get('model')==llm.name) and stored.get('model_route_fingerprint') in (None,route_profile) and (stored.get('source_order') or [x['name'] for x in last.get('source_inputs',[])])==source_order:
             # On a technical upgrade, revalidate the actual previous model
@@ -1708,10 +1723,12 @@ def run_chain(llm,paths,out,*,scenario,period=None,answers=None,resume=True,max_
             audit_units=independent_source_units(data['units'])
             if audit_units:
                 claimed=data.get('program_verified_source_effects',{});proved={u:e for u,e in claimed.get('units',{}).items() if u in audit_units}
+                claimed_links=data.get('program_verified_nonexecuting_source_links',{});proved_links={u:e for u,e in claimed_links.get('units',{}).items() if u in audit_units}
                 literals={u:f for u,f in data.get('program_observed_literal_formulas',{}).items() if u in audit_units}
                 destination_routes={u:v for u,v in data.get('program_verified_recipient_destinations',{}).items() if u in audit_units}
                 audit_input={'period':label,'units':audit_units}
                 if proved:audit_input['program_verified_source_effects']={'version':claimed.get('version'),'units':proved}
+                if proved_links:audit_input['program_verified_nonexecuting_source_links']={'version':claimed_links.get('version'),'units':proved_links}
                 if literals:audit_input['program_observed_literal_formulas']=literals
                 if destination_routes:audit_input['program_verified_recipient_destinations']=destination_routes
                 source_rechecks=repairs.pending_source_rechecks(state,audit_units)
@@ -1726,7 +1743,8 @@ def run_chain(llm,paths,out,*,scenario,period=None,answers=None,resume=True,max_
                 from bonus_agent.adaptive_questions import source_unit_answer_key
                 unit_keys={uid:fingerprint({'unit':u,'audit_policy':AUDIT_VERSION,'program_effects':proved.get(uid),'literal_formulas':literals.get(uid),'semantic_version':claimed.get('version') if uid in proved else None,
                     'reviewer':checker.name,'period':label,'answers':source_unit_answer_key(u,ws.questions),
-                    **({'recipient_destination_routes':destination_routes[uid]} if uid in destination_routes else {})}) for uid,u in audit_units.items()}
+                    **({'recipient_destination_routes':destination_routes[uid]} if uid in destination_routes else {}),
+                    **({'nonexecuting_source_link':proved_links[uid]} if uid in proved_links else {})}) for uid,u in audit_units.items()}
                 prior_audit=audits.get(audit_key,{})
                 if prior_audit.get('audit_policy')==AUDIT_VERSION and prior_audit.get('digest')==fingerprint(prior_audit.get('proposal')) and isinstance(prior_audit.get('proposal'),dict):
                     source_audit=copy.deepcopy(prior_audit['proposal']);preflight_rule_candidate(audit_units,source_audit)
@@ -1763,6 +1781,7 @@ def run_chain(llm,paths,out,*,scenario,period=None,answers=None,resume=True,max_
                     else:
                         audit_input={**audit_input,'units':pending}
                         if proved:audit_input['program_verified_source_effects']={'version':claimed.get('version'),'units':{u:v for u,v in proved.items() if u in pending}}
+                        if proved_links:audit_input['program_verified_nonexecuting_source_links']={'version':claimed_links.get('version'),'units':{u:v for u,v in proved_links.items() if u in pending}}
                         if literals:audit_input['program_observed_literal_formulas']={u:v for u,v in literals.items() if u in pending}
                         if destination_routes:audit_input['program_verified_recipient_destinations']={u:v for u,v in destination_routes.items() if u in pending}
                     _,old_failure=prior_local_repair(audit_task,owner,audit_key)
@@ -2306,6 +2325,11 @@ def run_chain(llm,paths,out,*,scenario,period=None,answers=None,resume=True,max_
                     if not adaptive and isinstance(review.get('replacement'),dict):rv.check_reviewed_rule_values(review['replacement'],name,current_rules)
                     before_repair=copy.deepcopy(draft)
                     draft=reviewed_candidate(name,draft,review,data,owner=owner,adaptive=adaptive)
+                    if adaptive and name.startswith('adaptive/rules/') and isinstance(data.get('units'),dict):
+                        from bonus_agent.adaptive_source_semantics import normalize_verified_source_echoes
+                        if echoes:=normalize_verified_source_echoes(data['units'],draft):
+                            event(name+'/verified_source_echoes',True,{'actual_verified_fields':echoes,
+                                'action':'模型回显的只读原件信息已逐字段核对；它们不是规则修改，不影响当前实际修订。'})
                     requested_repair=copy.deepcopy(draft) if adaptive else None
                     replacement_applied=True
                     if adaptive:
