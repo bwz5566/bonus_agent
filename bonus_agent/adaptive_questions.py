@@ -153,6 +153,54 @@ def already_confirmed_marker_question(catalog,question,evidence):
     return list(unique.values()) if unique else None
 
 
+def already_confirmed_endpoint_question(catalog,question,evidence,period,*,verified_policies=None):
+    """Resolve only a repeated endpoint question tied to actual native axes.
+
+    The original rule, not a model recommendation or synthetic user answer,
+    must explicitly determine every questioned physical interval table.
+    """
+    from bonus_agent.endpoint_policy import possible_endpoint_obligation,verified_endpoint_source_policies
+    if catalog is None or question.get('decision_type')!='policy' or question.get('answer') or question.get('withdrawn'):return None
+    q=normalized(question.get('text',''))
+    if not possible_endpoint_obligation(q):return None
+    if not re.search(r'端点|端點|边界|邊界|上下界|上界|下界|等于|等於|左开|左開|左闭|左閉',q):return None
+    if not re.search(r'归入|归属|归哪|哪一档|哪档|含上限|含下限|包含|是否含|口径|按哪|如何判定|如何处理',q):return None
+    # A compound question may concern a second unresolved monetary decision;
+    # endpoint authority must not silently decide that other issue.
+    if re.search(r'超额累进还是|整档还是|是否累进|计算方法.{0,12}选择|基数取哪|是否(?:封顶|保底|扣减|冻结|归零)',q):return None
+    matched=set()
+    for tid,t in catalog.tables.items():
+        for rn,row in enumerate(t.rows,1):
+            row_text=normalized(' | '.join(str(v) for v in row))
+            for cn,cell in enumerate(row,1):
+                loc=t.location(rn,cn)
+                for e in evidence:
+                    if not e.get('ok') or e.get('file') not in (loc,t.file+' / '+loc):continue
+                    actual=normalized(str(e.get('quote','')))
+                    if actual and (actual==normalized(str(cell)) or actual in row_text):
+                        matched.add(tid)
+    if not matched:return None
+    named=set(re.findall(r'(?<![A-Za-z0-9_])T\d+(?![A-Za-z0-9_])',q,re.I))
+    named={x.upper() for x in named}
+    if named and (not named<=set(catalog.tables) or not matched<=named):return None
+    tables=named or matched
+    pages={int(x) for x in re.findall(r'第(\d+)页',q)}
+    if pages:
+        actual_pages={catalog.tables[t].page for t in tables}
+        # If more pages are explicitly questioned, do not assume they are
+        # the cited one. Resolve only the actual physically matching tables.
+        if not pages<=actual_pages:return None
+    proofs=(verified_endpoint_source_policies(catalog,period,table_ids=tables) if verified_policies is None
+            else {t:verified_policies[t] for t in tables if t in verified_policies})
+    if set(proofs)!=tables:return None
+    conventions={f['default_shared'] for p in proofs.values() for f in p['forms']}
+    if len(conventions)!=1:return None  # distinct axis defaults are not one policy answer
+    sources={fingerprint(d):d for p in proofs.values() for f in p['forms'] for d in f['actual_authority']}
+    return {'tables':proofs,'actual_authority':list(sources.values()),'direction':next(
+        f['direction'] for p in proofs.values() for f in p['forms']),
+        'applied_to_current_period':str(period),'source_evidence':list(evidence),'source_only_not_user_answer':True}
+
+
 def _norm(x):return re.sub(r'[^\w%]', '',unicodedata.normalize('NFKC',str(x))).casefold()
 
 

@@ -5420,6 +5420,9 @@ class AdaptiveCompiler:
                     proposals[uid]=actual['units'][uid];proofs[uid]={'digest':fingerprint(pending.pop(uid)),'answer_key':answer_key,'task':task,'proposal':deepcopy(proposals[uid]),'receipt':proof}
             if recovered:= [k for k in proposals if k in proofs and proofs[k].get('receipt',{}).get('recovered')]:
                 self.event('adaptive/rules/历史原文逐条重验',True,{'reused_units':recovered,'note':'仅复用同源、实际候选指纹及深度PASS均可证明的条款；REVISE和未核验替换稿只可重新编制及审核'})
+        from bonus_agent.endpoint_policy import verified_endpoint_source_policies
+        endpoint_source_policies=verified_endpoint_source_policies(cat,period,units=calculation_units(cat,units))
+        self.state['adaptive_endpoint_source_policies']=deepcopy(endpoint_source_policies)
         def compile_rule_chunk(chunk):
             task='adaptive/rules/'+fingerprint(chunk)[:16]
             visible={uid:{**unit,**({'source_lines':source_lines(unit)} if len(source_lines(unit))>1 else {})} for uid,unit in chunk.items()}
@@ -5444,6 +5447,9 @@ class AdaptiveCompiler:
                 data['program_verified_recipient_roster_collections']={'version':'source_review_roster_collection_v1','units':collections}
             if report_formulas:=verified_report_formula_contexts(chunk):
                 data['program_verified_report_formula_contexts']={'version':'source_review_report_formulas_v1','units':report_formulas}
+            table_ids={u.get('table') for u in chunk.values() if u.get('table')}
+            if policies:={t:endpoint_source_policies[t] for t in sorted(table_ids) if t in endpoint_source_policies}:
+                data['program_verified_endpoint_policies']=policies
             if recipient_routes:=verified_recipient_destination_routes(chunk):
                 data['program_verified_recipient_destinations']=recipient_routes
             # Even where a formula's ultimate responsibility needs semantic
@@ -5464,6 +5470,7 @@ class AdaptiveCompiler:
                 'program_verified_formula_notations 是实际原文明确声明的参考工作簿公式结构。其kind可表述为formula或policy，二者在本类真实来源中不改变计算；不要要求把参考表列地址直接绑定为当前输入字段。保留实际舍入/计算口径原文，真正可执行的公式由当前材料和变量绑定编制。\n'
                 'program_verified_recipient_roster_collections 是原件中已证明的纯人员分配名单收集。保持person层级，审核可用population、binding或assignment描述该名单义务，程序保留同一个roster覆盖责任；不增加一笔金额归属，不改变主业务对象范围。只对实际名单收集适用，不扩展到有金额、扣减或比例条件的条款。\n'
                 'program_verified_report_formula_contexts 是当前原件明确要求以Excel公式列示的报表字段，程序依据真实输出标题、表达式、已有字段或标准角色原值公式证明其执行位置。仍完整保留公式及输出义务，按实际字段绑定、计算、写入并核验公式；审核保留report/report及export（真实核对可用report/validation），实际报表公式引文的kind可用formula、policy或output，不另填写执行formula属性。不要因附带算式把报表说明重复提升为主对象计奖或第二次人员分配。若其他实际业务规则确未定义资金或归属，指出缺的真实规则和责任，而非删除公式或重分类已证明的报表义务。\n'
+                'program_verified_endpoint_policies 只显示本组实际原生阶梯表适用的本期已明确端点原文及物理轴、标签。原表明确比较符号优先；未标注共享端点按该实际原文方向在后续阶梯合同中落实并逐档复算。不要重复询问同一已确认端点，也不因此推断其他表、负数规则、累进/整档算法或未来期间。\n'
                 '枚举严格分开：level只有source、primary、person、report；kind只有policy、formula、table、validation、output；parameter只属于operation。表格比例行通常是kind=table；实际适用到的主对象或人员决定level，而不是因为来源是参数表就归source。繁简混排的多行文字可用source_line（从1计的实际行号或连续行号列表）代替quote，程序直接取原件；不要改写引文。\n'
                 '若单元已包含真实财务authority.owner，它仅表示财务正式指定的责任节点；程序会按该节点确定phase和level，你只需提取实际原文义务及其操作，不需要另行更改内部路由。原生制度表的table_header及title是实际上下文；区间表头仅表示结构，制度费率、角色份额、考核系数必须进入各自真实计算，而非原始业务表绑定。提成/奖金总额、可分配及暂扣资金公式在前置指标完成后归资金层；人员汇总另属人员层。\n'
                 '层级：source只表示原始表、关联键、主集合及数据完整性；primary是在订单/项目/实际主对象上计算金额、比率、汇总、舍入；person是确认上游归属后按实际员工/收款人汇总，计奖系数、预发抵扣、人员应得与实发、零人员覆盖和全部角色名单，也包含一单仅归属一个人的直接归属。report只表示输出要求。人员层运算不能放到项目层。实际逐对象求和不能只登记原始数据绑定。\n'

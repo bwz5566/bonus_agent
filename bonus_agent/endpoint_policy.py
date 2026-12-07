@@ -9,6 +9,7 @@ from __future__ import annotations
 import re
 from copy import deepcopy
 from bonus_agent.adaptive_rules import normalized
+from bonus_agent.recovery import fingerprint
 from bonus_core.engine.adaptive import ProgramError
 from bonus_core.engine.intervals import parse_interval,resolve_inclusions
 
@@ -36,6 +37,59 @@ def possible_endpoint_obligation(quote):
     """Prioritize unresolved semantic candidates; never treat this as proof."""
     q=normalized(quote)
     return bool(re.search(r'档|檔|阶梯|階梯|区间|區間',q) and re.search(r'端点|端點|边界|邊界|上下界|上界|下界|比较符号|比較符號|左开|左開|左闭|左閉|等于|等於|刚好|剛好|恰好',q))
+
+
+def verified_endpoint_source_policies(catalog,period,*,units=None,table_ids=None,layouts=None):
+    """Project literal current endpoint declarations to their actual axes.
+
+    This is a source/physical-table proof before calculation, not a guessed
+    choice of an interval or a financial user answer. A different axis,
+    conflicting declarations, or an explicitly out-of-period note cannot
+    resolve a question. The schedule compiler still verifies its actual
+    bound labels, units, inclusions and monetary method separately.
+    """
+    from bonus_core.data.period import Period
+    if catalog is None:return {}
+    sources=units if units is not None else catalog.blocks
+    if layouts is None:
+        from bonus_agent.adaptive_compiler import native_interval_layouts
+        layouts=native_interval_layouts(catalog)
+    try:current=Period.parse(str(period)) if period else None
+    except ValueError:current=None
+    allowed={}
+    for u in sources.values():
+        if u.get('superseded_entirely'):continue
+        raw=normalized(u.get('active_text',u.get('text','')))
+        for m in re.finditer(r'(?:仅|只)适用于(?:核算期间|核算期|期间)?[:：]?(\d{4}[-年/.]?\d{1,2}月?(?:(?:~|～|至|到|—|–)\d{4}[-年/.]?\d{1,2}月?)?)(?!\d)',raw):
+            try:window=Period.parse(m[1])
+            except ValueError:window=None
+            valid=bool(current and window and window.start<=current.start and current.end<=window.end)
+            allowed[u['file']]=allowed.get(u['file'],True) and valid
+    declarations=[]
+    for uid,u in sources.items():
+        if u.get('table') or u.get('superseded_entirely') or allowed.get(u['file']) is False:continue
+        quote=u.get('active_text',u.get('text',''));d=declared_endpoint_policy(quote)
+        if not d:continue
+        if d.get('conflict'):return {}  # material conflict needs independent handling
+        declarations.append({**d,'unit':uid,'file':u['file'],'where':u['where'],'source_digest':fingerprint(quote)})
+    result={}
+    for tid,layout in layouts.items():
+        if table_ids is not None and tid not in table_ids:continue
+        forms=[];complete=True
+        for f in layout.get('forms',[]):
+            axis=normalized(str(f['axis']))
+            matching=[d for d in declarations if not d['axis'] or normalized(d['axis']) in axis]
+            defaults={d['default_shared'] for d in matching}
+            if len(defaults)!=1:complete=False;break
+            lower_inclusive=next(iter(defaults))
+            forms.append({'id':f['id'],'axis':f['axis'],'source_layout':f['layout'],'actual_labels':f['labels'],
+                'default_shared':lower_inclusive,'direction':'左闭右开（等于下界归本档）' if lower_inclusive else '左开右闭（等于上界归本档）',
+                'actual_authority':deepcopy(matching),'explicit_native_comparators_take_precedence':True})
+        if complete and forms:
+            t=catalog.tables[tid]
+            result[tid]={'table':tid,'file':t.file,'page':t.page,'title':t.title,'forms':forms,
+                'actual_table_digest':fingerprint({'rows':t.rows,'title':t.title})}
+    return result
 
 
 def _linked_companion(quote):

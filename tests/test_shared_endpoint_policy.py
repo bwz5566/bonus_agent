@@ -6,7 +6,8 @@ import pytest
 
 from bonus_agent.adaptive_compiler import AdaptiveCompiler,native_interval_layouts
 from bonus_agent.commission_sources import Catalog,ParameterTable
-from bonus_agent.endpoint_policy import endpoint_contracts,verify_endpoint_usage,declared_endpoint_policy
+from bonus_agent.endpoint_policy import endpoint_contracts,verify_endpoint_usage,declared_endpoint_policy,verified_endpoint_source_policies
+from bonus_agent.adaptive_questions import already_confirmed_endpoint_question
 from bonus_core.engine.adaptive import ProgramError
 from bonus_core.engine.intervals import Interval,resolve_inclusions
 from bonus_core.engine.commission import bracket,tier_amount
@@ -50,3 +51,28 @@ def test_native_schedule_covers_confirmed_endpoint_scope_and_linked_rules_withou
     damaged=deepcopy(f['schedules']);damaged['interval_T1_c2']['includes'][1]=True
     with pytest.raises(ProgramError):verify_endpoint_usage(rules,units,native_interval_layouts(cat),damaged,owner='project_policy')
     assert not declared_endpoint_policy('例如未明确的相邻节约金额档位左开右闭')
+
+
+@settings(max_examples=35,deadline=None)
+@given(st.integers(1,10000),st.booleans(),st.sampled_from(['节约金额','合同金额','销售额','贡献金额']))
+def test_cross_node_endpoint_question_is_resolved_only_by_actual_current_source_and_physical_axis(bound,left_closed,axis):
+    cat=Catalog([])
+    for no in (1,2):
+        cat.tables[f'T{no}']=ParameterTable(f'T{no}','policy.pptx',no,1,'实际奖励阶梯',[
+            [axis+'阶梯（元）','奖金率'],[f'{bound}元以下','5%'],[f'{bound}元以上','8%']])
+    direction='左闭右开' if left_closed else '左开右闭'
+    cat.blocks['scope']={'file':'confirmed.md','where':'第1行','text':'仅适用于核算期间 2027-03。'}
+    cat.blocks['P']={'file':'confirmed.md','where':'第2行','text':f'对本批制度阶梯表中未注明比较符号的相邻{axis}档位，区间为{direction}。'}
+    question={'decision_type':'policy','text':f'第1页表T1和第2页表T2的阶梯档位共用{bound}元边界值，边界值应归入哪一档？'}
+    t=cat.tables['T1'];evidence=[{'file':t.file+' / '+t.location(2,1),'quote':f'{bound}元以下 | 5%','ok':True,'kind':'original_quote'}]
+    proof=already_confirmed_endpoint_question(cat,question,evidence,'202703')
+    assert proof and set(proof['tables'])=={'T1','T2'} and proof['direction'].startswith(direction)
+    assert proof['source_only_not_user_answer'] and all(f['default_shared']==left_closed for p in proof['tables'].values() for f in p['forms'])
+    assert not already_confirmed_endpoint_question(cat,question,evidence,'202704')
+    assert not already_confirmed_endpoint_question(cat,question,[{**evidence[0],'quote':'非实际表行'}],'202703')
+    assert not already_confirmed_endpoint_question(cat,{**question,'text':question['text']+'计算方法是超额累进还是全额计算？'},evidence,'202703')
+    cat.tables['T2'].rows[0][0]='不同指标阶梯'
+    assert not already_confirmed_endpoint_question(cat,question,evidence,'202703')
+    cat.tables['T2'].rows[0][0]=axis+'阶梯（元）'
+    cat.blocks['conflict']={'file':'another.md','where':'第9行','text':f'对本批制度阶梯表中未注明比较符号的相邻{axis}档位，区间为'+('左开右闭' if left_closed else '左闭右开')+'。'}
+    assert not already_confirmed_endpoint_question(cat,question,evidence,'202703')

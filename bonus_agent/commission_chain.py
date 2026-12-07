@@ -1352,7 +1352,8 @@ def run_chain(llm,paths,out,*,scenario,period=None,answers=None,resume=True,max_
         text=str(q['text']);evidence=[];decision_key='';decision_scope=''
         business_owner=node
         if adaptive:
-            from bonus_agent.adaptive_questions import verified_question_evidence,question_scope,decision_identity,same_business_decision,decision_owner,contradicted_missing_parameter_table,already_confirmed_marker_question
+            from bonus_agent.adaptive_questions import (verified_question_evidence,question_scope,decision_identity,same_business_decision,
+                decision_owner,contradicted_missing_parameter_table,already_confirmed_marker_question,already_confirmed_endpoint_question)
             evidence=verified_question_evidence(catalog,q.get('evidence') or q.get('source') or [])
             # Only the program, not a model-supplied envelope, may add a
             # verified inventory observation for an unreadable source.
@@ -1366,6 +1367,13 @@ def run_chain(llm,paths,out,*,scenario,period=None,answers=None,resume=True,max_
             if not evidence:raise ChainError(f'{node} 财务问题没有可核对的实际规则引文、单元格或程序确认的材料缺项；先补齐证据，不把程序疑问交给财务')
             decision_scope=question_scope(hashes,label,current_rules,state.get('revision_id',''))
             business_owner=decision_owner(node,q,state) or node
+            scoped_endpoint_policies=state.get('adaptive_endpoint_source_policies',{} if state.get('award_target') else None)
+            if endpoint:=already_confirmed_endpoint_question(catalog,q,evidence,label,verified_policies=scoped_endpoint_policies):
+                actual=endpoint['actual_authority']
+                raise ProgramError('当前实际阶梯表的未标注共享端点已有本期原文明确口径；不得重复询问或生成用户答复。按已确认原文及原生表明确比较符号完成当前审核。',
+                    owner=business_owner,kind='coverage',rules=[a['unit'] for a in actual],location=actual[0]['file']+' / '+actual[0]['where'],
+                    details={'failure_code':'already_authorized_source_decision','actual_confirmed_rules':actual,
+                        'actual_endpoint_authority':endpoint,'original_question':text})
             if proof:=already_confirmed_marker_question(catalog,q,evidence):
                 raise ProgramError('当前材料已经明确确认同一剔除标记的处理方式；待确认说明要求以本批财务确认的内容为准。不得要求财务再次决定，也不生成用户答复；按实际已确认原文完成当前规则编制。',
                     owner=business_owner,kind='coverage',rules=[p['unit'] for p in proof],location=proof[0]['file']+' / '+proof[0]['where'],
@@ -2009,7 +2017,7 @@ def run_chain(llm,paths,out,*,scenario,period=None,answers=None,resume=True,max_
             repair_plan as build_repair_plan,candidate_changes)
         is_mapping=adaptive and name in MAPPING_NODES
         draft=None; feedback=scoped_node_feedback(state,name,owner,data,adaptive=adaptive);last_program_error=None
-        pending_deep_review=None;semantic_revisions=0;revised_versions=set()
+        pending_deep_review=None;semantic_revisions=0;revised_versions=set();resolved_source_question=None
         from bonus_agent.adaptive_rules import verified_recipient_route_conflict_error
         seen_invalid=set();seen_review_failures=set();seen_typed_symbols=set()
         prior=state['receipts'].get(name,{})
@@ -2356,6 +2364,9 @@ def run_chain(llm,paths,out,*,scenario,period=None,answers=None,resume=True,max_
                 if source_resolutions:
                     review_data={**review_data,'actual_source_audit_reconciliations':source_resolutions,
                         'source_audit_reconciliation_instruction':'本单元之前的独立审核已按实际原文重新核对；检查当前生效解释及全部真实条款。旧审核只作历史证据，不能再次当成必须执行的旧口径。'}
+                if resolved_source_question:
+                    review_data={**review_data,'resolved_source_question':resolved_source_question,
+                        'source_question_resolution_instruction':'上次提问已经由程序逐字核对当前真实原件及适用范围而消解；不是财务新答复。核对同一实际候选，不重复询问已明确的事项。'}
                 if pending_deep_review and fingerprint(draft)==pending_deep_review['digest']:
                     review_data={**review_data,'applied_repair_plan':pending_deep_review['plan'],'repair_verification_instruction':'实际修订合同已通过程序校验；独立复查原反例及本版实际字段/公式，不能仅因补丁已执行就判定正确。'}
                     if pending_deep_review.get('route_reconciliation'):
@@ -2404,7 +2415,18 @@ def run_chain(llm,paths,out,*,scenario,period=None,answers=None,resume=True,max_
                         if cross:raise ProgramError('实际规则需要人员汇总后的金额，当前总额确认前节点不能满足；这是责任路由，不是缺少业务材料',
                             owner=owner,kind='coverage',rules=cross,details={'ownership_candidates':cross,'local_attempts_exhausted':True,
                             'review_questions':unresolved_questions(review),'group':data.get('group',{})})
-                    question(owner,unresolved_questions(review)[0])
+                    try:question(owner,unresolved_questions(review)[0])
+                    except ProgramError as exc:
+                        if not adaptive or invalid or exc.owner!=owner or exc.details.get('failure_code')!='already_authorized_source_decision':raise
+                        # This is an independently verifiable source fact,
+                        # not a need for a new financial answer. Preserve the
+                        # currently valid candidate and redo only its review.
+                        diagnostic=exc.diagnostic()
+                        event(name+'/已确认口径自行消解',True,{'diagnostic':diagnostic,'candidate_digest':fingerprint(draft),
+                            'action':'提供实际当前原件及适用范围，不生成财务答复；保留原候选，重新独立核对'})
+                        if not local_progress.observe(diagnostic,draft) or not local_progress.can_attempt(local_attempt_index+1):
+                            exc.details={**exc.details,'task':name,'local_attempts_exhausted':True};raise
+                        resolved_source_question=diagnostic;feedback=dump(diagnostic);continue
                 route_conflicts=[];effective_conflicts=[]
                 if review.get('status')=='REVISE':
                     if not adaptive and isinstance(review.get('replacement'),dict):rv.check_reviewed_rule_values(review['replacement'],name,current_rules)
@@ -3119,9 +3141,17 @@ def run_chain(llm,paths,out,*,scenario,period=None,answers=None,resume=True,max_
         event('inventory',True,{'files':len(files),'sheets':len(catalog.sheets),'parameter_tables':len(catalog.tables),'source_blocks':len(catalog.blocks),'period':label,
             **({'source_formulas':formula_count,'verification':'实际取数时核验；未使用的公式不阻断盘点'} if formula_count else {})})
         if adaptive:
-            from bonus_agent.adaptive_questions import contradicted_missing_parameter_table
+            from bonus_agent.adaptive_questions import contradicted_missing_parameter_table,already_confirmed_endpoint_question
             for q in ws.questions:
                 if q.answer or q.withdrawn or not q.blocking:continue
+                if q.scope_fingerprint==state.get('question_scope'):
+                    scoped_endpoint_policies=state.get('adaptive_endpoint_source_policies',{} if state.get('award_target') else None)
+                    if endpoint:=already_confirmed_endpoint_question(catalog,q.model_dump(),q.evidence,label,verified_policies=scoped_endpoint_policies):
+                        actual=endpoint['actual_authority']
+                        sources='；'.join(f'《{a["file"]}》{a["where"]}' for a in actual)
+                        q.withdrawn=f'程序核对：{sources} 已明确本期上述实际阶梯表未标注边界为{endpoint["direction"]}，原表明确比较符号优先。重复提问撤回，未填写或推定新的财务答复。'
+                        event('adaptive/questions/already_authorized_endpoint_withdrawn',True,{'question_id':q.id,'actual_source_proof':endpoint,'action':q.withdrawn})
+                        continue
                 if proof:=contradicted_missing_parameter_table(catalog,q.model_dump()):
                     q.withdrawn=f'程序核对：实际文件《{proof["file"]}》中的「{proof["header"]}」表已读取，有{proof["rows"]}条真实参数行。原问题将尚未编译参数误报为缺材料，撤回；没有填写或推定财务答复。'
                     event('adaptive/questions/false_missing_material_withdrawn',True,{'question_id':q.id,'actual_source_proof':proof,'action':q.withdrawn})
