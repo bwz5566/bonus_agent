@@ -1701,7 +1701,7 @@ def run_chain(llm,paths,out,*,scenario,period=None,answers=None,resume=True,max_
         # carrying business meaning it establishes an additional set of real
         # source obligations. A later PASS cannot erase one simply by calling
         # it context. Exact evidence/version cache avoids repeated requests.
-        source_audit={};source_receipt={}
+        source_audit={};source_receipt={};source_resolutions={}
         if adaptive and name.startswith('adaptive/rules/') and isinstance(data.get('units'),dict):
             from bonus_agent.adaptive_rules import independent_source_units,validate_clause_chunk,validate_independent_obligations,reconcile_independent_source_candidate
             from bonus_agent.adaptive_compiler import preflight_rule_candidate
@@ -1801,6 +1801,97 @@ def run_chain(llm,paths,out,*,scenario,period=None,answers=None,resume=True,max_
                         event(audit_task,True,{'units':list(audit_units),'digest':fingerprint(source_audit),'reviewer':checker.name,'action':'在不看编制候选的情况下核验真实来源义务，后续检查无遗漏'})
                         break
                 source_receipt={'source_obligation_audit':{'key':audit_key,'digest':fingerprint(source_audit),'units':list(audit_units),'reviewer':checker.name,'audit_policy':AUDIT_VERSION}}
+                # A source-first interpretation is not immutable financial
+                # authority. Retain its original record, but separately resolve
+                # contradictions against the real producer and current source.
+                from bonus_agent.adaptive_source_recovery import (POLICY as SOURCE_RECONCILIATION_POLICY,
+                    actual_disagreements,reconciliation_key,source_context,native_table_context,validated_resolution)
+                base_source_audit=copy.deepcopy(source_audit)
+                source_resolution_keys={uid:reconciliation_key(unit,unit_keys[uid],epoch=source_binding_epoch(state),profile=ph,reviewer=checker.name)
+                                        for uid,unit in audit_units.items()}
+                source_resolution_records=state.setdefault('source_obligation_reconciliations',{})
+
+                def refresh_source_evidence():
+                    nonlocal source_audit,source_receipt,source_resolutions
+                    current=copy.deepcopy(base_source_audit);resolved={}
+                    for uid,key in source_resolution_keys.items():
+                        record=source_resolution_records.get(key)
+                        selected=validated_resolution(record,uid,audit_units[uid],preflight_rule_candidate)
+                        if selected is None:continue
+                        current['units'][uid]=selected
+                        resolved[uid]={'record':key,'previous_source_audit':record['previous_source_audit'],
+                            'requested_source_interpretation':record['requested_source_interpretation'],
+                            'effective_source_interpretation':selected,'semantic_review':record['semantic_review']}
+                    if not resolved:return
+                    proof=preflight_rule_candidate(audit_units,current)
+                    effective_key=fingerprint({'policy':SOURCE_RECONCILIATION_POLICY,'base':audit_key,
+                        'resolution_records':{uid:v['record'] for uid,v in resolved.items()},'proposal':current})
+                    # Preserve the old audit and its actual independent request.
+                    # Future packet combinations can recover this corrected
+                    # source interpretation by its original per-unit key.
+                    audits[effective_key]={'proposal':jsonable(current),'digest':fingerprint(current),'reviewer':checker.name,
+                        'unit_keys':unit_keys,'actual_source_effect_digest':proof.get('digest'),'audit_policy':AUDIT_VERSION,
+                        'base_audit_key':audit_key,'reconciled_unit_receipts':resolved}
+                    source_audit=current;source_resolutions=resolved
+                    source_receipt={'source_obligation_audit':{'key':effective_key,'digest':fingerprint(current),'units':list(audit_units),
+                        'reviewer':checker.name,'audit_policy':AUDIT_VERSION,'reconciled_units':list(resolved)}}
+
+                refresh_source_evidence()
+
+                def reconcile_source_evidence(requested,review):
+                    # Only a locally valid alternative can challenge an old
+                    # source judgment. Program-proven rules still cannot be
+                    # erased by a reviewer or by this extra interpretation.
+                    conflicts=actual_disagreements(audit_units,requested,source_audit,preflight_rule_candidate)
+                    for uid,facts in conflicts.items():
+                        key=source_resolution_keys[uid];unit=audit_units[uid]
+                        if validated_resolution(source_resolution_records.get(key),uid,unit,preflight_rule_candidate) is not None:continue
+                        task=f'adaptive/source_obligation_audit/reconcile/{key[:16]}'
+                        assessment=str(review.get('reason',''))+' '+dump(review.get('repair_advice',{}))
+                        packet={'period':label,'units':{uid:unit},'actual_source_disagreement':facts,
+                            'actual_nearby_sources':source_context(uid,unit,state.get('adaptive_rule_sources',{}),cited_by=assessment),
+                            'actual_native_parameter_tables':native_table_context(uid,unit,catalog),
+                            'later_review_reason':str(review.get('reason',''))[:1000]}
+                        if uid in proved:packet['program_verified_source_effects']={'version':claimed.get('version'),'units':{uid:proved[uid]}}
+                        if uid in literals:packet['program_observed_literal_formulas']={uid:literals[uid]}
+                        if uid in destination_routes:packet['program_verified_recipient_destinations']={uid:destination_routes[uid]}
+                        audit_feedback=''
+                        for attempt in range(2):
+                            raw=ask(checker,task,packet,instructions+'\n【原文审核结论冲突，回到实际证据生产者】两份独立审核对同一实际原文是否产生核算义务意见相反。'
+                                '不能默认较早或较晚的判断正确，也不能把审核建议当作财务授权。重新核对本单元完整真实原文及相邻来源，区分条件、公式、费率、实际业务义务、标题和图表标签。'
+                                'actual_native_parameter_tables是与本原文同页或实际关联的原生表格证据。标题可能确定费率表的比较口径，即使不是单独公式，也必须保留该参数表实际对象、条件和关系，不能将其当成无关装饰。'
+                                '如果真实计算由关联的表和其他原文承担，不要重复新增一次调整；表格预览不代替后续完整参数核对。'
+                                '逐项说明之前要求的真实引文究竟表达执行义务还是说明背景；如果只是标题，说明依据；如果是真实义务，完整保留。'
+                                '核对本单元的全部义务，不得为通过审核遗漏其他真实条款；不得修改其他实际原件、猜测缺失公式或期望金额。'
+                                '确有改变金额且不能由现有真实材料决定的业务疑义才提出具体问题。输出仅本units的完整原文规则合同。',
+                                feedback=audit_feedback,review=True,think=True,owner=owner,answer_ids=answer_ids)
+                            response_proof=review_evidence(state['events'],task,raw)
+                            if not response_proof:
+                                raise ProgramError('原文责任复核缺少实际深度审核证据',owner=owner,kind='contract',
+                                    details={'failure_code':'review_thinking_required','task':task,'local_attempts_exhausted':True})
+                            if unresolved_questions(raw):
+                                try:question(owner,unresolved_questions(raw)[0])
+                                except ProgramError as exc:
+                                    if exc.details.get('failure_code') not in ('already_authorized_source_decision','false_parameter_table_absence'):raise
+                                    audit_feedback=dump(exc.diagnostic())
+                                    if attempt:raise
+                                    continue
+                            trial=copy.deepcopy(raw);trial.pop('questions',None)
+                            try:preflight_rule_candidate({uid:unit},trial)
+                            except ProgramError as exc:
+                                audit_feedback=dump(exc.diagnostic());event(task,False,{'actual_counterexample':exc.diagnostic(),'attempt':attempt+1})
+                                if attempt:raise
+                                continue
+                            selected=trial['units'][uid]
+                            source_resolution_records[key]={'policy':SOURCE_RECONCILIATION_POLICY,'source_digest':fingerprint(unit),'unit':uid,
+                                'old_audit_key':source_receipt['source_obligation_audit']['key'],**jsonable(facts),
+                                'raw_response':jsonable(raw),'selected':jsonable(selected),'selected_digest':fingerprint(selected),
+                                'semantic_review':response_proof,'task':task}
+                            refresh_source_evidence()
+                            event(task,True,{'unit':uid,'original_audit':facts['previous_source_audit'],'effective_source_audit':selected,
+                                'actual_conflicting_quotes':facts['actual_disputed_quotes'],'semantic_review':response_proof,
+                                'action':'重新核对实际原文；旧审核留档，当前义务按有实际证据的新审核生效。修改后合同仍须独立复核。'})
+                            break
         original_validator=validator
         def validator(obj):
             if adaptive:
@@ -2158,14 +2249,17 @@ def run_chain(llm,paths,out,*,scenario,period=None,answers=None,resume=True,max_
                     state.get('feedback',{}).pop(name,None)
                     event(name,True,{'receipt':state['receipts'][name]});return draft
                 review_data={**data,'independently_identified_source_obligations':source_audit} if source_audit else data
+                if source_resolutions:
+                    review_data={**review_data,'actual_source_audit_reconciliations':source_resolutions,
+                        'source_audit_reconciliation_instruction':'本单元之前的独立审核已按实际原文重新核对；检查当前生效解释及全部真实条款。旧审核只作历史证据，不能再次当成必须执行的旧口径。'}
                 if pending_deep_review and fingerprint(draft)==pending_deep_review['digest']:
                     review_data={**review_data,'applied_repair_plan':pending_deep_review['plan'],'repair_verification_instruction':'实际修订合同已通过程序校验；独立复查原反例及本版实际字段/公式，不能仅因补丁已执行就判定正确。'}
                     if pending_deep_review.get('route_reconciliation'):
                         review_data['verified_route_reconciliation']=pending_deep_review['route_reconciliation']
+                        review_data['repair_verification_instruction']='上次提出的内部路由标签未实际应用。请根据真实原文和已证明的金额范围独立判断：是否仅改变已有角色份额的去向，还是改变主对象批准前的金额？person/assignment包含组织奖金包和待分配，不等于实名员工。若原条件、份额范围及去向正确，请核验实际生效合同，不重复要求同一标签。存在实质业务反例时必须指出原文与实际金额范围/阶段的差异。'
                     if pending_deep_review.get('effective_repair_reconciliation'):
                         review_data['effective_repair_reconciliation']=pending_deep_review['effective_repair_reconciliation']
                         review_data['repair_verification_instruction']+=' 上次建议的部分字段未实际生效或仅改变说明文字。逐项核对before、requested、effective和本版实际原文/程序证据。若有效合同本来正确，应解释依据并PASS；若仍有错误，提出不同且可执行、能改变真实错误值的修订。不要再次要求已经被规范化拒绝的同一改变。'
-                        review_data['repair_verification_instruction']='上次提出的内部路由标签未实际应用。请根据真实原文和已证明的金额范围独立判断：是否仅改变已有角色份额的去向，还是改变主对象批准前的金额？person/assignment包含组织奖金包和待分配，不等于实名员工。若原条件、份额范围及去向正确，请核验实际生效合同，不重复要求同一标签。存在实质业务反例时必须指出原文与实际金额范围/阶段的差异。'
                 if adaptive and feedback:
                     try:responsibility=json.loads(feedback) if isinstance(feedback,str) else feedback
                     except (ValueError,TypeError):responsibility={}
@@ -2222,6 +2316,14 @@ def run_chain(llm,paths,out,*,scenario,period=None,answers=None,resume=True,max_
                     if adaptive and reviewed_original is not None and source_binding_task(name):
                         from bonus_agent.adaptive_sources import preserve_explicit_source_columns
                         preserve_explicit_source_columns(catalog,reviewed_original,draft,owner=owner)
+                    if source_audit:
+                        reconcile_source_evidence(draft,review)
+                        if source_resolutions:
+                            plan['source_audit_reconciliations']=[{'unit':uid,'record':v['record'],
+                                'previous':v['previous_source_audit']['disposition'],
+                                'requested':v['requested_source_interpretation']['disposition'],
+                                'rechecked':v['effective_source_interpretation']['disposition'],
+                                'reason':v['effective_source_interpretation']['reason']} for uid,v in source_resolutions.items()]
                     validator(draft)
                     if adaptive:
                         # The validator may normalize proposed internal fields.
@@ -2622,6 +2724,29 @@ def run_chain(llm,paths,out,*,scenario,period=None,answers=None,resume=True,max_
         """A runtime data/metric diagnostic is feedback, not a blind restart."""
         if exc.details.get('blocked_without_request'):
             ask_actual_material_dependency(exc);raise exc
+        if exc.details.get('failure_code')=='award_scope_mixed_group':
+            d=exc.details;facts=d['actual_scope_conflicts'];gid=d['group']
+            key=fingerprint(['mixed_physical_group',d['target'],d['source_digest'],
+                [(q.id,q.answer) for q in ws.questions if q.answer and not q.withdrawn and question_owner(q)=='scope_mapping']])
+            attempts=state.setdefault('award_scope_recheck_attempts',{})
+            if key not in attempts:
+                attempts[key]=True
+                state.setdefault('award_scope_rechecks',{})[gid]={'group':gid,'actual_scope_conflicts':facts}
+                repairs.invalidate_for_repair(state,graph,'scope_mapping',d['repair_tasks'],exc.diagnostic())
+                event('adaptive/award_scope/mixed_group_recheck',False,{'actual_conflicts':facts,'repair_tasks':d['repair_tasks'],
+                    'action':'只重核实际冲突片段，其他片段的真实审核保留；不能将不同奖项合并或删除真实表格行'})
+                return 'basis'
+            text=f'《{exc.location}》同一规则表/原文组中有两处不同适用关系：'+ '；'.join(f'「{v["quote"]}」被识别为{v["award"]}（{"本奖或共同规则" if v["relation"] in ("target","shared") else "其他奖"}）' for v in facts)
+            text+=f'。本案只核算“{d["target"]}”；再次独立核对仍无法在不删除真实规则的情况下分离。请明确整组实际适用范围。'
+            if any(q.text==text and q.answer and not q.withdrawn for q in ws.questions):
+                raise ProgramError('该实际混合规则表已收到范围答复，但原件和适用关系仍无法分离；请提供本奖项独立规则表或正式明确的可分离实际来源。',
+                    owner='scope_mapping',kind='material',location=exc.location,details={**d,'blocked_without_request':True})
+            question('scope_mapping',{'text':text,'identified':'已完整读取真实原文；不同片段的独立适用范围结论冲突。',
+                'missing':'需要该实际规则组是否整体适用本奖；若确为不同奖项混合，请提供明确独立来源。',
+                'impact':'把其他奖费率计入本奖或删除共同资格都可能改变实际金额。',
+                'example':'例如同表A级奖金50元属于甲奖，B级奖励30元属于乙奖，不能因本案只算甲奖就猜哪些实际行可以删除。',
+                'decision_type':'policy','options':['整组规则均适用本奖项或属于共同规则，按原件重新核对','该组确为多个独立奖项混合，我会提供本奖项独立规则表或明确的可分离实际来源'],
+                'source':[{'id':v['unit'],'quote':v['quote']} for v in facts]})
         if exc.details.get('failure_code')=='award_scope_context_conflict':
             d=exc.details;conflicts=d['scope_conflicts']
             # Same physical source + same actual duty is one counterexample,

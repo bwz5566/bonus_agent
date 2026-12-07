@@ -78,11 +78,25 @@ def describe_adaptive_failure(diagnostic):
     cause='当前步骤产生了不符合验收条件的结果或定义。'
     problem=text or '该步骤尚未取得通过回执。';example=''
     steps=['先核对当前实际原文、字段及计算依赖。','只修改有实际反例的责任合同，再运行全部受影响对象的检查。']
-    if code=='effective_repair_conflict':
+    if code in ('award_scope_shard_proof','award_scope_unit_too_large','award_scope_mixed_group'):
+        title='实际制度规则组尚未取得完整、相互一致的适用范围证据。'
+        cause=text;problem='不能因为原文太长或分段结论不同，就省略规则、删掉表格行或把另一奖项纳入本奖。'
+        if d.get('actual_unit'):facts.append('实际原文单元：'+_show(d['actual_unit']))
+        for v in d.get('actual_scope_conflicts',[])[:3]:facts.append('实际原文与适用关系：'+_show(v,300))
+        example='例如一张300行制度表，第300行的特殊系数仍属于完整规则；每段读取后必须核对整表适用范围。'
+        steps=['程序按真实原文位置和连续规则边界拆分，逐片独立审核，再核对完整组覆盖和适用关系。','若单条原文确实不可分割且超限，提供保留完整业务关系的可读取原件；若混合奖项不能分离，按实际矛盾原文确认范围。']
+    elif code=='resolved_image_inventory':
+        title='图片用途已经确认为有效，本步骤不应再次要求确认。'
+        cause=text;problem='图像确认属于程序持有的真实来源授权，不是模型需要重新决定的业务规则。'
+        steps=['按程序已经核验的原件位置、实际图片指纹和本批真实答复处理。','材料盘点只需登记仍未解决的实际内容；已确认排除的图像保留追溯，不生成新的待确认问题。']
+    elif code=='effective_repair_conflict':
         title='审核提出的修改没有在实际执行合同中生效，同一问题仍未解决。'
         cause=text;problem='已经定位实际字段的原值、审核要求值和程序校验后的生效值，不是材料缺失或对话太长。'
         for v in d.get('effective_repair_conflicts',[])[:4]:
             facts.append('实际字段 '+_show(v.get('path'),150)+'：原值 '+_show(v.get('before'),180)+'；要求 '+_show(v.get('requested'),180)+'；实际生效 '+_show(v.get('effective'),180))
+        if resolved:=(d.get('repair_plan') or {}).get('source_audit_reconciliations'):
+            problem='程序已经返回原文审核步骤重新阅读实际证据，并尝试更新该规则；后续独立核验仍没有消除冲突。'
+            for v in resolved[:3]:facts.append('已实际重新核对原文 '+_show(v.get('unit'))+'：先前 '+_show(v.get('previous'))+'，要求 '+_show(v.get('requested'))+'，重新核对后 '+_show(v.get('rechecked'))+'；依据 '+_show(v.get('reason'),200))
         example='例如审核要求把一个费率改为0.3，程序校验后仍是旧值；换一个说法或把同一规则拆成更小组不会改变它。'
         steps=['核对实际原文及规范化证据，确认请求修订和生效值哪一个才正确。','真实合同、材料或权威答复发生有效变化后重新核验责任节点；没有新证据不重复发送同一反例，也不自动确认金额。']
     elif code=='execution_version_changed':
@@ -643,6 +657,8 @@ def describe_adaptive_failure(diagnostic):
     if structured.get('repair_steps'):
         plan=d['repair_plan'];steps=structured['repair_steps']
         if plan.get('execution_blocked'):steps.insert(0,'此方案尚缺根因证据，仅用于补充核对；未授权自动改动合同。')
+        if code=='effective_repair_conflict' and plan.get('source_audit_reconciliations'):
+            steps.insert(0,'已自动执行：回到原文独立审核、重新核对真实证据、校验当前修订并再次独立审核；同一矛盾仍在，因此未发布错误合同。')
         if plan.get('model_advice'):cause=('独立审核的待验证判断：' if plan.get('execution_blocked') else '')+plan['model_advice']['cause']
     return {'failure_code':code,'category':category,'title':title,'cause':cause,'problem':problem,'facts':facts,'example':example,
             'repair':'\n'.join(steps),'repair_steps':steps,'advice':advice,

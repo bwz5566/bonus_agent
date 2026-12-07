@@ -17,7 +17,8 @@ from bonus_core.engine.adaptive import ProgramError
 
 
 LEGACY_VERSION = 'single_award_scope_v1'
-VERSION = 'single_award_scope_v2'
+PHYSICAL_VERSION = 'single_award_scope_v2'
+VERSION = 'single_award_scope_v3'
 
 
 def normalize_target(value):
@@ -63,7 +64,7 @@ def group_manifest(catalog, units, *, version=VERSION):
         groups[tid] = {'file': table.file, 'where': table.location(1, 1),
                        'title': table.title, 'table': tid,
                        'members': {uid: units[uid]['text'] for uid in members}}
-        if version==VERSION:
+        if version in (PHYSICAL_VERSION,VERSION):
             groups[tid]['title_sources']={uid:text for uid,text in table.title_sources}
         for uid in members:
             if uid in assigned:
@@ -100,15 +101,30 @@ def group_manifest(catalog, units, *, version=VERSION):
 
 
 def _packet_groups(groups, *, max_chars=12000, max_groups=24):
-    packet = {}; size = 0
+    from bonus_agent.scope_shards import packet_chars
+    packet = {}
     for gid, group in groups.items():
-        cost = len(str(group)) + 100
-        if packet and (size + cost > max_chars or len(packet) >= max_groups):
+        if packet_chars({gid:group})>max_chars:
+            _fail('单个物理组必须先生成完整实际原文分片，不能直接送入超长范围审核请求。',group=gid,
+                  failure_code='award_scope_unit_too_large',blocked_without_request=True)
+        if packet and (packet_chars({**packet,gid:group}) > max_chars or len(packet) >= max_groups):
             yield packet
-            packet = {}; size = 0
-        packet[gid] = group; size += cost
+            packet = {}
+        packet[gid] = group
     if packet:
         yield packet
+
+
+def scope_work_packets(groups):
+    from bonus_agent.scope_shards import oversized
+    small={}
+    for gid,group in groups.items():
+        if oversized(gid,group):
+            for packet in _packet_groups(small):yield packet,False
+            small={}
+            yield {gid:group},True
+        else:small[gid]=group
+    for packet in _packet_groups(small):yield packet,False
 
 
 def validate_decisions(groups, target, proposal):
@@ -166,8 +182,16 @@ def validate_scope_obligations(catalog,obligations):
                                   'actual_obligations':rules})
     if conflicts:
         first=conflicts[0];where=f'{first["file"]}/{first["where"]}'
-        tasks=[f'adaptive/award_scope/{n}' for n,review in enumerate(scope['reviews'],1)
+        tasks=[review.get('task',f'adaptive/award_scope/{n}') for n,review in enumerate(scope['reviews'],1)
                if set(review['groups']).intersection(x['group'] for x in conflicts)]
+        from bonus_agent.scope_shards import repair_tasks_for_evidence
+        for conflict in conflicts:
+            proof=scope.get('large_group_proofs',{}).get(conflict['group'])
+            if not proof:continue
+            root=next((r.get('task',f'adaptive/award_scope/{n}') for n,r in enumerate(scope['reviews'],1)
+                       if conflict['group'] in r['groups']),None)
+            if root:tasks.extend(repair_tasks_for_evidence(proof['slices'],proof['slices'],proof['merges'],conflict['actual_obligations'],root))
+        tasks=list(dict.fromkeys(tasks))
         raise ProgramError(f'《{where}》在奖项范围审核时被列为“仅背景”，但原文编制又识别出实际义务「{first["actual_obligations"][0]["quote"]}」。'
             f'必须先核对它是否适用于本次“{scope["target"]}”，不能直接将背景中的金额、条件或费率用于本奖。',
             owner='scope_mapping',kind='coverage',location=where,rules=[r['id'] for x in conflicts for r in x['actual_obligations']],
@@ -189,10 +213,10 @@ def finalize_scope(catalog,obligations):
 
 def apply_scope(catalog, units, scope):
     """Re-prove the exact scope before using it in a frozen calculation."""
-    if not isinstance(scope, dict) or scope.get('version') not in (VERSION,LEGACY_VERSION):
+    if not isinstance(scope, dict) or scope.get('version') not in (VERSION,PHYSICAL_VERSION,LEGACY_VERSION):
         _fail('缺少当前版本的独立奖项范围合同。')
     target = normalize_target(scope.get('target'))
-    strict=scope['version']==VERSION
+    strict=scope['version']!=LEGACY_VERSION
     groups = group_manifest(catalog, units,version=scope['version'])
     if not target or scope.get('source_digest') != fingerprint(groups):
         _fail('奖项范围与当前实际材料不一致，须重新核对所有适用条款。', target=target)
@@ -200,12 +224,26 @@ def apply_scope(catalog, units, scope):
     validate_decisions(groups, target, {'groups': choices})
     if scope.get('locations') != {gid: {'file': g['file'], 'where': g['where'], 'units': list(g['members'])} for gid, g in groups.items()}:
         _fail('奖项范围登记的来源位置与实际原件不一致。')
+    large_receipts={}
+    if scope['version']==VERSION:
+        from bonus_agent.scope_shards import oversized,verify_large_group
+        expected={gid for gid,g in groups.items() if oversized(gid,g)}
+        proofs=scope.get('large_group_proofs',{})
+        if not isinstance(proofs,dict) or set(proofs)!=expected:
+            _fail('大型物理规则组缺少完整分片与汇合审核证明。',expected=sorted(expected))
+        for gid in expected:
+            decision,receipt=verify_large_group(gid,groups[gid],target,proofs[gid],validate_decisions)
+            if fingerprint(decision)!=fingerprint(choices[gid]):
+                _fail('大型物理规则组最终适用决定与实际汇合审核不一致。',group=gid)
+            large_receipts[gid]=receipt
     reviewed = set()
     for review in scope.get('reviews', []):
         ids = review.get('groups', [])
         receipt = review.get('receipt', {})
         if not ids or len(ids) != len(set(ids)) or reviewed.intersection(ids) or not set(ids) <= set(groups) or not deep_receipt(receipt) or receipt.get('output') != fingerprint({'groups': {gid: choices[gid] for gid in ids}}) or review.get('source_digest') != fingerprint({gid: groups[gid] for gid in ids}):
             _fail('奖项范围缺少与当前原文及实际分组一致的独立深度审核凭证。')
+        if any(gid in large_receipts for gid in ids) and (len(ids)!=1 or fingerprint(receipt)!=fingerprint(large_receipts[ids[0]])):
+            _fail('大型规则组范围回执不是当前真实分片汇合的最终审核记录。')
         reviewed.update(ids)
     if reviewed != set(groups) or not any(v['relation'] == 'target' for v in choices.values()):
         _fail('未找到本次奖项的已审核真实规则，或仍有未独立审核的来源。', target=target)
@@ -264,11 +302,23 @@ def apply_scope(catalog, units, scope):
 
 
 def compile_scope(compiler, units, target):
+    from bonus_agent.scope_shards import compile_large_group
     groups = group_manifest(compiler.catalog, units)
-    decisions = {}; reviews = []
-    for n, packet in enumerate(_packet_groups(groups), 1):
+    decisions = {}; reviews = [];large_proofs={}
+    for n, (packet,large) in enumerate(scope_work_packets(groups), 1):
         task = f'adaptive/award_scope/{n}'
         rechecks={gid:v for gid,v in compiler.state.get('award_scope_rechecks',{}).items() if gid in packet}
+        if large:
+            gid,group=next(iter(packet.items()))
+            try:decision,proof,receipt=compile_large_group(compiler,gid,group,task,target,rechecks,validate_decisions)
+            except ProgramError as exc:
+                if exc.details.get('failure_code')=='award_scope_mixed_group':
+                    exc.details.update(target=target,source_digest=fingerprint(group))
+                    exc.details.setdefault('repair_tasks',[task])
+                raise
+            decisions[gid]=decision;large_proofs[gid]=proof
+            reviews.append({'groups':[gid],'source_digest':fingerprint(packet),'receipt':receipt,'task':task})
+            continue
         result = compiler.ask(task, 'scope_mapping', {'target_award': target, 'period': compiler.period, 'groups': packet,
             **({'actual_context_conflicts':rechecks} if rechecks else {})},
             '本次只核算用户明确选择的一个奖项。先依据原文的奖励目的、对象、触发事件、期间、奖金来源、相互引用、发放和归属条件，判断每个完整物理规则组的实际适用范围。'
@@ -279,7 +329,7 @@ def compile_scope(compiler, units, target):
             '逐组返回{"groups":{"实际组ID":{"relation":"target/shared/context/other","award":"target时必须为用户所选名称，other时写实际其他奖项，shared/context时写实际适用范围","quote":"组内连续原文","reason":"按原文说明为什么适用或不适用"}}}。adjacent_context是相邻原件上下文，不是该组可引用文字。仅本奖项的范围判断，不编公式。',
             lambda v, p=packet: validate_decisions(p, target, v))
         decisions.update(result['groups'])
-        reviews.append({'groups': list(packet), 'source_digest': fingerprint(packet), 'receipt': deepcopy(compiler.state['receipts'][task])})
+        reviews.append({'groups': list(packet), 'source_digest': fingerprint(packet), 'receipt': deepcopy(compiler.state['receipts'][task]),'task':task})
     if not any(v['relation'] == 'target' for v in decisions.values()):
         from bonus_agent.commission_sources import ChainError
         found = list(dict.fromkeys(v['award'] for v in decisions.values() if v['relation']=='other'))
@@ -291,7 +341,7 @@ def compile_scope(compiler, units, target):
             finance=True,owner='scope_mapping',examples=[f'{groups[k]["file"]} / {groups[k]["where"]}：{v["quote"][:160]}'
                 for k,v in decisions.items() if v['relation']=='other'][:3])
     scope = {'version': VERSION, 'target': target, 'source_digest': fingerprint(groups),
-             'groups': decisions, 'reviews': reviews,
+             'groups': decisions, 'reviews': reviews,'large_group_proofs':large_proofs,
              'locations': {gid: {'file': g['file'], 'where': g['where'], 'units': list(g['members'])} for gid, g in groups.items()}}
     active = apply_scope(compiler.catalog, units, scope)
     compiler.state['award_scope_contract'] = deepcopy(scope)

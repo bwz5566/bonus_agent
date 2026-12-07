@@ -77,7 +77,7 @@ def test_person_report_columns_alias_actual_primary_recipient_metrics():
     verify_explicit_output_fields(checked,basis,program.settlement(roster,basis),{'R4:1':{'phase':'export','quote':'输出人员字段：员工编号、实际应发'}})
 
 
-@pytest.mark.parametrize('scoped',[False,True,'repair_context'])
+@pytest.mark.parametrize('scoped',[False,True,'repair_context','large_other','large_recheck'])
 def test_formal_direct_primary_no_second_person_program(tmp_path,scoped):
     import json
     from types import SimpleNamespace
@@ -95,9 +95,13 @@ def test_formal_direct_primary_no_second_person_program(tmp_path,scoped):
         for txt in texts[1:]:outer.add_paragraph(txt)
         outer.add_paragraph('另设独立竞赛奖，与专项核定奖无关。')
         if scoped=='repair_context':outer.add_paragraph(other_formula)
-        table=outer.add_table(rows=2,cols=2)
+        table=outer.add_table(rows=141 if scoped in ('large_other','large_recheck') else 2,cols=2)
         table.cell(0,0).text,table.cell(0,1).text='竞赛奖等级','独立固定奖励（元）'
         table.cell(1,0).text,table.cell(1,1).text='第一名','9999'
+        if scoped in ('large_other','large_recheck'):
+            for row in range(2,141):
+                table.cell(row,0).text=f'竞赛奖第{row}档：'+('仅对独立竞赛奖的真实参赛对象适用。'*8)
+                table.cell(row,1).text=str(200+row)
         policy=policy.with_suffix('.docx');doc.save(policy)
     else:policy.write_text('\n'.join(texts),encoding='utf8')
     data.write_text('员工编号,员工姓名,计奖基数\nE1,重名,1.235\nE2,重名,0\n',encoding='utf8')
@@ -127,6 +131,8 @@ def test_formal_direct_primary_no_second_person_program(tmp_path,scoped):
                     relation='other' if other else 'target'
                     if scoped=='repair_context' and quote==other_formula and gid not in d.get('actual_context_conflicts',{}):
                         relation='context'
+                    if scoped=='large_recheck' and d.get('scope_part')=='physical_slice' and gid.endswith(':part:1') and not d.get('actual_context_conflicts'):
+                        other=False;relation='target'
                     choices[gid]={'relation':relation,'award':'独立竞赛奖' if other else d['target_award'],
                         'quote':quote,'reason':'独立竞赛评奖规则不参与人员专项核定奖' if other else '本次专项核定奖原件中的实际计算或归属规则'}
                 return {'groups':choices}
@@ -166,6 +172,12 @@ def test_formal_direct_primary_no_second_person_program(tmp_path,scoped):
             assert any(e['node']=='adaptive/award_scope/context_conflict' for e in s['events'])
             assert any(v['relation']=='other' and v['quote']==other_formula for v in scope['groups'].values())
             assert other_formula not in json.dumps(s['adaptive_basis_contract']['clause_proposals'],ensure_ascii=False)
+        if scoped in ('large_other','large_recheck'):
+            assert scope['large_group_proofs'] and all(len(v['slices'])>1 for v in scope['large_group_proofs'].values())
+            assert any(len(rec['decision']['quote'])>400 for proof in scope['large_group_proofs'].values() for rec in proof['slices'].values())
+        if scoped=='large_recheck':
+            assert any(e['node']=='adaptive/award_scope/mixed_group_recheck' for e in s['events'])
+            assert not s['questions']
     cs.confirm_totals(out,s.get('scheme',SCHEME),rv.receipt_token(s),'虚构测试财务')
     final=run();assert final.status=='OK',final.error
     details=json.loads((out/'commission_details.json').read_text('utf8'));assert {r['id']:D(r['amount']) for r in details['settlement']['people']}=={'E1':D('1.24'),'E2':D(0)}
