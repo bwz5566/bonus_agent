@@ -697,6 +697,37 @@ def source_binding_epoch(state):
         'answers':[(q.get('id'),q.get('answer'),q.get('withdrawn')) for q in state.get('questions',[]) if q.get('answer')]})
 
 
+def retained_pending_source_drafts(stored,reviewer):
+    """Keep real locally-validated source REVISE work as a draft, not a PASS.
+
+    Exact chunk identity, unchanged financial epoch, actual validated
+    candidate bytes and recorded deep reviewer response are required.
+    Only a technical upgrade may seed a fresh local validation and review.
+    This avoids throwing away already applied corrections to adjacent units.
+    """
+    from bonus_agent.adaptive_audit import review_evidence
+    epoch=source_binding_epoch(stored);events=stored.get('events',[])
+    result={}
+    if stored.get('prior_binding_epoch')==epoch:
+        result.update({k:copy.deepcopy(v) for k,v in stored.get('prior_pending_source_drafts',{}).items()
+            if v.get('reviewer')==reviewer and v.get('epoch')==epoch})
+    for task,pending in stored.get('adaptive_review_pending',{}).items():
+        candidate=pending.get('candidate');digest=pending.get('digest')
+        if (not task.startswith('adaptive/rules/') or pending.get('epoch')!=epoch or not isinstance(candidate,dict)
+                or not isinstance(candidate.get('units'),dict) or digest!=fingerprint(candidate)):continue
+        local=next((e for e in reversed(events) if e.get('node')==task+'/修复待深度复核'
+            and e.get('status')=='PASS' and isinstance(e.get('result'),dict) and e['result'].get('candidate_digest')==digest),None)
+        if local is None:continue
+        actual=next((e for e in reversed(events) if e.get('node')==task+'/独立复核' and e.get('status')=='PASS'
+            and e.get('model')==reviewer and e.get('round')==local.get('round')
+            and isinstance(e.get('result'),dict) and e['result'].get('status')=='REVISE'
+            and review_evidence([e],task,e['result'])),None)
+        if actual is None:continue
+        result[task]={'epoch':epoch,'candidate':copy.deepcopy(candidate),'digest':digest,'reviewer':reviewer,
+            'actual_local_validation':fingerprint(local),'actual_review_response':fingerprint(actual['result']),'round':local.get('round')}
+    return result
+
+
 def revalidate_archived_binding_draft(events,name,validator,*,epoch,legacy_stable=False,excluded=(),include_review_patches=False):
     """Find an original, locally valid source binding for *new* review.
 
@@ -1167,6 +1198,8 @@ def run_chain(llm,paths,out,*,scenario,period=None,answers=None,resume=True,max_
                     inherited_audits=stored.get('prior_source_audits',{}) if stored.get('prior_binding_epoch')==epoch else {}
                     state['prior_source_audits']={'epoch':epoch,'sources':copy.deepcopy(stored.get('adaptive_rule_sources',{})),
                         'audits':{**copy.deepcopy(inherited_audits.get('audits',{})),**copy.deepcopy(stored.get('source_obligation_audits',{}))}}
+                    if drafts:=retained_pending_source_drafts(stored,getattr(getattr(llm,'checker_llm',None),'name','')):
+                        state['prior_pending_source_drafts']=drafts
                     retained=retained_complete_basis(stored,getattr(getattr(llm,'checker_llm',None),'name',''))
                     if retained:state['retained_complete_basis']=retained
                     retained_roster=retained_complete_roster(stored,getattr(getattr(llm,'checker_llm',None),'name',''))
@@ -1725,12 +1758,14 @@ def run_chain(llm,paths,out,*,scenario,period=None,answers=None,resume=True,max_
                 claimed=data.get('program_verified_source_effects',{});proved={u:e for u,e in claimed.get('units',{}).items() if u in audit_units}
                 claimed_links=data.get('program_verified_nonexecuting_source_links',{});proved_links={u:e for u,e in claimed_links.get('units',{}).items() if u in audit_units}
                 claimed_notations=data.get('program_verified_formula_notations',{});proved_notations={u:e for u,e in claimed_notations.get('units',{}).items() if u in audit_units}
+                claimed_collections=data.get('program_verified_recipient_roster_collections',{});proved_collections={u:e for u,e in claimed_collections.get('units',{}).items() if u in audit_units}
                 literals={u:f for u,f in data.get('program_observed_literal_formulas',{}).items() if u in audit_units}
                 destination_routes={u:v for u,v in data.get('program_verified_recipient_destinations',{}).items() if u in audit_units}
                 audit_input={'period':label,'units':audit_units}
                 if proved:audit_input['program_verified_source_effects']={'version':claimed.get('version'),'units':proved}
                 if proved_links:audit_input['program_verified_nonexecuting_source_links']={'version':claimed_links.get('version'),'units':proved_links}
                 if proved_notations:audit_input['program_verified_formula_notations']={'version':claimed_notations.get('version'),'units':proved_notations}
+                if proved_collections:audit_input['program_verified_recipient_roster_collections']={'version':claimed_collections.get('version'),'units':proved_collections}
                 if literals:audit_input['program_observed_literal_formulas']=literals
                 if destination_routes:audit_input['program_verified_recipient_destinations']=destination_routes
                 source_rechecks=repairs.pending_source_rechecks(state,audit_units)
@@ -1747,7 +1782,8 @@ def run_chain(llm,paths,out,*,scenario,period=None,answers=None,resume=True,max_
                     'reviewer':checker.name,'period':label,'answers':source_unit_answer_key(u,ws.questions),
                     **({'recipient_destination_routes':destination_routes[uid]} if uid in destination_routes else {}),
                     **({'nonexecuting_source_link':proved_links[uid]} if uid in proved_links else {}),
-                    **({'reference_formula_notation':proved_notations[uid]} if uid in proved_notations else {})}) for uid,u in audit_units.items()}
+                    **({'reference_formula_notation':proved_notations[uid]} if uid in proved_notations else {}),
+                    **({'recipient_roster_collection':proved_collections[uid]} if uid in proved_collections else {})}) for uid,u in audit_units.items()}
                 prior_audit=audits.get(audit_key,{})
                 if prior_audit.get('audit_policy')==AUDIT_VERSION and prior_audit.get('digest')==fingerprint(prior_audit.get('proposal')) and isinstance(prior_audit.get('proposal'),dict):
                     source_audit=copy.deepcopy(prior_audit['proposal']);preflight_rule_candidate(audit_units,source_audit)
@@ -1786,6 +1822,7 @@ def run_chain(llm,paths,out,*,scenario,period=None,answers=None,resume=True,max_
                         if proved:audit_input['program_verified_source_effects']={'version':claimed.get('version'),'units':{u:v for u,v in proved.items() if u in pending}}
                         if proved_links:audit_input['program_verified_nonexecuting_source_links']={'version':claimed_links.get('version'),'units':{u:v for u,v in proved_links.items() if u in pending}}
                         if proved_notations:audit_input['program_verified_formula_notations']={'version':claimed_notations.get('version'),'units':{u:v for u,v in proved_notations.items() if u in pending}}
+                        if proved_collections:audit_input['program_verified_recipient_roster_collections']={'version':claimed_collections.get('version'),'units':{u:v for u,v in proved_collections.items() if u in pending}}
                         if literals:audit_input['program_observed_literal_formulas']={u:v for u,v in literals.items() if u in pending}
                         if destination_routes:audit_input['program_verified_recipient_destinations']={u:v for u,v in destination_routes.items() if u in pending}
                     _,old_failure=prior_local_repair(audit_task,owner,audit_key)
@@ -2151,6 +2188,28 @@ def run_chain(llm,paths,out,*,scenario,period=None,answers=None,resume=True,max_
                             'action':'真实同案卷草稿现已通过当前执行和来源校验；仍发给独立Pro复核，不重复Flash编制、不复用旧批准'})
                     except (ProgramError,ChainError,ValueError,TypeError,KeyError,IndexError) as exc:
                         feedback=dump(exc.diagnostic()) if isinstance(exc,ProgramError) else str(exc)
+        if adaptive and name.startswith('adaptive/rules/') and draft is None and not feedback and not scoped:
+            # A same-source, locally validated, unapproved correction is more
+            # useful than an older cross-case guess. Revalidate all current
+            # source obligations and obtain a fresh independent review.
+            prior=state.get('prior_pending_source_drafts',{}).get(name,{})
+            candidate=prior.get('candidate')
+            if (state.get('prior_binding_epoch')==source_binding_epoch(state)==prior.get('epoch')
+                    and prior.get('reviewer')==checker.name and isinstance(candidate,dict)
+                    and isinstance(candidate.get('units'),dict) and set(candidate['units'])==set(data.get('units',{}))
+                    and prior.get('digest')==fingerprint(candidate)
+                    and prior.get('actual_local_validation') and prior.get('actual_review_response')):
+                try:
+                    recovered=copy.deepcopy(candidate);validator(recovered)
+                    validate_independent_obligations(data['units'],recovered,source_audit)
+                    if not unresolved_questions(recovered):
+                        draft=recovered
+                        event(name+'/同案未批准规则草稿重验',True,{'prior_round':prior.get('round'),
+                            'prior_digest':prior['digest'],'candidate_digest':fingerprint(recovered),
+                            'actual_local_validation':prior['actual_local_validation'],'actual_review_response':prior['actual_review_response'],
+                            'action':'同源实际修订草稿已按当前原件重验；不继承旧REVISE或批准，重新独立审核'})
+                except (ProgramError,ChainError,ValueError,TypeError,KeyError,IndexError) as exc:
+                    event(name+'/同案未批准规则草稿重验',False,{'reason':str(exc),'action':'本版实际原件校验未通过，不继承旧草稿'})
         if adaptive and draft is None and not feedback and initial_candidate is not None and memory_proof and memory is not None:
             try:
                 remembered=copy.deepcopy(initial_candidate);validator(remembered)

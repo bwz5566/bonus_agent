@@ -428,6 +428,50 @@ def verified_reference_formula_notations(units):
     return result
 
 
+def verified_recipient_roster_collections(units):
+    """Source-only proof that collecting a payee list is not allocating money.
+
+    The execution engine historically carries collection with the recipient
+    assignment obligations. For source review, a whole, non-arithmetic
+    collection directive may equally be described as population or binding
+    *at the recipient level*. The aliases do not create another allocation
+    or change the primary-object population. Do not qualify a compound
+    monetary condition, report, direct-recipient or finance-authority rule.
+    """
+    from bonus_agent.adaptive_rules import explicit_roster_collection
+    result={}
+    for uid,u in units.items():
+        if any(u.get(k) for k in ('superseded_entirely','structural_header','administrative_preamble',
+                'report_field_list','report_declaration','authority','direct_handoff_quote','primary_grain_roles','table')):
+            continue
+        raw=u.get('active_text',u['text'])
+        body=re.sub(r'^(?:[-*]|\d+[.、)])','',normalized(raw)).rstrip('。.;；')
+        if not explicit_roster_collection(raw) or explicit_formulas(raw):continue
+        if re.search(r'[。；;!！?？%=×÷]|扣(?:除|减|款)|冻结|停发|不发|暂扣|金额|费率|系数|比例|剔除|排除|不纳入|不参与|不收[取集]|不得|否则|除非|如果|若有|只有',body):continue
+        result[uid]={'file':u['file'],'where':u['where'],'actual_quote':raw,'source_digest':fingerprint(raw),
+            'review_level':'person','review_allowed_operations':['population','binding','assignment'],
+            'execution_route':{'phase':'roster','level':'person','operation':'assignment'},
+            'meaning':'实际人员名单收集义务；只准备后续归属所需人员范围或名单关联，不产生金额，不改变主业务对象集合'}
+    return result
+
+
+def _project_recipient_collection_review(units,working,canonical,witness):
+    collections=verified_recipient_roster_collections(units)
+    for uid,proof in collections.items():
+        if uid in witness['units']:continue  # never mask another proved effect
+        selected=canonical[uid];clauses=selected.get('clauses',[])
+        originals=working[uid].get('clauses',[])
+        if selected.get('disposition')!='operative' or len(clauses)!=1 or len(originals)!=1:continue
+        c=clauses[0];original=deepcopy(originals[0])
+        if c.get('formula') or c.get('kind')!='policy' or any(c.get(k)!=v for k,v in proof['execution_route'].items()):continue
+        if not isinstance(original,dict) or original.get('level')!='person' or original.get('operation') not in proof['review_allowed_operations']:continue
+        try:_source_quote(uid,units[uid],original)
+        except ProgramError:continue
+        if normalized(original['quote'])!=normalized(proof['actual_quote']) or normalized(c['quote'])!=normalized(proof['actual_quote']):continue
+        c['operation']=original['operation']
+    if collections:witness['verified_recipient_roster_collections']=collections
+
+
 def normalize_verified_source_echoes(units,proposal):
     """Remove exact read-only source echoes, not changes to actual evidence.
 
@@ -564,6 +608,7 @@ def preflight_source_candidate(units,proposal,recognizers):
                     except ProgramError:continue
                     if normalized(quoted['quote'])==normalized(c['quote']):c['kind']='formula';break
         witness['verified_formula_notations']=notations
+    _project_recipient_collection_review(units,working,canonical,witness)
     proposal['units']=canonical
     if rejected:witness['rejected_model_quotes']=rejected
     if source_echoes:witness['verified_source_echoes']=source_echoes

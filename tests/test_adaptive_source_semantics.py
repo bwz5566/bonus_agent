@@ -238,6 +238,66 @@ def test_full_actual_team_directory_is_recipient_structure_not_primary_populatio
     assert not source_unit_effects({**units['U'],'text':raw.replace('检查服务质量','必须扣减奖金10%')},{})
 
 
+@settings(max_examples=40,deadline=None)
+@given(entity=st.sampled_from(['合同','订单','业务','项目','任务']),
+       award=st.sampled_from(['奖金','提成','奖励']),
+       verb=st.sampled_from(['收取','收集','取得','获取']),
+       action=st.sampled_from(['population','binding','assignment']))
+def test_recipient_collection_review_aliases_do_not_change_canonical_execution(entity,award,verb,action):
+    from bonus_agent.adaptive_source_semantics import verified_recipient_roster_collections
+    from bonus_agent.adaptive_recovery import effective_repair_conflicts
+    raw=f'5. 根据核算出的底稿，分区域向业务部门{verb}{entity}{award}分配名单'
+    units={'U':{'file':'new-policy.md','where':'第8行','text':raw}}
+    prior={'units':{'U':proposal([raw],'person','assignment')}}
+    preflight_rule_candidate(units,prior);change=deepcopy(prior);change['units']['U']['clauses'][0]['operation']=action;requested=deepcopy(change)
+    proof=preflight_rule_candidate(units,change)
+    assert proof['verified_recipient_roster_collections']==verified_recipient_roster_collections(units)
+    assert change['units']['U']['clauses'][0]['operation']==action
+    if action!='assignment':assert not effective_repair_conflicts(prior,requested,change)
+    else:assert prior==requested==change
+    again=deepcopy(change);preflight_rule_candidate(units,again);assert again==change
+    ca,ra,_=canonicalize_reviewed_rule_proposals(Catalog([]),units,prior['units'])
+    cb,rb,_=canonicalize_reviewed_rule_proposals(Catalog([]),units,change['units'])
+    assert ca==cb and ra==rb and rb['U:1']['phase']=='roster' and rb['U:1']['operation']=='assignment'
+    assert rb['U:1']['formula'] is None
+
+
+@pytest.mark.parametrize('raw',[
+    '先扣减欠款奖金，再向业务部门收取项目提成分配名单',
+    '收取订单奖金分配名单；销售人员奖金=合同金额×实际比例',
+    '只有资格人员才能收取项目提成分配名单',
+    '收取订单奖金分配名单后按50%分配金额',
+])
+def test_monetary_and_eligibility_rules_are_not_collection_review_aliases(raw):
+    from bonus_agent.adaptive_source_semantics import verified_recipient_roster_collections
+    assert not verified_recipient_roster_collections({'U':{'file':'policy.md','where':'2','text':raw}})
+
+
+def test_pending_source_revise_work_retained_as_draft_only_for_same_financial_epoch():
+    from bonus_agent.commission_chain import retained_pending_source_drafts,source_binding_epoch
+    from bonus_agent.adaptive_audit import VERSION
+    state={'files':{'policy.md':'actual-sha'},'source_order':['policy.md'],'period':'2026-08','questions':[]}
+    task='adaptive/rules/current-chunk'
+    candidate={'units':{'U':proposal(['收取订单奖金分配名单'],'person','assignment')}}
+    response={'status':'REVISE','reason':'实际名单收集不涉及新金额','replacement':candidate}
+    digest=fingerprint(candidate)
+    state['adaptive_review_pending']={task:{'epoch':source_binding_epoch(state),'candidate':candidate,
+        'digest':digest,'effective_repair_exhausted':True,'revision_count':2}}
+    state['events']=[{'node':task+'/独立复核','status':'PASS','model':'reviewer','round':3,'result':response,
+        'request':{'semantic_review_policy':VERSION,'thinking':True,'reasoning_effort':'high','response_id':'real-record'}},
+        {'node':task+'/修复待深度复核','status':'PASS','round':3,'result':{'candidate_digest':digest}}]
+    drafts=retained_pending_source_drafts(state,'reviewer')
+    assert drafts[task]['candidate']==candidate and drafts[task]['digest']==digest and 'receipt' not in drafts[task]
+    assert drafts[task]['actual_review_response']==fingerprint(response)
+    assert not retained_pending_source_drafts(state,'another-reviewer')
+    changed=deepcopy(state);changed['period']='2026-09'
+    assert not retained_pending_source_drafts(changed,'reviewer')
+    invalid=deepcopy(state);invalid['adaptive_review_pending'][task]['candidate']['units']['U']['reason']='different'
+    assert not retained_pending_source_drafts(invalid,'reviewer')
+    no_deep=deepcopy(state);no_deep['events'][0]['request']['thinking']=False
+    assert not retained_pending_source_drafts(no_deep,'reviewer')
+
+
 def test_confirmed_marker_note_is_provenance_not_a_second_population_filter():
     from bonus_agent.adaptive_questions import attach_confirmed_marker_notes
     units={'A':{'file':'confirmed.md','where':'1','text':'本文件记录本批已取得的真实财务确认。适用于2027-01。待确认事项，以下列已经确认的内容为准。'},
