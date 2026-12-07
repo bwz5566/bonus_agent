@@ -7,8 +7,14 @@
 from __future__ import annotations
 
 import mimetypes
+import hashlib
+import math
+import re
 from dataclasses import dataclass, field
 from pathlib import Path
+
+LEGACY_SOURCE_READER = 'document_reader_v1'
+CURRENT_SOURCE_READER = 'physical_source_integrity_v2'
 
 
 @dataclass
@@ -35,9 +41,15 @@ class Block:
 class ParsedDoc:
     name: str
     blocks: list[Block] = field(default_factory=list)
+    issues: list[dict] = field(default_factory=list)
 
     def full_text(self) -> str:
         return "\n".join(b.text for b in self.blocks if b.text)
+
+    def require_complete_structures(self):
+        if self.issues:
+            first=self.issues[0]
+            raise ValueError(f'《{self.name}》{first["where"]} 尚有实际内容未完整读取：{first["reason"]}。请补充可直接核对的原件。')
 
 
 def md_table(rows: list[list]) -> str:
@@ -51,27 +63,64 @@ def md_table(rows: list[list]) -> str:
     return "\n".join(lines)
 
 
-def parse_docx(path: Path) -> ParsedDoc:
+def parse_docx(path: Path, *, reader_version=CURRENT_SOURCE_READER) -> ParsedDoc:
     import docx
     from docx.oxml.ns import qn
 
     d = docx.Document(str(path))
     out = ParsedDoc(path.name)
-    def pictures(el, where=None):
+    strict=reader_version==CURRENT_SOURCE_READER
+    if reader_version not in (CURRENT_SOURCE_READER,LEGACY_SOURCE_READER):raise ValueError('不支持的原件读取版本')
+    original_locations={};seen_paragraphs=set();seen_tables=set();seen_images=set();issue_keys=set()
+    def physical_location(el):
+        return original_locations.get(el) or el.getroottree().getpath(el)
+    def issue(el,reason,where=None):
+        where=where or physical_location(el);key=(where,reason)
+        if key not in issue_keys:
+            from lxml import etree
+            out.issues.append({'where':where,'reason':reason,'digest':hashlib.sha256(etree.tostring(el)).hexdigest()});issue_keys.add(key)
+    def flatten_visible_controls(root):
+        # Content controls/custom XML are layout containers, not financial
+        # exclusions. Flatten their *actual visible payload* in memory; no
+        # source file is rewritten. Inner-first also covers row/cell controls.
+        wrappers=[x for x in root.iter() if x.tag in (qn('w:sdt'),qn('w:customXml'))]
+        for wrapper in reversed(wrappers):
+            parent=wrapper.getparent();payload=wrapper.find(qn('w:sdtContent')) if wrapper.tag==qn('w:sdt') else wrapper
+            if parent is None or payload is None:
+                issue(wrapper,'Word内容控件缺少可核对的可见内容');continue
+            children=[x for x in payload.iterchildren() if x.tag!=qn('w:customXmlPr')]
+            at=parent.index(wrapper)
+            for child in children:
+                original_locations.setdefault(child,physical_location(child));parent.insert(at,child);at+=1
+            parent.remove(wrapper)
+    def pictures(el, parent, where=None):
         for i, blip in enumerate(el.iter(qn("a:blip")), 1):
-            part = d.part.related_parts.get(blip.get(qn("r:embed")))
+            owner=getattr(parent,'part',d.part)
+            part = owner.related_parts.get(blip.get(qn("r:embed")))
             if part is not None:
+                seen_images.add(blip)
                 out.blocks.append(Block(path.name, None, "image", image=part.blob,
                                         mime=part.content_type, where=f"{where}/图片{i}" if where else None))
+            elif strict:issue(blip,'Word图像引用未提供可读取的实际图像',where)
+
+    def checked_paragraph(el,parent):
+        p=docx.text.paragraph.Paragraph(el,parent);seen_paragraphs.add(el)
+        if strict:
+            # Compare all real visible text nodes belonging to this physical
+            # paragraph. Unknown inline containers must not disappear merely
+            # because python-docx's Paragraph.text did not enumerate them.
+            actual=''.join(t.text or '' for t in el.iter(qn('w:t')) if next((a for a in t.iterancestors() if a.tag==qn('w:p')),None) is el)
+            if re.sub(r'\s+','',actual)!=re.sub(r'\s+','',p.text):issue(el,'Word段落含当前读取器未完整读取的可见文字结构')
+        return p
 
     def paragraph(el, parent, where=None, *, emit_text=True):
-        p = docx.text.paragraph.Paragraph(el, parent)
+        p = checked_paragraph(el,parent)
         txt = p.text.strip()
         if emit_text and txt:
             style = (p.style.name or "") if p.style is not None else ""
             prefix = "#" * int(style[-1]) + " " if style.startswith("Heading") and style[-1:].isdigit() else ""
             out.blocks.append(Block(path.name, None, "text", prefix + txt, where=where))
-        pictures(el, where)
+        pictures(el, parent, where)
 
     def walk_cell(tc, parent, where, *, emit_text):
         cell = docx.table._Cell(tc, parent)
@@ -82,7 +131,7 @@ def parse_docx(path: Path) -> ParsedDoc:
                 table(child, cell, f"{where}/表{i}", explicit_location=True)
 
     def table(el, parent, where, *, explicit_location=False):
-        t = docx.table.Table(el, parent)
+        t = docx.table.Table(el, parent);seen_tables.add(el)
         nested = bool(el.xpath(".//w:tbl"))
         rows = list(el.findall(qn("w:tr")))
         physical = [list(row.findall(qn("w:tc"))) for row in rows]
@@ -94,6 +143,11 @@ def parse_docx(path: Path) -> ParsedDoc:
             cells = [[c.text for c in r.cells] for r in t.rows]
             out.blocks.append(Block(path.name, None, "table", md_table(cells), cells=cells,
                                     where=where if explicit_location or nested else None))
+            if strict:
+                for row in physical:
+                    for tc in row:
+                        cell=docx.table._Cell(tc,t)
+                        for p in tc.findall(qn('w:p')):checked_paragraph(p,cell)
         # Traverse actual XML cells once, never the repeated logical cells of
         # row.cells: a merged cell may otherwise duplicate an entire subtable.
         # Plain cell text already appears in a real data matrix; only layout
@@ -103,11 +157,37 @@ def parse_docx(path: Path) -> ParsedDoc:
                 for c, tc in enumerate(row, 1):
                     walk_cell(tc, t, f"{where}/行{r}/单元格{c}", emit_text=wrapper)
 
-    for i, el in enumerate(d.element.body.iterchildren(), 1):
-        if el.tag == qn("w:p"):
-            paragraph(el, d)
-        elif el.tag == qn("w:tbl"):
-            table(el, d, f"正文/表{i}")
+    def story(root,parent,prefix,*,main=False):
+        if strict:
+            for node in root.iter():
+                if node.tag in (qn('w:ins'),qn('w:del'),qn('w:moveTo'),qn('w:moveFrom')):
+                    issue(node,'Word存在尚未明确接受/拒绝的修订；不能自行决定有效制度版本')
+                elif node.tag in (qn('w:altChunk'),qn('w:object'),qn('w:footnoteReference'),qn('w:endnoteReference')):
+                    issue(node,'Word含需展开的嵌入材料、对象或脚注；请提供可核对的完整原件')
+            flatten_visible_controls(root)
+        for i,el in enumerate(root.iterchildren(),1):
+            if el.tag==qn('w:p'):
+                paragraph(el,parent,original_locations.get(el) or (None if main else f'{prefix}/段落{i}'))
+            elif el.tag==qn('w:tbl'):
+                loc=original_locations.get(el) or f'{prefix}/表{i}'
+                table(el,parent,loc,explicit_location=bool(original_locations.get(el) or not main))
+        if strict:
+            for node in root.iter(qn('w:p')):
+                if node not in seen_paragraphs and (any(t.text for t in node.iter(qn('w:t'))) or any(node.iter(qn('a:blip')))):
+                    issue(node,'Word原件中存在未进入实际段落/表格目录的可见内容')
+            for node in root.iter(qn('w:tbl')):
+                if node not in seen_tables:issue(node,'Word原件中存在尚未读取的实际表格')
+            for node in root.iter(qn('a:blip')):
+                if node not in seen_images:issue(node,'Word原件中存在尚未读取的图像')
+    story(d.element.body,d,'正文',main=True)
+    if strict:
+        from types import SimpleNamespace
+        # Headers/footers are actual document stories, not automatically
+        # decoration. Process each physical part exactly once.
+        for part in d.part.package.parts:
+            name=str(part.partname)
+            if re.fullmatch(r'/word/(?:header|footer)\d+\.xml',name) and hasattr(part,'element'):
+                story(part.element,SimpleNamespace(part=part),name)
     return out
 
 
@@ -168,11 +248,13 @@ SCAN_CHARS = 30          # PDF 一页读出的文字少于这么多，当作扫�
 FIGURE_SHARE = 0.15      # 页面里图片占页面面积超过这个比例（截图、图表），整页另附一张图片
 
 
-def parse_pdf(path: Path, dpi: int = 150) -> ParsedDoc:
+def parse_pdf(path: Path, dpi: int = 150, *, reader_version=CURRENT_SOURCE_READER) -> ParsedDoc:
     """文字型 PDF 由程序直接读出文字和表格；扫描件、含截图或图表的页面整页转成图片，交给多模态模型转写。"""
     import pdfplumber
 
     out = ParsedDoc(path.name)
+    strict=reader_version==CURRENT_SOURCE_READER
+    if reader_version not in (CURRENT_SOURCE_READER,LEGACY_SOURCE_READER):raise ValueError('不支持的原件读取版本')
     render = []
     with pdfplumber.open(str(path)) as pdf:
         for i, page in enumerate(pdf.pages, start=1):
@@ -186,27 +268,44 @@ def parse_pdf(path: Path, dpi: int = 150) -> ParsedDoc:
             text = (page.filter(outside).extract_text() or "").strip() if boxes else (page.extract_text() or "").strip()
             if text:
                 out.blocks.append(Block(path.name, i, "text", text))
-            for t in tables:
+            for j,t in enumerate(tables,1):
                 cells = t.extract()
                 md = md_table(cells)
                 if md:
-                    out.blocks.append(Block(path.name, i, "table", md, cells=cells))
+                    out.blocks.append(Block(path.name, i, "table", md, cells=cells,where=f'第{i}页/表{j}' if strict else None))
+                elif strict:out.issues.append({'where':f'第{i}页/表{j}','reason':'PDF检测到实际表格但未取得可核对的表格内容','digest':hashlib.sha256(repr(t.bbox).encode()).hexdigest()})
             area = float(page.width * page.height) or 1.0
             pics = sum(abs((im["x1"] - im["x0"]) * (im["bottom"] - im["top"])) for im in page.images)
-            if len(text) + sum(len(b.text) for b in out.blocks if b.page == i and b.kind == "table") < SCAN_CHARS \
-                    or pics / area > FIGURE_SHARE:
-                render.append(i)
+            scant=len(text)+sum(len(b.text) for b in out.blocks if b.page==i and b.kind=='table')<SCAN_CHARS
+            if strict:
+                # An actual image is evidence regardless of area or repeated
+                # appearance. Render each physical occurrence (or an entire
+                # scan page) instead of discarding a small rule screenshot.
+                if scant or page.images and (page.rotation or tuple(page.cropbox)!=tuple(page.mediabox)):
+                    # Rendering the actual full page is safer than dropping
+                    # pixels with an uncertain crop/rotation transform.
+                    render.append((i,None,page.width,page.height))
+                elif page.images:
+                    ox,oy=page.bbox[:2]
+                    render.append((i,[(float(v['x0'])-ox,float(v['top'])-oy,float(v['x1'])-ox,float(v['bottom'])-oy) for v in page.images],page.width,page.height))
+            elif scant or pics/area>FIGURE_SHARE:render.append((i,None,page.width,page.height))
     if render:
         import io
 
         import pypdfium2 as pdfium
         doc = pdfium.PdfDocument(str(path))
         try:
-            for i in render:
+            for i,boxes,width,height in render:
                 img = doc[i - 1].render(scale=dpi / 72).to_pil()
-                buf = io.BytesIO()
-                img.save(buf, format="PNG")
-                out.blocks.append(Block(path.name, i, "image", image=buf.getvalue(), mime="image/png"))
+                def emit(picture,where):
+                    buf=io.BytesIO();picture.save(buf,format='PNG');out.blocks.append(Block(path.name,i,'image',image=buf.getvalue(),mime='image/png',where=where))
+                if boxes is None:emit(img,f'第{i}页/整页图像' if strict else None)
+                else:
+                    for n,(x0,y0,x1,y1) in enumerate(boxes,1):
+                        where=f'第{i}页/图像{n}（{x0:g},{y0:g},{x1:g},{y1:g}）'
+                        bounds=(max(0,math.floor(x0/width*img.width)),max(0,math.floor(y0/height*img.height)),min(img.width,math.ceil(x1/width*img.width)),min(img.height,math.ceil(y1/height*img.height)))
+                        if bounds[2]<=bounds[0] or bounds[3]<=bounds[1]:out.issues.append({'where':where,'reason':'PDF实体图片位置无法形成可核验的可见图像','digest':hashlib.sha256(repr(bounds).encode()).hexdigest()})
+                        else:emit(img.crop(bounds),where)
         finally:
             doc.close()
     out.blocks.sort(key=lambda b: (b.page or 0, b.kind == "image"))
@@ -243,9 +342,9 @@ PARSERS = {".docx": parse_docx, ".pptx": parse_pptx, ".pdf": parse_pdf, ".xlsx":
            ".txt": parse_text, ".md": parse_text, ".json": parse_text, ".csv": parse_text, ".tsv": parse_text}
 
 
-def parse_any(path: str | Path) -> ParsedDoc:
+def parse_any(path: str | Path, *, reader_version=CURRENT_SOURCE_READER) -> ParsedDoc:
     path = Path(path)
     fn = PARSERS.get(path.suffix.lower())
     if fn is None:
         raise ValueError(f"暂不支持的文件类型：{path.suffix}（支持 {', '.join(PARSERS)}；.doc/.ppt 请先另存为新格式）")
-    return fn(path)
+    return fn(path,reader_version=reader_version) if fn in (parse_docx,parse_pdf) else fn(path)

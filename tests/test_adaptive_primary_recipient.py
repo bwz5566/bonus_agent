@@ -77,7 +77,7 @@ def test_person_report_columns_alias_actual_primary_recipient_metrics():
     verify_explicit_output_fields(checked,basis,program.settlement(roster,basis),{'R4:1':{'phase':'export','quote':'输出人员字段：员工编号、实际应发'}})
 
 
-@pytest.mark.parametrize('scoped',[False,True])
+@pytest.mark.parametrize('scoped',[False,True,'repair_context'])
 def test_formal_direct_primary_no_second_person_program(tmp_path,scoped):
     import json
     from types import SimpleNamespace
@@ -87,12 +87,14 @@ def test_formal_direct_primary_no_second_person_program(tmp_path,scoped):
     from bonus_agent.llm import FakeLLM
     _,plan,role=fixture();units=source_units();policy=tmp_path/'policy.md';data=tmp_path/'recipients.csv'
     texts=[u['text'] for u in units.values()]+['实际计奖基数取员工数据中的真实计奖基数。']
+    other_formula='竞赛奖金额=计奖基数×20%'
     if scoped:
         from docx import Document
         doc=Document();outer=doc.add_table(rows=1,cols=1).cell(0,0)
         outer.paragraphs[0].text=texts[0]
         for txt in texts[1:]:outer.add_paragraph(txt)
         outer.add_paragraph('另设独立竞赛奖，与专项核定奖无关。')
+        if scoped=='repair_context':outer.add_paragraph(other_formula)
         table=outer.add_table(rows=2,cols=2)
         table.cell(0,0).text,table.cell(0,1).text='竞赛奖等级','独立固定奖励（元）'
         table.cell(1,0).text,table.cell(1,1).text='第一名','9999'
@@ -107,6 +109,8 @@ def test_formal_direct_primary_no_second_person_program(tmp_path,scoped):
                 txt=u['text'];settings={texts[0]:('scope','scope_mapping','policy','source','population'),texts[1]:('no_pool','hold_policy','policy','primary','funding'),
                     texts[2]:('handoff','roster','policy','person','assignment'),texts[3]:('output','export','output','report','report'),
                     texts[4]:('amount','roster','formula','person','calculation'),texts[5]:('base','project_policy','policy','primary','calculation')}
+                if scoped=='repair_context':
+                    settings[other_formula]=('other_award_formula','project_policy','formula','primary','calculation')
                 if txt not in settings:choices[uid]={'disposition':'context','reason':'physical headers','clauses':[]};continue
                 name,phase,kind,level,operation=settings[txt];self.ids[name]=uid+':1'
                 choices[uid]={'disposition':'output' if kind=='output' else 'operative','reason':'actual original',
@@ -120,7 +124,10 @@ def test_formal_direct_primary_no_second_person_program(tmp_path,scoped):
                 for gid,g in d['groups'].items():
                     quote=next(iter(g['members'].values()))
                     other=bool(g.get('table')) or quote not in texts
-                    choices[gid]={'relation':'other' if other else 'target','award':'独立竞赛奖' if other else d['target_award'],
+                    relation='other' if other else 'target'
+                    if scoped=='repair_context' and quote==other_formula and gid not in d.get('actual_context_conflicts',{}):
+                        relation='context'
+                    choices[gid]={'relation':relation,'award':'独立竞赛奖' if other else d['target_award'],
                         'quote':quote,'reason':'独立竞赛评奖规则不参与人员专项核定奖' if other else '本次专项核定奖原件中的实际计算或归属规则'}
                 return {'groups':choices}
             if node.startswith('adaptive/rules/'):return self.clauses(d)
@@ -155,6 +162,10 @@ def test_formal_direct_primary_no_second_person_program(tmp_path,scoped):
         assert s['scheme']=='其他奖·专项核定奖' and s['award_target']=='专项核定奖'
         scope=s['adaptive_basis_contract']['award_scope_contract'];assert any(v['relation']=='other' for v in scope['groups'].values())
         assert '9999' not in json.dumps(s['adaptive_basis_contract']['clause_proposals'],ensure_ascii=False)
+        if scoped=='repair_context':
+            assert any(e['node']=='adaptive/award_scope/context_conflict' for e in s['events'])
+            assert any(v['relation']=='other' and v['quote']==other_formula for v in scope['groups'].values())
+            assert other_formula not in json.dumps(s['adaptive_basis_contract']['clause_proposals'],ensure_ascii=False)
     cs.confirm_totals(out,s.get('scheme',SCHEME),rv.receipt_token(s),'虚构测试财务')
     final=run();assert final.status=='OK',final.error
     details=json.loads((out/'commission_details.json').read_text('utf8'));assert {r['id']:D(r['amount']) for r in details['settlement']['people']}=={'E1':D('1.24'),'E2':D(0)}

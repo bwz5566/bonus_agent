@@ -58,16 +58,22 @@ def _adaptive_profile_sources(root):
     return sorted(sources)
 
 
-def execution_profile(mode=MODE):
-    """Local SHA256 of executable versions only; not a model material list."""
+def _execution_profile_inputs(mode):
     profile_inputs=[Path(__file__),ADAPTIVE_CONFIG if mode==ADAPTIVE_MODE else CONFIG,Path(__file__).with_name('commission_sources.py'),Path(__file__).with_name('commission_calculation.py'),
            Path(__file__).with_name('commission_export.py'),Path(__file__).with_name('commission_report_sources.py'),Path(__file__).with_name('commission_revision.py'),Path(__file__).with_name('commission_history.py'),
            Path(__file__).with_name('source_workbook.py'),Path(__file__).with_name('source_formula.py'),Path(__file__).with_name('source_months.py'),Path(__file__).with_name('material_roles.py'),
+           Path(__file__).with_name('source_integrity.py'),Path(__file__).parent/'infra'/'atomic.py',
            Path(__file__).parent/'parsing'/'docs.py',Path(__file__).parent.parent/'bonus_core'/'engine'/'commission.py',Path(__file__).parent.parent/'bonus_core'/'engine'/'intervals.py',
            Path(__file__).parent.parent/'bonus_core'/'data'/'numeric.py',Path(__file__).parent.parent/'bonus_core'/'data'/'table.py',
            Path(__file__).parent.parent/'bonus_core'/'dsl'/'models.py']
     if mode==ADAPTIVE_MODE:
         profile_inputs=_adaptive_profile_sources(Path(__file__).parent.parent)
+    return profile_inputs
+
+
+def execution_profile(mode=MODE):
+    """Local SHA256 of executable versions only; not a model material list."""
+    profile_inputs=_execution_profile_inputs(mode)
     import sys,importlib.metadata
     versions={}
     for package in ('openpyxl','xlsxwriter','pydantic','openai','pandas'):
@@ -85,6 +91,27 @@ def model_route_profile(llm,seen=()):
             'max_input_tokens','min_request_seconds','fixed_temperature','json_with_thinking','vision','vision_declared','basis_review_reasoning_effort')
     return {'name':llm.name,'model':llm.model,'settings':fingerprint({k:getattr(llm,k,None) for k in fields}),
             'routes':{role:model_route_profile(getattr(llm,role,None),(*seen,id(llm))) for role in ('checker_llm','think_llm','vision_llm','repair_llm')}}
+
+
+def execution_stamp(mode):
+    # Early detection during model calls, only an optimization. Every money
+    # admission/approval/publication gate recomputes the full byte fingerprint.
+    return tuple((str(p),s.st_size,s.st_mtime_ns,s.st_ctime_ns)
+                 for p in _execution_profile_inputs(mode) for s in (p.stat(),))
+
+
+def require_execution_version(mode,llm,profile,route,stage,*,stamp=None):
+    try:
+        actual=profile if stamp is not None and execution_stamp(mode)==stamp else execution_profile(mode)
+    except OSError as exc:
+        actual='unreadable_execution_sources:'+type(exc).__name__
+    actual_route=fingerprint(model_route_profile(llm))
+    if actual!=profile or actual_route!=route:
+        raise ProgramError('本案开始后执行代码或模型行为配置发生变化；已保存实际通过的核验记录，但不能用旧版本回执签发当前金额。'
+            '请在新版本从当前案卷重验受影响的合同，保留历史审批。',
+            owner='scope_mapping',kind='contract',location=stage,
+            details={'failure_code':'execution_version_changed','stage':stage,'expected_profile':profile,'actual_profile':actual,
+                     'expected_route':route,'actual_route':actual_route,'blocked_without_request':True,'local_attempts_exhausted':True})
 
 
 def workflow_manifest(mode=MODE):
@@ -758,6 +785,7 @@ def replay_retained_basis(catalog,state,candidate,period,reviewer,event):
     from bonus_agent.adaptive_compiler import replay_basis,canonicalize_reviewed_rule_proposals,_restore_obligations,prepared_rule_units
     if not candidate or candidate.get('epoch')!=source_binding_epoch(state) or candidate.get('reviewer')!=reviewer:return None
     saved=candidate['contract']
+    if saved.get('source_reader_version')!=catalog.reader_version:return None
     if candidate['digest']!=fingerprint(saved):return None
     units,_=prepared_rule_units(catalog,saved['inventory'],period);raw=copy.deepcopy(candidate['raw_proposals'])
     for uid in raw:
@@ -898,13 +926,19 @@ def basis_contract_digest(state):
             'basis_clauses':{uid:[c for c in v.get('clauses',[]) if c.get('phase') in NODE_ORDER[:5]]
                 for uid,v in saved.get('clause_proposals',{}).items() if any(c.get('phase') in NODE_ORDER[:5] for c in v.get('clauses',[]))}}
         if saved.get('partition_parent_period'):contract['adaptive_basis_contract']['partition_parent_period']=saved['partition_parent_period']
+        if 'source_reader_version' in saved:
+            contract['adaptive_basis_contract']['source_reader_version']=saved['source_reader_version']
+            contract['adaptive_basis_contract']['material_source_proof']=saved['material_source_proof']
         if scope:=saved.get('award_scope_contract'):
             # Bind approval to actual applicability, not nondeterministic
             # wording of a deep reviewer or just the sum of the awards.
             contract['adaptive_basis_contract']['award_scope']={
                 'target':scope['target'],'source_digest':scope['source_digest'],
                 'relations':{gid:v['relation'] for gid,v in scope['groups'].items()}}
-    else:contract['specs']={k:state.get('specs',{}).get(k) for k in NODE_ORDER[:5]}
+    else:
+        contract['specs']={k:state.get('specs',{}).get(k) for k in NODE_ORDER[:5]}
+        if 'source_reader_version' in state:
+            contract.update(source_reader_version=state['source_reader_version'],material_source_proof=state['material_source_proof'])
     if rules:=rv.basis_rules(state.get('active_rules',[])):contract['rule_versions']=rules
     return fingerprint(contract)
 
@@ -986,7 +1020,7 @@ def run_chain(llm,paths,out,*,scenario,period=None,answers=None,resume=True,max_
     # Fresh commission cases use the adaptive compiler. Existing v1 cases stay
     # on their original executable contract until the user starts a new case.
     mode=previous.get('mode',MODE) if previous and resume else ADAPTIVE_MODE
-    adaptive=mode==ADAPTIVE_MODE;ph=execution_profile(mode)
+    adaptive=mode==ADAPTIVE_MODE;ph=execution_profile(mode);run_stamp=execution_stamp(mode)
     from bonus_agent import adaptive_recovery as repairs
     selected_period=Period.parse(period or last.get('period'))
     if selected_period is None:raise ChainError('必须明确本次核算期间',finance=True)
@@ -1107,6 +1141,7 @@ def run_chain(llm,paths,out,*,scenario,period=None,answers=None,resume=True,max_
                 if proof:accepted[name]={'spec':copy.deepcopy(spec),'receipt':copy.deepcopy(proof)}
             state['prior_accepted_specs']=accepted
             if adaptive:
+                state['image_observations']=copy.deepcopy(stored.get('image_observations',{}))
                 state['unchanged_rule_candidates']=unchanged_rule_candidates(stored,hashes,getattr(getattr(llm,'checker_llm',None),'name',''))
                 # An executable-only upgrade inside the SAME financial
                 # revision must not re-invalidate previously accepted bindings.
@@ -1235,9 +1270,20 @@ def run_chain(llm,paths,out,*,scenario,period=None,answers=None,resume=True,max_
         if on_step:on_step(len(steps),s)
         checkpoint()
 
+    def version_gate(stage,*,full=True):
+        require_execution_version(mode,llm,ph,route_profile,stage,stamp=None if full else run_stamp)
+
+    def publication_gate(stage):
+        version_gate(stage)
+        if cs.fingerprint(files)!=hashes or rv.effective_rules(ledger,rule_store,label)!=current_rules:
+            raise ProgramError('生成报表期间原件或正式规则发生变化；候选文件不发布，请核对本批材料版本后重新计算。',
+                owner='scope_mapping',kind='material',location=stage,
+                details={'failure_code':'publication_source_changed','blocked_without_request':True})
+
     def guard(*,model_request=False,task=None):
         # A request/cancellation allowance is not a bad business candidate.
         # Keep this exception out of all local formula/binding repair loops.
+        if model_request:version_gate(task or '模型请求',full=False)
         try:
             if should_stop and should_stop():raise RunBudgetError('已手动停止，保存已验收节点')
             if problem:=budget.check(llm):raise RunBudgetError(problem)
@@ -1402,6 +1448,7 @@ def run_chain(llm,paths,out,*,scenario,period=None,answers=None,resume=True,max_
                 except (RunBudgetError,LLMError) as exc:
                     exc.request_task=node
                     raise
+                version_gate(node+' / 模型响应',full=False)
                 if semantic_check and getattr(target,'base_url',None) and (model.last_call.get('thinking') is not True or ('reasoning_effort' in thought_body and model.last_call.get('reasoning_effort')!='high')):
                     raise ProgramError('独立审核请求未实际启用思考；不能将当前回复当作通过回执',owner=owner,kind='contract',
                         details={'failure_code':'review_thinking_required','task':node,'actual_model':target.name,'actual_request':dict(model.last_call),'blocked_without_request':True})
@@ -2542,6 +2589,31 @@ def run_chain(llm,paths,out,*,scenario,period=None,answers=None,resume=True,max_
         """A runtime data/metric diagnostic is feedback, not a blind restart."""
         if exc.details.get('blocked_without_request'):
             ask_actual_material_dependency(exc);raise exc
+        if exc.details.get('failure_code')=='award_scope_context_conflict':
+            d=exc.details;conflicts=d['scope_conflicts']
+            # Same physical source + same actual duty is one counterexample,
+            # even if the review wording/packet or clause identity changes.
+            key=fingerprint([d['target'],[(x['file'],x['where'],sorted({r['quote'] for r in x['actual_obligations']})) for x in conflicts],
+                [(q.id,q.answer) for q in ws.questions if q.answer and not q.withdrawn and question_owner(q)=='scope_mapping']])
+            attempts=state.setdefault('award_scope_recheck_attempts',{})
+            if key not in attempts:
+                attempts[key]=True
+                state.setdefault('award_scope_rechecks',{}).update({x['group']:x for x in conflicts})
+                tasks=d['repair_tasks']
+                repairs.invalidate_for_repair(state,graph,'scope_mapping',tasks,exc.diagnostic())
+                event('adaptive/award_scope/context_conflict',False,{'actual_conflicts':conflicts,'repair_tasks':tasks,
+                    'action':'仅重新核对实际冲突的奖项范围和受影响合同，不跳过原文、不自动改变财务口径'})
+                return 'basis'
+            first=conflicts[0];rule=first['actual_obligations'][0]
+            location=f'{first["file"]}/{first["where"]}'
+            prompt=f'《{location}》写着「{rule["quote"]}」。本案仅核算“{d["target"]}”。范围审核将这段列为背景，而规则审核认为它会影响实际计算。请确认，这条规定是否适用于本奖项？'
+            if any(q.text==prompt and q.answer and not q.withdrawn for q in ws.questions):
+                exc.details['blocked_without_request']=True;raise exc
+            question('scope_mapping',{'text':prompt,'identified':'已经找到真实原文；两次范围与条款审核结论仍冲突。',
+                'missing':'需要确定这条规定实际属于哪个奖项或仅是非执行背景。','impact':'若它规定费率、资格或计算条件，误计入或漏掉都会改变奖金。',
+                'example':'例如甲奖基数100元，乙奖另乘20%；只有这20%确实也适用甲奖时，才能用于甲奖。','decision_type':'policy',
+                'options':['本奖项适用这条规定（含共同规则）','只适用于其他奖项，不参与本奖项核算','仅为背景/说明或示例，不产生本次核算义务'],
+                'source':[{'id':rule['unit'],'quote':rule['quote']}]})
         if adaptive and exc.details.get('actual_material_conflict') and exc.details.get('failure_code')=='role_unit_conflict':
             d=exc.details;table=catalog.tables.get(d.get('table'));cell=d['cell'];claims=[]
             if table:
@@ -2742,11 +2814,14 @@ def run_chain(llm,paths,out,*,scenario,period=None,answers=None,resume=True,max_
     try:
         if checker is None:raise ChainError('固定提成链路需要单独配置独立复核模型（建议 deepseek-v4-pro）')
         catalog=Catalog(files)
+        from bonus_agent.source_integrity import require_readable_structures,material_source_proof
+        require_readable_structures(catalog)
         if adaptive:
             from bonus_agent.adaptive_rules import attach_authorized_rules,attach_image_authority
             from bonus_agent.adaptive_questions import attach_question_authority
             attach_authorized_rules(catalog,current_rules)
-            attach_image_authority(catalog,ws.questions)
+            state['questions']=[q.model_dump(mode='json') for q in ws.questions]
+            attach_image_authority(catalog,ws.questions,state.get('question_scope'))
             attach_question_authority(catalog,ws.questions,state.get('question_scope'))
             from bonus_agent.adaptive_images import attach_reviewed_images
             attach_reviewed_images(catalog,state)
@@ -2785,27 +2860,38 @@ def run_chain(llm,paths,out,*,scenario,period=None,answers=None,resume=True,max_
                             owner=question_owner(q),kind='material',location=loc,details={'failure_code':'source_file_read','file':loc,'blocked_without_request':True,'answered_question':q.id})
         if adaptive and catalog.unreadable_blocks:
             from bonus_agent.adaptive_images import observe_image,confirmation_question,location,attach_reviewed_images,CONFIRM
-            for image in list(catalog.unreadable_blocks):
+            groups={}
+            for image in catalog.unreadable_blocks:
                 if any(location(image) in v['sources'] for v in catalog.authorized_image_exclusions.values()):continue
+                groups.setdefault(image.get('digest') or location(image),[]).append(image)
+            for occurrences in groups.values():
+                image=occurrences[0];locations=[location(i) for i in occurrences]
                 reading=observe_image(catalog,image,state,llm,checker,budget,event,before_request=lambda:guard(model_request=True))
                 if reading is None:
                     loc=location(image)
-                    old=next((q for q in ws.questions if q.answer and not q.withdrawn and any(e.get('ok') and e.get('file')==loc for e in q.evidence)),None)
+                    old=next((q for q in ws.questions if q.answer and not q.withdrawn and any(e.get('ok') and e.get('file') in locations for e in q.evidence)),None)
                     if old:
                         raise ProgramError(f'《{loc}》可能含核算规则，当前仍没有可核对的原生文字/表格或完整图像转写。之前已回答该原件用途；请补正实际材料，而不是重复作答。',owner='scope_mapping',kind='material',location=loc,
                             details={'failure_code':'source_image_transcription','actual_image_digest':image.get('digest'),'answered_question':old.id})
-                    question('scope_mapping',{'text':f'《{image["file"]}》{image["where"]} 有一处无法直接读取规则文字的原始图像。请看该原图：是否只用于装饰或示意、不含提成费率、条件、计算公式等核算规则？',
+                    places='；'.join(locations[:8])+(f'，等共{len(locations)}处实际图像（下方依据列出全部位置）' if len(locations)>8 else '')
+                    question('scope_mapping',{'text':f'《{places}》有{len(locations)}处内容字节相同、无法直接读取规则文字的原始图像。请看这些原图：是否只用于装饰或示意、不含奖金费率、条件、计算公式等核算规则？',
                         'identified':'已定位到实体图像；当前配置没有可核验的完整图像文字/表格，不能确认用途。',
                         'missing':'需要确认该处是否有核算规则，若有则补充可读取原件。','impact':'若图中有实际费率而忽略它，会改变实际金额。',
-                        'decision_type':'material','options':['确认列出的图像仅为装饰或说明，不含核算规则','包含或可能包含规则，需要补充可读取原件']},observed_sources=[loc])
-                if attach_reviewed_images(catalog,state):
+                        'decision_type':'material','options':['确认列出的图像仅为装饰或说明，不含核算规则','包含或可能包含规则，需要补充可读取原件']},observed_sources=locations)
+                for occurrence in occurrences[1:]:
+                    observe_image(catalog,occurrence,state,llm,checker,budget,event,before_request=lambda:guard(model_request=True))
+                version_gate('图像实际证据')
+                attached=attach_reviewed_images(catalog,state)
+                if attached and not set(locations).intersection(location(i) for i in catalog.unreadable_blocks):
                     state['source_manifest']=rv.source_manifest(catalog)
                     event('adaptive/image_evidence_accepted',True,{'source':location(image),'proof_digest':reading['proof_digest'],'reason':'actual image evidence independently agreed or verified by finance'})
                     continue
                 old=next((q for q in ws.questions if q.answer and not q.withdrawn and reading['proof_digest'][:16] in q.text),None)
                 if old:
                     raise ProgramError(f'{location(image)} 已确认需要更清楚的原件；未收到替换材料，不能把不完整转写当规则。',owner='scope_mapping',kind='material',location=location(image))
-                question('scope_mapping',confirmation_question(image,reading),observed_sources=[location(image)])
+                question('scope_mapping',confirmation_question(image,reading,occurrences=occurrences),observed_sources=locations)
+        state['source_reader_version']=catalog.reader_version
+        state['material_source_proof']=material_source_proof(catalog)
         compiler=AdaptiveCompiler(catalog,label,node,event,state,memory=memory) if adaptive else None
         retained=retained_at_start
         run_stage='basis'
@@ -2845,6 +2931,7 @@ def run_chain(llm,paths,out,*,scenario,period=None,answers=None,resume=True,max_
                         node('hold_policy',data,prompt,lambda obj:compile_hold_policy(catalog,obj,set(data['text'])|rv.authorized_source_ids(obj)))
                         active_node='basis'
                         guard();basis=calculate_basis(catalog,specs,label,context={'history_single_month_confirmed':history_confirmation(ws.questions,label,source_key),'source_key':source_key})
+                    version_gate('主对象金额计算')
                     basis_digest=fingerprint(basis)
                     if adaptive:
                         from bonus_agent.adaptive_risk import record_basis_risk
@@ -2853,6 +2940,7 @@ def run_chain(llm,paths,out,*,scenario,period=None,answers=None,resume=True,max_
                     data,prompt=compiler.basis_review(basis) if adaptive else _basis_review_job(catalog,specs,basis)
                     active_node='basis_review'
                     if independent_review('basis_review',data,prompt):continue
+                    version_gate('总额独立复核')
                     if adaptive:
                         state['indicator_risk']['review_status']='PASS'
                         repairs.resolve_runtime(state,NODE_ORDER[:5],epoch=source_binding_epoch(state),profile=ph,round_number=rnd['n'],proof={'checks':fingerprint(basis['checks']),'actual_amounts':fingerprint(basis['objects']),'verified_rule_ids':sorted(basis.get('rule_coverage',{})),'verified_coverage':basis.get('rule_coverage',{}),'independent_review':fingerprint(state['receipts']['basis_review'])})
@@ -2870,6 +2958,7 @@ def run_chain(llm,paths,out,*,scenario,period=None,answers=None,resume=True,max_
                                   'revalidated_at':datetime.now().isoformat(timespec='seconds')}
                         state['approval']=approval
                     if not rv.approval_matches(state):state.pop('approval',None);state['confirmation_version']=2
+                    version_gate('总额审批版本')
                     if out:
                         basis_path=out/'总额预核算.xlsx'
                         if adaptive:
@@ -2879,11 +2968,24 @@ def run_chain(llm,paths,out,*,scenario,period=None,answers=None,resume=True,max_
                             else:
                                 active_node='export'
                                 event('basis_workbook/local_start',True,{'status':'RUNNING','message':'项目资金已通过审核，正在本地生成预核算底稿及完整追溯、逐项回读；此处不调用模型。','provider_calls':0})
-                                began=time.monotonic();proof=write_adaptive_workbook(basis_path,basis,None,state)
+                                import tempfile
+                                from bonus_agent.infra.atomic import publish_staged
+                                began=time.monotonic()
+                                with tempfile.TemporaryDirectory(prefix='.basis_candidate_',dir=out) as directory:
+                                    staged=Path(directory);candidate=staged/basis_path.name
+                                    proof=write_adaptive_workbook(candidate,basis,None,state)
+                                    publish_staged(staged,out,{'basis':candidate},lambda:publication_gate('总额报表发布'))
                                 state['basis_report_receipt']=basis_report_receipt(basis_path,state,proof)
                                 event('basis_workbook/readback',True,{'message':'预核算工作簿实际生成并完整回读通过','local_seconds':round(time.monotonic()-began,2),'proof':proof})
-                        else:write_workbook(basis_path,basis,None,specs,state,catalog=catalog)
+                        else:
+                            import tempfile
+                            from bonus_agent.infra.atomic import publish_staged
+                            with tempfile.TemporaryDirectory(prefix='.basis_candidate_',dir=out) as directory:
+                                staged=Path(directory);candidate=staged/basis_path.name
+                                write_workbook(candidate,basis,None,specs,state,catalog=catalog)
+                                publish_staged(staged,out,{'basis':candidate},lambda:publication_gate('总额报表发布'))
                         outputs['basis']=basis_path
+                    version_gate('进入总额确认')
                     if not rv.approval_matches(state):
                         if revision and out:outputs.update(rv.write_diff(out,rv.diff_report(rv.baseline(out,revision),basis,None,state,revision)))
                         state['status']='AWAITING_TOTAL_CONFIRMATION';ws.done=True;checkpoint();raise _Waiting()
@@ -2906,6 +3008,7 @@ def run_chain(llm,paths,out,*,scenario,period=None,answers=None,resume=True,max_
                         node('roster',data,prompt,lambda obj:compile_roster(catalog,obj,{p['route'] for p in basis['projects'].values()},set(data['text'])|rv.authorized_source_ids(obj)))
                         active_node='settlement'
                         guard();settlement=calculate_settlement(catalog,state['specs']['roster'],basis,label,recipient_overrides=overrides)
+                    version_gate('人员归属计算')
                     event('settlement',True,{'people':settlement['checks']['people'],'role_rows':settlement['checks']['role_rows'],'allocated':settlement['allocated'],'pending':settlement['pending'],'residual':settlement['residual']})
                     data,prompt=compiler.settlement_review(basis,settlement) if adaptive else _settlement_review_job(catalog,state['specs']['roster'],basis,settlement)
                     active_node='settlement_review'
@@ -2916,6 +3019,7 @@ def run_chain(llm,paths,out,*,scenario,period=None,answers=None,resume=True,max_
                             retained=None;basis=None;settlement=None
                             event('adaptive/repair_restart',True,{'noticed_in':'roster','restart_from':'basis','owner':changed_owner,'reason':'独立人员复核已定位实际前置合同反例；重新核算并按版本确认'})
                         continue
+                    version_gate('人员独立复核')
                     if adaptive:
                         verified_coverage={**basis.get('rule_coverage',{}),**settlement.get('rule_coverage',{})}
                         repairs.resolve_runtime(state,('roster',),epoch=source_binding_epoch(state),profile=ph,round_number=rnd['n'],proof={'checks':fingerprint(settlement['checks']),'actual_recipients':fingerprint(settlement['people']),'verified_rule_ids':sorted(verified_coverage),'verified_coverage':verified_coverage,'independent_review':fingerprint(state['receipts']['settlement_review'])})
@@ -2929,7 +3033,6 @@ def run_chain(llm,paths,out,*,scenario,period=None,answers=None,resume=True,max_
                 if rv.effective_rules(ledger,rule_store,label)!=current_rules:raise ChainError('计算途中适用财务规则版本改变；必须按新版本重新核验')
                 if revision:
                     rv.assert_unaffected_recipients(rv.baseline(out,revision),settlement,revision)
-                    if out:outputs.update(rv.write_diff(out,rv.diff_report(rv.baseline(out,revision),basis,settlement,state,revision)))
                 final=result_object(basis,settlement,state);record_details=None;outcome_details=None
                 active_node='export';guard();check_blocked_repairs(('export',))
                 layout=compiler.build_report(basis,settlement,obligations,program=program) if adaptive else None
@@ -2943,13 +3046,33 @@ def run_chain(llm,paths,out,*,scenario,period=None,answers=None,resume=True,max_
                         if not repairs.repair_coverage_satisfied(ticket,{'verified_rule_ids':list(verified_coverage),'verified_coverage':verified_coverage}):
                             raise ProgramError('报表仍未落实此前真实缺失的输出规则',owner='export',kind='coverage',rules=ticket['required_rule_ids'],details={'missing':ticket['required_rule_ids'],'ticket_id':ticket['id'],'blocked_without_request':True})
                 if out:
+                    import tempfile
+                    from bonus_agent.infra.atomic import publish_staged
+                    with tempfile.TemporaryDirectory(prefix='.result_candidate_',dir=out) as directory:
+                        staged=Path(directory)
+                        candidate={'excel':staged/'result.xlsx','engine_results':staged/'engine_results.json',
+                                   'results':staged/'results.json','details':staged/'commission_details.json'}
+                        if adaptive:
+                            event('export/local_start',True,{'status':'RUNNING','message':'人员及资金已通过审核，正在本地生成最终候选底稿及完整追溯、逐项回读；此处不调用模型。','provider_calls':0})
+                            began=time.monotonic();proof=write_adaptive_workbook(candidate['excel'],basis,settlement,state,layout=layout,record_details=record_details,outcome_details=outcome_details)
+                            state['adaptive_report_validation']={'status':'PASS','basis_digest':state['basis_digest'],
+                                'settlement_digest':fingerprint(settlement),'readback':proof}
+                            event('export/readback',True,{'message':'最终候选工作簿实际生成并完整回读通过，尚待发布版本检查','local_seconds':round(time.monotonic()-began,2),'proof':proof})
+                        else:write_workbook(candidate['excel'],basis,settlement,state['specs'],state,catalog=catalog)
+                        save_json(candidate['engine_results'],{scheme_name(state):{'R0':final.to_dict()}})
+                        save_json(candidate['results'],cs.digest({scheme_name(state):{'R0':final}}))
+                        save_json(candidate['details'],{'basis':basis,'settlement':settlement,**({'record_details':record_details} if record_details is not None else {}),**({'outcome_explanations':outcome_details} if outcome_details is not None else {})})
+                        if revision:candidate.update(rv.write_diff(staged,rv.diff_report(rv.baseline(out,revision),basis,settlement,state,revision)))
+                        publication_gate('最终报表候选回读')
+                        if adaptive:
+                            repairs.resolve_runtime(state,('export',),epoch=source_binding_epoch(state),profile=ph,round_number=rnd['n'],proof={'layout':fingerprint(layout),'verified_rule_ids':sorted(verified_coverage),'verified_coverage':verified_coverage,'workbook_readback':'PASS','report_validation':state.get('adaptive_report_validation')})
+                            require_repair_closure(('export',))
+                        outputs.update(publish_staged(staged,out,candidate,lambda:publication_gate('正式金额及人员报表发布')))
+                else:
+                    version_gate('正式结果')
                     if adaptive:
-                        event('export/local_start',True,{'status':'RUNNING','message':'人员及资金已通过审核，正在本地生成最终底稿及完整追溯、逐项回读；此处不调用模型。','provider_calls':0})
-                        began=time.monotonic();proof=write_adaptive_workbook(out/'result.xlsx',basis,settlement,state,layout=layout,record_details=record_details,outcome_details=outcome_details)
-                        state['adaptive_report_validation']={'status':'PASS','basis_digest':state['basis_digest'],
-                            'settlement_digest':fingerprint(settlement),'readback':proof}
-                        event('export/readback',True,{'message':'最终工作簿实际生成并完整回读通过','local_seconds':round(time.monotonic()-began,2),'proof':proof})
-                    else:write_workbook(out/'result.xlsx',basis,settlement,state['specs'],state,catalog=catalog)
+                        repairs.resolve_runtime(state,('export',),epoch=source_binding_epoch(state),profile=ph,round_number=rnd['n'],proof={'layout':fingerprint(layout),'verified_rule_ids':sorted(verified_coverage),'verified_coverage':verified_coverage,'workbook_readback':'PASS','report_validation':state.get('adaptive_report_validation')})
+                        require_repair_closure(('export',))
                 break
             except ProgramError as exc:
                 if not adaptive:raise
@@ -2961,15 +3084,6 @@ def run_chain(llm,paths,out,*,scenario,period=None,answers=None,resume=True,max_
                     retained=None;retained_roster_at_start=None;basis=None;settlement=None
                 elif run_stage=='roster':
                     retained_roster_at_start=None;settlement=None
-        if out:
-            outputs['excel']=out/'result.xlsx';outputs['engine_results']=out/'engine_results.json';outputs['results']=out/'results.json'
-            save_json(outputs['engine_results'],{scheme_name(state):{'R0':final.to_dict()}})
-            save_json(outputs['results'],cs.digest({scheme_name(state):{'R0':final}}))
-            save_json(out/'commission_details.json',{'basis':basis,'settlement':settlement,**({'record_details':record_details} if record_details is not None else {}),**({'outcome_explanations':outcome_details} if outcome_details is not None else {})})
-            outputs['details']=out/'commission_details.json'
-        if adaptive:
-            repairs.resolve_runtime(state,('export',),epoch=source_binding_epoch(state),profile=ph,round_number=rnd['n'],proof={'layout':fingerprint(layout),'verified_rule_ids':sorted(verified_coverage),'verified_coverage':verified_coverage,'workbook_readback':'PASS','report_validation':state.get('adaptive_report_validation')})
-            require_repair_closure(('export',))
         results={scheme_name(state):{'R0':final}};state['status']='OK';ws.done=True
         event('export',True,{'objects':len(basis['projects']),'people':len(settlement['people']),'workbook_readback':'PASS',**({'record_detail_proof':state['adaptive_record_detail_proof']} if record_details is not None else {}),**({'outcome_proof':state['adaptive_outcome_proof']} if outcome_details is not None else {})})
         if adaptive and memory is not None:
@@ -3107,22 +3221,26 @@ def approve_fixed(out,case,scheme,digest,by,*,parent_authority=None):
     paths=[Path(x['path']) for x in last['source_inputs']]
     if any(not p.is_file() for p in paths) or cs.fingerprint(paths)!=state['files']:raise ConfirmError('输入文件变化，需要重新核算')
     try:
-        catalog=Catalog(paths);specs=copy.deepcopy(state['specs'])
+        catalog=Catalog.for_saved_contract(paths,state);specs=copy.deepcopy(state['specs'])
         if state.get('mode')==ADAPTIVE_MODE:
             from bonus_agent.adaptive_rules import attach_authorized_rules,attach_image_authority
             from bonus_agent.adaptive_questions import attach_question_authority
             attach_authorized_rules(catalog,state.get('active_rules',[]))
-            attach_image_authority(catalog,state.get('questions',[]))
+            attach_image_authority(catalog,state.get('questions',[]),state.get('question_scope'))
             attach_question_authority(catalog,state.get('questions',[]),state.get('question_scope'))
             from bonus_agent.adaptive_images import attach_reviewed_images
             attach_reviewed_images(catalog,state)
             _,basis,_,_,_=replay_basis(catalog,state['adaptive_basis_contract'],state['period'])
         else:
+            from bonus_agent.source_integrity import verify_saved_material_proof
+            verify_saved_material_proof(catalog,state)
             for name in NODE_ORDER[:5]:rv.apply_rule_versions(catalog,specs[name],name,state.get('active_rules',[]))
             if fingerprint(specs)!=fingerprint(state['specs']):raise ConfirmError('已核验规则与实际授权版本不一致')
             source_key=fingerprint(state['files'])[:16]
             basis=calculate_basis(catalog,specs,state['period'],context={'history_single_month_confirmed':history_confirmation(state.get('questions',[]),state['period'],source_key),'source_key':source_key})
     except (ValueError,KeyError) as exc:raise ConfirmError(f'确认前项目逐项复算失败：{exc}') from None
+    if state['profile']!=execution_profile(state.get('mode',MODE)) or cs.fingerprint(paths)!=state['files']:
+        raise ConfirmError('确认复算期间程序或实际材料版本改变；保留旧审批记录，本版需要重新核验')
     if fingerprint(basis)!=state['basis_digest']:raise ConfirmError('逐对象复算与待确认金额指纹不一致')
     record={'status':'PASS','scheme':scheme_name(state),'digest':state['basis_digest'],'token':digest,'basis_revision':state.get('basis_revision',''),
             'contract':basis_contract_digest(state),'identity':state['identity'],'by':by,'at':datetime.now().isoformat(timespec='seconds'),'round':last['n']}

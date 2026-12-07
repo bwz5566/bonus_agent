@@ -133,7 +133,7 @@ def reexport_fixed_case(out: Path,by: str):
         frozen=json.loads(details.read_text(encoding='utf8'))
         paths=[Path(x['path']) for x in rnd['source_inputs']]
         if cs.fingerprint(paths)!=state['files']:raise cs.ConfirmError('实际来源已变化，不能按旧核验金额直接导出。')
-        catalog=Catalog(paths);specs=copy.deepcopy(state['specs']);rules=state.get('active_rules',[])
+        catalog=Catalog.for_saved_contract(paths,state);specs=copy.deepcopy(state['specs']);rules=state.get('active_rules',[])
         overrides=cr.recipient_overrides(cr.load(out),state['period'])
         if overrides!=state.get('recipient_overrides',[]):raise cs.ConfirmError('人员修订版本已变化，须重新核算。')
         dynamic=state.get('mode')=='sales_commission_v2'
@@ -144,7 +144,7 @@ def reexport_fixed_case(out: Path,by: str):
             from bonus_agent.adaptive_export import FORMAT,write_adaptive_workbook,default_layout,verify_explicit_output_fields
             from bonus_agent.adaptive_report_contract import derive_report_requirements,enforce_report_requirements,report_context
             attach_authorized_rules(catalog,rules)
-            attach_image_authority(catalog,state.get('questions',[]))
+            attach_image_authority(catalog,state.get('questions',[]),state.get('question_scope'))
             from bonus_agent.adaptive_images import attach_reviewed_images
             attach_reviewed_images(catalog,state)
             attach_question_authority(catalog,state.get('questions',[]),state.get('question_scope'))

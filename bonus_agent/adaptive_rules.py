@@ -48,12 +48,24 @@ def attach_authorized_rules(catalog,versions):
                              'authority':dict(version),'phase':version.get('owner')}
 
 
-def attach_image_authority(catalog,questions):
+def attach_image_authority(catalog,questions,scope=None):
+    from bonus_agent.parsing.docs import CURRENT_SOURCE_READER
+    strict=catalog.reader_version==CURRENT_SOURCE_READER
     for q in questions:
         if hasattr(q,'model_dump'):q=q.model_dump(mode='json')
         if q.get('related')!='scope_mapping' or q.get('withdrawn') or q.get('answer')!='确认列出的图像仅为装饰或说明，不含核算规则':continue
-        sources=[f'{i["file"]}/{i["where"]}' for i in catalog.unreadable_blocks if f'{i["file"]}/{i["where"]}' in q.get('text','') or any(e.get('ok') and e.get('file')==f'{i["file"]}/{i["where"]}' for e in q.get('evidence',[]))]
-        if sources:catalog.authorized_image_exclusions[q['id']]={'sources':sources,'answer':q['answer']}
+        if strict:
+            # A real answer is scoped to the complete current file hashes
+            # (not a filename or a similar-looking old screenshot).
+            if not scope or q.get('scope_fingerprint')!=scope:continue
+            verified={e.get('file') for e in q.get('evidence',[]) if e.get('ok') and e.get('kind')=='program_observation'}
+            sources={f'{i["file"]}/{i["where"]}':i.get('digest') for i in catalog.unreadable_blocks
+                     if f'{i["file"]}/{i["where"]}' in verified}
+            if sources:catalog.authorized_image_exclusions[q['id']]={'sources':list(sources),'answer':q['answer'],
+                'source_digests':sources,'scope_fingerprint':scope}
+        else:
+            sources=[f'{i["file"]}/{i["where"]}' for i in catalog.unreadable_blocks if f'{i["file"]}/{i["where"]}' in q.get('text','') or any(e.get('ok') and e.get('file')==f'{i["file"]}/{i["where"]}' for e in q.get('evidence',[]))]
+            if sources:catalog.authorized_image_exclusions[q['id']]={'sources':sources,'answer':q['answer']}
 
 
 def _remove_quote(raw,quote):
@@ -181,6 +193,8 @@ def source_index(catalog):
 
 
 def validate_source_inventory(catalog,proposal,*,sheet_ids=None,include_images=True):
+    from bonus_agent.source_integrity import require_readable_structures
+    require_readable_structures(catalog)
     contract(proposal,required=('sheets','unreadable'),label='来源覆盖清单',owner='scope_mapping')
     sheets=proposal['sheets']
     expected_sheets=set(catalog.sheets) if sheet_ids is None else set(sheet_ids)

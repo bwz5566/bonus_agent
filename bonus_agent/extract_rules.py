@@ -189,6 +189,7 @@ def extract(llm: LLM, files: list[str | Path], datasets: dict[str, DatasetDef], 
     check：静态校验通过后的额外检查（如用真实数据试算），返回的错误同样交给模型修正。
     """
     docs = docs if docs is not None else [parse_any(f) for f in files]
+    for document in docs:document.require_complete_structures()
     start_usage = Usage(**vars(llm.usage))
     transcripts = [] if direct_images else transcribe(llm, docs)
     user_content: list = [{"type": "text", "text": "以下是奖金规则文档的内容：\n\n" + render_docs(docs)}]

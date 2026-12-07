@@ -117,7 +117,8 @@ def build_inventory(files: list[Path]) -> Inventory:
                 title, _, body = b.text.partition("\n")
                 text[f"{f.name}/{title.removeprefix('工作表：')}"] = body
         else:
-            docs.append(parse_any(f))
+            document=parse_any(f);document.require_complete_structures()
+            docs.append(document)
     return Inventory(files, docs, sheets, text)
 
 

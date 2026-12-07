@@ -40,10 +40,24 @@ def _same_reading(a,b):
 
 def observe_image(catalog,item,state,primary,checker,budget,event,*,before_request=None):
     ident=image_id(item);records=state.setdefault('image_observations',{});old=records.get(ident)
-    valid_old=bool(old and old.get('digest')==item.get('digest') and old.get('proof_digest')==fingerprint(old.get('readings')))
+    source=catalog.image_sources.get((item['file'],item['where']))
+    if not source or not item.get('digest') or hashlib.sha256(source[0]).hexdigest()!=item['digest']:return None
+    def valid(record):
+        return bool(record and record.get('digest')==item['digest'] and record.get('readings') and
+                    record.get('proof_digest')==fingerprint(record.get('readings')))
+    valid_old=valid(old)
     if valid_old and old.get('finished'):return old
-    source=catalog.image_sources.get((item['file'],item['where']));first=_route(primary);second=_route(checker)
-    if not source or not item.get('digest') or hashlib.sha256(source[0]).hexdigest()!=item['digest'] or first is None:return None
+    # Reuse the actual byte-for-byte observation only. Each placement still
+    # has its own source unit, evidence and later scope decision.
+    for origin,record in list(records.items()):
+        if valid(record) and record.get('finished'):
+            from copy import deepcopy
+            reused={**deepcopy(record),'file':item['file'],'where':item['where'],'reused_from':origin}
+            records[ident]=reused
+            event('adaptive/image_observation_reused',True,{'source':location(item),'image_digest':item['digest'],'proof_digest':reused['proof_digest'],'provider_calls':0})
+            return reused
+    first=_route(primary);second=_route(checker)
+    if first is None:return None
     readings=list(old['readings']) if valid_old else []
     routes=[first]+([second] if second and (second.base_url,second.model)!=(first.base_url,first.model) else [])
     def save(finished):
@@ -102,15 +116,19 @@ def attach_reviewed_images(catalog,state):
     return attached
 
 
-def confirmation_question(item,record):
+def confirmation_question(item,record,*,occurrences=None):
     readings=record['readings'];text=readings[0]['text']
+    locations=[location(v) for v in (occurrences or [item])]
+    description='；'.join(locations[:8])
+    if len(locations)>8:description+=f'，等共{len(locations)}处相同字节图像（下方依据列出全部位置）'
+    if len(locations)>1:description+='（图片内容字节完全相同；各处规则适用范围仍独立核对）'
     if readings[0].get('visual_kind')=='empty_decoration':
-        return {'text':f"《{item['file']}》{item['where']} 是否仅为装饰、不含核算规则？视觉观察版本 {record['proof_digest'][:16]}："+'；'.join(r.get('observed') or r['text'] for r in readings),
+        return {'text':f"《{description}》是否仅为装饰、不含核算规则？视觉观察版本 {record['proof_digest'][:16]}："+'；'.join(r.get('observed') or r['text'] for r in readings),
             'identified':'实际图像已经读取，但没有两条一致的非规则证据。','missing':'需要核对原图用途。','impact':'若图中含费率或条件，忽略会改变奖金；目前不将其假定为无关图像。','decision_type':'material',
             'options':['确认列出的图像仅为装饰或说明，不含核算规则','包含或可能包含规则，需要补充可读取原件']}
     differences='；另一份独立读取：'+(readings[1]['text'] or readings[1].get('observed','')) if len(readings)>1 and not _same_reading(*readings) else ''
     uncertain='；看不清：'+'、'.join(readings[0]['uncertain']) if readings[0]['uncertain'] else ''
-    return {'text':f"请核对《{item['file']}》{item['where']}的图像转写版本 {record['proof_digest'][:16]}：\n{text}{differences}{uncertain}\n这版转写的文字、数字、区间及表格是否与原图完全一致？",
+    return {'text':f"请核对《{description}》的图像转写版本 {record['proof_digest'][:16]}：\n{text}{differences}{uncertain}\n这版转写的文字、数字、区间及表格是否与原图完全一致？",
             'identified':'已经取得实际图像和逐字候选，但没有两份一致且完整的独立读取证据。','missing':'需要实际核对候选转写与图像原件，或补充原生文字/表格。',
             'impact':'一个费率、区间或条件读取错误就会改变项目金额；在确认前不把转写用于核算。','decision_type':'material',
             'options':[CONFIRM,'转写不完整或不正确，需要补充原生文字/表格','确认列出的图像仅为装饰或说明，不含核算规则']}

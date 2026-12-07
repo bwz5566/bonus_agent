@@ -21,7 +21,7 @@ from contextlib import contextmanager
 from zipfile import BadZipFile
 from xml.etree.ElementTree import ParseError
 
-from bonus_agent.parsing.docs import decode_source_text
+from bonus_agent.parsing.docs import decode_source_text, CURRENT_SOURCE_READER, LEGACY_SOURCE_READER
 from openpyxl.utils import get_column_letter, column_index_from_string
 from bonus_core.data.table import convert, to_date
 from bonus_core.dsl.models import FieldDef
@@ -273,6 +273,9 @@ class ParameterTable:
     col_offset: int = 0
     physical_sheet: Sheet | None = None
     source_location: str = ''
+    # Raw source identities, not inferred award labels. Scope selection can
+    # retain the actual table without inheriting another award's page prose.
+    title_sources: tuple[tuple[str, str], ...] = ()
 
     def cell(self, row, col):
         if type(row) is not int or type(col) is not int or not (1 <= row <= len(self.rows)) or not (1 <= col <= len(self.rows[row-1])):
@@ -310,10 +313,21 @@ def source_read_guard(path):
 
 
 class Catalog:
-    def __init__(self, paths):
+    @classmethod
+    def for_saved_contract(cls, paths, state):
+        """Only exact historical replay may use the original reader."""
+        contract=state.get('adaptive_basis_contract') or state
+        return cls(paths,reader_version=contract.get('source_reader_version',LEGACY_SOURCE_READER))
+
+    def __init__(self, paths, *, reader_version=CURRENT_SOURCE_READER):
+        if reader_version not in (CURRENT_SOURCE_READER,LEGACY_SOURCE_READER):
+            raise ChainError('不支持的原件读取版本；请重新核验实际材料。',owner='scope_mapping')
+        self.reader_version=reader_version
+        strict=reader_version==CURRENT_SOURCE_READER
         self.sheets, self.tables, self.blocks = {}, {}, {}
         self.unreadable_blocks=[]
         self.decorative_blocks=[]
+        self.unreadable_structures=[]
         self.authorized_image_exclusions={}
         self.formula_evidence=[]
         self.image_sources={}
@@ -324,7 +338,9 @@ class Catalog:
             with source_read_guard(path):
                 suffix = path.suffix.lower()
                 if suffix in ('.xlsx', '.xlsm'):
-                    for name,rows,formats,merges,resolver in read_physical_workbook(path,self.formula_evidence):
+                    annotations=[];issues=[]
+                    for name,rows,formats,merges,resolver in read_physical_workbook(path,self.formula_evidence,
+                            **({'annotations':annotations,'issues':issues} if strict else {})):
                         sid = f'S{len(self.sheets)+1}'
                         self.sheets[sid] = Sheet(sid,path.name,name,rows,formats,merges,resolver)
                         # A literal rule instruction is evidence. An unresolved
@@ -337,6 +353,8 @@ class Catalog:
                                 for i,row in enumerate(rows,1):
                                     if any(unresolved(x) for x in row):continue
                                     self._block(path.name,f'{name}!{i}',' | '.join(string(x) for x in row if x is not None))
+                    for where,raw in annotations:deferred_blocks.append((path.name,where,raw))
+                    self.unreadable_structures.extend({'file':path.name,**issue} for issue in issues)
                 elif suffix in ('.csv','.tsv'):
                     decoded=decode_source_text(path.read_bytes())
                     try:dialect=csv.Sniffer().sniff(decoded[:8192],delimiters=',;\t')
@@ -366,34 +384,65 @@ class Catalog:
                     from pptx.enum.shapes import MSO_SHAPE_TYPE
                     prs=Presentation(path)
                     pictures=[]
-                    def visit_nested(shape,page,title,native):
+                    def visit_nested(shape,page,title,native,title_sources):
                         if shape.shape_type==MSO_SHAPE_TYPE.GROUP:
-                            for child in shape.shapes:visit_nested(child,page,title,native)
+                            for child in shape.shapes:visit_nested(child,page,title,native,title_sources)
                         elif shape.has_table:
-                            deferred_tables.append((path.name,page,shape.shape_id,title,[[c.text for c in r.cells] for r in shape.table.rows]))
+                            deferred_tables.append((path.name,page,shape.shape_id,title,[[c.text for c in r.cells] for r in shape.table.rows],'',title_sources))
                         elif getattr(shape,'has_chart',False):
                             chart=shape.chart
                             cats=list(chart.plots[0].categories) if chart.plots else []
                             rows=[['类别']+[s.name for s in chart.series]]+[[str(c)]+[string(s.values[i]) for s in chart.series] for i,c in enumerate(cats)]
-                            deferred_tables.append((path.name,page,shape.shape_id,title,rows))
+                            deferred_tables.append((path.name,page,shape.shape_id,title,rows,'',title_sources))
                         elif shape.shape_type==MSO_SHAPE_TYPE.PICTURE:
                             where=f'第{page}页/{shape.name}/{shape.shape_id}'
-                            self.image_sources[(path.name,where)]=(shape.image.blob,shape.image.content_type)
+                            blob=shape.image.blob;mime=shape.image.content_type
+                            if strict and any((shape.crop_left,shape.crop_right,shape.crop_top,shape.crop_bottom)):
+                                # Equal embedded blobs are not necessarily
+                                # equal visible pictures when cropped.
+                                try:
+                                    from PIL import Image
+                                    import math
+                                    im=Image.open(io.BytesIO(blob))
+                                    bounds=(math.floor(shape.crop_left*im.width),math.floor(shape.crop_top*im.height),
+                                            math.ceil((1-shape.crop_right)*im.width),math.ceil((1-shape.crop_bottom)*im.height))
+                                    if not (0<=bounds[0]<bounds[2]<=im.width and 0<=bounds[1]<bounds[3]<=im.height):
+                                        raise ValueError('图像裁剪超出可核验原图边界')
+                                    buffer=io.BytesIO();im.crop(bounds).save(buffer,format='PNG');blob=buffer.getvalue();mime='image/png'
+                                except Exception as exc:
+                                    self.unreadable_structures.append({'file':path.name,'where':where,
+                                        'reason':f'PPT图片实际裁剪无法完整读取：{type(exc).__name__}；请提供实际可见图像',
+                                        'digest':hashlib.sha256(shape._element.xml.encode()).hexdigest()})
+                            self.image_sources[(path.name,where)]=(blob,mime)
                             pictures.append({'file':path.name,'where':where,'page':page,
-                                'digest':hashlib.sha256(shape.image.blob).hexdigest(),'area':float(shape.width*shape.height/(prs.slide_width*prs.slide_height)),'native_content':native})
+                                'digest':hashlib.sha256(blob).hexdigest(),'area':float(shape.width*shape.height/(prs.slide_width*prs.slide_height)),'native_content':native})
                         elif shape.has_text_frame and shape.text.strip():deferred_blocks.append((path.name,f'第{page}页/{shape.name}',shape.text.strip()))
+                        elif strict and shape.shape_type in (MSO_SHAPE_TYPE.LINKED_PICTURE,MSO_SHAPE_TYPE.EMBEDDED_OLE_OBJECT,MSO_SHAPE_TYPE.LINKED_OLE_OBJECT,MSO_SHAPE_TYPE.MEDIA,MSO_SHAPE_TYPE.DIAGRAM,MSO_SHAPE_TYPE.IGX_GRAPHIC):
+                            self.unreadable_structures.append({'file':path.name,'where':f'第{page}页/{shape.name}/{shape.shape_id}',
+                                'reason':'PPT含尚未展开的链接图像、嵌入对象、媒体或图示，需要可读取的实际材料',
+                                'digest':hashlib.sha256(shape._element.xml.encode()).hexdigest()})
                     for page,sl in enumerate(prs.slides,1):
                         prose = [s.text.strip() for s in sl.shapes if s.has_text_frame and s.text.strip()]
                         title = ' | '.join(prose)
-                        for s in prose:
-                            self._block(path.name, f'第{page}页', s)
+                        title_sources=tuple((self._block(path.name,f'第{page}页',s),s) for s in prose)
                         for index, s in enumerate((s for s in sl.shapes if s.has_table),1):
                             tid = f'T{len(self.tables)+1}'
-                            self.tables[tid] = ParameterTable(tid,path.name,page,index,title,[[c.text for c in r.cells] for r in s.table.rows])
+                            self.tables[tid] = ParameterTable(tid,path.name,page,index,title,[[c.text for c in r.cells] for r in s.table.rows],title_sources=title_sources)
                         native=bool(prose or any(s.has_table for s in sl.shapes))
                         for shape in sl.shapes:
                             if shape.shape_type in (MSO_SHAPE_TYPE.PICTURE,MSO_SHAPE_TYPE.GROUP) or getattr(shape,'has_chart',False):
-                                visit_nested(shape,page,title,native)
+                                visit_nested(shape,page,title,native,title_sources)
+                            elif strict and not shape.has_table and not shape.has_text_frame:
+                                visit_nested(shape,page,title,native,title_sources)
+                        if strict:
+                            def other_image_refs(shapes):
+                                for shape in shapes:
+                                    if shape.shape_type==MSO_SHAPE_TYPE.GROUP:other_image_refs(shape.shapes)
+                                    elif shape.shape_type!=MSO_SHAPE_TYPE.PICTURE and any(x.tag.rsplit('}',1)[-1]=='blip' for x in shape._element.iter()):
+                                        self.unreadable_structures.append({'file':path.name,'where':f'第{page}页/{shape.name}/{shape.shape_id}',
+                                            'reason':'PPT含非标准图片填充或嵌入图像，当前无法证明完整可见内容；请提供可直接核对的图像或原生文字',
+                                            'digest':hashlib.sha256(shape._element.xml.encode()).hexdigest()})
+                            other_image_refs(sl.shapes)
                         # Speaker notes can carry an operative rule. Append after
                         # original block IDs for compatibility with saved v1 contracts.
                         if sl.has_notes_slide:
@@ -402,7 +451,7 @@ class Catalog:
                     counts=Counter(v['digest'] for v in pictures)
                     for item in pictures:
                         item['repeat_count']=counts[item['digest']]
-                        if item['area']<=.02 and item['repeat_count']>=2 and item['native_content']:
+                        if not strict and item['area']<=.02 and item['repeat_count']>=2 and item['native_content']:
                             # Small identical branding element repeated beside
                             # native material; keep the structural evidence.
                             self.decorative_blocks.append({**item,'reason':'多页同一图像指纹、占版面不超过2%、所在页有独立原生文字/表格'})
@@ -413,18 +462,24 @@ class Catalog:
                         self._block(path.name,f'第{n}行',line)
                 else:
                     from bonus_agent.parsing.docs import parse_any
-                    doc = parse_any(path)
-                    title=''
+                    doc = parse_any(path,reader_version=self.reader_version)
+                    self.unreadable_structures.extend({'file':path.name,**issue} for issue in doc.issues)
+                    title='';title_sources=()
                     for idx, block in enumerate(doc.blocks,1):
                         place=block.where or str(block.page if block.page is not None else idx)
-                        self._block(path.name,place,str(block.text or ''))
-                        if block.kind=='text':title=block.text[:240]
+                        raw_id=self._block(path.name,place,str(block.text or ''))
+                        if block.kind=='text':
+                            title=block.text[:240]
+                            title_sources=((raw_id,title),) if raw_id else ()
                         if block.kind in ('table','chart') and block.cells:
-                            deferred_tables.append((path.name,block.page or idx,idx,title,[[string(x) for x in r] for r in block.cells],block.where or ''))
+                            deferred_tables.append((path.name,block.page or idx,idx,title,[[string(x) for x in r] for r in block.cells],block.where or '',title_sources))
                         if block.kind=='image':
                             # Keep the actual bytes out of the text/model inventory.
                             if block.image:
-                                self.image_sources[(path.name,place)]=(block.image,block.mime)
+                                key=(path.name,place)
+                                if strict and key in self.image_sources:
+                                    self.unreadable_structures.append({'file':path.name,'where':place,'reason':'同一原件位置出现多处图像，尚未取得独立物理坐标','digest':hashlib.sha256(block.image).hexdigest()})
+                                self.image_sources[key]=(block.image,block.mime)
                             self.unreadable_blocks.append({'file':path.name,'where':place,'digest':hashlib.sha256(block.image).hexdigest() if block.image else '',
                                 'reason':'图像型材料未提供可核对的文字或物理表格'})
         # Every spreadsheet is addressable as a data source; smaller matrices
@@ -440,14 +495,25 @@ class Catalog:
                       for i in range(h,len(sheet.rows)+1)]
                 tid=f'T{len(self.tables)+1}'
                 self.tables[tid]=ParameterTable(tid,sheet.file,0,1,f'{sheet.file} / {sheet.name}',rows,sheet.name,h-1,physical_sheet=sheet)
-        for file,page,index,title,rows,*locations in deferred_tables:
-            tid=f'T{len(self.tables)+1}';self.tables[tid]=ParameterTable(tid,file,page,index,title,rows,source_location=locations[0] if locations else '')
+        for file,page,index,title,rows,location,title_sources in deferred_tables:
+            tid=f'T{len(self.tables)+1}';self.tables[tid]=ParameterTable(tid,file,page,index,title,rows,source_location=location,title_sources=title_sources)
         for file,place,text in deferred_blocks:self._block(file,place,text)
+        from bonus_agent.recovery import fingerprint
+        # Take the physical inventory before derived rule units, scope or
+        # financial answers can mutate the activity catalogue.
+        self.physical_images=tuple({k:v for k,v in i.items() if k in ('file','where','digest')}
+                                   for i in [*self.unreadable_blocks,*self.decorative_blocks])
+        self.physical_source_digest=fingerprint({
+            'reader':self.reader_version,'blocks':self.blocks,
+            'tables':{tid:{'file':t.file,'location':t.location(1,1),'rows':t.rows,'title_sources':t.title_sources} for tid,t in self.tables.items()},
+            'images':self.physical_images,'unreadable_structures':self.unreadable_structures})
 
     def _block(self, file, place, text):
         text = str(text).strip()
         if text:
-            self.blocks[f'R{len(self.blocks)+1}'] = dict(file=file, where=place, text=text)
+            uid=f'R{len(self.blocks)+1}'
+            self.blocks[uid] = dict(file=file, where=place, text=text)
+            return uid
 
     def table(self, id):
         if id not in self.tables:

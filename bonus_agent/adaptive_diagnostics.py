@@ -78,7 +78,20 @@ def describe_adaptive_failure(diagnostic):
     cause='当前步骤产生了不符合验收条件的结果或定义。'
     problem=text or '该步骤尚未取得通过回执。';example=''
     steps=['先核对当前实际原文、字段及计算依赖。','只修改有实际反例的责任合同，再运行全部受影响对象的检查。']
-    if code=='award_scope':
+    if code=='execution_version_changed':
+        title='核算开始后程序版本或模型配置发生变化，本轮没有发布新的正式结果。'
+        cause=text
+        facts.append('发现变化的环节：'+_show(d.get('stage')))
+        problem='旧版本的审核不能证明新版本计算正确；已经认可的历史结果仍是历史记录。'
+        example='例如总额核对完后更换了分配程序，不能把旧的人员审核结果直接用来签发新版报表。'
+        steps=['先使用已发布的固定版本运行，避免开发代码覆盖正在执行的程序。','从原案卷继续，程序按当前实际版本重新验收受影响的规则和计算；若总额合同改变，重新确认。']
+    elif code=='award_scope_context_conflict':
+        title='同一条制度在奖项范围和计算规则两次审核中被赋予不同用途。'
+        cause=text;problem='已经找到实际规定，但尚未证明它属于本次奖项，不能把背景文字直接当计算公式。'
+        facts.extend('实际原文：'+_show(x.get('actual_obligations'),300) for x in d.get('scope_conflicts',[])[:3])
+        example='例如同一文件有甲奖与乙奖，乙奖乘20%不能直接用于甲奖。'
+        steps=['程序回到发生冲突的真实原文组，重新独立确认本奖项、共同规则、其他奖项或纯背景。','若实际制度仍有歧义，请确认具体原文的适用对象；不得通过删除条款来通过校验。']
+    elif code=='award_scope':
         title='本次选中的奖项还没有完成制度适用范围核对。';cause=text
         if d.get('target'):facts.append('本案选定奖项：'+_show(d['target']))
         if d.get('where'):facts.append('实际原件位置：'+_show(d['where'],300))
@@ -344,6 +357,13 @@ def describe_adaptive_failure(diagnostic):
         cause=f"实际最远位置第{d.get('rows','未知')}行、第{d.get('columns','未知')}列；非空格约{d.get('occupied_cells','未知')}个，完整地址数{d.get('workbook_rectangular_cells','未知')}超过容量{d.get('limit','未知')}。"
         problem='不能为了一次读取就忽略远端可能有效的数据，也不能让无意义的空白占用大量资源。'
         steps=['确认远端是否包含真实业务记录，保留完整原件。仅无实际内容的格式尾行会自动去除。','实际有效的数据量过大时，按原表的真实业务分区提供多个文件，保留列、记录身份和规则。']
+    elif code in ('source_structure_unreadable','material_source_incomplete','publication_source_changed'):
+        category='material';title='实际原件还有未核验内容，或发布前原件已发生变化。'
+        cause=text;problem='程序不能证明当前使用的规则内容齐全且与本版审核一致。'
+        for v in d.get('actual_sources',[])[:5]:
+            facts.append(f'实际位置：{v.get("file","")}/{v.get("where","")}；{v.get("reason","")}')
+        example='例如小截图里写有73%费率，虽然其他页面文字可读，也不能漏掉截图中的费率。'
+        steps=['按列出的真实位置展开原件中的内容，提供清晰、可核对的制度文字或表格。','若确为不含业务内容的同一图片，核对原图后确认列出的实际位置；材料更新后按新证据重新核验。']
     elif code in ('source_file_read','source_parser_internal'):
         category='material' if code=='source_file_read' else 'program';title='尚未完成实际材料读取。'
         cause=text;problem='这一异常发生在文件解析阶段，还没有证明业务数值或者计算公式本身有错。'

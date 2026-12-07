@@ -424,7 +424,7 @@ def replay_branch(out,record,*,settlement=False):
         raise ProgramError('区间缺少实际深度独立人员审核凭据',owner='roster',kind='coverage')
     paths=[Path(x['path']) for x in case['rounds'][-1]['source_inputs']]
     if cs.fingerprint(paths)!=state['files']:raise ProgramError('区间原始材料已改变',owner='scope_mapping',kind='material')
-    cat=Catalog(paths);attach_authorized_rules(cat,state.get('active_rules',[]));attach_image_authority(cat,state.get('questions',[]))
+    cat=Catalog.for_saved_contract(paths,state);attach_authorized_rules(cat,state.get('active_rules',[]));attach_image_authority(cat,state.get('questions',[]),state.get('question_scope'))
     attach_question_authority(cat,state.get('questions',[]),state.get('question_scope'));attach_reviewed_images(cat,state)
     if settlement:
         _,rnd,outputs=cs._checked_round(child)
@@ -585,6 +585,7 @@ def approve_segmented(out,case,scheme,digest,by):
         basis=combine_basis(branches)
     except (ProgramError,ValueError,OSError) as exc:raise cs.ConfirmError(f'跨期逐项复算失败：{exc}') from exc
     if fingerprint(basis)!=state['basis_digest']:raise cs.ConfirmError('全期金额与各实际规则区间独立复算不一致')
+    if state['profile']!=execution_profile(ADAPTIVE_MODE):raise cs.ConfirmError('跨期复算期间执行程序改变，请按新版本重新核验；历史审批保留')
     record={'status':'PASS','scheme':scheme,'digest':state['basis_digest'],'token':digest,'contract':basis_contract_digest(state),
             'identity':state['identity'],'by':by,'at':datetime.now().isoformat(timespec='seconds'),'round':case['rounds'][-1]['n'],
             'segment_approvals':{r['period']:r['basis_digest'] for r in state['segment_records']}}
@@ -606,17 +607,23 @@ def run_segmented(llm,files,material_files,out,*,scenario,period,segments,ledger
     from bonus_agent import case as cs,commission_revision as rv
     from bonus_agent.agent import AgentResult,Workspace,run_agent,_code_version
     from bonus_agent.auto import Inventory
-    from bonus_agent.commission_chain import ADAPTIVE_MODE,SCHEME,execution_profile,model_route_profile,basis_contract_digest,prior_approved_basis,approve_fixed
+    from bonus_agent.commission_chain import ADAPTIVE_MODE,SCHEME,execution_profile,model_route_profile,basis_contract_digest,prior_approved_basis,approve_fixed,require_execution_version
     from bonus_agent.scenarios.identity import scheme_for_run,scheme_name
     from bonus_agent.commission_export import result_object
     from bonus_agent.extract_rules import Question
     from bonus_agent.recovery import RunBudget
-    from bonus_agent.infra.atomic import write_text
+    from bonus_agent.infra.atomic import write_text,publish_staged
+    from tempfile import TemporaryDirectory
     from bonus_agent.commission_artifacts import StateProjection
     from bonus_agent.llm import LLMError,RunBudgetError
     from bonus_agent.adaptive_audit import deep_receipt,combined_deep_evidence
     if out is None:raise ProgramError('不同规则生效期间需要可恢复的案卷目录',owner='scope_mapping',kind='contract')
     out=Path(out);previous=rv.state_of(old) or {};hashes=cs.fingerprint(files);profile=execution_profile(ADAPTIVE_MODE)
+    route=fingerprint(model_route_profile(llm))
+    def verify_publication(stage):
+        require_execution_version(ADAPTIVE_MODE,llm,profile,route,stage)
+        if cs.fingerprint(files)!=hashes:raise ProgramError('跨期计算期间实际输入材料改变，候选报表不发布。',
+            owner='scope_mapping',kind='material',details={'failure_code':'publication_source_changed','blocked_without_request':True})
     scheme=scheme_for_run(scenario,previous,resume=resume);scheme_identity={'scheme':scheme} if scheme!=SCHEME else {}
     identity=fingerprint({'files':hashes,'period':period,'segments':segments,'profile':profile,'model':model_route_profile(llm),'revision':rv.active_id(ledger),**scheme_identity})
     revision=rv.active(ledger);rnd=cs.new_round(old,hashes);budget=run_budget or RunBudget(llm.usage.prompt_tokens+llm.usage.completion_tokens,max_tokens)
@@ -647,6 +654,7 @@ def run_segmented(llm,files,material_files,out,*,scenario,period,segments,ledger
             root_id='seg-'+record['id']+'-'+raw['id'];q={**raw,'id':root_id,'text':f'【规则适用期间 {record["period"]}】'+raw['text']}
             questions[root_id]=Question.model_validate(q);state['segment_questions'][root_id]={'segment':record['id'],'child_id':raw['id']}
     def run_child(record):
+        require_execution_version(ADAPTIVE_MODE,llm,profile,route,'进入区间 '+record['period'])
         if should_stop and should_stop():raise ProgramError('已手动停止，保留已经完成的区间',owner='scope_mapping',kind='contract')
         if problem:=budget.check(llm):raise RunBudgetError(problem)
         if len(steps)>=max_steps:raise ProgramError(f'达到最大步数 {max_steps}，保留已完成的规则区间',owner='scope_mapping',kind='contract')
@@ -689,7 +697,9 @@ def run_segmented(llm,files,material_files,out,*,scenario,period,segments,ledger
             state['receipts']['basis_review']={'status':'PASS','reviewer':'各实际制度区间独立模型+全期精确合并','confidence':'independent_branch_reviews_and_exact_union',
                  'review':'每个实际月键只在适用制度区间计算一次；每段独立深度复核，完整精确资金图合并','segments':[{k:r[k] for k in ('period','basis_digest','contract_digest')} for r in state['segment_records']],
                  'semantic_review':combined_deep_evidence([(r['period'],s['receipts']['basis_review']) for r,s,_,_ in branches],owner='basis_review')}
-            outputs['basis']=out/'总额预核算.xlsx';write_combined(outputs['basis'],basis)
+            with TemporaryDirectory(prefix='.basis_candidate_',dir=out) as directory:
+                staged=Path(directory);path=staged/'总额预核算.xlsx';write_combined(path,basis)
+                outputs.update(publish_staged(staged,out,{'basis':path},lambda:verify_publication('跨期总额发布')))
             if not approved:state['status']='AWAITING_TOTAL_CONFIRMATION';ws.done=True
             else:
                 settled=[];person_inputs={}
@@ -714,11 +724,16 @@ def run_segmented(llm,files,material_files,out,*,scenario,period,segments,ledger
                     if scope:=settlement.get('person_window_proof'):
                         state['receipts']['settlement_review'].update(reviewer='各区间独立复核同一人员合同+全期人员程序双路径精确复算',
                             review='按实际原文全期累计归属后执行一次共同人员计奖、抵扣和舍入合同；不累计任何区间人员实发',person_window_proof=scope,final_digest=fingerprint(settlement))
-                    outputs['excel']=out/'result.xlsx';write_combined(outputs['excel'],basis,settlement)
-                    final=result_object(basis,settlement,state);results={scheme_name(state):{'R0':final}}
-                    outputs['details']=out/'commission_details.json';write_text(outputs['details'],json.dumps({'basis':basis,'settlement':settlement},ensure_ascii=False,default=str,separators=(',',':')))
-                    for name,obj in [('engine_results',{scheme_name(state):{'R0':final.to_dict()}}),('results',cs.digest(results))]:
-                        outputs[name]=out/(name+'.json');write_text(outputs[name],json.dumps(obj,ensure_ascii=False,default=str))
+                    final=result_object(basis,settlement,state);candidate_results={scheme_name(state):{'R0':final}}
+                    with TemporaryDirectory(prefix='.result_candidate_',dir=out) as directory:
+                        staged=Path(directory)
+                        candidate={'excel':staged/'result.xlsx','details':staged/'commission_details.json'}
+                        write_combined(candidate['excel'],basis,settlement)
+                        write_text(candidate['details'],json.dumps({'basis':basis,'settlement':settlement},ensure_ascii=False,default=str,separators=(',',':')))
+                        for name,obj in [('engine_results',{scheme_name(state):{'R0':final.to_dict()}}),('results',cs.digest(candidate_results))]:
+                            candidate[name]=staged/(name+'.json');write_text(candidate[name],json.dumps(obj,ensure_ascii=False,default=str))
+                        outputs.update(publish_staged(staged,out,candidate,lambda:verify_publication('跨期人员及最终报表发布')))
+                    results=candidate_results
                     state['status']='OK';ws.done=True
     except (ProgramError,LLMError,RunBudgetError,ValueError,OSError) as exc:
         error=str(exc);state['status']='FAILED';diagnosis={'identified':error,'item':'规则区间及全期合并','missing':'实际期间/全期计算合同或具体报错证据未通过检查','impact':'不发布未完整核验的跨期结果'}

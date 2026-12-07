@@ -9,8 +9,10 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 from pathlib import Path
-from xml.etree.ElementTree import iterparse, ParseError
+from xml.etree.ElementTree import iterparse, ParseError, fromstring
 from zipfile import ZipFile, BadZipFile
+import hashlib
+import posixpath
 
 from openpyxl import load_workbook
 from openpyxl.utils.cell import coordinate_to_tuple, range_boundaries
@@ -168,9 +170,43 @@ class FormulaResolver:
                                         'demanded_cell': loc, 'dependency_scope': 'actual_read'}) from exc
 
 
-def read_physical_workbook(path,evidence):
+def _physical_annotations(archive,ws,annotations,issues):
+    """Read actual worksheet annotations by OOXML relationships, not names.
+
+    Read-only cell iteration does not expose comments or drawing objects.
+    Preserve literal notes as independent source units; explicitly report
+    non-cell structures that this reader cannot safely unfold.
+    """
+    sheet_path=ws._worksheet_path.lstrip('/')
+    folder,name=posixpath.split(sheet_path)
+    rel_name=posixpath.join(folder,'_rels',name+'.rels')
+    if rel_name not in archive.namelist():return
+    for rel in fromstring(archive.read(rel_name)):
+        kind=rel.get('Type','').rsplit('/',1)[-1]
+        if kind not in ('comments','threadedComment','threadedComments','drawing','oleObject','control'):continue
+        target=rel.get('Target','')
+        part=posixpath.normpath(target.lstrip('/') if target.startswith('/') else posixpath.join(folder,target))
+        where=f'{ws.title}/{kind}/{part}'
+        if rel.get('TargetMode')=='External' or part not in archive.namelist():
+            issues.append({'where':where,'reason':'Excel附属内容引用缺少可读取的实际原件','digest':hashlib.sha256(target.encode()).hexdigest()});continue
+        payload=archive.read(part)
+        if kind=='comments':
+            for item in fromstring(payload).iter():
+                if _tag(item)!='comment':continue
+                raw=''.join(t.text or '' for t in item.iter() if _tag(t)=='t')
+                if raw.strip():
+                    coordinate=item.get('ref')
+                    if not coordinate:
+                        issues.append({'where':where,'reason':'Excel批注缺少实际单元格位置','digest':hashlib.sha256(payload).hexdigest()})
+                    else:annotations.append((f'{ws.title}!{coordinate}（批注）',raw))
+        else:
+            issues.append({'where':where,'reason':'Excel含未展开的实际图示、嵌入对象或新式批注；请提供相应可核对的文字/表格或图像原件',
+                           'digest':hashlib.sha256(payload).hexdigest()})
+
+
+def read_physical_workbook(path,evidence,*,annotations=None,issues=None):
     from bonus_core.engine.adaptive import ProgramError
-    try:yield from _read_physical_workbook(path,evidence)
+    try:yield from _read_physical_workbook(path,evidence,annotations=annotations,issues=issues)
     except ProgramError:raise
     except (BadZipFile,InvalidFileException,ParseError,KeyError,ValueError,OSError) as exc:
         name=Path(path).name
@@ -178,7 +214,7 @@ def read_physical_workbook(path,evidence):
             owner='scope_mapping',kind='material',location=name,details={'failure_code':'source_file_read','file':name,'error_type':type(exc).__name__}) from exc
 
 
-def _read_physical_workbook(path, evidence):
+def _read_physical_workbook(path, evidence,*,annotations=None,issues=None):
     """Yield physical sheets with unresolved formula/error markers.
 
     Formula-mode values are authoritative for literal cells. The data-only
@@ -191,6 +227,8 @@ def _read_physical_workbook(path, evidence):
     try:
         with ZipFile(path) as z:
             layouts = {ws.title: sheet_layout(z, ws._worksheet_path) for ws in raw.worksheets}
+            if annotations is not None and issues is not None:
+                for ws in raw.worksheets:_physical_annotations(z,ws,annotations,issues)
         rectangles=sum(v[0]*v[1] for v in layouts.values())
         if rectangles>MAX_WORKBOOK_RECT_CELLS:
             from bonus_core.engine.adaptive import ProgramError

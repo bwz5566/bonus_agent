@@ -4372,16 +4372,18 @@ def prepared_rule_units(catalog,inventory,period):
 
 
 def _restore_obligations(catalog,saved,period=None):
+    from bonus_agent.source_integrity import verify_saved_material_proof
+    verify_saved_material_proof(catalog,saved)
     if saved.get('source_semantic_version'):
         from bonus_agent.adaptive_source_semantics import SUPPORTED_SEMANTIC_VERSIONS
-        from bonus_agent.award_scope import restore_catalog,apply_scope
+        from bonus_agent.award_scope import restore_catalog,apply_scope,calculation_units,finalize_scope
         restore_catalog(catalog)
         units,_=prepared_rule_units(catalog,saved['inventory'],period)
         if scope:=saved.get('award_scope_contract'):
             units=apply_scope(catalog,units,scope)
         if 'primary_grain_contract' in saved:
             from bonus_agent.adaptive_primary import apply_primary_contract
-            apply_primary_contract(units,saved['primary_grain_contract'])
+            apply_primary_contract(calculation_units(catalog,units),saved['primary_grain_contract'])
         witness={}
         if saved['source_semantic_version'] not in SUPPORTED_SEMANTIC_VERSIONS:
             raise ProgramError('原文语义合同版本已更新，须按实际原件重新验证该合同',owner='scope_mapping',kind='coverage')
@@ -4389,6 +4391,7 @@ def _restore_obligations(catalog,saved,period=None):
         if witness['digest']!=saved.get('source_semantic_digest') or fingerprint(canonical)!=fingerprint(saved['clause_proposals']):
             raise ProgramError('已保存实际原文义务与当前可证明语义不一致，不能沿用旧计算合同',owner='scope_mapping',kind='coverage',
                 details={'failure_code':'source_semantic_coverage','saved_source_semantics':saved.get('source_semantic_digest'),'actual_source_semantics':witness['digest']})
+        finalize_scope(catalog,obligations)
         return units,obligations,decisions
     # A legacy frozen contract predates the semantic annotations; preserve
     # its exact historical interpretation while still checking real sources.
@@ -4432,17 +4435,21 @@ def preflight_rule_candidate(units,proposal):
 def canonicalize_reviewed_rule_proposals(catalog,units,proposals,*,semantic_witness=None,semantic_version=None):
     """Derive actual source effects independently of model split/merge forms."""
     from bonus_agent.adaptive_source_semantics import canonicalize_source_units,apply_source_effects,SOURCE_SEMANTIC_VERSION,LEGACY_ROLE_UNIT_VERSIONS
-    annotate_native_reference_axis_contracts(catalog,units)
+    from bonus_agent.award_scope import calculation_units,validate_scope_obligations
+    executable=calculation_units(catalog,units)
+    annotate_native_reference_axis_contracts(catalog,executable)
     reviewed=deepcopy(proposals)
     # First corroborate actual model evidence, then normalise in a separate
     # executable contract. The original independently reviewed extraction
     # stays unchanged for source/answer reuse and audit.
-    validate_clause_chunk(units,{'units':reviewed})
+    reviewed_obligations,_=validate_clause_chunk(units,{'units':reviewed})
+    validate_scope_obligations(catalog,reviewed_obligations)
     version=semantic_version or SOURCE_SEMANTIC_VERSION
     recognizers=source_semantic_recognizers(version)
     canonical,witness=canonicalize_source_units(units,reviewed,recognizers,version=version)
     obligations,decisions=validate_clause_chunk(units,{'units':canonical})
-    normalize_calculation_phases(catalog,units,obligations,legacy_role_units=version in LEGACY_ROLE_UNIT_VERSIONS)
+    validate_scope_obligations(catalog,obligations)
+    normalize_calculation_phases(catalog,executable,obligations,legacy_role_units=version in LEGACY_ROLE_UNIT_VERSIONS)
     normalize_direct_primary_phases(units,obligations)
     apply_source_effects(obligations,witness)
     # Native physical table effects classify the table, not the calculation
@@ -5265,8 +5272,10 @@ class AdaptiveCompiler:
 
     def build_basis(self):
         cat=self.catalog;period=self.period
-        from bonus_agent.award_scope import restore_catalog,compile_scope
+        from bonus_agent.award_scope import restore_catalog,compile_scope,calculation_units,finalize_scope
+        from bonus_agent.source_integrity import material_source_proof
         restore_catalog(cat)
+        material_proof=material_source_proof(cat)
         unsupported=[f'{x["file"]}/{x["where"]}' for x in cat.unreadable_blocks if not any(f'{x["file"]}/{x["where"]}' in v['sources'] for v in cat.authorized_image_exclusions.values())]
         if unsupported:raise ProgramError('图像型材料缺少可读取规则或真实排除授权',owner='scope_mapping',kind='material',details={'sources':unsupported})
         idx=source_index(cat)
@@ -5287,14 +5296,15 @@ class AdaptiveCompiler:
         if confirmed:
             self.event('adaptive/rules/confirmed_source_decisions',True,{'actual_confirmations':confirmed,'reason':'当期原件已提供与待确认说明对应的真实财务口径；保留原文，提供明确权威证据，不生成或猜测财务答复'})
         from bonus_agent.adaptive_primary import direct_witness,primary_contract_context,validate_primary_contract,apply_primary_contract,DIRECT
-        direct_grain=direct_witness(units);primary_decision=None
-        if grain_sources:=primary_contract_context(units):
+        grain_units=calculation_units(cat,units)
+        direct_grain=direct_witness(grain_units);primary_decision=None
+        if grain_sources:=primary_contract_context(grain_units):
             # This is a separate semantic decision, before rule ownership.
             # Do not let a missed synonym force employee-base formulas into
             # a fictitious post-approval person-allocation program.
             def validate_grain(v):
-                proof=validate_primary_contract(units,v)
-                if proof['mode']!=DIRECT and direct_witness(units):
+                proof=validate_primary_contract(grain_units,v)
+                if proof['mode']!=DIRECT and direct_witness(grain_units):
                     raise ProgramError('核算粒度选择与本次实际独立人员计奖原文冲突',owner='scope_mapping',kind='coverage')
             primary_decision=self.ask('adaptive/primary_grain','scope_mapping',{'period':period,'actual_declarations':grain_sources,
                 'physical_sheets':[{'id':s['id'],'file':s['file'],'sheet':s.get('sheet',s.get('name'))} for s in idx['sheets']]},
@@ -5302,7 +5312,7 @@ class AdaptiveCompiler:
                 '只有真实原文能证明员工各自独立计奖、没有跨人共享分池、计算金额直接归属本人且有实际最终应发定义时，才选direct_recipient_primary；原文不需要使用固定词语。否则选object_primary（按真实主业务对象计算，实际人员归属另处理）。'
                 '返回{"mode":"direct_recipient_primary/object_primary","reason":"结合本批实际规则说明","evidence":{"independent":[{"unit":"真实R编号","span":实际整数段号}],"no_pool":[...],"handoff":[...],"include_all":[...],"final_payable":[...]}}。每项只选择actual_declarations的spans中真实unit和span坐标，由程序从原件直接读取连续文字，不复制、不拼接引文。independent为独立核算对象实际定义；no_pool为不在员工之间重新分配的真实规定（有实际扣抵/已预发不等于共享奖金池）；handoff为实际本人归属（不是姓名字段或外键关联）；include_all为保留本期零额等人群的真实要求；final_payable为最终实发真实公式/定义，不是未舍入中间余额。'
                 '直接计奖模式：no_pool、handoff、final_payable各仅选一处最直接实际定义；其余可多选，include_all可空。object_primary模式只输出evidence={}并在reason中说明实际原文，不填写上述独立人员证据类别。不要把不同义务归为同一证据。若原文自身冲突、确实影响后续核算对象，提出具体问题，勿猜测。',validate_grain)
-            direct_grain=apply_primary_contract(units,primary_decision)
+            direct_grain=apply_primary_contract(grain_units,primary_decision)
         if direct_grain:self.state['adaptive_primary_grain']=direct_grain
         else:self.state.pop('adaptive_primary_grain',None)
         from bonus_agent.adaptive_recovery import pending_source_rechecks,mark_source_rechecked
@@ -5446,7 +5456,10 @@ class AdaptiveCompiler:
         # source effects still decide their own phase in the final pass.
         adjusted=self._apply_rule_ownership_overrides(units,proposals,answer_key)
         if adjusted!=proposals:proposals,rules,decisions=canonicalize_reviewed_rule_proposals(cat,units,adjusted,semantic_witness=semantic_witness)
-        semantic_meta={'source_semantic_version':semantic_witness['version'],'source_semantic_digest':semantic_witness['digest'],**({'primary_grain_contract':primary_decision} if primary_decision is not None else {}),**({'award_scope_contract':award_scope} if award_scope else {})}
+        finalize_scope(cat,rules)
+        semantic_meta={'source_semantic_version':semantic_witness['version'],'source_semantic_digest':semantic_witness['digest'],
+                       'source_reader_version':cat.reader_version,'material_source_proof':material_proof,
+                       **({'primary_grain_contract':primary_decision} if primary_decision is not None else {}),**({'award_scope_contract':award_scope} if award_scope else {})}
         self.state['adaptive_source_semantics']=deepcopy(semantic_witness)
         self.event('adaptive/rules/source_semantic_contracts',True,{'version':semantic_witness['version'],'digest':semantic_witness['digest'],
             'actual_units':len(semantic_witness['units']),'changes':semantic_witness['changes'],

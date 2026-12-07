@@ -8,6 +8,7 @@ group evidence, and their coordinates stay in the frozen scope contract.
 from __future__ import annotations
 
 from copy import deepcopy
+from dataclasses import replace
 
 from bonus_agent.adaptive_audit import deep_receipt
 from bonus_agent.parsing.docs import md_table
@@ -15,7 +16,8 @@ from bonus_agent.recovery import fingerprint
 from bonus_core.engine.adaptive import ProgramError
 
 
-VERSION = 'single_award_scope_v1'
+LEGACY_VERSION = 'single_award_scope_v1'
+VERSION = 'single_award_scope_v2'
 
 
 def normalize_target(value):
@@ -30,7 +32,7 @@ def _fail(message, **details):
                        details={'failure_code': 'award_scope', **details})
 
 
-def group_manifest(catalog, units):
+def group_manifest(catalog, units, *, version=VERSION):
     """Group complete native matrices and whole physical prose sources.
 
     Never allow one row of a native rate table, or its duplicate Markdown
@@ -61,6 +63,8 @@ def group_manifest(catalog, units):
         groups[tid] = {'file': table.file, 'where': table.location(1, 1),
                        'title': table.title, 'table': tid,
                        'members': {uid: units[uid]['text'] for uid in members}}
+        if version==VERSION:
+            groups[tid]['title_sources']={uid:text for uid,text in table.title_sources}
         for uid in members:
             if uid in assigned:
                 _fail('原件规则表位置重复，不能安全划分奖项。', unit=uid)
@@ -135,6 +139,8 @@ def restore_catalog(catalog):
         catalog.tables, catalog.blocks = original[0].copy(), deepcopy(original[1])
         del catalog._award_scope_original
         del catalog._award_scope_allowed
+        for key in ('_award_scope_contract','_award_scope_context','_award_scope_context_tables','_award_scope_context_parents'):
+            if hasattr(catalog,key):delattr(catalog,key)
 
 
 def restrict_units(catalog, units):
@@ -142,12 +148,52 @@ def restrict_units(catalog, units):
     return units if allowed is None else {uid: u for uid, u in units.items() if uid in allowed}
 
 
+def calculation_units(catalog,units):
+    """Review apparent context for duties, but never use it as authority."""
+    context=getattr(catalog,'_award_scope_context',frozenset())
+    return {uid:u for uid,u in units.items() if uid not in context} if context else units
+
+
+def validate_scope_obligations(catalog,obligations):
+    scope=getattr(catalog,'_award_scope_contract',None)
+    context=getattr(catalog,'_award_scope_context',frozenset())
+    if not scope or not context:return
+    conflicts=[]
+    for gid,loc in scope['locations'].items():
+        rules=[{'id':rid,'unit':v['unit'],'quote':v['quote'],'phase':v.get('phase'),'operation':v.get('operation')}
+               for rid,v in obligations.items() if v['unit'] in context and v['unit'] in loc['units']]
+        if rules:conflicts.append({'group':gid,'file':loc['file'],'where':loc['where'],'decision':scope['groups'][gid],
+                                  'actual_obligations':rules})
+    if conflicts:
+        first=conflicts[0];where=f'{first["file"]}/{first["where"]}'
+        tasks=[f'adaptive/award_scope/{n}' for n,review in enumerate(scope['reviews'],1)
+               if set(review['groups']).intersection(x['group'] for x in conflicts)]
+        raise ProgramError(f'《{where}》在奖项范围审核时被列为“仅背景”，但原文编制又识别出实际义务「{first["actual_obligations"][0]["quote"]}」。'
+            f'必须先核对它是否适用于本次“{scope["target"]}”，不能直接将背景中的金额、条件或费率用于本奖。',
+            owner='scope_mapping',kind='coverage',location=where,rules=[r['id'] for x in conflicts for r in x['actual_obligations']],
+            details={'failure_code':'award_scope_context_conflict','target':scope['target'],'scope_conflicts':conflicts,
+                     'repair_tasks':tasks,'source_digest':scope['source_digest']})
+
+
+def finalize_scope(catalog,obligations):
+    """The reviewed non-operative context stays in the audit, not bindings."""
+    validate_scope_obligations(catalog,obligations)
+    context=getattr(catalog,'_award_scope_context',frozenset())
+    if not context:return
+    context_tables=getattr(catalog,'_award_scope_context_tables',frozenset())
+    parents=getattr(catalog,'_award_scope_context_parents',frozenset())
+    catalog._award_scope_allowed=frozenset(set(catalog._award_scope_allowed)-set(context))
+    catalog.tables={k:t for k,t in catalog.tables.items() if k not in context_tables}
+    catalog.blocks={k:u for k,u in catalog.blocks.items() if k not in context and k not in parents}
+
+
 def apply_scope(catalog, units, scope):
     """Re-prove the exact scope before using it in a frozen calculation."""
-    if not isinstance(scope, dict) or scope.get('version') != VERSION:
+    if not isinstance(scope, dict) or scope.get('version') not in (VERSION,LEGACY_VERSION):
         _fail('缺少当前版本的独立奖项范围合同。')
     target = normalize_target(scope.get('target'))
-    groups = group_manifest(catalog, units)
+    strict=scope['version']==VERSION
+    groups = group_manifest(catalog, units,version=scope['version'])
     if not target or scope.get('source_digest') != fingerprint(groups):
         _fail('奖项范围与当前实际材料不一致，须重新核对所有适用条款。', target=target)
     choices = scope.get('groups')
@@ -174,6 +220,24 @@ def apply_scope(catalog, units, scope):
     catalog.tables = {k: t for k, t in catalog.tables.items() if k not in excluded_tables}
     catalog.blocks = {k: u for k, u in catalog.blocks.items() if k not in excluded and k not in parents}
     active = restrict_units(catalog, units)
+    if strict:
+        catalog._award_scope_contract=scope
+        context={uid for gid,rec in choices.items() if rec['relation']=='context' for uid in groups[gid]['members']}
+        catalog._award_scope_context=frozenset(context)
+        catalog._award_scope_context_tables=frozenset(groups[gid]['table'] for gid,rec in choices.items() if rec['relation']=='context' and groups[gid].get('table'))
+        catalog._award_scope_context_parents=frozenset((units[uid].get('source_segment') or {}).get('parent',uid) for uid in context)
+        # Page prose is only a presentation hint; retain a fragment solely
+        # when its entire physical group was verified target/shared.
+        effective_parents={(units[uid].get('source_segment') or {}).get('parent',uid)
+                          for uid in allowed-context}
+        rebuilt={}
+        for tid,t in catalog.tables.items():
+            if t.sheet_name:rebuilt[tid]=t;continue
+            sources=tuple((uid,text) for uid,text in t.title_sources if uid in effective_parents)
+            rebuilt[tid]=replace(t,title=' | '.join(text for _,text in sources),title_sources=sources)
+        catalog.tables=rebuilt
+        for u in active.values():
+            if (tid:=u.get('table')) in rebuilt:u['title']=rebuilt[tid].title
     # Scope is earlier than semantic grain/axis/report inference. The initial
     # full-document inventory can have annotated ALL units from an explicitly
     # independent employee award. Recompute these source-derived annotations
@@ -188,13 +252,14 @@ def apply_scope(catalog, units, scope):
     from bonus_agent.adaptive_primary import annotate_direct_primary
     from bonus_agent.adaptive_rules import mark_contiguous_report_fields, native_comparison_table_caption
     from bonus_agent.adaptive_compiler import annotate_native_reference_axis_contracts
-    mark_contiguous_report_fields(active)
-    annotate_direct_primary(active)
+    executable=calculation_units(catalog,active)
+    mark_contiguous_report_fields(executable)
+    annotate_direct_primary(executable)
     for uid, u in active.items():
         if caption := native_comparison_table_caption(u, catalog):
             u.update(structural_header=True, native_table_caption=caption)
         catalog.blocks[uid] = u
-    annotate_native_reference_axis_contracts(catalog, active)
+    annotate_native_reference_axis_contracts(catalog, executable)
     return active
 
 
@@ -203,10 +268,13 @@ def compile_scope(compiler, units, target):
     decisions = {}; reviews = []
     for n, packet in enumerate(_packet_groups(groups), 1):
         task = f'adaptive/award_scope/{n}'
-        result = compiler.ask(task, 'scope_mapping', {'target_award': target, 'period': compiler.period, 'groups': packet},
+        rechecks={gid:v for gid,v in compiler.state.get('award_scope_rechecks',{}).items() if gid in packet}
+        result = compiler.ask(task, 'scope_mapping', {'target_award': target, 'period': compiler.period, 'groups': packet,
+            **({'actual_context_conflicts':rechecks} if rechecks else {})},
             '本次只核算用户明确选择的一个奖项。先依据原文的奖励目的、对象、触发事件、期间、奖金来源、相互引用、发放和归属条件，判断每个完整物理规则组的实际适用范围。'
             'target=直接规定本奖项；shared=真实适用于本奖项的公共规则或资格/分配；context=仅背景/结构，仍保留；other=只适用于另一个独立奖项、不会改变本奖项金额、资格或资金去向。'
             '不得依据奖项关键词相似度、文件名或历史结果判断。尤其注意同一笔已有奖金的内部分配不是新增奖池、共享资格不能排除。'
+            'context只能表示不产生执行义务的背景（标题、纯结构）。决定实际参数适用对象的标题也是本奖或共同规则证据，应标target/shared，不能列为context。actual_context_conflicts若存在，是后续编制发现的真实执行义务与本节点旧判断冲突。重新独立核对原文：明确适用则target/shared，确认只属于另一奖则other；不能为避免重算继续忽略实际义务。确有业务歧义要问财务。'
             '完整表格及其所有原文行作为一个组，不能按局部行删减。如果同组混合规则不能明确分离、跨奖项依赖或不确定共同条款，提出有原件位置、具体例子及金额影响的真实业务问题；不能猜测。'
             '逐组返回{"groups":{"实际组ID":{"relation":"target/shared/context/other","award":"target时必须为用户所选名称，other时写实际其他奖项，shared/context时写实际适用范围","quote":"组内连续原文","reason":"按原文说明为什么适用或不适用"}}}。adjacent_context是相邻原件上下文，不是该组可引用文字。仅本奖项的范围判断，不编公式。',
             lambda v, p=packet: validate_decisions(p, target, v))
