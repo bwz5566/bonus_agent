@@ -448,12 +448,57 @@ def infer_matrix_binding(matrix,basis):
     return {'selectors':selectors,'cases':[{'values':list(k),'vector':v} for k,v in combinations.items()]}
 
 
-def recognize_native_recipients(catalog,matrix,rules,datasets,basis):
+def recognize_native_recipients(catalog,matrix,rules,datasets,basis,*,period=None,actual_data=None):
     """Strict wide-roster recognition using actual physical role-name headers
     and adjacent share columns. No fixed dataset, column letters, person,
     customer, percentage, or project IDs. Fall back when ambiguous.
     """
-    from openpyxl.utils import column_index_from_string
+    from openpyxl.utils import column_index_from_string,get_column_letter
+    observed={}
+    def observed_wide_grain(name,ds):
+        # A model may honestly declare a detail table even where all actual
+        # current project keys happen to have exactly one physical row.
+        # Prove that key shape from the imported records; do not demand a
+        # different declaration or change the underlying dataset contract.
+        if name in observed:return observed[name]
+        if ds['grain']['kind']=='unique':observed[name]={};return observed[name]
+        observed[name]=None
+        # An explicitly deduplicated detail view is not a proof of physical
+        # one-row uniqueness. Its receipt must retain that separate policy.
+        if period is None or ds['grain'].get('duplicates')!='error':return None
+        try:
+            if actual_data is not None and name in actual_data:actual=actual_data[name]
+            else:
+                from bonus_agent.adaptive_sources import read_datasets
+                actual=read_datasets(catalog,{name:ds},period=period,owner='roster')[0][name]
+            keys=basis['key_fields'];wanted={tuple(p['key_values'][k] for k in keys) for p in basis['projects'].values()}
+            counts=Counter(tuple(r.values[k] for k in keys) for r in actual.rows)
+            matches={k:n for k,n in counts.items() if k in wanted}
+        except (ProgramError,KeyError,ValueError,TypeError):return None
+        if not matches or any(n!=1 for n in matches.values()):return None
+        observed[name]={'declared_grain':'detail','actual_key_fields':list(keys),'matched_projects':len(matches),
+            'matched_physical_rows':sum(matches.values()),'missing_projects':len(wanted)-len(matches),'period':str(period)}
+        return observed[name]
+    def explicit_text_priority(sheet,named,share,stem):
+        # Multiple fallback name columns with one composite text column can
+        # only be resolved from an actual priority rule. Do not infer the
+        # priority merely because one kind of cell happens to be populated.
+        text_col=get_column_letter(share[0]).casefold();name_cols=[get_column_letter(x[0]).casefold() for x in named]
+        result=[]
+        for rid,r in rules.items():
+            q=semantic_label(r['quote'])
+            if stem not in q or r.get('formula'):continue
+            files=re.findall(r'《([^》]+\.(?:xlsx|xlsm|csv|json))》',q,re.I)
+            if files and semantic_label(sheet.file) not in files:continue
+            col_ref=re.escape(text_col)+r'(?:列)?'
+            priority=re.search(r'(?<![a-z])'+col_ref+r'(?:有文字|有内容|非空|有值)时(?:按|以|使用|采用|取|依据|读取)'+col_ref+r'(?:的)?(?:姓名|人名)[^。；;]{0,20}?(?:比例|份额)',q)
+            fallback=re.search(r'(?<![a-z])'+col_ref+r'(?:为)?(?:空白|空|无文字|无值)时(?:按|以|使用|采用|取|依据|读取)[^。；;]{0,100}',q)
+            if not priority or not fallback:continue
+            actual=fallback.group()
+            if not all(re.search(r'(?<![a-z])'+re.escape(c)+r'(?![a-z])',actual) for c in name_cols):continue
+            if not re.search(r'(?:单一|仅一|只有一)(?:姓名|人员|人名|人)(?:时)?(?:按|为|取)?100%',actual):continue
+            result.append(rid)
+        return sorted(result)
     def policy(r):
         return semantic_label(r['quote'])
     def actual_share_shape(sheet,source,header,column):
@@ -482,7 +527,9 @@ def recognize_native_recipients(catalog,matrix,rules,datasets,basis):
         stem=semantic_label(row['source_label'])
         candidates=[]
         for name,ds in datasets.items():
-            if ds.get('grain',{}).get('kind')!='unique' or set(ds['grain']['keys'])!=actual_keys or not ds.get('sources'):continue
+            if ds.get('grain',{}).get('kind') not in ('unique','detail') or set(ds['grain']['keys'])!=actual_keys or not ds.get('sources'):continue
+            uniqueness=observed_wide_grain(name,ds)
+            if uniqueness is None:continue
             definitions=[];source_proofs=[]
             for source in ds['sources']:
                 sheet=catalog.sheets.get(source.get('sheet'));header=source.get('header_row')
@@ -509,12 +556,16 @@ def recognize_native_recipients(catalog,matrix,rules,datasets,basis):
                     # has no unambiguous recipient. Retain the actual source
                     # for the ordinary binding/financial clarification path.
                     definitions=[];break
+                priority=[]
+                if period is not None and len(named)>1:
+                    priority=explicit_text_priority(sheet,named,share,stem)
+                    if not priority:definitions=[];break
                 label=re.sub(r'(?:\d+|姓名|人员|名称)$','',named[0][2]).strip()
                 if not label:definitions=[];break
                 pairs=[{'name':x[1]} for x in named]
                 spec={'kind':'columns','dataset':name,'match':{f:{'key':f} for f in basis['key_fields']},'pairs':pairs,
                       'missing_share':'single','default_share':1,'missing':'pending','pending_label':label+'未分配',
-                      'duplicates':ds['grain'].get('duplicates','error'),'rules':sorted(set(default_rules+pending_rules+matching_rules))}
+                      'duplicates':ds['grain'].get('duplicates','error'),'rules':sorted(set(default_rules+pending_rules+matching_rules+priority))}
                 # The model may conservatively declare an entire share
                 # column text. Actual scalar cells still belong to their
                 # adjacent single person; only actual name+percent content
@@ -524,9 +575,11 @@ def recognize_native_recipients(catalog,matrix,rules,datasets,basis):
                 if len(named)==1 and ('scalar' in shape or not shape):pairs[0]['share']=share[1]
                 definitions.append((label,spec))
                 source_proofs.append({'sheet':source['sheet'],'header_row':header,'names':[{'column':x[0],'field':x[1],'header':x[2]} for x in named],
-                                      'share':{'column':share[0],'field':share[1],'header':share[2],'kind':share[3]}})
+                                      'share':{'column':share[0],'field':share[1],'header':share[2],'kind':share[3]},
+                                      **({'actual_text_priority_rules':{rid:rules[rid]['quote'] for rid in priority}} if priority else {})})
             if definitions and all(v==definitions[0] for v in definitions):
-                label,spec=definitions[0];candidates.append({'label':label,'recipients':spec,'sources':source_proofs})
+                label,spec=definitions[0];candidates.append({'label':label,'recipients':spec,'sources':source_proofs,
+                    **({'actual_wide_key_uniqueness':uniqueness} if uniqueness else {})})
         if len(candidates)>1:return None
         if candidates:result[role_id]=candidates[0];continue
         role_pending=[rid for rid,r in rules.items() if stem in policy(r) and re.search(r'未分配|待分配|单独挂',policy(r))]
@@ -536,6 +589,40 @@ def recognize_native_recipients(catalog,matrix,rules,datasets,basis):
         label=row['source_label'];pending=label+'未分配'
         if not any(semantic_label(pending) in policy(rules[rid]) for rid in role_pending):return None
         result[role_id]={'label':label,'recipients':{'kind':'pending','label':pending,'rules':sorted(role_pending)},'sources':[]}
+    return result
+
+
+def recipient_worked_examples(rules):
+    """Verify explicitly non-operative numerical examples of role allocation.
+
+    A written base * role percentage * person percentage = example amount
+    can demonstrate the shared contribution operator without becoming a
+    production formula using those literal sample values. The actual
+    policy must still be covered by real roster components.
+    """
+    from fractions import Fraction
+    from bonus_agent.adaptive_rules import normalized
+    from bonus_core.data.numeric import normalize_number
+    result={};n=r'[+-]?(?:\d+(?:\.\d+)?|\.\d+)'
+    for rid,r in rules.items():
+        if r.get('phase')!='roster' or not r.get('formula'):continue
+        q=normalized(r['quote']);formula=normalized(r['formula']);at=q.find(formula)
+        if at<0:continue
+        prefix,suffix=q[:at],q[at+len(formula):]
+        if not re.search(r'例子|例如|示例|举例|示意',prefix) or not re.search(r'(?:该例|本例|此例|该示例|本示例).{0,30}(?:示意|演示|说明|参考).{0,40}(?:不是|不代表|不作为|不用于|不得作为).{0,20}(?:本期|本批|实际)(?:核算)?金额',suffix):continue
+        policy=re.split(r'(?:例如|示例|举例|(?:通用)?例子)',prefix,maxsplit=1)[0]
+        if not re.search(r'角色',policy) or not re.search(r'个人(?:份额|比例)',policy) or not re.search(r'相乘|乘以|相乘计算',policy):continue
+        m=re.fullmatch(r'('+n+r'(?:元)?)\*('+n+r'[%‰])\*('+n+r'[%‰])=('+n+r'(?:元)?)',formula)
+        if not m:continue
+        base=normalize_number(m[1],kind='money').value;role=normalize_number(m[2],kind='ratio').value
+        share=normalize_number(m[3],kind='ratio').value;stated=normalize_number(m[4],kind='money').value
+        calculated=Fraction(base)*Fraction(role)*Fraction(share)
+        if not 0<=role<=1 or not 0<=share<=1 or calculated!=Fraction(stated):
+            raise ProgramError('实际制度例子与其明示金额、角色率或个人份额不一致；不能按示例金额改写实际计算',owner='roster',kind='material',
+                rules=[rid],location=(r.get('source') or {}).get('where'),details={'failure_code':'recipient_worked_example','actual_material_conflict':True,
+                    'actual_quote':r['quote'],'actual_calculated':str(calculated),'stated':str(stated)})
+        result[rid]={'kind':'recipient_worked_example','actual_quote':r['quote'],'example':{'base':str(base),'role_rate':str(role),
+            'person_share':str(share),'calculated':str(stated)},'engine_expression':{'op':'mul','args':[{'ref':'@alloc'},{'ref':'@role_rate'},{'ref':'@share'}]}}
     return result
 
 

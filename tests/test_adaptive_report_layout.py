@@ -54,3 +54,56 @@ def test_contiguous_actual_report_field_lists_cannot_be_discarded_as_context():
     obligations,_=validate_clause_chunk(units,proposals)
     plan=report_plan(obligations)
     assert {v['label'] for v in plan['base']}=={'原始净额','达成比例','达成系数','计奖金额','待分配金额'}
+
+
+def test_traceability_and_authorization_sentences_are_not_column_names():
+    rules={
+        'actual':{'quote':'原始列：任务号、税前金额、进度','phase':'export'},
+        'formula':{'quote':'计算列：合计（税前金额×进度）、匹配列（项目编号）','phase':'export'},
+        'audit':{'quote':'输出结构以《验收规范.md》原文为准。每项计算公式、参数来源及任务、人员、对账结果均需可追查。上述口径不授权使用参考金额，也不允许跳过结果复核。','phase':'export'},
+        'audit_single':{'quote':'记录来源、计算依据、人员及资金结果均需可追溯。','phase':'export'},
+    }
+    plan=report_plan(rules);assert {c['label'] for c in plan['base']}=={'任务号','税前金额','进度'}
+    assert [x['label'] for x in plan['derived']]==['合计']
+    assert [x['label'] for x in plan['identity']]==['匹配列（项目编号）']
+    basis={'key_fields':['task'],'metric_fields':{'amount':'税前金额','stage':'进度'}}
+    candidate={'aliases':{'任务号':{'key':'task'},'税前金额':{'ref':'amount'},'进度':{'ref':'stage'},
+        '匹配列（项目编号）':{'key':'invented_id'},'合计':{'ref':'unused'}}}
+    repairs=[];aliases=normalize_aliases(candidate,plan,basis,repairs=repairs)
+    assert set(aliases)=={'任务号','税前金额','进度'} and len(repairs)==2
+    layout=build_report_layout(plan,rules,aliases,basis,None);validate_layout(layout,basis)
+    assert {'audit','audit_single'}<=set(layout['rules']) and 'audit' in layout['sections']['trace']['rules']
+    assert len(layout['columns'])==5 and all('授权' not in c['label'] for c in layout['columns'])
+
+
+def test_report_aliases_repair_all_protocol_references_and_actual_requirements_before_review():
+    rules={'out':{'quote':'原始列：人员编号、部门、姓名、资格、应发原值、本期实发','phase':'export'}}
+    plan=report_plan(rules)
+    basis={'key_fields':['recipient'],'metric_fields':{'source:staff:department':'department','source:staff:label':'display_name',
+        'eligible':'资格校验（真实原文）','pay_before':'应发原值','pay_final':'本期实发'}}
+    requirements={'bindings':[{'label':'本期实发','source':{'ref':'pay_final'},'rules':['out'],'kind':'actual_metric_label'}]}
+    candidate={'aliases':{'人员编号':{'ref':'recipient'},'部门':{'key':'department'},'姓名':{'key':'display_name'},
+                           '资格':{'key':'eligible'},'应发原值':{'key':'pay_before'}}}
+    changes=[];normalized=normalize_aliases(candidate,plan,basis,requirements=requirements,repairs=changes)
+    assert normalized=={'人员编号':{'key':'recipient'},'部门':{'ref':'source:staff:department'},'姓名':{'ref':'source:staff:label'},
+        '资格':{'ref':'eligible'},'应发原值':{'ref':'pay_before'},'本期实发':{'ref':'pay_final'}}
+    assert len(changes)==6
+    # The exact same common reference repair also protects the unrestricted
+    # layout path, rather than being baked into one scoped report prompt.
+    layout=build_report_layout(plan,rules,normalized,basis,None)
+    layout['columns'][1]['source']={'key':'department'};validate_layout(layout,basis)
+    assert layout['columns'][1]['source']=={'ref':'source:staff:department'}
+
+
+def test_report_aliases_reject_ambiguous_names_and_return_all_bad_columns():
+    rules={'out':{'quote':'原始列：项目号、原始金额、实际金额、说明','phase':'export'}};plan=report_plan(rules)
+    basis={'key_fields':['id','same'],'metric_fields':{'one':'same','two':'same','money':'真实金额'}}
+    candidate={'aliases':{'项目号':{'ref':'id'},'原始金额':{'ref':'unknown'},'实际金额':{'ref':'same'}}}
+    with pytest.raises(ProgramError) as caught:normalize_aliases(candidate,plan,basis)
+    detail=caught.value.details
+    assert {x['column'] for x in detail['invalid_columns']}=={'原始金额','实际金额'} and detail['missing']==['说明']
+    assert candidate['aliases']['项目号']=={'key':'id'}
+    assert len(next(x['actual_candidates'] for x in detail['invalid_columns'] if x['column']=='实际金额'))==3
+    candidate={'aliases':{'项目号':{'key':'id'},'原始金额':{'ref':'money'},'实际金额':{'ref':'money'},'说明':{'key':'same'},'杜撰列':{'ref':'money'}}}
+    with pytest.raises(ProgramError) as caught:normalize_aliases(candidate,plan,basis)
+    assert caught.value.details['extra']==['杜撰列']

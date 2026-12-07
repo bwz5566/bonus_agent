@@ -292,6 +292,57 @@ def direct_scope_check(proof,program,basis):
         raise ProgramError('实际制度要求保留全部本期人员（含零金额）；当前主集合存在被过滤或合并的人员，需将资格条件用于计奖金额而不是删除人员。',owner='scope_mapping',kind='coverage',details={'failure_code':'direct_primary_population','source_rows':len(expected),'population_rows':len(program._population_rows),'calculated_people':len(basis['projects']),'source_proof':proof['include_all']})
 
 
+def direct_primary_recipient_contract(catalog,saved,basis,obligations,datasets):
+    """Construct only the already-proved identity handoff, not another award.
+
+    A reviewed person-primary contract, exact one-person key, and unique
+    physical name/ID columns suffice for a one-to-one 100% handoff. A
+    separate roster obligation, ambiguous name, or different data grain
+    retains the ordinary reviewed roster-binding path.
+    """
+    from bonus_agent.adaptive_sources import physical_field_columns
+    from openpyxl.utils import column_index_from_string
+    primary=basis.get('primary_grain_proof') or {}
+    if primary.get('mode')!=DIRECT or not primary.get('contract_version') or not primary.get('no_pool') or not primary.get('final_payable'):return None
+    rules={rid:r for rid,r in obligations.items() if r.get('phase')=='roster'}
+    def exact_quote(q):return _text(q).strip('。.;；')
+    handoff={(e['unit'],exact_quote(e['quote'])) for e in primary.get('handoff',[])}
+    if not rules or any(r.get('formula') or r.get('operation')!='assignment' or (r['unit'],exact_quote(r['quote'])) not in handoff for r in rules.values()):return None
+    pop=saved.get('parts',{}).get('scope_mapping',{}).get('population',{});did=pop.get('dataset');ds=datasets.get(did,{})
+    keys=pop.get('keys',[]);fields=ds.get('fields',{});grain=ds.get('grain',{})
+    ids=[k for k in keys if fields.get(k,{}).get('kind')=='id']
+    if keys!=basis.get('key_fields') or len(ids)!=1 or grain.get('kind')!='unique' or set(grain.get('keys',[]))!=set(keys) or not ds.get('sources'):return None
+    identity=ids[0];candidates={}
+    def physical(source,field):
+        cols=physical_field_columns(source,field)
+        if field not in source.get('columns',{}) or len(cols)!=1:return None
+        try:
+            col=cols[0];index=column_index_from_string(col) if isinstance(col,str) else col
+            sheet=catalog.sheet(source);heading=sheet.header_label(source,index,verify=True)
+            return {'file':sheet.file,'sheet':sheet.id,'header_row':source['header_row'],'column':col,'header':str(heading)}
+        except (ProgramError,KeyError,ValueError,TypeError,IndexError):return None
+    for field,f in fields.items():
+        if field in keys or f.get('kind') not in ('text','id'):continue
+        sources=[]
+        for src in ds['sources']:
+            name=physical(src,field);idcol=physical(src,identity)
+            if not name or not idcol or name['column']==idcol['column']:break
+            heading=re.sub(r'[\s_-]+','',unicodedata.normalize('NFKC',name['header'])).casefold()
+            if not re.fullmatch(r'(?:(?:员工|人员|职员|职工|个人|收款人|参与者|受益人|工人)?姓名|(?:员工|人员|职员|职工|个人)名称|name|fullname|employeename|staffname|personname|recipientname|workername)',heading):break
+            sources.append({'name':name,'identity':idcol})
+        if len(sources)==len(ds['sources']):candidates[field]=sources
+    if len(candidates)!=1:return None
+    name,sources=next(iter(candidates.items()));rids=sorted(rules)
+    roster={'roles':{'source_primary_recipient':{'label':'员工本人（最终应得直接归属）','rate':1,'rules':rids,
+                'recipients':{'kind':'columns','dataset':did,'match':{k:{'key':k} for k in keys},'pairs':[{'name':name,'id':identity}],
+                    'missing_share':'single','default_share':1,'missing':'error','duplicates':'error','rules':rids}}},
+            'rounding':{'when':'none','digits':basis['funding']['summary_digits'],'rules':[]},
+            'rules':rids,'parameters':{},'schedules':{},'formula_bindings':{},'distribution_kind':'direct','person_program_required':False}
+    proof={'kind':'verified_primary_identity_handoff','dataset':did,'primary_keys':keys,'identity_field':identity,'name_field':name,
+        'actual_sources':sources,'handoff_rules':{rid:rules[rid]['quote'] for rid in rids},'no_pool':primary['no_pool']}
+    return {'roster':roster,'proof':proof}
+
+
 def direct_funding_check(proof,program,obligations,formula_bindings):
     if not proof:return {}
     from bonus_agent.recovery import fingerprint

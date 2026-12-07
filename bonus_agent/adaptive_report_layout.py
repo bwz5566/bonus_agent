@@ -45,7 +45,12 @@ def explicit_project_columns(rules):
         if "|" in quote or re.search(r"每个角色|每个员工|每个人|人员合计|核算类型|分组汇总|工作表|模块放在|表格放在",quote):continue
         prefix=re.search(r"(?:原始列|计算列|计算字段|备注列|项目列|输出列|项目字段|订单字段|合同字段)(?:\s*[（(][^）)\n]*[）)])?\s*[：:]",quote)
         raw=quote[prefix.end():] if prefix else quote
-        if not prefix and (":" in raw or "：" in raw or "、" not in raw or re.search(r"因为|必须|按照|不得|若|如果|补发|需要|每个|每笔|列示|汇总",raw)):continue
+        # An unheaded continuation may be an actual comma-delimited field
+        # list. Multiple complete sentences or a traceability/authorization
+        # instruction mentioning several subjects are NOT column names.
+        # Keep the rule for section and independent report coverage instead.
+        if not prefix and (":" in raw or "：" in raw or "、" not in raw or re.search(r"[。；;\n]",raw.rstrip(' 。；;\n')) or
+            re.search(r"因为|必须|按照|不得|若|如果|补发|需要|每个|每笔|列示|汇总|均需|须可|应可|需可|为准|不授权|不允许|可追查|可追溯",raw)):continue
         labels=split_fields(raw)
         if len(labels)<2 or any(len(label)>62 or re.search(r"需要|应当|按照|根据|如果|必须|每个项目|一行|不能|不可以",label) for label in labels):continue
         for label in labels:
@@ -131,25 +136,71 @@ def report_plan(rules,*,direct_primary=False,automatic_labels=()):
     return {"columns":columns,"base":base,"derived":derived,"identity":identity,**({'automatic':automatic} if automatic else {})}
 
 
-def normalize_aliases(candidate,plan,basis):
+def normalize_field_source(source,keys,metrics):
+    """Resolve a report-only reference from the actual symbol directory.
+
+    A valid explicitly typed ID is unchanged. An invalid key/ref tag or an
+    exact existing metric display name can be repaired only if it identifies
+    ONE actual source. Never use fuzzy names, similar amounts, or choose
+    between two matching metrics/keys. This does not create a new metric.
+    """
+    if isinstance(source,str):kind,value=None,source
+    elif isinstance(source,dict) and len(source)==1:kind,value=next(iter(source.items()))
+    else:return None,[]
+    if kind not in (None,'key','ref') or not isinstance(value,str):return None,[]
+    if kind=='key' and value in keys or kind=='ref' and value in metrics:return {kind:value},[]
+    options=set()
+    if value in keys:options.add(('key',value))
+    if value in metrics:options.add(('ref',value))
+    if isinstance(metrics,dict):
+        options.update(('ref',mid) for mid,label in metrics.items() if isinstance(label,str) and norm(label)==norm(value))
+    candidates=[{k:v} for k,v in sorted(options)]
+    return (candidates[0] if len(candidates)==1 else None),candidates
+
+
+def normalize_aliases(candidate,plan,basis,*,requirements=None,repairs=None):
     if isinstance(candidate,dict) and isinstance(candidate.get("notes"),str):candidate.pop("notes")
     contract(candidate,required=("aliases",),label="真实报表字段别名",owner="export")
-    aliases=candidate["aliases"];known={alias_norm(x["label"]):x["label"] for x in plan["base"]}
-    if not isinstance(aliases,dict) or len(aliases)!=len(known) or set(alias_norm(k) for k in aliases)!=set(known):
-        raise ProgramError("输出别名需逐项绑定全部实际要求的基础列，派生列和角色列由程序生成",owner="export",kind="coverage",
-                           details={"missing":sorted(set(known)-{alias_norm(k) for k in aliases}) if isinstance(aliases,dict) else list(known)})
-    actual={}
+    repairs=repairs if repairs is not None else [];aliases=candidate['aliases'];base=[x['label'] for x in plan['base']]
+    known={norm(x):x for x in base};generated={x['label'] for role in ('derived','identity','automatic') for x in plan.get(role,[])}
+    generated.update(x['label'] for x in plan['columns'] if norm(x['label']) not in known)
+    def label_match(label):
+        if norm(label) in known:return known[norm(label)]
+        options=[v for v in base if alias_norm(v)==alias_norm(label)]
+        return options[0] if len(options)==1 else None
+    authoritative={b['label']:b for b in (requirements or {}).get('bindings',[]) if b['label'] in base}
+    if not isinstance(aliases,dict):raise ProgramError('报表别名必须为实际列名称到来源的对象',owner='export',kind='coverage',details={'missing':base})
+    supplied={};extra=[];duplicate=[]
     for label,source in aliases.items():
-        if isinstance(source,str):
-            kinds=[kind for kind,available in (("key",basis["key_fields"]),("ref",basis["metric_fields"])) if source in available]
-            if len(kinds)==1:source={kinds[0]:source}
-        if not isinstance(source,dict) or len(source)!=1:
-            raise ProgramError(f"报表列 {label!r} 缺少真实键或指标",owner="export")
-        kind,value=next(iter(source.items()))
-        if kind not in ("key","ref") or value not in (basis["key_fields"] if kind=="key" else basis["metric_fields"]):
-            raise ProgramError(f"报表列 {label!r} 引用不存在的已核算字段 {source}",owner="export",kind="binding")
-        actual[known[alias_norm(label)]]=source
-    candidate["aliases"]=actual
+        actual_label=label_match(label)
+        if not actual_label:
+            if norm(label) in {norm(x) for x in generated}:
+                repairs.append({'column':label,'before':source,'after':None,'proof':{'kind':'program_generated_report_column'}});continue
+            extra.append(label);continue
+        if actual_label in supplied:duplicate.append(actual_label);continue
+        supplied[actual_label]=source
+    if extra or duplicate:raise ProgramError('输出候选含未要求或重复的真实列名；程序生成的派生/身份列不需要别名',owner='export',kind='coverage',
+        details={'extra':sorted(extra),'duplicate':sorted(duplicate),'missing':sorted(set(base)-set(supplied)-set(authoritative))})
+    actual={};invalid=[];missing=[]
+    for label in base:
+        source=supplied.get(label)
+        if label in authoritative:
+            witness=authoritative[label];expected=witness['source']
+            if source!=expected:repairs.append({'column':label,'before':source,'after':expected,'proof':witness});source=expected
+        elif label not in supplied:
+            missing.append(label);continue
+        resolved,options=normalize_field_source(source,basis['key_fields'],basis['metric_fields'])
+        if resolved is None:
+            actual[label]=source;invalid.append({'column':label,'source':source,'actual_candidates':options});continue
+        if source!=resolved:repairs.append({'column':label,'before':source,'after':resolved,'proof':{'kind':'unique_actual_report_symbol','candidates':options}})
+        actual[label]=resolved
+    # Preserve all repaired fields, and return ALL actual missing/invalid
+    # references in one counterexample rather than asking Pro to fix one key
+    # tag on each call. Unknown or ambiguous business choices stay rejected.
+    candidate['aliases']=actual
+    if invalid:raise ProgramError('报表列引用不存在或无法唯一确定的已核算字段：'+str([x['column'] for x in invalid]),owner='export',kind='binding',
+        details={'invalid_columns':invalid,'missing':missing,'actual_keys':list(basis['key_fields']),'actual_metrics':basis['metric_fields']})
+    if missing:raise ProgramError('输出别名需逐项绑定全部实际要求的基础列，派生列和角色列由程序生成',owner='export',kind='coverage',details={'missing':missing})
     return actual
 
 

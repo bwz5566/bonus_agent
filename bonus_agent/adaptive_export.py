@@ -25,7 +25,7 @@ from openpyxl.utils.datetime import to_excel
 from bonus_agent.recovery import fingerprint
 from bonus_core.data.period import Period
 from bonus_core.engine.adaptive import ProgramError,contract,names
-from bonus_agent.adaptive_report_layout import validate_display_expr,display_value,norm as report_norm
+from bonus_agent.adaptive_report_layout import validate_display_expr,display_value,normalize_field_source,norm as report_norm
 from bonus_agent.adaptive_report_contract import (derive_report_requirements,enforce_report_requirements,
     report_rules_from_state,report_context,monthly_summary,VERSION as REPORT_CONTRACT_VERSION)
 
@@ -75,10 +75,13 @@ def validate_layout(layout,basis,settlement=None,record_details=None,outcome_det
         contract(item,required=('label','expr','formula','rules','definition'),label='只读展示公式',owner='export')
         if not isinstance(mid,str) or mid in metrics:raise ProgramError('展示公式不能覆盖已核验计算指标',owner='export')
         validate_display_expr(item['expr'],basis)
-    def normalize_column(col):
+    def normalize_column(col,ks,ms):
         if isinstance(col,dict) and 'source' not in col:
             direct=[k for k in ('key','ref') if k in col]
             if len(direct)==1:col['source']={direct[0]:col.pop(direct[0])}
+        if isinstance(col,dict):
+            source,_=normalize_field_source(col.get('source'),ks,ms)
+            if source is not None:col['source']=source
     def member(src,ks,ms):
         if not isinstance(src,dict) or len(src)!=1:return False
         k,v=next(iter(src.items()))
@@ -88,7 +91,7 @@ def validate_layout(layout,basis,settlement=None,record_details=None,outcome_det
         from bonus_agent.adaptive_outcome import verify_outcome_explanations
         verify_outcome_explanations(outcome_details,basis,layout['columns'])
     for col in layout['columns']:
-        normalize_column(col)
+        normalize_column(col,keys,basis['metric_fields'])
         contract(col,required=('label','source','rules'),label='报表列',owner='export')
         src=col['source']
         if not isinstance(src,dict) or len(src)!=1:raise ProgramError('报表列必须指向实际指标或项目键',owner='export')
@@ -115,7 +118,7 @@ def validate_layout(layout,basis,settlement=None,record_details=None,outcome_det
         if group['layer'] not in layers:raise ProgramError(f'分组「{group["label"]}」引用了其它层级或不存在的列/指标',owner='export')
     person_labels=set()
     for col in layout.get('person_columns',[]):
-        normalize_column(col)
+        normalize_column(col,person_keys,pb.get('metric_fields',{}))
         contract(col,required=('label','source','rules'),label='人员层报表列',owner='export')
         src=col['source']
         if not isinstance(src,dict) or len(src)!=1:raise ProgramError('人员列必须对应已核算人员指标',owner='export')

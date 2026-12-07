@@ -4710,7 +4710,12 @@ def replay_settlement(catalog,saved,roster,period,*,basis=None,overrides=(),attr
                 or any(roster['parameters'].get(k)!=v for k,v in source_parameters.items())):
             raise ProgramError('已保存人员合同与真实制度矩阵、类别或另期条件规则不一致',owner='roster',kind='coverage')
         if native.get('recipient_sources') is not None:
-            recognized=recognize_native_recipients(catalog,matrix,native_rules,datasets,current)
+            # Legacy unique-grain contracts retain their frozen evidence.
+            # New observed detail grain or multi-name priority clauses must
+            # be independently re-proved against current physical sources.
+            observed=any(v.get('actual_wide_key_uniqueness') or any(src.get('actual_text_priority_rules') for src in v['sources'])
+                         for v in native['recipient_sources'].values())
+            recognized=recognize_native_recipients(catalog,matrix,native_rules,datasets,current,period=period if observed else None)
             if recognized!=native['recipient_sources'] or any(roster['roles'][k]['label']!=v['label'] or roster['roles'][k]['recipients']!=v['recipients'] for k,v in (recognized or {}).items()):
                 raise ProgramError('当前物理名单表头/相邻份额列不再支持已保存的人员来源合同',owner='roster',kind='binding')
     parameters=deepcopy(fragment['parameters']);schedules=deepcopy(fragment['schedules'])
@@ -4731,6 +4736,12 @@ def replay_settlement(catalog,saved,roster,period,*,basis=None,overrides=(),attr
         actual=source_direct_attribution(catalog,saved,obligations,rule_units(catalog,saved['inventory']))
         if actual!=stated or any(roster[k]!=v for k,v in proven_direct_roster(stated,current).items() if k in ('roles','rounding','rules','distribution_kind','person_program_required')):
             raise ProgramError('直接人员归属合同与当前实际原文、唯一主键或物理身份列不一致',owner='roster',kind='coverage',rules=stated['assignment_rules'])
+    if stated:=roster.get('source_primary_attribution'):
+        from bonus_agent.adaptive_primary import direct_primary_recipient_contract
+        actual=direct_primary_recipient_contract(catalog,saved,current,obligations,datasets)
+        if actual is None or actual['proof']!=stated or any(roster.get(k)!=v for k,v in actual['roster'].items()):
+            raise ProgramError('已独立计奖员工的直接归属与当前真实姓名、人员主键或本人归属原文不一致',owner='roster',kind='coverage',
+                rules=list(stated.get('handoff_rules',{})),details={'failure_code':'direct_primary_identity'})
     p.validate_roster(roster_plan)
     from bonus_agent.adaptive_rounding_contract import validate_shared_attribution
     validate_shared_attribution(current,roster_plan,roster.get('person_program_required'))
@@ -4777,9 +4788,24 @@ def replay_settlement(catalog,saved,roster,period,*,basis=None,overrides=(),attr
                     raise ProgramError('实际原文要求完整人员主表含零金额对象；人员核算全集不能只用有归属记录的员工或过滤原始主表',owner='roster',kind='coverage',rules=all_people,
                                        details={'population_dataset':population['dataset'],'source_rows':len(master.rows) if master else None,'actual_people':actual})
         verify_parameter_usage(roster['parameters'],roster['schedules'],{'roles':roster['roles'],'person':person_plan},obligations,owner='roster')
-        proof=coverage(obligations,{'roster':{k:v for k,v in roster.items() if k!='native_matrix'}},phases=['roster'],formula_bindings=roster['formula_bindings'],metrics=p.metrics,
+        worked={}
+        if 'worked_examples' in roster:
+            from bonus_agent.adaptive_role_matrix import recipient_worked_examples
+            worked=recipient_worked_examples(obligations)
+            if worked!=roster['worked_examples']:
+                raise ProgramError('实际原文的角色份额示例证明已变化，不能继续沿用旧例或把示例金额当成本期金额',owner='roster',kind='coverage',
+                    rules=list(worked),details={'failure_code':'recipient_worked_example'})
+        components={'roster':{k:v for k,v in roster.items() if k!='native_matrix'}}
+        proof=coverage(obligations,components,phases=['roster'],formula_bindings=roster['formula_bindings'],metrics=p.metrics,
                    parameters=p.inputs.parameters,keys=p.keys,roles=roster['roles'],person_metrics=pm,person_keys=pk,
-                   required_ids=set(obligations)-set(shared_rounding) if shared_rounding else None)
+                   required_ids=set(obligations)-set(shared_rounding)-set(worked) if shared_rounding or worked else None)
+        if worked:
+            # The real policy still has to be attached to an actual roster
+            # component. Only the explicitly illustrative numeric equality
+            # is a validation proof rather than a production formula.
+            examples=coverage(obligations,components,phases=['roster'],required_ids=set(worked),validate_literals=False)
+            for rid,witness in worked.items():examples[rid]['execution_evidence']=witness
+            proof.update(examples);settlement['recipient_worked_examples']=deepcopy(worked)
         if shared_rounding:
             proof.update(shared_rounding_coverage(obligations,shared_rounding,'roster'))
             settlement['shared_rounding_proof']=shared_rounding
@@ -4791,6 +4817,7 @@ def replay_settlement(catalog,saved,roster,period,*,basis=None,overrides=(),attr
             for rid in deferred['rules']:proof[rid]['applicability']=deferred
         settlement['rule_coverage']=proof
         if roster.get('source_direct_attribution'):settlement['source_direct_attribution']=deepcopy(roster['source_direct_attribution'])
+        if roster.get('source_primary_attribution'):settlement['source_primary_attribution']=deepcopy(roster['source_primary_attribution'])
         settlement['deferred_rules']=deepcopy(roster.get('deferred_rules',[]))
         if native:
             settlement['native_role_proof']={'binding':native['binding'],'vectors':matrix['vectors'],'role_rows':matrix['rows'],
@@ -6216,6 +6243,32 @@ class AdaptiveCompiler:
                 read_datasets(self.catalog,v['datasets'],period=self.period,owner='roster')
             except ProgramError as exc:
                 exc.owner='roster';raise
+        # A reviewed person-primary graph has already computed the terminal
+        # amount for each unique employee. If the actual source name and ID
+        # columns and all material coverage are provable, there is no new
+        # role share or person-program interpretation for a model to invent.
+        # The normal full settlement replay and subsequent independent review
+        # are mandatory; ambiguous/extra roster obligations stay on the
+        # ordinary model-binding path.
+        from bonus_agent.adaptive_primary import direct_primary_recipient_contract
+        direct_source=direct_primary_recipient_contract(self.catalog,saved,basis,obligations,datasets) if direct_grain and not overrides else None
+        if direct_source:
+            mapping={'datasets':{}}
+            try:valid_map(mapping)
+            except ProgramError:direct_source=None  # unused physical source still needs actual semantic binding
+        if direct_source:
+            roster=direct_source['roster'];witness=direct_source['proof']
+            full={**roster,'datasets':{},'source_primary_attribution':witness}
+            p,b,s,_=replay_settlement(self.catalog,saved,full,self.period,basis=basis,overrides=overrides,prepared=prepared)
+            for task,contract_value,reason in (
+                ('adaptive/roster/mapping',mapping,'实际已核验的人员主表包含本人姓名和唯一编号，完整材料覆盖重新验证，无新增名单源'),
+                ('roster',roster,'实际原文已证明人员本身是核算对象；按同一物理唯一编号归属已确认的本人实发100%，无第二次计奖或份额列')):
+                receipt={'status':'PASS','inputs':fingerprint(witness),'output':fingerprint(contract_value),'reviewer':'程序',
+                    'review':reason,'confidence':'deterministic_direct_primary_recipient'}
+                self.state.setdefault('specs',{})[task]=deepcopy(contract_value);self.state.setdefault('receipts',{})[task]=receipt;self.state.setdefault('task_owners',{})[task]='roster'
+                self.event(task,True,{'receipt':receipt,'actual_source_proof':witness,'action':'继续实际独立人员审核和最终Excel回读'})
+            self.state['adaptive_roster_contract']=deepcopy(full)
+            return p,b,s
         from bonus_agent.adaptive_material_disposition import context_source_options
         from bonus_agent.adaptive_reference_evidence import explicit_recipient_sources
         context_options=context_source_options(self.catalog,saved['inventory'],datasets,obligations)
@@ -6230,7 +6283,7 @@ class AdaptiveCompiler:
         # A role list is dynamic. The policy phase needs its own complete
         # evidence, but never the entire project-computation history.
         def valid_roster(v):
-            contract(v,required=('roles','rounding','rules','parameters','schedules','formula_bindings'),optional=('distribution_kind','person_program_required','native_matrix','deferred_rules'),label='人员归属计划',owner='roster')
+            contract(v,required=('roles','rounding','rules','parameters','schedules','formula_bindings'),optional=('distribution_kind','person_program_required','native_matrix','deferred_rules','worked_examples'),label='人员归属计划',owner='roster')
             if source_direct:
                 authoritative=proven_direct_roster(source_direct,basis)
                 if v!=authoritative:
@@ -6363,7 +6416,7 @@ class AdaptiveCompiler:
                 if shape not in examples and len(examples)<8:examples[shape]={'source':record.source,'fields':{k:record.values.get(k) for k in fields}}
             profiles[dsid]={'actual_rows':len(ds.rows),'nonempty_patterns':[{'fields':list(k),'rows':v} for k,v in count.items()],'representative_rows':list(examples.values())}
         combined={'roles':{},'parameters':params,'schedules':{},'formula_bindings':{}}
-        native_recipients=recognize_native_recipients(cat,matrix,rules,datasets,basis)
+        native_recipients=recognize_native_recipients(cat,matrix,rules,datasets,basis,period=self.period,actual_data=probe.inputs.datasets)
         for rid,rate in rates.items():
             role=scope['roles'][rid];chosen=set(role['rules'])|set(scope['global_rules'])|set(rate['rules'])
             role_rules={k:v for k,v in rules.items() if k in chosen}
@@ -6394,23 +6447,27 @@ class AdaptiveCompiler:
             combined['roles'][rid]=assembled(recipient)
         if native_recipients is not None:
             program_receipt('adaptive/roster/native_recipient_sources',native_recipients,{'source_bindings':native_recipients,'projects':len(basis['projects'])},
-                '实际同角色姓名表头及连续相邻份额列唯一确定；按项目真键匹配，文字份额优先及实际缺值规则逐对象核验通过')
+                '实际同角色姓名表头及连续相邻份额列唯一确定；核对实际物理项目键、文字份额优先和缺值规则，逐对象归属验证通过')
+        from bonus_agent.adaptive_role_matrix import recipient_worked_examples
+        worked=recipient_worked_examples(rules)
         def final_contract(v):
             contract(v,required=('rounding','rules','formula_bindings'),label='角色归属全局规则',owner='roster')
             result=deepcopy(combined);result.update(rounding=v['rounding'],rules=sorted(set(v['rules'])|set(scope['global_rules'])),formula_bindings=v['formula_bindings'],
                 distribution_kind='roles',person_program_required=scope['person_program_required'],native_matrix={'scope':scope,'binding':binding,'recipient_sources':native_recipients,'unit_contract_version':'role_units_v1'},deferred_rules=deferred)
+            if worked:result['worked_examples']=deepcopy(worked)
             return result
         explicit_rounding=infer_person_rounding(rules)
-        if explicit_rounding is not None and not scope['person_program_required'] and not any(r.get('formula') for r in rules.values()):
+        if explicit_rounding is not None and not scope['person_program_required'] and not any(r.get('formula') and rid not in worked for rid,r in rules.items()):
             final={'rounding':explicit_rounding,'rules':scope['global_rules'],'formula_bindings':{}}
             result=final_contract(final);validate_full(result)
-            program_receipt('roster',final,{'rounding_rule_sources':{k:rules[k]['quote'] for k in explicit_rounding['rules']},'roles':list(combined['roles']),'projects':len(basis['projects'])},
+            program_receipt('roster',final,{'rounding_rule_sources':{k:rules[k]['quote'] for k in explicit_rounding['rules']},'roles':list(combined['roles']),'projects':len(basis['projects']),**({'actual_worked_examples':worked} if worked else {})},
                 '原文明确人员累计舍入时点及位数，真实矩阵/名单覆盖和全对象双路径分配已经核验；仍需独立人员复核')
             return result
         final=self.ask('roster','roster',{'period':self.period,'roles':{rid:v['label'] for rid,v in combined['roles'].items()},
-                  'global_rules':{rid:rules[rid] for rid in scope['global_rules']},'other_current_formula_rules':{rid:r for rid,r in rules.items() if r.get('formula') and rid not in scope['deferred']},
+                  'global_rules':{rid:rules[rid] for rid in scope['global_rules']},'other_current_formula_rules':{rid:r for rid,r in rules.items() if r.get('formula') and rid not in scope['deferred'] and rid not in worked},
+                  **({'actual_worked_examples':worked} if worked else {}),
                   'separate_event_rules':deferred,'person_program_required':scope['person_program_required']},
-            '所有制度费率及人员名单已逐角色通过全对象验证。只绑定当前全局分配、人员累计舍入及明示金额公式。不要重新定义角色、费率或新增另期事件人员。输出{"rounding":{"when":"after_sum/per_record/none","digits":整数,"rules":[实际舍入条款ID]},"rules":[全局规则ID],"formula_bindings":{实际公式绑定（若无明示公式则{}）}}。如原文明确分配金额乘角色率乘个人份额，公式目标settlement_contribution，符号分别用ref @alloc/@role_rate/@share。',lambda v:validate_full(final_contract(v)))
+            '所有制度费率及人员名单已逐角色通过全对象验证。只绑定当前全局分配、人员累计舍入及明示金额公式。不要重新定义角色、费率或新增另期事件人员。actual_worked_examples中的原文明确示例已经由程序复算，不是本期金额公式，不要为示例数字建立formula_bindings。输出{"rounding":{"when":"after_sum/per_record/none","digits":整数,"rules":[实际舍入条款ID]},"rules":[全局规则ID],"formula_bindings":{实际公式绑定（若无明示公式则{}）}}。如原文明确分配金额乘角色率乘个人份额，公式目标settlement_contribution，符号分别用ref @alloc/@role_rate/@share。',lambda v:validate_full(final_contract(v)))
         return final_contract(final)
 
     def _compile_role_groups(self,basis,rules,units,datasets,fragment,validate_full,*,prepared=None):
@@ -6595,6 +6652,8 @@ class AdaptiveCompiler:
         if settlement.get('shared_rounding_proof'):
             payload['actual_shared_rounding_proof']={'approved_primary':basis['shared_rounding_proof'],'person':settlement['shared_rounding_proof']}
         if settlement.get('source_direct_attribution'):payload['actual_direct_attribution_proof']=settlement['source_direct_attribution']
+        if settlement.get('source_primary_attribution'):payload['actual_primary_identity_handoff']=settlement['source_primary_attribution']
+        if settlement.get('recipient_worked_examples'):payload['actual_recipient_worked_examples']=settlement['recipient_worked_examples']
         payload['approved_project_amounts']=[{'key':k,**{f:basis['projects'][k][f] for f in ('total','payable','alloc','destinations') if f in basis['projects'][k]}} for k in selected]
         if personal:=settlement.get('person_basis'):
             examples={}
@@ -6652,9 +6711,9 @@ class AdaptiveCompiler:
             if not complete_formula_evidence:payload['review_scope']['person_formula_evidence_complete']=False
         return payload,(
             '独立核对实际角色比例、名单唯一身份、所有分配去向及舍入。role_row_fields是每个complete_projects.rows数组的准确列顺序；source_files还原真实文件名。先看review_scope，若全体标志为false，complete_projects是有明确采样范围的完整项目例子，不可把样本之和与全体总额比较；程序已逐对象精确复核。若全体标志为true，逐项核对全部项目。'
-            '必须按identity_source_rules实际原文和identity_checks的人员身份字段核对；若原文允许姓名重名，则同名但不同唯一编号的人员不是冲突，不能合并。每项目只归一人是按该项目的实际身份数判断，不是要求不同员工的姓名不同。'
+            '必须按identity_source_rules实际原文和identity_checks的人员身份字段核对；若原文允许姓名重名，则同名但不同唯一编号的人员不是冲突，不能合并。每项目只归一人是按该项目的实际身份数判断，不是要求不同员工的姓名不同。若有actual_primary_identity_handoff，按实际物理姓名和唯一人员编号证明核算对象的已确认最终实发直接归本人，不再添加个人份额列或第二次人员计奖。'
             '若有独立人员核算层，基础归属不是应得或最终实发；personal_metric_directory与personal_metric_ids还原人员实际指标表达式及每个人的metric_values；actual_query_evidence给出本人的实际源值、坐标及查询结果。按该员工真实计奖系数及原文公式核验，绝不能用其他人的系数或假设系数为1。若要否定已双路径核对的字面公式结果，须说明哪个实际输入、关联、独立口径或原文绑定有错误，并指向那个真实字段/合同，而非将上游归属金额当最终应得。核对人员全集、汇总、计奖调整、实际抵扣及全过程资金去向。若有native_role_source_proof，重点独立核查物理制度表的类别列/条件分支、实际项目类别路由及同角色姓名与相邻份额字段；制度角色率和个人份额绝不可互换。核对separate_event_rules的实际条件证据；另期释放、赔付或单独决策政策不因存在文字就创造本期份额。若当前材料明确触发则给出实际来源反例。'
-            '若有actual_acceptance_checklist或actual_shared_rounding_proof，必须核对当前人员相关验收事项及两层实际舍入，任何其他扣款均须有真实原文授权；不得将单纯展示或检查说明当新的计算规则。'
+            '若有actual_acceptance_checklist或actual_shared_rounding_proof，必须核对当前人员相关验收事项及两层实际舍入，任何其他扣款均须有真实原文授权；不得将单纯展示或检查说明当新的计算规则。若有actual_recipient_worked_examples，核查写明的示例只证明共用金额乘积算子，真实本期金额仍来自实际已审批项目、真实角色表及名单份额，不能把示例数值原样用于本期。'
             '输出{"status":"PASS","reason":"具体来源和核验点"}或{"status":"REVISE","owner":"roster（或以实际前置原文/合同反例证明的责任节点）","reason":"实际错误","counterexample":{"rule_id":"实际提供的条款ID","quote":"实际连续原文","object":"有错的实际项目或人员编号","target":"确有错误的指标/字段","actual":"当前事实","expected":"按原文正确事实"}}或questions。')
 
     def build_report(self,basis,settlement,obligations,*,program=None):
@@ -6662,8 +6721,7 @@ class AdaptiveCompiler:
         from bonus_agent.adaptive_report_layout import report_plan,normalize_aliases,build_report_layout,alias_norm
         from bonus_agent.adaptive_record_detail import record_output_rules,ordinary_output_rules,record_profiles,build_record_details,missing_record_query_error
         from bonus_agent.adaptive_outcome import requested_outcome_fields,build_outcome_explanations
-        from bonus_agent.adaptive_report_contract import (derive_report_requirements,enforce_report_requirements,
-            normalize_report_aliases,report_context)
+        from bonus_agent.adaptive_report_contract import (derive_report_requirements,enforce_report_requirements,report_context)
         rules=_clauses_for(obligations,'export');saved=self.state['adaptive_basis_contract']
         self.record_details=None;self.outcome_details=None;self.state.pop('adaptive_record_detail_proof',None);self.state.pop('adaptive_outcome_proof',None);record_specs=[]
         if not rules:
@@ -6766,20 +6824,26 @@ class AdaptiveCompiler:
                         kind,ident=next(iter(source.items()))
                         if (kind=='key' and ident in basis['key_fields']) or (kind=='ref' and ident in basis['metric_fields']):suggestions.setdefault(label,source)
             def scoped_layout(v):
-                aliases=normalize_aliases(v,plan,basis)
-                record_report_repairs(normalize_report_aliases(aliases,requirements))
+                repairs=[]
+                aliases=normalize_aliases(v,plan,basis,requirements=requirements,repairs=repairs)
+                record_report_repairs(repairs)
                 return build_report_layout(plan,layout_rules,aliases,basis,settlement)
+            def valid_aliases(v):validate(scoped_layout(v))
+            archived_aliases=revalidated_case_draft(self.state,'adaptive/export/column_aliases','export',valid_aliases)
+            column_rules={v['rule'] for v in plan['columns']}
             reply=self.ask('adaptive/export/column_aliases','export',{'requested_columns':plan['base'],'project_keys':basis['key_fields'],
                     'available_metrics':basis['metric_fields'],'actual_funding':basis['funding'],'previous_actual_model_suggestions':suggestions,
                     'actual_report_requirements':requirements,
+                    'actual_non_column_report_rules':{rid:r['quote'] for rid,r in layout_rules.items() if rid not in column_rules},
                     'display_only_formulas':plan['derived'],'project_identity_columns':plan['identity'],
                     **({'actual_outcome_columns':outcome_fields} if outcome_fields else {}),
                     'automatic_sections':{'roles':list(self.state['adaptive_roster_contract']['roles']),'real_role_rows':len(settlement['rows']),
                         'named_and_pending_recipients':len(settlement['people']),'per_project_role_total_check':True}},
-                '只把requested_columns中的真实基础展示名称逐项绑定到已计算的项目key或ref；只输出{"aliases":{"真实要求列名":{"key":"实际项目键"}或{"ref":"实际指标ID"}}}。'
+                '只把requested_columns中的真实基础展示名称逐项绑定到已计算的项目key或ref；只输出{"aliases":{"真实要求列名":{"key":"实际项目键"}或{"ref":"实际指标ID"}}}。project_keys为实际key值清单；available_metrics是实际ref ID到描述的字典，即使指标是文本、日期或布尔值也仍使用ref及完整字典键，不能将描述或简称当作新项目键。'
                 'display_only_formulas由程序从原文及已核验数据生成，不要求模型创建指标；project_identity_columns直接引用实际项目编号。actual_outcome_columns的原因来自实际已执行的资金公式分支、约束和舍入，由程序生成，不编造解释或别名。角色人名、角色金额及实名/待分配汇总、末列资金核对已由实际结算和导出器自动生成，不是缺字段，不要返回它们或虚构人员指标。'
-                '核对实际资金去向与原文语义，区别项目毛额、暂扣后余额、实际可分配和真实冻结/欠款金额。不要变更计算或重复输出规则ID、公式、章节、missing_fields。',lambda v:validate(scoped_layout(v)),
-                archive_epoch='report-aliases:'+fingerprint({'plan':plan,'keys':basis['key_fields'],'metrics':basis['metric_fields'],'requirements':requirements}))
+                'actual_non_column_report_rules是原文的汇总、审计或章节要求，校验程序自动生成的实际汇总与追溯是否覆盖它们，不把这些句子拆成列。核对实际资金去向与原文语义，区别项目毛额、暂扣后余额、实际可分配和真实冻结/欠款金额。不要变更计算或重复输出规则ID、公式、章节、missing_fields。',valid_aliases,
+                archive_epoch='report-aliases-v2:'+fingerprint({'plan':plan,'keys':basis['key_fields'],'metrics':basis['metric_fields'],'requirements':requirements}),
+                **({'case_archive_draft':archived_aliases} if archived_aliases else {}))
             layout=scoped_layout(reply);validate(layout)
             self.state['adaptive_output_contract']=layout
             self.state['adaptive_output_coverage']=coverage(obligations,{'export':layout},phases=['export'],formula_bindings=layout['formula_bindings'],
