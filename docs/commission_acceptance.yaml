@@ -34,6 +34,7 @@ inputs:
       checker: 本次获准的独立复核模型
       remaining_tokens: 从本次获准额度扣除已用和发送状态未知的预留，续跑前更新
       remaining_seconds: 有约定时限时填写剩余秒数，同时记录绝对截止时间
+      unlimited_job_time: 仅在用户明确授权不设整案时限时为true，传入--max-seconds 0；token和单次请求恢复保护仍生效
       max_steps: 本次运行的剩余步数上限
 
 execution:
@@ -83,7 +84,9 @@ commands:
     $options = @('auto', '--no-memory', '--period', $r.period, '--model', $r.model, '--checker', $r.checker, '--max-steps', $r.max_steps, '--max-tokens', $r.remaining_tokens, '--out', $r.case_dir)
     if ($r.scenario) { $options += @('--scenario', $r.scenario) }
     if ($r.scenario_dir) { $options += @('--scenario-dir', $r.scenario_dir) }
-    if ($null -ne $r.remaining_seconds) {
+    if ($r.unlimited_job_time -eq $true) {
+      $options += @('--max-seconds', '0')
+    } elseif ($null -ne $r.remaining_seconds) {
       if ($r.remaining_seconds -le 0) { throw '本轮时间已用尽' }
       $options += @('--max-seconds', $r.remaining_seconds)
     }
