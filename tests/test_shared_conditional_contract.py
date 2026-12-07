@@ -39,3 +39,44 @@ def test_two_arithmetic_branches_are_one_actual_output_not_two_inconsistent_form
     rules,_=validate_clause_chunk(unit,proposal)
     assert literal_branch_pair(rules['U:1']['quote'])['expressions']==['基数*0','基数*系数']
     assert literal_branch_pair(q.replace('员工符合资格','员工在岗')) is None
+
+
+def test_actual_complete_category_source_accepts_guarded_two_branch_and_rejects_unseen_values():
+    from bonus_agent.adaptive_paired_category import actual_paired_category_contracts
+    from types import SimpleNamespace
+    q,d,o,m,b,_=fixture()
+    # Concrete current source metadata and the complete, distinct objects.
+    # The formula names and its payment/acceptance values are not built in.
+    src={'sheet':'S','header_row':1,'columns':{'status':'A'}}
+    scope={'population':{'dataset':'details','keys':['id']},'datasets':{'details':{'fields':{'status':{'kind':'text','nullable':True}},'sources':[src]}}}
+    class SourceSheet:
+        file='source.xlsx';name='actual'
+        def header_values(self,source):return ['验收状态']
+    cat=SimpleNamespace(sheet=lambda source:SourceSheet())
+    mid='source:details:status';query={'dataset':'$project','aggregate':'unique','match':{},'value':{'field':'status'},'empty':'null','nulls':'ignore','duplicates':'identical'}
+    m[mid]={'type':'text','expr':{'query':query},'owner':'scope_mapping','rules':[]}
+    def evidence(values):
+        groups={(str(i),):[SimpleNamespace(values={'status':v},source=f'actual!A{i+2}')] for i,v in enumerate(values)}
+        p=SimpleNamespace(prepare_population=lambda:(groups,{}))
+        return actual_paired_category_contracts(cat,scope,m,{'U:1':d},p)['U:1']
+    proof=evidence(['未验收','已验收','已验收'])
+    assert proof['actual_objects']==3 and proof['exhaustive'] and proof['metric']==mid
+    cond={'op':'eq','args':[{'ref':mid},'未验收']};other={'op':'eq','args':[{'ref':mid},'已验收']}
+    simple={'op':'if','args':[cond,{'ref':'gross'},{'ref':'partial'}]}
+    guarded={'op':'if','args':[cond,{'ref':'gross'},{'op':'if','args':[other,{'ref':'partial'},None]}]}
+    for actual in (simple,guarded):
+        binding=deepcopy(b)
+        assert verify_paired_literal(d,binding,actual,m,o,{},rule_id='U:1',physical_condition=proof)==actual
+        assert binding['paired_condition']['mode']=='physical_exhaustive_categories' and binding['path']==[]
+        assert binding['paired_condition']['true_source_condition']==d['conditions'][0]
+        assert verify_paired_literal(d,binding,actual,m,o,{},rule_id='U:1',physical_condition=proof)==actual
+    for values in (['未验收',None],['已验收','待核对']):
+        pp=evidence(values);assert not pp['exhaustive']
+        with pytest.raises(ProgramError,match='实际.*状态|当前.*类别|未覆盖'):
+            verify_paired_literal(d,deepcopy(b),simple,m,o,{},rule_id='U:1',physical_condition=pp)
+    bad=deepcopy(guarded);bad['args'][2]['args'][0]=cond
+    with pytest.raises(ProgramError):verify_paired_literal(d,deepcopy(b),bad,m,o,{},rule_id='U:1',physical_condition=proof)
+    swapped=deepcopy(simple);swapped['args'][1:]=list(reversed(swapped['args'][1:]))
+    with pytest.raises(ProgramError):verify_paired_literal(d,deepcopy(b),swapped,m,o,{},rule_id='U:1',physical_condition=proof)
+    damaged=deepcopy(m);damaged[mid]['expr']['query']['match']={'status':'已验收'}
+    with pytest.raises(ProgramError):verify_paired_literal(d,deepcopy(b),simple,damaged,o,{},rule_id='U:1',physical_condition=proof)

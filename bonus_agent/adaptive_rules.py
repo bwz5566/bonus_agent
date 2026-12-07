@@ -2074,7 +2074,7 @@ def conditional_binding_symbols(definition,binding,actual):
     return symbols
 
 
-def verify_paired_literal(definition,binding,actual,metrics,obligations,parameters,*,rule_id):
+def verify_paired_literal(definition,binding,actual,metrics,obligations,parameters,*,rule_id,physical_condition=None):
     """Prove actual complementary branches and a real condition consumer.
 
     Separate branch lexing is essential: a source's two names for the same
@@ -2094,6 +2094,15 @@ def verify_paired_literal(definition,binding,actual,metrics,obligations,paramete
             mid=tree.get('ref') if isinstance(tree,dict) and set(tree)=={'ref'} else None
             if mid is None or mid in seen or mid not in metrics:return False
             seen.add(mid);tree=metrics[mid]['expr']
+    from bonus_agent.adaptive_paired_category import category_pair_branches
+    if category:=category_pair_branches(definition,actual,metrics,physical_condition):
+        i,yes,no,condition=category
+        if not equal_branch(yes,branches[i]) or not equal_branch(no,branches[1-i]):
+            raise ProgramError('实际状态的两个金额分支与对应原文算式不一致，不能互换或以同额代替',kind='coverage')
+        if 'paired_condition' in binding and binding['paired_condition']!=condition:
+            raise ProgramError('同一原文条件的已登记实际来源与当前完整状态覆盖不一致')
+        binding['paired_condition']=condition;binding['path']=[]
+        return actual
     orders=[]
     if equal_branch(yes,branches[0]) and equal_branch(no,branches[1]):orders.append(0)
     if equal_branch(yes,branches[1]) and equal_branch(no,branches[0]):orders.append(1)
@@ -2195,7 +2204,7 @@ def verify_parameter_usage(parameters,schedules,expressions,obligations,*,owner)
 
 
 def coverage(obligations,components,*,phases,formula_bindings=None,metrics=None,parameters=None,
-             keys=(),roles=None,validate_literals=True,required_ids=None,financial_metrics=None,person_metrics=None,person_keys=(),program_evidence=None):
+             keys=(),roles=None,validate_literals=True,required_ids=None,financial_metrics=None,person_metrics=None,person_keys=(),program_evidence=None,paired_category_evidence=None):
     """Every operative clause must attach to a real component in its phase.
 
     ``components`` contains only compiled datasets, source parameters, metrics,
@@ -2370,7 +2379,7 @@ def coverage(obligations,components,*,phases,formula_bindings=None,metrics=None,
                     binding=formula_bindings.get(definition);bound={normalized(k):v for k,v in b['symbols'].items()}.get(sym)
                     if binding is None or bound!={'ref':binding.get('target')}:
                         raise ProgramError(f'原文已将「{sym}」定义为一个完整金额指标，必须引用 {definition} 的定义目标，不可拆成其他加减项')
-                expected=verify_paired_literal(paired,b,actual,symbol_metrics,obligations,parameters,rule_id=rid) if paired else compile_conditional_literal(conditional,symbols) if conditional else parse_literal_formula(literal,parser_symbols)
+                expected=verify_paired_literal(paired,b,actual,symbol_metrics,obligations,parameters,rule_id=rid,physical_condition=(paired_category_evidence or {}).get(rid)) if paired else compile_conditional_literal(conditional,symbols) if conditional else parse_literal_formula(literal,parser_symbols)
                 if row_symbols:
                     def substitute(value):
                         if isinstance(value,dict):
@@ -2405,5 +2414,7 @@ def coverage(obligations,components,*,phases,formula_bindings=None,metrics=None,
                     actual=full_actual;b['path']=[]
                 if not _same_literal_tree(actual,expected,parameters):raise ProgramError(f'原文完整算式与实际计算树不同：原文 {literal!r} -> {expected!r}，执行 {actual!r}')
             except (ProgramError,KeyError,TypeError,IndexError,ValueError) as exc:
+                if isinstance(exc,ProgramError) and exc.details.get('failure_code')=='paired_category_uncovered':
+                    raise ProgramError(f'{rid} 公式覆盖失败：{exc}',owner=clause['phase'],kind=exc.kind,metric=exc.metric,rules=[rid],details=exc.details) from exc
                 raise ProgramError(f'{rid} 公式覆盖失败：{exc}',owner=clause['phase'],kind='coverage',rules=[rid]) from exc
     return {rid:{'clause':obligations[rid],'components':links[rid],**({'execution_evidence':program_evidence[rid]['execution_evidence']} if rid in program_evidence else {})} for rid in sorted(wanted)}
