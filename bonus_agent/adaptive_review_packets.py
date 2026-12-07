@@ -66,15 +66,16 @@ def project_program_owned_review(candidate,fields,*,owner='project_policy'):
     """Lossless review projection: editable draft plus exact read-only evidence.
 
     Only caller-declared, already verified dictionary leaves can be
-    separated. Array indexes never shift, the full actual contract remains
-    the approval identity, and every omitted leaf is actually transmitted
-    with its physical source proof in a different read-only section.
+    separated. A program-required list prefix stays visible with its actual
+    indices; optional suffix members remain editable. Array indexes never
+    shift, the full actual contract remains the approval identity, and every
+    omitted leaf is actually transmitted with its physical source proof.
     """
     def fail(message,**detail):raise ProgramError(message,owner=owner,kind='coverage',details={'failure_code':'program_owned_review_projection',**detail})
     if not isinstance(candidate,dict) or not isinstance(fields,list) or not fields:fail('程序只读审核视图缺少真实完整合同或字段证明')
     view=deepcopy(candidate);paths=[]
     for proof in fields:
-        if not isinstance(proof,dict) or set(proof)!={'path','value','source'} or not isinstance(proof['source'],dict) or not proof['source']:
+        if not isinstance(proof,dict) or set(proof) not in ({'path','value','source'},{'path','value','source','mode'}) or not isinstance(proof['source'],dict) or not proof['source'] or proof.get('mode','fixed') not in ('fixed','required_prefix'):
             fail('程序只读字段需有实际值、路径及真实来源证明')
         path=proof['path']
         if not isinstance(path,list) or not path or any(not isinstance(k,str) or not k for k in path):
@@ -83,11 +84,18 @@ def project_program_owned_review(candidate,fields,*,owner='project_policy'):
         paths.append(path);parent=view
         try:
             for k in path[:-1]:parent=parent[k]
-            if not isinstance(parent,dict) or parent[path[-1]]!=proof['value']:fail('已校验完整合同的只读值与当前实际来源证明不一致',path=path)
-            del parent[path[-1]]
+            if not isinstance(parent,dict):fail('已校验完整合同缺少实际字典字段',path=path)
+            if proof.get('mode')=='required_prefix':
+                required=proof['value'];actual=parent[path[-1]]
+                if not isinstance(required,list) or not required or not isinstance(actual,list) or actual[:len(required)]!=required:
+                    fail('实际列表缺少程序依据当前原件确定的必需只读前缀',path=path,required=required)
+            else:
+                if parent[path[-1]]!=proof['value']:fail('已校验完整合同的只读值与当前实际来源证明不一致',path=path)
+                del parent[path[-1]]
         except (KeyError,TypeError,IndexError):fail('已校验合同缺少真实只读字段',path=path)
     reconstructed=deepcopy(view)
     for proof in fields:
+        if proof.get('mode')=='required_prefix':continue
         parent=reconstructed
         for k in proof['path'][:-1]:parent=parent[k]
         parent[proof['path'][-1]]=deepcopy(proof['value'])
@@ -96,19 +104,41 @@ def project_program_owned_review(candidate,fields,*,owner='project_policy'):
         'full_candidate_digest':fingerprint(candidate),'editable_candidate_digest':fingerprint(view)}
 
 
-def validate_projected_review_patch(review,projection,*,owner,task):
+def validate_projected_review_patch(review,projection,*,owner,task,candidate=None):
     if not isinstance(review,dict) or review.get('status')!='REVISE':return
     patches=review.get('patches')
     if not isinstance(patches,list) or 'replacement' in review:
         raise ProgramError('只读来源审核仅允许修改真实可编辑字段的局部补丁，不能替换完整执行合同',owner=owner,kind='contract',
             details={'review_protocol':True,'task':task})
+    def blocked(path,proof):
+        raise ProgramError('审核补丁指向程序按当前实际原件生成的只读证据或必需规则前缀。只可修订真实可编辑字段及规则前缀之后的补充项；请核对该实际原文，不得删除已验证的执行证据。',owner=owner,kind='contract',
+            details={'review_protocol':True,'task':task,'path':path,'actual_program_owned_field':proof})
     for patch in patches:
         path=patch.get('path') if isinstance(patch,dict) else None
         if isinstance(path,list):
             for proof in projection['fields']:
+                if proof.get('mode')=='required_prefix':
+                    prefix=proof['path'];required=proof['value']
+                    if path==prefix:
+                        value=patch.get('value')
+                        if patch.get('op')!='set' or not isinstance(value,list) or value[:len(required)]!=required:blocked(path,proof)
+                    elif _prefix(prefix,path):blocked(path,proof)
+                    elif _prefix(path,prefix):
+                        i=path[len(prefix)]
+                        if type(i) is not int or i<len(required):blocked(path,proof)
+                    continue
                 if _prefix(path,proof['path']) or _prefix(proof['path'],path):
-                    raise ProgramError('审核补丁指向程序按当前实际原件生成的只读证据，不是可编辑候选字段。请独立核对实际来源及可编辑口径；不得因为编制格式未要求该字段而删除执行证据。',owner=owner,kind='contract',
-                       details={'review_protocol':True,'task':task,'path':path,'actual_program_owned_field':proof})
+                    blocked(path,proof)
+    if candidate is not None:
+        # The patch resolver also accepts a uniquely provable envelope or
+        # object shorthand. Verify the actual effect so those aliases never
+        # bypass ownership checks; no patch is committed by this preview.
+        from bonus_agent.commission_chain import apply_review_patches
+        try:after=apply_review_patches(candidate,patches,owner=owner)
+        except ProgramError:return  # the ordinary patch validator reports its precise format/path error
+        for proof in projection['fields']:
+            try:project_program_owned_review(after,[proof],owner=owner)
+            except ProgramError:blocked(proof['path'],proof)
 
 
 def mapping_review_needed(node,candidate):

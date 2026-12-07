@@ -18,6 +18,35 @@ def determined_native_bound_unit(form,percent_axis):
     return None
 
 
+def determined_native_rate_unit(form,*,raw_factor=False):
+    """The actual value header/values have their own unit, never the axis's."""
+    from bonus_agent.adaptive_role_units import heading_unit
+    from bonus_agent.adaptive_rules import normalized
+    if declared:=heading_unit(form['rate_label']):return declared
+    if all('%' in normalized(x) for x in form['rates']):return 'percent'
+    if all('‰' in normalized(x) for x in form['rates']):return 'permille'
+    if raw_factor:return 'raw'
+    return None
+
+
+def native_rate_floor_evidence(boundary,rule_quotes):
+    """A proved lowest-factor lookup, not a negative monetary amount policy."""
+    if not boundary or not boundary['rows'] or not rule_quotes:return None
+    row=boundary['rows'][0];anchor=Decimal(row['lower']) if row['lower'] is not None else Decimal(0)
+    probe=min(Decimal('-0.01'),anchor-Decimal('0.01'))
+    return {'rule_quotes':dict(rule_quotes),'first_actual_label':row['original_label'],'first_actual_raw_rate':row['raw_physical_rate'],
+        'normalized_below_first_probe':str(probe),'lookup_below':'first',
+        'amount_negative':'error','meaning':'output=rate按below选档；低于首档（包括实际适用的负观测）仍取首档系数。negative仅控制output=amount时的负金额乘算。此费率表没有授权负金额乘算，使用合法error值而非null；不影响任何rate查表。查不到观测值的业务兜底另在实际指标公式执行。'}
+
+
+def verify_native_rate_floor_execution(schedule,proof,*,owner,schedule_id):
+    if not proof:return
+    probe=Decimal(proof['normalized_below_first_probe'])
+    if schedule.method!='whole' or schedule.below!='first' or schedule.negative!='error' or not probe<schedule.steps[0][0] or bracket(probe,schedule.steps)!=schedule.steps[0]:
+        raise ProgramError('原文已确定的最低系数取档与实际查表合同不一致',owner=owner,kind='binding',metric=schedule_id,
+            details={'failure_code':'native_lowest_rate_execution','actual_floor':proof,'actual_steps':schedule.steps})
+
+
 def native_boundary_evidence(form,bound_unit,*,endpoint=None,continuous_amount=False):
     """Actual lower-index semantics, not a model-generated upper-flag list.
 

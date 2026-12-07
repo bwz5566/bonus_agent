@@ -300,7 +300,7 @@ def test_horizontal_native_rate_axes_keep_distinct_actual_row_obligations():
         ids=data['required_schedule_ids'];own=data['program_contract']['actual_form_rule_ownership']
         assert own=={'interval_T_r2':['A:1'],'interval_T_r3':['B:1']}
         assert '只读证据' in kw['review_instructions']
-        assert {tuple(p['path']) for p in kw['review_readonly_fields']}=={('schedules',sid,'layout') for sid in ids}
+        assert {('schedules',sid,'layout') for sid in ids}<={tuple(p['path']) for p in kw['review_readonly_fields']}
         result={'schedules':{sid:{'bound_unit':'raw','rate_unit':'raw','method':'whole','negative':'signed','below':'first',
              'includes':[True,True],'rules':['A:1','B:1','C:1','N:1']} for sid in ids}}
         validate(result)
@@ -337,3 +337,39 @@ def test_program_proven_native_boundary_array_is_readonly_with_actual_bracket_pr
     f,_=AdaptiveCompiler(cat,'2027-01',request,lambda *a:None,{})._compile_native_schedules('coefficient_policy',rules,units)
     actual,_=read_schedules(cat,f['schedules']);schedule,=actual.values()
     assert bracket(D('.50'),schedule.steps)[1]==D('1.0') and bracket(D('.75'),schedule.steps)[1]==D('.8')
+
+
+def test_native_factor_floor_protects_actual_mixed_fallback_clause_without_masking_missing_data():
+    from bonus_agent.adaptive_compiler import AdaptiveCompiler
+    from bonus_agent.adaptive_sources import read_schedules
+    from bonus_agent.adaptive_review_packets import project_program_owned_review,validate_projected_review_patch
+    from bonus_core.engine.commission import bracket
+    cat=Catalog([]);cat.tables['T']=ParameterTable('T','factor_policy.pptx',1,1,'制度项',
+        [['实际评分率范围','团队系数','个人系数'],['20%以上（含20%）','1.2','1.3'],['5-20%（含5%）','0.9','1'],['5%以下','0.7','0.8']])
+    units={'A':{'table':'T','row':2,'text':'20%以上（含20%） | 1.2 | 1.3'},
+           'B':{'table':'T','row':3,'text':'5-20%（含5%） | 0.9 | 1'},'C':{'table':'T','row':4,'text':'5%以下 | 0.7 | 0.8'},
+           'F':{'text':'7. 评分率：查不到评分率时系数为1；有评分率结果的，低于最低档（包括 0% 和负数）一律取最低档系数。'},
+           'U':{'text':'其他项目的补充系数规定为1'}}
+    rules={k+':1':{'unit':k,'quote':u['text'],'meaning':u['text'],'phase':'coefficient_policy','kind':'table' if u.get('table') else 'policy'} for k,u in units.items()}
+    def request(task,data,prompt,validate,**kw):
+        ids=data['required_schedule_ids'];p=data['program_contract']
+        assert p['method']=='whole' and p['negative']=='error' and p['below']=='first'
+        for sid in ids:
+            proof=p['actual_determined_schedule_metadata'][sid]
+            assert proof['negative']=='error' and proof['bound_unit']=='percent' and proof['rate_unit']=='raw' and proof['below']=='first'
+        obj={'schedules':{sid:{'bound_unit':'raw','rate_unit':'percent','method':'progressive','negative':'zero','below':'zero','includes':[True]*3,'rules':['U:1']} for sid in ids}}
+        validate(obj);before=deepcopy(obj);validate(obj);assert obj==before
+        editable,projection=project_program_owned_review(obj,kw['review_readonly_fields'])
+        for sid in ids:
+            s=obj['schedules'][sid];assert s['negative']=='error' and s['below']=='first' and s['rate_unit']=='raw'
+            assert s['rules']==['A:1','B:1','C:1','F:1','U:1']
+            editable_fields=editable['schedules'][sid];assert 'negative' not in editable_fields and 'below' not in editable_fields
+            with pytest.raises(ProgramError,match='只读|必需'):
+                validate_projected_review_patch({'status':'REVISE','patches':[{'op':'remove','path':['schedules',sid,'rules',3]},{'op':'set','path':['schedules',sid,'negative'],'value':None}]},projection,owner='coefficient_policy',task=task,candidate=obj)
+            validate_projected_review_patch({'status':'REVISE','patches':[{'op':'remove','path':['schedules',sid,'rules',4]}]},projection,owner='coefficient_policy',task=task,candidate=obj)
+        return obj
+    f,covered=AdaptiveCompiler(cat,'2027-01',request,lambda *a:None,{})._compile_native_schedules('coefficient_policy',rules,units)
+    assert covered=={'A:1','B:1','C:1'}  # F's missing-value branch must still be compiled separately
+    raw,_=read_schedules(cat,f['schedules']);a,b=raw.values()
+    assert bracket(D('-.01'),a.steps)[1]==D('.7') and bracket(D(0),b.steps)[1]==D('.8')
+    assert bracket(D('.05'),a.steps)[1]==D('.9') and bracket(D('.05'),b.steps)[1]==D(1)

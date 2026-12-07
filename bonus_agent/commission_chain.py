@@ -1472,6 +1472,8 @@ def run_chain(llm,paths,out,*,scenario,period=None,answers=None,resume=True,max_
                 system+='\n只审查candidate中的当前合同。candidate_validation表示当前合同的程序校验状态（PASS仅说明程序检查通过，不替代独立业务复核）；specific_counterexample若存在才是当前待处理证据。rejected_previous_review只记录此前被拒绝、未应用的另一版本，不能把该历史字段或公式当成现候选错误；先确认实际路径和当前值。若当前候选已正确，请明确PASS。'
             if review_projection:
                 system+='\n【只读程序来源与可编辑候选分离】candidate是实际完整合同的可编辑视图。program_owned_candidate_fields列出程序从当前实际原件独立重建的必需字段、实际来源、真实值与完整合同指纹；两部分合起来才是本轮被复核的完整执行合同。检查其真实证据，但不要把这些只读字段当成编制格式错误、删除、重复编制或补丁目标。只修改candidate中真实可编辑业务口径；同一原件布局不需再次声明。'
+                if any(f.get('mode')=='required_prefix' for f in review_projection['fields']):
+                    system+='其中mode=required_prefix的规则列表仍在candidate中保持完整原索引：其value是程序按实际原文必需保留的列表前缀，不是额外重复规则。只允许调整前缀之后的可选补充项，整表替换也必须原样保留此前缀。'
             if adaptive and node=='adaptive/source_inventory':
                 system+='\n材料预览all_rows、header_candidates等属于input而非候选字段。完整规则表的候选用kind=rule、rule_ranges=[]、rule_cells=[]；不要向候选新增all_rows，也不要删除不存在的输入字段。'
             if review_facet is not None:
@@ -1537,7 +1539,7 @@ def run_chain(llm,paths,out,*,scenario,period=None,answers=None,resume=True,max_
                     if observation_mode:raw=observation_review(raw,owner=owner,task=node,require_assessment=True)
                     if review_projection:
                         from bonus_agent.adaptive_review_packets import validate_projected_review_patch
-                        validate_projected_review_patch(raw,review_projection,owner=owner,task=node)
+                        validate_projected_review_patch(raw,review_projection,owner=owner,task=node,candidate=candidate)
                     validate_review_protocol(node,full_candidate if review_facet is not None else editable_candidate,raw,data,owner=owner,require_reason=True)
                     review_advice(raw,owner=owner,task=node)
                     if review_facet is not None:

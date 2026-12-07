@@ -269,3 +269,33 @@ def test_program_owned_review_projection_carries_full_candidate_identity(row,rat
     assert review_evidence([broken],'actual',response,candidate=candidate) is None
     broken=deepcopy(event);broken['request']['actual_review_projection']['editable_candidate_digest']='fake'
     assert review_evidence([broken],'actual',response,candidate=candidate) is None
+
+
+@settings(max_examples=25,deadline=None)
+@given(required=st.lists(st.text(alphabet='ABCDE',min_size=1,max_size=5),min_size=1,max_size=5,unique=True),
+       optional=st.lists(st.text(alphabet='vwxyz',min_size=1,max_size=5),min_size=1,max_size=5,unique=True))
+def test_program_required_rule_prefix_preserves_editable_optional_rules(required,optional):
+    from bonus_agent.adaptive_review_packets import project_program_owned_review,validate_projected_review_patch
+    from bonus_agent.adaptive_audit import review_evidence,VERSION
+    path=['schedules','factor','rules']
+    candidate={'schedules':{'factor':{'rules':required+optional,'negative':'error'}}}
+    fields=[{'path':path,'value':required,'mode':'required_prefix','source':{'kind':'actual_native_rules'}},
+            {'path':['schedules','factor','negative'],'value':'error','source':{'kind':'amount_not_authorized'}}]
+    editable,projection=project_program_owned_review(candidate,fields)
+    assert editable['schedules']['factor']['rules']==required+optional
+    assert 'negative' not in editable['schedules']['factor']
+    review=lambda patches:{'status':'REVISE','patches':patches}
+    for bad in ([{'op':'remove','path':path+[0]}],
+                [{'op':'set','path':path,'value':optional}],
+                [{'op':'remove','path':['candidate',*path,0]}],
+                [{'op':'set','path':['factor','negative'],'value':None}]):
+        with pytest.raises(ProgramError,match='只读|必需|程序'):
+            validate_projected_review_patch(review(bad),projection,owner='coefficient_policy',task='native',candidate=candidate)
+    validate_projected_review_patch(review([{'op':'remove','path':path+[len(required)]}]),projection,owner='coefficient_policy',task='native',candidate=candidate)
+    validate_projected_review_patch(review([{'op':'set','path':path,'value':required+['replacement']}]),projection,owner='coefficient_policy',task='native',candidate=candidate)
+    response={'status':'PASS','reason':'actual fixture'}
+    event={'node':'native/独立复核','status':'PASS','result':response,'review_base':candidate,'review_base_digest':fingerprint(candidate),
+        'request':{'semantic_review_policy':VERSION,'thinking':True,'actual_review_projection':projection,'simulated':True}}
+    assert review_evidence([event],'native',response,candidate=candidate)['reviewed_full_candidate_digest']==fingerprint(candidate)
+    broken=deepcopy(event);broken['request']['actual_review_projection']['fields'][0]['value']=['forged']
+    assert review_evidence([broken],'native',response,candidate=candidate) is None
