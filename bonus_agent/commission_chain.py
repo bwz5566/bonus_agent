@@ -830,6 +830,7 @@ def unchanged_rule_candidates(stored,files,reviewer):
     documents are eligible for fresh local validation. This never carries a
     previous data mapping, evaluated amount, or financial confirmation.
     """
+    from bonus_agent.adaptive_audit import retainable_source_review
     retained={};old_files=stored.get('files',{});sources=stored.get('adaptive_rule_sources',{})
     authorities={str(v['id']):v for v in stored.get('active_rules',[]) if isinstance(v,dict) and v.get('id')}
     answer_authorities={}
@@ -853,10 +854,11 @@ def unchanged_rule_candidates(stored,files,reviewer):
             authority=(answer_authorities if filename=='本批实际财务答复' else authorities if filename=='财务正式规则修订' else {}).get(record['authority_id'])
             if not authority or fingerprint(authority)!=record.get('sha256'):continue
         elif not filename or not files.get(filename) or files[filename]!=old_files.get(filename) or files[filename]!=record.get('sha256'):continue
-        if record.get('reviewer')!=reviewer or receipt.get('status')!='PASS' or receipt.get('reviewer')!=reviewer or not isinstance(record.get('proposal'),dict):continue
+        if record.get('reviewer')!=reviewer or not retainable_source_review(receipt) or receipt.get('reviewer')!=reviewer or not isinstance(record.get('proposal'),dict):continue
         retained[digest]=copy.deepcopy(record)
     for uid,proof in stored.get('adaptive_rule_unit_proofs',{}).items():
         source=sources.get(uid);receipt=proof.get('receipt',{});task=proof.get('task')
+        if not retainable_source_review(receipt):continue
         candidate=stored.get('specs',{}).get(task)
         if not isinstance(source,dict) or not isinstance(candidate,dict) or not isinstance(candidate.get('units'),dict):continue
         filename=source.get('file');digest=proof.get('digest')
@@ -1641,9 +1643,11 @@ def run_chain(llm,paths,out,*,scenario,period=None,answers=None,resume=True,max_
             if audit_units:
                 claimed=data.get('program_verified_source_effects',{});proved={u:e for u,e in claimed.get('units',{}).items() if u in audit_units}
                 literals={u:f for u,f in data.get('program_observed_literal_formulas',{}).items() if u in audit_units}
+                destination_routes={u:v for u,v in data.get('program_verified_recipient_destinations',{}).items() if u in audit_units}
                 audit_input={'period':label,'units':audit_units}
                 if proved:audit_input['program_verified_source_effects']={'version':claimed.get('version'),'units':proved}
                 if literals:audit_input['program_observed_literal_formulas']=literals
+                if destination_routes:audit_input['program_verified_recipient_destinations']=destination_routes
                 source_rechecks=repairs.pending_source_rechecks(state,audit_units)
                 if source_rechecks:
                     audit_input['actual_source_rechecks']={u:r['diagnostic'] for u,r in source_rechecks.items()}
@@ -1655,7 +1659,8 @@ def run_chain(llm,paths,out,*,scenario,period=None,answers=None,resume=True,max_
                 audits=state.setdefault('source_obligation_audits',{})
                 from bonus_agent.adaptive_questions import source_unit_answer_key
                 unit_keys={uid:fingerprint({'unit':u,'audit_policy':AUDIT_VERSION,'program_effects':proved.get(uid),'literal_formulas':literals.get(uid),'semantic_version':claimed.get('version') if uid in proved else None,
-                    'reviewer':checker.name,'period':label,'answers':source_unit_answer_key(u,ws.questions)}) for uid,u in audit_units.items()}
+                    'reviewer':checker.name,'period':label,'answers':source_unit_answer_key(u,ws.questions),
+                    **({'recipient_destination_routes':destination_routes[uid]} if uid in destination_routes else {})}) for uid,u in audit_units.items()}
                 prior_audit=audits.get(audit_key,{})
                 if prior_audit.get('audit_policy')==AUDIT_VERSION and prior_audit.get('digest')==fingerprint(prior_audit.get('proposal')) and isinstance(prior_audit.get('proposal'),dict):
                     source_audit=copy.deepcopy(prior_audit['proposal']);preflight_rule_candidate(audit_units,source_audit)
@@ -1693,6 +1698,7 @@ def run_chain(llm,paths,out,*,scenario,period=None,answers=None,resume=True,max_
                         audit_input={**audit_input,'units':pending}
                         if proved:audit_input['program_verified_source_effects']={'version':claimed.get('version'),'units':{u:v for u,v in proved.items() if u in pending}}
                         if literals:audit_input['program_observed_literal_formulas']={u:v for u,v in literals.items() if u in pending}
+                        if destination_routes:audit_input['program_verified_recipient_destinations']={u:v for u,v in destination_routes.items() if u in pending}
                     _,old_failure=prior_local_repair(audit_task,owner,audit_key)
                     audit_feedback=dump(old_failure) if old_failure else ''
                     for audit_attempt in range(2) if pending else ():
@@ -1773,6 +1779,7 @@ def run_chain(llm,paths,out,*,scenario,period=None,answers=None,resume=True,max_
         is_mapping=adaptive and name in MAPPING_NODES
         draft=None; feedback=scoped_node_feedback(state,name,owner,data,adaptive=adaptive);last_program_error=None
         pending_deep_review=None;semantic_revisions=0;revised_versions=set()
+        from bonus_agent.adaptive_rules import verified_recipient_route_conflict_error
         seen_invalid=set();seen_review_failures=set();seen_typed_symbols=set()
         prior=state['receipts'].get(name,{})
         if prior.get('status')=='PASS' and (prior.get('inputs')==inputs or not scoped and prior.get('semantic_inputs',prior.get('inputs'))==semantic_inputs) and name in state['specs'] and prior.get('output')==fingerprint(state['specs'][name]):
@@ -1808,6 +1815,8 @@ def run_chain(llm,paths,out,*,scenario,period=None,answers=None,resume=True,max_
                         draft=recovered;pending_deep_review=pending;semantic_revisions=int(pending.get('revision_count',1));revised_versions.add(pending['digest'])
                         event(name+'/修复后审核接续',True,{'plan':pending['plan'],'candidate_digest':pending['digest'],'action':'同源实际修改已通过程序校验，只续跑独立深度复核，不重复编制'})
                 except (ProgramError,ChainError,ValueError,TypeError,KeyError,IndexError):pass
+                if pending_deep_review and pending_deep_review.get('route_reconciliation_exhausted'):
+                    raise verified_recipient_route_conflict_error(name,pending_deep_review['route_reconciliation'],pending_deep_review['plan'])
         if adaptive and draft is None:
             handoff,old_error=prior_local_repair(name,owner,inputs,feedback)
             if old_error and feedback:
@@ -2081,6 +2090,9 @@ def run_chain(llm,paths,out,*,scenario,period=None,answers=None,resume=True,max_
                 review_data={**data,'independently_identified_source_obligations':source_audit} if source_audit else data
                 if pending_deep_review and fingerprint(draft)==pending_deep_review['digest']:
                     review_data={**review_data,'applied_repair_plan':pending_deep_review['plan'],'repair_verification_instruction':'实际修订合同已通过程序校验；独立复查原反例及本版实际字段/公式，不能仅因补丁已执行就判定正确。'}
+                    if pending_deep_review.get('route_reconciliation'):
+                        review_data['verified_route_reconciliation']=pending_deep_review['route_reconciliation']
+                        review_data['repair_verification_instruction']='上次提出的内部路由标签未实际应用。请根据真实原文和已证明的金额范围独立判断：是否仅改变已有角色份额的去向，还是改变主对象批准前的金额？person/assignment包含组织奖金包和待分配，不等于实名员工。若原条件、份额范围及去向正确，请核验实际生效合同，不重复要求同一标签。存在实质业务反例时必须指出原文与实际金额范围/阶段的差异。'
                 if adaptive and feedback:
                     try:responsibility=json.loads(feedback) if isinstance(feedback,str) else feedback
                     except (ValueError,TypeError):responsibility={}
@@ -2122,10 +2134,12 @@ def run_chain(llm,paths,out,*,scenario,period=None,answers=None,resume=True,max_
                             owner=owner,kind='coverage',rules=cross,details={'ownership_candidates':cross,'local_attempts_exhausted':True,
                             'review_questions':unresolved_questions(review),'group':data.get('group',{})})
                     question(owner,unresolved_questions(review)[0])
+                route_conflicts=[]
                 if review.get('status')=='REVISE':
                     if not adaptive and isinstance(review.get('replacement'),dict):rv.check_reviewed_rule_values(review['replacement'],name,current_rules)
                     before_repair=copy.deepcopy(draft)
                     draft=reviewed_candidate(name,draft,review,data,owner=owner,adaptive=adaptive)
+                    requested_repair=copy.deepcopy(draft) if adaptive and data.get('program_verified_recipient_destinations') else None
                     replacement_applied=True
                     if adaptive:
                         plan=build_repair_plan(graph,owner,[name],advice=review_advice(review,owner=owner,task=name),
@@ -2136,6 +2150,39 @@ def run_chain(llm,paths,out,*,scenario,period=None,answers=None,resume=True,max_
                         from bonus_agent.adaptive_sources import preserve_explicit_source_columns
                         preserve_explicit_source_columns(catalog,reviewed_original,draft,owner=owner)
                     validator(draft)
+                    if adaptive:
+                        # The validator may normalize proposed internal fields.
+                        # Only the *effective* before/after difference can be
+                        # presented as an applied repair, not the raw proposal.
+                        proposed_changes=plan.pop('actual_changes',[])
+                        plan['proposed_changes']=proposed_changes
+                        plan['actual_changes']=candidate_changes(before_repair,draft)
+                        state['adaptive_review_plans'][name]['plan']=plan
+                        if requested_repair is not None:
+                            from bonus_agent.adaptive_rules import verified_recipient_route_overwrites
+                            route_conflicts=verified_recipient_route_overwrites(data['units'],data['program_verified_recipient_destinations'],before_repair,requested_repair,draft)
+                        if route_conflicts:
+                            prior_conflicts=(pending_deep_review or {}).get('route_reconciliation',[])
+                            prior_keys={(x['unit'],x['quote']) for x in prior_conflicts}
+                            repeated=any((x['unit'],x['quote']) in prior_keys for x in route_conflicts)
+                            model_advice=plan.get('model_advice')
+                            plan=build_repair_plan(graph,owner,[name],advice={
+                                'cause':'审核混淆非实名资金接收方与归属阶段的内部动作名称；程序执行的归属账路由保留了原始金额范围。',
+                                'change':'核对原件的缺位条件、该角色已有份额及组织奖金包去向；重新独立审核实际归属合同，不把内部标签冲突当作资金修订。',
+                                'checks':['确认该规则只改变既有角色份额的去向，不减少主对象批准金额。','核对组织奖金包作为非实名去向单列，归属金额与已批准奖金闭合。','独立审核必须对实际生效合同给出结论，而不是重复已被拒绝的路由标签。']},
+                                diagnostic={'identified':review.get('reason','')},changes=candidate_changes(before_repair,draft),local=True)
+                            plan.update(proposed_changes=proposed_changes,actual_changes=candidate_changes(before_repair,draft),
+                                route_reconciliation=route_conflicts,previous_model_advice=model_advice)
+                            state['adaptive_review_plans'][name]['plan']=plan
+                            if repeated:
+                                plan.update(execution_blocked=True,mode='route_reconciliation_unresolved')
+                                state['adaptive_review_plans'][name]['status']='REJECTED_ROUTE_CONFLICT'
+                                state.setdefault('adaptive_review_pending',{})[name]={'inputs':inputs,'epoch':source_binding_epoch(state),
+                                    'candidate':jsonable(draft),'digest':fingerprint(draft),'plan':plan,'revision_count':semantic_revisions,
+                                    'route_reconciliation':route_conflicts,'route_reconciliation_exhausted':True}
+                                event(name+'/执行路由冲突未解决',False,{'conflicts':route_conflicts,'plan':plan,'action':'真实原文范围未变，拒绝重复覆盖；不拆片、不重新编制同一条款，不签发PASS'})
+                                raise verified_recipient_route_conflict_error(name,route_conflicts,plan)
+                            event(name+'/执行路由冲突复验',True,{'conflicts':route_conflicts,'plan':plan,'action':'上次建议的标签没有应用；保留实际归属合同，独立核对金额范围和接收去向'})
                 elif review.get('status')=='PASS' and not invalid:
                     validator(draft)
                 else:
@@ -2145,15 +2192,17 @@ def run_chain(llm,paths,out,*,scenario,period=None,answers=None,resume=True,max_
                     raise rv.RevisionError('独立复核建议改变未获本次授权的其他字段；保留具体反例，需单独发起异议：'+str(review.get('reason','')))
                 if adaptive and review.get('status')=='REVISE':
                     digest=fingerprint(draft);semantic_revisions+=1
-                    if semantic_revisions>3 or digest in revised_versions:
+                    if semantic_revisions>3 or digest in revised_versions and not route_conflicts:
                         raise ProgramError('深度审核的有限修订未形成新的实际候选；保留具体方案，不反复应用同一修改',owner=owner,kind='contract',
                             details={'failure_code':'review_repair_no_progress','task':name,'local_attempts_exhausted':True,'repair_plan':plan})
                     revised_versions.add(digest)
-                    pending_deep_review={'inputs':inputs,'epoch':source_binding_epoch(state),'candidate':jsonable(draft),'digest':digest,'plan':plan,'revision_count':semantic_revisions}
+                    prior_conflicts=(pending_deep_review or {}).get('route_reconciliation',[])
+                    pending_deep_review={'inputs':inputs,'epoch':source_binding_epoch(state),'candidate':jsonable(draft),'digest':digest,'plan':plan,'revision_count':semantic_revisions,
+                        **({'route_reconciliation':prior_conflicts+route_conflicts} if prior_conflicts or route_conflicts else {})}
                     state.setdefault('adaptive_review_pending',{})[name]=pending_deep_review
                     state['adaptive_review_plans'][name]['status']='LOCAL_VALIDATED_PENDING_DEEP_REVIEW'
                     state.get('feedback',{}).pop(name,None)
-                    event(name+'/修复待深度复核',True,{'candidate_digest':digest,'plan':plan,'action':'修改后的完整合同已实际校验通过；同一节点再独立深度核验后才保存PASS'})
+                    event(name+'/修复待深度复核',True,{'candidate_digest':digest,'plan':plan,'action':'实际归属路由已重验，未应用冲突标签；独立核对后才保存PASS' if route_conflicts else '修改后的完整合同已实际校验通过；同一节点再独立深度核验后才保存PASS'})
                     feedback='';rejected_previous_review=None;last_program_error=None
                     continue
                 if facet_proof and facet_proof['candidate_digest']!=fingerprint(draft):raise ProgramError('分片复核回执不对应最终完整候选',owner=owner,kind='coverage')

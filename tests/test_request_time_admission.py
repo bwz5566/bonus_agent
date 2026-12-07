@@ -9,6 +9,16 @@ from tests.test_request_budget import Transport, model, response
 from tests.test_tools_thinking_config import config
 
 
+def test_default_job_window_is_two_hours_and_explicit_override_is_preserved(tmp_path):
+    assert RunBudget(0, 8_000_000).max_seconds == 7200
+    ledger = tmp_path / 'usage.json'
+    budget = RunBudget.for_case(ledger, tmp_path / 'out', 0, 8_000_000)
+    assert budget.max_seconds == 7200
+    assert 7199 <= budget.snapshot()['remaining_seconds'] <= 7200
+    assert budget.max_tokens == 8_000_000
+    assert RunBudget.for_case(ledger, tmp_path / 'out', 0, 8_000_000, max_seconds=1800).max_seconds == 1800
+
+
 @pytest.mark.parametrize('value', [-1, float('nan'), float('inf'), -float('inf'), True, '120', None, 10**400])
 def test_minimum_request_time_requires_a_finite_nonnegative_number(value):
     cfg = config()

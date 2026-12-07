@@ -1054,7 +1054,7 @@ RULE_EFFECT_BOUNDARIES={
     'metric':{'phase':'project_policy','level':'primary','operation':'calculation','allowed_operations':['calculation','validation','parameter'],'effect':'实际基数、归组统计、公式及制度参数的计算合同'},
     'adjustment':{'phase':'coefficient_policy','level':'primary','operation':'adjustment','allowed_operations':['adjustment'],'effect':'按实际基数、参数及适用范围计算调节指标'},
     'funding':{'phase':'hold_policy','level':'primary','operation':'funding','allowed_operations':['funding'],'effect':'主对象金额闭合、暂扣或本期可分配；不把人员角色份额当主对象暂扣'},
-    'recipient':{'phase':'roster','level':'person','operation':'assignment','allowed_operations':['assignment','binding','calculation','validation','parameter','adjustment','funding'],'effect':'角色份额、实际人员或待分配去向、人员汇总及本人归属'},
+    'recipient':{'phase':'roster','level':'person','operation':'assignment','allowed_operations':['assignment','binding','calculation','validation','parameter','adjustment','funding'],'effect':'已确认金额的归属账：包括角色份额、实名人员、组织奖金包和待分配去向；不因接收方不是自然人而变成主对象暂扣'},
     'report':{'phase':'export','level':'report','operation':'report','allowed_operations':['report'],'effect':'展示且可追溯本次真实已核算结果，不创造新金额'}
 }
 
@@ -1382,6 +1382,76 @@ def route_clause(clause,source,formula):
         raise ProgramError(f'原文要求实际逐对象聚合：{quote[:230]}；请选择 level=primary, operation=calculation，而非仅登记绑定',owner='scope_mapping',kind='coverage')
     clause['phase']=phase;clause['level']=level;clause['operation']=operation
     return phase
+
+
+def verified_recipient_destination_routes(units):
+    """Expose the actual executable post-approval route before model review.
+
+    Reuse the same exact role-portion recognizer and actual routing function
+    that normalize a compiled clause.  A whole-object hold, missing source,
+    ambiguous amount scope, or financial authority override is not a proof
+    of this route.  Do not change the historical stored financial contract.
+    """
+    result={}
+    for uid,source in units.items():
+        if any(source.get(k) for k in ('authority','superseded_entirely','structural_header','administrative_preamble','report_declaration')):
+            continue
+        raw=source.get('active_text',source['text'])
+        spans=[]
+        for line in raw.splitlines():
+            # Keep actual wording and punctuation.  The recognizer requires
+            # the same missing role and the same role's transferred portion.
+            for quote in [line.strip(),*(x.strip() for x in re.split(r'(?<=[。；;])',line))]:
+                if quote and quote not in spans:spans.append(quote)
+        for quote in spans:
+            if not explicit_unfilled_role_destination(quote):continue
+            clause={'quote':quote,'meaning':quote,'kind':'policy','level':'person','operation':'assignment'}
+            if route_clause(clause,source,None)!='roster' or (clause['level'],clause['operation'])!=('person','assignment'):continue
+            result.setdefault(uid,[]).append({'quote':quote,'file':source.get('file'),'where':source.get('where'),
+                'phase':'roster','level':'person','operation':'assignment','amount_scope':'existing_role_share',
+                'stage':'after_confirmed_primary_pool','destination_kind':'organizational_pool_or_pending',
+                'explanation':'原文明确缺位角色仅转移该角色已有份额。person/assignment是归属账的内部名称，包含组织奖金包及非实名待分配；不增减主对象已确认金额。'})
+    return result
+
+
+def verified_recipient_route_overwrites(units,routes,before,requested,effective):
+    """Find actual reviewer changes that the executable route cancelled.
+
+    Compare exact source identities, not full JSON fingerprints or changing
+    explanatory prose.  Return the real requested and effective values to
+    an independent reviewer; a cancelled patch is never a PASS receipt.
+    """
+    def clause_at(candidate,uid,quote):
+        if not isinstance(candidate,dict):return None
+        selected=candidate.get('units',{}).get(uid,{})
+        matches=[]
+        for clause in selected.get('clauses',[]):
+            actual=clause.get('quote')
+            if not actual and (line:=clause.get('source_line')) is not None:
+                lines=source_lines(units[uid]);ids=line if isinstance(line,list) else [line]
+                if all(str(i) in lines for i in ids):actual='\n'.join(lines[str(i)] for i in ids)
+            if actual and normalized(actual).rstrip('。.;；')==normalized(quote).rstrip('。.;；'):matches.append(clause)
+        return matches[0] if len(matches)==1 else None
+    result=[];fields=('phase','level','operation')
+    for uid,proofs in routes.items():
+        for proof in proofs:
+            old=clause_at(before,uid,proof['quote']);patch=clause_at(requested,uid,proof['quote']);new=clause_at(effective,uid,proof['quote'])
+            if old is None or patch is None or new is None:continue
+            actual={k:proof[k] for k in fields}
+            if any(old.get(k)!=v or new.get(k)!=v for k,v in actual.items()):continue
+            asked={k:patch[k] for k in fields if k in patch}
+            if not any(asked.get(k,v)!=v for k,v in actual.items()):continue
+            result.append({'unit':uid,'quote':proof['quote'],'file':proof['file'],'where':proof['where'],
+                'requested':asked,'effective':actual,'proof':proof})
+    return result
+
+
+def verified_recipient_route_conflict_error(task,conflicts,plan):
+    first=conflicts[0]
+    return ProgramError('独立审核仍要求改变已证明的角色份额归属路由；该修改会被实际程序规则覆盖，不能继续重复修订。',owner='scope_mapping',kind='contract',
+        location=f'{first.get("file")} / {first.get("where")}',rules=list(dict.fromkeys(x['unit'] for x in conflicts)),
+        details={'failure_code':'verified_rule_route_conflict','task':task,'verified_route_reconciliation':conflicts,
+            'local_attempts_exhausted':True,'blocked_without_request':True,'repair_plan':plan})
 
 
 def primary_population_invariants(obligations):

@@ -70,6 +70,21 @@ def deep_receipt(receipt):
     return isinstance(e,dict) and receipt.get('status')=='PASS' and e.get('semantic_review_policy')==VERSION and e.get('thinking') is True and e.get('reasoning_effort') in (None,'high') and e.get('decision')=='PASS' and bool(e.get('response_digest') or e.get('facet_digest'))
 
 
+def retainable_source_review(receipt):
+    """Reject legacy synthetic rule receipts which could have come from REVISE.
+
+    A real older accepted source review may remain historical evidence. The
+    old archive helper also minted PASS for unapproved replacements, however,
+    and a derived copy of those unproven receipts must be reviewed anew.
+    """
+    if not isinstance(receipt,dict) or receipt.get('status')!='PASS':return False
+    if (receipt.get('confidence')=='same_source_real_independent_response_revalidated'
+            or receipt.get('historical_response')
+            or str(receipt.get('historical_task','')).startswith('adaptive/recovered_rule/')):
+        return deep_receipt(receipt)
+    return True
+
+
 def combined_deep_evidence(children,*,owner):
     """A parent exact union records every actual independent child review;
     it is not a fabricated new model response for the combined amount."""

@@ -86,6 +86,14 @@ def describe_adaptive_failure(diagnostic):
         problem='应先区分员工自己计奖，还是订单/项目先计奖再分给员工；不能让错误引用决定核算对象。'
         example='例如“每人独立计奖”与“每笔订单先算金额再汇总到员工”是两种不同链路。程序需重新选实际段号，不需要财务编写公式。'
         steps=['直接从原件取真实段落坐标，重新独立审核对象及归属方式。','只有真实规则冲突、确需业务选择才向用户提问。']
+    elif code=='verified_rule_route_conflict':
+        category='program';title='审核与程序对这条奖金去向的执行阶段存在冲突。不是材料缺失，也不是金额已经计算错误。'
+        cause='审核认为组织奖金包不是具体员工，要求改变归属阶段或动作标签；原文明确仅转移缺位角色已有份额，程序仍保留总额确认后的归属阶段。两次独立核对尚未达成一致，不能继续重复覆盖同一字段。'
+        problem='需要区分已有奖金份额的接收方和主对象金额的扣减。程序保留实际规则和审核异议，未将冲突修订认作通过。'
+        for item in d.get('verified_route_reconciliation',[])[:4]:
+            facts.append(f'《{item.get("file")}》{item.get("where")}：{item.get("quote")}；审核建议 {_pairs(item.get("requested"))}；实际生效 {_pairs(item.get("effective"))}')
+        example='例如总额已确认1000元，缺位角色占250元：250元归组织奖金包、其余750元归其他接收方，仍合计1000元，而不是把项目奖金减为750元。'
+        steps=['核对原文实际条件、转移的份额范围和接收去向，统一审核与执行阶段。','只在新的有效证据或程序修订后重新独立审核；若金额范围改变，再按责任节点复算并重新确认。']
     elif code=='review_thinking_required':
         category='program';title='独立审核尚未获得经过深度思考的结论。';cause=text
         problem='本次核验不能用普通模型回复、程序匹配结果或旧审核代替真实深度审核。'

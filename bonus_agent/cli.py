@@ -489,7 +489,7 @@ def _agent(a, cfg) -> int:
     wall_started=time.monotonic()
     from bonus_agent.agent import ToolError, run_agent
     from bonus_agent.commission_sources import ChainError
-    from bonus_agent.recovery import RunBudget
+    from bonus_agent.recovery import RunBudget, DEFAULT_JOB_SECONDS
 
     from bonus_agent import case as cs
     answers = yaml.safe_load(Path(a.answers).read_text(encoding="utf-8")) if a.answers else None
@@ -531,7 +531,7 @@ def _agent(a, cfg) -> int:
         limit_scope=getattr(a,'budget_scope',None) or ('case' if web_case else 'window')
         with cs.case_lock(budget_dir):
             budget=RunBudget.for_case(budget_dir/'usage.json',out,llm.usage.prompt_tokens+llm.usage.completion_tokens,a.max_tokens,
-                                      limit_scope=limit_scope,max_seconds=a.max_seconds if a.max_seconds is not None else 1800)
+                                      limit_scope=limit_scope,max_seconds=a.max_seconds if a.max_seconds is not None else DEFAULT_JOB_SECONDS)
             print(f"额度范围：{'案卷累计' if limit_scope=='case' else '本次新增'}，剩余 {budget.snapshot()['remaining_tokens']} tokens；已用及未知预留保留",flush=True)
             ar = run_agent(llm, a.paths, out, answers=answers, max_steps=a.max_steps, max_tokens=budget.max_tokens,
                            exclude=[a.expected] if a.expected else [],max_history_chars=hist, resume=not a.new,

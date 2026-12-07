@@ -450,6 +450,7 @@ def test_cli_auto_preserves_case_at_configured_deadline(tmp_path, monkeypatch, e
     clock = [1000.0]
     monkeypatch.setattr('bonus_agent.recovery.time.monotonic', lambda: clock[0])
     llm = model()
+    llm.checker_llm = model('independent-checker')
     llm.min_request_seconds = 3 if expire_before_request else 0
     monkeypatch.setattr('bonus_agent.cli.load_config', lambda *args: {'models': {llm.name: {}}})
     monkeypatch.setattr(LLM, 'from_config', classmethod(lambda cls, *args: llm))
@@ -463,7 +464,9 @@ def test_cli_auto_preserves_case_at_configured_deadline(tmp_path, monkeypatch, e
     policy = tmp_path / 'policy.md'
     policy.write_text('按原文计算。', encoding='utf-8')
     out = tmp_path / 'case'
-    assert main(['auto', '--out', str(out), '--max-seconds', '2', str(policy)]) == 1
+    # New formal author cases require an explicit accounting period. Test
+    # request wall-time protection after valid entry, not missing-period admission.
+    assert main(['auto', '--out', str(out), '--period', '2027-01', '--max-seconds', '2', str(policy)]) == 1
     assert (out / 'case.json').is_file()
     assert not (out / 'engine_results.json').exists()
     log = json.loads((out / 'agent_log.json').read_text(encoding='utf-8'))

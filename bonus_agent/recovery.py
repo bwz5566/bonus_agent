@@ -231,6 +231,7 @@ def _feedback_report(result):
 
 _TABLE_SOURCE_ERRORS = {'parameter.ref', 'parameter.order'}
 _OPTIONAL_BUDGET = ContextVar('optional_model_budget', default=(None, None))
+DEFAULT_JOB_SECONDS = 120 * 60
 
 
 def unacknowledged_read_timeout(failure):
@@ -250,7 +251,7 @@ class RunBudget:
     """One allowance for an entire job, including auxiliary calls and continuations."""
     start_tokens: int
     max_tokens: int | None
-    max_seconds: float = 1800
+    max_seconds: float = DEFAULT_JOB_SECONDS
     started: float = field(default_factory=time.monotonic)
     _ledger: Path | None = field(default=None, init=False, repr=False)
     _prior_tokens: int = field(default=0, init=False, repr=False)
@@ -269,7 +270,7 @@ class RunBudget:
     _lock: object = field(default_factory=threading.RLock, init=False, repr=False)
 
     @classmethod
-    def for_case(cls, ledger: Path, out: Path, start_tokens: int, max_tokens: int | None, *, limit_scope='case',max_seconds=1800):
+    def for_case(cls, ledger: Path, out: Path, start_tokens: int, max_tokens: int | None, *, limit_scope='case',max_seconds=DEFAULT_JOB_SECONDS):
         """Restore a case's cumulative usage while its caller holds the ledger writer lock."""
         from bonus_agent.case import load_case
 

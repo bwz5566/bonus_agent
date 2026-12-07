@@ -157,9 +157,9 @@ def run_once(sc: Scenario, i: int, out: Path, llm_factory: Callable[[], object],
     out.mkdir(parents=True)
     files = sc.materials()
     llm = llm_factory()
-    from bonus_agent.recovery import RunBudget
+    from bonus_agent.recovery import RunBudget, DEFAULT_JOB_SECONDS
     budget = RunBudget(llm.usage.prompt_tokens + llm.usage.completion_tokens, max_tokens,
-                       max_minutes * 60 if max_minutes else 1800)
+                       max_minutes * 60 if max_minutes else DEFAULT_JOB_SECONDS)
     t0 = time.time()
     steps = 0
     ar = None

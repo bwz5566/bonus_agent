@@ -15,7 +15,7 @@ import re
 
 from openpyxl.utils import get_column_letter,column_index_from_string
 
-from bonus_agent.adaptive_rules import (PHASES,LEVELS,OPERATIONS,coverage,rule_units,source_index,unit_chunks,source_lines,merge_rule_review,
+from bonus_agent.adaptive_rules import (PHASES,LEVELS,OPERATIONS,coverage,rule_units,source_index,unit_chunks,source_lines,
     validate_clause_chunk,validate_source_inventory,validate_numeric_literals,verify_parameter_usage,normalized,primary_population_invariants,parse_literal_formula,
     explicit_person_rounding_clause,explicit_role_amount_clause,explicit_pending_conservation_clause,explicit_pending_assignment_clause,explicit_unfilled_role_destination,
     explicit_closed_debt_membership,explicit_primary_reference_authority,explicit_reference_coefficient_selection,explicit_primary_month_partitions,
@@ -5298,7 +5298,21 @@ class AdaptiveCompiler:
         if direct_grain:self.state['adaptive_primary_grain']=direct_grain
         else:self.state.pop('adaptive_primary_grain',None)
         from bonus_agent.adaptive_recovery import pending_source_rechecks,mark_source_rechecked
+        from bonus_agent.adaptive_audit import retainable_source_review,deep_receipt
         source_rechecks=pending_source_rechecks(self.state,units)
+        from bonus_agent.adaptive_rules import verified_recipient_destination_routes,verified_recipient_route_conflict_error
+        from bonus_agent.commission_chain import source_binding_epoch
+        # An irreducible semantic route conflict belongs to the actual source
+        # clause, not to the hash of whatever batch happened to contain it.
+        # Resume cannot evade it by re-chunking or by salvaging a REVISE event.
+        # A changed source/financial answer or executable profile permits new
+        # evidence; this check never applies a historical rejection to it.
+        for task,record in self.state.get('adaptive_review_pending',{}).items():
+            if not record.get('route_reconciliation_exhausted') or record.get('epoch')!=source_binding_epoch(self.state) or record.get('digest')!=fingerprint(record.get('candidate')):continue
+            prior=record.get('route_reconciliation',[])
+            current=verified_recipient_destination_routes({u:units[u] for u in {x['unit'] for x in prior} if u in units and u not in source_rechecks})
+            exact=[x for x in prior if x.get('proof') in current.get(x['unit'],[])]
+            if exact:raise verified_recipient_route_conflict_error(task,exact,record['plan'])
         pending={};proofs=self.state.setdefault('adaptive_rule_unit_proofs',{})
         answer_key=fingerprint([(q.get('id'),q.get('answer')) for q in self.state.get('questions',[]) if q.get('related')=='scope_mapping' and q.get('answer') and not q.get('withdrawn')])
         questions=self.state.get('questions',[]);unit_answer_keys={uid:source_unit_answer_key(unit,questions) for uid,unit in units.items()}
@@ -5311,7 +5325,7 @@ class AdaptiveCompiler:
             elif unit.get('administrative_preamble'):
                 from bonus_agent.adaptive_rules import administrative_context_reason
                 proposals[uid]={'disposition':'context','reason':administrative_context_reason(unit),'clauses':[]}
-            elif uid not in source_rechecks and uid in proofs and proofs[uid].get('digest')==fingerprint(unit) and compatible_source_answer_proof(proofs[uid],unit_answer_keys[uid],answer_key) and proofs[uid].get('receipt',{}).get('status')=='PASS' and (candidate:=self.state['specs'].get(proofs[uid].get('task'),{})) and fingerprint(candidate)==proofs[uid]['receipt'].get('output') and candidate.get('units',{}).get(uid)==proofs[uid]['proposal']:
+            elif uid not in source_rechecks and uid in proofs and proofs[uid].get('digest')==fingerprint(unit) and compatible_source_answer_proof(proofs[uid],unit_answer_keys[uid],answer_key) and retainable_source_review(proofs[uid].get('receipt',{})) and (candidate:=self.state['specs'].get(proofs[uid].get('task'),{})) and fingerprint(candidate)==proofs[uid]['receipt'].get('output') and candidate.get('units',{}).get(uid)==proofs[uid]['proposal']:
                 proposals[uid]=deepcopy(proofs[uid]['proposal'])
                 if proofs[uid].get('answer_key')!=answer_key:scoped_reused.append(uid)
             else:pending[uid]=unit
@@ -5321,7 +5335,7 @@ class AdaptiveCompiler:
             digest=fingerprint(unit);old=retained.get(digest)
             authority=unit.get('authority')
             source_identity=fingerprint(authority) if authority else self.state.get('files',{}).get(unit.get('file'))
-            if not old or not compatible_source_answer_proof(old,unit_answer_keys[uid],answer_key) or old.get('file')!=unit.get('file') or old.get('sha256')!=source_identity:continue
+            if not old or not retainable_source_review(old.get('review_receipt',{})) or not compatible_source_answer_proof(old,unit_answer_keys[uid],answer_key) or old.get('file')!=unit.get('file') or old.get('sha256')!=source_identity:continue
             if authority and old.get('authority_id')!=str(authority.get('id')):continue
             actual={'units':{uid:deepcopy(old['proposal'])}}
             try:validate_clause_chunk({uid:unit},actual)
@@ -5329,26 +5343,32 @@ class AdaptiveCompiler:
             task='adaptive/recovered_rule/'+uid;proof={'status':'PASS','output':fingerprint(actual),'reviewer':old['reviewer'],'review':old['review_receipt'].get('review',''),
                 'confidence':'unchanged_original_source_real_review_revalidated','historical_task':old['historical_task'],'historical_unit':old['historical_unit'],
                 'historical_receipt':fingerprint(old['review_receipt']),'source_sha256':old['sha256'],'recovered':True}
+            if deep_receipt(old['review_receipt']):proof['semantic_review']=deepcopy(old['review_receipt']['semantic_review'])
             self.state['specs'][task]=actual;self.state['receipts'][task]=proof;self.state.setdefault('task_owners',{})[task]='scope_mapping'
             proposals[uid]=actual['units'][uid];proofs[uid]={'digest':digest,'answer_key':old['answer_key'],'task':task,'proposal':deepcopy(proposals[uid]),'receipt':proof,
                 **({'answer_scope_version':old['answer_scope_version'],'answer_ids':old.get('answer_ids',[])} if old.get('answer_scope_version') else {})}
             pending.pop(uid);revalidated.append(uid)
         if revalidated:self.event('adaptive/rules/材料更正后原文重验',True,{'reused_units':revalidated,'note':'来源文件哈希及原文单元一致，真实旧独立复核已重新校验；本次数据绑定、金额及审批均重新执行'})
-        # On a technical parser upgrade, recover individually valid clauses
-        # from the actual independent model responses in this same case. Do
-        # not make a failed large chunk erase unrelated correctly read units.
+        # Recover only a candidate with an actual exact-version independent
+        # PASS. A REVISE response or its locally valid replacement is a draft,
+        # not an independently accepted source obligation. In particular,
+        # resume must not promote a failed normalization conflict to PASS.
         if pending and answer_key==fingerprint([]) and 'scope_mapping' not in self.state.get('revision_owners',[]) and not self.state.get('feedback',{}).get('scope_mapping'):
+            from bonus_agent.adaptive_audit import review_evidence
             drafts={};reviewed=[]
             for ev in self.state.get('candidate_archive',[]):
                 name=ev.get('node','')
                 if not name.startswith('adaptive/rules/'):continue
                 if name.endswith('/解析') and ev.get('status')=='PASS':drafts[name.removesuffix('/解析')]=ev.get('result')
                 elif name.endswith('/独立复核') and isinstance(ev.get('result'),dict):
-                    task=name.removesuffix('/独立复核');review=ev['result'];draft=drafts.get(task)
-                    selected=merge_rule_review(draft,review.get('replacement'),(draft or {}).get('units',{})) if review.get('status')=='REVISE' else draft if review.get('status')=='PASS' else None
-                    if isinstance(selected,dict) and isinstance(selected.get('units'),dict) and not selected.get('questions') and not review.get('questions'):
-                        reviewed.append((task,ev,selected))
-            for old_task,ev,candidate in reversed(reviewed):
+                    task=name.removesuffix('/独立复核');review=ev['result'];selected=deepcopy(drafts.get(task))
+                    if review.get('status')!='PASS' or not isinstance(selected,dict) or not isinstance(selected.get('units'),dict) or selected.get('questions') or review.get('questions'):continue
+                    if not set(selected['units'])<=set(units):continue
+                    try:preflight_rule_candidate({u:units[u] for u in selected['units']},selected)
+                    except (ProgramError,KeyError,TypeError,ValueError):continue
+                    semantic_proof=review_evidence([ev],task,review,candidate=selected)
+                    if semantic_proof:reviewed.append((task,ev,selected,semantic_proof))
+            for old_task,ev,candidate,semantic_proof in reversed(reviewed):
                 for uid in list(pending):
                     if uid in source_rechecks:continue
                     if uid not in candidate['units']:continue
@@ -5356,11 +5376,12 @@ class AdaptiveCompiler:
                     try:validate_clause_chunk({uid:pending[uid]},actual)
                     except ProgramError:continue
                     task='adaptive/recovered_rule/'+uid;proof={'status':'PASS','output':fingerprint(actual),'reviewer':ev.get('model'),'review':ev['result'].get('reason',''),
-                        'confidence':'same_source_real_independent_response_revalidated','historical_response':fingerprint(ev),'historical_task':old_task,'recovered':True}
+                        'confidence':'same_source_exact_deep_pass_revalidated','historical_response':fingerprint(ev),'historical_task':old_task,
+                        'semantic_review':semantic_proof,'recovered':True}
                     self.state['specs'][task]=actual;self.state['receipts'][task]=proof;self.state.setdefault('task_owners',{})[task]='scope_mapping'
                     proposals[uid]=actual['units'][uid];proofs[uid]={'digest':fingerprint(pending.pop(uid)),'answer_key':answer_key,'task':task,'proposal':deepcopy(proposals[uid]),'receipt':proof}
             if recovered:= [k for k in proposals if k in proofs and proofs[k].get('receipt',{}).get('recovered')]:
-                self.event('adaptive/rules/历史原文逐条重验',True,{'reused_units':recovered,'note':'仅复用同源真实独立复核响应中现程序能完整验证的条款；错误层级或引用重新编制'})
+                self.event('adaptive/rules/历史原文逐条重验',True,{'reused_units':recovered,'note':'仅复用同源、实际候选指纹及深度PASS均可证明的条款；REVISE和未核验替换稿只可重新编制及审核'})
         def compile_rule_chunk(chunk):
             task='adaptive/rules/'+fingerprint(chunk)[:16]
             visible={uid:{**unit,**({'source_lines':source_lines(unit)} if len(source_lines(unit))>1 else {})} for uid,unit in chunk.items()}
@@ -5370,6 +5391,8 @@ class AdaptiveCompiler:
             from bonus_agent.adaptive_source_semantics import actual_source_effect_witness,SOURCE_SEMANTIC_VERSION
             if source_effects:=actual_source_effect_witness(chunk,source_semantic_recognizers()):
                 data['program_verified_source_effects']={'version':SOURCE_SEMANTIC_VERSION,'units':source_effects}
+            if recipient_routes:=verified_recipient_destination_routes(chunk):
+                data['program_verified_recipient_destinations']=recipient_routes
             # Even where a formula's ultimate responsibility needs semantic
             # review, its actual complete arithmetic text is not a guess.
             from bonus_agent.adaptive_rules import explicit_formulas
@@ -5387,7 +5410,7 @@ class AdaptiveCompiler:
                 '枚举严格分开：level只有source、primary、person、report；kind只有policy、formula、table、validation、output；parameter只属于operation。表格比例行通常是kind=table；实际适用到的主对象或人员决定level，而不是因为来源是参数表就归source。繁简混排的多行文字可用source_line（从1计的实际行号或连续行号列表）代替quote，程序直接取原件；不要改写引文。\n'
                 '若单元已包含真实财务authority.owner，它仅表示财务正式指定的责任节点；程序会按该节点确定phase和level，你只需提取实际原文义务及其操作，不需要另行更改内部路由。原生制度表的table_header及title是实际上下文；区间表头仅表示结构，制度费率、角色份额、考核系数必须进入各自真实计算，而非原始业务表绑定。提成/奖金总额、可分配及暂扣资金公式在前置指标完成后归资金层；人员汇总另属人员层。\n'
                 '层级：source只表示原始表、关联键、主集合及数据完整性；primary是在订单/项目/实际主对象上计算金额、比率、汇总、舍入；person是确认上游归属后按实际员工/收款人汇总，计奖系数、预发抵扣、人员应得与实发、零人员覆盖和全部角色名单，也包含一单仅归属一个人的直接归属。report只表示输出要求。人员层运算不能放到项目层。实际逐对象求和不能只登记原始数据绑定。\n'
-                '动作按原文选择：population主集合、binding字段关联、calculation普通计算、adjustment系数、funding资金归属/总额、assignment人员归属、validation实际检查、parameter制度参数、report实际输出。程序根据level和operation负责内部路由。若本组真实单元带primary_grain=direct_recipient_primary，原件明确每名人员独立计算、无共享奖金池。primary就是员工本人，计奖算法在总额确认前完成，person只表示直接归属本人，不另设第二个人员计算层。'
+                '动作按原文选择：population主集合、binding字段关联、calculation普通计算、adjustment系数、funding主对象总额及资金闭合、assignment已确认金额的归属、validation实际检查、parameter制度参数、report实际输出。程序根据level和operation负责内部路由。person/assignment是归属账的内部名称，接收方可以是实名人员、组织奖金包或未分配去向；不是只有自然人才能使用。program_verified_recipient_destinations展示程序对真实原文中“缺位角色的已有份额转入奖金包”的精确执行证明。它属于总额确认后的角色份额归属，不是对整个项目再扣减；例如已确认1000元，其中缺位角色占250元，250元计入组织奖金包、其他750元归其他去向，仍闭合1000元。独立核对原文条件、金额范围和实际去向；只有发现原文要求不同金额范围或阶段才能提出实质反例，不能仅因接收方不是员工而修改已证明的路由标签。若本组真实单元带primary_grain=direct_recipient_primary，原件明确每名人员独立计算、无共享奖金池。primary就是员工本人，计奖算法在总额确认前完成，person只表示直接归属本人，不另设第二个人员计算层。'
                 '标题、纯说明等context必须明示原因且clauses=[]；不能同时声明context和执行条款。实际币种、税前/税后基本金额口径声明及已证实的纯文档交叉引用属于report/report，不是数值参数；真正费率及公式在所指原件逐条覆盖。明确原始输入金额单位仍属source/binding。实际计奖日期范围属于source/population。带有效规则、费率或分支不能以context跳过。若来源有active_text仅它仍有效。一个条款只对应一个真实算式；程序直接读取原文算式，不要自行把自然语言改写成原文不存在的公式。跨项目与人员层的段落拆成各自实际原文条款。每个原文单元恰一项。输出{"units":{...}}。',
                 lambda v,ch=chunk:preflight_rule_candidate(ch,v),**options)
             preflight_rule_candidate(chunk,reply)
