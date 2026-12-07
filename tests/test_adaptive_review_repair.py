@@ -25,6 +25,17 @@ def test_review_source_quote_does_not_prove_fabricated_object_or_value(object_,t
     assert _settlement_counterexample_issue(people,review)
 
 
+def test_named_metric_evidence_does_not_depend_on_position_or_key_insertion_order():
+    from bonus_agent.adaptive_review import _project_view
+    data={'metric_directory':{'m26':'risk_factor','m27':'margin_factor'},'example_metric_ids':['m26','m27'],
+          'project_examples':[{'key':'actual','metric_values':{'m27':D('1.1'),'m26':D('1')}}],
+          'rule_coverage':{'R':{'quote':'总额依实际毛利系数','phase':'coefficient_policy'}}}
+    actual=_project_view(data,None)['projects']['actual']['metrics'];assert actual=={'margin_factor':D('1.1'),'risk_factor':D('1')}
+    review={'counterexample':{'rule_id':'R','quote':'总额依实际毛利系数','object':'actual','target':'m27','actual':'1','expected':'1.1'}}
+    assert _basis_counterexample_issue(data,review)
+    review['counterexample']['actual']='1.1';review['counterexample']['expected']='1.2';assert not _basis_counterexample_issue(data,review)
+
+
 class FinalCounterexample(Contracts):
     def __init__(self,*,repair,resolve,forge=None):
         super().__init__();self.bad_gross=False;self.repair=repair;self.resolve=resolve;self.forge=forge
@@ -47,7 +58,7 @@ class FinalCounterexample(Contracts):
         if node=='basis_review':
             self.review_calls+=1;d=p['input'];rid,uid,quote=self.rules['sales']
             project=next(x for x in d['project_examples'] if '0007' in x['key'])
-            mid=next(k for k,v in d['metric_directory'].items() if v=='sales_net');actual=project['metric_values'][d['example_metric_ids'].index(mid)]
+            mid=next(k for k,v in d['metric_directory'].items() if v=='sales_net');actual=project['metric_values'][mid] if isinstance(project['metric_values'],dict) else project['metric_values'][d['example_metric_ids'].index(mid)]
             if self.review_calls==1 or self.forge:
                 return json.dumps({'status':'REVISE','owner':'project_policy','reason':'原文要求全部净收入求和，而不是取最大一笔',
                     'repair_advice':{'cause':'当前销售净额使用MAX，遗漏同合同其他实际交易','change':'保留当前实际合同键和筛选，净收入聚合由max改为sum','checks':['逐合同核对全部有效交易净收入合计','复算奖金及履约暂扣资金']},

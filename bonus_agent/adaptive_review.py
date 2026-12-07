@@ -51,8 +51,19 @@ def source_rule(data,rule_id,quote,*,settlement=False):
 
 def _project_view(data,basis):
     if basis is not None:return basis
-    directory=data.get('metric_directory',{});ids=[directory.get(k,k) for k in data.get('example_metric_ids',[])]
-    return {'projects':{p['key']:{**p,'metrics':dict(zip(ids,p.get('metric_values',[])))} for p in data.get('project_examples',[]) if isinstance(p,dict) and 'key' in p},'metric_fields':{}}
+    directory=data.get('metric_directory',{});ids=data.get('example_metric_ids',[]);projects={}
+    for p in data.get('project_examples',[]):
+        if not isinstance(p,dict) or 'key' not in p:continue
+        values=p.get('metric_values',{})
+        if isinstance(values,dict):
+            if set(values)!=set(ids):raise ReviewEvidenceError('实际项目具名指标集合与审核目录不一致')
+            pairs=values.items()
+        elif isinstance(values,list) and len(values)==len(ids):pairs=zip(ids,values)  # historic array receipts only
+        else:raise ReviewEvidenceError('实际项目旧审核值数量与目录不一致')
+        metrics={directory.get(k,k):v for k,v in pairs}
+        if len(metrics)!=len(ids):raise ReviewEvidenceError('实际审核指标目录存在重复真实指标')
+        projects[p['key']]={**p,'metrics':metrics}
+    return {'projects':projects,'metric_fields':{}}
 
 
 def _settlement_view(data,settlement):

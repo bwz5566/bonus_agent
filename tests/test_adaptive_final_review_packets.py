@@ -1,4 +1,5 @@
 from copy import deepcopy
+from collections import Counter
 import json
 from types import SimpleNamespace
 import pytest
@@ -16,7 +17,7 @@ def test_final_partition_preserves_all_original_paths_and_requires_each_deep_rec
     data={'funding':{'total':'g','payable':'p','alloc':'p','destinations':{}},'totals':{'g':42},
           'rule_coverage':{f'R{i}':{'phase':'hold_policy' if i%2 else 'reference_mapping','quote':str(i)+'实际原文'*size} for i in range(n)},
           'actual_source_assertions':{f'R{i}':{'actual':list(range(i+1))} for i in range(n)},
-          'project_examples':[{'key':str(i),'metric_values':[i]} for i in range(n)],'example_metric_ids':['m1'],
+          'project_examples':[{'key':str(i),'metric_values':{'m1':i}} for i in range(n)],'example_metric_ids':['m1'],
           'funding_expressions':{'m1':{'expr':{'ref':'p'},'rules':['R0']}},'additional_evidence':{'nested':{'terms':['a'*size]*n}}}
     facets=final_review_facets(data,target_tokens=target)
     assert verify_final_partition(data,facets)==fingerprint(data)
@@ -30,7 +31,7 @@ def test_final_partition_preserves_all_original_paths_and_requires_each_deep_rec
     with pytest.raises(ProgramError):verify_final_partition(data,broken)
 
 
-@pytest.mark.parametrize('reject_last',[False,True])
+@pytest.mark.parametrize('reject_last',[False,True,'retry_once'])
 def test_formal_adaptive_final_audit_does_not_approve_an_incomplete_partition(tmp_path,monkeypatch,reject_last):
     from bonus_agent import case as cs,commission_revision as rv
     from bonus_agent.adaptive_compiler import AdaptiveCompiler
@@ -38,7 +39,7 @@ def test_formal_adaptive_final_audit_does_not_approve_an_incomplete_partition(tm
     from bonus_agent.commission_chain import ADAPTIVE_MODE
     from bonus_agent.llm import FakeLLM
     from test_adaptive_commission_workflow import Contracts,_write_sources
-    original=AdaptiveCompiler.basis_review;observed=[]
+    original=AdaptiveCompiler.basis_review;observed=[];rejected=set()
     def large(self,basis):
         data,prompt=original(self,basis);data['fixture_additional_evidence']=[{'index':i,'actual':'独立核验用例'*130} for i in range(32)]
         return data,prompt
@@ -48,17 +49,20 @@ def test_formal_adaptive_final_audit_does_not_approve_an_incomplete_partition(tm
         p=json.loads(messages[-1]['content']);node=p['current_node']
         if node.startswith('basis_review/facet/'):
             item=p['input']['final_review_facet'];observed.append(item['id'])
-            if reject_last and item['scope']=='other_actual_evidence':return json.dumps({'status':'PASS','reason':''})
+            if item['scope']=='other_actual_evidence' and (reject_last is True or reject_last=='retry_once' and not rejected):
+                rejected.add(item['id']);return json.dumps({'status':'PASS','reason':''})
             return json.dumps({'status':'PASS','reason':'实际测试片段及原文证据已核对'},ensure_ascii=False)
         return fixture.reviewer(messages)
     llm=FakeLLM(fixture.primary,name='fixture-flash');llm.checker_llm=FakeLLM(reviewer,name='fixture-pro')
     out=tmp_path/'case';result=run_agent(llm,_write_sources(tmp_path/'materials'),out,scenario=SimpleNamespace(execution=ADAPTIVE_MODE,files=[],rule_store=None),period='2027-01',max_steps=300)
     state=rv.state_of(cs.load_case(out))
     assert len(set(observed))>1
-    if reject_last:
+    if reject_last is True:
         assert result.status!='AWAITING_TOTAL_CONFIRMATION' and state.get('receipts',{}).get('basis_review',{}).get('status')!='PASS'
     else:
         assert result.status=='AWAITING_TOTAL_CONFIRMATION',result.error
         receipt=state['receipts']['basis_review'];proof=receipt['semantic_review']
         assert deep_receipt(receipt) and proof['simulated'] and proof['mode']=='bounded_final_review_exact_partition'
         assert len(proof['facets'])==len(set(observed))
+        if reject_last=='retry_once':
+            assert rejected and all(n==1+(key in rejected) for key,n in Counter(observed).items())

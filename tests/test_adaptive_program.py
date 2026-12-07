@@ -606,7 +606,7 @@ def test_large_final_basis_review_keeps_actual_totals_sources_and_bounded_exampl
     assert payload['totals']==basis['totals'] and payload['checks']['excluded']['count']==10000
     assert payload['rule_coverage']['R']['component_count']==1000 and len(payload['rule_coverage']['R'].get('components',[]))<=2
     assert payload['rule_coverage']['R']['quote']==rule['quote']
-    assert all(p['metric_values']==[projects[p['key']]['metrics'][payload['metric_directory'][mid]] for mid in payload['example_metric_ids']] for p in payload['project_examples'])
+    assert all(p['metric_values']=={mid:projects[p['key']]['metrics'][payload['metric_directory'][mid]] for mid in payload['example_metric_ids']} for p in payload['project_examples'])
     assert estimate_tokens(payload)<15000 and len(basis['checks']['excluded'])==10000
     assert _basis_counterexample_issue(payload,{'status':'REVISE','reason':'通常不允许负数'})
     valid={'counterexample':{'rule_id':'R','quote':rule['quote'],'object':'0','target':'amount','actual':-10,'expected':-9}}

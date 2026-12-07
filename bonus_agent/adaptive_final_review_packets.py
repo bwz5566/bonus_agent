@@ -54,7 +54,9 @@ def _rule_context(data,rule_ids):
     ids=data.get('example_metric_ids',[]);idx=[i for i,k in enumerate(ids) if k in relevant]
     examples=[]
     for row in data.get('project_examples',[]):
-        if isinstance(row.get('metric_values'),list) and len(row['metric_values'])==len(ids):
+        if isinstance(row.get('metric_values'),dict):
+            examples.append({**row,'metric_values':{k:row['metric_values'][k] for k in ids if k in relevant and k in row['metric_values']}})
+        elif isinstance(row.get('metric_values'),list) and len(row['metric_values'])==len(ids):
             examples.append({**row,'metric_values':[row['metric_values'][i] for i in idx]})
     return {'funding_expressions':{k:v for k,v in metrics.items() if k in relevant},'example_metric_ids':[ids[i] for i in idx],
             'project_examples':examples}

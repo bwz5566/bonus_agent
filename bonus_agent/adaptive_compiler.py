@@ -6830,10 +6830,10 @@ class AdaptiveCompiler:
                 'review_scope':{'full_project_population_in_payload':len(examples)==len(projects),'total_projects':len(projects),'included_projects':len(examples),
                     'all_objects_program_checked':True,'actual_rule_count':len(basis['rule_coverage']),
                     'note':'完整原文、公式、全部对象、物理查表记录及可信度明细留在本地；这里只传资金图的完整指标值与代表项目。'},
-                'project_examples':[{'key':p['key'],'key_values':p['key_values'],'metric_values':[p['metrics'][mid] for mid in example_ids],
+                'project_examples':[{'key':p['key'],'key_values':p['key_values'],'metric_values':{aliases[mid]:p['metrics'][mid] for mid in example_ids},
                     'total':p['total'],'payable':p['payable'],'alloc':p['alloc'],'destinations':p['destinations'],
                     'round_delta':p['round_delta'],'source_rows':len(p.get('sources',[])),'source_examples':p.get('sources',[])[:2]} for p in examples]},(
-            '独立核对当前资金图、实际规则和全量程序校验。metric_directory把资金图和example_metric_ids的短ID还原为真实指标ID；source_files还原真实文件名。example_metric_ids 是每个 project_examples.metric_values 的准确列顺序。'
+            '独立核对当前资金图、实际规则和全量程序校验。metric_directory把资金图短ID还原为真实指标ID；source_files还原真实文件名。每个project_examples.metric_values是实际指标短ID到该项目值的具名字典，直接按键读取，严禁数位置或假定相邻值。example_metric_ids只列实际存在的指标ID。'
             'review_scope若不是全体，代表项目涵盖金额极值、暂扣及低可信度证据；不能把样本之和当全体。totals及funding_sums是所有实际对象的程序双路径复算。规则组件只列代表路径与真实总数，未省略任何实际规则ID或原文。不要按期望答案重选规则。'
             '若有actual_source_assertions，核查已验证的原件结构、计数与全局输入质量约束及验收重点；仅审核当前基础金额相关事项，人员相关验收重点留下一阶段。若有actual_shared_rounding_proof，按其实际指标和原文核查舍入及其他扣款是否有原文授权。若有actual_report_record_count_proof，核查真实同一记录集合的原文及新生成COUNT查询，而非使用原SUM金额作为数量。'
             'actual_funding_reconciliation_proofs是同一真实资金的不同原文表达，程序在全部符号分支证明相等并对全部主对象执行真实检查，不另增加支付或暂扣。'
@@ -6867,7 +6867,7 @@ class AdaptiveCompiler:
                  **({'actual_supporting_source_dispositions':settlement['source_dispositions']} if settlement.get('source_dispositions') else {}),
                  'native_role_source_proof':compact_review_role_proof(settlement.get('native_role_proof')),
                  'role_row_fields':list(role_fields),
-                 'complete_projects':[{'key':k,'alloc':basis['projects'][k]['alloc'],'rows':[[row.get(f) for f in role_fields] for row in by_project[k]]} for k in selected],
+                 'complete_projects':[{'key':k,'alloc':basis['projects'][k]['alloc'],'rows':[{f:row.get(f) for f in role_fields} for row in by_project[k]]} for k in selected],
                  'review_scope':{'full_project_population_in_payload':complete,'total_projects':len(by_project),'included_projects':len(selected),'total_role_rows':len(settlement['rows']),
                                  'included_role_rows':sum(len(by_project[k]) for k in selected),'all_objects_program_checked':True,
                                  'note':'此处每个项目的行完整。若full_project_population_in_payload=false，仅提供代表性分组，不能用样本和解释全体总额。'},
@@ -6932,7 +6932,7 @@ class AdaptiveCompiler:
                             'actual_source_examples':[{k:(dict(list(item[k].items())[:8]) if k in ('cells','fields') and isinstance(item[k],dict) else item[k])
                                 for k in ('source','value','cells','fields') if k in item} for item in items[:2]]})
                 person_examples.append({**{k:r[k] for k in ('id','name','destination','raw','amount','attributed','entitled','destinations') if k in r},
-                    'metric_values':[project['metrics'][mid] for mid in ids],'actual_source_rows':project.get('sources',[])[:2],
+                    'metric_values':{aliases[mid]:project['metrics'][mid] for mid in ids},'actual_source_rows':project.get('sources',[])[:2],
                     'actual_query_evidence':sources[:12]})
             payload.update(personal_funding=personal['funding'],personal_examples=person_examples,funding_bridge=settlement['funding_bridge'],
                 personal_metric_directory={alias:mid for mid,alias in aliases.items()},personal_metric_ids=[aliases[mid] for mid in ids],
@@ -6941,9 +6941,9 @@ class AdaptiveCompiler:
             payload['review_scope'].update(full_person_population_in_payload=len(personal_rows)==len(named),total_people=len(named),included_people=len(personal_rows))
             if not complete_formula_evidence:payload['review_scope']['person_formula_evidence_complete']=False
         return payload,(
-            '独立核对实际角色比例、名单唯一身份、所有分配去向及舍入。role_row_fields是每个complete_projects.rows数组的准确列顺序；source_files还原真实文件名。先看review_scope，若全体标志为false，complete_projects是有明确采样范围的完整项目例子，不可把样本之和与全体总额比较；程序已逐对象精确复核。若全体标志为true，逐项核对全部项目。'
+            '独立核对实际角色比例、名单唯一身份、所有分配去向及舍入。complete_projects.rows的每行是role_id、person_id、role_rate、share、raw等显式具名字段的真实映射；role_row_fields仅列实际字段名，绝不是数组下标。source_files还原真实文件名。先看review_scope，若全体标志为false，complete_projects是有明确采样范围的完整项目例子，不可把样本之和与全体总额比较；程序已逐对象精确复核。若全体标志为true，逐项核对全部项目。'
             '必须按identity_source_rules实际原文和identity_checks的人员身份字段核对；若原文允许姓名重名，则同名但不同唯一编号的人员不是冲突，不能合并。每项目只归一人是按该项目的实际身份数判断，不是要求不同员工的姓名不同。若有actual_primary_identity_handoff，按实际物理姓名和唯一人员编号证明核算对象的已确认最终实发直接归本人，不再添加个人份额列或第二次人员计奖。'
-            '若有独立人员核算层，基础归属不是应得或最终实发；personal_metric_directory与personal_metric_ids还原人员实际指标表达式及每个人的metric_values；actual_query_evidence给出本人的实际源值、坐标及查询结果。按该员工真实计奖系数及原文公式核验，绝不能用其他人的系数或假设系数为1。若要否定已双路径核对的字面公式结果，须说明哪个实际输入、关联、独立口径或原文绑定有错误，并指向那个真实字段/合同，而非将上游归属金额当最终应得。核对人员全集、汇总、计奖调整、实际抵扣及全过程资金去向。若有native_role_source_proof，重点独立核查物理制度表的类别列/条件分支、实际项目类别路由及同角色姓名与相邻份额字段；制度角色率和个人份额绝不可互换。核对separate_event_rules的实际条件证据；另期释放、赔付或单独决策政策不因存在文字就创造本期份额。若当前材料明确触发则给出实际来源反例。'
+            '若有独立人员核算层，基础归属不是应得或最终实发；personal_metric_directory还原人员实际指标短ID，每个人的metric_values按具名ID读取实际值；personal_metric_ids仅列实际ID。actual_query_evidence给出本人的实际源值、坐标及查询结果。按该员工真实计奖系数及原文公式核验，绝不能用其他人的系数或假设系数为1。若要否定已双路径核对的字面公式结果，须说明哪个实际输入、关联、独立口径或原文绑定有错误，并指向那个真实字段/合同，而非将上游归属金额当最终应得。核对人员全集、汇总、计奖调整、实际抵扣及全过程资金去向。若有native_role_source_proof，重点独立核查物理制度表的类别列/条件分支、实际项目类别路由及同角色姓名与相邻份额字段；制度角色率和个人份额绝不可互换。核对separate_event_rules的实际条件证据；另期释放、赔付或单独决策政策不因存在文字就创造本期份额。若当前材料明确触发则给出实际来源反例。'
             '若有actual_acceptance_checklist或actual_shared_rounding_proof，必须核对当前人员相关验收事项及两层实际舍入，任何其他扣款均须有真实原文授权；不得将单纯展示或检查说明当新的计算规则。若有actual_recipient_worked_examples，核查写明的示例只证明共用金额乘积算子，真实本期金额仍来自实际已审批项目、真实角色表及名单份额，不能把示例数值原样用于本期。'
             '输出{"status":"PASS","reason":"具体来源、核验依据及为什么成立"}或{"status":"REVISE","owner":"roster（或以实际前置原文/合同反例证明的责任节点）","reason":"实际错误","counterexample":{"rule_id":"实际提供的条款ID","quote":"实际连续原文","object":"有错的实际项目或人员编号","target":"确有错误的指标/字段","actual":"当前事实","expected":"按原文正确事实"},"repair_advice":{"cause":"根因","change":"具体修改方案","checks":["实际复验条件"]}}或questions。')
 

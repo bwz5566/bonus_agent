@@ -2794,8 +2794,12 @@ def run_chain(llm,paths,out,*,scenario,period=None,answers=None,resume=True,max_
                 resplit=False
                 for facet in facets:
                     task=name+'/facet/'+facet['id'];owned={p[0] for p in facet['owned_paths']}
+                    # A protocol error in another facet does not invalidate a
+                    # real PASS for the exact same input. Only actual feedback
+                    # resolution owners need a new receipt when their response
+                    # has to address a previously invalid resolution.
                     key=fingerprint({'review':inp,'facet':facet['input_digest'],'reviewer':checker.name,'route':state.get('model_route_fingerprint'),
-                        'instructions':instructions,'feedback':current_feedback})
+                        'instructions':instructions,'resolution_feedback':current_feedback if owned.intersection({'financial_revision','repair_tickets'}) else ''})
                     child=cache.get(key);raw=child.get('response') if isinstance(child,dict) else None
                     if not (isinstance(child,dict) and child.get('input_digest')==facet['input_digest'] and deep_receipt(child) and isinstance(raw,dict) and raw.get('status')=='PASS' and child['semantic_review'].get('response_digest')==fingerprint(raw)):
                         criteria=instructions+'\n【当前独立片段】只核对final_review_facet.owned_paths列出的实际原文、金额或证据及相关只读上下文。其他原文/对象由其他片段审核，不可把本片未展示的条款当作项目缺失，不可用样本之和代替全量资金。完成本片返回PASS和实际依据，实际差异仍按上面REVISE反例协议提交。'+(
