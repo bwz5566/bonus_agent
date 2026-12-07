@@ -6607,7 +6607,7 @@ class AdaptiveCompiler:
             'review_scope若不是全体，代表项目涵盖金额极值、暂扣及低可信度证据；不能把样本之和当全体。totals及funding_sums是所有实际对象的程序双路径复算。规则组件只列代表路径与真实总数，未省略任何实际规则ID或原文。不要按期望答案重选规则。'
             '若有actual_source_assertions，核查已验证的原件结构、计数与全局输入质量约束及验收重点；仅审核当前基础金额相关事项，人员相关验收重点留下一阶段。若有actual_shared_rounding_proof，按其实际指标和原文核查舍入及其他扣款是否有原文授权。若有actual_report_record_count_proof，核查真实同一记录集合的原文及新生成COUNT查询，而非使用原SUM金额作为数量。'
             '优先核查confidence_priority中的低证据分指标、实际缺失或同值记录；低分本身不是算错，必须用实际规则证据裁决。'
-            '输出{"status":"PASS","reason":"真实核验点"}或{"status":"REVISE","owner":"scope_mapping/reference_mapping/project_policy/coefficient_policy/hold_policy","reason":"实际证据","counterexample":{"rule_id":"实际条款ID","quote":"实际连续原文","object":"真实项目或全局合同","target":"实际指标/字段","actual":"当前值","expected":"按原文正确值"}}或questions。')
+            '输出{"status":"PASS","reason":"实际核验依据及为什么成立"}或{"status":"REVISE","owner":"scope_mapping/reference_mapping/project_policy/coefficient_policy/hold_policy","reason":"实际证据","counterexample":{"rule_id":"实际条款ID","quote":"实际连续原文","object":"真实项目或全局合同","target":"实际指标/字段","actual":"当前值","expected":"按原文正确值"},"repair_advice":{"cause":"根因","change":"具体修改方案","checks":["实际复验条件"]}}或questions。')
 
     def settlement_review(self,basis,settlement):
         by_project=defaultdict(list)
@@ -6714,7 +6714,7 @@ class AdaptiveCompiler:
             '必须按identity_source_rules实际原文和identity_checks的人员身份字段核对；若原文允许姓名重名，则同名但不同唯一编号的人员不是冲突，不能合并。每项目只归一人是按该项目的实际身份数判断，不是要求不同员工的姓名不同。若有actual_primary_identity_handoff，按实际物理姓名和唯一人员编号证明核算对象的已确认最终实发直接归本人，不再添加个人份额列或第二次人员计奖。'
             '若有独立人员核算层，基础归属不是应得或最终实发；personal_metric_directory与personal_metric_ids还原人员实际指标表达式及每个人的metric_values；actual_query_evidence给出本人的实际源值、坐标及查询结果。按该员工真实计奖系数及原文公式核验，绝不能用其他人的系数或假设系数为1。若要否定已双路径核对的字面公式结果，须说明哪个实际输入、关联、独立口径或原文绑定有错误，并指向那个真实字段/合同，而非将上游归属金额当最终应得。核对人员全集、汇总、计奖调整、实际抵扣及全过程资金去向。若有native_role_source_proof，重点独立核查物理制度表的类别列/条件分支、实际项目类别路由及同角色姓名与相邻份额字段；制度角色率和个人份额绝不可互换。核对separate_event_rules的实际条件证据；另期释放、赔付或单独决策政策不因存在文字就创造本期份额。若当前材料明确触发则给出实际来源反例。'
             '若有actual_acceptance_checklist或actual_shared_rounding_proof，必须核对当前人员相关验收事项及两层实际舍入，任何其他扣款均须有真实原文授权；不得将单纯展示或检查说明当新的计算规则。若有actual_recipient_worked_examples，核查写明的示例只证明共用金额乘积算子，真实本期金额仍来自实际已审批项目、真实角色表及名单份额，不能把示例数值原样用于本期。'
-            '输出{"status":"PASS","reason":"具体来源和核验点"}或{"status":"REVISE","owner":"roster（或以实际前置原文/合同反例证明的责任节点）","reason":"实际错误","counterexample":{"rule_id":"实际提供的条款ID","quote":"实际连续原文","object":"有错的实际项目或人员编号","target":"确有错误的指标/字段","actual":"当前事实","expected":"按原文正确事实"}}或questions。')
+            '输出{"status":"PASS","reason":"具体来源、核验依据及为什么成立"}或{"status":"REVISE","owner":"roster（或以实际前置原文/合同反例证明的责任节点）","reason":"实际错误","counterexample":{"rule_id":"实际提供的条款ID","quote":"实际连续原文","object":"有错的实际项目或人员编号","target":"确有错误的指标/字段","actual":"当前事实","expected":"按原文正确事实"},"repair_advice":{"cause":"根因","change":"具体修改方案","checks":["实际复验条件"]}}或questions。')
 
     def build_report(self,basis,settlement,obligations,*,program=None):
         from bonus_agent.adaptive_export import default_layout,validate_layout,verify_explicit_output_fields

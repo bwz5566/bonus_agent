@@ -50,6 +50,7 @@ class FinalCounterexample(Contracts):
             mid=next(k for k,v in d['metric_directory'].items() if v=='sales_net');actual=project['metric_values'][d['example_metric_ids'].index(mid)]
             if self.review_calls==1 or self.forge:
                 return json.dumps({'status':'REVISE','owner':'project_policy','reason':'原文要求全部净收入求和，而不是取最大一笔',
+                    'repair_advice':{'cause':'当前销售净额使用MAX，遗漏同合同其他实际交易','change':'保留当前实际合同键和筛选，净收入聚合由max改为sum','checks':['逐合同核对全部有效交易净收入合计','复算奖金及履约暂扣资金']},
                     'counterexample':{'rule_id':rid,'quote':quote,'object':'wrong-project' if self.forge=='object' else project['key'],
                         'target':'wrong-metric' if self.forge=='target' else mid,'actual':'999999' if self.forge=='value' else actual,'expected':'1200'}},ensure_ascii=False)
             if self.resolve and self.saw_feedback:
@@ -72,6 +73,9 @@ def test_final_review_closes_only_real_targeted_repairs(tmp_path,repair,resolve,
         assert ar.status=='AWAITING_TOTAL_CONFIRMATION',ar.error
         assert fixture.sales_compiles==2 and fixture.saw_feedback and fixture.ticket
         assert state['repair_tickets'][fixture.ticket]['status']=='VERIFIED'
+        plan=state['repair_tickets'][fixture.ticket]['repair_plan']
+        assert plan['model_advice']['change'].endswith('由max改为sum') and 'export' in plan['affected_nodes']
+        assert plan['verification_conditions'] and plan['tasks']==state['repair_tickets'][fixture.ticket]['tasks']
         assert D(state['basis_view']['pool'])==D('108.80')
     else:
         assert ar.status=='FAILED',ar.error

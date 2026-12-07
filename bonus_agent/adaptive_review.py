@@ -210,7 +210,7 @@ def repair_tasks(state,owner,counterexample):
     return [owner] if owner in specs else sorted(candidates) or [owner]
 
 
-def open_review_ticket(state,review_name,owner,counterexample,*,epoch,round_number,reason):
+def open_review_ticket(state,review_name,owner,counterexample,*,epoch,round_number,reason,advice=None,graph=None):
     loc=counterexample['locator'];key=fingerprint({'epoch':epoch,'review':review_name,'owner':owner,'rule':counterexample['rule_id'],'locator':loc})[:24]
     records=state.setdefault('repair_tickets',{});old=records.get(key,{})
     tasks=repair_tasks(state,owner,counterexample);attempts=list(old.get('attempts',[]))
@@ -220,6 +220,9 @@ def open_review_ticket(state,review_name,owner,counterexample,*,epoch,round_numb
     attempts.append({'round':round_number,'observed':counterexample['verified_actual'],'contract_digests':{k:fingerprint(state.get('specs',{}).get(k)) for k in tasks},'reason':reason})
     ticket={'id':key,'kind':'independent_counterexample','review':review_name,'epoch':epoch,'owner':owner,'tasks':tasks,'counterexample':counterexample,
         'initial_observation':old.get('initial_observation',counterexample['verified_actual']),'attempts':attempts,'status':'OPEN'}
+    if advice is not None:
+        from bonus_agent.adaptive_audit import repair_plan
+        ticket['repair_plan']=repair_plan(graph or {},owner,tasks,advice=advice,diagnostic={'details':{'counterexample':counterexample}})
     records[key]=ticket
     return ticket
 
@@ -229,7 +232,8 @@ def ticket_diagnostic(ticket,reason):
     return ProgramError('独立复核发现已定位的实际差异：'+reason,owner=ticket['owner'],kind='coverage',
         metric=loc.get('metric') or c['target'],key=loc.get('key') or loc.get('id'),rules=[c['rule_id']],
         location=str(c.get('rule_source') or ''),details={'failure_code':'review_counterexample','ticket_id':ticket['id'],'counterexample':c,
-            'repair_tasks':ticket['tasks'],'actual_attempts':len(ticket['attempts']),'instruction':'以真实原文及程序实际值修复责任合同；建议值仅是核验反例，不是财务授权或计算输入'}).diagnostic()
+            'repair_tasks':ticket['tasks'],'actual_attempts':len(ticket['attempts']),**({'repair_plan':ticket['repair_plan']} if ticket.get('repair_plan') else {}),
+            'instruction':'以真实原文及程序实际值修复责任合同；建议值仅是核验反例，不是财务授权或计算输入'}).diagnostic()
 
 
 def current_review_tickets(state,review_name,epoch,*,data,basis,settlement):
@@ -237,7 +241,8 @@ def current_review_tickets(state,review_name,epoch,*,data,basis,settlement):
     for t in state.get('repair_tickets',{}).values():
         if t.get('review')!=review_name or t.get('epoch')!=epoch or t.get('status') not in ('OPEN','BLOCKED'):continue
         if t.get('kind')!='independent_counterexample':continue
-        card={'id':t['id'],'counterexample':t['counterexample'],'initial_observation':t['initial_observation'],'tasks':t['tasks'],'attempts':len(t['attempts'])}
+        card={'id':t['id'],'counterexample':t['counterexample'],'initial_observation':t['initial_observation'],'tasks':t['tasks'],'attempts':len(t['attempts']),
+            **({'repair_plan':t['repair_plan']} if t.get('repair_plan') else {})}
         try:card['current']=current_observation(t['counterexample']['locator'],data=data,basis=basis,settlement=settlement,state=state);card['current_available']=True
         except ReviewEvidenceError as exc:card.update(current_available=False,missing=str(exc))
         active.append(card)

@@ -30,9 +30,9 @@ nodes:
     needs: [scope_mapping, reference_mapping, project_policy, coefficient_policy, hold_policy]
     acceptance: 每个真实对象按具名指标依赖顺序复算，精确算术路径一致，保留来源与中间过程。
   - id: basis_review
-    name: 独立主对象复核
+    name: 独立主对象深度复核
     needs: [basis]
-    acceptance: 独立模型复查真实原文及对应指标，具体反例返回责任构件，不以期待金额调整规则。
+    acceptance: 独立模型实际开启深度思考，从原件与计算依赖独立推导并反证；具体反例须附根因、修改建议及复验条件，返回责任构件，不以期待金额调整规则。
   - id: confirm_basis
     name: 本版本总额确认
     needs: [basis_review]
@@ -46,10 +46,10 @@ nodes:
     needs: [roster]
     acceptance: 逐对象、逐身份计算，按本批人员层规则计算应得、扣抵、实发等适用指标及资金去向。
   - id: settlement_review
-    name: 独立人员层复核
+    name: 独立人员层深度复核
     needs: [settlement]
-    acceptance: 对实际姓名和身份、来源、归属、人员层指标与资金关系逐项独立复核。
+    acceptance: 由实际开启深度思考的独立模型核对身份、来源、归属、人员层指标和资金关系；修正后按实际反例重新复验。
   - id: export
     name: 当前需求报表与回读
     needs: [settlement_review]
-    acceptance: 按本批真实输出要求生成可追溯底稿；全部主对象、人员及资金指标回读一致。
+    acceptance: 独立深度核对本批实际输出要求及指标含义；按真实合同生成可追溯底稿，全部主对象、人员及资金指标回读一致。

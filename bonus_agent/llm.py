@@ -1077,6 +1077,14 @@ class FakeLLM(LLM):
     def chat(self, messages, **kw) -> str:
         self.calls.append(messages)
         self.usage += Usage(calls=1)
+        # Test transport records the requested route separately from a real
+        # provider response; runner tests can assert that reviews actually
+        # requested thinking without treating the simulator as online proof.
+        self.last_call={'model':self.model,'thinking':bool(kw.get('think')),'status':'completed','simulated':True}
+        if kw.get('think'):
+            scoped=BASIS_PART_REASONING.get()
+            effort=scoped[1] if scoped and scoped[0] is self else (self.think_body or {}).get('reasoning_effort')
+            if effort:self.last_call['reasoning_effort']=effort
         if str(messages[0].get("content", "")).startswith("【独立复读】") and \
                 (self.reread is not None or not callable(self._responder)):
             return self.reread or '{"items": []}'    # 独立复读：不消耗预设回答（脚本里接下来是工具调用）

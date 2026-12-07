@@ -436,8 +436,16 @@ class Runner:
                     guide=describe_adaptive_failure(diagnostic)
                     progress='发现具体核算问题：'+guide['cause']+(' 已保存反例，当前有限纠错结束。' if (diagnostic.get('details') or {}).get('local_attempts_exhausted') else
                         ' 程序将按该反例核对并修复责任节点；若无新的有效证据，不会反复尝试。')
+                    if guide.get('recommendation'):progress+=' 修改建议：'+guide['recommendation']
                 elif s.tool=='stop' and record.get('cause'):
                     progress='已保存本轮停止原因：'+str(record['cause'])
+        elif s.tool.endswith(('/审核修复方案','/修复待深度复核','/修复已深度核验')):
+            try:record=json.loads(s.result)
+            except (TypeError,ValueError):record={}
+            plan=record.get('plan',{}) if isinstance(record,dict) else {}
+            if plan.get('recommendation'):
+                stage='修改后的合同已通过独立深度复核' if s.tool.endswith('/修复已深度核验') else '已完成局部校验，正在重新深度审核' if s.tool.endswith('/修复待深度复核') else '深度审核已给出具体修改建议'
+                progress=stage+'：'+plan['recommendation']
         Runner._progress(job,progress)
         try:     # 逐步落盘：强制关掉服务时也留下过程，便于排查
             with open(out / "running_steps.txt", "a" if n > 1 else "w", encoding="utf-8") as f:

@@ -438,7 +438,7 @@ def write_adaptive_workbook(path,basis,settlement,state,*,layout=None,record_det
             slots.extend((rid,i,r['label']+(str(i+1) if count>1 else '')) for i in range(count))
     if 1+len(cols)+2*len(slots)+bool(settlement)>16384:raise ProgramError('报表列数超出Excel容量，不截断数据',owner='export')
     formula_expected=[];required_formula_cells={};project_rows={};person_rows=[];fallbacks=[];summary_checks={};inline_checks={};group_checks=[]
-    mandatory_scalar_checks=0;monthly_checks={};month_project_rows=[];month_role_rows=[]
+    mandatory_scalar_checks=0;monthly_checks={};month_project_rows=[];month_role_rows=[];audit_rows=[];review_mode_rows=[]
     try:
         # Trace sheets can contain hundreds of thousands of physical rows.
         # Keep only the current row in xlsxwriter instead of retaining every
@@ -831,8 +831,20 @@ def write_adaptive_workbook(path,basis,settlement,state,*,layout=None,record_det
             for level,current in [('项目',basis)]+([('人员',personal)] if personal else []):
                 for mid,item in sorted(current.get('indicator_confidence',{}).items(),key=lambda x:(x[1]['min_score'],x[0])):
                     confidence.write_row(cr,0,[level,mid,current['metric_fields'].get(mid,mid),item['min_score'],item['risk_projects'],_json(item['examples'])[:32760]]);cr+=1
-            head(receipts,['节点','状态','独立复核','证据']);
-            for i,(k,v) in enumerate(state['receipts'].items(),1):receipts.write_row(i,0,[k,v.get('status'),v.get('reviewer',''),str(v.get('review',''))[:32760]])
+            from bonus_agent.adaptive_audit import deep_receipt,repair_summary
+            head(receipts,['节点','状态','独立复核','证据','审核方式']);
+            for i,(k,v) in enumerate(state['receipts'].items(),1):
+                evidence=v.get('semantic_review') or {}
+                mode=('测试模拟：请求深度思考' if evidence.get('simulated') else '独立深度思考（'+(evidence.get('reasoning_effort') or ('分片' if evidence.get('facet_digest') else '已启用'))+'）') if deep_receipt(v) else '程序事实校验，不替代业务审核' if v.get('reviewer')=='程序' else '历史回执：未记录本版深度审核'
+                receipts.write_row(i,0,[k,v.get('status'),v.get('reviewer',''),str(v.get('review',''))[:32760],mode]);review_mode_rows.append((k,mode))
+            for key,record in list(state.get('adaptive_review_plans',{}).items())+list(state.get('repair_tickets',{}).items()):
+                plan=record.get('plan') or record.get('repair_plan');view=repair_summary(plan)
+                if not view:continue
+                audit_rows.append((key,str(record.get('status') or '已记录'),str(plan.get('responsible_phase') or ''),
+                    view['recommendation'][:32760],'\n'.join(view['repair_steps'])[:32760],'\n'.join(view['verification_conditions'])[:32760]))
+            if audit_rows:
+                audit=book.add_worksheet('修复与复验');head(audit,['实际责任任务','状态','责任阶段','具体修改建议','处理步骤','复验条件'])
+                for i,row in enumerate(audit_rows,1):audit.write_row(i,0,row)
             head(versions,['版本字段','值']);approval=state.get('approval') or {}
             from bonus_agent.commission_revision import receipt_token
             vals={'报表格式':FORMAT,'执行程序':state['profile'],'规则/来源合同':fingerprint(contract_state),'总额金额指纹':state['basis_digest'],'确认凭据':receipt_token(state),'审批人':approval.get('by','尚未确认'),'财务修订':state.get('revision_id',''),'核算期间':state['period'],'Excel程序值说明':'条件查询是本版本冻结的选择；规则变化必须重新编制，不按编辑底稿绕过复核。'}
@@ -840,6 +852,11 @@ def write_adaptive_workbook(path,basis,settlement,state,*,layout=None,record_det
         # Independent readback of the complete dynamic financial contract.
         cached=load_workbook(target,read_only=True,data_only=True)
         try:
+            actual_modes=[(row[0],row[4]) for row in list(cached['节点验收'].values)[1:]]
+            if actual_modes!=review_mode_rows:raise ProgramError('Excel真实审核方式回读不一致',owner='export',kind='check')
+            if audit_rows:
+                actual=[tuple('' if x is None else x for x in row) for row in list(cached['修复与复验'].values)[1:]]
+                if actual!=audit_rows:raise ProgramError('Excel实际修复方案及验收条件回读不一致',owner='export',kind='check')
             if record_details is not None:
                 from bonus_agent.adaptive_record_detail import workbook_record_pages,record_cell_equal
                 from itertools import zip_longest
@@ -925,6 +942,7 @@ def write_adaptive_workbook(path,basis,settlement,state,*,layout=None,record_det
         finally:formulas.close()
         target.replace(path)
         return {'format':FORMAT,'formula_count':len(formula_expected),'program_value_count':len(fallbacks),'projects':len(order),'people':len(person_rows),
+                'audit_receipt_rows':len(review_mode_rows),'repair_plan_rows':len(audit_rows),
                 **({'report_contract_version':REPORT_CONTRACT_VERSION,'report_contract_digest':fingerprint(requirements),
                     'semantic_bindings_checked':len(requirements['bindings']),'mandatory_formula_checks':mandatory_scalar_checks,
                     'mandatory_formula_readback':len(required_formula_cells),'monthly_blocks':len(monthly),

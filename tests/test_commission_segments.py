@@ -98,6 +98,8 @@ def test_formal_runner_partitions_rule_versions_then_uses_one_real_parent_approv
         return run_agent(llm,files,tmp_path/'out',scenario=scenario,period='2027-01~2027-02',max_steps=500)
     first=run();assert first.status=='AWAITING_TOTAL_CONFIRMATION',first.error
     out=tmp_path/'out';state=rv.state_of(cs.load_case(out));assert len(state['segment_records'])==2
+    from bonus_agent.adaptive_audit import deep_receipt
+    assert deep_receipt(state['receipts']['basis_review']) and len(state['receipts']['basis_review']['semantic_review']['child_reviews'])==2
     assert D(state['basis_view']['pool'])==D('128.78')
     for segment in state['segment_records']:assert not rv.state_of(cs.load_case(out/segment['relative'])).get('approval')
     approval=cs.confirm_totals(out,SCHEME,rv.receipt_token(state),'虚构测试财务')
@@ -108,6 +110,7 @@ def test_formal_runner_partitions_rule_versions_then_uses_one_real_parent_approv
     assert D(details['settlement']['pending'])==D('20.79')
     assert (out/'result.xlsx').is_file()
     final_state=rv.state_of(cs.load_case(out))
+    assert deep_receipt(final_state['receipts']['settlement_review'])
     for segment in final_state['segment_records']:
         child=rv.state_of(cs.load_case(out/segment['relative']));assert child['approval']['parent_authority']['parent_token']==approval['token']
 

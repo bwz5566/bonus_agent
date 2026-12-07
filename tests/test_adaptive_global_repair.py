@@ -188,7 +188,7 @@ def test_roster_detected_upstream_source_error_recalculates_and_requires_new_app
             if detector=='independent_review' and p['current_node']=='settlement_review':
                 rid,_,quote=self.rules['ref']
                 if not self.repaired:
-                    return json.dumps({'status':'REVISE','owner':'reference_mapping','reason':'实际读取 LegacyCollection 而非本批 Collection','counterexample':{'rule_id':rid,'quote':quote,'object':{'kind':'contract','task':'reference_mapping','path':['datasets','collection','sources',0,'columns','ratio']},'target':'ratio','actual':'C','expected':'B'}},ensure_ascii=False)
+                    return json.dumps({'status':'REVISE','owner':'reference_mapping','reason':'实际读取 LegacyCollection 而非本批 Collection','repair_advice':{'cause':'实际比例绑定取了历史列而非当前列','change':'保留合同关联键，将回款比例改绑当前Collection原始列','checks':['按原件逐合同回读比例','重新核算受影响奖金并确认资金']},'counterexample':{'rule_id':rid,'quote':quote,'object':{'kind':'contract','task':'reference_mapping','path':['datasets','collection','sources',0,'columns','ratio']},'target':'ratio','actual':'C','expected':'B'}},ensure_ascii=False)
                 if tickets:=p['input'].get('repair_tickets'):
                     return json.dumps({'status':'PASS','reason':'实际来源重新核验','repair_resolutions':[{'id':t['id'],'status':'corrected','current':'B','rule_id':rid,'quote':quote,'reason':'当前物理列已纠正为实际 Collection'} for t in tickets]},ensure_ascii=False)
             return super().reviewer(msg)

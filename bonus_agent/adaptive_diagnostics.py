@@ -86,6 +86,11 @@ def describe_adaptive_failure(diagnostic):
         problem='应先区分员工自己计奖，还是订单/项目先计奖再分给员工；不能让错误引用决定核算对象。'
         example='例如“每人独立计奖”与“每笔订单先算金额再汇总到员工”是两种不同链路。程序需重新选实际段号，不需要财务编写公式。'
         steps=['直接从原件取真实段落坐标，重新独立审核对象及归属方式。','只有真实规则冲突、确需业务选择才向用户提问。']
+    elif code=='review_thinking_required':
+        category='program';title='独立审核尚未获得经过深度思考的结论。';cause=text
+        problem='本次核验不能用普通模型回复、程序匹配结果或旧审核代替真实深度审核。'
+        if d.get('actual_model'):facts.append('当前审核模型：'+str(d['actual_model']))
+        steps=['保留已核算数据、公式和已确认金额，启用配置中具备实际思考能力的独立审核模型。','从当前审核节点续跑，使用真实证据重新审核；审核通过后才继续下游，不重新编制无关节点。']
     elif code=='direct_primary_population':
         category='program';title='制度要求保留的本期员工没有全部进入核算。';cause='把计奖资格或是否有奖励记录当成了删除人员的条件，或者把不同人员合并。'
         facts.append('实际应核对人员行：'+_show(d.get('source_rows'))+'；已进入主集合：'+_show(d.get('population_rows'))+'；已计算对象：'+_show(d.get('calculated_people')))
@@ -590,8 +595,15 @@ def describe_adaptive_failure(diagnostic):
         facts.append('本次具体反例：'+_show(text,420)+'。')
     advice=('保留原材料和已经通过的节点。先由程序按上述实际反例修复；不需要重新填写已明确的规则。修复后从停点重验。' if category=='program' else
             '先按上述真实取数情况核对材料和当前规则。只有明确需要你补充材料或作出影响金额的选择时，才在待确认问题中回答。')
+    from bonus_agent.adaptive_audit import repair_summary
+    structured=repair_summary(d.get('repair_plan'))
+    if structured.get('repair_steps'):
+        plan=d['repair_plan'];steps=structured['repair_steps']
+        if plan.get('execution_blocked'):steps.insert(0,'此方案尚缺根因证据，仅用于补充核对；未授权自动改动合同。')
+        if plan.get('model_advice'):cause=('独立审核的待验证判断：' if plan.get('execution_blocked') else '')+plan['model_advice']['cause']
     return {'failure_code':code,'category':category,'title':title,'cause':cause,'problem':problem,'facts':facts,'example':example,
-            'repair':' '.join(steps),'repair_steps':steps,'advice':advice}
+            'repair':'\n'.join(steps),'repair_steps':steps,'advice':advice,
+            **({'recommendation':structured['recommendation'],'verification_conditions':structured['verification_conditions']} if structured else {})}
 
 
 def model_repair_plan(feedback):
@@ -604,6 +616,7 @@ def model_repair_plan(feedback):
     details=feedback.get('details') or {}
     return {'failure_code':g['failure_code'],'responsible_phase':feedback['owner'],'observed_problem':g['problem'],
             'repair_steps':g['repair_steps'],'financial_question_policy':'仅当核对现有真实材料和已答规则后仍存在会改变金额的业务歧义/实际缺项时，给出原文位置、具体对象及影响；技术合同问题自行修正。',
+            **({'actual_execution_plan':details['repair_plan']} if isinstance(details.get('repair_plan'),dict) else {}),
             **({'previous_failed_round':details['prior_failed_round'],'strategy':'上一轮已尝试当前问题，请按实际反例改变取数、规则责任或具体表达式，不仅改名或重抄候选。'} if details.get('prior_failed_round') else {})}
 
 

@@ -540,7 +540,8 @@ def test_root_reviewer_can_return_to_the_rejected_consumer_itself(tmp_path):
                 actual=p['input']['actual_producers']['reference_mapping'];assert actual['status']=='REJECTED'
                 assert actual['contract']['datasets']['collection']['sources'][0]['columns']['ratio']=='A'
                 self.located=True
-                return json.dumps({'status':'ROOT','task':'reference_mapping','path':['datasets','collection','sources',0,'columns','ratio'],'actual':'A','reason':'实际重复列位置，应恢复原始比例列'})
+                return json.dumps({'status':'ROOT','task':'reference_mapping','path':['datasets','collection','sources',0,'columns','ratio'],'actual':'A','reason':'实际重复列位置，应恢复原始比例列',
+                    'repair_advice':{'cause':'当前实际绑定读到A列而不是原件回款比例列','change':'重新绑定该数据集比例字段到材料实际回款比例列','checks':['核对每个合同的回款比例及其真实原件坐标']}})
             return super().reviewer(msg)
     paths=_write_sources(tmp_path/'materials');out=tmp_path/'case';c=LocateRejected()
     flash=FakeLLM(c.primary,name='fixture-flash');flash.checker_llm=FakeLLM(c.reviewer,name='fixture-pro')
@@ -647,6 +648,7 @@ def test_effect_enum_in_independent_ownership_patch_is_an_executable_route(tmp_p
             p=json.loads(msg[-1]['content'])
             if p['current_node'].startswith('adaptive/rule_ownership/'):
                 self.route_reviews+=1
+                if self.route_reviews>1:return super().reviewer(msg)
                 rid=next(iter(p['input']['missing_rules']))
                 return json.dumps({'status':'REVISE','reason':'真实汇总计算，不是物理字段绑定','patches':[
                     {'op':'set','path':['assignments',rid,'level'],'value':'metric'},
@@ -659,7 +661,7 @@ def test_effect_enum_in_independent_ownership_patch_is_an_executable_route(tmp_p
     assert a.status=='AWAITING_TOTAL_CONFIRMATION',a.error
     state=rv.state_of(cs.load_case(out));override=state['adaptive_rule_route_overrides'][c.rid('sales')]
     assert override['assignment']['level']=='primary' and override['new_phase']=='project_policy'
-    assert c.route_reviews==1 and D(state['basis_view']['pool'])==D('108.80')
+    assert c.route_reviews==2 and D(state['basis_view']['pool'])==D('108.80')
 
 
 def test_bad_independent_replacement_rechecks_valid_candidate_without_restarting_flash(tmp_path):
@@ -736,8 +738,8 @@ def test_mapping_length_recovery_splits_actual_contract_and_rereviews_real_patch
                     self.field_reviews.append(deepcopy(candidate));ds=next(iter(candidate['datasets']));field=next(iter(candidate['datasets'][ds]['fields']))
                     if not self.changed:
                         self.changed=True
-                        return json.dumps({'complete':True,'findings':[{'reason':'实际列显示标签需要统一','patches':[{'op':'set','path':['datasets',ds,'fields',field,'label'],'value':'已核对实际字段'}]}]},ensure_ascii=False)
-                return json.dumps({'complete':True,'findings':[]},ensure_ascii=False)
+                        return json.dumps({'complete':True,'assessment':'核对已绑定实际字段和对应材料列，显示标签需要统一','findings':[{'reason':'实际列显示标签需要统一','patches':[{'op':'set','path':['datasets',ds,'fields',field,'label'],'value':'已核对实际字段'}]}]},ensure_ascii=False)
+                return json.dumps({'complete':True,'findings':[],'assessment':'已逐项核对真实片段的字段、物理列和业务键，当前绑定成立'},ensure_ascii=False)
             return super().reviewer(msg)
     class CapRecorder(FakeLLM):
         def __init__(self,responder):super().__init__(responder,name='fixture-pro');self.outputs=[]
@@ -749,13 +751,13 @@ def test_mapping_length_recovery_splits_actual_contract_and_rereviews_real_patch
     scenario=SimpleNamespace(execution=ADAPTIVE_MODE,files=[],rule_store=None)
     ar=run_agent(primary,paths,out,scenario=scenario,period='2027-01',max_steps=250)
     assert ar.status=='AWAITING_TOTAL_CONFIRMATION',ar.error
-    assert c.scope_calls==2 and [cap for n,cap in checker.outputs if n=='scope_mapping']==[8192,16384]
+    assert c.scope_calls==2 and [cap for n,cap in checker.outputs if n=='scope_mapping']==[16384,16384]
     assert c.changed and len(c.field_reviews)>=2 and c.field_reviews[0]!=c.field_reviews[-1]
     state=rv.state_of(cs.load_case(out));proof=state['adaptive_mapping_reviews']['scope_mapping']
     assert state['receipts']['scope_mapping']['facet_review_digest']==proof['digest'] and proof['candidate_digest']==fingerprint(state['specs']['scope_mapping'])
     for f in proof['facets']:
         assert any(e['node']==f['task']+'/独立复核' and e.get('result',{}).get('status')=='PASS' and fingerprint(e['result'])==f['response_digest'] and e.get('task_input_fingerprint')==f['input'] for e in state['events'])
-        assert any(e['node']==f['task']+'/独立复核' and e.get('result',{}).get('actual_observation')=={'complete':True,'findings':[]} and fingerprint(e['result'])==f['response_digest'] for e in state['events'])
+        assert any(e['node']==f['task']+'/独立复核' and e.get('result',{}).get('actual_observation')=={'complete':True,'findings':[],'assessment':'已逐项核对真实片段的字段、物理列和业务键，当前绑定成立'} and fingerprint(e['result'])==f['response_digest'] for e in state['events'])
     assert D(state['basis_view']['pool'])==D('108.8')
 
 
@@ -768,7 +770,7 @@ def test_contradictory_review_changes_protocol_and_obtains_real_independent_verd
                 self.scope_calls+=1
                 if self.scope_calls==1:return json.dumps({'status':'REVISE','reason':'当前来源全部正确，无需修订','patches':[]},ensure_ascii=False)
                 assert 'review_protocol_error' in payload and '"complete":true,"findings":[]' in msg[0]['content']
-                return json.dumps({'complete':True,'findings':[]})
+                return json.dumps({'complete':True,'findings':[],'assessment':'已核对本期原始字段和实际业务键，当前合同没有缺项'})
             return super().reviewer(msg)
     paths=_write_sources(tmp_path/'materials');out=tmp_path/'case';c=Contradiction()
     primary=FakeLLM(c.primary,name='fixture-flash');primary.checker_llm=FakeLLM(c.reviewer,name='fixture-pro')
@@ -778,7 +780,7 @@ def test_contradictory_review_changes_protocol_and_obtains_real_independent_verd
     state=rv.state_of(cs.load_case(out));events=state['events'];rejected=next(e for e in events if e['node']=='scope_mapping/协议恢复')
     assert rejected['status']=='FAIL' and rejected['result']['response']['patches']==[]
     real=next(e for e in events if e['node']=='scope_mapping/独立复核' and e['result'].get('status')=='PASS')
-    assert real['result']['actual_observation']=={'complete':True,'findings':[]} and D(state['basis_view']['pool'])==D('108.8')
+    assert real['result']['actual_observation']=={'complete':True,'findings':[],'assessment':'已核对本期原始字段和实际业务键，当前合同没有缺项'} and D(state['basis_view']['pool'])==D('108.8')
 
 
 def test_interrupted_mapping_facets_resume_latest_verified_candidate_without_recompiling(tmp_path):

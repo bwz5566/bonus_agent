@@ -17,7 +17,7 @@ MAPPING_NODES={'scope_mapping','reference_mapping','adaptive/roster/mapping'}
 DEFAULT_FIELD_CHUNK=16
 
 
-def observation_review(value,*,owner,task):
+def observation_review(value,*,owner,task,require_assessment=False):
     """One independent finding protocol, without contradictory status flags.
 
     A genuinely completed observation with an empty findings list explicitly
@@ -33,17 +33,23 @@ def observation_review(value,*,owner,task):
         if 'findings' in value or 'complete' in value or 'status' in value:raise invalid('实际待确认问题必须单独返回，不混合未完成的独立结论')
         return value
     if 'complete' not in value and 'findings' not in value:return value
-    if set(value)!={'complete','findings'} or value['complete'] is not True or not isinstance(value['findings'],list):
-        raise invalid('独立差异核验必须明确complete=true并返回真实findings数组；不要混用PASS/REVISE、reason或replacement')
+    if set(value)-{'complete','findings','assessment'} or not {'complete','findings'}<=set(value) or value['complete'] is not True or not isinstance(value['findings'],list):
+        raise invalid('独立差异核验必须明确complete=true并返回真实findings数组；不要混用PASS/REVISE或replacement')
+    assessment=value.get('assessment')
+    if (require_assessment or assessment is not None) and (not isinstance(assessment,str) or not assessment.strip()):
+        raise invalid('深度核验必须提供assessment，说明实际核对依据及结论，不能仅返回空findings')
     findings=value['findings'];patches=[];reasons=[]
     if len(findings)>12:raise invalid('一次独立核验最多记录12个实际差异；先修影响当前合同的最小反例')
     for finding in findings:
-        if not isinstance(finding,dict) or set(finding)!={'reason','patches'} or not isinstance(finding['reason'],str) or not finding['reason'].strip() or not isinstance(finding['patches'],list) or not finding['patches']:
+        if not isinstance(finding,dict) or set(finding)-{'reason','patches','repair_advice'} or not {'reason','patches'}<=set(finding) or not isinstance(finding['reason'],str) or not finding['reason'].strip() or not isinstance(finding['patches'],list) or not finding['patches']:
             raise invalid('每个真实差异必须写实际反例reason和非空局部patches；没有反例时findings=[]')
+        from bonus_agent.adaptive_audit import review_advice
+        review_advice(finding,owner=owner,task=task)
         reasons.append(finding['reason']);patches.extend(finding['patches'])
     if len(patches)>12:raise invalid('实际差异补丁超过12项，需要更小核验职责或先修最重要的真实反例')
-    result={'status':'REVISE' if findings else 'PASS','reason':'；'.join(reasons) if findings else '独立模型明确完成当前证据核验，未报告差异。','actual_observation':deepcopy(value)}
+    result={'status':'REVISE' if findings else 'PASS','reason':'；'.join(reasons) if findings else assessment or '独立模型明确完成当前证据核验，未报告差异。','actual_observation':deepcopy(value)}
     if findings:result['patches']=patches
+    if len(findings)==1 and findings[0].get('repair_advice'):result['repair_advice']=deepcopy(findings[0]['repair_advice'])
     return result
 
 
@@ -51,8 +57,8 @@ def observation_review_prompt(criteria,*,facet=None):
     scope=('只核对指定实际片段；其他实际字段/关联已作为只读上下文提供，不要把未展示字段当成缺失。' if facet else '只核对当前实际合同及当前责任节点。')
     return ('你是独立财务规则核验者。'+scope+'从提供的实际原件和候选识别会改变本节点取数、规则、金额或人员归属的真实差异。\n'
         '程序已核对的行范围、物理列存在性、类型和实际可执行条件仅作证据；不要逐项复述正确值或重新计算程序已证明的结构事实。真实业务意义、规则覆盖以及字段是否取对仍要独立核验。\n'
-        '【本轮唯一回复结构】如果已经完整检查且没有发现差异，只回复 {"complete":true,"findings":[]}。如果发现差异，只回复 {"complete":true,"findings":[{"reason":"实际原文或物理列、当前实际值与正确值的具体差异","patches":[{"op":"set","path":["实际对象","实际字段"],"value":修正值}]}]}。'
-        '每个差异必须有真实非空局部补丁；最多12项补丁。path为完整合同的实际键和从0开始的数组下标；remove删除指定现有字段，不写value。没有差异不要编理由或补丁。不要输出status、replacement、长分析或重复正确字段。'
+        '【本轮唯一回复结构】如果已经完整检查且没有发现差异，回复 {"complete":true,"findings":[],"assessment":"实际核验依据及为何成立"}。如果发现差异，回复 {"complete":true,"assessment":"核验依据及结论","findings":[{"reason":"实际原文或物理列、当前实际值与正确值的具体差异","patches":[{"op":"set","path":["实际对象","实际字段"],"value":修正值}],"repair_advice":{"cause":"根因","change":"如何修改","checks":["实际复验条件"]}}]}。'
+        '每个差异必须有真实非空局部补丁；最多12项补丁。path为完整合同的实际键和从0开始的数组下标；remove删除指定现有字段，不写value。没有差异也要给出简短实际核验依据，不编差异或补丁。不要输出status、replacement、长分析或重复正确字段。'
         '真实业务口径待确认时，单独回复questions数组，不和核验结论混用。\n【本节点独立验收事项】以下是候选合同的验收标准，其中的候选编制格式不是本轮回复格式；本轮仅按上面的complete/findings或questions输出。\n'+criteria)
 
 

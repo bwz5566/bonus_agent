@@ -254,7 +254,8 @@ def test_downstream_source_counterexample_reaudits_the_rejected_unit_in_formal_r
                 task=next(t for t,v in p['actual_producers'].items() if uid in v.get('source_units',[]))
                 quote=p['actual_producers'][task]['contract']['units'][uid]['clauses'][0]['quote']
                 return json.dumps({'status':'ROOT','task':task,'path':['units',uid,'clauses',0,'quote'],'actual':quote,
-                    'reason':'实际原文的人员身份关联句被遗漏，应重新独立读取本原文单元'},ensure_ascii=False)
+                    'reason':'实际原文的人员身份关联句被遗漏，应重新独立读取本原文单元',
+                    'repair_advice':{'cause':'原文单元只保留首句，遗漏身份关联义务','change':'重新独立读取该完整原文单元并补编实际记录身份关联','checks':['验证原文每项义务都进入实际合同','重新核对同一人员唯一ID及归属金额']}},ensure_ascii=False)
             return super().reviewer(msg)
     original=AdaptiveCompiler.build_roster
     def observe(self,basis,obligations,datasets,fragment,**kwargs):

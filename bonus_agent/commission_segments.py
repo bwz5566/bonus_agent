@@ -411,14 +411,17 @@ def replay_branch(out,record,*,settlement=False):
     from bonus_agent.adaptive_questions import attach_question_authority
     from bonus_agent.adaptive_images import attach_reviewed_images
     from bonus_agent.adaptive_compiler import replay_basis,replay_settlement,replay_output_evidence
+    from bonus_agent.adaptive_audit import deep_receipt
     child=_branch(out,record);case=cs.load_case(child);state=rv.state_of(case) or {}
     if not state or state.get('period') not in (record['period'],record['period'].replace('-','')) or state.get('profile')!=execution_profile(ADAPTIVE_MODE):
         raise ProgramError(f"{record['period']} 区间需要当前版本重验",owner='scope_mapping',kind='coverage')
     if record.get('parent_period') and (state.get('partition_parent_period')!=record['parent_period'] or state.get('adaptive_basis_contract',{}).get('partition_parent_period')!=record['parent_period']):
         raise ProgramError('区间全期历史合同不属于本次已选父案卷核算期间',owner='scope_mapping',kind='coverage',details={'failure_code':'segment_global_dependency','segment':record['period']})
     rv.validate_current(child,case,final=settlement)
-    if state.get('active_rules',[])!=record['rules'] or state.get('receipts',{}).get('basis_review',{}).get('status')!='PASS':
-        raise ProgramError('区间有效规则或独立总额复核凭据不完整',owner='basis_review',kind='coverage')
+    if state.get('active_rules',[])!=record['rules'] or not deep_receipt(state.get('receipts',{}).get('basis_review',{})):
+        raise ProgramError('区间有效规则或实际深度独立总额复核凭据不完整',owner='basis_review',kind='coverage')
+    if settlement and not deep_receipt(state.get('receipts',{}).get('settlement_review',{})):
+        raise ProgramError('区间缺少实际深度独立人员审核凭据',owner='roster',kind='coverage')
     paths=[Path(x['path']) for x in case['rounds'][-1]['source_inputs']]
     if cs.fingerprint(paths)!=state['files']:raise ProgramError('区间原始材料已改变',owner='scope_mapping',kind='material')
     cat=Catalog(paths);attach_authorized_rules(cat,state.get('active_rules',[]));attach_image_authority(cat,state.get('questions',[]))
@@ -570,12 +573,13 @@ def approve_segmented(out,case,scheme,digest,by):
     from bonus_agent import case as cs,commission_revision as rv
     from bonus_agent.commission_chain import execution_profile,basis_contract_digest,ADAPTIVE_MODE
     from bonus_agent.scenarios.identity import scheme_name
+    from bonus_agent.adaptive_audit import deep_receipt
     from bonus_agent.infra.atomic import write_text
     from datetime import datetime
     import time
     state=rv.state_of(case);rv.validate_current(out,case)
     if scheme!=scheme_name(state) or not by.strip() or state.get('profile')!=execution_profile(ADAPTIVE_MODE):raise cs.ConfirmError('需要本版正式财务确认，当前程序或方案已变化')
-    if state.get('status')!='AWAITING_TOTAL_CONFIRMATION' or rv.receipt_token(state)!=digest or state.get('receipts',{}).get('basis_review',{}).get('status')!='PASS':raise cs.ConfirmError('没有本版完整待确认的跨期总额')
+    if state.get('status')!='AWAITING_TOTAL_CONFIRMATION' or rv.receipt_token(state)!=digest or not deep_receipt(state.get('receipts',{}).get('basis_review',{})):raise cs.ConfirmError('没有本版经过各区间深度审核的完整待确认跨期总额')
     try:
         branches=[(r,*replay_branch(out,r)) for r in state['segment_records']]
         basis=combine_basis(branches)
@@ -610,6 +614,7 @@ def run_segmented(llm,files,material_files,out,*,scenario,period,segments,ledger
     from bonus_agent.infra.atomic import write_text
     from bonus_agent.commission_artifacts import StateProjection
     from bonus_agent.llm import LLMError,RunBudgetError
+    from bonus_agent.adaptive_audit import deep_receipt,combined_deep_evidence
     if out is None:raise ProgramError('不同规则生效期间需要可恢复的案卷目录',owner='scope_mapping',kind='contract')
     out=Path(out);previous=rv.state_of(old) or {};hashes=cs.fingerprint(files);profile=execution_profile(ADAPTIVE_MODE)
     scheme=scheme_for_run(scenario,previous,resume=resume);scheme_identity={'scheme':scheme} if scheme!=SCHEME else {}
@@ -668,7 +673,7 @@ def run_segmented(llm,files,material_files,out,*,scenario,period,segments,ledger
         branches=[]
         for record in state['segment_records']:
             child=_branch(out,record);child_case=cs.load_case(child);child_state=rv.state_of(child_case) or {}
-            if not (child_state.get('basis_digest') and child_state.get('receipts',{}).get('basis_review',{}).get('status')=='PASS'):
+            if not (child_state.get('basis_digest') and child_state.get('profile')==profile and deep_receipt(child_state.get('receipts',{}).get('basis_review',{}))):
                 result,child_state=run_child(record)
                 if result.status not in ('AWAITING_TOTAL_CONFIRMATION','APPROVED','OK'):
                     state['status']=result.status;error=result.error;diagnosis=result.failure_context;break
@@ -682,7 +687,8 @@ def run_segmented(llm,files,material_files,out,*,scenario,period,segments,ledger
                 state.pop('approval',None);approved=False
             state['basis_view']=json.loads(json.dumps(basis,ensure_ascii=False,default=str));state['basis_digest']=digest
             state['receipts']['basis_review']={'status':'PASS','reviewer':'各实际制度区间独立模型+全期精确合并','confidence':'independent_branch_reviews_and_exact_union',
-                'review':'每个实际月键只在适用制度区间计算一次；每段独立复核，完整精确资金图合并','segments':[{k:r[k] for k in ('period','basis_digest','contract_digest')} for r in state['segment_records']]}
+                 'review':'每个实际月键只在适用制度区间计算一次；每段独立深度复核，完整精确资金图合并','segments':[{k:r[k] for k in ('period','basis_digest','contract_digest')} for r in state['segment_records']],
+                 'semantic_review':combined_deep_evidence([(r['period'],s['receipts']['basis_review']) for r,s,_,_ in branches],owner='basis_review')}
             outputs['basis']=out/'总额预核算.xlsx';write_combined(outputs['basis'],basis)
             if not approved:state['status']='AWAITING_TOTAL_CONFIRMATION';ws.done=True
             else:
@@ -695,7 +701,7 @@ def run_segmented(llm,files,material_files,out,*,scenario,period,segments,ledger
                             authority={'parent_period':period,'parent_identity':state['identity'],'parent_token':state['approval']['token'],'parent_basis_digest':digest,
                                        'approved_segment_digest':record['basis_digest'],'human':state['approval']['by'],'at':state['approval']['at']}
                             approve_fixed(child,child_case,scheme_name(child_state),rv.receipt_token(child_state),state['approval']['by'],parent_authority=authority)
-                    if child_state.get('status')!='OK':
+                    if child_state.get('status')!='OK' or not deep_receipt(child_state.get('receipts',{}).get('settlement_review',{})):
                         result,child_state=run_child(record)
                         if result.status!='OK':state['status']=result.status;error=result.error;diagnosis=result.failure_context;break
                     child_state,p,b,s=replay_branch(out,record,settlement=True)
@@ -703,7 +709,8 @@ def run_segmented(llm,files,material_files,out,*,scenario,period,segments,ledger
                     settled.append((record,child_state,s));person_inputs[record['period']]=p.inputs;record['status']='OK';checkpoint()
                 if len(settled)==len(segments):
                     settlement=combine_settlements(settled,basis,period=period,inputs_by_period=person_inputs)
-                    state['receipts']['settlement_review']={'status':'PASS','reviewer':'各规则区间独立复核+精确归属累计','review':'逐项目原值归属守恒，实际身份和共同舍入口径经全期累计重验'}
+                    state['receipts']['settlement_review']={'status':'PASS','reviewer':'各规则区间独立深度复核+精确归属累计','review':'逐项目原值归属守恒，实际身份和共同舍入口径经全期累计重验',
+                        'semantic_review':combined_deep_evidence([(r['period'],s['receipts']['settlement_review']) for r,s,_ in settled],owner='settlement_review')}
                     if scope:=settlement.get('person_window_proof'):
                         state['receipts']['settlement_review'].update(reviewer='各区间独立复核同一人员合同+全期人员程序双路径精确复算',
                             review='按实际原文全期累计归属后执行一次共同人员计奖、抵扣和舍入合同；不累计任何区间人员实发',person_window_proof=scope,final_digest=fingerprint(settlement))

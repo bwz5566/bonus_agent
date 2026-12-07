@@ -363,6 +363,9 @@ def validate_root_selection(packet,response):
     from bonus_agent.adaptive_review import same_observation
     if 'actual' not in response or not same_observation(value,response['actual']):return None
     result={'owner':candidate['owner'],'tasks':[task],'reason':'independently_located_actual_dependency','path':path,'actual':plain(value),'explanation':response['reason']}
+    if response.get('repair_advice'):
+        from bonus_agent.adaptive_audit import review_advice
+        result['repair_advice']=review_advice(response,owner=candidate['owner'],task=task)
     if candidate.get('source_units'):
         result['source_units']=[path[1]] if len(path)>1 and path[0]=='units' and path[1] in candidate['source_units'] else candidate['source_units']
     return result
@@ -375,14 +378,12 @@ def invalidate_for_repair(state,graph,owner,tasks,diagnostic):
     and frozen results whose actual inputs are affected. Repairs never
     authorize a financial change or fabricate a user's total approval.
     """
-    affected={owner}
-    while True:
-        expanded=affected|{k for k,deps in graph.items() if affected.intersection(deps)}
-        if expanded==affected:break
-        affected=expanded
+    from bonus_agent.adaptive_audit import affected_nodes
+    affected=set(affected_nodes(graph,owner))
     feedback=json.dumps(diagnostic,ensure_ascii=False,default=str)
     for task in tasks:
         state.setdefault('receipts',{}).pop(task,None);state.get('prior_accepted_specs',{}).pop(task,None)
+        state.get('adaptive_review_pending',{}).pop(task,None)
         state.setdefault('feedback',{})[task]=feedback
     if owner=='scope_mapping':
         selected=(diagnostic.get('details') or {}).get('root_evidence')
