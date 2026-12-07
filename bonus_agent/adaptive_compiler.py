@@ -4657,6 +4657,9 @@ def replay_basis(catalog,saved,period):
         _merge_map(fragment['metrics'],expected,'已核验输出记录数','hold_policy')
     validate_elapsed_month_direction(catalog,scope,datasets,fragment['metrics'],{},obligations,owner='project_policy')
     fragment['checks'][:0]=deepcopy(reference.get('checks',[]))
+    from bonus_agent.adaptive_funding_equivalence import funding_equivalences
+    funding_witnesses,reconciliation_checks=funding_equivalences(fragment['metrics'],fragment['formula_bindings'],obligations,parts['hold_policy']['funding'],fragment['checks'])
+    fragment['checks'].extend(reconciliation_checks)
     plan={'population':scope['population'],'metrics':fragment['metrics'],'checks':fragment['checks'],'funding':parts['hold_policy']['funding']}
     if saved.get('partition_parent_period'):
         from bonus_agent.commission_segments import validate_segment_metrics
@@ -4705,9 +4708,12 @@ def replay_basis(catalog,saved,period):
     from bonus_agent.adaptive_paired_category import actual_paired_source_contracts
     paired_sources=actual_paired_source_contracts(catalog,scope,datasets,fragment['metrics'],
         {rid:r['paired_formula'] for rid,r in obligations.items() if r.get('paired_formula')},obligations,p)
+    funding_coverage={rid:{'components':[{'phase':'hold_policy','path':['program_funding_reconciliation',rid]}],'execution_evidence':w}
+                      for rid,w in funding_witnesses.items()}
     proof=coverage(obligations,{ph:parts[ph] for ph in BASIS_PHASES},phases=BASIS_PHASES,
                    formula_bindings=fragment['formula_bindings'],metrics=fragment['metrics'],parameters=inputs.parameters,
-                   keys=p.keys,financial_metrics=_financial_metrics(p),program_evidence=assertion_receipts,paired_category_evidence=paired_sources)
+                   keys=p.keys,financial_metrics=_financial_metrics(p)|{w['target'] for w in funding_witnesses.values()},
+                   program_evidence={**assertion_receipts,**funding_coverage},paired_category_evidence=paired_sources)
     for item in [*scope_links,*reference_links]:
         if item.get('physical_binding_evidence') and item['rule'] in proof:
             proof[item['rule']]['execution_evidence']=item['physical_binding_evidence']
@@ -4737,6 +4743,7 @@ def replay_basis(catalog,saved,period):
         validate_primary_record_obligations(p,obligations)
         basis['primary_grain_proof']=direct_grain
     basis['rule_coverage']=proof;basis['data_bindings']=inputs.diagnostics
+    if funding_witnesses:basis['actual_funding_reconciliation_proofs']=funding_witnesses
     if assertion_receipts:basis['source_assertion_proofs']={rid:r['execution_evidence'] for rid,r in assertion_receipts.items()}
     if shared_rounding:basis['shared_rounding_proof']=shared_rounding
     if 'report_query_literal_proof' in saved:
@@ -5750,6 +5757,9 @@ class AdaptiveCompiler:
                     witness=materialize_literal_single_offset(plan,combined['formula_bindings'],rules,phase=phase,local_metrics=part['metrics'])
                     return part,witness
                 def valid_funding(v):
+                    from bonus_agent.adaptive_funding_equivalence import normalize_equivalent_rounding_source
+                    if equivalent:=normalize_equivalent_rounding_source(combined['metrics'],v):
+                        self.event('adaptive/hold_policy/funding_equivalent_rounding_source',True,{'actual_proof':equivalent,'action':'按实际ROUND输入统一未舍入余额ID；所有布尔分支金额严格相等，其他原文保留为实际对账，不增加或删除金额'})
                     part,_=complete_funding(v);probe_parts={**parts,phase:part}
                     replay_basis(cat,{'inventory':inventory,'clause_proposals':proposals,'parts':probe_parts,**semantic_meta,**({'partition_parent_period':self.state['partition_parent_period']} if self.state.get('partition_parent_period') else {})},period)
                 source_formulae={rid:{'quote':rules[rid]['quote'],'target':b['target'],'symbols':b['symbols']} for rid,b in combined['formula_bindings'].items() if rid in rules and rules[rid].get('formula')}
@@ -5767,13 +5777,17 @@ class AdaptiveCompiler:
                     self.state['specs'][task]=deepcopy(funding);self.state['receipts'][task]=receipt;self.state.setdefault('task_owners',{})[task]=phase
                     self.event(task,True,{'receipt':receipt,'proof':proof})
                 else:
+                    from bonus_agent.adaptive_funding_equivalence import possible_funding_equivalences
+                    equivalences=possible_funding_equivalences(combined['metrics'],combined['formula_bindings'],rules)
                     funding=self.ask('adaptive/hold_policy/funding',phase,{'period':period,'rules':phase_rules,'metrics':_metric_summary(combined['metrics']),
                            'compiled_original_formulas':source_formulae,'actual_handoff_rules':handoff,
+                           'actual_symbolic_funding_equivalences':equivalences,
                            **({'actual_funding_summary_requirements':{rid:phase_rules[rid]['quote'] for rid in binding_only}} if binding_only else {}),
                            **({'actual_primary_grain':direct_grain} if direct_grain else {}),
                            'stage_contract':{'scope':'primary objects before human total confirmation','allowed_metric_ids':list(combined['metrics']),'person_calculation_after_confirmation':not bool(direct_grain)},
                            'existing_expressions':{k:v['expr'] for k,v in combined['metrics'].items() if v.get('owner')=='hold_policy'}},
                         '只绑定总额确认前主对象层已经实际编译的资金指标，不再创造新公式。total/payable/alloc必须从stage_contract.allowed_metric_ids中选择。若actual_primary_grain明确员工本身就是计奖主对象，alloc就是已核算的个人最终实发；实际计奖总额、预发扣抵或其他明确资金去向、未舍入余额及舍入后的实发应按原文分别连接，不能因为没有共享奖金池而删除扣抵。若主对象非人员，则不得引用尚未编制的后置人员金额。核对compiled_original_formulas和actual_handoff_rules实际计算终点及归属方式。本阶段rules为空表示没有本阶段新增规则，不要求设置暂扣或奖励池；原文明确无主对象扣减时total/payable/alloc才可同指已计算金额。'
+                        'actual_symbolic_funding_equivalences若证明原文另一个金额公式与某个已核验资金指标或多个实际去向之和在全部布尔分支严格相等，保留该原文义务，不能因为本资金映射不重复列出同一金额就删除它。程序在实际选中的资金图上重新证明并安装逐对象对账检查；不把等价原文另当一笔支付。payable应选alloc的实际ROUND未舍入输入；不同ID但分支恒等时程序统一到实际舍入输入，不应反复改写等价ID。不同或未知公式仍必须进入实际资金图。'
                         '输出{"total":"总额指标ID","payable":"未额外舍入的归属金额指标ID","alloc":"按本批舍入后的归属金额指标ID（若无项目舍入可同payable）","destinations":{"其他资金去向指标ID":"报表标签"},"labels":{"total":"总额名称","alloc":"实际归属金额名称"},"summary_digits":本批汇总位数,"rules":[实际条款ID]}。标签须唯一。每主对象总额=未额外舍入归属金额+所有暂扣/其他去向。确保所有影响金额的有效规则确实进入资金计算。',valid_funding)
                 merged,bridge=complete_funding(funding)
                 if bridge:self.event('adaptive/hold_policy/literal_single_offset',True,{'proof':bridge,'action':'仅依据实际原文的单一扣减和零保底公式登记真实资金差额；逐项目守恒与独立总额复核照常执行'})
