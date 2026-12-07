@@ -1,7 +1,8 @@
 param(
     [ValidatePattern('^[A-Za-z0-9_.-]+$')][string]$Model = 'deepseek-flash',
     [string]$DataDir = 'D:\bonus_data',
-    [ValidateRange(1,10000)][int]$MaxSteps = 2000
+    [ValidateRange(1,10000)][int]$MaxSteps = 2000,
+    [ValidateRange(0,2147483647)][int]$MaxSeconds = 14400
 )
 $ErrorActionPreference = 'Stop'
 $project = (Get-Item -LiteralPath (Join-Path $PSScriptRoot '..')).FullName
@@ -33,6 +34,12 @@ if ($listeners.Count) {
 # unchanged. A new service defaults to the larger adaptive request allowance.
 if ($PSBoundParameters.ContainsKey('MaxSteps') -or $startArgs -notmatch '(?:^|\s)--max-steps(?:\s+|=)') {
     $startArgs = [regex]::Replace($startArgs, '\s+--max-steps(?:\s+|=)(?:"[^"]+"|\S+)', '') + ' --max-steps ' + $MaxSteps
+}
+
+# Explicit zero is an opt-in unlimited overall job clock. Ordinary
+# restarts retain any existing time setting; per-request recovery remains.
+if ($PSBoundParameters.ContainsKey('MaxSeconds')) {
+    $startArgs = [regex]::Replace($startArgs, '\s+--max-seconds(?:\s+|=)(?:"[^"]+"|\S+)', '') + ' --max-seconds ' + $MaxSeconds
 }
 
 function Start-BonusService([string]$Arguments) {

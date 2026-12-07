@@ -515,3 +515,25 @@ def test_explicit_contract_feedback_gets_primary_repair_before_optional_advisor(
 def test_exact_plan_identifier_errors_keep_the_native_repair_path(code):
     step = Step('plan_formula_tasks', {}, f'错误：{code}：请核对反馈中的原名', False)
     assert _deep_reason([step], 0, NS(), {'plan_formula_tasks': 2}) == ''
+
+
+def test_cli_auto_explicit_unlimited_job_can_act_after_virtual_long_elapsed_time(tmp_path,monkeypatch):
+    from bonus_agent.cli import main
+    clock=[1000.0]
+    monkeypatch.setattr('bonus_agent.recovery.time.monotonic',lambda:clock[0])
+    llm=model();llm.checker_llm=model('independent-checker');llm.min_request_seconds=600
+    monkeypatch.setattr('bonus_agent.cli.load_config',lambda *args:{'models':{llm.name:{}}})
+    monkeypatch.setattr(LLM,'from_config',classmethod(lambda cls,*args:llm))
+    monkeypatch.setattr(Workspace,'triage_all',lambda self:None)
+    def late_response():
+        clock[0]+=36000
+        return response()
+    client=transport(monkeypatch,[late_response])
+    policy=tmp_path/'policy.md';policy.write_text('按原文计算。',encoding='utf8')
+    out=tmp_path/'case'
+    # One model request is enough to prove the real CLI did not impose a
+    # four-hour wall time. An empty fixture does not complete actual finance.
+    main(['auto','--out',str(out),'--period','2027-01','--max-seconds','0','--max-steps','1',str(policy)])
+    log=json.loads((out/'agent_log.json').read_text(encoding='utf8'));b=log['usage']['budget']
+    assert len(client.requests)==1 and b['actual_used_tokens']==150 and b['remaining_seconds'] is None
+    assert '总时间上限' not in (log.get('error') or '')

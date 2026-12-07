@@ -531,7 +531,8 @@ class RunBudget:
 
         Do not release the original uncertain reservation, replay a late
         response, reset an allowance, or clear any other budget/usage error.
-        This policy is explicitly enabled by interactive finite-budget jobs.
+        This policy is explicitly enabled by jobs with a finite token budget.
+        A deliberately unbounded overall job still has scoped request deadlines.
         Only an observed wall deadline or an explicitly observed remote
         disconnect before a response qualifies; generic connection errors,
         invalid usage, TLS/auth and other unknown outcomes do not.
@@ -540,7 +541,7 @@ class RunBudget:
         No provider switch is inferred.
         """
         with self._lock:
-            if not self.auto_timeout_recovery or not self.max_tokens or not self.max_seconds:return None
+            if not self.auto_timeout_recovery or not self.max_tokens:return None
             if (not isinstance(failure,dict) or failure!=self._request_failure or
                     failure.get('model')!=model or
                     failure.get('transport_invoked') is not True or failure.get('response_received') is not False or
@@ -558,17 +559,21 @@ class RunBudget:
             current=self.snapshot();remaining=current['remaining_seconds'];tokens=current['remaining_tokens']
             progress=self.model_step_status()
             if progress['limit'] is not None and progress['used']>=progress['limit']:return None
-            if tokens is None or tokens<actual['amount'] or remaining is None:return None
+            if tokens is None or tokens<actual['amount']:return None
+            # Zero explicitly removes the overall job clock, not the
+            # transport deadline or reservation. A finite job retains its
+            # exact request-before-deadline protection.
+            window=remaining-5.0 if remaining is not None else float('inf')
             if wall_timeout:
                 # A longer bounded window is a materially different strategy.
-                new_deadline=min(float(MAX_RECOVERY_WALL_SECONDS),float(deadline)*2,remaining-5.0)
+                new_deadline=min(float(MAX_RECOVERY_WALL_SECONDS),float(deadline)*2,window)
                 if new_deadline<float(deadline)+30:return None
                 strategy='one_new_reserved_request_with_longer_wall_window'
             else:
                 # The old connection has actually closed. A fresh transport
                 # with its own full reservation is distinct from repeating
                 # an unknown still-in-flight call or accepting a late reply.
-                new_deadline=min(float(deadline),remaining-5.0)
+                new_deadline=min(float(deadline),window)
                 if new_deadline<min(float(deadline),300.):return None
                 strategy='one_new_reserved_request_with_fresh_transport_after_remote_disconnect'
             rec={'model':model,'packet_digest':key,'actual_request_failure':copy.deepcopy(failure),

@@ -47,7 +47,7 @@ from bonus_agent.case_preflight import check_period_files, settings_explanation
 from bonus_agent.material_roles import (active_material_paths, material_role_report, reference_explanation,
     isolate_reference_material, confirm_changed_input, reference_file_report, role_source_digest)
 from bonus_agent.recovery import fingerprint as evidence_hash
-from bonus_agent.adaptive_limits import DEFAULT_MODEL_STEPS, MAX_STEP_CONTINUATIONS
+from bonus_agent.adaptive_limits import DEFAULT_MODEL_STEPS, MAX_STEP_CONTINUATIONS, DEFAULT_JOB_SECONDS
 
 ROLES = {"editor": "传材料、答复问题、运行、按模板计算", "approver": "确认结果、发布规则版本"}
 MODES = {"author": "编制", "compute": "计算"}
@@ -293,7 +293,7 @@ class Runner:
 
     def __init__(self, store: Store, llm_factory: Callable[[], object], max_parallel: int = 2, max_steps: int = DEFAULT_MODEL_STEPS,
                  max_tokens: int = 4_000_000, auto_continue: int = MAX_STEP_CONTINUATIONS, registry=None, *,
-                 unlimited_case_tokens: Iterable[str] = (),auto_timeout_recovery: bool=True):
+                 unlimited_case_tokens: Iterable[str] = (),auto_timeout_recovery: bool=True,max_seconds: float=DEFAULT_JOB_SECONDS):
         from bonus_agent.scenarios import Registry
         self.store, self.llm_factory = store, llm_factory
         self.registry = registry or Registry([store.root / "scenarios"])
@@ -303,6 +303,10 @@ class Runner:
         self.slots = threading.Semaphore(max_parallel)
         self.max_steps, self.max_tokens = max_steps, max_tokens
         self.auto_timeout_recovery=auto_timeout_recovery
+        import math
+        if not isinstance(max_seconds,(int,float)) or isinstance(max_seconds,bool) or not math.isfinite(max_seconds) or max_seconds<0:
+            raise ValueError('作业秒数须为非负有限值；0表示不设整案墙时')
+        self.max_seconds=max_seconds
         self.unlimited_case_tokens = frozenset(unlimited_case_tokens)
         if any(not CID.fullmatch(cid) for cid in self.unlimited_case_tokens):
             raise ValueError("--unlimited-case-tokens 须填写 12 位案卷编号")
@@ -528,7 +532,7 @@ class Runner:
                 max_tokens = self.token_limit(job.cid)
                 budget = RunBudget.for_case(budget_dir / "usage.json", d / "out",
                                             llm.usage.prompt_tokens + llm.usage.completion_tokens, max_tokens,
-                                            auto_timeout_recovery=self.auto_timeout_recovery)
+                                            auto_timeout_recovery=self.auto_timeout_recovery,max_seconds=self.max_seconds)
                 if error := budget.check(llm):
                     raise RuntimeError(error)
                 ar = run_agent(llm, materials, d / "out", resume=not new, max_steps=self.max_steps,
@@ -1099,7 +1103,7 @@ def review_section(cid: str, out: Path, csrf: str, can_mark: bool) -> str:
 
 def create_app(root: str | Path, llm_factory: Callable[[], object], *, max_parallel: int = 2, model_name: str = "",
                max_steps: int = DEFAULT_MODEL_STEPS, max_tokens: int = 4_000_000, scenario_dirs: list[str | Path] | None = None,
-               unlimited_case_tokens: Iterable[str] = (),auto_timeout_recovery: bool=True):
+               unlimited_case_tokens: Iterable[str] = (),auto_timeout_recovery: bool=True,max_seconds: float=DEFAULT_JOB_SECONDS):
     """scenario_dirs：另外的场景目录（如财务维护的共享目录）；数据目录下的 scenarios/ 总会用上，规则版本和记忆默认写在那里。"""
     from fastapi import Depends, FastAPI, HTTPException, Request
     from fastapi.responses import FileResponse, HTMLResponse, RedirectResponse
@@ -1109,7 +1113,7 @@ def create_app(root: str | Path, llm_factory: Callable[[], object], *, max_paral
     from bonus_agent.scenarios import releases as rl
     registry = Registry([store.root / "scenarios", *(scenario_dirs or [])])
     runner = Runner(store, llm_factory, max_parallel, max_steps, max_tokens, registry=registry,
-                    unlimited_case_tokens=unlimited_case_tokens,auto_timeout_recovery=auto_timeout_recovery)
+                    unlimited_case_tokens=unlimited_case_tokens,auto_timeout_recovery=auto_timeout_recovery,max_seconds=max_seconds)
     app = FastAPI(title="奖金计算", docs_url=None, redoc_url=None, openapi_url=None)
     app.state.store, app.state.runner, app.state.registry = store, runner, registry
     sessions: dict[str, tuple[str, float]] = {}            # 会话号 -> (用户名, 到期时间)；服务重启后要重新登录

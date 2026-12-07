@@ -74,7 +74,7 @@
 
 ## 命令行
 
-正常使用 `bonus-agent auto ... --out 案卷输出目录`。可以用 `--max-seconds` 限制本次作业时间，和 `--max-tokens` 一起覆盖主模型、独立复核及纠错请求。续跑按剩余时间和用量传参。暂停确认后，先查看 `总额预核算.xlsx`，从 `workflow.json` 的 `digests` 取对应方案的版本指纹，再执行：
+正常使用 `bonus-agent auto ... --out 案卷输出目录`。可以用 `--max-seconds` 限制本次作业时间；显式 `--max-seconds 0` 不设整案墙时，单次接口仍采用有预算的超时/断连恢复，并和 `--max-tokens` 一起覆盖主模型、独立复核及纠错请求。续跑按剩余时间和用量传参。暂停确认后，先查看 `总额预核算.xlsx`，从 `workflow.json` 的 `digests` 取对应方案的版本指纹，再执行：
 
 ```text
 bonus-agent confirm-totals --out 案卷输出目录 --scheme 方案名 --digest 指纹 --by 确认人

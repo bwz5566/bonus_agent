@@ -89,3 +89,24 @@ def test_repeated_remote_disconnect_or_other_unconfirmed_connection_errors_do_no
     client,llm,budget,_,_=configured(monkeypatch,tmp_path/'another',[remote_disconnect('Other protocol failure'),response()])
     with pytest.raises(LLMError):ask(llm)
     assert len(client.requests)==1 and budget.error
+
+
+@pytest.mark.parametrize('interruption,expected',[('wall',[300,600]),('disconnect',[300,300])])
+def test_explicitly_unlimited_job_still_uses_scoped_deadlines_and_preserves_usage(monkeypatch,tmp_path,interruption,expected):
+    first=timed_out() if interruption=='wall' else remote_disconnect()
+    client,llm,budget,deadlines,ledger=configured(monkeypatch,tmp_path,[first,response()],seconds=0)
+    assert ask(llm)=={} and len(client.requests)==2 and deadlines==expected
+    s=budget.snapshot()
+    assert s['remaining_seconds'] is None and s['actual_used_tokens']==150 and s['unconfirmed_reserved_tokens']>0
+    assert s['remaining_tokens']==100_000-s['actual_used_tokens']-s['unconfirmed_reserved_tokens']
+    assert s['inflight_reserved_tokens']==0 and len(s['timeout_recoveries'])==1
+    assert json.loads(ledger.read_text('utf8'))['unconfirmed_reserved_tokens']==s['unconfirmed_reserved_tokens']
+
+
+def test_unlimited_job_never_means_unlimited_retry_or_unknown_usage(monkeypatch,tmp_path):
+    client,llm,budget,deadlines,_=configured(monkeypatch,tmp_path,[timed_out(),timed_out(),response()],seconds=0)
+    with pytest.raises(LLMError):ask(llm)
+    assert len(client.requests)==2 and deadlines==[300,600] and budget.error
+    assert budget.snapshot()['remaining_seconds'] is None
+    with pytest.raises(RunBudgetError):ask(llm)
+    assert len(client.requests)==2

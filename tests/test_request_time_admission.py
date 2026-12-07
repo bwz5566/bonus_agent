@@ -146,3 +146,27 @@ def test_local_advice_caps_its_own_minimum_without_weakening_critical_review(mon
     with pytest.raises(RunBudgetError, match='至少 300 秒'):
         llm.chat([], json_out=True, think=True)
     assert len(client.requests) == 1 and budget.snapshot()['actual_used_tokens'] == 150
+
+
+def test_explicit_unbounded_job_does_not_expire_or_waive_request_budget(monkeypatch,tmp_path):
+    clock=[1000.0];monkeypatch.setattr('bonus_agent.recovery.time.monotonic',lambda:clock[0])
+    llm=model();llm.min_request_seconds=600
+    budget=RunBudget.for_case(tmp_path/'usage.json',tmp_path/'out',0,1000,max_seconds=0)
+    budget.bind(llm);clock[0]+=360_000
+    assert budget.snapshot()['remaining_seconds'] is None and not budget.check(llm)
+    assert budget.request_timeout(600)==600
+    budget.ensure_request_window(llm)
+    with pytest.raises(RunBudgetError,match='预算事前拦截'):budget.reserve(llm,1000,500)
+
+
+def test_serve_explicit_unlimited_job_clock_reaches_runner_without_changing_token_limit(tmp_path,monkeypatch):
+    from bonus_agent.cli import main
+    from bonus_agent.web import create_app
+    called={}
+    def serve(*args,**kw):called.update(kw)
+    monkeypatch.setattr('bonus_agent.web.serve',serve)
+    assert main(['serve','--data',str(tmp_path),'--max-seconds','0','--max-tokens','40000000'])==0
+    assert called['max_seconds']==0 and called['max_tokens']==40_000_000
+    app=create_app(tmp_path/'web',lambda:pytest.fail('No provider requests'),max_seconds=0,max_tokens=40_000_000)
+    assert app.state.runner.max_seconds==0 and app.state.runner.max_tokens==40_000_000
+    with pytest.raises(SystemExit):main(['serve','--data',str(tmp_path),'--max-seconds','-1'])
