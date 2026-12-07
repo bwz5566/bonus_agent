@@ -2086,7 +2086,39 @@ def verify_paired_literal(definition,binding,actual,metrics,obligations,paramete
         raise ProgramError('原文明确同一个金额的两个互补分支，必须绑定完整条件公式，不能只绑定其中一个分支')
     predicate,yes,no=actual['args'];symbols=binding['symbols'];used=set()
     branches=[parse_literal_formula(x,symbols,require_all=False,used_symbols=used) for x in definition['expressions']]
-    if {normalized(k) for k in symbols}!=used:raise ProgramError('条件公式含未出现在任一实际原文分支中的符号')
+    unused={normalized(k):v for k,v in symbols.items() if normalized(k) not in used}
+    if set(unused)-{normalized(x) for x in definition['conditions']}:
+        raise ProgramError('条件公式含未出现在实际原文算式或两个明确条件中的符号')
+    def condition_symbols(true_condition):
+        # Models sometimes include the two original condition phrases in the
+        # symbols map. They are not arithmetic factors; accept only an actual
+        # boolean reference structurally identical to this IF's predicate or
+        # its exact complement. A same-valued unrelated metric is not proof.
+        def identity(tree,seen=()):
+            positive=True
+            while isinstance(tree,dict):
+                if set(tree)=={'ref'} and tree['ref'] in metrics and metrics[tree['ref']].get('type')=='bool':
+                    mid=tree['ref']
+                    if mid in seen:return None
+                    seen=(*seen,mid);tree=metrics[mid]['expr'];continue
+                args=tree.get('args',[])
+                if tree.get('op')=='not' and len(args)==1:positive=not positive;tree=args[0];continue
+                op=tree.get('op')
+                if op in ('eq','ne') and len(args)==2 and sum(isinstance(x,bool) for x in args)==1:
+                    a,b=args;flag=b if isinstance(b,bool) else a
+                    tree=a if isinstance(b,bool) else b
+                    positive=positive==(flag if op=='eq' else not flag)
+                    continue
+                break
+            return (_signature(tree),positive)
+        expected=identity(predicate)
+        for label,expr in unused.items():
+            mid=expr.get('ref') if isinstance(expr,dict) and set(expr)=={'ref'} else None
+            bound=identity(expr) if metrics.get(mid,{}).get('type')=='bool' else None
+            wanted=(label==normalized(true_condition))
+            if not expected or not bound or bound[0]!=expected[0] or (bound[1]==expected[1])!=wanted:
+                raise ProgramError('原文条件符号只能绑定实际IF的同向布尔指标或其真实反向指标，不能绑定同名或同额的辅助字段')
+        return deepcopy(unused)
     def equal_branch(tree,expected):
         seen=set()
         while True:
@@ -2099,6 +2131,7 @@ def verify_paired_literal(definition,binding,actual,metrics,obligations,paramete
         i,yes,no,condition=category
         if not equal_branch(yes,branches[i]) or not equal_branch(no,branches[1-i]):
             raise ProgramError('实际状态的两个金额分支与对应原文算式不一致，不能互换或以同额代替',kind='coverage')
+        if unused:condition['explicit_condition_symbols']=condition_symbols(condition['true_source_condition'])
         if 'paired_condition' in binding and binding['paired_condition']!=condition:
             raise ProgramError('同一原文条件的已登记实际来源与当前完整状态覆盖不一致')
         binding['paired_condition']=condition;binding['path']=[]
@@ -2115,7 +2148,8 @@ def verify_paired_literal(definition,binding,actual,metrics,obligations,paramete
     metric=metrics.get(mid,{})
     token=definition['condition_token'];sources=[obligations[r]['quote'] for r in metric.get('rules',[]) if r in obligations]
     if metric.get('type')!='bool' or not sources or not any(normalized(token) in normalized(q) for q in sources):
-        raise ProgramError('完整双分支公式须使用有当前实际原文依据的布尔判断；不能凭指标名称、未绑定原始字段或金额相似认定条件')
+        raise ProgramError('完整双分支公式须使用有当前实际原文依据的布尔判断；不能凭指标名称、未绑定原始字段或金额相似认定条件'+('。本期实际唯一物理状态及全部对象类别已提供，可直接比较该真实源字段及原文字面值' if physical_condition and physical_condition.get('exhaustive') else ''),
+            kind='coverage',details={'failure_code':'paired_condition_source','actual_condition':predicate,'actual_physical_condition':physical_condition} if physical_condition else {})
     # When the original positively authorizes membership of an incomplete
     # class, an actual exists-query's truth direction can also be proved
     # structurally. In other condition families the independent reviewer
@@ -2134,6 +2168,7 @@ def verify_paired_literal(definition,binding,actual,metrics,obligations,paramete
     # original conditions and actual named Boolean producer, not guessed by
     # matching numbers. Record the actual binding for independent review.
     actual_condition={'metric':mid,'predicate':predicate,'true_source_condition':definition['conditions'][orders[0]],'false_source_condition':definition['conditions'][1-orders[0]],'source_rules':[r for r in metric.get('rules',[]) if r in obligations]}
+    if unused:actual_condition['explicit_condition_symbols']=condition_symbols(actual_condition['true_source_condition'])
     if 'paired_condition' in binding and binding['paired_condition']!=actual_condition:
         raise ProgramError('同一原文条件的已登记实际布尔来源与当前执行公式不一致')
     binding['paired_condition']=actual_condition;binding['path']=[]
@@ -2414,7 +2449,7 @@ def coverage(obligations,components,*,phases,formula_bindings=None,metrics=None,
                     actual=full_actual;b['path']=[]
                 if not _same_literal_tree(actual,expected,parameters):raise ProgramError(f'原文完整算式与实际计算树不同：原文 {literal!r} -> {expected!r}，执行 {actual!r}')
             except (ProgramError,KeyError,TypeError,IndexError,ValueError) as exc:
-                if isinstance(exc,ProgramError) and exc.details.get('failure_code')=='paired_category_uncovered':
+                if isinstance(exc,ProgramError) and exc.details.get('failure_code') in ('paired_category_uncovered','paired_condition_source'):
                     raise ProgramError(f'{rid} 公式覆盖失败：{exc}',owner=clause['phase'],kind=exc.kind,metric=exc.metric,rules=[rid],details=exc.details) from exc
                 raise ProgramError(f'{rid} 公式覆盖失败：{exc}',owner=clause['phase'],kind='coverage',rules=[rid]) from exc
     return {rid:{'clause':obligations[rid],'components':links[rid],**({'execution_evidence':program_evidence[rid]['execution_evidence']} if rid in program_evidence else {})} for rid in sorted(wanted)}

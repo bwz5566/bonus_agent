@@ -32,6 +32,20 @@ def test_complementary_formula_can_reuse_actual_indicator_and_validate_both_bran
     with pytest.raises(ProgramError):parse_literal_formula('实际金额*调整金额',{'实际金额':{'ref':'gross'},'调整金额':{'ref':'gross'}})
 
 
+def test_explicit_original_condition_symbols_must_be_the_actual_predicate_and_complement():
+    _,d,o,m,b,a=fixture()
+    m['accepted']={'type':'bool','expr':{'op':'not','args':[{'ref':'not_accepted'}]},'rules':['V:1']}
+    m['unrelated']={'type':'bool','expr':True,'rules':['V:1']}
+    b['symbols'].update({d['conditions'][0]:{'ref':'not_accepted'},d['conditions'][1]:{'ref':'accepted'}})
+    assert verify_paired_literal(d,b,a,m,o,{},rule_id='U:1')==a
+    assert set(b['paired_condition']['explicit_condition_symbols'])==set(d['conditions'])
+    for badref in ('not_accepted','unrelated'):
+        bad=deepcopy(b);bad.pop('paired_condition');bad['symbols'][d['conditions'][1]]={'ref':badref}
+        with pytest.raises(ProgramError,match='条件符号'):verify_paired_literal(d,bad,a,m,o,{},rule_id='U:1')
+    bad=deepcopy(b);bad.pop('paired_condition');bad['symbols']['额外条件']={'ref':'accepted'}
+    with pytest.raises(ProgramError,match='未出现在'):verify_paired_literal(d,bad,a,m,o,{},rule_id='U:1')
+
+
 def test_two_arithmetic_branches_are_one_actual_output_not_two_inconsistent_formulas():
     q='员工不符合资格，应发=基数*0；员工符合资格，应发=基数*系数'
     unit={'U':{'file':'policy.md','where':'第1行','text':q}}
