@@ -5330,7 +5330,10 @@ class AdaptiveCompiler:
                 '每个required_schedule_id返回 {"bound_unit":"raw/percent/permille/wan/yi","rate_unit":"raw/percent/permille","method":"whole/progressive","negative":"signed/zero/error","below":"first/zero/error","includes":[按区间下界从低到高的布尔值],"rules":[实际口径条款ID，可空]}。若unresolved_endpoint_rules的实际原文明示适用于本表的未标注共享端点口径，可附加endpoint_policy:{"default_shared":下档包含端点为true、上档包含为false,"rule_ids":[实际原文ID]}；程序按真实物理区间重算并核验，不需要生成恒真指标。独立复核必须核对该原文是否适用于此表，不能因金额连续就丢掉实际端点。'
                 'program_contract.actual_form_rule_ownership是按当前原生表实际行列生成的每个费率轴的只读原文义务，表格纵向共享档位行可以共享原文，横向不同费率行不互相串绑。选择实际额外公共/专属口径即可，不手工把全部table_rules复制到每个费率轴。'
                 '原始区间明确包含/不含端点时必须遵照实际文字。程序明确的端点归属和超额累进统一共享端点约定由程序负责，无需重复争论。程序确定method或negative时不得另改；区间为百分数时bound_unit=percent。累进金额和整档系数是不同模式。若实际规则确有影响金额而原件未明确的端点/算法，请提供具体业务问题和例子。'
-                '输出 {"schedules":{"实际schedule ID":上述元数据}}。不要输出bands、费率数组、坐标或新增指标。',validate)
+                '输出 {"schedules":{"实际schedule ID":上述元数据}}。不要输出bands、费率数组、坐标或新增指标。',validate,
+                review_instructions='独立核对本张真实制度区间表的可编辑元数据：每个实际费率轴的bound_unit、rate_unit、method、negative、below、includes、真实规则ID及实际端点口径。program_owned_candidate_fields中的每份layout是程序从当前物理表准确重建的必需执行坐标，已经提供为只读证据；不是编制模型输出，不应删除或补写。实际费率数值、物理档位与列/行对应由actual_table.forms及该布局共同证明，检查是否忠实原件。横向每行只承担其实际原生规则，公共口径另绑定。缺失/零预算等业务兜底还须在后续实际系数公式中执行；这里只审核费率元数据，不以规则编号替代实际计算。发现元数据有实际错误，按当前原文仅修改可编辑值；无差异明确PASS。',
+                review_readonly_fields=[{'path':['schedules',name,'layout'],'value':deepcopy(f['layout']),
+                    'source':{'kind':'actual_native_interval_layout','physical_table':tid,'actual_layout':deepcopy(f['layout']),'axis':f['axis'],'rate_label':f['rate_label']}} for name,f in forms.items()])
             _merge_map(fragment['schedules'],reply['schedules'],'阶梯表',phase);covered.update(actual_native_ids)
             covered.update(rid for s in reply['schedules'].values() for rid in s.get('endpoint_policy',{}).get('rule_ids',[]))
         return fragment,covered

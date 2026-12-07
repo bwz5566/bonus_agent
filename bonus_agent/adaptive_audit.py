@@ -61,7 +61,17 @@ def review_evidence(events,task,response,*,candidate=None):
     for e in reversed(events):
         if e.get('node')!=task+'/独立复核' or e.get('status')!='PASS' or fingerprint(e.get('result'))!=digest:continue
         if candidate is not None and e.get('review_base_digest')!=fingerprint(candidate):continue
-        if proof:=request_evidence(e.get('request')):return {**proof,'response_digest':digest,'decision':response.get('status','source_obligations')}
+        request=e.get('request') or {};projection=request.get('actual_review_projection')
+        if projection is not None:
+            from bonus_agent.adaptive_review_packets import project_program_owned_review
+            actual=candidate if candidate is not None else e.get('review_base')
+            if not isinstance(projection,dict) or e.get('review_base_digest')!=fingerprint(actual):continue
+            try:_,rechecked=project_program_owned_review(actual,projection.get('fields'),owner='project_policy')
+            except ProgramError:continue
+            if rechecked!=projection:continue
+        if proof:=request_evidence(request):
+            if projection is not None:proof.update(program_owned_projection_digest=fingerprint(projection),reviewed_full_candidate_digest=projection['full_candidate_digest'])
+            return {**proof,'response_digest':digest,'decision':response.get('status','source_obligations')}
     return None
 
 

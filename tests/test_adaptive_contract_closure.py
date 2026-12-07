@@ -242,3 +242,30 @@ def test_reference_facet_review_gets_actual_program_owned_rule_and_proof_as_one_
         assert packet['program_owned_source_assertions']=={rid:claims[rid]}
         assert packet['program_verified_reference_source_receipts']=={rid:proof}
     assert all('program_verified_reference_source_receipts' not in f['input'] for f in facets if f['kind']!='global')
+
+
+@settings(max_examples=25,deadline=None)
+@given(row=st.integers(2,30),rate=st.integers(1,10),cols=st.lists(st.integers(2,20),min_size=2,max_size=5,unique=True))
+def test_program_owned_review_projection_carries_full_candidate_identity(row,rate,cols):
+    from bonus_agent.adaptive_review_packets import project_program_owned_review,validate_projected_review_patch
+    from bonus_agent.adaptive_audit import review_evidence,VERSION
+    layout={'table':'T','orientation':'columns','rate_row':row,'band_row':1,'columns':cols}
+    candidate={'schedules':{'first':{'layout':layout,'method':'whole','rules':['source'], 'extra_editable_value':rate}}}
+    evidence=[{'path':['schedules','first','layout'],'value':deepcopy(layout),'source':{'kind':'native','table':'T','physical_row':row}}]
+    view,projection=project_program_owned_review(candidate,evidence)
+    assert 'layout' not in view['schedules']['first'] and 'layout' in candidate['schedules']['first']
+    assert projection['full_candidate_digest']==fingerprint(candidate) and projection['editable_candidate_digest']==fingerprint(view)
+    assert projection['fields'][0]['value']==layout
+    for path in (['schedules','first','layout'],['schedules','first','layout','rate_row'],['schedules','first'],['schedules']):
+        with pytest.raises(ProgramError,match='只读证据'):
+            validate_projected_review_patch({'status':'REVISE','patches':[{'op':'remove','path':path}]},projection,owner='coefficient_policy',task='actual')
+    validate_projected_review_patch({'status':'REVISE','patches':[{'op':'set','path':['schedules','first','rules'],'value':['correct']}]},projection,owner='coefficient_policy',task='actual')
+    response={'status':'PASS','reason':'actual fixture source and metadata checked'}
+    event={'node':'actual/独立复核','status':'PASS','result':response,'review_base':candidate,'review_base_digest':fingerprint(candidate),
+        'request':{'semantic_review_policy':VERSION,'thinking':True,'actual_review_projection':projection,'simulated':True}}
+    proof=review_evidence([event],'actual',response,candidate=candidate)
+    assert proof['reviewed_full_candidate_digest']==fingerprint(candidate) and proof['program_owned_projection_digest']==fingerprint(projection)
+    broken=deepcopy(event);broken['request']['actual_review_projection']['fields'][0]['value']['rate_row']+=1
+    assert review_evidence([broken],'actual',response,candidate=candidate) is None
+    broken=deepcopy(event);broken['request']['actual_review_projection']['editable_candidate_digest']='fake'
+    assert review_evidence([broken],'actual',response,candidate=candidate) is None

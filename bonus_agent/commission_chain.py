@@ -1420,7 +1420,7 @@ def run_chain(llm,paths,out,*,scenario,period=None,answers=None,resume=True,max_
         if wait:raise _Waiting()
 
     def ask(model,node,data,instructions,*,candidate=None,feedback='',review=False,think=False,owner=None,
-            candidate_validation=None,rejected_previous_review=None,review_facet=None,full_candidate=None,split_on_length=False,answer_ids=None):
+            candidate_validation=None,rejected_previous_review=None,review_facet=None,full_candidate=None,split_on_length=False,answer_ids=None,review_readonly_fields=None):
         guard(task=node)
         owner=owner or node
         observation_mode=review_facet is not None
@@ -1449,7 +1449,13 @@ def run_chain(llm,paths,out,*,scenario,period=None,answers=None,resume=True,max_
                 if local_plan:=model_repair_plan(feedback):payload['repair_plan']=local_plan
                 if memory is not None and (hints:=memory.repair_hints(feedback)):
                     payload['verified_repair_memory']={'lessons':hints,'note':'仅同类已验证技术修复经验；必须核对本期真实材料和实际合同，不套用历史数值或财务口径'}
-        if candidate is not None:payload['candidate']=candidate
+        review_projection=None;editable_candidate=candidate
+        if candidate is not None:
+            if adaptive and review and review_readonly_fields:
+                from bonus_agent.adaptive_review_packets import project_program_owned_review
+                editable_candidate,review_projection=project_program_owned_review(candidate,review_readonly_fields,owner=owner)
+                payload['program_owned_candidate_fields']=review_projection
+            payload['candidate']=editable_candidate
         if adaptive and review and candidate is not None:
             if candidate_validation is not None:payload['candidate_validation']=candidate_validation
             if rejected_previous_review is not None:payload['rejected_previous_review']=rejected_previous_review
@@ -1464,6 +1470,8 @@ def run_chain(llm,paths,out,*,scenario,period=None,answers=None,resume=True,max_
             system='你是独立财务规则复核者。'+verdict+'\n以下是候选合同的验收标准（其输出格式不是本轮回复格式）：\n'+instructions+'\n【本轮唯一输出协议】'+verdict
             if adaptive:
                 system+='\n只审查candidate中的当前合同。candidate_validation表示当前合同的程序校验状态（PASS仅说明程序检查通过，不替代独立业务复核）；specific_counterexample若存在才是当前待处理证据。rejected_previous_review只记录此前被拒绝、未应用的另一版本，不能把该历史字段或公式当成现候选错误；先确认实际路径和当前值。若当前候选已正确，请明确PASS。'
+            if review_projection:
+                system+='\n【只读程序来源与可编辑候选分离】candidate是实际完整合同的可编辑视图。program_owned_candidate_fields列出程序从当前实际原件独立重建的必需字段、实际来源、真实值与完整合同指纹；两部分合起来才是本轮被复核的完整执行合同。检查其真实证据，但不要把这些只读字段当成编制格式错误、删除、重复编制或补丁目标。只修改candidate中真实可编辑业务口径；同一原件布局不需再次声明。'
             if adaptive and node=='adaptive/source_inventory':
                 system+='\n材料预览all_rows、header_candidates等属于input而非候选字段。完整规则表的候选用kind=rule、rule_ranges=[]、rule_cells=[]；不要向候选新增all_rows，也不要删除不存在的输入字段。'
             if review_facet is not None:
@@ -1527,7 +1535,10 @@ def run_chain(llm,paths,out,*,scenario,period=None,answers=None,resume=True,max_
                         details={'failure_code':'review_thinking_required','task':node,'actual_model':target.name,'actual_request':dict(model.last_call),'blocked_without_request':True})
                 if adaptive and review and candidate is not None:
                     if observation_mode:raw=observation_review(raw,owner=owner,task=node,require_assessment=True)
-                    validate_review_protocol(node,full_candidate if review_facet is not None else candidate,raw,data,owner=owner,require_reason=True)
+                    if review_projection:
+                        from bonus_agent.adaptive_review_packets import validate_projected_review_patch
+                        validate_projected_review_patch(raw,review_projection,owner=owner,task=node)
+                    validate_review_protocol(node,full_candidate if review_facet is not None else editable_candidate,raw,data,owner=owner,require_reason=True)
                     review_advice(raw,owner=owner,task=node)
                     if review_facet is not None:
                         from bonus_agent.adaptive_review_packets import validate_facet_review
@@ -1611,6 +1622,7 @@ def run_chain(llm,paths,out,*,scenario,period=None,answers=None,resume=True,max_
         if not isinstance(raw,dict):raise ChainError(f'{node} 模型未返回JSON对象')
         request=dict(model.last_call)
         if semantic_check:request['semantic_review_policy']=AUDIT_VERSION
+        if review_projection:request['actual_review_projection']=copy.deepcopy(review_projection)
         event(node+('/独立复核' if review else '/解析'),True,raw,model=model,request=request,usage_delta=delta(),
               review_base=candidate if adaptive and review and candidate is not None else None)
         return raw
@@ -1749,7 +1761,7 @@ def run_chain(llm,paths,out,*,scenario,period=None,answers=None,resume=True,max_
         old_error['details']={**old_details,'prior_failed_round':handoff.get('round'),'repeat_count':count}
         return handoff,old_error
 
-    def node(name,data,instructions,validator,*,owner=None,archive_epoch=None,structure_only=False,initial_candidate=None,memory_proof=None,case_archive_draft=None,answer_ids=None):
+    def node(name,data,instructions,validator,*,owner=None,archive_epoch=None,structure_only=False,initial_candidate=None,memory_proof=None,case_archive_draft=None,answer_ids=None,review_instructions=None,review_readonly_fields=None):
         # Reuse only exact current node execution+sources, not mere successful
         # status from a previous amount or unverified candidate.
         owner=owner or name
@@ -1778,6 +1790,8 @@ def run_chain(llm,paths,out,*,scenario,period=None,answers=None,resume=True,max_
             rules=rv.rules_for_node(current_rules,name)
         if rules:data={**data,'authorized_rule_versions':rules}
         inputs_payload={'identity':identity,'node':name,'data':data,'instructions':instructions,'answers':[(q.id,q.answer) for q in ws.questions if question_owner(q)==owner and q.answer and not q.withdrawn and (answer_ids is None or q.id in answer_ids)]}
+        if review_instructions is not None:inputs_payload['review_instructions']=review_instructions
+        if review_readonly_fields:inputs_payload['review_readonly_fields']=review_readonly_fields
         if structure_only:inputs_payload['validation_mode']='structural_outline_only'
         if (initial:=state.get('initial_instruction')) and initial['owner']==owner:inputs_payload['initial_note']=initial['text']
         if adaptive and name=='adaptive/source_inventory' and not scoped:
@@ -2420,10 +2434,11 @@ def run_chain(llm,paths,out,*,scenario,period=None,answers=None,resume=True,max_
                 if segmented is not None:draft,review,facet_proof=segmented
                 else:
                     try:
-                        review=ask(checker,name,review_data,instructions+('\n已授权规则必须按版本记录解释，不可用被明确替代的原口径否定新版本。' if rules else ''),candidate=draft,
+                        review=ask(checker,name,review_data,(review_instructions if review_instructions is not None else instructions)+('\n已授权规则必须按版本记录解释，不可用被明确替代的原口径否定新版本。' if rules else ''),candidate=draft,
                                    feedback=invalid if adaptive else invalid or (feedback if rejected_previous_review is None else ''),review=True,think=deep_review,owner=owner,
                                    candidate_validation={'status':'FAIL' if invalid else 'PASS','candidate_digest':fingerprint(draft)},
-                                   rejected_previous_review=rejected_previous_review,split_on_length=adaptive and name in MAPPING_NODES and not invalid and mapping_review_needed(name,draft),answer_ids=answer_ids)
+                                   rejected_previous_review=rejected_previous_review,split_on_length=adaptive and name in MAPPING_NODES and not invalid and mapping_review_needed(name,draft),answer_ids=answer_ids,
+                                   review_readonly_fields=review_readonly_fields if not invalid else None)
                     except (LLMError,ProgramError) as exc:
                         split_reason=(isinstance(exc,LLMError) and 'finish_reason=length' in str(exc) or isinstance(exc,ProgramError) and exc.details.get('failure_code')=='context_budget')
                         if not (adaptive and name in MAPPING_NODES and not invalid and split_reason):raise

@@ -299,6 +299,8 @@ def test_horizontal_native_rate_axes_keep_distinct_actual_row_obligations():
     def request(task,data,prompt,validate,**kw):
         ids=data['required_schedule_ids'];own=data['program_contract']['actual_form_rule_ownership']
         assert own=={'interval_T_r2':['A:1'],'interval_T_r3':['B:1']}
+        assert '只读证据' in kw['review_instructions']
+        assert {tuple(p['path']) for p in kw['review_readonly_fields']}=={('schedules',sid,'layout') for sid in ids}
         result={'schedules':{sid:{'bound_unit':'raw','rate_unit':'raw','method':'whole','negative':'signed','below':'first',
              'includes':[True,True],'rules':['A:1','B:1','C:1','N:1']} for sid in ids}}
         validate(result)

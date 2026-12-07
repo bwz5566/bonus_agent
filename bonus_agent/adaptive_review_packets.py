@@ -62,6 +62,55 @@ def observation_review_prompt(criteria,*,facet=None):
         '真实业务口径待确认时，单独回复questions数组，不和核验结论混用。\n【本节点独立验收事项】以下是候选合同的验收标准，其中的候选编制格式不是本轮回复格式；本轮仅按上面的complete/findings或questions输出。\n'+criteria)
 
 
+def project_program_owned_review(candidate,fields,*,owner='project_policy'):
+    """Lossless review projection: editable draft plus exact read-only evidence.
+
+    Only caller-declared, already verified dictionary leaves can be
+    separated. Array indexes never shift, the full actual contract remains
+    the approval identity, and every omitted leaf is actually transmitted
+    with its physical source proof in a different read-only section.
+    """
+    def fail(message,**detail):raise ProgramError(message,owner=owner,kind='coverage',details={'failure_code':'program_owned_review_projection',**detail})
+    if not isinstance(candidate,dict) or not isinstance(fields,list) or not fields:fail('程序只读审核视图缺少真实完整合同或字段证明')
+    view=deepcopy(candidate);paths=[]
+    for proof in fields:
+        if not isinstance(proof,dict) or set(proof)!={'path','value','source'} or not isinstance(proof['source'],dict) or not proof['source']:
+            fail('程序只读字段需有实际值、路径及真实来源证明')
+        path=proof['path']
+        if not isinstance(path,list) or not path or any(not isinstance(k,str) or not k for k in path):
+            fail('程序只读证明只能拆分实际字典字段，不能移动数组或创建新路径',path=path)
+        if any(_prefix(path,p) or _prefix(p,path) for p in paths):fail('程序只读审核字段路径重叠',path=path)
+        paths.append(path);parent=view
+        try:
+            for k in path[:-1]:parent=parent[k]
+            if not isinstance(parent,dict) or parent[path[-1]]!=proof['value']:fail('已校验完整合同的只读值与当前实际来源证明不一致',path=path)
+            del parent[path[-1]]
+        except (KeyError,TypeError,IndexError):fail('已校验合同缺少真实只读字段',path=path)
+    reconstructed=deepcopy(view)
+    for proof in fields:
+        parent=reconstructed
+        for k in proof['path'][:-1]:parent=parent[k]
+        parent[proof['path'][-1]]=deepcopy(proof['value'])
+    if fingerprint(reconstructed)!=fingerprint(candidate):fail('只读审核视图无法无损恢复完整真实合同')
+    return view,{'version':'program_owned_review_projection_v1','fields':deepcopy(fields),
+        'full_candidate_digest':fingerprint(candidate),'editable_candidate_digest':fingerprint(view)}
+
+
+def validate_projected_review_patch(review,projection,*,owner,task):
+    if not isinstance(review,dict) or review.get('status')!='REVISE':return
+    patches=review.get('patches')
+    if not isinstance(patches,list) or 'replacement' in review:
+        raise ProgramError('只读来源审核仅允许修改真实可编辑字段的局部补丁，不能替换完整执行合同',owner=owner,kind='contract',
+            details={'review_protocol':True,'task':task})
+    for patch in patches:
+        path=patch.get('path') if isinstance(patch,dict) else None
+        if isinstance(path,list):
+            for proof in projection['fields']:
+                if _prefix(path,proof['path']) or _prefix(proof['path'],path):
+                    raise ProgramError('审核补丁指向程序按当前实际原件生成的只读证据，不是可编辑候选字段。请独立核对实际来源及可编辑口径；不得因为编制格式未要求该字段而删除执行证据。',owner=owner,kind='contract',
+                       details={'review_protocol':True,'task':task,'path':path,'actual_program_owned_field':proof})
+
+
 def mapping_review_needed(node,candidate):
     data=candidate.get('datasets') if isinstance(candidate,dict) else None
     return node in MAPPING_NODES and isinstance(data,dict) and bool(data) and all(isinstance(d,dict) for d in data.values()) and (
