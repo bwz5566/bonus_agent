@@ -51,6 +51,17 @@ def attach_authorized_rules(catalog,versions):
 def attach_image_authority(catalog,questions,scope=None):
     from bonus_agent.parsing.docs import CURRENT_SOURCE_READER
     strict=catalog.reader_version==CURRENT_SOURCE_READER
+    if strict:
+        import hashlib
+        # Recompute from current actual authority on every attachment. A
+        # withdrawn answer must reopen the same physical image; a confirmed
+        # one must leave the pending queue before the model inventory runs.
+        all_items=[*catalog.unreadable_blocks,*[
+            {**{k:v for k,v in item.items() if k not in ('authority','original_reason')},
+             'reason':item.get('original_reason','实际图像尚需本批证据核验')}
+            for item in getattr(catalog,'finance_excluded_blocks',[])]]
+        catalog.unreadable_blocks=list({(v['file'],v['where'],v.get('digest')):v for v in all_items}.values())
+        catalog.finance_excluded_blocks=[];catalog.authorized_image_exclusions={}
     for q in questions:
         if hasattr(q,'model_dump'):q=q.model_dump(mode='json')
         if q.get('related')!='scope_mapping' or q.get('withdrawn') or q.get('answer')!='确认列出的图像仅为装饰或说明，不含核算规则':continue
@@ -58,14 +69,28 @@ def attach_image_authority(catalog,questions,scope=None):
             # A real answer is scoped to the complete current file hashes
             # (not a filename or a similar-looking old screenshot).
             if not scope or q.get('scope_fingerprint')!=scope:continue
-            verified={e.get('file') for e in q.get('evidence',[]) if e.get('ok') and e.get('kind')=='program_observation'}
+            verified={e.get('file'):e.get('image_digest') for e in q.get('evidence',[]) if e.get('ok') and e.get('kind')=='program_observation'}
             sources={f'{i["file"]}/{i["where"]}':i.get('digest') for i in catalog.unreadable_blocks
-                     if f'{i["file"]}/{i["where"]}' in verified}
+                     if (loc:=f'{i["file"]}/{i["where"]}') in verified
+                     and verified[loc] in (None,i.get('digest'))
+                     and (actual:=catalog.image_sources.get((i['file'],i['where'])))
+                     and hashlib.sha256(actual[0]).hexdigest()==i.get('digest')}
             if sources:catalog.authorized_image_exclusions[q['id']]={'sources':list(sources),'answer':q['answer'],
                 'source_digests':sources,'scope_fingerprint':scope}
         else:
             sources=[f'{i["file"]}/{i["where"]}' for i in catalog.unreadable_blocks if f'{i["file"]}/{i["where"]}' in q.get('text','') or any(e.get('ok') and e.get('file')==f'{i["file"]}/{i["where"]}' for e in q.get('evidence',[]))]
             if sources:catalog.authorized_image_exclusions[q['id']]={'sources':sources,'answer':q['answer']}
+    if strict:
+        resolved={loc:qid for qid,q in reversed(list(catalog.authorized_image_exclusions.items()))
+                  for loc in q['source_digests']}
+        remaining=[]
+        for item in catalog.unreadable_blocks:
+            loc=f'{item["file"]}/{item["where"]}'
+            if qid:=resolved.get(loc):
+                catalog.finance_excluded_blocks.append({**item,'authority':qid,'original_reason':item.get('reason'),
+                    'reason':'已由本批真实财务答复确认不含核算规则'})
+            else:remaining.append(item)
+        catalog.unreadable_blocks=remaining
 
 
 def _remove_quote(raw,quote):
@@ -183,6 +208,13 @@ def source_index(catalog):
     for item in catalog.unreadable_blocks:docs[item['file']]['unreadable'].append({k:v for k,v in item.items() if k!='digest'})
     for item in getattr(catalog,'decorative_blocks',[]):docs[item['file']].setdefault('decorative',[]).append({'where':item['where'],'reason':item['reason'],'repeat_count':item['repeat_count'],
         **({'visual_proof':item['visual_proof']} if item.get('visual_proof') else {})})
+    excluded=defaultdict(list)
+    for item in getattr(catalog,'finance_excluded_blocks',[]):
+        excluded[(item['file'],item['authority'],item['digest'])].append(item['where'])
+    for (file,authority,digest),locations in excluded.items():
+        docs[file].setdefault('verified_image_exclusions',[]).append({'authority':authority,'image_digest':digest,
+            'locations':locations,'count':len(locations),'status':'resolved_finance_excluded',
+            'reason':'程序已核对实际原件、全部位置及本批答复；不是待处理图像，无需模型重复登记'})
     for path in catalog.paths:docs[path.name]
     # The source inventory decides which sheets carry data/rules. It needs
     # the directory of documents, not every paragraph; the next nodes will
@@ -231,7 +263,23 @@ def validate_source_inventory(catalog,proposal,*,sheet_ids=None,include_images=T
     # An image-only rule is not a readable source. Never infer a rate from a
     # page label. The financial answer can explicitly identify it as context or
     # supply a readable transcription; no automatic guessed disposition.
-    if include_images and catalog.unreadable_blocks:
+    from bonus_agent.parsing.docs import CURRENT_SOURCE_READER
+    if include_images and getattr(catalog,'reader_version',None)==CURRENT_SOURCE_READER:
+        from bonus_agent.source_integrity import material_source_proof
+        proof=material_source_proof(catalog)
+        decisions=proposal['unreadable']
+        # The actual program proof, not another model interpretation of a
+        # user answer, is the single authority. Empty means no unresolved
+        # images. Older frozen contracts may contain an explicit ledger of
+        # those same authorized exclusions; validate it without modifying it.
+        if decisions not in ({},[]):
+            resolved={f'{i["file"]}/{i["where"]}':i['authority'] for i in proof['images'] if i['kind']=='finance_excluded'}
+            if not isinstance(decisions,dict) or set(decisions)!=set(resolved) or any(
+                    not isinstance(v,dict) or v.get('kind')!='context' or not v.get('reason') or v.get('authority')!=resolved[k]
+                    for k,v in decisions.items()):
+                raise ProgramError('图像已由程序完成实际证据核验；unreadable只表示尚未解决的内容。请使用空清单，不要再次要求用户确认已处理的图像。',
+                    owner='scope_mapping',kind='contract',details={'failure_code':'resolved_image_inventory','actual_resolved_count':len(proof['images'])})
+    elif include_images and catalog.unreadable_blocks:
         expected={f'{v["file"]}/{v["where"]}' for v in catalog.unreadable_blocks}
         decisions=proposal['unreadable']
         if not isinstance(decisions,dict) or set(decisions)!=expected:raise ProgramError(f'仍有未覆盖的图像材料：{sorted(expected)}',owner='scope_mapping',kind='material')

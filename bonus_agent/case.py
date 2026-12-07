@@ -413,7 +413,10 @@ def archive(out: Path, n: int, paths: dict[str, Path]) -> Path:
 
 def new_round(case: dict | None, files: dict[str, str]) -> dict:
     rounds = (case or {}).get("rounds", [])
-    return {"n": len(rounds) + 1, "at": datetime.now().isoformat(timespec="seconds"), "files": files}
+    # A restored/archived history need not start at round 1. Never overwrite
+    # a real earlier round or its question/approval evidence by using length.
+    previous=max((r.get('n',0) for r in rounds if type(r.get('n')) is int),default=0)
+    return {"n": max(len(rounds),previous) + 1, "at": datetime.now().isoformat(timespec="seconds"), "files": files}
 
 
 def sha256(p: Path) -> str:

@@ -78,7 +78,14 @@ def describe_adaptive_failure(diagnostic):
     cause='当前步骤产生了不符合验收条件的结果或定义。'
     problem=text or '该步骤尚未取得通过回执。';example=''
     steps=['先核对当前实际原文、字段及计算依赖。','只修改有实际反例的责任合同，再运行全部受影响对象的检查。']
-    if code=='execution_version_changed':
+    if code=='effective_repair_conflict':
+        title='审核提出的修改没有在实际执行合同中生效，同一问题仍未解决。'
+        cause=text;problem='已经定位实际字段的原值、审核要求值和程序校验后的生效值，不是材料缺失或对话太长。'
+        for v in d.get('effective_repair_conflicts',[])[:4]:
+            facts.append('实际字段 '+_show(v.get('path'),150)+'：原值 '+_show(v.get('before'),180)+'；要求 '+_show(v.get('requested'),180)+'；实际生效 '+_show(v.get('effective'),180))
+        example='例如审核要求把一个费率改为0.3，程序校验后仍是旧值；换一个说法或把同一规则拆成更小组不会改变它。'
+        steps=['核对实际原文及规范化证据，确认请求修订和生效值哪一个才正确。','真实合同、材料或权威答复发生有效变化后重新核验责任节点；没有新证据不重复发送同一反例，也不自动确认金额。']
+    elif code=='execution_version_changed':
         title='核算开始后程序版本或模型配置发生变化，本轮没有发布新的正式结果。'
         cause=text
         facts.append('发现变化的环节：'+_show(d.get('stage')))

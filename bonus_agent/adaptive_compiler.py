@@ -68,7 +68,7 @@ DATASET_HELP+='\n材料预览若显示“公式值待核验”或“Excel错误�
 def _empty_fragment():return {'metrics':{},'parameters':{},'schedules':{},'checks':[],'formula_bindings':{}}
 
 
-def reviewed_rule_batches(units,compile_chunk,event):
+def reviewed_rule_batches(units,compile_chunk,event,*,state=None):
     """Bounded actual-source subdivision after rule response failures.
 
     Smaller source groups are a new route, not another identical full
@@ -78,20 +78,41 @@ def reviewed_rule_batches(units,compile_chunk,event):
     not treated as permission to issue more requests.
     """
     from bonus_agent.llm import LLMError
+    from bonus_agent import adaptive_recovery as repairs
+    if state is not None:
+        from bonus_agent.commission_chain import source_binding_epoch
+        epoch=source_binding_epoch(state);profile=state.get('profile')
+        round_number=max((e.get('round',0) for e in state.get('events',[])),default=0)
     pending=list(unit_chunks(units))
     while pending:
         chunk=pending.pop(0)
+        if state is not None:
+            blocked=next((t for t in repairs.source_semantic_context(state,chunk,epoch=epoch,profile=profile) if t['status']=='BLOCKED'),None)
+            if blocked:
+                event('adaptive/rules/semantic_repair_blocked',False,{'ticket_id':blocked['id'],'actual_sources':blocked['source_witnesses'],
+                    'reason':'同一原件及权威合同的实际语义反例未改变；无需再次发送原文小组'})
+                raise repairs.source_semantic_block(blocked)
         try:result=compile_chunk(chunk)
         except (LLMError,ProgramError) as exc:
-            if isinstance(exc,ProgramError) and exc.details.get('blocked_without_request'):raise
-            protocol=(isinstance(exc,LLMError) and bool(re.search(r'finish_reason=length|JSON.*(?:不完整|解析|截断)|没有 JSON 对象',str(exc),re.I)) or
-                isinstance(exc,ProgramError) and exc.owner=='scope_mapping' and exc.kind in ('contract','coverage') and bool(exc.details.get('local_attempts_exhausted')))
-            if not protocol or len(chunk)<=1:raise
+            failure=repairs.packet_failure_kind(exc)
+            if failure not in ('capacity','output_protocol'):
+                if state is not None and isinstance(exc,ProgramError) and exc.details.get('local_attempts_exhausted') and (
+                        failure=='semantic' or exc.details.get('effective_repair_exhausted')):
+                    ticket=repairs.record_source_semantic_failure(state,chunk,exc.diagnostic(),epoch=epoch,profile=profile,round_number=round_number)
+                    exc.details.update(source_semantic_ticket_id=ticket['id'],actual_attempts=len(ticket['attempts']))
+                    if ticket['status']=='BLOCKED':exc.details['blocked_without_request']=True
+                    event('adaptive/rules/semantic_repair_handoff',False,{'ticket_id':ticket['id'],'status':ticket['status'],
+                        'actual_sources':ticket['source_witnesses'],'diagnostic':exc.diagnostic(),
+                        'action':'实际语义问题交给责任合同纠错，不把语义失败当作响应长度失败拆片'})
+                raise
+            if len(chunk)<=1:raise
             members=list(chunk.items());mid=len(members)//2
             left,right=dict(members[:mid]),dict(members[mid:])
             event('adaptive/rules/source_batch_split',True,{'actual_units':list(chunk),'new_batches':[list(left),list(right)],
-                'identified':str(exc),'reason':'原文小组协议/合同无法完整返回，按真实原文单元拆小；每个子组重新独立复核，不接受截断响应'})
+                'identified':str(exc),'failure_kind':failure,'reason':'已证实输入/输出协议容量失败，按真实原文单元拆小；每个子组重新独立复核，不接受截断响应'})
             pending[:0]=[left,right];continue
+        if state is not None and isinstance(result,tuple) and len(result)==2:
+            repairs.resolve_source_semantic(state,chunk,*result,epoch=epoch,profile=profile,round_number=round_number)
         yield chunk,result
 
 
@@ -102,11 +123,10 @@ def reviewed_inventory(catalog,index,request,event,period,instructions):
     validated against the original catalog. Transport uncertainty, budget
     stops and unresolved business questions never authorize another request.
     """
-    from bonus_agent.llm import LLMError,RunBudgetError
+    from bonus_agent.llm import LLMError
+    from bonus_agent.adaptive_recovery import packet_failure_kind
     def splittable(exc):
-        if isinstance(exc,RunBudgetError):return False
-        if isinstance(exc,LLMError):return bool(getattr(exc,'protocol_details',None)) or bool(re.search(r'finish_reason=length|JSON.*(?:不完整|解析|截断)|没有 JSON 对象',str(exc),re.I))
-        return not exc.details.get('blocked_without_request') and (exc.details.get('failure_code')=='context_budget' or bool(exc.details.get('review_protocol') and exc.details.get('local_attempts_exhausted')))
+        return packet_failure_kind(exc) in ('capacity','output_protocol')
     def ask(name,sheets,documents,images):
         return request(name,'scope_mapping',{'period':period,'sheets':sheets,'documents':documents},instructions,
             lambda v:validate_source_inventory(catalog,v,sheet_ids=[s['id'] for s in sheets],include_images=images))
@@ -5404,6 +5424,11 @@ class AdaptiveCompiler:
             task='adaptive/rules/'+fingerprint(chunk)[:16]
             visible={uid:{**unit,**({'source_lines':source_lines(unit)} if len(source_lines(unit))>1 else {})} for uid,unit in chunk.items()}
             ids=set().union(*(unit_answer_ids[uid] for uid in chunk));options={'answer_ids':ids};data={'period':period,'units':visible}
+            from bonus_agent.adaptive_recovery import source_semantic_context
+            from bonus_agent.commission_chain import source_binding_epoch
+            if failures:=source_semantic_context(self.state,chunk,epoch=source_binding_epoch(self.state),profile=self.state.get('profile')):
+                data['prior_actual_source_failures']=[{'ticket':t['id'],'actual_sources':t['source_witnesses'],'diagnostic':t['diagnostic']}
+                    for t in failures if t['status']=='OPEN'][:3]
             if rechecks:={u:source_rechecks[u]['diagnostic'] for u in chunk if u in source_rechecks}:
                 data['actual_source_rechecks']=rechecks
             from bonus_agent.adaptive_source_semantics import actual_source_effect_witness,SOURCE_SEMANTIC_VERSION
@@ -5439,7 +5464,7 @@ class AdaptiveCompiler:
         scoped_pending=defaultdict(dict)
         for uid,unit in pending.items():scoped_pending[(unit_answer_keys[uid],uid if uid in source_rechecks else None)][uid]=unit
         for _,group in scoped_pending.items():
-            for chunk,(task,reply) in reviewed_rule_batches(group,compile_rule_chunk,self.event):
+            for chunk,(task,reply) in reviewed_rule_batches(group,compile_rule_chunk,self.event,state=self.state):
                 proposals.update(reply['units'])
                 for uid,unit in chunk.items():proofs[uid]={'digest':fingerprint(unit),'answer_key':unit_answer_keys[uid],'answer_scope_version':SOURCE_ANSWER_SCOPE_VERSION,
                     'answer_ids':sorted(unit_answer_ids[uid]),'task':task,'proposal':deepcopy(reply['units'][uid]),'receipt':deepcopy(self.state['receipts'][task])}

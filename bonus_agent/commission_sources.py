@@ -327,6 +327,7 @@ class Catalog:
         self.sheets, self.tables, self.blocks = {}, {}, {}
         self.unreadable_blocks=[]
         self.decorative_blocks=[]
+        self.finance_excluded_blocks=[]
         self.unreadable_structures=[]
         self.authorized_image_exclusions={}
         self.formula_evidence=[]

@@ -80,6 +80,152 @@ def candidate_progress(value):
     return fingerprint(strip(value))
 
 
+def packet_failure_kind(exc):
+    """A packet can be subdivided only for an observed size/output failure.
+
+    A rejected business interpretation, exhausted contract validation or
+    disagreement about an effective value does not become correct by sending
+    fewer neighbouring rules. Unknown provider outcomes are never split.
+    """
+    import re
+    from bonus_agent.llm import LLMError,RunBudgetError
+    from bonus_core.engine.adaptive import ProgramError
+    if isinstance(exc,RunBudgetError):return 'budget'
+    if isinstance(exc,ProgramError):
+        d=exc.details
+        if d.get('blocked_without_request'):return 'blocked'
+        if d.get('failure_code')=='context_budget':return 'capacity'
+        if exc.kind=='material':return 'material'
+        # actual_output_protocol can accompany an already verified semantic
+        # failure. It is not permission to discard the preceding root cause.
+        return 'semantic'
+    if isinstance(exc,LLMError):
+        if getattr(exc,'protocol_details',None) or re.search(r'finish_reason=length|JSON.*(?:不完整|解析|截断)|没有 JSON 对象',str(exc),re.I):
+            return 'output_protocol'
+        return 'provider'
+    return 'semantic'
+
+
+def effective_repair_conflicts(before,requested,effective,*,limit=16):
+    """Compare the actual reviewed change with the post-validator contract.
+
+    Do not mistake explanatory wording or a normalized-away patch for real
+    financial repair. A harmless representation change still needs review
+    of its effective value; the program never infers a PASS from a diff.
+    """
+    missing=object();result=[]
+    def same(a,b):return a is b if a is missing or b is missing else candidate_progress(a)==candidate_progress(b)
+    def shown(v):
+        if v is missing:return {'missing':True}
+        raw=json.dumps(v,ensure_ascii=False,default=str)
+        return plain(v) if len(raw)<=500 else {'digest':candidate_progress(v),'preview':raw[:300]}
+    def walk(a,b,c,path):
+        if len(result)>=limit or same(a,b):return
+        if isinstance(a,dict) and isinstance(b,dict):
+            for k in sorted(a.keys()|b.keys()):
+                if k in ('reason','meaning','message','questions'):continue
+                walk(a.get(k,missing),b.get(k,missing),c.get(k,missing) if isinstance(c,dict) else missing,[*path,k])
+        elif isinstance(a,list) and isinstance(b,list) and len(a)==len(b):
+            for i,(x,y) in enumerate(zip(a,b)):
+                walk(x,y,c[i] if isinstance(c,list) and i<len(c) else missing,[*path,i])
+        elif not same(b,c):
+            result.append({'path':path,'before':shown(a),'requested':shown(b),'effective':shown(c),'kind':'normalized_change'})
+    walk(before,requested,effective,[])
+    if not result and candidate_progress(before)==candidate_progress(effective):
+        result.append({'path':[],'kind':'no_executable_change','before':candidate_progress(before),
+                       'requested':candidate_progress(requested),'effective':candidate_progress(effective)})
+    return result
+
+
+def effective_conflict_key(item):
+    return fingerprint({k:item.get(k) for k in ('path','kind','requested','effective')})
+
+
+def effective_repair_error(task,owner,conflicts,plan,units=None):
+    from bonus_core.engine.adaptive import ProgramError
+    ids=list(dict.fromkeys(v['path'][1] for v in conflicts if len(v.get('path',[]))>1 and v['path'][0]=='units'))
+    sources=[{'unit':uid,'file':u.get('file'),'where':u.get('where'),'text':u.get('active_text',u.get('text',''))}
+             for uid in ids if isinstance(u:=(units or {}).get(uid),dict)]
+    first=conflicts[0] if conflicts else {}
+    location=f'{sources[0]["file"]}/{sources[0]["where"]}' if sources else task
+    return ProgramError('独立审核的修改经过本地校验后没有按请求实际生效；同一实际字段冲突再次出现。'
+        '已保留原值、请求修正值和实际生效值，不能把未生效修订当作通过，也不能靠拆小同一规则解决。',
+        owner=owner,kind='contract',rules=ids,location=location,
+        details={'failure_code':'effective_repair_conflict','task':task,'effective_repair_conflicts':conflicts,
+                 'actual_source_units':sources,'repair_plan':plan,'actual_path':first.get('path'),
+                 'local_attempts_exhausted':True,'blocked_without_request':True,'effective_repair_exhausted':True})
+
+
+def _source_witness(uid,unit,state):
+    # The group/task name is deliberately absent. Physical source and its
+    # current actual semantic metadata/authority are the anchor.
+    physical={k:v for k,v in unit.items() if k not in ('id',)}
+    return {'unit':uid,'file':unit.get('file'),'where':unit.get('where'),
+            'digest':fingerprint({'source':physical,'file_hash':state.get('files',{}).get(unit.get('file'))})}
+
+
+def source_semantic_witnesses(state,chunk,diagnostic):
+    d=diagnostic.get('details') or {};ids=set()
+    for value in [*(diagnostic.get('rules') or []),d.get('source_unit'),d.get('unit')]:
+        if isinstance(value,str):
+            if value in chunk:ids.add(value)
+            elif value.rsplit(':',1)[0] in chunk:ids.add(value.rsplit(':',1)[0])
+    for v in d.get('effective_repair_conflicts',[]):
+        path=v.get('path') or []
+        if len(path)>1 and path[0]=='units' and path[1] in chunk:ids.add(path[1])
+    for v in d.get('actual_source_units',[]):
+        if v.get('unit') in chunk:ids.add(v['unit'])
+    return [_source_witness(uid,u,state) for uid,u in chunk.items() if not ids or uid in ids]
+
+
+def source_semantic_context(state,chunk,*,epoch,profile):
+    current={_source_witness(uid,u,state)['digest'] for uid,u in chunk.items()}
+    return [t for t in state.get('repair_tickets',{}).values() if t.get('kind')=='source_semantic'
+            and t.get('epoch')==epoch and t.get('profile')==profile and t.get('status') in ('OPEN','BLOCKED')
+            and t.get('source_witnesses') and {w['digest'] for w in t['source_witnesses']}<=current]
+
+
+def record_source_semantic_failure(state,chunk,diagnostic,*,epoch,profile,round_number):
+    """A bounded handoff keyed to real source, not a transient packet ID."""
+    import re
+    witnesses=source_semantic_witnesses(state,chunk,diagnostic)
+    fact=semantic_failure_identity(diagnostic);fact.pop('owner',None);fact.pop('rules',None)
+    if isinstance(fact.get('actual_error'),str):
+        fact['actual_error']=re.sub(r'adaptive/rules/[0-9a-f]+','<actual-rule-task>',fact['actual_error'])
+    d=diagnostic.get('details') or {}
+    if d.get('effective_repair_conflicts'):
+        fact['actual_conflicts']=sorted(effective_conflict_key(v) for v in d['effective_repair_conflicts'])
+        fact.pop('actual_error',None)
+    key=fingerprint({'epoch':epoch,'profile':profile,'sources':sorted(w['digest'] for w in witnesses),'failure':fact})[:24]
+    records=state.setdefault('repair_tickets',{});old=records.get(key,{})
+    attempts=list(old.get('attempts',[]))
+    attempts.append({'round':round_number,'task':d.get('task'),'diagnostic':plain(diagnostic)})
+    t={'id':key,'kind':'source_semantic','profile':profile,'epoch':epoch,'task':d.get('task') or 'scope_mapping',
+       'owner':'scope_mapping','failure_code':failure_code(diagnostic),'source_witnesses':witnesses,
+       'diagnostic':plain(diagnostic),'attempts':attempts,
+       'status':'BLOCKED' if len(attempts)>=2 or d.get('effective_repair_exhausted') or d.get('blocked_without_request') else 'OPEN'}
+    records[key]=t
+    return t
+
+
+def source_semantic_block(ticket):
+    from bonus_core.engine.adaptive import ProgramError
+    d=ticket['diagnostic'];details={**(d.get('details') or {}),'source_semantic_ticket_id':ticket['id'],
+        'actual_attempts':len(ticket['attempts']),'local_attempts_exhausted':True,'blocked_without_request':True}
+    return ProgramError(d['identified'],owner=d['owner'],kind=d.get('kind','contract'),rules=d.get('rules',[]),
+        dataset=d.get('dataset'),metric=d.get('metric'),key=d.get('key'),location=d.get('location'),details=details)
+
+
+def resolve_source_semantic(state,chunk,task,reply,*,epoch,profile,round_number):
+    from bonus_agent.adaptive_audit import deep_receipt
+    receipt=state.get('receipts',{}).get(task,{})
+    if not deep_receipt(receipt) or receipt.get('output')!=fingerprint(reply):return
+    if not isinstance(reply,dict) or set(reply.get('units',{}))!=set(chunk):return
+    for t in source_semantic_context(state,chunk,epoch=epoch,profile=profile):
+        t.update(status='VERIFIED',verified_round=round_number,resolution={'type':'actual_source_independent_review',
+                 'receipt':fingerprint(receipt),'task':task})
+
+
 def diagnostic_rule_ids(state,diagnostic):
     """A rejected parameter/group may not yet have its own rule links.
 

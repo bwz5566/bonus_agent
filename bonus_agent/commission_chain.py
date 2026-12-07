@@ -1297,7 +1297,7 @@ def run_chain(llm,paths,out,*,scenario,period=None,answers=None,resume=True,max_
     def question_owner(q):
         return state.get('question_owner_overrides',{}).get(q.id,q.decision_owner or q.related) if adaptive else q.related
 
-    def question(node,q,*,observed_sources=(),observed_cells=()):
+    def question(node,q,*,observed_sources=(),observed_cells=(),wait=True):
         try:q=canonical_business_question(q,strict=adaptive)
         except ValueError as exc:raise ChainError(f'{node} {exc}') from exc
         text=str(q['text']);evidence=[];decision_key='';decision_scope=''
@@ -1308,8 +1308,8 @@ def run_chain(llm,paths,out,*,scenario,period=None,answers=None,resume=True,max_
             # Only the program, not a model-supplied envelope, may add a
             # verified inventory observation for an unreadable source.
             for location in observed_sources:
-                if catalog and any(f'{x["file"]}/{x["where"]}'==location for x in catalog.unreadable_blocks):
-                    evidence.append({'file':location,'quote':'程序检查：该位置为尚无可核对文字/原生表格的图像。','ok':True,'kind':'program_observation'})
+                if catalog and (actual_image:=next((x for x in catalog.unreadable_blocks if f'{x["file"]}/{x["where"]}'==location),None)):
+                    evidence.append({'file':location,'quote':'程序检查：该位置为尚无可核对文字/原生表格的图像。','ok':True,'kind':'program_observation','image_digest':actual_image.get('digest')})
             if observed_cells:
                 from bonus_agent.source_workbook import actual_unverified_cell
                 for location in observed_cells:
@@ -1345,7 +1345,7 @@ def run_chain(llm,paths,out,*,scenario,period=None,answers=None,resume=True,max_
                 evidence=evidence,diagnosis={'item': '；'.join(dict.fromkeys(x['file'] for x in evidence)),
                     'identified':str(q.get('identified','')),'missing':str(q.get('missing','')),'impact':impact,**({'example':example} if example else {})}))
         state['pending_node']=node;state['status']='NEEDS_CONFIRMATION';ws.done=True;checkpoint()
-        raise _Waiting()
+        if wait:raise _Waiting()
 
     def ask(model,node,data,instructions,*,candidate=None,feedback='',review=False,think=False,owner=None,
             candidate_validation=None,rejected_previous_review=None,review_facet=None,full_candidate=None,split_on_length=False,answer_ids=None):
@@ -1361,7 +1361,11 @@ def run_chain(llm,paths,out,*,scenario,period=None,answers=None,resume=True,max_
         if semantic_check:think=True
         # Node-specific answers only. No conversation history, other phases'
         # prompts, reference workbook, old GPT generated draft or answer.
-        payload={'current_node':node,'responsible_phase':owner,'input':data,'financial_answers':[{'question':q.text,'answer':q.answer} for q in ws.questions if question_owner(q)==owner and q.answer and not q.withdrawn and (answer_ids is None or q.id in answer_ids)]}
+        program_image_answers=set(catalog.authorized_image_exclusions) if adaptive and catalog else set()
+        if adaptive and catalog:
+            program_image_answers.update(v['image_proof']['confirmed_by'] for v in catalog.blocks.values()
+                                         if v.get('image_proof') and v['image_proof'].get('confirmed_by'))
+        payload={'current_node':node,'responsible_phase':owner,'input':data,'financial_answers':[{'question':q.text,'answer':q.answer} for q in ws.questions if question_owner(q)==owner and q.answer and not q.withdrawn and q.id not in program_image_answers and (answer_ids is None or q.id in answer_ids)]}
         if parent_period:
             payload['period_partition']={'parent_accounting_period':parent_period,'own_effective_rule_period':label,'instruction':'本节点只编制本段有效规则与真实月份对象。原文若要求跨期全集/人员层累计，必须保留真实依赖，不得改成仅本段分母或实发合计。'}
             if owner=='roster' or node=='settlement_review':
@@ -1868,13 +1872,17 @@ def run_chain(llm,paths,out,*,scenario,period=None,answers=None,resume=True,max_
                 if not adaptive:raise
                 if exc.owner!=owner:raise
                 feedback=dump(exc.diagnostic());draft=copy.deepcopy(state['specs'][name]);state['receipts'].pop(name,None)
+        if adaptive:
+            exhausted=state.get('adaptive_review_pending',{}).get(name,{})
+            if exhausted.get('inputs')==inputs and exhausted.get('epoch')==source_binding_epoch(state) and exhausted.get('effective_repair_exhausted'):
+                raise repairs.effective_repair_error(name,owner,exhausted['effective_repair_reconciliation'],exhausted['plan'],data.get('units'))
         if adaptive and draft is None and not feedback:
             pending=state.get('adaptive_review_pending',{}).get(name,{})
             if pending.get('inputs')==inputs and pending.get('epoch')==source_binding_epoch(state) and isinstance(pending.get('candidate'),dict) and pending.get('digest')==fingerprint(pending['candidate']):
                 try:
                     recovered=copy.deepcopy(pending['candidate']);validator(recovered)
                     if fingerprint(recovered)==pending['digest']:
-                        draft=recovered;pending_deep_review=pending;semantic_revisions=int(pending.get('revision_count',1));revised_versions.add(pending['digest'])
+                        draft=recovered;pending_deep_review=pending;semantic_revisions=int(pending.get('revision_count',1));revised_versions.add(repairs.candidate_progress(recovered))
                         event(name+'/修复后审核接续',True,{'plan':pending['plan'],'candidate_digest':pending['digest'],'action':'同源实际修改已通过程序校验，只续跑独立深度复核，不重复编制'})
                 except (ProgramError,ChainError,ValueError,TypeError,KeyError,IndexError):pass
                 if pending_deep_review and pending_deep_review.get('route_reconciliation_exhausted'):
@@ -2154,6 +2162,9 @@ def run_chain(llm,paths,out,*,scenario,period=None,answers=None,resume=True,max_
                     review_data={**review_data,'applied_repair_plan':pending_deep_review['plan'],'repair_verification_instruction':'实际修订合同已通过程序校验；独立复查原反例及本版实际字段/公式，不能仅因补丁已执行就判定正确。'}
                     if pending_deep_review.get('route_reconciliation'):
                         review_data['verified_route_reconciliation']=pending_deep_review['route_reconciliation']
+                    if pending_deep_review.get('effective_repair_reconciliation'):
+                        review_data['effective_repair_reconciliation']=pending_deep_review['effective_repair_reconciliation']
+                        review_data['repair_verification_instruction']+=' 上次建议的部分字段未实际生效或仅改变说明文字。逐项核对before、requested、effective和本版实际原文/程序证据。若有效合同本来正确，应解释依据并PASS；若仍有错误，提出不同且可执行、能改变真实错误值的修订。不要再次要求已经被规范化拒绝的同一改变。'
                         review_data['repair_verification_instruction']='上次提出的内部路由标签未实际应用。请根据真实原文和已证明的金额范围独立判断：是否仅改变已有角色份额的去向，还是改变主对象批准前的金额？person/assignment包含组织奖金包和待分配，不等于实名员工。若原条件、份额范围及去向正确，请核验实际生效合同，不重复要求同一标签。存在实质业务反例时必须指出原文与实际金额范围/阶段的差异。'
                 if adaptive and feedback:
                     try:responsibility=json.loads(feedback) if isinstance(feedback,str) else feedback
@@ -2196,12 +2207,12 @@ def run_chain(llm,paths,out,*,scenario,period=None,answers=None,resume=True,max_
                             owner=owner,kind='coverage',rules=cross,details={'ownership_candidates':cross,'local_attempts_exhausted':True,
                             'review_questions':unresolved_questions(review),'group':data.get('group',{})})
                     question(owner,unresolved_questions(review)[0])
-                route_conflicts=[]
+                route_conflicts=[];effective_conflicts=[]
                 if review.get('status')=='REVISE':
                     if not adaptive and isinstance(review.get('replacement'),dict):rv.check_reviewed_rule_values(review['replacement'],name,current_rules)
                     before_repair=copy.deepcopy(draft)
                     draft=reviewed_candidate(name,draft,review,data,owner=owner,adaptive=adaptive)
-                    requested_repair=copy.deepcopy(draft) if adaptive and data.get('program_verified_recipient_destinations') else None
+                    requested_repair=copy.deepcopy(draft) if adaptive else None
                     replacement_applied=True
                     if adaptive:
                         plan=build_repair_plan(graph,owner,[name],advice=review_advice(review,owner=owner,task=name),
@@ -2220,7 +2231,7 @@ def run_chain(llm,paths,out,*,scenario,period=None,answers=None,resume=True,max_
                         plan['proposed_changes']=proposed_changes
                         plan['actual_changes']=candidate_changes(before_repair,draft)
                         state['adaptive_review_plans'][name]['plan']=plan
-                        if requested_repair is not None:
+                        if requested_repair is not None and data.get('program_verified_recipient_destinations'):
                             from bonus_agent.adaptive_rules import verified_recipient_route_overwrites
                             route_conflicts=verified_recipient_route_overwrites(data['units'],data['program_verified_recipient_destinations'],before_repair,requested_repair,draft)
                         if route_conflicts:
@@ -2245,6 +2256,25 @@ def run_chain(llm,paths,out,*,scenario,period=None,answers=None,resume=True,max_
                                 event(name+'/执行路由冲突未解决',False,{'conflicts':route_conflicts,'plan':plan,'action':'真实原文范围未变，拒绝重复覆盖；不拆片、不重新编制同一条款，不签发PASS'})
                                 raise verified_recipient_route_conflict_error(name,route_conflicts,plan)
                             event(name+'/执行路由冲突复验',True,{'conflicts':route_conflicts,'plan':plan,'action':'上次建议的标签没有应用；保留实际归属合同，独立核对金额范围和接收去向'})
+                        if not route_conflicts:
+                            effective_conflicts=repairs.effective_repair_conflicts(before_repair,requested_repair,draft)
+                            if effective_conflicts:
+                                prior_effective=(pending_deep_review or {}).get('effective_repair_reconciliation',[])
+                                prior_keys={repairs.effective_conflict_key(v) for v in prior_effective}
+                                repeated=any(repairs.effective_conflict_key(v) in prior_keys for v in effective_conflicts)
+                                plan['effective_repair_reconciliation']=effective_conflicts
+                                state['adaptive_review_plans'][name]['plan']=plan
+                                if repeated:
+                                    plan.update(execution_blocked=True,mode='effective_repair_unresolved')
+                                    state['adaptive_review_plans'][name]['status']='REJECTED_EFFECTIVE_CONFLICT'
+                                    state.setdefault('adaptive_review_pending',{})[name]={'inputs':inputs,'epoch':source_binding_epoch(state),
+                                        'candidate':jsonable(draft),'digest':fingerprint(draft),'plan':plan,'revision_count':semantic_revisions,
+                                        'effective_repair_reconciliation':effective_conflicts,'effective_repair_exhausted':True}
+                                    event(name+'/生效修订冲突未解决',False,{'conflicts':effective_conflicts,'plan':plan,
+                                        'action':'同一请求值和实际生效值的冲突仍存在；不把措辞或拆片视为新修复，不签发PASS'})
+                                    raise repairs.effective_repair_error(name,owner,effective_conflicts,plan,data.get('units'))
+                                event(name+'/生效修订复验',True,{'conflicts':effective_conflicts,'plan':plan,
+                                    'action':'按实际生效合同和原文重新独立复核；未应用的修订保留为反例，不认定已修复'})
                 elif review.get('status')=='PASS' and not invalid:
                     validator(draft)
                 else:
@@ -2254,13 +2284,16 @@ def run_chain(llm,paths,out,*,scenario,period=None,answers=None,resume=True,max_
                     raise rv.RevisionError('独立复核建议改变未获本次授权的其他字段；保留具体反例，需单独发起异议：'+str(review.get('reason','')))
                 if adaptive and review.get('status')=='REVISE':
                     digest=fingerprint(draft);semantic_revisions+=1
-                    if semantic_revisions>3 or digest in revised_versions and not route_conflicts:
+                    effective_digest=repairs.candidate_progress(draft)
+                    if semantic_revisions>3 or effective_digest in revised_versions and not (route_conflicts or effective_conflicts):
                         raise ProgramError('深度审核的有限修订未形成新的实际候选；保留具体方案，不反复应用同一修改',owner=owner,kind='contract',
                             details={'failure_code':'review_repair_no_progress','task':name,'local_attempts_exhausted':True,'repair_plan':plan})
-                    revised_versions.add(digest)
+                    revised_versions.add(effective_digest)
                     prior_conflicts=(pending_deep_review or {}).get('route_reconciliation',[])
+                    prior_effective=(pending_deep_review or {}).get('effective_repair_reconciliation',[])
                     pending_deep_review={'inputs':inputs,'epoch':source_binding_epoch(state),'candidate':jsonable(draft),'digest':digest,'plan':plan,'revision_count':semantic_revisions,
-                        **({'route_reconciliation':prior_conflicts+route_conflicts} if prior_conflicts or route_conflicts else {})}
+                        **({'route_reconciliation':prior_conflicts+route_conflicts} if prior_conflicts or route_conflicts else {}),
+                        **({'effective_repair_reconciliation':prior_effective+effective_conflicts} if prior_effective or effective_conflicts else {})}
                     state.setdefault('adaptive_review_pending',{})[name]=pending_deep_review
                     state['adaptive_review_plans'][name]['status']='LOCAL_VALIDATED_PENDING_DEEP_REVIEW'
                     state.get('feedback',{}).pop(name,None)
@@ -2869,15 +2902,16 @@ def run_chain(llm,paths,out,*,scenario,period=None,answers=None,resume=True,max_
                 reading=observe_image(catalog,image,state,llm,checker,budget,event,before_request=lambda:guard(model_request=True))
                 if reading is None:
                     loc=location(image)
-                    old=next((q for q in ws.questions if q.answer and not q.withdrawn and any(e.get('ok') and e.get('file') in locations for e in q.evidence)),None)
+                    old=next((q for q in ws.questions if q.answer in ('包含或可能包含规则，需要补充可读取原件','转写不完整或不正确，需要补充原生文字/表格') and not q.withdrawn and q.scope_fingerprint==state.get('question_scope') and any(e.get('ok') and e.get('file') in locations for e in q.evidence)),None)
                     if old:
                         raise ProgramError(f'《{loc}》可能含核算规则，当前仍没有可核对的原生文字/表格或完整图像转写。之前已回答该原件用途；请补正实际材料，而不是重复作答。',owner='scope_mapping',kind='material',location=loc,
                             details={'failure_code':'source_image_transcription','actual_image_digest':image.get('digest'),'answered_question':old.id})
-                    places='；'.join(locations[:8])+(f'，等共{len(locations)}处实际图像（下方依据列出全部位置）' if len(locations)>8 else '')
-                    question('scope_mapping',{'text':f'《{places}》有{len(locations)}处内容字节相同、无法直接读取规则文字的原始图像。请看这些原图：是否只用于装饰或示意、不含奖金费率、条件、计算公式等核算规则？',
+                    description=f'《{image["file"]}》{image["where"]}'
+                    question('scope_mapping',{'text':f'{description} 有一张当前模型无法直接读取的图片。相同图片共出现{len(locations)}处（依据列出全部位置）。请查看这张图片：是企业标志、占位图等纯装饰，还是含有计奖费率、条件或公式？',
                         'identified':'已定位到实体图像；当前配置没有可核验的完整图像文字/表格，不能确认用途。',
                         'missing':'需要确认该处是否有核算规则，若有则补充可读取原件。','impact':'若图中有实际费率而忽略它，会改变实际金额。',
-                        'decision_type':'material','options':['确认列出的图像仅为装饰或说明，不含核算规则','包含或可能包含规则，需要补充可读取原件']},observed_sources=locations)
+                        'decision_type':'material','options':['确认列出的图像仅为装饰或说明，不含核算规则','包含或可能包含规则，需要补充可读取原件']},observed_sources=locations,wait=False)
+                    continue
                 for occurrence in occurrences[1:]:
                     observe_image(catalog,occurrence,state,llm,checker,budget,event,before_request=lambda:guard(model_request=True))
                 version_gate('图像实际证据')
@@ -2886,10 +2920,12 @@ def run_chain(llm,paths,out,*,scenario,period=None,answers=None,resume=True,max_
                     state['source_manifest']=rv.source_manifest(catalog)
                     event('adaptive/image_evidence_accepted',True,{'source':location(image),'proof_digest':reading['proof_digest'],'reason':'actual image evidence independently agreed or verified by finance'})
                     continue
-                old=next((q for q in ws.questions if q.answer and not q.withdrawn and reading['proof_digest'][:16] in q.text),None)
+                old=next((q for q in ws.questions if q.answer in ('包含或可能包含规则，需要补充可读取原件','转写不完整或不正确，需要补充原生文字/表格') and not q.withdrawn and q.scope_fingerprint==state.get('question_scope') and reading['proof_digest'][:16] in q.text),None)
                 if old:
                     raise ProgramError(f'{location(image)} 已确认需要更清楚的原件；未收到替换材料，不能把不完整转写当规则。',owner='scope_mapping',kind='material',location=location(image))
-                question('scope_mapping',confirmation_question(image,reading,occurrences=occurrences),observed_sources=locations)
+                question('scope_mapping',confirmation_question(image,reading,occurrences=occurrences),observed_sources=locations,wait=False)
+            if any(q.blocking and not q.answer and not q.withdrawn for q in ws.questions):
+                state['status']='NEEDS_CONFIRMATION';ws.done=True;checkpoint();raise _Waiting()
         state['source_reader_version']=catalog.reader_version
         state['material_source_proof']=material_source_proof(catalog)
         compiler=AdaptiveCompiler(catalog,label,node,event,state,memory=memory) if adaptive else None
