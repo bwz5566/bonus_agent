@@ -253,6 +253,7 @@ class RunBudget:
     max_tokens: int | None
     max_seconds: float = DEFAULT_JOB_SECONDS
     started: float = field(default_factory=time.monotonic)
+    auto_timeout_recovery: bool = False
     _ledger: Path | None = field(default=None, init=False, repr=False)
     _prior_tokens: int = field(default=0, init=False, repr=False)
     _accounts: dict = field(default_factory=dict, init=False, repr=False)
@@ -267,15 +268,18 @@ class RunBudget:
     _input_ratios: dict = field(default_factory=dict, init=False, repr=False)
     _limit_scope: str = field(default='case', init=False, repr=False)
     _opening_tokens: int = field(default=0, init=False, repr=False)
+    _last_unknown_reservation: dict = field(default_factory=dict, init=False, repr=False)
+    _timeout_recoveries: list = field(default_factory=list, init=False, repr=False)
+    _timeout_recovery_keys: set = field(default_factory=set, init=False, repr=False)
     _lock: object = field(default_factory=threading.RLock, init=False, repr=False)
 
     @classmethod
-    def for_case(cls, ledger: Path, out: Path, start_tokens: int, max_tokens: int | None, *, limit_scope='case',max_seconds=DEFAULT_JOB_SECONDS):
+    def for_case(cls, ledger: Path, out: Path, start_tokens: int, max_tokens: int | None, *, limit_scope='case',max_seconds=DEFAULT_JOB_SECONDS,auto_timeout_recovery=False):
         """Restore a case's cumulative usage while its caller holds the ledger writer lock."""
         from bonus_agent.case import load_case
 
         if limit_scope not in ('case','window'):raise ValueError('预算范围须为 case 或 window')
-        budget = cls(start_tokens,max_tokens,max_seconds,started=time.monotonic())
+        budget = cls(start_tokens,max_tokens,max_seconds,started=time.monotonic(),auto_timeout_recovery=auto_timeout_recovery)
         budget._limit_scope=limit_scope
         budget._ledger = ledger
         if ledger.exists():
@@ -423,6 +427,7 @@ class RunBudget:
                 state['request_failure'] = copy.deepcopy(self._request_failure)
             if self._optional_timeouts:
                 state['optional_timeouts'] = copy.deepcopy(list(self._optional_timeouts.values()))
+            if self._timeout_recoveries:state['timeout_recoveries']=copy.deepcopy(self._timeout_recoveries)
             return state
 
     def request_timeout(self, requested):
@@ -495,6 +500,7 @@ class RunBudget:
             amount = self._reserved.pop(reservation, 0)
             if sent and not reported:
                 self._uncertain_tokens += amount
+                self._last_unknown_reservation={'sequence':reservation,'amount':amount}
                 if quota_denial:
                     # The provider refused admission. Keep the entire estimate charged against the limit.
                     # A separately reserved request can still use another authorized account.
@@ -519,6 +525,42 @@ class RunBudget:
                     '模型请求用量未确认（服务未返回完整有效 usage，或请求结果未知）；'
                     f'已保留 {amount} tokens 估算额度，停止自动接续，不能把未知用量当作零' + original)
             self.persist()
+
+    def recover_scoped_timeout(self,failure,*,model,packet,deadline):
+        """Authorize ONE fresh, fully reserved request for an actual wall timeout.
+
+        Do not release the original uncertain reservation, replay a late
+        response, reset an allowance, or clear any other budget/usage error.
+        This policy is explicitly enabled by interactive finite-budget jobs.
+        A repeated timeout on the same real packet (or four recoveries in a
+        job) is still a stopping condition. No provider switch is inferred.
+        """
+        with self._lock:
+            if not self.auto_timeout_recovery or not self.max_tokens or not self.max_seconds:return None
+            if (not isinstance(failure,dict) or failure!=self._request_failure or
+                    failure.get('type')!='ScopedRequestDeadline' or failure.get('model')!=model or
+                    failure.get('transport_invoked') is not True or failure.get('response_received') is not False or
+                    not self._halted.startswith('模型请求用量未确认') or self._reserved):return None
+            actual=self._last_unknown_reservation
+            if actual.get('sequence')!=failure.get('budget_request_sequence') or not actual.get('amount'):return None
+            key=fingerprint({'model':model,'packet':packet})
+            if key in self._timeout_recovery_keys or len(self._timeout_recoveries)>=4:return None
+            current=self.snapshot();remaining=current['remaining_seconds'];tokens=current['remaining_tokens']
+            progress=self.model_step_status()
+            if progress['limit'] is not None and progress['used']>=progress['limit']:return None
+            if tokens is None or tokens<actual['amount'] or remaining is None:return None
+            # A longer bounded window is a materially different strategy,
+            # not another identical five-minute retry. Keep the job deadline.
+            new_deadline=min(600.0,float(deadline)*2,remaining-5.0)
+            if new_deadline<float(deadline)+30:return None
+            rec={'model':model,'packet_digest':key,'actual_request_failure':copy.deepcopy(failure),
+                 'original_deadline_seconds':deadline,'new_deadline_seconds':new_deadline,
+                 'this_unknown_reservation':actual['amount'],'preserved_unknown_tokens':self._uncertain_tokens,
+                 'strategy':'one_new_reserved_request_with_longer_wall_window'}
+            self._timeout_recovery_keys.add(key);self._timeout_recoveries.append(rec)
+            self._request_failure={};self._halted=''
+            self.persist()
+            return copy.deepcopy(rec)
 
     def after_response(self):
         """Late or unexpectedly over-budget responses cannot reach the tool executor."""

@@ -1724,11 +1724,13 @@ def run_chain(llm,paths,out,*,scenario,period=None,answers=None,resume=True,max_
             if audit_units:
                 claimed=data.get('program_verified_source_effects',{});proved={u:e for u,e in claimed.get('units',{}).items() if u in audit_units}
                 claimed_links=data.get('program_verified_nonexecuting_source_links',{});proved_links={u:e for u,e in claimed_links.get('units',{}).items() if u in audit_units}
+                claimed_notations=data.get('program_verified_formula_notations',{});proved_notations={u:e for u,e in claimed_notations.get('units',{}).items() if u in audit_units}
                 literals={u:f for u,f in data.get('program_observed_literal_formulas',{}).items() if u in audit_units}
                 destination_routes={u:v for u,v in data.get('program_verified_recipient_destinations',{}).items() if u in audit_units}
                 audit_input={'period':label,'units':audit_units}
                 if proved:audit_input['program_verified_source_effects']={'version':claimed.get('version'),'units':proved}
                 if proved_links:audit_input['program_verified_nonexecuting_source_links']={'version':claimed_links.get('version'),'units':proved_links}
+                if proved_notations:audit_input['program_verified_formula_notations']={'version':claimed_notations.get('version'),'units':proved_notations}
                 if literals:audit_input['program_observed_literal_formulas']=literals
                 if destination_routes:audit_input['program_verified_recipient_destinations']=destination_routes
                 source_rechecks=repairs.pending_source_rechecks(state,audit_units)
@@ -1744,7 +1746,8 @@ def run_chain(llm,paths,out,*,scenario,period=None,answers=None,resume=True,max_
                 unit_keys={uid:fingerprint({'unit':u,'audit_policy':AUDIT_VERSION,'program_effects':proved.get(uid),'literal_formulas':literals.get(uid),'semantic_version':claimed.get('version') if uid in proved else None,
                     'reviewer':checker.name,'period':label,'answers':source_unit_answer_key(u,ws.questions),
                     **({'recipient_destination_routes':destination_routes[uid]} if uid in destination_routes else {}),
-                    **({'nonexecuting_source_link':proved_links[uid]} if uid in proved_links else {})}) for uid,u in audit_units.items()}
+                    **({'nonexecuting_source_link':proved_links[uid]} if uid in proved_links else {}),
+                    **({'reference_formula_notation':proved_notations[uid]} if uid in proved_notations else {})}) for uid,u in audit_units.items()}
                 prior_audit=audits.get(audit_key,{})
                 if prior_audit.get('audit_policy')==AUDIT_VERSION and prior_audit.get('digest')==fingerprint(prior_audit.get('proposal')) and isinstance(prior_audit.get('proposal'),dict):
                     source_audit=copy.deepcopy(prior_audit['proposal']);preflight_rule_candidate(audit_units,source_audit)
@@ -1782,6 +1785,7 @@ def run_chain(llm,paths,out,*,scenario,period=None,answers=None,resume=True,max_
                         audit_input={**audit_input,'units':pending}
                         if proved:audit_input['program_verified_source_effects']={'version':claimed.get('version'),'units':{u:v for u,v in proved.items() if u in pending}}
                         if proved_links:audit_input['program_verified_nonexecuting_source_links']={'version':claimed_links.get('version'),'units':{u:v for u,v in proved_links.items() if u in pending}}
+                        if proved_notations:audit_input['program_verified_formula_notations']={'version':claimed_notations.get('version'),'units':{u:v for u,v in proved_notations.items() if u in pending}}
                         if literals:audit_input['program_observed_literal_formulas']={u:v for u,v in literals.items() if u in pending}
                         if destination_routes:audit_input['program_verified_recipient_destinations']={u:v for u,v in destination_routes.items() if u in pending}
                     _,old_failure=prior_local_repair(audit_task,owner,audit_key)

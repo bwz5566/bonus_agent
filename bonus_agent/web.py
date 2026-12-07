@@ -292,7 +292,7 @@ class Runner:
 
     def __init__(self, store: Store, llm_factory: Callable[[], object], max_parallel: int = 2, max_steps: int = 600,
                  max_tokens: int = 4_000_000, auto_continue: int = 2, registry=None, *,
-                 unlimited_case_tokens: Iterable[str] = ()):
+                 unlimited_case_tokens: Iterable[str] = (),auto_timeout_recovery: bool=True):
         from bonus_agent.scenarios import Registry
         self.store, self.llm_factory = store, llm_factory
         self.registry = registry or Registry([store.root / "scenarios"])
@@ -301,6 +301,7 @@ class Runner:
         self.lock = threading.Lock()
         self.slots = threading.Semaphore(max_parallel)
         self.max_steps, self.max_tokens = max_steps, max_tokens
+        self.auto_timeout_recovery=auto_timeout_recovery
         self.unlimited_case_tokens = frozenset(unlimited_case_tokens)
         if any(not CID.fullmatch(cid) for cid in self.unlimited_case_tokens):
             raise ValueError("--unlimited-case-tokens 须填写 12 位案卷编号")
@@ -525,7 +526,8 @@ class Runner:
                 llm = self.llm_factory()
                 max_tokens = self.token_limit(job.cid)
                 budget = RunBudget.for_case(budget_dir / "usage.json", d / "out",
-                                            llm.usage.prompt_tokens + llm.usage.completion_tokens, max_tokens)
+                                            llm.usage.prompt_tokens + llm.usage.completion_tokens, max_tokens,
+                                            auto_timeout_recovery=self.auto_timeout_recovery)
                 if error := budget.check(llm):
                     raise RuntimeError(error)
                 ar = run_agent(llm, materials, d / "out", resume=not new, max_steps=self.max_steps,
@@ -1096,7 +1098,7 @@ def review_section(cid: str, out: Path, csrf: str, can_mark: bool) -> str:
 
 def create_app(root: str | Path, llm_factory: Callable[[], object], *, max_parallel: int = 2, model_name: str = "",
                max_steps: int = 600, max_tokens: int = 4_000_000, scenario_dirs: list[str | Path] | None = None,
-               unlimited_case_tokens: Iterable[str] = ()):
+               unlimited_case_tokens: Iterable[str] = (),auto_timeout_recovery: bool=True):
     """scenario_dirs：另外的场景目录（如财务维护的共享目录）；数据目录下的 scenarios/ 总会用上，规则版本和记忆默认写在那里。"""
     from fastapi import Depends, FastAPI, HTTPException, Request
     from fastapi.responses import FileResponse, HTMLResponse, RedirectResponse
@@ -1106,7 +1108,7 @@ def create_app(root: str | Path, llm_factory: Callable[[], object], *, max_paral
     from bonus_agent.scenarios import releases as rl
     registry = Registry([store.root / "scenarios", *(scenario_dirs or [])])
     runner = Runner(store, llm_factory, max_parallel, max_steps, max_tokens, registry=registry,
-                    unlimited_case_tokens=unlimited_case_tokens)
+                    unlimited_case_tokens=unlimited_case_tokens,auto_timeout_recovery=auto_timeout_recovery)
     app = FastAPI(title="奖金计算", docs_url=None, redoc_url=None, openapi_url=None)
     app.state.store, app.state.runner, app.state.registry = store, runner, registry
     sessions: dict[str, tuple[str, float]] = {}            # 会话号 -> (用户名, 到期时间)；服务重启后要重新登录

@@ -398,6 +398,36 @@ def verified_nonexecuting_source_links(units,effects):
     return links
 
 
+def verified_reference_formula_notations(units):
+    """Literal formula structures of a reference workpaper are review facts.
+
+    They are not current worksheet-column bindings. Recognize only explicit
+    declarations of a spreadsheet's formula/column structure, without another
+    executable assignment in the same actual unit. Keep the exact balanced
+    original expression, never generate a formula from model descriptions.
+    """
+    result={}
+    for uid,u in units.items():
+        if any(u.get(k) for k in ('superseded_entirely','structural_header','administrative_preamble')):continue
+        raw=u.get('active_text',u['text']);semantic=normalized(raw)
+        if explicit_formulas(raw) or not re.search(r'参考|底稿|工作表|Excel|workpaper|spreadsheet',semantic,re.I):continue
+        if not re.search(r'公式(?:的)?结构|列(?:的)?结构|公式示意|formula\s*structure|column\s*formula',semantic,re.I):continue
+        expressions=[]
+        for m in re.finditer(r'(?<![A-Za-z0-9_])[A-Za-z][A-Za-z0-9_.]{0,25}\s*\(',raw):
+            depth=1;end=m.end()
+            while end<len(raw) and depth:
+                depth+=(raw[end]=='(')-(raw[end]==')');end+=1
+            if depth:continue
+            expression=raw[m.start():end];inside=expression[expression.index('(')+1:-1]
+            if not re.search(r'(?<![A-Za-z0-9_])\$?[A-Z]{1,3}\$?\d*(?![A-Za-z0-9_(])',inside):continue
+            if any(x['start']<=m.start()<x['end'] for x in expressions):continue
+            expressions.append({'expression':expression,'start':m.start(),'end':end,'file':u['file'],'where':u['where'],
+                                'source_digest':fingerprint(raw),'executable_binding':False,
+                                'meaning':'实际参考工作簿公式结构，仅作为当前业务口径的原文证据；不将参考列地址当成本批实际输入绑定'})
+        if expressions:result[uid]=expressions
+    return result
+
+
 def normalize_verified_source_echoes(units,proposal):
     """Remove exact read-only source echoes, not changes to actual evidence.
 
@@ -462,6 +492,16 @@ def preflight_source_candidate(units,proposal,recognizers):
     if not isinstance(proposal['units'],dict) or set(proposal['units'])!=set(units):return validate_clause_chunk(units,proposal)
     source_echoes=normalize_verified_source_echoes(units,proposal)
     working=deepcopy(proposal['units']);known=actual_source_effect_witness(units,recognizers);rejected=[]
+    notations=verified_reference_formula_notations(units)
+    for uid,observed in notations.items():
+        # A model may echo the exact reference expression in the executable
+        # field. Preserve its source citation/classification, but never bind
+        # reference-only column addresses as actual calculation symbols.
+        selected=working[uid]
+        for c in selected.get('clauses',[]) if isinstance(selected,dict) else []:
+            if isinstance(c,dict) and isinstance(c.get('formula'),str) and any(
+                    normalized(c['formula']).lstrip('=')==normalized(v['expression']) for v in observed):
+                c.pop('formula')
     for uid,selected in working.items():
         _restore_literal_row_label(units[uid],selected)
         if uid not in known:continue
@@ -509,6 +549,21 @@ def preflight_source_candidate(units,proposal,recognizers):
     if links:
         validate_clause_chunk(units,{'units':canonical})
         witness['verified_nonexecuting_source_links']=links
+    if notations:
+        # `kind` is a descriptive source-review category in this view;
+        # actual executable `formula` is always program-owned. Allow a
+        # reviewer to make the legitimate formula-vs-policy clarification
+        # without restoring the old label or changing the canonical contract.
+        for uid,observed in notations.items():
+            for c in canonical[uid].get('clauses',[]):
+                if c.get('kind')!='policy' or c.get('formula') or not any(normalized(v['expression']) in normalized(c['quote']) for v in observed):continue
+                for orig in working[uid].get('clauses',[]):
+                    if not isinstance(orig,dict) or orig.get('kind')!='formula':continue
+                    quoted=deepcopy(orig)
+                    try:_source_quote(uid,units[uid],quoted)
+                    except ProgramError:continue
+                    if normalized(quoted['quote'])==normalized(c['quote']):c['kind']='formula';break
+        witness['verified_formula_notations']=notations
     proposal['units']=canonical
     if rejected:witness['rejected_model_quotes']=rejected
     if source_echoes:witness['verified_source_echoes']=source_echoes

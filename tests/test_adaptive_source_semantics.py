@@ -203,6 +203,29 @@ def test_verified_read_only_source_echo_in_reviewer_patch_is_not_a_rule_change()
     with pytest.raises(ProgramError):preflight_rule_candidate({'R1':u},bad)
 
 
+@pytest.mark.parametrize('expression',['ROUND(BA-BB, 2)','ROUND(X-Y,3)','MAX(AA, AB)'])
+def test_reference_sheet_formula_notation_can_be_reviewed_without_inventing_binding(expression):
+    """Model review classification is not the executable formula property."""
+    text=f'参考底稿的公式结构：本期合同金额按规则保留到分。该列结构为 {expression}，不包含任何结果值。'
+    units={'U':{'file':'new_policy.md','where':'第8行','text':text}}
+    p={'units':{'U':proposal([text])}};q=deepcopy(p);q['units']['U']['clauses'][0]['kind']='formula'
+    preflight_rule_candidate(units,p);w=preflight_rule_candidate(units,q)
+    assert q['units']['U']['clauses'][0]['kind']=='formula' and 'formula' not in q['units']['U']['clauses'][0]
+    assert w['verified_formula_notations']['U'][0]['expression']==expression
+    # Both review forms have identical actual parsed execution obligations.
+    ca,ra,_=canonicalize_reviewed_rule_proposals(Catalog([]),units,p['units'])
+    cb,rb,_=canonicalize_reviewed_rule_proposals(Catalog([]),units,q['units'])
+    assert ca==cb and ra==rb and all(not r.get('formula') for r in rb.values())
+    assert p['units']['U']['clauses'][0]['kind']=='policy'
+    echo=deepcopy(q);echo['units']['U']['clauses'][0]['formula']=expression
+    preflight_rule_candidate(units,echo)
+    assert echo==q
+    # Do not downgrade a real arithmetic definition to a sketch.
+    actual='合同奖金=净收入×实际费率';other={'V':{'file':'rules.md','where':'2','text':actual}}
+    real={'units':{'V':proposal([actual])}};proof=preflight_rule_candidate(other,real)
+    assert 'verified_formula_notations' not in proof and real['units']['V']['clauses'][0]['kind']=='formula'
+
+
 def test_full_actual_team_directory_is_recipient_structure_not_primary_population():
     lines=['服务团队结构','项目负责人（项目沟通与协调）','履约执行人（安排服务与跟进）','质量主管（检查服务质量）']
     raw='\n'.join(lines);units={'U':{'file':'policy.pptx','where':'第1页','text':raw}}

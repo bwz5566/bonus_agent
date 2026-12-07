@@ -58,8 +58,9 @@ def _completion_with_deadline(client,kwargs,seconds):
     Some gateways keep a connection alive or eventually return an empty
     response. HTTP read timeouts alone do not cap total elapsed time. On a
     deadline the caller closes the client, records the dispatch as unknown,
-    retains the budget reservation and stops; no late response is accepted
-    and no retransmission is made. A daemon worker cannot hold CLI shutdown.
+    retains the budget reservation and stops the request; no late response is
+    accepted. Only the separate finite-budget opt-in recovery policy may make
+    a new separately reserved request. A daemon worker cannot hold CLI shutdown.
     """
     done=Event();result=[]
     def receive():
@@ -781,7 +782,8 @@ class LLM:
 
     def _client(self, think: bool = False):
         timeout = self.think_timeout if think else self.timeout
-        if limits:=NODE_REQUEST_LIMITS.get():timeout=min(timeout,limits[0])
+        if limits:=NODE_REQUEST_LIMITS.get():
+            timeout=limits[0] if len(limits)>2 and limits[2]=='authorized_timeout_recovery' else min(timeout,limits[0])
         if self.run_budget is not None:
             timeout = self.run_budget.request_timeout(timeout)
         client = openai_client(self.base_url, self.api_key, timeout)
@@ -815,20 +817,28 @@ class LLM:
     def _send_current(self, kwargs, think, attempts):
         if attempts is None:
             return self._send_once(kwargs, think)
-        for attempt in range(3):  # initial request plus at most two proven pre-send retries
-            for field in ('error_type', 'error_message', 'request_error'):
-                self.last_call.pop(field, None)
-            try:
-                return self._send_once(kwargs, think, probe=_PresendProbe(), attempts=attempts)
-            except LLMError as exc:
-                if not getattr(exc, '_presend_retry_safe', False) or attempt == 2:
-                    raise
-                self.last_call['presend_retries'] = attempt + 1
+        def dispatch():
+            for attempt in range(3):  # initial request plus at most two proven pre-send retries
+                for field in ('error_type', 'error_message', 'request_error'):
+                    self.last_call.pop(field, None)
                 try:
-                    time.sleep(self.run_budget.request_timeout((0.2, 0.5)[attempt]))
-                except RunBudgetError:
-                    self.last_call.update(status='budget_blocked', budget=self.run_budget.snapshot())
-                    raise
+                    return self._send_once(kwargs, think, probe=_PresendProbe(), attempts=attempts)
+                except LLMError as exc:
+                    if not getattr(exc, '_presend_retry_safe', False) or attempt == 2:raise
+                    self.last_call['presend_retries'] = attempt + 1
+                    try:time.sleep(self.run_budget.request_timeout((0.2, 0.5)[attempt]))
+                    except RunBudgetError:
+                        self.last_call.update(status='budget_blocked', budget=self.run_budget.snapshot())
+                        raise
+        try:return dispatch()
+        except LLMError:
+            limits=NODE_REQUEST_LIMITS.get()
+            recovery=self.run_budget.recover_scoped_timeout(self.last_call.get('request_error'),model=self.model,packet=kwargs,deadline=limits[0]) if limits else None
+            if not recovery:raise
+            self.last_call['timeout_recovery']=recovery
+            token=NODE_REQUEST_LIMITS.set((recovery['new_deadline_seconds'],limits[1],'authorized_timeout_recovery'))
+            try:return dispatch()
+            finally:NODE_REQUEST_LIMITS.reset(token)
 
     def _send_once(self, kwargs, think, *, probe=None, attempts=None):
         budget, reservation = self.run_budget, None
