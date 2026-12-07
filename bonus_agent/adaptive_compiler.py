@@ -4702,9 +4702,9 @@ def replay_basis(catalog,saved,period):
         raise ProgramError('已保存结构化来源检查与当前真实取数证明不一致，必须重新绑定及独立核验',owner='reference_mapping',kind='coverage',details={'failure_code':'structured_source_proof_changed','actual_rules':sorted(actual_typed)})
     validate_reference_lookup_usage(p,obligations,fragment['formula_bindings'],assertion_receipts)
     verify_policy_index_usage(assertion_receipts,p.metrics,fragment['schedules'],financial_ids,fragment['parameters'])
-    from bonus_agent.adaptive_paired_category import actual_paired_category_contracts
-    paired_sources=actual_paired_category_contracts(catalog,scope,fragment['metrics'],
-        {rid:r['paired_formula'] for rid,r in obligations.items() if r.get('paired_formula')},scope_probe)
+    from bonus_agent.adaptive_paired_category import actual_paired_source_contracts
+    paired_sources=actual_paired_source_contracts(catalog,scope,datasets,fragment['metrics'],
+        {rid:r['paired_formula'] for rid,r in obligations.items() if r.get('paired_formula')},obligations,p)
     proof=coverage(obligations,{ph:parts[ph] for ph in BASIS_PHASES},phases=BASIS_PHASES,
                    formula_bindings=fragment['formula_bindings'],metrics=fragment['metrics'],parameters=inputs.parameters,
                    keys=p.keys,financial_metrics=_financial_metrics(p),program_evidence=assertion_receipts,paired_category_evidence=paired_sources)
@@ -5828,11 +5828,24 @@ class AdaptiveCompiler:
         provenance_requirements={rid:r for rid,r in phase_rules.items() if r.get('parameter_provenance')}
         phase_rules={rid:r for rid,r in phase_rules.items() if rid not in provenance_requirements}
         phase_pairs={rid:r['paired_formula'] for rid,r in phase_rules.items() if r.get('paired_formula')}
+        from bonus_agent.adaptive_paired_category import actual_paired_source_contracts,PAIRED_SOURCE_GUIDANCE
         paired_sources={}
         if phase_pairs:
-            from bonus_agent.adaptive_paired_category import actual_paired_category_contracts
-            pair_probe=_compile_prefix(self.catalog,scope['datasets'],scope['population'],_empty_fragment(),self.period,calculate=False,allow_unbound=True)
-            paired_sources=actual_paired_category_contracts(self.catalog,scope,previous['metrics'],phase_pairs,pair_probe)
+            pair_probe=_compile_prefix(self.catalog,datasets,scope['population'],_empty_fragment(),self.period,calculate=False,allow_unbound=True)
+            paired_sources=actual_paired_source_contracts(self.catalog,scope,datasets,previous['metrics'],phase_pairs,all_rules,pair_probe)
+        def enrich_paired_context(data,group,available):
+            paired={rid:phase_pairs[rid] for rid in group['rules'] if rid in phase_pairs}
+            if not paired:return False
+            data['actual_paired_formula_contracts']=paired
+            data['actual_boolean_condition_producers']={mid:{'label':m['label'],'expr':m['expr'],'source_rules':{r:all_rules[r]['quote'] for r in m.get('rules',[]) if r in all_rules}}
+                for mid,m in available['metrics'].items() if m.get('type')=='bool'}
+            data['actual_paired_source_contracts']={rid:paired_sources[rid] for rid in paired if rid in paired_sources}
+            branch_ids={normalized(x) for pair in paired.values() for x in pair['expressions']}
+            data['actual_existing_formula_dependencies']={rid:{'target':b['target'],'source_quote':all_rules[rid]['quote'],
+                'actual_expr':available['metrics'][b['target']]['expr'],'actual_symbols':b['symbols']}
+                for rid,b in available['formula_bindings'].items() if rid in all_rules and b.get('target') in available['metrics'] and
+                (all_rules[rid]['phase']==phase or normalized(all_rules[rid].get('formula') or '') in branch_ids)}
+            return True
         prepared,table_covered=self._compile_native_schedules(phase,phase_rules,units)
         if phase=='hold_policy' and self.state.get('adaptive_primary_grain') and not self.state['adaptive_primary_grain'].get('contract_version') and (source:=native_eligible_final_source(phase_rules)):
             available=deepcopy(previous);_merge_fragment(available,prepared,phase);compiled={}
@@ -6180,9 +6193,10 @@ class AdaptiveCompiler:
                   'available_metrics':_metric_summary(available['metrics']),'available_parameters':list(available['parameters']),'available_schedules':list(available['schedules']),
                   'actual_archived_draft':proof,'dependency_digest':fingerprint({'scope':scope,'available':available}),
                   **_source_context(self.catalog,units,{rid:phase_rules[rid] for rid in group['rules']})}
+            paired_review=enrich_paired_context(data,group,available)
             def validate_recovered(v):validate_group(v,available,group,all_group_rules=True,open_metrics=open_outputs)
             reply=self.ask(task,phase,data,'本组是真实同案卷模型草稿，经当前程序完整执行与原文覆盖校验后重新提交独立审核。只核对当前实际表达式和来源，不沿用旧拒绝或金额。'
-                '如需修订仍只修改本组，保留实际来源参数、完整记录成员筛选、行内公式、完整精度及原文条件。输出与候选同一metrics/parameters/schedules/checks/formula_bindings合同。'+EXPRESSION_HELP,
+                '如需修订仍只修改本组，保留实际来源参数、完整记录成员筛选、行内公式、完整精度及原文条件。输出与候选同一metrics/parameters/schedules/checks/formula_bindings合同。'+(PAIRED_SOURCE_GUIDANCE if paired_review else '')+EXPRESSION_HELP,
                 validate_recovered,case_archive_draft=proof)
             _merge_fragment(merged,reply,phase);covered.update(group['rules']);reused_tasks.add(task)
             phase_rules={rid:r for rid,r in phase_rules.items() if rid not in set(group['rules'])}
@@ -6301,19 +6315,7 @@ class AdaptiveCompiler:
                   'dependency_digest':fingerprint({'datasets':datasets,'scope':scope,'available':available}),
                   **context}
             if typed_symbols:data['actual_symbol_scope']=typed_symbols
-            paired={rid:all_rules[rid]['paired_formula'] for rid in group['rules'] if all_rules[rid].get('paired_formula')}
-            if paired:
-                data['actual_paired_formula_contracts']=paired
-                data['actual_boolean_condition_producers']={mid:{'label':m['label'],'expr':m['expr'],'source_rules':{r:all_rules[r]['quote'] for r in m.get('rules',[]) if r in all_rules}}
-                    for mid,m in available['metrics'].items() if m.get('type')=='bool'}
-                data['actual_paired_category_sources']={rid:paired_sources[rid] for rid in paired if rid in paired_sources}
-                # The reviewer must see the actual arithmetic of existing
-                # branch-output dependencies, not only their descriptive IDs.
-                branch_ids={normalized(x) for pair in paired.values() for x in pair['expressions']}
-                data['actual_existing_formula_dependencies']={rid:{'target':b['target'],'source_quote':all_rules[rid]['quote'],
-                    'actual_expr':available['metrics'][b['target']]['expr'],'actual_symbols':b['symbols']}
-                    for rid,b in available['formula_bindings'].items() if rid in all_rules and b.get('target') in available['metrics'] and
-                    (all_rules[rid]['phase']==phase or normalized(all_rules[rid].get('formula') or '') in branch_ids)}
+            paired_review=enrich_paired_context(data,group,available)
             reserved=[{'subject':f['subject'],'rules':f['rules']} for f in reserved_families if not set(f['rules'])<=set(group['rules'])]
             if reserved:data['reserved_native_bindings']=reserved
             literal_rid=single_literal_definition(group,all_rules)
@@ -6386,7 +6388,7 @@ class AdaptiveCompiler:
                 ('本组现无新增原文金额公式，所有实际最终金额及其依赖已经编译：仅核对现有完整公式和真实来源、补充实际要求的验证；禁止再次生成一个最终金额、逐人全批总额、或来源不明参数。' if phase=='hold_policy' and not any(all_rules[r].get('formula') for r in group['rules']) else '')+
                 '先定义一次实际来源参数/阶梯，再以具名指标引用。'+EXPRESSION_HELP+
                 '实际符号范围以actual_symbol_scope为准：key仅主对象真实键，ref为已验证指标。$project仅当前对象的有效原始行，$population才是全部有效原始行；跨表关联必须使用实际目标字段和正确的外层匹配表达式。不能把原始列直接声明为新主键或挑选一行冒充标量。'+
-                '\nactual_paired_formula_contracts是原件同一输出的完整互补条件及两条算式，必须用完整IF绑定全部原文算式因子，不能拆为互相覆盖的输出。symbols只需列两条算式的实际因子；条件在IF谓词验证，无须把条件文字重复作为因子。若实际明确列原文两个条件符号，也必须各自指向IF真实同向布尔指标或其明确反向指标。条件可引用有真实原文依据的actual_boolean_condition_producers；若actual_paired_category_sources给出原件唯一实际状态列、两类精确字面值和全体对象穷尽证明(exhaustive=true)，优先直接eq/ne比较该真实源指标及其原文字面值，或使用同源第二类别保护、未知分支null的嵌套IF。程序逐对象验证没有其他状态，材料未知值不可自动视作另一类。有真实未覆盖状态须说明实际对象，不因字段类型nullable就假定本期必有空值。actual_existing_formula_dependencies展示既有金额指标的实际表达式与原文，可直接引用结构完全等价的已编译分支，不必重复展开。paired_condition为程序验证生成的实际证据，不是额外应付公式；如修订条件本身，程序必须按新的真实来源重验。'
+                ('\n'+PAIRED_SOURCE_GUIDANCE if paired_review else '')+
                 '\n输出{"metrics":{"规划指标ID":{"label":"实际含义","expr":表达式,"type":"number/text/bool/date/month","rules":[对应条款ID]}},"parameters":{...},"schedules":{...},"checks":[{"id":"具名检查","expr":布尔表达式,"message":"不通过说明","rules":[条款ID]}],"formula_bindings":{"明示公式条款ID":{"target":"该公式真实指标ID","symbols":{"原文完整符号":{"ref":"指标ID"}或{"param":"参数ID"}或{"key":"项目键"}},"path":[]（可省，确为if分支时写实际args路径；完整互补条件公式必须整个IF）}}}。'
                 '每个原文非数字符号都必须绑定，不能只引用算式而漏新因子。若原文明确是逐条明细算式而本指标为该算式的聚合，公式bindings的path可指向target实际query.value的原文算式子树（例如["query","value"]），各行内因子symbols可用{"path":["args",0]}、{"path":["args",1]}指向该算式的真实非空相对路径，由程序逐项核对，不能引用整条公式、假造字段或另一个人的行。主对象普通公式仍只绑定真实ref/param/key。直接复用available_metrics中已经由真实唯一源行产生的底层属性；数值字面量不用登记符号。'
                 '若rules中的named_intermediate表明原文明确把该量定义为后续公式的独立符号，必须输出原文完整中间公式，不能在它外面增加封顶、归零、舍入或最终资格分支；原文明示该中间量自身条件时除外。重复的同一原文公式绑定同一目标。defined_formula_symbols必须指向verified_formula_outputs的真实既有定义目标。原文明确有资格者按公式、无资格者为0时，该实际金额必须有独立真实资格if及零分支，不能依赖上游偶然为0。'

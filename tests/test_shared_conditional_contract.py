@@ -94,3 +94,41 @@ def test_actual_complete_category_source_accepts_guarded_two_branch_and_rejects_
     with pytest.raises(ProgramError):verify_paired_literal(d,deepcopy(b),swapped,m,o,{},rule_id='U:1',physical_condition=proof)
     damaged=deepcopy(m);damaged[mid]['expr']['query']['match']={'status':'已验收'}
     with pytest.raises(ProgramError):verify_paired_literal(d,deepcopy(b),simple,damaged,o,{},rule_id='U:1',physical_condition=proof)
+
+
+def test_authorized_membership_uses_complete_key_and_detects_equal_count_different_objects():
+    from bonus_agent.adaptive_paired_category import actual_paired_source_contracts
+    from types import SimpleNamespace
+    _,d,o,m,b,_=fixture()
+    main={'fields':{'id':{'kind':'id'},'status':{'kind':'text','nullable':True}},'sources':[{'sheet':'S1','header_row':1,'columns':{'id':'A','status':'B'}}]}
+    member={'fields':{'list_id':{'kind':'id','rules':['AUTH']}},'sources':[{'sheet':'S2','header_row':1,'columns':{'list_id':'A'}}],
+        'grain':{'kind':'unique','keys':['list_id'],'rules':['AUTH']},'rules':['AUTH']}
+    scope={'population':{'dataset':'details','keys':['id']},'datasets':{'details':main}}
+    datasets={'details':main,'authorized_list':member}
+    def sheet(src):
+        if src['sheet']=='S1':return SimpleNamespace(file='main.xlsx',name='records',header_values=lambda s:['事项编号','验收状态'])
+        return SimpleNamespace(file='list.xlsx',name='register',header_values=lambda s:['事项编号'])
+    cat=SimpleNamespace(sheet=sheet)
+    o['AUTH']={'quote':'按实际验收清单标记冻结。','source':{'file':'confirmed.md','where':'第1行'}}
+    o['LIST']={'quote':'改善事项存在未验收，整个事项冻结奖金发放','source':{'file':'list.xlsx','where':'register!C1'}}
+    mid='source:details:status';m[mid]={'type':'text','owner':'scope_mapping','rules':[],
+        'expr':{'query':{'dataset':'$project','aggregate':'unique','match':{},'value':{'field':'status'},'empty':'null','nulls':'ignore','duplicates':'identical'}}}
+    m['not_accepted']['expr']={'op':'gt','args':[{'query':{'dataset':'authorized_list','aggregate':'count','match':{'list_id':{'key':'id'}},'empty':'zero','nulls':'error'}},0]}
+    groups={(str(i),):[SimpleNamespace(values={'id':str(i),'status':v},source=f'row{i}')] for i,v in enumerate(['未验收','已验收','未验收','已验收'])}
+    def proof(ids):
+        program=SimpleNamespace(prepare_population=lambda:(groups,{}),inputs=SimpleNamespace(datasets={'authorized_list':SimpleNamespace(rows=[SimpleNamespace(values={'list_id':v}) for v in ids])}))
+        return actual_paired_source_contracts(cat,scope,datasets,m,{'U:1':d},o,program)['U:1']
+    p=proof(['0','2','99']);assert p['membership']['authority_proved'] and p['membership']['source_status_objectwise_agrees']
+    assert p['membership']['actual_objects']==4 and p['membership']['matched_objects']==2 and p['membership']['unmatched_list_objects']==1
+    cond={'op':'eq','args':[{'ref':'not_accepted'},True]};other={'op':'eq','args':[{'ref':'not_accepted'},False]}
+    guarded={'op':'if','args':[cond,{'ref':'gross'},{'op':'if','args':[other,{'ref':'partial'},None]}]}
+    binding=deepcopy(b);assert verify_paired_literal(d,binding,guarded,m,o,{},rule_id='U:1',physical_condition=p)==guarded
+    assert binding['paired_condition']['mode']=='authoritative_complete_key_membership'
+    assert set(binding['paired_condition']['source_rules'])=={'AUTH','LIST'}
+    conflict=proof(['1','3','99']);assert not conflict['membership']['authority_proved'] and conflict['membership']['matched_objects']==2
+    with pytest.raises(ProgramError,match='清单与原始状态'):verify_paired_literal(d,deepcopy(b),guarded,m,o,{},rule_id='U:1',physical_condition=conflict)
+    o['AUTH']['quote']='按实际验收清单冻结；清单内冻结，未列不冻结。'
+    closed=proof(['1','3']);assert closed['membership']['authority_proved'] and not closed['membership']['source_status_objectwise_agrees']
+    assert verify_paired_literal(d,deepcopy(b),guarded,m,o,{},rule_id='U:1',physical_condition=closed)==guarded
+    raw={'op':'if','args':[{'op':'eq','args':[{'ref':mid},'未验收']},{'ref':'gross'},{'ref':'partial'}]}
+    with pytest.raises(ProgramError,match='实际清单'):verify_paired_literal(d,deepcopy(b),raw,m,o,{},rule_id='U:1',physical_condition=closed)

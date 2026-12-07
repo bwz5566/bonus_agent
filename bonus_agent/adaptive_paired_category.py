@@ -7,6 +7,7 @@ classes. Unknown/new states are never treated as a paid/eligible default.
 """
 from collections import Counter
 from copy import deepcopy
+import re
 from openpyxl.utils.cell import column_index_from_string
 from bonus_core.engine.adaptive import ProgramError
 
@@ -94,3 +95,109 @@ def category_pair_branches(definition,actual,metrics,proof):
         'false_source_condition':definition['conditions'][1-i],'source_rules':[proof['rule_id']],'actual_category_evidence':deepcopy(proof)}
     if second is not None:condition['second_category_guard']=second
     return i,yes,no,condition
+
+
+def actual_paired_membership_contracts(catalog,scope,datasets,metrics,pairs,obligations,program,categories):
+    """Prove a current, explicitly authorized status-list membership source.
+
+    The rule must name list-based withholding, the actual reference worksheet
+    must itself state the incomplete condition, and the executable Boolean
+    must query the complete, physically identified object key. For a list
+    without literal closed-world authority, the full observed status domain
+    must independently agree object for object, not merely have equal counts.
+    """
+    from bonus_agent.adaptive_rules import normalized,explicit_closed_debt_membership
+    from bonus_agent.adaptive_compiler import _complete_object_match
+    if not pairs:return {}
+    groups=program.prepare_population()[0];pop=scope['population'];keys=pop['keys'];result={}
+    def member_query(expr,name,match):
+        if not isinstance(expr,dict):return False
+        q=expr.get('query') if set(expr)=={'query'} else None
+        args=expr.get('args',[])
+        if q is None and expr.get('op') in ('gt','ne') and len(args)==2 and args[1] in (0,{'num':'0'}):
+            q=args[0].get('query') if isinstance(args[0],dict) and set(args[0])=={'query'} else None
+            if not isinstance(q,dict) or q.get('aggregate')!='count' or q.get('empty')!='zero':return False
+        elif not isinstance(q,dict) or q.get('aggregate')!='exists':return False
+        return q.get('dataset')==name and q.get('match')==match and not set(q)-{'dataset','aggregate','match','empty','nulls'}
+    for rid,pair in pairs.items():
+        names=_labels(pair)
+        if not names:continue
+        token=normalized(pair['condition_token']);incomplete=next((i for i,c in enumerate(pair['conditions']) if '存在未'+token in normalized(c) or '不符合'+token in normalized(c)),None)
+        if incomplete is None:continue
+        choices=[]
+        for name,data in datasets.items():
+            if name==pop['dataset'] or not (match:=_complete_object_match(catalog,scope,data)):continue
+            physical=[catalog.sheet(src) for src in data['sources']]
+            printed={k:r['quote'] for k,r in obligations.items() if '存在未'+token in normalized(r['quote']) and re.search('冻结|不发',r['quote']) and
+                any(r.get('source',{}).get('file')==s.file and str(r.get('source',{}).get('where','')).startswith(s.name+'!') for s in physical)}
+            if not printed:continue
+            linked=set(data.get('rules',[]))|set(data.get('grain',{}).get('rules',[]))|{k for f in data['fields'].values() for k in f.get('rules',[])}
+            authority={k:obligations[k]['quote'] for k in linked if k in obligations and (explicit_closed_debt_membership(obligations[k]['quote']) or
+                re.search(r'(?:按|以|根据|依据).{0,25}(?:清单|名单).{0,25}(?:冻结|标记不发|不发放)',normalized(obligations[k]['quote']))) and
+                not re.search(r'豁免|例外|除外',obligations[k]['quote'])}
+            if not authority:continue
+            candidates={mid:{'expr':deepcopy(m['expr']),'rules':list(m.get('rules',[]))} for mid,m in metrics.items() if m.get('type')=='bool' and member_query(m.get('expr'),name,match)}
+            if not candidates:continue
+            ds=program.inputs.datasets.get(name)
+            if ds is None:continue
+            inverse={v['key']:k for k,v in match.items()};members={tuple(r.values[inverse[k]] for k in keys) for r in ds.rows}
+            selected=set(groups)&members;cat=categories.get(rid);same=None;different=[]
+            if cat and cat.get('exhaustive'):
+                status={key for key,rows in groups.items() if rows and rows[0].values[cat['field']]==names[incomplete]}
+                diff=status^selected;same=not diff
+                different=[{'key':list(k),'in_authorized_list':k in selected,'incomplete_source_status':k in status} for k in sorted(diff,key=str)[:4]]
+            closed=any(explicit_closed_debt_membership(q) or re.search(r'(?:清单|名单)内.{0,16}冻结.{0,16}未列.{0,12}不冻结',normalized(q)) for q in authority.values())
+            choices.append({'dataset':name,'complete_physical_match':match,'metric_candidates':candidates,'authority_rules':dict(sorted(authority.items())),
+                'worksheet_rules':printed,'physical_sources':[{'file':s.file,'sheet':s.name} for s in physical],
+                'incomplete_condition_index':incomplete,'closed_list_explicit':closed,'source_status_objectwise_agrees':same,
+                'actual_objects':len(groups),'matched_objects':len(selected),'unmatched_list_objects':len(members-set(groups)),
+                'different_examples':different,'authority_proved':bool(groups) and (closed or same is True),
+                'rule_id':rid,'source_conditions':pair['conditions'],'meaning':'原件明确由清单冻结，完整主键成员查询才是金额条件；销售明细状态如存在仅作为逐对象交叉核对。清单外本期项目不因参考表额外行被加入。'})
+        if len(choices)==1:result[rid]=choices[0]
+    return result
+
+
+def membership_pair_branches(definition,actual,metrics,proof):
+    if not proof:return None
+    candidates=proof['metric_candidates']
+    def index(pred):
+        positive=True
+        if isinstance(pred,dict) and pred.get('op')=='not' and len(pred.get('args',[]))==1:pred=pred['args'][0];positive=False
+        if isinstance(pred,dict) and pred.get('op') in ('eq','ne') and len(pred.get('args',[]))==2:
+            a,b=pred['args'];flag=b if type(b) is bool else a if type(a) is bool else None
+            if flag is None:return None
+            op=pred['op'];pred=a if type(b) is bool else b;positive=positive==(flag if op=='eq' else not flag)
+        mid=pred.get('ref') if isinstance(pred,dict) and set(pred)=={'ref'} else None
+        if mid not in candidates or metrics.get(mid,{}).get('expr')!=candidates[mid]['expr']:return None
+        i=proof['incomplete_condition_index'];return (i if positive else 1-i),mid
+    predicate,yes,no=actual['args'];found=index(predicate)
+    if not proof['authority_proved']:
+        raise ProgramError('当前实际清单与原始状态存在未解决的覆盖或口径差异，不能直接采用其中一方的未列项目金额',kind='material',
+            details={'failure_code':'paired_membership_conflict','actual_membership_evidence':proof})
+    if found is None:
+        if proof['source_status_objectwise_agrees'] is True:return None  # exact current physical-state equivalent may be proved separately
+        raise ProgramError('原件已明确按实际清单冻结，当前完整项目键名单成员判断是金额条件；请使用已核验名单布尔指标，原始状态仅作交叉核对',kind='coverage',
+            details={'failure_code':'paired_membership_authority','actual_membership_evidence':proof,'actual_predicate':predicate})
+    i,mid=found;second=None
+    if isinstance(no,dict) and no.get('op')=='if':
+        args=no.get('args',[])
+        if len(args)!=3 or args[2] is not None or index(args[0])!=(1-i,mid):
+            raise ProgramError('名单真/假两个金额分支必须是同一实际成员判断的互补条件，不能另用状态或其他金额',kind='coverage')
+        second=args[0];no=args[1]
+    condition={'mode':'authoritative_complete_key_membership','metric':mid,'predicate':predicate,'true_source_condition':definition['conditions'][i],
+        'false_source_condition':definition['conditions'][1-i],'source_rules':list(dict.fromkeys([*proof['authority_rules'],*proof['worksheet_rules']])),
+        'actual_membership_evidence':deepcopy(proof)}
+    if second is not None:condition['second_category_guard']=second
+    return i,yes,no,condition
+
+
+def actual_paired_source_contracts(catalog,scope,datasets,metrics,pairs,obligations,program):
+    categories=actual_paired_category_contracts(catalog,scope,metrics,pairs,program)
+    memberships=actual_paired_membership_contracts(catalog,scope,datasets,metrics,pairs,obligations,program,categories)
+    return {rid:{**({'category':categories[rid]} if rid in categories else {}),**({'membership':memberships[rid]} if rid in memberships else {})}
+            for rid in sorted(set(categories)|set(memberships))}
+
+
+PAIRED_SOURCE_GUIDANCE=('原文互补双分支条件必须绑定完整IF及两个金额算式；actual_paired_source_contracts包含当前逐对象实际来源证明。membership.authority_proved=true表示原文已授权完整键名单成员判断，优先直接使用metric_candidates中的真实布尔指标（成员=true、非成员=false；也允许同一布尔指标明确true/false的两分支保护）。'
+    'source_status_objectwise_agrees=true证明本批明细状态与授权名单逐对象完全相同，不要凭假设另一批可能冲突就要求改变当前金额；两种实际条件确实等价才可按当前原件复核。原文优先名单；实际有冲突且未明确哪份优先须提问。'
+    'category.exhaustive=true且不存在冲突的名单授权时，可直接按物理状态与两类原文字面值比较，或同源第二类保护、未知分支null。nullable不代表本批实际有空白。actual_existing_formula_dependencies给出已编译金额的真实算式；结构完全相同的分支可以直接引用，不需重复展开。symbols只需绑定两条金额算式的实际因子，条件由IF独立验证；若明确绑定原文两个条件符号，只允许与实际谓词及其真实互补布尔指标一致。')

@@ -2126,16 +2126,29 @@ def verify_paired_literal(definition,binding,actual,metrics,obligations,paramete
             mid=tree.get('ref') if isinstance(tree,dict) and set(tree)=={'ref'} else None
             if mid is None or mid in seen or mid not in metrics:return False
             seen.add(mid);tree=metrics[mid]['expr']
-    from bonus_agent.adaptive_paired_category import category_pair_branches
-    if category:=category_pair_branches(definition,actual,metrics,physical_condition):
+    from bonus_agent.adaptive_paired_category import category_pair_branches,membership_pair_branches
+    membership=(physical_condition or {}).get('membership')
+    category_source=(physical_condition or {}).get('category') if physical_condition and ('category' in physical_condition or 'membership' in physical_condition) else physical_condition
+    category=membership_pair_branches(definition,actual,metrics,membership) or category_pair_branches(definition,actual,metrics,category_source)
+    if category:
         i,yes,no,condition=category
         if not equal_branch(yes,branches[i]) or not equal_branch(no,branches[1-i]):
             raise ProgramError('实际状态的两个金额分支与对应原文算式不一致，不能互换或以同额代替',kind='coverage')
         if unused:condition['explicit_condition_symbols']=condition_symbols(condition['true_source_condition'])
-        if 'paired_condition' in binding and binding['paired_condition']!=condition:
-            raise ProgramError('同一原文条件的已登记实际来源与当前完整状态覆盖不一致')
-        binding['paired_condition']=condition;binding['path']=[]
+        existing=binding.get('paired_condition')
+        if existing is not None and existing!=condition:
+            # Frozen legacy contracts used the same demonstrable Boolean
+            # predicate before the independent physical membership evidence
+            # existed. Preserve their original approval identity only when
+            # the actual predicate and both branch meanings are unchanged.
+            legacy=condition['mode']=='authoritative_complete_key_membership' and existing.get('mode') is None and all(existing.get(k)==condition.get(k) for k in ('metric','predicate','true_source_condition','false_source_condition','explicit_condition_symbols'))
+            if not legacy:raise ProgramError('同一原文条件的已登记实际来源与当前完整状态覆盖不一致')
+        else:binding['paired_condition']=condition
+        binding['path']=[]
         return actual
+    if membership:
+        raise ProgramError('原件明确按实际清单冻结；当前条件既非已核验完整项目键清单成员判断，也非逐对象证明等价的实际原始状态',kind='coverage',
+            details={'failure_code':'paired_membership_authority','actual_membership_evidence':membership,'actual_predicate':predicate})
     orders=[]
     if equal_branch(yes,branches[0]) and equal_branch(no,branches[1]):orders.append(0)
     if equal_branch(yes,branches[1]) and equal_branch(no,branches[0]):orders.append(1)
@@ -2148,7 +2161,7 @@ def verify_paired_literal(definition,binding,actual,metrics,obligations,paramete
     metric=metrics.get(mid,{})
     token=definition['condition_token'];sources=[obligations[r]['quote'] for r in metric.get('rules',[]) if r in obligations]
     if metric.get('type')!='bool' or not sources or not any(normalized(token) in normalized(q) for q in sources):
-        raise ProgramError('完整双分支公式须使用有当前实际原文依据的布尔判断；不能凭指标名称、未绑定原始字段或金额相似认定条件'+('。本期实际唯一物理状态及全部对象类别已提供，可直接比较该真实源字段及原文字面值' if physical_condition and physical_condition.get('exhaustive') else ''),
+        raise ProgramError('完整双分支公式须使用有当前实际原文依据的布尔判断；不能凭指标名称、未绑定原始字段或金额相似认定条件'+('。本期实际唯一物理状态及全部对象类别已提供，可直接比较该真实源字段及原文字面值' if category_source and category_source.get('exhaustive') else ''),
             kind='coverage',details={'failure_code':'paired_condition_source','actual_condition':predicate,'actual_physical_condition':physical_condition} if physical_condition else {})
     # When the original positively authorizes membership of an incomplete
     # class, an actual exists-query's truth direction can also be proved
@@ -2449,7 +2462,7 @@ def coverage(obligations,components,*,phases,formula_bindings=None,metrics=None,
                     actual=full_actual;b['path']=[]
                 if not _same_literal_tree(actual,expected,parameters):raise ProgramError(f'原文完整算式与实际计算树不同：原文 {literal!r} -> {expected!r}，执行 {actual!r}')
             except (ProgramError,KeyError,TypeError,IndexError,ValueError) as exc:
-                if isinstance(exc,ProgramError) and exc.details.get('failure_code') in ('paired_category_uncovered','paired_condition_source'):
+                if isinstance(exc,ProgramError) and exc.details.get('failure_code') in ('paired_category_uncovered','paired_condition_source','paired_membership_conflict','paired_membership_authority'):
                     raise ProgramError(f'{rid} 公式覆盖失败：{exc}',owner=clause['phase'],kind=exc.kind,metric=exc.metric,rules=[rid],details=exc.details) from exc
                 raise ProgramError(f'{rid} 公式覆盖失败：{exc}',owner=clause['phase'],kind='coverage',rules=[rid]) from exc
     return {rid:{'clause':obligations[rid],'components':links[rid],**({'execution_evidence':program_evidence[rid]['execution_evidence']} if rid in program_evidence else {})} for rid in sorted(wanted)}
