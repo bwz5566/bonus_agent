@@ -167,3 +167,63 @@ def test_actual_recipient_consumer_must_use_named_workbook_and_portion_column():
     with pytest.raises(ProgramError,match='指定的名单'):validate_named_recipient_contract(cat,rules,data,roles)
     roles['manager']['recipients']['dataset']='actual_roster';roles['manager']['recipients'].pop('text_share')
     with pytest.raises(ProgramError,match='指定的名单'):validate_named_recipient_contract(cat,rules,data,roles)
+
+
+@settings(max_examples=14,deadline=None)
+@given(st.integers(1,12),st.integers(0,12))
+def test_actual_program_proof_owns_duplicate_not_additional_typed_checks(count,partial):
+    from bonus_agent.adaptive_source_assertions import source_assertion_receipts
+    cat,data,pop,r=sample(count,min(count,partial))
+    generic={k:v for k,v in r.items() if k!='source_effect'}
+    generic.update(id='V:1',quote='按实际第三列身份核查备用键的有效匹配。',phase='reference_mapping',level='source',operation='validation',kind='validation',formula=None)
+    spec={'kind':'key_coverage_comparison','quote':r['quote'],'key_field':'key','alternatives':{'other':{'0':'B'}},
+          'references':[{'dataset':name,'key_map':{'m':'p','key':'k'}} for name in ('recipients','discount')]}
+    checks={'U:1':spec,'V:1':{**spec,'quote':generic['quote']}}
+    inp=compile_inputs(cat,data,{}, {},period='2027-01')
+    def run(checks,duplicates=None,inputs=inp):
+        return source_assertion_receipts(cat,{}, {'U:1':r,'V:1':generic},data,inputs,{}, {},population=pop,period='2027-01',source_checks=checks,redundant_checks=duplicates)
+    expected=run({'V:1':checks['V:1']});duplicates={};actual=run(checks,duplicates)
+    assert actual==expected and set(duplicates)=={'U:1'} and duplicates['U:1']['actual_program_proof']==expected['U:1']
+    assert 'V:1' in actual and actual['V:1']['execution_evidence']['structured_contract']
+    for different in ({**spec,'quote':'不同真实原文'},{**spec,'kind':'policy_table_index'}):
+        with pytest.raises(ProgramError):run({'U:1':different})
+    with pytest.raises(ProgramError):run({'U:1':spec,'not_a_rule':spec})
+    # A model duplicate cannot conceal a real missing current-source key.
+    cat.sheets['S3'].rows.pop()
+    broken=compile_inputs(cat,data,{}, {},period='2027-01');failed={}
+    with pytest.raises(ProgramError) as exc:run(checks,failed,broken)
+    assert exc.value.details['failure_code']=='source_key_comparison' and not failed
+
+
+def test_policy_program_index_does_not_accept_a_different_parameter_usage_contract():
+    from bonus_agent.adaptive_source_assertions import source_assertion_receipts
+    cat=SimpleNamespace(tables={'T4':ParameterTable('T4','本期制度.pptx',7,1,'北区奖励阶梯',[['金额','比例'],['100以下','1%']]),
+        'T9':ParameterTable('T9','本期制度.pptx',2,1,'南区奖励阶梯',[['金额','比例'],['100以下','1%']])})
+    r={'id':'R:1','unit':'R','quote':'阶梯原文的定位见制度PPT：北区第7页、南区第2页。','phase':'reference_mapping','source_effect':'policy_source_index','source':{'file':'rules','where':'1'}}
+    def run(checks=None,duplicates=None):return source_assertion_receipts(cat,{}, {'R:1':r},{},None,{}, {},source_checks=checks,redundant_checks=duplicates)
+    proof=run();dup={}
+    assert run({'R:1':{'kind':'policy_table_index','quote':r['quote'],'usage':'tier'}},dup)==proof
+    assert dup['R:1']['actual_program_proof']==proof['R:1'] and proof['R:1']['execution_evidence']['usage_pending']
+    with pytest.raises(ProgramError):run({'R:1':{'kind':'policy_table_index','quote':r['quote'],'usage':'parameters'}})
+
+
+def test_workflow_overview_receipt_is_not_a_missing_financial_rule_or_new_source_parameter():
+    from bonus_agent.adaptive_source_assertions import processing_overview_rule,source_assertion_receipts
+    cat,data,pop,_=sample(4,1)
+    r={'id':'W:1','unit':'W','quote':'3. 根据实际核算规则，处理原始数据，明确各项计算指标','phase':'reference_mapping','level':'source','operation':'binding','kind':'policy','source':{'file':'rules','where':'3'}}
+    substantive={'id':'F:1','phase':'project_policy','quote':'应发=出货金额*奖金率'}
+    assert processing_overview_rule(r)
+    for q in ('按核算规则处理原始数据，明确奖金指标，费率为3%',
+              r['quote']+'（剔除负数）','按核算规则，处理原始数据，明确毛利率指标','根据规则，处理原始数据，明确计算指标；仅取正数'):
+        assert not processing_overview_rule({**r,'quote':q})
+    inp=compile_inputs(cat,data,{}, {},period='2027-01')
+    rules={'W:1':r,'F:1':substantive}
+    assert not source_assertion_receipts(cat,{},rules,data,inp,{}, {})
+    proof=source_assertion_receipts(cat,{},rules,data,inp,{}, {},workflow_overview=True)
+    e=proof['W:1']['execution_evidence']
+    assert set(e['actual_imported_sources'])==set(data) and e['remaining_basis_rule_ids']==['F:1']
+    assert e['requires_complete_basis_rule_coverage_and_independent_review']
+    from bonus_agent.adaptive_rules import coverage
+    with pytest.raises(ProgramError) as exc:coverage(rules,{},phases=['reference_mapping','project_policy'],program_evidence=proof)
+    assert exc.value.details['missing']==['F:1']
+    with pytest.raises(ProgramError):source_assertion_receipts(cat,{},rules,data,None,{}, {},workflow_overview=True)

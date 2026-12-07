@@ -138,7 +138,7 @@ def mapping_review_facets(data,candidate,*,field_chunk=DEFAULT_FIELD_CHUNK,rule_
     if field_chunk<1 or rule_chunk<1:raise ValueError('review packet size must be positive')
     # Preserve original downstream binding obligations too. A rule assigned to
     # later calculation may require a specific physical source/field now.
-    evidence_keys=('rules','source_binding_requirements','global_binding_assertions','required_basis_metrics','actual_population_boundary')
+    evidence_keys=('rules','source_binding_requirements','global_binding_assertions','required_basis_metrics','actual_population_boundary','program_owned_source_assertions','program_verified_reference_source_receipts')
     evidence={k:v for k in evidence_keys if isinstance((v:=data.get(k)),dict)}
     rules=evidence.get('rules',{});all_rule_ids=set().union(*(set(v) for v in evidence.values()))
     profiles=data.get('physical_sheets',[]);profiles=profiles if isinstance(profiles,list) else []
@@ -243,8 +243,8 @@ def validate_facet_review(facet,review,full_candidate,*,owner):
         path=p.get('path') if isinstance(p,dict) else None
         if not isinstance(path,list) or not path or not isinstance(path[0],str) or path[0] not in full_candidate:
             raise ProgramError('分片复核必须引用完整候选中的实际根路径',owner=owner,kind='contract',details={'review_protocol':True,'facet':facet['id'],'path':path})
-        if path[0]=='authority_proofs':
-            raise ProgramError('实际当期权威依据由程序从原件重新验证，模型不能修改或创建该证明；只核对实际取数与规则',owner=owner,kind='contract',details={'review_protocol':True,'facet':facet['id'],'path':path})
+        if path[0] in ('authority_proofs','source_check_proofs','workflow_overview_proofs'):
+            raise ProgramError('实际依据与来源核对回执由程序从当前真实原件重新验证，模型不能修改或创建该证明；发现真实反例时应修改实际取数/规则绑定或提交具体冲突',owner=owner,kind='contract',details={'review_protocol':True,'facet':facet['id'],'path':path})
         if path==['datasets'] or path[0]=='datasets' and len(path)==2 and path[-1] in full_candidate.get('datasets',{}):
             raise ProgramError('分片复核不得整份替换或删除已有数据集；只改实际有问题的原件字段、来源或条件',owner=owner,kind='contract',details={'review_protocol':True,'facet':facet['id'],'path':path})
         if not facet['global_scope'] and not any(_prefix(path,allowed) for allowed in facet['allowed_paths']):

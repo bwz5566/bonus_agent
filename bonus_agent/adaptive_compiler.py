@@ -4662,7 +4662,10 @@ def replay_basis(catalog,saved,period):
     unused_native=[mid for mid in p.metrics if mid.startswith(('source_progressive_amount:','source_project_factor:')) and mid not in financial_ids]
     if unused_native:raise ProgramError('已独立绑定且由程序生成的实际金额/分类系数未进入最终资金图，不能改用重复替代指标',
         owner='hold_policy',kind='coverage',details={'unused_actual_metrics':unused_native})
-    assertion_receipts=source_assertion_receipts(catalog,saved['inventory'],obligations,datasets,inputs,global_layout_receipts,quality_receipts,population=scope['population'],period=period,source_checks=reference.get('source_checks'))
+    assertion_receipts=source_assertion_receipts(catalog,saved['inventory'],obligations,datasets,inputs,global_layout_receipts,quality_receipts,population=scope['population'],period=period,source_checks=reference.get('source_checks'),workflow_overview=bool(reference.get('workflow_overview_proofs')))
+    overview={rid:p for rid,p in assertion_receipts.items() if p['execution_evidence']['kind']=='processing_overview'}
+    if overview!=reference.get('workflow_overview_proofs',{}):
+        raise ProgramError('已保存的流程性来源证明无法按当前实际数据及现行核算义务重新验证',owner='reference_mapping',kind='coverage',rules=sorted(overview))
     actual_typed={rid:assertion_receipts[rid] for rid in reference.get('source_checks',{})}
     if actual_typed!=reference.get('source_check_proofs',{}):
         raise ProgramError('已保存结构化来源检查与当前真实取数证明不一致，必须重新绑定及独立核验',owner='reference_mapping',kind='coverage',details={'failure_code':'structured_source_proof_changed','actual_rules':sorted(actual_typed)})
@@ -4953,7 +4956,7 @@ def validate_scope_contract(cat,inventory,rules,period,v,*,parent_period=None,ev
 def validate_reference_contract(cat,inventory,rules,period,scope,v,*,authority_proofs=None,event=None,parent_period=None):
     """Real reference binding gate, including executable source authority evidence."""
     event=event or (lambda *args,**kwargs:None);datasets=deepcopy(scope['datasets'])
-    contract(v,required=('datasets','checks'),optional=('structural_checks','authority_proofs','history_contract','source_checks','source_check_proofs'),label='参考源绑定',owner='reference_mapping')
+    contract(v,required=('datasets','checks'),optional=('structural_checks','authority_proofs','history_contract','source_checks','source_check_proofs','workflow_overview_proofs'),label='参考源绑定',owner='reference_mapping')
     from bonus_agent.adaptive_reference_evidence import prepare_authoritative_key_views,explicit_recipient_sources
     absent=[a for a in explicit_recipient_sources(cat,rules) if not a['source_present']]
     if absent:
@@ -4961,8 +4964,11 @@ def validate_reference_contract(cat,inventory,rules,period,scope,v,*,authority_p
     if projected:=prepare_authoritative_key_views(cat,scope,v,rules):
         event('reference_mapping/authoritative_key_projection',True,{'proofs':projected,'action':'根据实际人员来源原文修正参考键视图；未编制个人份额或金额，完整当前合同仍需独立复核'})
     from bonus_agent.adaptive_history import prepare_history_contract
-    if history:=prepare_history_contract(cat,inventory,rules,period,scope,v,parent_period=parent_period):
+    history_normalization={}
+    if history:=prepare_history_contract(cat,inventory,rules,period,scope,v,parent_period=parent_period,normalized_projection=history_normalization):
         event('reference_mapping/actual_history_coverage',True,{'proof':history,'action':'独立核对历史原件真实月份、当期分组销售和必要字段；后续按每个实际对象月执行累计与实际活动月份分母'})
+    if history_normalization:event('reference_mapping/generated_history_projection_ownership',True,{'proof':history_normalization,
+        'action':'实际累计历史为仅含月份、分组和金额的专用明细投影；重新从实际原件校验，不强加项目唯一性，不改变真实行或金额；其他规则所需字段另行绑定。'})
     links=apply_actual_source_rule_links(cat,scope,v['datasets'],rules)
     if physical:={x['rule']:x['physical_binding_evidence'] for x in links if x.get('physical_binding_evidence')}:
         event('reference_mapping/physical_binding_evidence',True,{'proofs':physical,'reason':'已核验全部实际来源、物理列、键和原始空值策略；同一绑定可证明多条规则'})
@@ -5009,10 +5015,20 @@ def validate_reference_contract(cat,inventory,rules,period,scope,v,*,authority_p
         probe=_empty_fragment();probe['checks']=v['checks'];compiled=_compile_prefix(cat,data,scope['population'],probe,period,owner='reference_mapping');inputs=compiled.inputs
     else:inputs=compile_inputs(cat,data,{}, {},period=period,owner='reference_mapping')
     v.pop('source_check_proofs',None)  # a proposed receipt is never authority
-    receipts=source_assertion_receipts(cat,inventory,rules,data,inputs,layout_receipts,quality,population=scope['population'],period=period,source_checks=v.get('source_checks'))
+    v.pop('workflow_overview_proofs',None)
+    duplicates={}
+    receipts=source_assertion_receipts(cat,inventory,rules,data,inputs,layout_receipts,quality,population=scope['population'],period=period,source_checks=v.get('source_checks'),redundant_checks=duplicates,workflow_overview=True)
+    if overview:={rid:p for rid,p in receipts.items() if p['execution_evidence']['kind']=='processing_overview'}:
+        v['workflow_overview_proofs']=overview
+    if duplicates:
+        for rid in duplicates:v['source_checks'].pop(rid)
+        if not v['source_checks']:v.pop('source_checks')
+        event('reference_mapping/verified_source_check_ownership',True,{'duplicates':duplicates,
+            'action':'同一完整原文已由程序使用实际原件证明；删除模型的重复证明声明，不删除来源义务、实际字段、数据集或后续资金依赖。独立审核按实际程序回执核对。'})
     if v.get('source_checks'):v['source_check_proofs']={rid:receipts[rid] for rid in v['source_checks']}
     if receipts:event('reference_mapping/source_assertion_receipts',True,{'proofs':receipts,'reason':'使用实际全量数据和当前程序验证回执，既不复制绑定也不造恒真检查'})
     coverage(rules,{'scope_mapping':scope,'reference_mapping':v},phases=['reference_mapping'],program_evidence=receipts)
+    return receipts
 
 
 class AdaptiveCompiler:
@@ -5536,8 +5552,8 @@ class AdaptiveCompiler:
         parts['scope_mapping']=scope;datasets=deepcopy(scope['datasets'])
         ref_rules=_clauses_for(rules,'reference_mapping')
         from bonus_agent.adaptive_authority import source_authority_proofs
-        from bonus_agent.adaptive_source_assertions import EFFECTS as source_assertion_effects
-        owned_assertions={rid:r['quote'] for rid,r in ref_rules.items() if r.get('source_effect') in source_assertion_effects}
+        from bonus_agent.adaptive_source_assertions import EFFECTS as source_assertion_effects,processing_overview_rule
+        owned_assertions={rid:r['quote'] for rid,r in ref_rules.items() if r.get('source_effect') in source_assertion_effects or processing_overview_rule(r)}
         authority_proofs=source_authority_proofs(units,rules,period)
         if authority_proofs:
             self.state['adaptive_source_authority_proofs']=deepcopy(authority_proofs)
@@ -5548,7 +5564,8 @@ class AdaptiveCompiler:
         recipient_authorities=explicit_recipient_sources(cat,rules)
         historical_axes=history_axes(cat,scope,rules)
         def validate_ref(v):
-            return validate_reference_contract(cat,inventory,rules,period,scope,v,authority_proofs=authority_proofs,event=self.event,parent_period=self.state.get('partition_parent_period'))
+            receipts=validate_reference_contract(cat,inventory,rules,period,scope,v,authority_proofs=authority_proofs,event=self.event,parent_period=self.state.get('partition_parent_period'))
+            self.state['adaptive_reference_source_receipts']={'candidate_digest':fingerprint(v),'receipts':deepcopy({rid:receipts[rid] for rid in owned_assertions if rid in receipts})}
         reference=self.ask('reference_mapping','reference_mapping',{'period':period,'physical_sheets':profiles,'rules':ref_rules,
                 'global_binding_assertions':{k:v['binding_assertions'] for k,v in rules.items() if v.get('binding_assertions')},
                 'required_basis_metrics':_compact({k:v for k,v in rules.items() if v['phase'] in METRIC_PHASES and re.search(r'表|明细|清单|资料|数据|匹配|关联|查询|取值',v['quote'])}), 'already_bound':_schema_summary(datasets,physical=True),'population':scope['population'],
@@ -5563,7 +5580,8 @@ class AdaptiveCompiler:
             '逐项核对实际所需字段：每个非键取数都应对应当前真实指标、全局数据质量或明确归属义务，fields.rules写实际依据。不要复制整张原表的金额、备注、历史结果和匹配列。只有键核对需要时先绑定真正名单的键视图，人员姓名、份额在归属节点单独读取，不能把历史底稿金额当作本期计算输入。formula_or_error_columns只是原件结构观察，明确必要的公式才实际求值；无对应实际义务的字段不要绑定。存在多个候选源时按真实原文指定的文件和用途选择，不能从标题或历史金额猜测。'
             +DATASET_HELP+'\n原始材料字段绑定不编辑单元格值；财务已更正的材料以当前物理原件为准。含姓名及比例的复合文字字段仍为text，后续人员节点依据实际规则解析；单一数值比例才为ratio。已有already_bound含实际字段、粒度、物理绑定、规则引用和relationships；程序直接执行这些已登记的关系、字段约束、表头及单位检查。actual_population_boundary中的原文是本版真实授权主集合边界：允许仅存在于参考数据的记录不参与本次核算，不能把反向可选关联改为每个参考源行必须有销售单。program_owned_source_checks已完成的实际文件月份及物理范围不重新构造检查。'
             '\nprogram_verified_authority_requirements中的明确当期授权范围和来源证明由程序独立重验，仅作只读证据；不用将其编成数据字段、公式、恒真检查或authority_proofs修改。实际业务决定仍在其责任计算节点执行。'
-            'program_owned_source_assertions由程序在全量物理输入上校验表清单、数量、布局和真实字段约束；验收重点留给实际独立复核，不为这些说明新增空数据集或恒真检查。'
+            '程序根据实际来源自动生成的history_contract及source_history:数据集仅用于已核验的月份/分组/金额累计明细；无需在其上增加项目键、唯一性、其他字段或重写来源。若独立规则需要额外的真实字段或粒度，另行绑定数据集；若历史原件、范围或勾稽有真实差异，提供具体反例。'
+            'program_owned_source_assertions列出的实际规则ID已分配给程序执行全量来源证明（包括实际参考键比较、实际制度索引、表清单、数量、布局、字段约束及纯流程性指标总说明）。纯流程总说明的具体指标仍按后续各真实原文执行并独立审核，不需制造额外检查。绑定所需真实数据集与字段即可，不为这些ID提交source_checks、恒真检查或伪造回执；独立复核读取program_verified_reference_source_receipts中的同一原文及实际证据。索引定位不代替后续资金公式。'
             '字段kind=ratio不等于0–100%或±100%的业务限值；原文规定保留空值、缺值兜底或按档位取值时，不添加未经授权的minimum/maximum或数值合理范围。唯一性和外键由grain/relationships执行，不需要重复count/distinct_count/unique/all检查。仅当原文存在尚未被上述真实合同实现的独立校验义务时才输出checks，否则明确checks=[]。'
             '\n独立的真实来源核对规则可提交source_checks（可选），不要求原文符合某种固定句式。键比较写 {"实际条款ID":{"kind":"key_coverage_comparison","quote":"该实际条款的完整原文","key_field":"已绑定主对象键字段","alternatives":{"候选名称":{"0":"实际备用列","1":"第二个真实主来源视图的备用列"}},"references":[{"dataset":"实际绑定参考表","key_map":{"主键字段":"参考字段"}}]}}。alternatives必须按实际主数据源顺序从0开始覆盖每个来源视图，key_map必须包含全部真实主键；程序重算每个候选真实匹配，不使用历史数量作目标。制度索引写 {"实际条款ID":{"kind":"policy_table_index","quote":"完整原文","entries":[{"table":"真实表ID","file":"实际文件名","label":"原文类别","page":实际页码,"sheet":实际工作表或null}],"usage":"tier或parameters"}}。页码/工作表必须与actual_policy_table_index一致；最终资金图必须真实使用这些表。仅对真实来源/绑定校验且无金额公式的条款采用这两种合同，不能代替其他规则。source_check_proofs由程序生成，独立复核必须核对该原文是否真的要求所提交的完整操作。'
             '\n输出{"datasets":{...},"checks":[{"id":"检查ID","expr":真实布尔表达式JSON对象,"message":"不符时的具体含义","rules":[条款ID]}],"source_checks":{可选实际来源核对}}。已有关系完整且无新增需求时明确输出{"datasets":{},"checks":[]}。禁止将SQL/集合符号/自然语言/常量true当成可执行表达式；仅本层数据检查，依赖未来指标的检查留后续计算节点。',validate_ref,archive_epoch='physical-binding-evidence-v3')

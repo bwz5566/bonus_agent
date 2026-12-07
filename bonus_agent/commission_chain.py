@@ -745,6 +745,7 @@ def revalidate_archived_binding_draft(events,name,validator,*,epoch,legacy_stabl
     # fix missing from an older raw extraction. It still has no PASS until
     # it receives a new independent review of the fully revalidated bytes.
     ordered=([(e,True) for e in reversed(events)] if include_review_patches else [])+[(e,False) for e in events]
+    candidates=[]
     for ev,patched in ordered:
         if ev.get('node')!=name+('/独立复核' if patched else '/解析') or ev.get('status')!='PASS' or not ev.get('model'):continue
         origin=ev.get('source_binding_epoch')
@@ -761,11 +762,25 @@ def revalidate_archived_binding_draft(events,name,validator,*,epoch,legacy_stabl
         digest=fingerprint(raw)
         if digest in seen:continue
         seen.add(digest);candidate=copy.deepcopy(raw)
+        candidates.append((candidate,{'original_round':ev.get('round'),'original_model':ev['model'],
+                                     'raw_candidate_digest':digest,'source_binding_epoch':epoch,**patch_proof}))
+    if name=='reference_mapping' and include_review_patches:
+        # A late repair sometimes contains only the last failing lookup and
+        # forgets other real bindings. Prefer a broader actual source proposal
+        # for fresh review, while the *complete* current validator and the new
+        # Pro review decide whether it is correct. No old decision or amount
+        # is inherited and no sources are merged from incompatible drafts.
+        def source_breadth(item):
+            datasets=item[0].get('datasets',{})
+            if not isinstance(datasets,dict):return 0
+            return len({src.get('sheet') for ds in datasets.values() if isinstance(ds,dict) and isinstance(ds.get('sources'),list)
+                for src in ds['sources'] if isinstance(src,dict) and isinstance(src.get('sheet'),str)})
+        candidates.sort(key=source_breadth,reverse=True)
+    for candidate,proof in candidates:
         try:validator(candidate)
         except (ChainError,KeyError,TypeError,ValueError,IndexError):continue
         if unresolved_questions(candidate):continue
-        return candidate,{'original_round':ev.get('round'),'original_model':ev['model'],
-                          'raw_candidate_digest':digest,'validated_candidate_digest':fingerprint(candidate),'source_binding_epoch':epoch,**patch_proof}
+        return candidate,{**proof,'validated_candidate_digest':fingerprint(candidate)}
     return None,None
 
 
@@ -1600,6 +1615,14 @@ def run_chain(llm,paths,out,*,scenario,period=None,answers=None,resume=True,max_
               review_base=candidate if adaptive and review and candidate is not None else None)
         return raw
 
+    def reference_review_evidence(data,candidate):
+        # A receipt is evidence only for the exact current validated mapping.
+        # In particular, a facet patch can change the physical sources.
+        data={k:v for k,v in data.items() if k!='program_verified_reference_source_receipts'}
+        if (source:=state.get('adaptive_reference_source_receipts')) and source.get('candidate_digest')==fingerprint(candidate):
+            data['program_verified_reference_source_receipts']=source['receipts']
+        return data
+
     def review_binding_facets(name,data,draft,validator,*,owner):
         """Review the actual complete mapping in bounded, addressable parts.
 
@@ -1627,6 +1650,7 @@ def run_chain(llm,paths,out,*,scenario,period=None,answers=None,resume=True,max_
         save_pending()
         from bonus_agent.adaptive_audit import (request_evidence,review_evidence,review_advice,repair_plan as build_repair_plan,candidate_changes)
         while True:
+            if name=='reference_mapping':data=reference_review_evidence(data,work)
             facets=mapping_review_facets(data,work,field_chunk=chunk_size,rule_chunk=rule_chunk)
             if facets is None:return None
             final_proofs=[];changed=False;resplit=False
@@ -1652,7 +1676,7 @@ def run_chain(llm,paths,out,*,scenario,period=None,answers=None,resume=True,max_
                         'global':'核对当前实际主对象、期间、业务键、参加条件及参考来源关系；按本片段给出的每条真实原文核对其执行绑定和跨表完整性。不虚构未显示的表或规则；全局候选其他字段见实际绑定摘要。'
                     }[facet['kind']]
                     if name=='scope_mapping':criteria+=' source_binding_requirements仅提示需要保留的下游原始字段；本节点不编制参考表、系数、暂扣或人员分配。'
-                    elif name=='reference_mapping':criteria+=' required_basis_metrics仅表示未来计算需要的实际物理来源及字段，不在这里算指标；program_verified_authority_requirements是程序独立核对的实际原文适用范围证明，不能修改或编造恒真检查。'
+                    elif name=='reference_mapping':criteria+=' required_basis_metrics仅表示未来计算需要的实际物理来源及字段，不在这里算指标；program_verified_authority_requirements是程序独立核对的实际原文适用范围证明，不能修改或编造恒真检查。program_verified_reference_source_receipts是当前完整合同实际核验的只读证据；对同一ID核对其原文、实际键匹配/制度位置和涉及的真实源，不再要求重复source_checks；如有真实反例，修改有问题的实际数据源/字段、反馈具体证据。自动生成的history_contract与source_history:专用投影只负责历史月、分组、金额明细，不需要项目唯一键或非累计字段。真实额外规则另行绑定。'
                     elif name=='adaptive/roster/mapping':criteria+=' 只绑定实际人员和份额来源，不重新计算已确认项目金额、不预设人员分配公式。'
                     try:
                         response=ask(checker,task,facet['input'],criteria,
@@ -2389,6 +2413,7 @@ def run_chain(llm,paths,out,*,scenario,period=None,answers=None,resume=True,max_
                 from bonus_agent.adaptive_review_packets import MAPPING_NODES,mapping_review_needed
                 if adaptive and name in MAPPING_NODES and not invalid:
                     if (scope_proof:=state.get('adaptive_scope_normalization_proofs')) and scope_proof.get('candidate_digest')==fingerprint(draft):review_data={**review_data,'program_verified_scope_equivalences':scope_proof['proofs']}
+                    if name=='reference_mapping':review_data=reference_review_evidence(review_data,draft)
                     saved=state.get('adaptive_mapping_pending',{}).get(name,{})
                     if mapping_review_needed(name,draft) or saved.get('inputs')==inputs and saved.get('digest')==fingerprint(draft):
                         segmented=review_binding_facets(name,review_data,draft,validator,owner=owner)

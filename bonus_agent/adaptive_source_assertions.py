@@ -219,7 +219,20 @@ def _count_subject_matches(cat,ds,subject):
     return False
 
 
-def source_assertion_receipts(cat,inventory,rules,datasets,inputs,layout_receipts,quality_receipts,*,population=None,period=None,source_checks=None):
+def processing_overview_rule(rule):
+    # This is a *whole* workflow-navigation sentence, not a formula, source
+    # field, selection condition or a rule naming an indicator. The adjacent
+    # substantive provisions remain independent obligations.
+    if (rule.get('phase')!='reference_mapping' or rule.get('level')!='source' or rule.get('operation')!='binding'
+        or rule.get('formula') or rule.get('source_effect') or rule.get('binding_assertions')):return False
+    q=re.sub(r'^(?:[-*]|\d+[.、)])','',_q(rule['quote']))
+    prefix=r'(?:对应|按照|依据|根据|按)(?:实际|本期|当前)?(?:激励|业务|核算|计奖)?(?:制度|规则)(?:文件)?'
+    source=r'(?:实际|本期|当前)?(?:原始|业务|输入)数据'
+    action=r'(?:处理|核对|整理)'
+    return bool(re.fullmatch(prefix+r'[,，](?:对'+source+r'(?:进行)?'+action+'|'+action+source+r')[,，](?:明确|确定|建立)(?:各项|所需|实际)?(?:核算|计奖|计算)指标',q))
+
+
+def source_assertion_receipts(cat,inventory,rules,datasets,inputs,layout_receipts,quality_receipts,*,population=None,period=None,source_checks=None,redundant_checks=None,workflow_overview=False):
     """All current-source declarations checked after complete source import."""
     results={}
     for rid,r in rules.items():
@@ -303,9 +316,47 @@ def source_assertion_receipts(cat,inventory,rules,datasets,inputs,layout_receipt
             evidence.update(review_focus=q.removeprefix('验收重点包括'),requires_independent_basis_and_person_review=True)
             paths=[['review','basis_and_settlement']]
         results[rid]={'components':[{'phase':'reference_mapping','path':p} for p in paths], 'execution_evidence':evidence}
+    if workflow_overview:
+        for rid,r in rules.items():
+            if not processing_overview_rule(r):continue
+            # Concrete proof of the completed source stage; retain every
+            # substantive indicator, formula and amount review as an
+            # independent downstream release obligation.
+            if not datasets or inputs is None or not set(datasets)<=set(inputs.datasets):
+                raise ProgramError('总流程说明中的真实原始数据尚未全部完成导入校验',owner='reference_mapping',kind='coverage',rules=[rid])
+            pending=sorted(k for k,x in rules.items() if x['phase'] in ('project_policy','coefficient_policy','hold_policy'))
+            if not pending:raise ProgramError('实际原文要求明确核算指标，当前还没有独立计算义务',owner='project_policy',kind='coverage',rules=[rid])
+            results[rid]={'components':[{'phase':'reference_mapping','path':['datasets',did]} for did in sorted(datasets)],
+                'execution_evidence':{'kind':'processing_overview','actual_rule':r['quote'],
+                    'actual_imported_sources':sorted(datasets),'remaining_basis_rule_ids':pending,
+                    'requires_complete_basis_rule_coverage_and_independent_review':True}}
     if source_checks is not None:
         from bonus_agent.source_proofs import typed_source_check_receipts
-        typed=typed_source_check_receipts(cat,rules,datasets,inputs,population,period,source_checks)
+        # A recognised original may be proved deterministically before the
+        # model proposes the same typed proof. Do not make two producers
+        # compete for that obligation. Only an actual successful, complete
+        # program proof of the exact same source can own the duplicate.
+        # Other clauses still go through their full typed-proof validator.
+        from bonus_agent.recovery import fingerprint
+        correspondence={'reference_key_comparison':'key_coverage_comparison','policy_source_index':'policy_table_index'}
+        typed_checks=source_checks
+        if isinstance(source_checks,dict) and len(source_checks)<=32:
+            typed_checks=dict(source_checks)
+            for rid in set(source_checks)&set(results):
+                spec=source_checks[rid];rule=rules[rid];proof=results[rid];evidence=proof['execution_evidence']
+                kind=correspondence.get(rule.get('source_effect'))
+                if (not kind or not isinstance(spec,dict) or spec.get('kind')!=kind
+                    or spec.get('quote')!=rule['quote'] or evidence.get('actual_rule')!=rule['quote']
+                    or evidence.get('kind')!=rule['source_effect'] or not proof['components']):
+                    continue  # mismatch remains an actionable coverage error
+                if kind=='policy_table_index' and spec.get('usage')!='tier':
+                    continue  # a different funding-use contract is not a duplicate
+                if redundant_checks is not None:
+                    redundant_checks[rid]={'actual_rule':rule['quote'],'duplicate_operator':kind,
+                        'proposed_check_digest':fingerprint(spec),'actual_program_proof_digest':fingerprint(proof),
+                        'actual_program_proof':proof}
+                typed_checks.pop(rid)
+        typed=typed_source_check_receipts(cat,rules,datasets,inputs,population,period,typed_checks)
         if set(typed)&set(results):raise ProgramError('模型来源检查不能替代已实际核验的来源义务',owner='reference_mapping',kind='coverage',rules=sorted(set(typed)&set(results)))
         results.update(typed)
     return results

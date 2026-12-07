@@ -226,3 +226,19 @@ def test_program_authority_revalidation_never_reuses_changed_mapping_or_other_re
     assert revalidated_authority_receipt(a,b,receipt,'different-pro') is None
     b['datasets']['X']['fields']['amount']['kind']='text'
     assert revalidated_authority_receipt(a,b,receipt,'actual-pro') is None
+
+
+def test_reference_facet_review_gets_actual_program_owned_rule_and_proof_as_one_scoped_packet():
+    scope,rules=_projection();normalize_primary_projection(scope,rules)
+    claims={'K:1':'原文键核对','I:1':'制度索引原文'}
+    proofs={rid:{'components':[['actual',rid]],'execution_evidence':{'actual_rule':quote}} for rid,quote in claims.items()}
+    supplied={'period':'2027-01','rules':rules,'program_owned_source_assertions':claims,'program_verified_reference_source_receipts':proofs}
+    facets=mapping_review_facets(supplied,scope,rule_chunk=1)
+    assert facets
+    for rid,proof in proofs.items():
+        matching=[f for f in facets if rid in f['rule_ids'] and f['kind']=='global']
+        assert len(matching)==1
+        packet=matching[0]['input']
+        assert packet['program_owned_source_assertions']=={rid:claims[rid]}
+        assert packet['program_verified_reference_source_receipts']=={rid:proof}
+    assert all('program_verified_reference_source_receipts' not in f['input'] for f in facets if f['kind']!='global')

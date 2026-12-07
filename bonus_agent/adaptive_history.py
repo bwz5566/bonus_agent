@@ -129,7 +129,25 @@ def _missing_history_answer(cat,marker,missing):
     return option,matches[0] if len(matches)==1 else None
 
 
-def prepare_history_contract(cat,inventory,rules,period,scope,reference,*,parent_period=None):
+def _same_generated_history_core(previous,spec):
+    # A generated history view is an internal month/group/amount projection.
+    # Extra model-suggested identity columns or grain metadata do not create
+    # an authority to change its physical record scope. Distinguish a pure
+    # projection extension from an actual source/range/filter change.
+    if not isinstance(previous,dict) or previous.get('label')!=spec['label']:return False
+    if {k:v for k,v in previous.items() if k not in ('fields','sources','grain')}!={k:v for k,v in spec.items() if k not in ('fields','sources','grain')}:return False
+    fields=previous.get('fields');sources=previous.get('sources');core=set(spec['fields'])
+    if not isinstance(fields,dict) or not core<=set(fields) or not isinstance(sources,list) or len(sources)!=len(spec['sources']):return False
+    for before,actual in zip(sources,spec['sources']):
+        if not isinstance(before,dict) or not isinstance(before.get('columns'),dict):return False
+        projected={**before,'columns':{k:v for k,v in before['columns'].items() if k in core}}
+        if projected!=actual:return False
+    # Existing physical types and actual rules of the three axes must match;
+    # only extra columns and non-executing uniqueness metadata can differ.
+    return all(fields[k]==spec['fields'][k] for k in core) and previous.get('rules')==spec['rules'] and previous.get('purpose')==spec['purpose']
+
+
+def prepare_history_contract(cat,inventory,rules,period,scope,reference,*,parent_period=None,normalized_projection=None):
     """Bind an actual full history or surface a specific missing/conflict.
 
     Full-year selected inputs retain the existing native calculation. A
@@ -227,7 +245,7 @@ def prepare_history_contract(cat,inventory,rules,period,scope,reference,*,parent
                 raise ProgramError('真实历史出货尚有月份缺口；需要核对是否没有出货或材料缺失，不能用本月出货替代年初累计',owner='reference_mapping',kind='material',rules=axes['definition_rules'],details={'failure_code':'source_history_coverage','actual_material_conflict':True,'required_months':sorted(required),'actual_months':sorted(best[0]['months']),'missing_months':sorted(missing),'actual_sources':best[0]['sources'],'observed_alternatives':observed,'confirmation_marker':marker,'confirmation_option':option})
     if chosen is None:
         raise ProgramError('实际规则需要年初至各对象月的出货记录，但当前不能唯一证明哪份历史来源完整且与当期销售一致',owner='reference_mapping',kind='binding',rules=axes['definition_rules'],details={'failure_code':'source_history_coverage','required_months':sorted(required),'current_groups':len(current),'reconciling_sources':[{'sources':x['sources'],'months':sorted(x['months'])} for x in actual_candidates],'observed_alternatives':observed})
-    result={'dataset':chosen['dataset'],'axes':axes,'where':chosen['where'],'sources':chosen['sources'],'generated':chosen['spec'] is not None,
+    result={'dataset':chosen['dataset'],'axes':axes,'where':deepcopy(chosen['where']),'sources':deepcopy(chosen['sources']),'generated':chosen['spec'] is not None,
             'actual_months':sorted(chosen['months']),'required_months':sorted(required),'current_groups_verified':len(current),'current_reconciliation_tolerance':str(TOLERANCE),'rules':[]}
     if equivalent:result['exactly_equivalent_history_sources']=equivalent
     if answer:
@@ -235,7 +253,15 @@ def prepare_history_contract(cat,inventory,rules,period,scope,reference,*,parent
         result['rules']=[rid for rid,r in rules.items() if r['source'].get('file')=='本批实际财务答复' and r['source'].get('where')==answer['id']]
     if chosen['spec']:
         if chosen['dataset'] in reference['datasets'] and reference['datasets'][chosen['dataset']]!=chosen['spec']:
-            raise ProgramError('历史来源ID被其他实际合同占用，不能覆盖',owner='reference_mapping',kind='binding')
+            previous=reference['datasets'][chosen['dataset']]
+            if not _same_generated_history_core(previous,chosen['spec']):
+                raise ProgramError('累计出货历史专用数据集ID与实际来源、字段或物理范围冲突；该ID只能由程序生成。若其他规则需要额外字段，请另行绑定实际数据集，不修改当前历史证明',owner='reference_mapping',kind='binding',
+                    dataset=chosen['dataset'],rules=axes['definition_rules'],details={'failure_code':'source_history_contract_collision','actual_projection':chosen['spec'],'proposed_projection':previous,'actual_history_proof':result})
+            if normalized_projection is not None:
+                normalized_projection.update({'dataset':chosen['dataset'],'actual_axes':axes,
+                    'proposed_projection_digest':fingerprint(previous),'actual_projection_digest':fingerprint(chosen['spec']),
+                    'removed_additional_columns':sorted(set(previous['fields'])-set(chosen['spec']['fields'])),
+                    'proposed_grain':previous.get('grain'),'actual_grain':chosen['spec']['grain']})
         reference['datasets'][chosen['dataset']]=chosen['spec']
-    reference['history_contract']=result
+    reference['history_contract']=deepcopy(result)
     return result

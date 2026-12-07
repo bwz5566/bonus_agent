@@ -67,3 +67,24 @@ def test_missing_history_requires_exact_actual_batch_answer():
     assert proof['dataset']=='main' and proof['actual_financial_decision']['id']=='q-real-fixture' and not proof['generated']
     cat.blocks['answer']['authority']['question']='另一期间的历史出货确认'
     with pytest.raises(ProgramError,match='月份缺口'):prepare_history_contract(cat,inv,rules,'2027-03',scope,{'datasets':{},'checks':[]})
+
+
+def test_generated_history_projection_does_not_confuse_extra_display_keys_with_its_actual_grain():
+    cat,inv,scope,rules=fixture()
+    cat.sheets['S2'].rows=[(*row,'订单号' if i==0 else 'same') for i,row in enumerate(cat.sheets['S2'].rows)]
+    reference={'datasets':{},'checks':[]};proof=prepare_history_contract(cat,inv,rules,'2027-03',scope,reference)
+    original=deepcopy(reference);did=proof['dataset'];aux=reference['datasets'][did]
+    aux['fields']['order']={'kind':'id','nullable':False};aux['sources'][0]['columns']['order']='D'
+    aux['grain']['keys']=['month','store','order'];normalized={}
+    assert prepare_history_contract(cat,inv,rules,'2027-03',scope,reference,normalized_projection=normalized)==proof
+    assert reference==original and normalized['removed_additional_columns']==['order']
+    assert normalized['actual_grain']['keys']==[]
+    # A changed original range/filter or unrelated actual obligations must
+    # not be dropped as merely redundant identity metadata.
+    for alteration in ('range','relationship'):
+        bad=deepcopy(original);d=bad['datasets'][did]
+        d['fields']['order']={'kind':'id','nullable':False};d['sources'][0]['columns']['order']='D'
+        if alteration=='range':d['sources'][0]['start_row']=3
+        else:d['relationships']=[{'fields':['order'],'target':'actual_other_dataset'}]
+        with pytest.raises(ProgramError) as exc:prepare_history_contract(cat,inv,rules,'2027-03',scope,bad)
+        assert exc.value.details['failure_code']=='source_history_contract_collision'

@@ -141,3 +141,18 @@ def test_runtime_funding_failure_goes_to_metric_producer_and_can_finish(tmp_path
     assert ar.status=='AWAITING_TOTAL_CONFIRMATION',ar.error
     state=rv.state_of(cs.load_case(out));assert c.fixed and D(state['basis_view']['pool'])==D('108.80')
     assert any(t['kind']=='runtime_contract' and t['status']=='VERIFIED' and t['failure_code']=='funding_rounding_invariant' for t in state['repair_tickets'].values())
+
+
+def test_reference_upgrade_prefers_actual_complete_candidate_over_late_partial_recompile():
+    from bonus_agent.commission_chain import revalidate_archived_binding_draft
+    def source(sheet):return {'sources':[{'sheet':sheet}]}
+    complete={'datasets':{'first':source('S1'),'second':source('S2')},'checks':['bad']}
+    short={'datasets':{'first':source('S1')},'checks':[]}
+    fixed={'status':'REVISE','patches':[{'op':'set','path':['checks'],'value':[]}]}
+    e=lambda n,r,**extra:{'node':'reference_mapping/'+n,'model':'pro' if n=='独立复核' else 'flash','status':'PASS','source_binding_epoch':'same','result':r,**extra}
+    events=[e('解析',complete,round=1),e('独立复核',fixed,round=1,review_base=complete,review_base_digest=fingerprint(complete)),
+            e('解析',short,round=2),e('独立复核',fixed,round=2,review_base=short,review_base_digest=fingerprint(short))]
+    def validator(v):
+        if v['checks']:raise ProgramError('actual bad contract',owner='reference_mapping')
+    c,p=revalidate_archived_binding_draft(events,'reference_mapping',validator,epoch='same',include_review_patches=True)
+    assert set(c['datasets'])=={'first','second'} and p['new_independent_review_required'] and p['original_round']==1
