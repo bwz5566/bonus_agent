@@ -27,7 +27,7 @@ def audit_instructions(node,*,candidate=False,observation=False):
         text+='在assessment写明本片段实际核验依据及结论，不能只写“无差异”。'
     else:
         text+='在reason说明具体核验依据以及为什么成立或不成立，不只写“通过”“匹配”。'
-    if candidate or node in ('basis_review','settlement_review') or node.startswith('adaptive/repair_root/'):
+    if candidate or node in ('basis_review','settlement_review') or node.startswith(('adaptive/repair_root/','basis_review/facet/','settlement_review/facet/')):
         text+='发现差异时给出可执行的修改方向和复验方案：附repair_advice对象，包含cause（依据当前证据说明根因）、change（具体改哪个数据绑定/规则/公式或流程、怎样改）、checks（1至4项修改后需核对的实际验收条件）。'
         if observation:text+='在每个实际finding内附该对象；保持真实补丁结构。'
         elif candidate:text+='已明确的实际局部补丁仍需按候选路径提供；不能只返回建议而无实际变更。'

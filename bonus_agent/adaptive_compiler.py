@@ -6823,6 +6823,7 @@ class AdaptiveCompiler:
                 'funding_expressions':{aliases[k]:{a:(short_refs(metrics[k][a]) if a=='expr' else metrics[k][a]) for a in ('label','expr','rules','owner','type') if a in metrics[k]} for k in example_ids},'actual_handoff_rules':handoff,
                 'source_counts':{k:{'included':v['included'],'grain':v['grain'],'relationships':v.get('relationships',[])} for k,v in basis['data_bindings'].items()},
                 **({'actual_source_assertions':basis['source_assertion_proofs']} if basis.get('source_assertion_proofs') else {}),
+                **({'actual_funding_reconciliation_proofs':basis['actual_funding_reconciliation_proofs']} if basis.get('actual_funding_reconciliation_proofs') else {}),
                 **({'actual_shared_rounding_proof':basis['shared_rounding_proof']} if basis.get('shared_rounding_proof') else {}),
                 **({'actual_report_record_count_proof':basis['report_count_proof']} if basis.get('report_count_proof') else {}),
                 'confidence_priority':confidence,'example_metric_ids':[aliases[mid] for mid in example_ids],
@@ -6835,6 +6836,7 @@ class AdaptiveCompiler:
             '独立核对当前资金图、实际规则和全量程序校验。metric_directory把资金图和example_metric_ids的短ID还原为真实指标ID；source_files还原真实文件名。example_metric_ids 是每个 project_examples.metric_values 的准确列顺序。'
             'review_scope若不是全体，代表项目涵盖金额极值、暂扣及低可信度证据；不能把样本之和当全体。totals及funding_sums是所有实际对象的程序双路径复算。规则组件只列代表路径与真实总数，未省略任何实际规则ID或原文。不要按期望答案重选规则。'
             '若有actual_source_assertions，核查已验证的原件结构、计数与全局输入质量约束及验收重点；仅审核当前基础金额相关事项，人员相关验收重点留下一阶段。若有actual_shared_rounding_proof，按其实际指标和原文核查舍入及其他扣款是否有原文授权。若有actual_report_record_count_proof，核查真实同一记录集合的原文及新生成COUNT查询，而非使用原SUM金额作为数量。'
+            'actual_funding_reconciliation_proofs是同一真实资金的不同原文表达，程序在全部符号分支证明相等并对全部主对象执行真实检查，不另增加支付或暂扣。'
             '优先核查confidence_priority中的低证据分指标、实际缺失或同值记录；低分本身不是算错，必须用实际规则证据裁决。'
             '输出{"status":"PASS","reason":"实际核验依据及为什么成立"}或{"status":"REVISE","owner":"scope_mapping/reference_mapping/project_policy/coefficient_policy/hold_policy","reason":"实际证据","counterexample":{"rule_id":"实际条款ID","quote":"实际连续原文","object":"真实项目或全局合同","target":"实际指标/字段","actual":"当前值","expected":"按原文正确值"},"repair_advice":{"cause":"根因","change":"具体修改方案","checks":["实际复验条件"]}}或questions。')
 

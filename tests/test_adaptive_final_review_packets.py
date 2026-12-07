@@ -1,0 +1,64 @@
+from copy import deepcopy
+import json
+from types import SimpleNamespace
+import pytest
+from hypothesis import given,settings,strategies as st
+
+from bonus_agent.adaptive_final_review_packets import final_review_facets,verify_final_partition,combined_final_review_evidence
+from bonus_agent.adaptive_audit import VERSION,deep_receipt
+from bonus_agent.recovery import fingerprint
+from bonus_core.engine.adaptive import ProgramError
+
+
+@settings(max_examples=15,deadline=None)
+@given(n=st.integers(2,45),size=st.integers(20,350),target=st.integers(300,1600))
+def test_final_partition_preserves_all_original_paths_and_requires_each_deep_receipt(n,size,target):
+    data={'funding':{'total':'g','payable':'p','alloc':'p','destinations':{}},'totals':{'g':42},
+          'rule_coverage':{f'R{i}':{'phase':'hold_policy' if i%2 else 'reference_mapping','quote':str(i)+'实际原文'*size} for i in range(n)},
+          'actual_source_assertions':{f'R{i}':{'actual':list(range(i+1))} for i in range(n)},
+          'project_examples':[{'key':str(i),'metric_values':[i]} for i in range(n)],'example_metric_ids':['m1'],
+          'funding_expressions':{'m1':{'expr':{'ref':'p'},'rules':['R0']}},'additional_evidence':{'nested':{'terms':['a'*size]*n}}}
+    facets=final_review_facets(data,target_tokens=target)
+    assert verify_final_partition(data,facets)==fingerprint(data)
+    children=[{'id':f['id'],'input_digest':f['input_digest'],'status':'PASS','semantic_review':{'semantic_review_policy':VERSION,'thinking':True,'decision':'PASS','response_digest':fingerprint(f['id']),'simulated':True}} for f in facets]
+    proof=combined_final_review_evidence(data,facets,children,owner='basis_review')
+    assert proof['simulated'] and proof['full_input_digest']==fingerprint(data) and deep_receipt({'status':'PASS','semantic_review':proof})
+    with pytest.raises(ProgramError):combined_final_review_evidence(data,facets,children[:-1],owner='basis_review')
+    damaged=deepcopy(children);damaged[0]['input_digest']='unrelated'
+    with pytest.raises(ProgramError):combined_final_review_evidence(data,facets,damaged,owner='basis_review')
+    broken=deepcopy(facets);broken[0]['input']['final_review_facet']['primary_digest']='forged'
+    with pytest.raises(ProgramError):verify_final_partition(data,broken)
+
+
+@pytest.mark.parametrize('reject_last',[False,True])
+def test_formal_adaptive_final_audit_does_not_approve_an_incomplete_partition(tmp_path,monkeypatch,reject_last):
+    from bonus_agent import case as cs,commission_revision as rv
+    from bonus_agent.adaptive_compiler import AdaptiveCompiler
+    from bonus_agent.agent import run_agent
+    from bonus_agent.commission_chain import ADAPTIVE_MODE
+    from bonus_agent.llm import FakeLLM
+    from test_adaptive_commission_workflow import Contracts,_write_sources
+    original=AdaptiveCompiler.basis_review;observed=[]
+    def large(self,basis):
+        data,prompt=original(self,basis);data['fixture_additional_evidence']=[{'index':i,'actual':'独立核验用例'*130} for i in range(32)]
+        return data,prompt
+    monkeypatch.setattr(AdaptiveCompiler,'basis_review',large)
+    fixture=Contracts()
+    def reviewer(messages):
+        p=json.loads(messages[-1]['content']);node=p['current_node']
+        if node.startswith('basis_review/facet/'):
+            item=p['input']['final_review_facet'];observed.append(item['id'])
+            if reject_last and item['scope']=='other_actual_evidence':return json.dumps({'status':'PASS','reason':''})
+            return json.dumps({'status':'PASS','reason':'实际测试片段及原文证据已核对'},ensure_ascii=False)
+        return fixture.reviewer(messages)
+    llm=FakeLLM(fixture.primary,name='fixture-flash');llm.checker_llm=FakeLLM(reviewer,name='fixture-pro')
+    out=tmp_path/'case';result=run_agent(llm,_write_sources(tmp_path/'materials'),out,scenario=SimpleNamespace(execution=ADAPTIVE_MODE,files=[],rule_store=None),period='2027-01',max_steps=300)
+    state=rv.state_of(cs.load_case(out))
+    assert len(set(observed))>1
+    if reject_last:
+        assert result.status!='AWAITING_TOTAL_CONFIRMATION' and state.get('receipts',{}).get('basis_review',{}).get('status')!='PASS'
+    else:
+        assert result.status=='AWAITING_TOTAL_CONFIRMATION',result.error
+        receipt=state['receipts']['basis_review'];proof=receipt['semantic_review']
+        assert deep_receipt(receipt) and proof['simulated'] and proof['mode']=='bounded_final_review_exact_partition'
+        assert len(proof['facets'])==len(set(observed))
