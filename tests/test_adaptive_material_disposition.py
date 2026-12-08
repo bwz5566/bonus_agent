@@ -2,7 +2,7 @@ from copy import deepcopy
 
 import pytest
 
-from bonus_agent.adaptive_material_disposition import context_source_options,validate_context_sources
+from bonus_agent.adaptive_material_disposition import context_source_options,validate_context_sources,normalize_redundant_context_producers
 from bonus_agent.adaptive_compiler import _validate_data_use
 from bonus_agent.commission_sources import Catalog,Sheet
 from bonus_core.engine.adaptive import ProgramError
@@ -40,3 +40,58 @@ def test_generic_amount_header_cannot_dispose_a_different_business_source():
     rules={'R:1':{'quote':'按《当前库存.xlsx》读取实际库存金额','phase':'reference_mapping'}}
     assert not context_source_options(cat,inv,data,rules)['S2']['possible_actual_producers']
     with pytest.raises(ProgramError):validate_context_sources(cat,inv,data,rules,{'S2':{'reason':'都含金额','covered_by':['stock'],'rule_ids':['R:1']}})
+
+
+def test_redundant_key_citation_does_not_block_the_actual_recipient_source():
+    cat=Catalog.__new__(Catalog);cat.sheets={
+        'S1':Sheet('S1','已确认名单.xlsx','名单',[('月份','订单编号','客户经理1','实际比例'),('202701','A','甲','100%')]),
+        'S2':Sheet('S2','旧报表.xlsx','旧名单',[('月份','订单编号','客户经理1','金额'),('202701','A','乙',99)]),
+        'S3':Sheet('S3','其他键表.xlsx','订单键',[('月份','订单编号'),('202701','A')])}
+    inv={'sheets':{s:{'kind':'data'} for s in cat.sheets}}
+    keys={'month':{'kind':'month','nullable':False},'order':{'kind':'id','nullable':False}}
+    key_cols={'month':'A','order':'B'}
+    base={'fields':keys,'sources':[{'sheet':'S1','header_row':1,'columns':key_cols,'start_row':2,'end_row':2}],
+          'grain':{'kind':'unique','keys':['month','order'],'duplicates':'error'},'rules':[]}
+    actual={'fields':{**keys,'manager':{'kind':'text','nullable':True,'rules':['R1']},'share':{'kind':'text','nullable':True,'rules':['R1']}},
+        'sources':[{'sheet':'S1','header_row':1,'columns':{**key_cols,'manager':'C','share':'D'},'start_row':2,'end_row':2,
+                    'row_scope':{'field':'month','window':'period','rules':['R2']}}],
+        'grain':{'kind':'detail','keys':[],'duplicates':'identical'},'rules':['R1','R2']}
+    data={'key_view':base,'official':actual,'other_keys':{**deepcopy(base),'sources':[{**base['sources'][0],'sheet':'S3'}]}}
+    rules={'R1':{'phase':'roster','quote':'《已确认名单.xlsx》D列文字中的人名与比例即客户经理的实际分配，C列客户经理1为实际姓名。'},
+           'R2':{'phase':'roster','quote':'- 分配名单只取核算月的行。'}}
+    proposed={'S2':{'reason':'含旧名单姓名和金额，不应假定相等','covered_by':['official','key_view'],'rule_ids':['R1','R2']}}
+    with pytest.raises(ProgramError):validate_context_sources(cat,inv,data,rules,proposed)
+    before=deepcopy(data);changes=normalize_redundant_context_producers(cat,inv,data,rules,proposed)
+    assert data==before and proposed['S2']['covered_by']==['official'] and proposed['S2']['rule_ids']==['R1','R2']
+    assert changes[0]['discarded_evidence_only_citations'][0]['kind']=='same_physical_key_only_projection'
+    assert '不声明单元格或金额相等' in proposed['S2']['reason']
+    assert validate_context_sources(cat,inv,data,rules,proposed)['S2']['not_a_value_equivalence_claim']
+    assert not normalize_redundant_context_producers(cat,inv,data,rules,proposed)
+    wrong={'S2':{**proposed['S2'],'covered_by':['official','other_keys']}}
+    unchanged=deepcopy(wrong);assert not normalize_redundant_context_producers(cat,inv,data,rules,wrong) and wrong==unchanged
+    mandatory={**rules,'direct':{'phase':'roster','quote':'必须读取《旧报表.xlsx》实际名单'}}
+    required={'S2':{**proposed['S2'],'covered_by':['official','key_view']}}
+    assert not normalize_redundant_context_producers(cat,inv,data,mandatory,required)
+    with pytest.raises(ProgramError,match='直接义务'):validate_context_sources(cat,inv,data,mandatory,required)
+
+
+@pytest.mark.parametrize('axis',['预算金额','计划收入','订单数量'])
+def test_only_redundant_unlicensed_shared_value_axis_citation_is_removed(axis):
+    cat=Catalog.__new__(Catalog);cat.sheets={
+        'S1':Sheet('S1','本期业务.xlsx','本期',[('部门',axis),('D1',20)]),
+        'S2':Sheet('S2','历史明细.xlsx','辅助',[('部门',axis,'成本金额'),('D1',5,4)]),
+        'S3':Sheet('S3','其他汇总.xlsx','其他',[('部门',axis),('D1',18)]),
+        'S4':Sheet('S4','实际成本.xlsx','成本',[('部门','成本金额'),('D1',9)])}
+    inv={'sheets':{s:{'kind':'data'} for s in cat.sheets}}
+    def dataset(sid,rule_ids):return {'fields':{'d':{'kind':'id','nullable':False},'v':{'kind':'money','nullable':False,'rules':rule_ids}},
+        'sources':[{'sheet':sid,'header_row':1,'columns':{'d':'A','v':'B'}}],'grain':{'kind':'unique','keys':['d'],'duplicates':'error'},'rules':rule_ids}
+    data={'authoritative':dataset('S1',['R1']),'unlicensed_alias':dataset('S3',[]),'distinct_value':dataset('S4',[])}
+    rules={'R1':{'phase':'reference_mapping','quote':f'按《本期业务.xlsx》实际{axis}计算'}}
+    proposed={'S2':{'reason':'仅用于追溯','covered_by':['authoritative','unlicensed_alias'],'rule_ids':['R1']}}
+    before=deepcopy(data);changes=normalize_redundant_context_producers(cat,inv,data,rules,proposed)
+    assert data==before and proposed['S2']['covered_by']==['authoritative']
+    assert changes[0]['discarded_evidence_only_citations'][0]['kind']=='unsupported_duplicate_value_axis_citation'
+    assert validate_context_sources(cat,inv,data,rules,proposed)['S2']['actual_producers'][0]['dataset']=='authoritative'
+    wrong={'S2':{**proposed['S2'],'covered_by':['authoritative','distinct_value']}}
+    assert not normalize_redundant_context_producers(cat,inv,data,rules,wrong)
+    with pytest.raises(ProgramError):validate_context_sources(cat,inv,data,rules,wrong)

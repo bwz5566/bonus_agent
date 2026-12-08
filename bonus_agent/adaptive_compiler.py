@@ -6552,8 +6552,11 @@ class AdaptiveCompiler:
             try:
                 if identities:=normalize_dataset_source_identities(self.catalog,v['datasets'],owner='roster'):
                     self.event('adaptive/roster/physical_sheet_identities',True,{'resolved_sources':identities,'reason':'仅恢复实际唯一来源ID，不修改人员、比例或金额。'})
-                from bonus_agent.adaptive_material_disposition import validate_context_sources
+                from bonus_agent.adaptive_material_disposition import validate_context_sources,normalize_redundant_context_producers
                 data=deepcopy(datasets);_merge_map(data,v['datasets'],'人员数据集','roster')
+                if changes:=normalize_redundant_context_producers(self.catalog,saved['inventory'],data,obligations,v.get('context_sources',{})):
+                    self.event('adaptive/roster/context_source_evidence_normalized',True,{'actual_changes':changes,
+                        'action':'只移除已有真实权威生产来源完全覆盖的无独立原文依据或同原件纯键投影重复证据引用；所有实际数据集、原件、规则和金额保留，辅助用途仍须独立审核。'})
                 context_proof=validate_context_sources(self.catalog,saved['inventory'],data,obligations,v.get('context_sources',{}))
                 _validate_data_use(saved['inventory'],data,complete=True,context_sources=context_proof)
                 from bonus_agent.adaptive_sources import validate_row_scope_authority
@@ -6594,7 +6597,7 @@ class AdaptiveCompiler:
         mapping=self.ask('adaptive/roster/mapping','roster',{'period':self.period,'rules':_compact(rules),'physical_sheets':profile,'already_bound':_schema_summary(datasets),'project_keys':basis['key_fields'],
             **({'actual_recipient_source_authorities':named_recipients} if named_recipients else {}),**({'unbound_material_purpose_options':context_options} if context_options else {})},
             '只绑定尚未登记的人员及份额真实来源。总额已经确认，不修改项目规则或人员金额。已有数据集中实际人员主表、参数和身份字段应直接复用，不重复绑定。原先只有项目键视图时可建立同一实际原件的独立完整姓名/份额投影视图，不能使用历史底稿金额，也不要读取未使用的公式列。可按人员唯一ID或明确的姓名口径，支持长表、宽表、多个名单源和各角色不同粒度。'
-            '对于还有未绑定的工作表，先核对其真实用途；若是本期原文未要求直接读取、且已有实际数据集完成对应取数的辅助表，可以提交context_sources:{实际S编号:{"reason":"核对实际原件和规则，具体解释为何只是辅助资料，不声明金额相等","covered_by":[真实已绑定数据集ID],"rule_ids":[对应真实取数条款ID]}}。程序检查所有真实表、原文、实际共同字段和数据集；独立审核须明确核对每个辅助用途，存在真正来源冲突时交财务或回责任节点修复，绝不能排除原文指定的表、全表质量义务或借此删减必要数据。'
+            '对于还有未绑定的工作表，先核对其真实用途；若是本期原文未要求直接读取、且已有实际数据集完成对应取数的辅助表，可以提交context_sources:{实际S编号:{"reason":"核对实际原件和规则，具体解释为何只是辅助资料，不声明金额相等","covered_by":[真实已绑定数据集ID],"rule_ids":[对应真实取数条款ID]}}。covered_by仅列具有实际共同字段及直接原文依据的生产者；同原件纯键视图或只共享月收入等字段但没有对应授权的其他数据集不是额外辅助证据。程序归并这种证据引用不删除上游数据集、金额、原文或辅助原件；不能因相同表头推定单元格、份额或金额相同。程序检查所有真实表、原文、实际共同字段和数据集；独立审核须明确核对每个辅助用途，存在真正来源冲突时交财务或回责任节点修复，绝不能排除原文指定的表、全表质量义务或借此删减必要数据。'
             +DATASET_HELP+'\n输出{"datasets":{...},"context_sources":{...}}；没有辅助判定可省context_sources，已有全部所需数据或制度明确待分配，可返回空 datasets。',valid_map)
         data=deepcopy(datasets);_merge_map(data,mapping['datasets'],'人员数据集','roster')
         validated={}

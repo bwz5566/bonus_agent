@@ -162,3 +162,98 @@ def validate_context_sources(cat,inventory,datasets,rules,proposed):
         result[sid]={'file':sh.file,'sheet':sh.name,'reviewed_reason':item['reason'],'actual_producers':linked,
                      'status':'supporting_source_not_a_calculation_dependency','not_a_value_equivalence_claim':True}
     return result
+
+
+def _same_physical_key_projection(cat,view,producer):
+    """A key-only view is not an additional source-purpose authority.
+
+    Prove exact physical lineage and key typing, not equal sample values.
+    The original view and all its relationships remain in the calculation
+    contract. Only its redundant citation as a supporting-source producer
+    may be removed.
+    """
+    keys=view.get('grain',{}).get('keys',[])
+    if view.get('grain',{}).get('kind')!='unique' or not keys or set(keys)!=set(view.get('fields',{})):return None
+    left=view.get('sources',[]);right=producer.get('sources',[])
+    if not left or len(left)!=len(right):return None
+    evidence=[]
+    for a in left:
+        if set(a.get('columns',{}))!=set(keys) or any(not isinstance(a['columns'][k],str) for k in keys):return None
+        matches=[]
+        for b in right:
+            if cat.sheet(a).id!=cat.sheet(b).id or {k:v for k,v in a.items() if k not in ('columns','row_scope')}!={k:v for k,v in b.items() if k not in ('columns','row_scope')}:continue
+            if a.get('row_scope')!=b.get('row_scope') and (a.get('row_scope') or (b.get('row_scope') or {}).get('window')!='period'):continue
+            pairs={}
+            for field in keys:
+                spec={k:v for k,v in view['fields'][field].items() if k!='rules'}
+                candidates=[f for f,c in b.get('columns',{}).items() if c==a['columns'][field] and f in producer['fields']
+                            and {k:v for k,v in producer['fields'][f].items() if k!='rules'}==spec]
+                if len(candidates)!=1:break
+                pairs[field]={'field':candidates[0],'column':a['columns'][field]}
+            if len(pairs)!=len(keys) or len({p['field'] for p in pairs.values()})!=len(keys):continue
+            if a.get('row_scope')!=b.get('row_scope'):
+                field=b['row_scope'].get('field')
+                if field not in {p['field'] for p in pairs.values()} or producer['fields'][field]['kind'] not in ('month','date'):continue
+            sh=cat.sheet(a);matches.append({'sheet':sh.id,'file':sh.file,'physical_sheet':sh.name,
+                'header_row':a['header_row'],'key_columns':pairs,'view_row_scope':a.get('row_scope'),'producer_row_scope':b.get('row_scope')})
+        if len(matches)!=1:return None
+        evidence.extend(matches)
+    return evidence
+
+
+def normalize_redundant_context_producers(cat,inventory,datasets,rules,proposed):
+    """Keep only the independently provable source-purpose citations.
+
+    A model may cite an existing key projection or another material's value
+    axis alongside the real selected producer. Removing that *extra citation*
+    is allowed only when all claimed source rules and each actual shared
+    value axis remain covered by already valid producers, or when exact
+    physical key-view lineage is proven. Never remove a dataset, source,
+    substantive rule or mandatory worksheet; the ordinary validator must
+    accept the entire resulting disposition before any normalization.
+    """
+    if not isinstance(proposed,dict):return []
+    changes=[]
+    for sid,item in proposed.items():
+        if not isinstance(item,dict) or not isinstance(item.get('reason'),str) or not item['reason'].strip():continue
+        requested=item.get('covered_by');ids=item.get('rule_ids')
+        if not isinstance(requested,list) or len(requested)<2 or any(not isinstance(n,str) or n not in datasets for n in requested) or len(set(requested))!=len(requested):continue
+        if not isinstance(ids,list) or not ids or any(not isinstance(r,str) or r not in rules for r in ids):continue
+        valid={};invalid={}
+        for name in requested:
+            try:
+                proof=validate_context_sources(cat,inventory,datasets,rules,{sid:{**item,'covered_by':[name]}})
+                valid[name]=proof[sid]['actual_producers'][0]
+            except ProgramError as exc:
+                if exc.details.get('failure_code')!='source_disposition' or exc.dataset!=name:
+                    invalid={};break  # mandatory, ambiguous or incomplete role coverage is not redundant
+                invalid[name]=exc.diagnostic()
+        if not valid or not invalid or len(valid)+len(invalid)!=len(requested):continue
+        if not set(ids)<={r for proof in valid.values() for r in proof['actual_rule_ids']}:continue
+        shared={h for proof in valid.values() for h in proof['actual_shared_value_headers']};discarded=[]
+        for name,error in invalid.items():
+            details=error['details']
+            if details.get('actual_linked_rules') or details.get('actual_authority_rules'):break
+            same=[(other,p) for other in valid if (p:=_same_physical_key_projection(cat,datasets[name],datasets[other]))]
+            if len(same)==1:
+                other,physical=same[0];discarded.append({'dataset':name,'kind':'same_physical_key_only_projection',
+                    'actual_retaining_producer':other,'physical_key_lineage':physical,'actual_rejection':error})
+            elif (headers:=set(details.get('actual_shared_headers',[]))) and headers<=shared:
+                discarded.append({'dataset':name,'kind':'unsupported_duplicate_value_axis_citation',
+                    'actual_retaining_producers':[other for other,p in valid.items() if headers.intersection(p['actual_shared_value_headers'])],
+                    'actual_shared_headers_preserved':sorted(headers),'actual_rejection':error})
+            else:break
+        if len(discarded)!=len(invalid):continue
+        kept=[n for n in requested if n in valid]
+        reason=('实际辅助表的用途仅由已核验生产来源证明：'+'；'.join(
+            '《'+'、'.join(dict.fromkeys(x['file'] for x in valid[n]['bound_sources']))+'》实际共同字段 '+ '、'.join(valid[n]['actual_shared_value_headers'])+
+            '（真实授权 '+ '、'.join(valid[n]['actual_authority_rule_ids'])+'）' for n in kept)+
+            '。本表保留作辅助追溯，不作为计算或人员份额输入；只证明实际来源用途，不声明单元格或金额相等。上游数据集及原文义务全部保留。')
+        replacement={**item,'reason':reason,'covered_by':kept}
+        try:validate_context_sources(cat,inventory,datasets,rules,{sid:replacement})
+        except ProgramError:continue
+        changes.append({'sheet':sid,'original_producers':list(requested),'actual_retained_producers':kept,
+            'discarded_evidence_only_citations':discarded,'actual_rule_ids':list(ids),
+            'original_reason':item['reason'],'verified_reason':reason,'datasets_unchanged':True})
+        item.update(replacement)
+    return changes
