@@ -619,6 +619,20 @@ def test_missing_coverage_reassigns_actual_rule_and_recompiles_dependents_withou
     override=state['adaptive_rule_route_overrides'][c.rid('sales')]
     assert override['new_phase']=='project_policy'
     assert state['receipts'][override['task']]['status']=='PASS'
+    from bonus_agent.commission_chain import retained_ownership_routes,ownership_route_epoch
+    from bonus_agent.adaptive_compiler import AdaptiveCompiler
+    from bonus_agent.commission_sources import Catalog
+    retained=retained_ownership_routes(state,primary.checker_llm.name);assert c.rid('sales') in retained['records']
+    reused={**state,'identity':'technical-update','specs':{},'receipts':{},'adaptive_rule_route_overrides':{},'prior_rule_route_overrides':retained}
+    uid=c.rid('sales').rsplit(':',1)[0];unit=deepcopy(c.units[uid]);assert fingerprint(unit)==override['source_digest']
+    previous=deepcopy(state['adaptive_basis_contract']['clause_proposals'][uid]);previous['clauses'][0].update(level='primary',operation='binding',phase='reference_mapping')
+    actual=AdaptiveCompiler(Catalog([]),'2027-01',None,lambda *a:None,reused)._apply_rule_ownership_overrides({uid:unit},{uid:previous},override['answer_key'])
+    assert actual[uid]['clauses'][0]['operation']=='calculation' and reused['adaptive_revalidated_routes'][c.rid('sales')]['new_phase']=='project_policy'
+    other={**reused,'business_scope':{'organization':'其他部门','award':'提成奖','mode':'configured'}}
+    assert ownership_route_epoch(other)!=retained['epoch']
+    assert AdaptiveCompiler(Catalog([]),'2027-01',None,lambda *a:None,other)._apply_rule_ownership_overrides({uid:unit},{uid:previous},override['answer_key'])=={uid:previous}
+    assert AdaptiveCompiler(Catalog([]),'2027-01',None,lambda *a:None,reused)._apply_rule_ownership_overrides({uid:unit},{uid:previous},'different-answer')=={uid:previous}
+    assert not retained_ownership_routes(state,'different-reviewer')
     assert D(state['basis_view']['pool'])==D('108.8')
     cs.confirm_totals(out,SCHEME,rv.receipt_token(state),'测试财务')
     ar=run_agent(primary,paths,out,scenario=scenario,period='2027-01',max_steps=250)

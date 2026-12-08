@@ -113,6 +113,23 @@ def test_reviewed_residual_companions_prove_whole_conditions_and_duplicate_formu
     assert complete_residual_companions(partial,rules,independent) is None
 
 
+@pytest.mark.parametrize('quote',[
+    '负奖金按原公式保留符号。财务原答复：“负值按同一公式进入暂扣、可分配和人员汇总”。不能将负奖金或负的后续金额擅自归零。',
+    '负数按同一公式保留符号。禁止把负金额取绝对值。',
+    '负值按同一公式保留符号。负值不得设为0。',
+])
+def test_signed_money_prohibitions_do_not_become_positive_zero_operations(quote):
+    from bonus_agent.adaptive_funding import signed_value_policy_proof,complete_residual_companions
+    r={'negative':{'quote':quote,'formula':None,'kind':'policy'}};plan={'unclassified_rules':['negative']}
+    decision={'assignments':{'negative':{'quote':quote,'effect':'signed_values','reason':'同一有符号运算'}}}
+    proof=signed_value_policy_proof(quote);assert proof and proof['actual_prohibitions_against_changing_sign']
+    assert complete_residual_companions(plan,r,decision)['companion_rules']==['negative']
+    for extra in ('负值归零。','另扣实际费用。','负值转入部门备用金。','如果未回款则归零。','扣款5元。'):
+        bad=quote+extra;r['negative']['quote']=bad;decision['assignments']['negative']['quote']=bad
+        assert not signed_value_policy_proof(bad)
+        with pytest.raises(ProgramError):complete_residual_companions(plan,r,decision)
+
+
 def test_complete_funding_core_reassesses_only_real_extra_obligations_once():
     from bonus_agent.adaptive_compiler import AdaptiveCompiler
     from bonus_agent.commission_sources import Catalog

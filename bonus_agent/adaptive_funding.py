@@ -249,6 +249,44 @@ def recognize_residual_funding(rules,*,diagnostic=None,extended=False,allow_part
     return {'gross':gross,'risk':risk,'normal':normal,'debt':debt,'legacy':legacy,'net':net,'rounding_rules':rounding_rules,'freeze_rules':freeze_rules,'summary_rules':summary_rules+balance,'release_conditions':releases,'digits':digits,'condition':condition,'ids':ids,'labels':{'gross':gross_label,'risk':risk_label,'debt':debt_label,'normal':normal_label,'net':pipe_label(rules[net]),'alloc':alloc_label},'rules':list(rules),**({'unclassified_rules':remaining} if remaining else {})}
 
 
+def signed_value_policy_proof(quote):
+    """Distinguish a prohibition against altering a sign from an instruction.
+
+    Only complete negative directives about negative values themselves are
+    removed from the *conflict scan*. Their original text and obligation are
+    never removed. A new zero floor, absolute value, or extra deduction still
+    requires its own actual financial contract.
+    """
+    q=normalized(quote);subject=r'负(?:值|数|基数|金额|提成|奖金|的后续金额|的金额)'
+    subjects=subject+r'(?:(?:或|和|及|、)'+subject+r')*'
+    prohibit=r'(?:不得|不能|不应|不允许|禁止)';action=r'(?:归零|置零|记为0|设为0|取绝对值|改为正值)'
+    negated=re.compile(r'(?:'+prohibit+r'(?:擅自|直接|一律)?(?:将|把)?'+subjects+r'|'+subjects+prohibit+r')(?:擅自|直接|一律)?'+action)
+    protected=[];ordinary=[]
+    for span in re.split(r'[。；;\n]+',q):
+        if not span:continue
+        if negated.fullmatch(span):protected.append(span)
+        else:ordinary.append(span)
+    text='。'.join(ordinary)
+    if (not re.search(r'负值|负数|负基数|负金额|负提成|负奖金|negative',text,re.I)
+            or not re.search(r'同一公式|按原公式|同样|照算|保留符号|same|sign',text,re.I)
+            or re.search(r'归零|置零|绝对值|不计算|额外|例外|除外|另扣|另行扣|新增扣|改为|改按',text)
+            or re.search(r'(?:扣款|扣减|扣除|暂扣|加发|补发|发放|分配).{0,12}\d+(?:%|‰|元|万|亿)',text)):
+        return None
+    if protected:
+        # Expanding acceptance to a negated prohibited operation requires
+        # every other sentence to be an actual same-formula sign statement.
+        # A separate transfer, amount, or exception cannot hide behind the
+        # prohibition; old simple signed rules retain their original route.
+        destination=r'(?:暂扣|扣减|冻结|可分配(?:金额)?|人员汇总|个人汇总|项目汇总|金额汇总|奖金汇总)'
+        body=r'(?:保留(?:原)?符号|保持负号|照算|计算(?:并保留符号)?|(?:进入|计入|参与)'+destination+r'(?:(?:、|和|及|与)'+destination+r')*)'
+        positive=re.compile(subjects+r'(?:也|仍|均|继续)?(?:(?:按|依)(?:原有|原|同一|相同|同样)(?:计算)?(?:公式|算式|规则))?'+body)
+        for span in ordinary:
+            if m:=re.fullmatch(r'(?:财务(?:原)?答复|财务确认)[:：][“"](.+)[”"]',span):span=m[1]
+            if not positive.fullmatch(span):return None
+    return {'kind':'same_signed_formula','actual_quote':quote,'actual_preserve_sign_statements':ordinary,
+        'actual_prohibitions_against_changing_sign':protected,'does_not_add_new_money_action':True}
+
+
 def complete_residual_companions(plan,rules,decision):
     """A separately reviewed source companion must not invent new funding.
 
@@ -274,7 +312,7 @@ def complete_residual_companions(plan,rules,decision):
             if r.get('formula') or not re.search(r'仍按|沿用|以.{1,50}为准|继续按|按原|same|unchanged',q,re.I) or re.search(r'另扣|额外|新增加|例外|除外|改为|仅对|[0-9]+[%‰]',q):
                 raise ProgramError('确认沿用原分类规则不能代替新的资金分支或参数；该条需独立处理',owner='hold_policy',kind='coverage',rules=[rid])
         elif effect=='signed_values':
-            if r.get('formula') or not re.search(r'负值|负数|负基数|negative',q,re.I) or not re.search(r'同一公式|同样|照算|保留符号|same|sign',q,re.I) or re.search(r'归零|置零|绝对值|不计算|额外|例外',q):
+            if r.get('formula') or not signed_value_policy_proof(r['quote']):
                 raise ProgramError('负值规则不是已证明的同一有符号运算；保留其独立资金义务',owner='hold_policy',kind='coverage',rules=[rid])
         else:separate=True
     if separate:return None

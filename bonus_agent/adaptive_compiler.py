@@ -5278,13 +5278,18 @@ class AdaptiveCompiler:
 
     def _apply_rule_ownership_overrides(self,units,proposals,answer_key):
         result=deepcopy(proposals)
-        for rid,record in self.state.get('adaptive_rule_route_overrides',{}).items():
+        from bonus_agent.commission_chain import ownership_route_epoch
+        from bonus_agent.adaptive_audit import deep_receipt
+        inherited=self.state.get('prior_rule_route_overrides',{});prior=inherited.get('records',{}) if inherited.get('epoch')==ownership_route_epoch(self.state) else {}
+        routes={rid:(p.get('record',{}),p.get('spec',{}),p.get('receipt',{}),True) for rid,p in prior.items()}
+        routes.update({rid:(record,self.state.get('specs',{}).get(record.get('task'),{}),self.state.get('receipts',{}).get(record.get('task'),{}),False)
+                       for rid,record in self.state.get('adaptive_rule_route_overrides',{}).items()})
+        for rid,(record,actual,receipt,archived) in routes.items():
             uid,_,ordinal=rid.rpartition(':')
             unit=units.get(uid);selected=result.get(uid)
             if not unit or unit.get('authority') or not selected or not ordinal.isdigit():continue
-            if record.get('identity')!=self.state.get('identity') or record.get('answer_key')!=answer_key or record.get('source_digest')!=fingerprint(unit):continue
-            task=record.get('task');receipt=self.state.get('receipts',{}).get(task,{})
-            actual=self.state.get('specs',{}).get(task,{})
+            if (not archived and record.get('identity')!=self.state.get('identity')) or record.get('answer_key')!=answer_key or record.get('source_digest')!=fingerprint(unit):continue
+            if archived and not deep_receipt(receipt):continue
             assignment=actual.get('assignments',{}).get(rid) if isinstance(actual,dict) else None
             if receipt.get('status')!='PASS' or receipt.get('reviewer') in (None,'程序') or receipt.get('output')!=fingerprint(actual) or assignment!=record.get('assignment'):continue
             index=int(ordinal)-1
@@ -5292,6 +5297,11 @@ class AdaptiveCompiler:
             if not 0<=index<len(clauses) or self._ownership_clause_identity(clauses[index])!=record.get('clause_digest'):continue
             clauses[index].update(level=assignment['level'],operation=assignment['operation'])
             clauses[index].pop('phase',None)
+            if archived and rid not in self.state.setdefault('adaptive_revalidated_routes',{}):
+                proof={'original_task':record.get('task'),'actual_source_digest':record['source_digest'],'actual_review_digest':fingerprint(receipt),
+                    'old_phase':record['old_phase'],'new_phase':record['new_phase'],'action':'相同组织、原件、财务答复及原文义务；仅复用已真实独立审核的责任分配，当前编译及完整覆盖仍须验证'}
+                self.state['adaptive_revalidated_routes'][rid]=proof
+                self.event('adaptive/rules/previous_route_revalidated',True,{'rule':rid,**proof})
         return result
 
     def repair_rule_ownership(self,exc):
@@ -5910,16 +5920,18 @@ class AdaptiveCompiler:
             funding_witness={}
             source_funding=recognize_residual_funding(phase_rules,diagnostic=funding_witness) if phase=='hold_policy' else None
             if phase=='hold_policy' and source_funding is None:
-                from bonus_agent.adaptive_funding import complete_residual_companions
+                from bonus_agent.adaptive_funding import complete_residual_companions,signed_value_policy_proof
                 source_funding=recognize_residual_funding(phase_rules,diagnostic=funding_witness,extended=True,allow_partial=True)
                 if source_funding and source_funding.get('unclassified_rules'):
                     pending=source_funding;additional=pending['unclassified_rules']
                     decision=self.ask('adaptive/hold_policy/residual_companions',phase,
                         {'verified_topology':{k:v for k,v in pending.items() if k!='rules'},
                          'actual_original_core':{rid:phase_rules[rid]['quote'] for rid in phase_rules if rid not in additional},
-                         'additional_original_clauses':{rid:{'quote':phase_rules[rid]['quote'],'formula':phase_rules[rid].get('formula')} for rid in additional}},
+                         'additional_original_clauses':{rid:{'quote':phase_rules[rid]['quote'],'formula':phase_rules[rid].get('formula')} for rid in additional},
+                         'actual_signed_value_policy_proofs':{rid:p for rid in additional if not phase_rules[rid].get('formula') and (p:=signed_value_policy_proof(phase_rules[rid]['quote']))}},
                         '当前资金图的真实原文已经证明无条件扣减、条件暂扣余额、正常归属和舍入的共同结构。只核对未分类的真实补充原文，不能创造数值、改写条件或根据计算结果倒推。'
                         '逐条分配责任：same_risk_formula=重复声明同一实际扣减的完整字面公式，其余文字仅确认现有加法、余额条件、闭合；confirmed_same_graph=明确引用并沿用已展示的现行分类规则，不另增条件；signed_values=明确负值也按同一算式保留符号；separate=有新的独立扣减、条件、金额、舍入等，现有资金图不足。真实不同义务必须选separate，不能为求通过而丢弃。'
+                        'actual_signed_value_policy_proofs含程序从完整原文核对的有符号算式和禁止擅自归零等保护语句；禁止归零不是另一个归零公式。该原文仍是实际资金和人员后续复算的义务。若还有真实独立动作，指出完整原文，不新增未写明的动作或字段。'
                         '返回{"assignments":{"每个additional_original_clauses实际ID":{"quote":"完整真实原文","effect":"上述枚举","reason":"为何是同一原文义务或不同计算"}}}。独立复核逐条核对，不接受遗漏。重复字面公式随后还须通过程序实际结构等价验证。',
                         lambda v:complete_residual_companions(pending,phase_rules,v))
                     source_funding=complete_residual_companions(pending,phase_rules,decision)

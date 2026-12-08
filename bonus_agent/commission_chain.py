@@ -699,6 +699,36 @@ def source_binding_epoch(state):
         'answers':[(q.get('id'),q.get('answer'),q.get('withdrawn')) for q in state.get('questions',[]) if q.get('answer')]})
 
 
+def ownership_route_epoch(state):
+    return fingerprint({'source':source_binding_epoch(state),'scheme':scheme_name(state),'award_target':state.get('award_target','')})
+
+
+def retained_ownership_routes(stored,reviewer):
+    """Retain real independently corrected routing, not amount contracts.
+
+    A technical-only update must not resurrect the original misclassification.
+    The exact material/order/organization/decision scope, original unit and
+    clause digest, actual reviewed assignment and prior outcome are required.
+    Current canonicalization and coverage still apply to every reused route.
+    """
+    from bonus_agent.adaptive_audit import deep_receipt
+    epoch=ownership_route_epoch(stored);result={};prior=stored.get('prior_rule_route_overrides',{})
+    if prior.get('epoch')==epoch:
+        for rid,item in prior.get('records',{}).items():
+            receipt=item.get('receipt',{});spec=item.get('spec');record=item.get('record',{})
+            if (deep_receipt(receipt) and receipt.get('reviewer')==reviewer and isinstance(spec,dict)
+                    and receipt.get('output')==fingerprint(spec) and spec.get('assignments',{}).get(rid)==record.get('assignment')):
+                result[rid]=copy.deepcopy(item)
+    for rid,record in stored.get('adaptive_rule_route_overrides',{}).items():
+        task=record.get('task');spec=stored.get('specs',{}).get(task);receipt=stored.get('receipts',{}).get(task,{})
+        if not isinstance(spec,dict) or not deep_receipt(receipt) or receipt.get('reviewer')!=reviewer or receipt.get('output')!=fingerprint(spec):continue
+        if record.get('identity')!=stored.get('identity') or spec.get('assignments',{}).get(rid)!=record.get('assignment'):continue
+        outcome=next((e for e in reversed(stored.get('events',[])) if e.get('node')==task+'/outcome' and e.get('status')=='PASS'
+            and e.get('result',{}).get('moved',{}).get(rid)=={k:record.get(k) for k in ('old_phase','new_phase')}),None)
+        if outcome:result[rid]={'record':copy.deepcopy(record),'spec':copy.deepcopy(spec),'receipt':copy.deepcopy(receipt),'outcome_digest':fingerprint(outcome)}
+    return {'epoch':epoch,'records':result} if result else {}
+
+
 def retained_pending_source_drafts(stored,reviewer):
     """Keep real locally-validated source REVISE work as a draft, not a PASS.
 
@@ -1247,6 +1277,8 @@ def run_chain(llm,paths,out,*,scenario,period=None,answers=None,resume=True,max_
                     for k in ('revision_id','revision_owners','revision_affected'):
                         if k in stored:state[k]=copy.deepcopy(stored[k])
                     epoch=source_binding_epoch(stored);state['prior_binding_epoch']=epoch
+                    if routes:=retained_ownership_routes(stored,getattr(getattr(llm,'checker_llm',None),'name','')):
+                        state['prior_rule_route_overrides']=routes
                     inherited_audits=stored.get('prior_source_audits',{}) if stored.get('prior_binding_epoch')==epoch else {}
                     state['prior_source_audits']={'epoch':epoch,'sources':copy.deepcopy(stored.get('adaptive_rule_sources',{})),
                         'audits':{**copy.deepcopy(inherited_audits.get('audits',{})),**copy.deepcopy(stored.get('source_obligation_audits',{}))}}
