@@ -2450,6 +2450,8 @@ def run_chain(llm,paths,out,*,scenario,period=None,answers=None,resume=True,max_
                     if pending_deep_review.get('effective_repair_reconciliation'):
                         review_data['effective_repair_reconciliation']=pending_deep_review['effective_repair_reconciliation']
                         review_data['repair_verification_instruction']+=' 上次建议的部分字段未实际生效或仅改变说明文字。逐项核对before、requested、effective和本版实际原文/程序证据。若有效合同本来正确，应解释依据并PASS；若仍有错误，提出不同且可执行、能改变真实错误值的修订。不要再次要求已经被规范化拒绝的同一改变。'
+                        if any(v.get('actual_linked_source_ownership') for v in pending_deep_review['effective_repair_reconciliation']):
+                            review_data['repair_verification_instruction']+=' 对actual_linked_source_ownership所证实的真实父行，独立核对其原文ID和单独审核状态；不要复制其他真实原文的引文到当前字段列表。'
                 if adaptive and feedback:
                     try:responsibility=json.loads(feedback) if isinstance(feedback,str) else feedback
                     except (ValueError,TypeError):responsibility={}
@@ -2590,6 +2592,13 @@ def run_chain(llm,paths,out,*,scenario,period=None,answers=None,resume=True,max_
                         if not route_conflicts:
                             effective_conflicts=repairs.effective_repair_conflicts(before_repair,requested_repair,draft)
                             if effective_conflicts:
+                                if links:=review_data.get('program_verified_report_field_contexts'):
+                                    from bonus_agent.adaptive_rules import normalized
+                                    for conflict in effective_conflicts:
+                                        path=conflict.get('path',[])
+                                        link=links.get(path[1]) if len(path)>1 and path[0]=='units' else None
+                                        if link and normalized(link['linked_source_quote']) in normalized(dump(conflict.get('requested'))):
+                                            conflict['actual_linked_source_ownership']=copy.deepcopy(link)
                                 prior_effective=(pending_deep_review or {}).get('effective_repair_reconciliation',[])
                                 prior_keys={repairs.effective_conflict_key(v) for v in prior_effective}
                                 repeated=any(repairs.effective_conflict_key(v) in prior_keys for v in effective_conflicts)

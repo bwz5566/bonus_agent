@@ -1815,6 +1815,26 @@ def test_source_review_focus_distinguishes_funding_action_from_membership_predic
     assert not verified_primary_funding_action_routes({'R':{'text':'某角色未分配金额计入事业部奖金包','file':'policy','where':'1'}})
 
 
+def test_report_field_context_is_separately_owned_source_not_an_extra_quote():
+    from bonus_agent.adaptive_rules import mark_contiguous_report_fields
+    from bonus_agent.adaptive_source_semantics import source_rule_review_projection,source_rule_review_instructions
+    from bonus_agent.adaptive_compiler import preflight_rule_candidate
+    h='2. 计算列（每列都写成 Excel 公式，引用本行单元格和参数表）：';f='订单应得金额、质量暂扣、实际应发金额。'
+    units={'header':{'file':'report.md','where':'第8行','text':h},'field':{'file':'report.md','where':'第9行','text':f}}
+    mark_contiguous_report_fields(units);assert units['field']['report_field_list']['text']==h
+    draft=deepcopy(units);visible,links=source_rule_review_projection(units,{'field':units['field']},{})
+    assert visible['field']['text']==f and 'text' not in visible['field']['report_field_list'] and units==draft
+    link=links['field'];assert link['owned_quote']==f and link['linked_source_unit']=='header' and link['linked_source_quote']==h
+    assert link['linked_source_status']=='separate_source_requires_review' and link['linked_source_is_not_owned_quote']
+    guidance=source_rule_review_instructions({'units':visible,'program_verified_report_field_contexts':links})
+    assert 'program_verified_report_field_contexts' in guidance and '不复制' in guidance
+    candidate={'units':{'field':{'disposition':'output','reason':'包含上下文标题','clauses':[{'quote':h,'meaning':h,'kind':'output','level':'report','operation':'report'},{'quote':f,'meaning':f,'kind':'output','level':'report','operation':'report'}]}}}
+    preflight_rule_candidate({'field':units['field']},candidate)
+    assert [c['quote'] for c in candidate['units']['field']['clauses']]==[f]
+    ambiguous={**units,'duplicate':deepcopy(units['header'])};_,bad=source_rule_review_projection(ambiguous,{'field':units['field']},{})
+    assert not bad
+
+
 def test_progressive_policy_rejects_whole_rate_times_base():
     from bonus_agent.adaptive_compiler import verify_progressive_amounts
     rules={'R1':{'quote':'实际阶梯金额按超额累进计算。'}}

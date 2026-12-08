@@ -440,6 +440,42 @@ def effective_source_review_semantics(units,candidate):
     return result
 
 
+def source_rule_review_projection(all_units,chunk,unit_proofs=None):
+    """Separate owned source text from a linked physical source context.
+
+    A continuation row does not own the preceding report heading. Prove the
+    exact other source unit and its independent coverage, rather than letting
+    a repeated context excerpt look like a second required quotation.
+    The actual units used by the compiler remain untouched.
+    """
+    from bonus_agent.adaptive_audit import deep_receipt
+    visible=deepcopy(chunk);links={};unit_proofs=unit_proofs or {}
+    locations={}
+    for sid,u in all_units.items():
+        if u.get('superseded_entirely'):continue
+        key=(u.get('file'),u.get('where'),u.get('active_text',u.get('text','')))
+        locations.setdefault(key,[]).append(sid)
+    for uid,unit in chunk.items():
+        context=unit.get('report_field_list')
+        if not isinstance(context,dict) or not isinstance(context.get('text'),str):continue
+        candidates=locations.get((context.get('file'),context.get('where'),context['text']),[])
+        if len(candidates)!=1 or candidates[0]==uid:continue
+        sid=candidates[0];own=unit.get('active_text',unit['text']);header=all_units[sid]
+        if normalized(own)==normalized(context['text']):continue
+        link={'owned_quote':own,'owned_location':{'file':unit.get('file'),'where':unit.get('where')},
+              'linked_source_unit':sid,'linked_source_quote':context['text'],
+              'linked_source_location':{'file':context.get('file'),'where':context.get('where')},
+              'linked_source_is_not_owned_quote':True,'linked_source_status':'separate_source_requires_review',
+              'explanation':'这是连续报表字段所属的实际父标题/公式要求。父行是真实独立原文ID，按自己的原文责任覆盖；当前子行只登记自身实际字段，不复制父行引文或把父行当成缺失。完整报表仍须执行全部独立原文及回读。'}
+        prior=unit_proofs.get(sid,{});receipt=prior.get('receipt',{});proposal=prior.get('proposal',{})
+        if (prior.get('digest')==fingerprint(header) and deep_receipt(receipt) and not receipt.get('semantic_review',{}).get('simulated') and
+            any(normalized(c.get('quote',''))==normalized(context['text']) and c.get('phase')=='export' for c in proposal.get('clauses',[]) if isinstance(c,dict))):
+            link.update(linked_source_status='separate_source_already_independently_reviewed',linked_source_receipt={'task':prior.get('task'),'receipt_digest':fingerprint(receipt)})
+        links[uid]=link
+        visible[uid]['report_field_list']={'file':context.get('file'),'where':context.get('where'),'linked_source_unit':sid,'context_only':True}
+    return visible,links
+
+
 def source_rule_review_instructions(packet):
     """Build a focused prompt for this actual source packet, not all phases.
 
@@ -448,7 +484,7 @@ def source_rule_review_instructions(packet):
     current evidence, and applies only to the exact source IDs/quotes there.
     """
     base=(
-        '只覆盖当前一小组实际原文，不构造金额合同或猜测节点名称。保留所有真实条件、例外、参数、范围和资金/人员义务，不能将实际义务作背景省略。引用真实unit.text或active_text内连续原文；多行可用source_line实际行号或连续行号列表。标题、纯说明context必须clauses=[]并说明理由。每个原文单元恰一项；一个条款对应一个实际义务，不能虚构公式。\n'
+        '只覆盖当前一小组实际原文，不构造金额合同或猜测节点名称。保留所有真实条件、例外、参数、范围和资金/人员义务，不能将实际义务作背景省略。引用仅能来自该unit.text或active_text内连续原文；title、table_header及明确的其他来源关联是只读上下文，不能把另一个原文ID的引文复制成本单元义务。多行可用source_line实际行号或连续行号列表。标题、纯说明context必须clauses=[]并说明理由。每个原文单元恰一项；一个条款对应一个实际义务，不能虚构公式。\n'
         'level仅source/primary/person/report；source为物理原始表、字段关联、主集合、完整性，primary为真实主对象上的计算、比率、条件及资金处理，person为确认后的归属、身份、角色和个人汇总（实际去向也可为组织或未分配），report为结果输出。kind仅policy/formula/table/validation/output；原生数值或费率表行通常table。operation仅population主集合、binding字段关联、calculation普通指标、adjustment前置调节值或状态、funding主对象资金动作、assignment确认后归属、validation实际校验、parameter制度参数、report输出；程序据level和operation派生内部路由。勿将责任标签当作已执行金额。主对象资金动作与条件指标、确认后人员归属不同；直接核对实际原文的作用和金额范围。\n'
         '原生制度表table_header/title只是实际上下文；参数进入真正消费指标，物理输入单位属source/binding。authority.owner若存在仅为实际财务指定的责任，程序派生其phase。币种、税前税后声明及已证实纯文档交叉引用为report/report，不变成额外数值参数。实际计奖期间属source/population。跨主对象与人员层的段落分别登记各自真实义务。若active_text存在仅它有效。\n'
         '逐个实际ID输出{"units":{ID:{"disposition":"operative/context/output","reason":"真实理由","clauses":[{"quote":"实际连续原文","meaning":"真实义务","level":"source/primary/person/report","operation":"population/binding/calculation/adjustment/funding/assignment/validation/parameter/report","kind":"policy/formula/table/validation/output"}]}}}。')
@@ -460,6 +496,7 @@ def source_rule_review_instructions(packet):
         'program_verified_funding_conditions':'仅该证明列出的完整清单成员原文属于前置状态计算。coefficient_policy/primary/adjustment可生成实际成员bool，不是数值系数或资金扣减；hold_policy在后续实际消费状态。不得把这些原文改为funding，也不得将此结论扩展到其他明确的资金动作；键、例外及实际金额仍须绑定复验。',
         'program_verified_primary_funding_actions':'仅该证明列出的实际原文明确要求主对象资金处理动作。条件可以由上游状态提供，funding是后续hold_policy实施资金义务的责任标签，不表示抽取节点已经计算金额。不能把实际资金动作弱化成仅生成bool；保留真实动作和金额范围，必要时纠正仅说明前置状态的候选meaning。',
         'program_verified_report_formula_contexts':'真实Excel公式列示及输出字段，保留完整公式和输出义务。按实际输出字段绑定、写入和回读；report/report或真实report/validation，kind可formula/policy/output，不另填执行formula字段。不要因输出附带算式重复计算主对象或人员金额。',
+        'program_verified_report_field_contexts':'仅此已证明的连续报表字段父子来源关系：owned_quote是本单元唯一实际引文；linked_source_quote是另一个真实原文ID的上下文，该父行的公式/输出要求由它自己的源规则独立覆盖。子行不复制父行、不因父行未出现在当前候选而判定遗漏；完整报表仍实际执行两者并核验。若父行状态已独立审核，不能重复要求登记同一引文。',
         'program_verified_endpoint_policies':'仅此实际原生阶梯表和已明确本期端点原文/物理轴。表内明确比较符号优先，未标注共享边界按实际确认方向复算，不重复询问或扩展到其他表、负数、累进算法和未来期间。',
         'program_verified_recipient_destinations':'仅此实际缺位角色的已有份额归属组织奖金包/待分配，person/assignment是确认后归属账，不是减少主对象已批准金额，也不限于实名个人。核对份额范围、条件及实际去向并保持全额闭合，不按接收方名称换内部路由。',
         'program_observed_literal_formulas':'实际字面算术表达式；不得漏摘或改写，也不代表已涵盖只含变量或常数的赋值。',
