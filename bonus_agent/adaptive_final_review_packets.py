@@ -45,6 +45,15 @@ def _references(expr):
         for x in expr:yield from _references(x)
 
 
+def _file_codes(value,directory):
+    """Only compressed file IDs actually present in this packet."""
+    if isinstance(value,dict):
+        if isinstance(value.get('file'),str) and value['file'] in directory:yield value['file']
+        for v in value.values():yield from _file_codes(v,directory)
+    elif isinstance(value,list):
+        for v in value:yield from _file_codes(v,directory)
+
+
 def _rule_context(data,rule_ids):
     metrics=data.get('funding_expressions',{});relevant={k for k,v in metrics.items() if set(v.get('rules',[]))&rule_ids};todo=list(relevant)
     while todo:
@@ -123,6 +132,10 @@ def verify_final_partition(data,facets,*,owner='basis_review'):
         if meta['full_input_digest']!=full or meta['primary_digest']!=fingerprint(primary) or meta['id']!=f['id'] or meta['owned_paths']!=f['owned_paths'] or meta['facet_count']!=len(facets) or fingerprint(f['input'])!=f['input_digest'] or any(f['input'].get(k)!=v for k,v in primary.items()):
             raise ProgramError('最终审核片段与实际输入指纹或原文值不一致',owner=owner,kind='coverage')
         feedback_ids,ticket_ids=_resolution_ids(primary)
+        directory=data.get('source_files') or {}
+        sources=f['input'].get('source_files') or {};local=f['input'].get('facet_source_files') or {}
+        if any(code not in directory or directory[code]!=name for code,name in local.items()) or any((local.get(code) or sources.get(code))!=directory[code] for code in set(_file_codes(f['input'],directory))):
+            raise ProgramError('最终审核片段缺少实际引用的文件名映射或与原目录不一致',owner=owner,kind='coverage')
         if meta.get('feedback_request_ids')!=feedback_ids or meta.get('repair_ticket_ids')!=ticket_ids:
             raise ProgramError('最终审核片段的反馈/反例ID不属于实际拥有的请求',owner=owner,kind='coverage')
         if feedback_ids:
@@ -208,12 +221,18 @@ def final_review_facets(data,*,target_tokens=14000):
             context(_rule_context(data,rule_ids))
             for name in ('rule_coverage','coverage','identity_source_rules'):
                 if name in data:context({name:data[name]})
+        # Large source directories are themselves partitioned. A rule slice
+        # still needs the exact local IDs it contains, never a partial
+        # directory that makes a real source look as if it were missing.
+        directory=data.get('source_files') or {};present=packet.get('source_files') or {}
+        missing={code:directory[code] for code in sorted(set(_file_codes(packet,directory))) if present.get(code)!=directory[code]}
+        if missing:packet['facet_source_files']=missing
         fid=group.replace(':','_')+'_'+fingerprint(paths)[:12]
         feedback_ids,ticket_ids=_resolution_ids(primary)
         meta={'id':fid,'scope':group,'full_input_digest':full,'primary_digest':fingerprint(primary),'owned_paths':[list(p) for p in paths],
             'facet_count':len(raw),'read_only_context_keys':sorted(set(packet)-set(primary)),
             'feedback_request_ids':feedback_ids,'repair_ticket_ids':ticket_ids,
-            'instruction':'只核对本片拥有的真实路径及相关只读上下文。列表若分片按owned_paths的真实原始下标，不是全表；其他原文/对象由其他片独立审核。全部片段才构成完整财务复核。'}
+            'instruction':'只核对本片拥有的真实路径及相关只读上下文。列表若分片按owned_paths的真实原始下标，不是全表；其他原文/对象由其他片独立审核。source_files及facet_source_files还原本片实际来源文件名；原文中保留的完整文件名无需再次分配短ID。全部片段才构成完整财务复核。'}
         packet['final_review_facet']=meta
         facets.append({'id':fid,'owned_paths':meta['owned_paths'],'input':packet,'input_digest':fingerprint(packet)})
     verify_final_partition(data,facets)

@@ -123,6 +123,24 @@ def test_explicit_other_group_material_cannot_use_configured_third_group_guides(
         prepare_author_case(registry,'department_commission',[],tmp_path/'unknown')
 
 
+def test_organization_scope_normalizes_group_variants_and_respects_explicit_departments(tmp_path):
+    from bonus_agent.scenarios.scope import normalize_organization,validate_organization_materials
+    assert normalize_organization('第３事業群 / 工程部')=='第三事业群/工程部'
+    shared=tmp_path/'第三事业群与第四事业群联合提成制度.md'
+    shared.write_text('# 第3事业群与第四事业群联合提成制度\n共同适用条款与专属条款均单独列示。','utf8')
+    validate_organization_materials('第三事业群',[shared])
+    wrong=tmp_path/'部门制度.md';wrong.write_text('# 第三事业群提成奖\n适用范围：第三事业群/生产部\n本期奖金按实际制度核算。','utf8')
+    validate_organization_materials('第三事业群',[wrong])  # broad group must retain department conditions
+    with pytest.raises(ValueError,match='生产部'):
+        validate_organization_materials('第三事业群/工程部',[wrong])
+    with pytest.raises(ValueError,match='生产部'):
+        validate_organization_materials('工程部',[wrong])
+    validate_organization_materials('第3事业群/生产部',[wrong])
+    separate=tmp_path/'另一事业群制度.md';separate.write_text('# 第三事业群与第四事业群联合制度\n适用范围：第四事业群','utf8')
+    with pytest.raises(ValueError,match='第四事业群'):
+        validate_organization_materials('第三事业群',[separate])
+
+
 def test_organization_scope_is_bound_to_review_and_financial_contract_identity():
     from bonus_agent.adaptive_compiler import AdaptiveCompiler
     from bonus_agent.adaptive_source_semantics import source_rule_review_instructions

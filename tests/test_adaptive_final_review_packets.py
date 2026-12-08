@@ -11,6 +11,37 @@ from bonus_agent.recovery import fingerprint
 from bonus_core.engine.adaptive import ProgramError
 
 
+def test_settlement_source_directory_includes_every_presented_upstream_and_roster_rule():
+    from bonus_agent.adaptive_compiler import compact_settlement_review_sources
+    def record(name,phase):return {'clause':{'quote':'实际原文','phase':phase,'source':{'file':name,'where':name+'/第3行'}},'components':[]}
+    basis={'rule_coverage':{'b1':record('实际材料范围.md','reference_mapping'),'b2':record('实际制度.pptx','hold_policy'),
+                            'b3':record('真实姓名说明.md','project_policy'),'b4':record('不属于本节点的计算.md','coefficient_policy')}}
+    settlement={'rule_coverage':{'s1':record('实际制度.pptx','roster'),'s2':record('本期名单.xlsx','roster')}}
+    packet=compact_settlement_review_sources(basis,settlement,{'b3':{'quote':'实际原文'}})
+    assert set(packet['source_files'].values())=={'实际材料范围.md','实际制度.pptx','真实姓名说明.md','本期名单.xlsx'}
+    for field,records in (('coverage',settlement['rule_coverage']),('rule_coverage',{k:v for k,v in basis['rule_coverage'].items() if k!='b4'})):
+        for rid,row in packet[field].items():
+            row=row.get('clause',row);actual=row['source'];original=records[rid]['clause']['source']
+            assert packet['source_files'][actual['file']]==original['file'] and actual['where']=='第3行'
+    assert packet['coverage']['s1']['clause']['source']['file']==packet['rule_coverage']['b2']['source']['file']
+    for facet in final_review_facets(packet,target_tokens=500):
+        for field in ('rule_coverage','coverage'):
+            for row in facet['input'].get(field,{}).values():
+                source=row.get('clause',row)['source'];assert (facet['input'].get('source_files',{})|facet['input'].get('facet_source_files',{}))[source['file']]==packet['source_files'][source['file']]
+
+
+def test_split_final_source_directory_keeps_exact_local_file_aliases():
+    directory={f'D{i}':f'{i}真实制度和材料来源'*18+'.md' for i in range(80)}
+    data={'source_files':directory,'rule_coverage':{'R1':{'quote':'实际原文','phase':'reference_mapping','source':{'file':'D77','where':'第3行'}}}}
+    facets=final_review_facets(data,target_tokens=600)
+    selected=next(f for f in facets if f['input'].get('rule_coverage'))
+    assert selected['input']['facet_source_files']=={'D77':directory['D77']}
+    selected['input']['facet_source_files']['D77']='错误文件.md'
+    selected['input_digest']=fingerprint(selected['input'])
+    with pytest.raises(ProgramError,match='文件名映射'):
+        verify_final_partition(data,facets)
+
+
 @settings(max_examples=15,deadline=None)
 @given(n=st.integers(2,45),size=st.integers(20,350),target=st.integers(300,1600))
 def test_final_partition_preserves_all_original_paths_and_requires_each_deep_receipt(n,size,target):

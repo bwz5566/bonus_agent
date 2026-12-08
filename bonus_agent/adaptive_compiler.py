@@ -1273,6 +1273,16 @@ def compact_review_coverage(records,*,nested=False,source_files=None):
     return result
 
 
+def compact_settlement_review_sources(basis,settlement,identity_rules):
+    """One actual source directory for the presented upstream and roster rules."""
+    file_index={}
+    coverage=compact_review_coverage(settlement['rule_coverage'],nested=True,source_files=file_index)
+    upstream={rid:v for rid,v in basis.get('rule_coverage',{}).items()
+              if v['clause'].get('phase') in ('scope_mapping','reference_mapping','hold_policy') or rid in identity_rules}
+    rule_coverage=compact_review_coverage(upstream,source_files=file_index)
+    return {'coverage':coverage,'rule_coverage':rule_coverage,'source_files':{code:file for file,code in file_index.items()}}
+
+
 def compact_review_checks(checks):
     return {k:({'count':len(v),'source_examples':v[:3],'full_rows_retained_locally':True}
                if isinstance(v,list) and len(v)>8 else v) for k,v in checks.items()}
@@ -7012,9 +7022,8 @@ class AdaptiveCompiler:
         for row in named:same_names[row['name']].append(row['id'])
         duplicate_names={name:ids for name,ids in same_names.items() if len(ids)>1}
         person_summary=[{k:r[k] for k in ('id','name','destination','raw','amount','attributed','entitled','destinations') if k in r} for r in settlement['people']]
-        file_index={};review_rules=compact_review_coverage(settlement['rule_coverage'],nested=True,source_files=file_index)
         role_fields=('role_id','role','person_id','name','destination','role_rate','share','raw','source')
-        payload={'funding':basis['funding'],'rounding':settlement['rounding'],'coverage':review_rules,'source_files':{v:k for k,v in file_index.items()},'checks':compact_review_checks(settlement['checks']),
+        payload={'funding':basis['funding'],'rounding':settlement['rounding'],**compact_settlement_review_sources(basis,settlement,identity_rules),'checks':compact_review_checks(settlement['checks']),
                  'global_settlement_totals':{k:settlement[k] for k in ('allocated','pending','residual') if k in settlement},
                  'recipient_amount_examples':person_summary if len(person_summary)<=40 else person_summary[:12],
                  'separate_event_rules':settlement.get('deferred_rules',[]),
@@ -7030,8 +7039,8 @@ class AdaptiveCompiler:
         # Do not merge every earlier prompt into personnel review. Provide
         # only the actual approved handoff's source rules and money views so
         # a real upstream discrepancy can be reported and precisely routed.
-        upstream={rid:v for rid,v in basis.get('rule_coverage',{}).items() if v['clause'].get('phase') in ('scope_mapping','reference_mapping','hold_policy') or rid in identity_rules}
-        payload['rule_coverage']=compact_review_coverage(upstream)
+        # compact_settlement_review_sources also registers the actual handoff
+        # and identity rule files, not just the downstream roster files.
         if checklists:={rid:r for rid,r in basis.get('source_assertion_proofs',{}).items() if r['kind']=='acceptance_checklist'}:
             payload['actual_acceptance_checklist']=checklists
         if settlement.get('shared_rounding_proof'):
