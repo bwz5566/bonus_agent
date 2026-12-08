@@ -63,6 +63,12 @@ def test_independent_department_actual_entry_keeps_scope_through_approval_and_ca
     assert done.status=='OK',done.error
     final=rv.state_of(cs.load_case(out));assert final['business_scope']==ctx.business_scope and rv.approval_matches(final)
     assert D(final['basis_view']['pool'])==D('108.80')
+    for filename in ('总额预核算.xlsx','result.xlsx'):
+        book=load_workbook(out/filename,read_only=True,data_only=True)
+        try:
+            values=dict(list(book['版本与审批'].values)[1:]);assert values['所属事业群/部门']=='工程部' and values['核算奖项']=='提成奖'
+            assert '不共享规则和记忆' in values['规则适用范围']
+        finally:book.close()
 
 
 def test_other_award_real_engine_uses_actual_scheme_and_report_after_human_gate(tmp_path):

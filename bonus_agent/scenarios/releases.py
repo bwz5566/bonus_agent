@@ -113,6 +113,11 @@ def publish(reg: Registry, scenario_id: str, template_dir: str | Path, by: str, 
     if not sc.acceptance:
         raise PublishError("没有验收用例，不能正式发布；请先配置独立期望结果及核算期间")
     src = Path(template_dir)
+    if sc.business_scope:
+        from bonus_agent import case as cs,commission_revision as rv
+        actual=rv.state_of(cs.load_case(src.parent,lightweight=True)) or {}
+        if actual.get('business_scope')!=sc.business_scope:
+            raise PublishError(f'模板未证明属于「{sc.display_name}」。旧未注明组织的模板或其他部门的模板不能直接发布到本场景；请从正确组织的原件重新编制、验收并确认。')
     try:
         tpl = Template.load(src)
     except TemplateError as e:

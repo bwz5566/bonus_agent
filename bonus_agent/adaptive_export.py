@@ -859,10 +859,18 @@ def write_adaptive_workbook(path,basis,settlement,state,*,layout=None,record_det
             head(versions,['版本字段','值']);approval=state.get('approval') or {}
             from bonus_agent.commission_revision import receipt_token
             vals={'报表格式':FORMAT,'执行程序':state['profile'],'规则/来源合同':fingerprint(contract_state),'总额金额指纹':state['basis_digest'],'确认凭据':receipt_token(state),'审批人':approval.get('by','尚未确认'),'财务修订':state.get('revision_id',''),'核算期间':state['period'],'Excel程序值说明':'条件查询是本版本冻结的选择；规则变化必须重新编制，不按编辑底稿绕过复核。'}
+            business_fields={}
+            if organization:=state.get('business_scope'):
+                business_fields={'所属事业群/部门':organization['organization'],'核算奖项':organization['award'],
+                                 '规则适用范围':'独立部门案卷（不共享规则和记忆）' if organization['mode']=='independent' else '本组织专用场景'}
+                vals.update(business_fields)
             for i,(k,v) in enumerate(vals.items(),1):versions.write_row(i,0,[k,str(v)])
         # Independent readback of the complete dynamic financial contract.
         cached=load_workbook(target,read_only=True,data_only=True)
         try:
+            if business_fields:
+                version_values=dict(list(cached['版本与审批'].values)[1:])
+                if any(version_values.get(k)!=v for k,v in business_fields.items()):raise ProgramError('Excel版次的实际组织/奖项范围回读不一致',owner='export',kind='check')
             if scope_rows and list(cached['奖项范围'].values)[1:]!=scope_rows:raise ProgramError('Excel奖项范围及排除依据回读不一致',owner='export',kind='check')
             actual_modes=[(row[0],row[4]) for row in list(cached['节点验收'].values)[1:]]
             if actual_modes!=review_mode_rows:raise ProgramError('Excel真实审核方式回读不一致',owner='export',kind='check')

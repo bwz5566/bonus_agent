@@ -363,6 +363,16 @@ def test_compute_blocks_on_input_errors(tmp_path, reg):
     assert not list((tmp_path / "r").glob("result*.xlsx"))
 
 
+def test_scoped_rule_publication_does_not_adopt_old_unscoped_template(tmp_path,reg):
+    out=confirmed_case(tmp_path)
+    pack=reg.get('demo_quarter').dir;config=pack/'scenario.yaml'
+    original=yaml.safe_load(config.read_text('utf8'));original.update(organization_scope='第三事业群/工程部',award_name='季度奖')
+    config.write_text(yaml.safe_dump(original,allow_unicode=True),'utf8')
+    with pytest.raises(rl.PublishError,match='模板未证明属于'):
+        rl.publish(reg,'demo_quarter',out/'template','财务乙')
+    assert not reg.releases('demo_quarter')
+
+
 def test_publish_refused_when_acceptance_fails(tmp_path, reg):
     out = confirmed_case(tmp_path)
     exp = reg.get("demo_quarter").file("acceptance/期望结果.xlsx")
