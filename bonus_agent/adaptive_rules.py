@@ -1507,6 +1507,41 @@ def verified_closed_debt_membership_routes(units):
     return result
 
 
+def verified_primary_funding_action_routes(units,candidate=None):
+    """Current explicit financial action, not merely an upstream condition.
+
+    Use the same actual money-flow recognizer and route validator as the
+    compiler. Only complete original single-action policy clauses qualify;
+    mixed/unknown clauses and other recipient/population effects are not
+    inferred. The proof describes the downstream obligation, not execution.
+    """
+    result={}
+    for uid,source in units.items():
+        if any(source.get(k) for k in ('authority','superseded_entirely','structural_header','administrative_preamble','report_declaration')):continue
+        raw=source.get('active_text',source['text']).strip()
+        if re.match(r'^(?:[-*]\s*|\d+[.、]\s*)?(?:例如|示例|举例|计算示例|旧规则|废止|作废|草案)',raw) or re.fullmatch(r'(?:计算|核算|分配|计奖)?(?:示例|举例|旧规则|废止规则|作废规则|草案)',normalized(source.get('title',''))):continue
+        clauses=candidate.get('units',{}).get(uid,{}).get('clauses',[]) if candidate is not None else [{'quote':raw,'kind':'policy','level':'primary'}]
+        for item in clauses:
+            quote=item.get('quote','');kind=item.get('kind','policy')
+            if not isinstance(quote,str) or not normalized(quote) or normalized(quote) not in normalized(raw):continue
+            if item.get('level') in ('person','report') or kind=='output' or explicit_formulas(quote) or literal_branch_pair(quote,require_complementary=False):continue
+            if explicit_closed_debt_membership(quote,raw) or len([x for x in re.split(r'[。；;]',quote.strip()) if x.strip()])!=1:continue
+            if not _primary_money_flow(quote,'',level='primary',kind=kind):continue
+            routes=[]
+            try:
+                for operation in ('adjustment','funding'):
+                    clause={'quote':quote,'meaning':quote,'kind':kind,'level':'primary','operation':operation}
+                    phase=route_clause(clause,source,None);routes.append((phase,clause['level'],clause['operation']))
+            except ProgramError:continue
+            if routes!=[('hold_policy','primary','funding')]*2:continue
+            if candidate is not None and (item.get('phase'),item.get('level'),item.get('operation'))!=routes[0]:continue
+            result.setdefault(uid,[]).append({'quote':quote,'file':source.get('file'),'where':source.get('where'),
+                'route_kind':'primary_funding_action','phase':'hold_policy','level':'primary','operation':'funding',
+                'effect_scope':'actual_primary_funding_before_approval','actual_execution_verified':False,
+                'explanation':'原文明确规定主对象资金的实际处理动作或去向，不只是生成上游状态。funding登记该条真实资金执行义务，不代表此原文抽取节点已经计算金额。条件可由上游布尔指标提供，但后续hold_policy必须执行原文资金动作、核验金额及闭合；不能因为包含条件就把整条资金处理规则改成仅布尔标记。'})
+    return result
+
+
 def verified_recipient_route_overwrites(units,routes,before,requested,effective):
     """Find actual reviewer changes that the executable route cancelled.
 
@@ -1541,8 +1576,8 @@ def verified_recipient_route_overwrites(units,routes,before,requested,effective)
 
 def verified_recipient_route_conflict_error(task,conflicts,plan):
     first=conflicts[0]
-    funding=any(x.get('proof',{}).get('route_kind')=='closed_debt_membership_predicate' for x in conflicts)
-    message='独立审核仍按业务资金义务名称要求改变已证明的前置欠款布尔状态路由，而实际金额扣减由后续资金节点执行；不能继续重复同一内部标签修订。' if funding else '独立审核仍要求改变已证明的角色份额归属路由；该修改会被实际程序规则覆盖，不能继续重复修订。'
+    kinds={x.get('proof',{}).get('route_kind') for x in conflicts}
+    message='独立审核仍混淆前置状态指标与实际资金动作的已证明责任路由；两者不能互相替代，不能继续重复同一内部标签修订。' if kinds.intersection({'closed_debt_membership_predicate','primary_funding_action'}) else '独立审核仍要求改变已证明的角色份额归属路由；该修改会被实际程序规则覆盖，不能继续重复修订。'
     return ProgramError(message,owner='scope_mapping',kind='contract',
         location=f'{first.get("file")} / {first.get("where")}',rules=list(dict.fromkeys(x['unit'] for x in conflicts)),
         details={'failure_code':'verified_rule_route_conflict','task':task,'verified_route_reconciliation':conflicts,

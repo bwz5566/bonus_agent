@@ -1790,6 +1790,31 @@ def test_review_projection_preserves_both_complete_literal_assignments(action):
     assert not complete_source_assignment_evidence({'U':{**units['U'],'title':'计算示例'}})
 
 
+@pytest.mark.parametrize('entity,action',[('项目','回款'),('合同','验收'),('订单','出货')])
+def test_source_review_focus_distinguishes_funding_action_from_membership_predicate(entity,action):
+    from bonus_agent.adaptive_rules import verified_primary_funding_action_routes,verified_closed_debt_membership_routes,verified_recipient_route_overwrites
+    from bonus_agent.adaptive_source_semantics import source_rule_review_instructions
+    from bonus_agent.adaptive_compiler import preflight_rule_candidate
+    raw=f'{entity}存在未{action}，整个{entity}冻结奖金发放';u={'A':{'text':raw,'file':'actual_rules.xlsx','where':'L1'}}
+    proof=verified_primary_funding_action_routes(u)['A'][0]
+    assert proof['phase']=='hold_policy' and proof['operation']=='funding' and proof['route_kind']=='primary_funding_action'
+    assert not verified_closed_debt_membership_routes(u)
+    draft={'units':{'A':{'disposition':'operative','reason':'实际冻结动作','clauses':[{'quote':raw,'meaning':raw,'level':'primary','operation':'funding','kind':'policy'}]}}}
+    preflight_rule_candidate(u,draft);request=deepcopy(draft);request['units']['A']['clauses'][0].update(operation='adjustment',phase='coefficient_policy')
+    out=deepcopy(request);preflight_rule_candidate(u,out)
+    assert verified_recipient_route_overwrites(u,{'A':[proof]},draft,request,out)
+    guidance=source_rule_review_instructions({'units':u,'program_verified_primary_funding_actions':{'A':[proof]}})
+    assert 'program_verified_primary_funding_actions' in guidance and 'program_verified_funding_conditions' not in guidance
+    assert 'program_verified_complete_formula_sources' not in guidance and 'program_verified_recipient_destinations' not in guidance
+    debt=f'以月份、编号匹配欠款清单；清单内{entity}冻结，未列{entity}不冻结。'
+    sources={'D':{'text':debt,'file':'debt.md','where':'1'}}
+    assert not verified_primary_funding_action_routes(sources)
+    predicate=verified_closed_debt_membership_routes(sources)
+    assert predicate and 'program_verified_funding_conditions' in source_rule_review_instructions({'units':sources,'program_verified_funding_conditions':predicate})
+    assert 'program_verified_primary_funding_actions' not in source_rule_review_instructions({'units':sources,'program_verified_funding_conditions':predicate})
+    assert not verified_primary_funding_action_routes({'R':{'text':'某角色未分配金额计入事业部奖金包','file':'policy','where':'1'}})
+
+
 def test_progressive_policy_rejects_whole_rate_times_base():
     from bonus_agent.adaptive_compiler import verify_progressive_amounts
     rules={'R1':{'quote':'实际阶梯金额按超额累进计算。'}}

@@ -1813,6 +1813,7 @@ def run_chain(llm,paths,out,*,scenario,period=None,answers=None,resume=True,max_
         if adaptive and name.startswith('adaptive/rules/') and isinstance(data.get('units'),dict):
             from bonus_agent.adaptive_rules import independent_source_units,validate_clause_chunk,validate_independent_obligations,reconcile_independent_source_candidate
             from bonus_agent.adaptive_compiler import preflight_rule_candidate
+            from bonus_agent.adaptive_source_semantics import source_rule_review_instructions
             audit_units=independent_source_units(data['units'])
             if audit_units:
                 claimed=data.get('program_verified_source_effects',{});proved={u:e for u,e in claimed.get('units',{}).items() if u in audit_units}
@@ -1824,6 +1825,7 @@ def run_chain(llm,paths,out,*,scenario,period=None,answers=None,resume=True,max_
                 complete_assignments={u:v for u,v in data.get('program_verified_complete_formula_sources',{}).items() if u in audit_units}
                 destination_routes={u:v for u,v in data.get('program_verified_recipient_destinations',{}).items() if u in audit_units}
                 funding_routes={u:v for u,v in data.get('program_verified_funding_conditions',{}).items() if u in audit_units}
+                funding_actions={u:v for u,v in data.get('program_verified_primary_funding_actions',{}).items() if u in audit_units}
                 audit_input={'period':label,'units':audit_units}
                 if proved:audit_input['program_verified_source_effects']={'version':claimed.get('version'),'units':proved}
                 if proved_links:audit_input['program_verified_nonexecuting_source_links']={'version':claimed_links.get('version'),'units':proved_links}
@@ -1834,6 +1836,7 @@ def run_chain(llm,paths,out,*,scenario,period=None,answers=None,resume=True,max_
                 if complete_assignments:audit_input['program_verified_complete_formula_sources']=complete_assignments
                 if destination_routes:audit_input['program_verified_recipient_destinations']=destination_routes
                 if funding_routes:audit_input['program_verified_funding_conditions']=funding_routes
+                if funding_actions:audit_input['program_verified_primary_funding_actions']=funding_actions
                 source_rechecks=repairs.pending_source_rechecks(state,audit_units)
                 if source_rechecks:
                     audit_input['actual_source_rechecks']={u:r['diagnostic'] for u,r in source_rechecks.items()}
@@ -1848,6 +1851,7 @@ def run_chain(llm,paths,out,*,scenario,period=None,answers=None,resume=True,max_
                     'reviewer':checker.name,'period':label,'answers':source_unit_answer_key(u,ws.questions),
                     **({'recipient_destination_routes':destination_routes[uid]} if uid in destination_routes else {}),
                     **({'funding_condition_routes':funding_routes[uid]} if uid in funding_routes else {}),
+                    **({'primary_funding_action_routes':funding_actions[uid]} if uid in funding_actions else {}),
                     **({'complete_source_assignments':complete_assignments[uid]} if uid in complete_assignments else {}),
                     **({'nonexecuting_source_link':proved_links[uid]} if uid in proved_links else {}),
                     **({'reference_formula_notation':proved_notations[uid]} if uid in proved_notations else {}),
@@ -1897,6 +1901,7 @@ def run_chain(llm,paths,out,*,scenario,period=None,answers=None,resume=True,max_
                         if complete_assignments:audit_input['program_verified_complete_formula_sources']={u:v for u,v in complete_assignments.items() if u in pending}
                         if destination_routes:audit_input['program_verified_recipient_destinations']={u:v for u,v in destination_routes.items() if u in pending}
                         if funding_routes:audit_input['program_verified_funding_conditions']={u:v for u,v in funding_routes.items() if u in pending}
+                        if funding_actions:audit_input['program_verified_primary_funding_actions']={u:v for u,v in funding_actions.items() if u in pending}
                     _,old_failure=prior_local_repair(audit_task,owner,audit_key)
                     audit_feedback=dump(old_failure) if old_failure else ''
                     audit_failures=set()
@@ -1905,7 +1910,7 @@ def run_chain(llm,paths,out,*,scenario,period=None,answers=None,resume=True,max_
                         # The independent reviewer derives its own duties from
                         # the actual source quotes before seeing Flash's work.
                         raw=ask(checker,audit_task,audit_input,
-                            instructions+'\n【独立原文核验】不看其他模型候选；先独立识别每个真实原文单元必须落实的义务，特别是排除、例外、条件判断、资金与人员去向。只引用连续实际原文，不能把会改变范围或金额的规则归背景。不要预测金额。输出完整units对象。',
+                            source_rule_review_instructions(audit_input)+'\n【独立原文核验】不看其他模型候选；先独立识别每个真实原文单元必须落实的义务，特别是排除、例外、条件判断、资金与人员去向。只引用连续实际原文，不能把会改变范围或金额的规则归背景。不要预测金额。输出完整units对象。',
                             feedback=audit_feedback,review=True,think=True,owner=owner,answer_ids=answer_ids)
                         source_review_proof=review_evidence(state['events'],audit_task,raw)
                         if not source_review_proof:
@@ -1989,9 +1994,10 @@ def run_chain(llm,paths,out,*,scenario,period=None,answers=None,resume=True,max_
                         if uid in complete_assignments:packet['program_verified_complete_formula_sources']={uid:complete_assignments[uid]}
                         if uid in destination_routes:packet['program_verified_recipient_destinations']={uid:destination_routes[uid]}
                         if uid in funding_routes:packet['program_verified_funding_conditions']={uid:funding_routes[uid]}
+                        if uid in funding_actions:packet['program_verified_primary_funding_actions']={uid:funding_actions[uid]}
                         audit_feedback='';audit_failures=set()
                         for attempt in range(SOURCE_REVIEW_ATTEMPTS):
-                            raw=ask(checker,task,packet,instructions+'\n【原文审核结论冲突，回到实际证据生产者】两份独立审核对同一实际原文是否产生核算义务意见相反。'
+                            raw=ask(checker,task,packet,source_rule_review_instructions(packet)+'\n【原文审核结论冲突，回到实际证据生产者】两份独立审核对同一实际原文是否产生核算义务意见相反。'
                                 '不能默认较早或较晚的判断正确，也不能把审核建议当作财务授权。重新核对本单元完整真实原文及相邻来源，区分条件、公式、费率、实际业务义务、标题和图表标签。'
                                 'actual_native_parameter_tables是与本原文同页或实际关联的原生表格证据。标题可能确定费率表的比较口径，即使不是单独公式，也必须保留该参数表实际对象、条件和关系，不能将其当成无关装饰。'
                                 '如果真实计算由关联的表和其他原文承担，不要重复新增一次调整；表格预览不代替后续完整参数核对。'
@@ -2415,8 +2421,15 @@ def run_chain(llm,paths,out,*,scenario,period=None,answers=None,resume=True,max_
                 review_data={**data,'independently_identified_source_obligations':source_audit} if source_audit else data
                 if adaptive and name.startswith('adaptive/rules/') and not invalid:
                     from bonus_agent.adaptive_source_semantics import effective_source_review_semantics
+                    from bonus_agent.adaptive_rules import verified_primary_funding_action_routes
                     if source_semantics:=effective_source_review_semantics(data.get('units',{}),draft):
                         review_data={**review_data,'program_verified_effective_source_semantics':source_semantics}
+                    if actions:=verified_primary_funding_action_routes(data.get('units',{}),draft):
+                        actual=copy.deepcopy(data.get('program_verified_primary_funding_actions',{}))
+                        for uid,values in actions.items():
+                            for value in values:
+                                if value not in actual.setdefault(uid,[]):actual[uid].append(value)
+                        review_data={**review_data,'program_verified_primary_funding_actions':actual}
                 if source_resolutions:
                     review_data={**review_data,'actual_source_audit_reconciliations':source_resolutions,
                         'source_audit_reconciliation_instruction':'本单元之前的独立审核已按实际原文重新核对；检查当前生效解释及全部真实条款。旧审核只作历史证据，不能再次当成必须执行的旧口径。'}
@@ -2427,7 +2440,13 @@ def run_chain(llm,paths,out,*,scenario,period=None,answers=None,resume=True,max_
                     review_data={**review_data,'applied_repair_plan':pending_deep_review['plan'],'repair_verification_instruction':'实际修订合同已通过程序校验；独立复查原反例及本版实际字段/公式，不能仅因补丁已执行就判定正确。'}
                     if pending_deep_review.get('route_reconciliation'):
                         review_data['verified_route_reconciliation']=pending_deep_review['route_reconciliation']
-                        review_data['repair_verification_instruction']='上次提出的内部路由标签未实际应用。请根据verified_route_reconciliation中每项实际原文、编译阶段及业务金额范围独立判断。角色份额路由的person/assignment包含组织奖金包和待分配，不等于实名员工；闭合欠款清单路由的coefficient_policy/adjustment先生成真实bool状态，不计算任何金额或比例，hold_policy才消费该状态冻结资金。若实际原文条件、资金范围、执行责任及去向正确，请核验实际生效合同，不重复要求同一标签。存在实质业务反例时必须指出不同原文条件、真实金额范围或实际执行缺失。'
+                        modes={x.get('proof',{}).get('route_kind') for x in pending_deep_review['route_reconciliation']}
+                        notes=['上次提出的内部路由标签未实际应用。只按verified_route_reconciliation中每项真实原文、编译阶段及业务金额范围独立判断。']
+                        if 'closed_debt_membership_predicate' in modes:notes.append('其中已证明的闭合清单成员谓词先生成真实bool状态，不计算金额或比例，后续资金节点消费。')
+                        if 'primary_funding_action' in modes:notes.append('其中已证明的实际主对象资金动作必须保留funding责任；条件由上游生成，但不得把实际资金动作弱化成仅布尔标记。抽取责任不代表已执行金额。')
+                        if modes-{'closed_debt_membership_predicate','primary_funding_action'}:notes.append('其中已证明的角色份额归属包含组织奖金包和待分配，不等于实名员工。')
+                        notes.append('如果原文条件、资金范围、责任和去向正确，请核验实际合同，不重复要求同一标签；真实业务反例指出不同原文条件、金额范围或实际执行缺失。')
+                        review_data['repair_verification_instruction']=''.join(notes)
                     if pending_deep_review.get('effective_repair_reconciliation'):
                         review_data['effective_repair_reconciliation']=pending_deep_review['effective_repair_reconciliation']
                         review_data['repair_verification_instruction']+=' 上次建议的部分字段未实际生效或仅改变说明文字。逐项核对before、requested、effective和本版实际原文/程序证据。若有效合同本来正确，应解释依据并PASS；若仍有错误，提出不同且可执行、能改变真实错误值的修订。不要再次要求已经被规范化拒绝的同一改变。'
@@ -2452,7 +2471,11 @@ def run_chain(llm,paths,out,*,scenario,period=None,answers=None,resume=True,max_
                 if segmented is not None:draft,review,facet_proof=segmented
                 else:
                     try:
-                        review=ask(checker,name,review_data,(review_instructions if review_instructions is not None else instructions)+('\n已授权规则必须按版本记录解释，不可用被明确替代的原口径否定新版本。' if rules else ''),candidate=draft,
+                        current_review_instructions=review_instructions if review_instructions is not None else instructions
+                        if adaptive and name.startswith('adaptive/rules/') and isinstance(review_data.get('units'),dict):
+                            from bonus_agent.adaptive_source_semantics import source_rule_review_instructions
+                            current_review_instructions=source_rule_review_instructions(review_data)
+                        review=ask(checker,name,review_data,current_review_instructions+('\n已授权规则必须按版本记录解释，不可用被明确替代的原口径否定新版本。' if rules else ''),candidate=draft,
                                    feedback=invalid if adaptive else invalid or (feedback if rejected_previous_review is None else ''),review=True,think=deep_review,owner=owner,
                                    candidate_validation={'status':'FAIL' if invalid else 'PASS','candidate_digest':fingerprint(draft)},
                                    rejected_previous_review=rejected_previous_review,split_on_length=adaptive and name in MAPPING_NODES and not invalid and mapping_review_needed(name,draft),answer_ids=answer_ids,
@@ -2522,22 +2545,28 @@ def run_chain(llm,paths,out,*,scenario,period=None,answers=None,resume=True,max_
                         plan['proposed_changes']=proposed_changes
                         plan['actual_changes']=candidate_changes(before_repair,draft)
                         state['adaptive_review_plans'][name]['plan']=plan
-                        if requested_repair is not None and (data.get('program_verified_recipient_destinations') or data.get('program_verified_funding_conditions')):
+                        route_fields=('program_verified_recipient_destinations','program_verified_funding_conditions','program_verified_primary_funding_actions')
+                        if requested_repair is not None and any(review_data.get(field) for field in route_fields):
                             from bonus_agent.adaptive_rules import verified_recipient_route_overwrites
-                            for field in ('program_verified_recipient_destinations','program_verified_funding_conditions'):
-                                route_conflicts.extend(verified_recipient_route_overwrites(data['units'],data.get(field,{}),before_repair,requested_repair,draft))
+                            for field in route_fields:
+                                route_conflicts.extend(verified_recipient_route_overwrites(data['units'],review_data.get(field,{}),before_repair,requested_repair,draft))
                         if route_conflicts:
                             prior_conflicts=(pending_deep_review or {}).get('route_reconciliation',[])
                             prior_keys={(x['unit'],x['quote']) for x in prior_conflicts}
                             repeated=any((x['unit'],x['quote']) in prior_keys for x in route_conflicts)
                             model_advice=plan.get('model_advice')
                             funding_conflict=any(x.get('proof',{}).get('route_kind')=='closed_debt_membership_predicate' for x in route_conflicts)
-                            recipient_conflict=any(x.get('proof',{}).get('route_kind')!='closed_debt_membership_predicate' for x in route_conflicts)
+                            funding_action_conflict=any(x.get('proof',{}).get('route_kind')=='primary_funding_action' for x in route_conflicts)
+                            recipient_conflict=any(x.get('proof',{}).get('route_kind') not in ('closed_debt_membership_predicate','primary_funding_action') for x in route_conflicts)
                             route_causes=[];route_changes=[];route_checks=[]
                             if funding_conflict:
                                 route_causes.append('审核把资金暂扣义务名称等同前置清单布尔条件的内部动作名称；谓词节点不执行金额扣减。')
                                 route_changes.append('核对原文清单内/未列条件及完整键来源，独立审核前置bool与后续资金消费的职责分离；保留其他真实例外及金额义务。')
                                 route_checks.extend(['前置条件仅计算实际清单成员bool，不剔除主对象或计算金额。','后续hold_policy实际消费该状态，执行全对象冻结与其他暂扣、资金闭合；若有实际例外不能使用未授权默认。'])
+                            if funding_action_conflict:
+                                route_causes.append('审核把原文真实资金动作误当仅前置状态，忽略了主对象后续资金执行责任。')
+                                route_changes.append('按实际原文明确资金动作及适用条件，保留资金执行责任并在后续按真实状态计算；必要时纠正候选对原文含义的说明。')
+                                route_checks.extend(['独立核对实际主对象资金动作及其金额范围，不把来源责任登记视为已计算资金。','后续实际验证条件绑定、执行资金动作及全对象金额闭合，不能仅有状态标记。'])
                             if recipient_conflict:
                                 route_causes.append('审核混淆非实名资金接收方与归属阶段的内部动作名称；程序执行的归属账路由保留了原始金额范围。')
                                 route_changes.append('核对原件的缺位条件、该角色已有份额及组织奖金包去向；重新独立审核实际归属合同，不把内部标签冲突当作资金修订。')

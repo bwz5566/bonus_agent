@@ -5452,7 +5452,7 @@ class AdaptiveCompiler:
         from bonus_agent.adaptive_recovery import pending_source_rechecks,mark_source_rechecked
         from bonus_agent.adaptive_audit import retainable_source_review,deep_receipt
         source_rechecks=pending_source_rechecks(self.state,units)
-        from bonus_agent.adaptive_rules import verified_recipient_destination_routes,verified_recipient_route_conflict_error,verified_closed_debt_membership_routes
+        from bonus_agent.adaptive_rules import verified_recipient_destination_routes,verified_recipient_route_conflict_error,verified_closed_debt_membership_routes,verified_primary_funding_action_routes
         from bonus_agent.commission_chain import source_binding_epoch
         # An irreducible semantic route conflict belongs to the actual source
         # clause, not to the hash of whatever batch happened to contain it.
@@ -5465,6 +5465,10 @@ class AdaptiveCompiler:
             actual_units={u:units[u] for u in {x['unit'] for x in prior} if u in units and u not in source_rechecks}
             current=verified_recipient_destination_routes(actual_units)
             for uid,routes in verified_closed_debt_membership_routes(actual_units).items():current.setdefault(uid,[]).extend(routes)
+            for uid,routes in verified_primary_funding_action_routes(actual_units).items():current.setdefault(uid,[]).extend(routes)
+            for uid,routes in verified_primary_funding_action_routes(actual_units,record.get('candidate')).items():
+                for route in routes:
+                    if route not in current.setdefault(uid,[]):current[uid].append(route)
             exact=[x for x in prior if x.get('proof') in current.get(x['unit'],[])]
             if exact:raise verified_recipient_route_conflict_error(task,exact,record['plan'])
         pending={};proofs=self.state.setdefault('adaptive_rule_unit_proofs',{})
@@ -5552,7 +5556,7 @@ class AdaptiveCompiler:
                 data['actual_source_rechecks']=rechecks
             from bonus_agent.adaptive_source_semantics import (actual_source_effect_witness,verified_nonexecuting_source_links,
                 verified_reference_formula_notations,verified_recipient_roster_collections,verified_report_formula_contexts,
-                source_effect_review_witness,complete_source_assignment_evidence,SOURCE_SEMANTIC_VERSION)
+                source_effect_review_witness,complete_source_assignment_evidence,source_rule_review_instructions,SOURCE_SEMANTIC_VERSION)
             if source_effects:=actual_source_effect_witness(chunk,source_semantic_recognizers()):
                 links=verified_nonexecuting_source_links(chunk,source_effects)
                 if links:data['program_verified_nonexecuting_source_links']={'version':'source_review_links_v1','units':links}
@@ -5573,6 +5577,8 @@ class AdaptiveCompiler:
                 data['program_verified_recipient_destinations']=recipient_routes
             if funding_conditions:=verified_closed_debt_membership_routes(chunk):
                 data['program_verified_funding_conditions']=funding_conditions
+            if funding_actions:=verified_primary_funding_action_routes(chunk):
+                data['program_verified_primary_funding_actions']=funding_actions
             # Even where a formula's ultimate responsibility needs semantic
             # review, its actual complete arithmetic text is not a guess.
             from bonus_agent.adaptive_rules import explicit_formulas
@@ -5586,18 +5592,7 @@ class AdaptiveCompiler:
                 elif remembered:
                     data['current_source_memory_hints']={'units':remembered,'note':'仅为同一实际原件的历史候选规则；必须依据本期资料及独立复核重验，不是授权口径或金额'}
             reply=self.ask(task,'scope_mapping',data,
-                '只覆盖当前一小组原文，不构造公式合同或节点名称。program_verified_source_effects是程序按本组真实连续原文证明的义务，必须保留；不要重复猜测这些阶段。program_observed_literal_formulas列出实际字面算术表达式，但不等于完整条件赋值。program_verified_complete_formula_sources和program_verified_effective_source_semantics提供原件以及当前实际生效条款中完整条件、目标和各分支（含仅变量或常数赋值）。互补条件的完整成对原文保留同一条规则，程序将其编译为一个条件合同；单formula字段只是兼容投影，不代表只保留该分支，不能仅据它要求拆分或重复计算。若完整条件、真实表达式或适用关系确有差异，指出哪一个分支及实际原文；condition_relationship=not_proven不得擅自推定互补。后续仍须真实条件绑定、逐分支复算及资金闭合。其余实际原文仍需独立完整分析。逐个真实unit ID返回 {"disposition":"operative/context/output","reason":"实际理由","clauses":[{"quote":"unit.text 或 active_text 内真实连续原文，不许引用title上下文","meaning":"一个可验证业务义务","level":"source/primary/person/report","operation":"population/binding/calculation/adjustment/funding/assignment/validation/parameter/report","kind":"policy/formula/table/validation/output"}]}。\n'
-                'program_verified_nonexecuting_source_links 是当前实物表格、原文标题和唯一完整公式之间已证明的关联，只需输出context、clauses=[]；程序在真实计算合同中保留关联并只执行同一公式一次，不是删除真实系数条件。核对关系是否有实际反例，不要把内部覆盖义务误判成新增计算。\n'
-                'program_verified_formula_notations 是实际原文明确声明的参考工作簿公式结构。其kind可表述为formula或policy，二者在本类真实来源中不改变计算；不要要求把参考表列地址直接绑定为当前输入字段。保留实际舍入/计算口径原文，真正可执行的公式由当前材料和变量绑定编制。\n'
-                'program_verified_recipient_roster_collections 是原件中已证明的纯人员分配名单收集。保持person层级，审核可用population、binding或assignment描述该名单义务，程序保留同一个roster覆盖责任；不增加一笔金额归属，不改变主业务对象范围。只对实际名单收集适用，不扩展到有金额、扣减或比例条件的条款。\n'
-                'program_verified_funding_conditions给出按当前完整原文已证明的资金冻结前置布尔条件。原文“清单内冻结、未列不冻结”在业务上属于资金暂扣口径，但程序先以coefficient_policy/primary/adjustment生成真实完整键清单成员bool，绝不是数值系数或金额运算；后续hold_policy才执行冻结金额、其他暂扣和资金闭合。保留该原文、level=primary及operation=adjustment，不把内部条件算子改为funding；核对原文条件、真实键关系、是否有例外及后续资金义务。尚未完成实际数据绑定不得声称已执行；有实际不同条件或例外必须独立指出，不能仅因该业务规则整体属于资金而重复改内部路由标签。\n'
-                'program_verified_report_formula_contexts 是当前原件明确要求以Excel公式列示的报表字段，程序依据真实输出标题、表达式、已有字段或标准角色原值公式证明其执行位置。仍完整保留公式及输出义务，按实际字段绑定、计算、写入并核验公式；审核保留report/report及export（真实核对可用report/validation），实际报表公式引文的kind可用formula、policy或output，不另填写执行formula属性。不要因附带算式把报表说明重复提升为主对象计奖或第二次人员分配。若其他实际业务规则确未定义资金或归属，指出缺的真实规则和责任，而非删除公式或重分类已证明的报表义务。\n'
-                'program_verified_endpoint_policies 只显示本组实际原生阶梯表适用的本期已明确端点原文及物理轴、标签。原表明确比较符号优先；未标注共享端点按该实际原文方向在后续阶梯合同中落实并逐档复算。不要重复询问同一已确认端点，也不因此推断其他表、负数规则、累进/整档算法或未来期间。\n'
-                '枚举严格分开：level只有source、primary、person、report；kind只有policy、formula、table、validation、output；parameter只属于operation。表格比例行通常是kind=table；实际适用到的主对象或人员决定level，而不是因为来源是参数表就归source。繁简混排的多行文字可用source_line（从1计的实际行号或连续行号列表）代替quote，程序直接取原件；不要改写引文。\n'
-                '若单元已包含真实财务authority.owner，它仅表示财务正式指定的责任节点；程序会按该节点确定phase和level，你只需提取实际原文义务及其操作，不需要另行更改内部路由。原生制度表的table_header及title是实际上下文；区间表头仅表示结构，制度费率、角色份额、考核系数必须进入各自真实计算，而非原始业务表绑定。提成/奖金总额、可分配及暂扣资金公式在前置指标完成后归资金层；人员汇总另属人员层。\n'
-                '层级：source只表示原始表、关联键、主集合及数据完整性；primary是在订单/项目/实际主对象上计算金额、比率、汇总、舍入；person是确认上游归属后按实际员工/收款人汇总，计奖系数、预发抵扣、人员应得与实发、零人员覆盖和全部角色名单，也包含一单仅归属一个人的直接归属。report只表示输出要求。人员层运算不能放到项目层。实际逐对象求和不能只登记原始数据绑定。\n'
-                '动作按原文选择：population主集合、binding字段关联、calculation普通计算、adjustment系数、funding主对象总额及资金闭合、assignment已确认金额的归属、validation实际检查、parameter制度参数、report实际输出。程序根据level和operation负责内部路由。person/assignment是归属账的内部名称，接收方可以是实名人员、组织奖金包或未分配去向；不是只有自然人才能使用。program_verified_recipient_destinations展示程序对真实原文中“缺位角色的已有份额转入奖金包”的精确执行证明。它属于总额确认后的角色份额归属，不是对整个项目再扣减；例如已确认1000元，其中缺位角色占250元，250元计入组织奖金包、其他750元归其他去向，仍闭合1000元。独立核对原文条件、金额范围和实际去向；只有发现原文要求不同金额范围或阶段才能提出实质反例，不能仅因接收方不是员工而修改已证明的路由标签。若本组真实单元带primary_grain=direct_recipient_primary，原件明确每名人员独立计算、无共享奖金池。primary就是员工本人，计奖算法在总额确认前完成，person只表示直接归属本人，不另设第二个人员计算层。'
-                '标题、纯说明等context必须明示原因且clauses=[]；不能同时声明context和执行条款。实际币种、税前/税后基本金额口径声明及已证实的纯文档交叉引用属于report/report，不是数值参数；真正费率及公式在所指原件逐条覆盖。明确原始输入金额单位仍属source/binding。实际计奖日期范围属于source/population。带有效规则、费率或分支不能以context跳过。若来源有active_text仅它仍有效。一个条款只对应一个真实算式；程序直接读取原文算式，不要自行把自然语言改写成原文不存在的公式。跨项目与人员层的段落拆成各自实际原文条款。每个原文单元恰一项。输出{"units":{...}}。',
+                source_rule_review_instructions(data),
                 lambda v,ch=chunk:preflight_rule_candidate(ch,v),**options)
             preflight_rule_candidate(chunk,reply)
             return task,reply
