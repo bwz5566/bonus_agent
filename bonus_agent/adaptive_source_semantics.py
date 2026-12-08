@@ -608,6 +608,9 @@ def source_rule_review_instructions(packet):
     if packet.get('business_scope'):
         from bonus_agent.scenarios.scope import scope_note
         focused.append(scope_note(packet['business_scope']))
+    units=packet.get('units') or {}
+    if isinstance(units,dict) and any(isinstance(u,dict) and u.get('current_recipient_share_branch_proof') for u in units.values()):
+        focused.append('current_recipient_share_branch_proof给出本期真实名单全量检查：原文所说空比例且多个不同姓名条件的实际命中为0。保留原文中的真实条件、单名与空名口径和后续财务确认义务；当前不选择多人均分或首人，不就未发生的情况重复问财务。若后续实际项目数据触发该条件，才提供真实行、影响金额及可回答选项。')
     for key,content in guidance.items():
         if present(key):focused.append(key+'：'+content)
     if any(e.get('effect')=='self_document_scope_limit' for effects in packet.get('program_verified_source_effects',{}).get('units',{}).values() for e in effects):

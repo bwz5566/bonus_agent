@@ -4443,6 +4443,8 @@ def prepared_rule_units(catalog,inventory,period):
     annotate_role_table_unit_descriptors(catalog,units)
     from bonus_agent.adaptive_rules import annotate_role_remainder_routes
     annotate_role_remainder_routes(units)
+    from bonus_agent.adaptive_questions import annotate_recipient_share_branch_proofs
+    annotate_recipient_share_branch_proofs(catalog,units,period)
     return units,confirmed
 
 

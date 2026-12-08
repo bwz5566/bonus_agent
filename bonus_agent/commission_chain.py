@@ -1393,7 +1393,7 @@ def run_chain(llm,paths,out,*,scenario,period=None,answers=None,resume=True,max_
         business_owner=node
         if adaptive:
             from bonus_agent.adaptive_questions import (verified_question_evidence,question_scope,decision_identity,same_business_decision,
-                decision_owner,contradicted_missing_parameter_table,already_confirmed_marker_question,already_confirmed_endpoint_question,deferred_progressive_endpoint_question,internal_review_packet_question)
+                decision_owner,contradicted_missing_parameter_table,already_confirmed_marker_question,already_confirmed_endpoint_question,deferred_progressive_endpoint_question,internal_review_packet_question,deferred_untriggered_recipient_share_question)
             if packet_issue:=internal_review_packet_question(q,node):
                 raise ChainError(f'{node} {packet_issue["reason"]}：{packet_issue["internal_fields"]}；不需要财务提供程序字段。')
             evidence=verified_question_evidence(catalog,q.get('evidence') or q.get('source') or [])
@@ -1422,6 +1422,11 @@ def run_chain(llm,paths,out,*,scenario,period=None,answers=None,resume=True,max_
                 raise ProgramError('当前原文明确按超额累进分段计算。未标注的相邻共享边界在两种归属下累进金额完全一样，不能将整档费率猜测当成实际缺项；先保留真实档位原文并继续。未确认的离散选档仍留待实际消费节点。',
                     owner=business_owner,kind='coverage',rules=[a['unit'] for a in actual],location=actual[0]['file']+' / '+actual[0]['where'],
                     details={'failure_code':'progressive_amount_endpoint_not_decisive','actual_continuous_amount_proof':continuous,'original_question':text})
+            if node=='scope_mapping' and (share_branch:=deferred_untriggered_recipient_share_question(catalog,q,evidence,label)):
+                source=share_branch['source']
+                raise ProgramError(f'已读取《{share_branch["roster_file"]}》{share_branch["sheet"]}本期全部{share_branch["eligible_rows"]}行，比例列为空且多个不同姓名的实际行是0条。这里问的是尚未发生的情况，不需财务现在选择第一人或均分。保留原条件，实际出现多姓名缺比例的项目时再询问；本次继续按已提供名单和原文核对。',
+                    owner=business_owner,kind='coverage',rules=[source['unit']],location=source['file']+' / '+source['where'],
+                    details={'failure_code':'recipient_share_branch_not_triggered','actual_recipient_share_branch_proof':share_branch,'original_question':text})
             if proof:=already_confirmed_marker_question(catalog,q,evidence):
                 raise ProgramError('当前材料已经明确确认同一剔除标记的处理方式；待确认说明要求以本批财务确认的内容为准。不得要求财务再次决定，也不生成用户答复；按实际已确认原文完成当前规则编制。',
                     owner=business_owner,kind='coverage',rules=[p['unit'] for p in proof],location=proof[0]['file']+' / '+proof[0]['where'],
@@ -3416,7 +3421,7 @@ def run_chain(llm,paths,out,*,scenario,period=None,answers=None,resume=True,max_
         event('inventory',True,{'files':len(files),'sheets':len(catalog.sheets),'parameter_tables':len(catalog.tables),'source_blocks':len(catalog.blocks),'period':label,
             **({'source_formulas':formula_count,'verification':'实际取数时核验；未使用的公式不阻断盘点'} if formula_count else {})})
         if adaptive:
-            from bonus_agent.adaptive_questions import contradicted_missing_parameter_table,already_confirmed_endpoint_question,deferred_progressive_endpoint_question,internal_review_packet_question
+            from bonus_agent.adaptive_questions import contradicted_missing_parameter_table,already_confirmed_endpoint_question,deferred_progressive_endpoint_question,internal_review_packet_question,deferred_untriggered_recipient_share_question
             for q in ws.questions:
                 if q.answer or q.withdrawn or not q.blocking:continue
                 if packet_issue:=internal_review_packet_question(q.model_dump(),q.related):
@@ -3436,6 +3441,10 @@ def run_chain(llm,paths,out,*,scenario,period=None,answers=None,resume=True,max_
                         sources='；'.join(f'《{a["file"]}》{a["where"]}' for a in continuous['actual_authority'])
                         q.withdrawn=f'程序核对：{sources} 明确按超额累进分段计算，已对实际金额阶梯两种共享边界归属逐项复算，所得阶梯金额完全相同。撤回只针对理论边界的重复等待，未确认任何左闭/右闭口径；若后续真实离散选档有影响，仍应询问。'
                         event('adaptive/questions/continuous_amount_endpoint_deferred',True,{'question_id':q.id,'actual_source_proof':continuous,'action':q.withdrawn})
+                        continue
+                    if q.related=='scope_mapping' and (share_branch:=deferred_untriggered_recipient_share_question(catalog,q.model_dump(),q.evidence,label)):
+                        q.withdrawn=f'程序核对：《{share_branch["roster_file"]}》{share_branch["sheet"]}本期共有{share_branch["eligible_rows"]}行名单；{"/".join(share_branch["name_columns"])}为实际姓名列，{share_branch["share_column"]}为比例列，空比例且多个不同姓名的本期实际行是0条。撤回未发生的情况，不确认任何多人默认比例；保留原文，遇实际多姓名缺比例的对象仍需财务决定。'
+                        event('adaptive/questions/untriggered_recipient_share_deferred',True,{'question_id':q.id,'actual_source_proof':share_branch,'action':q.withdrawn})
                         continue
                 if proof:=contradicted_missing_parameter_table(catalog,q.model_dump()):
                     q.withdrawn=f'程序核对：实际文件《{proof["file"]}》中的「{proof["header"]}」表已读取，有{proof["rows"]}条真实参数行。原问题将尚未编译参数误报为缺材料，撤回；没有填写或推定财务答复。'

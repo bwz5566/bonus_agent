@@ -153,6 +153,110 @@ def already_confirmed_marker_question(catalog,question,evidence):
     return list(unique.values()) if unique else None
 
 
+def _recipient_share_rule(unit):
+    """Find an actual named table and literal missing-share column condition."""
+    if unit.get('superseded_entirely') or unit.get('structural_header'):return None
+    raw=unit.get('active_text',unit.get('text',''));text=normalized(raw)
+    files=set(re.findall(r'《([^》]+\.(?:xlsx|xlsm|csv))》',raw,re.I))
+    if len(files)!=1:return None
+    patterns=set()
+    for m in re.finditer(r'(?<![A-Za-z])([A-Z]{1,3})(?:列)?(?:为)?空(?:值)?(?:时)?按([A-Z]{1,3}(?:[/、,与和及][A-Z]{1,3})+)(?:列)?(?:中|内)?(?:的)?(?:现有)?(?:姓名|人名)',text,re.I):
+        share=m[1].upper();names=tuple(x.upper() for x in re.split(r'[/、,与和及]',m[2]))
+        if share not in names and len(set(names))==len(names):patterns.add((share,names))
+    if len(patterns)!=1:return None
+    share,names=next(iter(patterns))
+    if not re.search(r'(?:若|当|如果)'+share+r'(?:列)?(?:为)?空(?:值)?(?:时)?且(?:有|出现|存在)?(?:多个|两名以上|两个及以上|两个以上)(?:不同)?(?:姓名|人名)(?:但|且)(?:没有|缺少|无|未填)(?:明确|个人|分配)*(?:比例|份额)',text,re.I):return None
+    if not re.search(r'单一(?:姓名|人名|人员|人)100%|(?:仅|只有|唯一)(?:一名|一个)(?:姓名|人员|人名)?[^。;]{0,10}100%',text) or not re.search(r'不猜测|不得猜测|不擅自分配|不得自行分配',text):return None
+    return {'file':next(iter(files)),'share_column':share,'name_columns':list(names),'source_quote':raw}
+
+
+def _actual_recipient_share_population(catalog,uid,unit,period):
+    rule=_recipient_share_rule(unit)
+    if not rule or catalog is None:return None
+    from bonus_core.data.period import Period
+    from bonus_agent.commission_sources import ChainError,string
+    from bonus_core.engine.adaptive import ProgramError
+    try:window=Period.parse(period)
+    except (ValueError,TypeError):return None
+    if window is None:return None
+    share=column_index_from_string(rule['share_column']);names=[column_index_from_string(x) for x in rule['name_columns']]
+    candidates=[]
+    for sid,sheet in catalog.sheets.items():
+        if sheet.file!=rule['file']:continue
+        for h in sorted(set(range(1,min(len(sheet.rows),12)+1))|set(sheet.header_candidates(8))):
+            try:
+                labels=[normalized(sheet.literal(h,col,display=True) or '') for col in names]
+                heads=sheet.rows[h-1]
+                proportion=normalized(sheet.literal(h,share,display=True) or '')
+                base=[re.sub(r'\d+$','',v) for v in labels]
+                dates=[i+1 for i,v in enumerate(heads) if re.fullmatch(r'日期|月份|年月|月度|期间|核算月份|核算期间|所属月份|归属月份|业务月份|计奖月份|业务日期|订单日期|month|period|date',normalized(v or ''),re.I)]
+            except (ChainError,ProgramError,TypeError,ValueError,AttributeError):continue
+            if (len(dates)==1 and dates[0] not in [share,*names] and len(set(labels))==len(labels) and len(set(base))==1 and base[0] and
+                all(re.search(r'\d+$',x) for x in labels) and re.search(r'比例|份额|占比|share|rate',proportion,re.I)):
+                candidates.append((sid,sheet,h,dates[0]))
+    if len(candidates)!=1:return None
+    sid,sheet,h,month=candidates[0];columns={month,share,*names}
+    # For ambiguous merged body values a role or period may be inherited.
+    # We cannot prove a missing-share branch untriggered without that rule.
+    if any(r2>h and any(c1<=c<=c2 for c in columns) for c1,r1,c2,r2 in sheet.merges):return None
+    included=missing=one=none=0;checked=[]
+    try:
+        for number,row in enumerate(sheet.rows[h:],h+1):
+            if all(v is None or isinstance(v,str) and not v.strip() for v in row):continue
+            value=sheet.literal(number,month,display=False);contains=window.contains(value)
+            if contains is None:return None
+            if not contains:continue
+            included+=1;ratio=sheet.literal(number,share,display=True);values=[sheet.literal(number,c,display=True) for c in names]
+            checked.append([number,value,ratio,values])
+            if string(ratio):continue
+            missing+=1;people=set()
+            for v in values:
+                if not string(v):continue
+                # A list in a single physical name cell, or a numeric ID
+                # without a name identity, is not a proven single name.
+                if not isinstance(v,str) or re.search(r'[,，、;；/|&+]|\s',v.strip()):return None
+                people.add(unicodedata.normalize('NFKC',v).strip())
+            if len(people)>1:return None
+            if people:one+=1
+            else:none+=1
+    except (ChainError,ProgramError,TypeError,ValueError,AttributeError):return None
+    if not included:return None
+    return {'version':'actual_recipient_share_trigger_v1','source':{'unit':uid,'file':unit['file'],'where':unit['where'],'quote':rule['source_quote']},
+            'roster_file':sheet.file,'sheet':sheet.name,'sheet_id':sid,'header_row':h,'period':window.label,'period_column':get_column_letter(month),
+            'name_columns':rule['name_columns'],'share_column':rule['share_column'],'eligible_rows':included,'missing_share_rows':missing,
+            'one_name_rows':one,'no_name_rows':none,'triggered_rows':0,'actual_data_digest':fingerprint(checked),
+            'decision_confirmed':False,'actual_pool_not_changed':True,
+            'conclusion':'已逐行核对当前期间完整名单（含全部可能被项目匹配的行），空份额且多个不同姓名条件没有实际触发。保留原条件及实际发生时的财务确认义务，不为未来数据选择默认比例。'}
+
+
+def annotate_recipient_share_branch_proofs(catalog,units,period):
+    if period is None:return
+    for uid,unit in units.items():
+        unit.pop('current_recipient_share_branch_proof',None)
+        if proof:=_actual_recipient_share_population(catalog,uid,unit,period):unit['current_recipient_share_branch_proof']=proof
+
+
+def deferred_untriggered_recipient_share_question(catalog,question,evidence,period):
+    """Withdraw a hypothetical missing-share question, never assign a share."""
+    if (catalog is None or question.get('answer') or question.get('withdrawn') or
+        question.get('decision_type') not in ('identity','binding','policy')):return None
+    text=normalized(question.get('text',''))
+    if not re.search(r'多个不同(?:姓名|人名)|(?:两个|两名|多个|两位)不同(?:姓名|人名|人员)',text):return None
+    if not re.search(r'(?:没有|无|缺少|未填)(?:明确|个人|分配)*(?:比例|份额)',text):return None
+    if re.search(r'同时[^。?？]{0,30}(?:费率单位|比例单位|计算基数|封顶|保底|扣减|冻结|其他规则)',text):return None
+    if re.search(r'同一[^。;]{0,15}(?:多行|两行|不同记录|重复)|跨行|多个记录|多条名单',text):return None
+    proofs=[]
+    for uid,unit in catalog.blocks.items():
+        raw=normalized(unit.get('active_text',unit.get('text','')))
+        if not any(e.get('kind')=='original_quote' and e.get('ok') and e.get('file')==unit.get('file','')+' / '+unit.get('where','') and normalized(e.get('quote','')) in raw for e in evidence):continue
+        rule=_recipient_share_rule(unit)
+        if not rule:continue
+        share=rule['share_column'];names=r'[/、,与和及]'.join(map(re.escape,rule['name_columns']))
+        if not re.search(r'(?<![A-Za-z])'+share+r'(?:列)?(?:为)?空(?:值)?',text,re.I) or not re.search(names,text,re.I):continue
+        if proof:=_actual_recipient_share_population(catalog,uid,unit,period):proofs.append(proof)
+    return proofs[0] if len(proofs)==1 else None
+
+
 def _questioned_native_endpoint_tables(catalog,question,evidence):
     """Identify the actual physical scope of a single endpoint question."""
     from bonus_agent.endpoint_policy import possible_endpoint_obligation
