@@ -184,6 +184,22 @@ def _rule_ids(value):
     return set()
 
 
+def mapping_linked_rule_evidence(candidate,catalogue,shown_rules=()):
+    """Exact citations in this fragment, distinct from phase ownership.
+
+    A physical field can legitimately cite a rule owned by another source
+    stage. The current slice is not the full case rule register. Never infer
+    that a citation is absent from the current case just because it was not
+    one of this facet's owned rules. Coverage validation still uses the full
+    actual compiler obligations; this is read-only reviewer evidence.
+    """
+    if not isinstance(catalogue,dict):return {}
+    selected=_rule_ids(candidate)-set(shown_rules)
+    return {rid:{'unit':r.get('unit'),'quote':r['quote'],'source':deepcopy(r.get('source',{})),'responsible_phase':r.get('phase'),
+                 'reference_only_in_this_packet':True}
+            for rid in sorted(selected) if isinstance((r:=catalogue.get(rid)),dict) and isinstance(r.get('quote'),str) and r['quote']}
+
+
 def _profile_id(profile):return profile.get('id') or profile.get('sheet_id') or profile.get('sheet')
 
 
@@ -201,7 +217,7 @@ def _summary(ds):
             'sources':[{k:deepcopy(v) for k,v in s.items() if k in ('sheet','header_row','header_rows','start_row','end_row','columns','constants','skip','excluded_ranges','absent_fields','unpivot','row_scope')} for s in ds.get('sources',[])]}
 
 
-def mapping_review_facets(data,candidate,*,field_chunk=DEFAULT_FIELD_CHUNK,rule_chunk=12):
+def mapping_review_facets(data,candidate,*,field_chunk=DEFAULT_FIELD_CHUNK,rule_chunk=12,actual_rule_catalogue=None):
     """Return a complete plan, or None when the supplied shape is unsupported.
 
     Structural/field packets preserve real array indexes and field paths.
@@ -229,6 +245,16 @@ def mapping_review_facets(data,candidate,*,field_chunk=DEFAULT_FIELD_CHUNK,rule_
     def subset(ids):return {rid:deepcopy(rule) for rid,rule in rules.items() if rid in ids}
     def add(ident,kind,fragment,context,prefixes,*,global_scope=False,rule_ids=()):
         rid=list(rule_ids);reviewed_rules.update(rid);covered.extend(tuple(x) for x in prefixes)
+        # Exact field/source citations from the actual current rule register,
+        # not a second full set of all business rules. Keep global summary
+        # IDs visible as an index without duplicating their full quotations.
+        context=deepcopy(context)
+        context.pop('actual_linked_rule_references',None)
+        if linked:=mapping_linked_rule_evidence(fragment,actual_rule_catalogue,context.get('rules',{})):
+            context['actual_linked_rule_references']=linked
+        if global_scope and isinstance(actual_rule_catalogue,dict):
+            known=_rule_ids(candidate)&set(actual_rule_catalogue)
+            if known:context['actual_candidate_rule_index']={r:actual_rule_catalogue[r].get('phase') for r in sorted(known)}
         facets.append({'id':ident,'kind':kind,'candidate':fragment,'input':context,'allowed_paths':[list(x) for x in prefixes],
                        'global_scope':global_scope,'rule_ids':rid})
     def compact_external(value,ids=None):
@@ -296,7 +322,7 @@ def mapping_review_facets(data,candidate,*,field_chunk=DEFAULT_FIELD_CHUNK,rule_
     root_part={k:deepcopy(v) for k,v in candidate.items() if k!='datasets'}
     # Keep actual header candidates even for a source missing from the proposed
     # binding. Otherwise no independent reviewer can detect an omitted table.
-    inventory=[{k:deepcopy(v) for k,v in p.items() if k in ('id','sheet','sheet_id','file','name','rows','row_count','material_kind','header_candidates')} for p in profiles]
+    inventory=[{k:deepcopy(v) for k,v in p.items() if k in ('id','sheet','sheet_id','file','name','physical_sheet_name','contract_sheet_value','rows','row_count','material_kind','header_candidates')} for p in profiles]
     global_context={**base,'already_bound':compact_external(external),'all_actual_dataset_bindings':summary,'physical_inventory':inventory}
     for key,val in data.items():
         if key not in {'period','physical_sheets','already_bound','population',*evidence}:global_context[key]=deepcopy(val)

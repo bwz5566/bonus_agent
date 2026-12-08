@@ -159,6 +159,27 @@ def test_observation_review_requires_actual_complete_noncontradictory_evidence()
     assert revised['status']=='REVISE' and revised['patches']==[patch] and revised['actual_observation']==raw
 
 
+def test_mapping_facets_carry_actual_citations_without_claiming_other_phase_coverage():
+    from bonus_agent.adaptive_review_packets import mapping_linked_rule_evidence
+    scope,rules=_projection();normalize_primary_projection(scope,rules);ds=scope['datasets']['detail']
+    names=list(ds['fields']);assert len(names)>1
+    field=names[0];ds['fields'][field]['rules']=['linked']
+    catalogue={**{rid:{**r,'phase':'scope_mapping'} for rid,r in rules.items()},
+       'linked':{'unit':'U2','quote':'判断列保留原值，数值不是排除标记。','phase':'reference_mapping','source':{'file':'policy.md','where':'第6行'}},
+       'unrelated':{'unit':'U3','quote':'另一指标','phase':'roster','source':{'file':'other.md','where':'第9行'}}}
+    data={'period':'2027-01','rules':rules,'physical_sheets':[{'id':'S1','file':'detail.xlsx','physical_sheet_name':'Sheet1','contract_sheet_value':'S1'}]}
+    original=deepcopy(scope);facets=mapping_review_facets(data,scope,field_chunk=1,actual_rule_catalogue=catalogue);assert facets and scope==original
+    selected=next(f for f in facets if f['kind']=='fields' and f['input']['reviewed_fields']==[field]);links=selected['input']['actual_linked_rule_references']
+    assert set(links)=={'linked'} and links['linked']['quote']==catalogue['linked']['quote'] and links['linked']['responsible_phase']=='reference_mapping'
+    assert 'linked' not in selected['rule_ids'] and 'linked' not in selected['input']['rules']
+    for other in facets:
+        if other['kind']=='fields' and other is not selected:assert 'linked' not in other['input'].get('actual_linked_rule_references',{})
+        if other['kind']=='global':assert other['input']['actual_candidate_rule_index']['linked']=='reference_mapping' and 'unrelated' not in other['input']['actual_candidate_rule_index']
+    assert set(mapping_linked_rule_evidence(scope,catalogue,rules))=={'linked'}
+    altered=deepcopy(scope);altered['datasets']['detail']['fields'][field]['rules']=['nonexistent']
+    assert not mapping_linked_rule_evidence(altered,catalogue,rules)  # no invented evidence
+
+
 def test_multi_source_structure_review_is_physically_partitioned_and_path_scoped():
     scope,rules=_projection();normalize_primary_projection(scope,rules);ds=scope['datasets']['detail']
     ds['sources']=[dict(deepcopy(ds['sources'][0]),sheet=sid) for sid in ('S1','S2','S3')]
