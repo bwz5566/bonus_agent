@@ -558,6 +558,12 @@ def describe_adaptive_failure(diagnostic):
         problem=text or '需要将待确认描述与实际有效确认原文关联后继续。'
         if d.get('actual_confirmation'):facts.append('实际确认依据：'+_show(d['actual_confirmation'],600)+'。')
         steps=['核对本批期间、确认文件和真实标记取值，采用已经明确的有效口径。','只重验引用这项确认的规则，不重新读取无关已核验原文；若确有两条相冲突的明确口径才询问。']
+    elif code=='document_scope_authority_missing':
+        category='material';title='上传的规则说明只适用于原期间，但案卷选择了不同的核算期间。'
+        cause='文件自己限制了适用范围，当前材料没有证明这份具体规则可以用于本案。不能把旧说明的月份当成整个核算范围。'
+        problem=text or '缺少本批有效的适用范围说明。'
+        if d.get('actual_source'):facts.append('具体原文：'+_show(d['actual_source'],1000)+'。')
+        steps=['核对案卷期间及上传规则是否正确。','若确实延伸旧规则，请补充实际当期适用说明和相应口径；材料更正后程序自行重新核验。']
     elif code=='physical_sheet_identity':
         category='program';title='系统把 Excel 标签页名称当成唯一来源编号，无法确定要读哪一个文件。'
         cause='多个 Excel 文件可以都有 Sheet1。执行合同必须引用当前材料清单里的唯一 S 编号，不是工作表原名，也不是表名大小写有误。'

@@ -71,6 +71,25 @@ def authority_requirement_kind(quote):
     return None
 
 
+def self_document_scope_limit(quote):
+    """A document's own period/automatic-reuse limit is not a row filter.
+
+    Recognize only the complete explicit self-reference and no independent
+    financial action. The actual declaration cannot itself authorize a
+    wider period; that requires a separately proved current authority.
+    """
+    from bonus_core.data.period import Period
+    q=re.sub(r'^(?:[-*]|\d+[.、)])','',normalized(quote)).strip('。.;；')
+    period=r'\d{4}[-年/.]?\d{1,2}月?(?:(?:~|～|至|到|—|–)\d{4}[-年/.]?\d{1,2}月?)?'
+    m=re.fullmatch(r'(?:适用范围|適用範圍)[:：](?:本|该|該)(?:验证包|驗證包|说明|說明|文件|文档|文檔|材料|规则|規則)(?:的)?(?P<period>'+period+r')(?:核算|计算|計算|计奖|計獎)[;；。,.，](?:不|不得)自动(?:适用于|扩大到|扩展到|延伸到)其他(?:批次|期间|月份|规则|規則)(?:(?:或|及|和)其他(?:批次|期间|月份|规则|規則))*',q)
+    if not m:return None
+    try:window=Period.parse(m['period'])
+    except ValueError:return None
+    if not window:return None
+    return {'kind':'self_document_scope_limit','declared_scope':m['period'],'declared_period':window.label,
+        'not_primary_population_filter':True,'explicit_extension_required':True}
+
+
 def source_authority_proofs(units,obligations,period):
     """Return only source-backed procedural rule proofs, never guessed values.
 
@@ -151,4 +170,30 @@ def source_authority_proofs(units,obligations,period):
                              source_digest=fingerprint({k:(v['unit'],v['quote']) for k,v in obligations.items()}),
                              verification='所有有效条款均引用实际原文；真实业务疑义必须确认，参考金额不能作为规则依据')
                 proofs[rid]=proof
+    # The same old source may state its own limit, and another actual
+    # document can reference that limit. They are two original obligations
+    # on provenance, not two filters of the current primary population.
+    # Reuse only an exact, independently established extension of this very
+    # historical source and retain its substantive decisions separately.
+    from bonus_core.data.period import Period
+    try:current=Period.parse(str(period))
+    except ValueError:current=None
+    for rid,rule in obligations.items():
+        if rule.get('source_effect')!='self_document_scope_limit' or rule.get('phase')!='reference_mapping' or rule.get('operation')!='validation':continue
+        unit=units.get(rule.get('unit'),{});limit=self_document_scope_limit(rule.get('quote',''))
+        original=_evidence(rule['unit'],unit,rule['quote']) if limit and unit and not unit.get('superseded_entirely') else None
+        if not original or not current:continue
+        old=Period.parse(limit['declared_scope']);proof={'rules':[rid],'requirement':original,'period':str(period),
+            'declared_period':old.label,'not_primary_population_filter':True}
+        if old.start<=current.start and current.end<=old.end:
+            proof.update(kind='self_document_original_scope',old_scope=original,verification='实际所选期间在该说明自己明示的范围内；这是文档适用性核验，不改变主业务记录筛选。')
+            proofs[rid]=proof;continue
+        extensions=[(other,v) for other,v in proofs.items() if v.get('kind')=='explicit_scope_extension'
+            and v.get('old_scope',{}).get('unit')==rule['unit'] and v['old_scope'].get('file')==unit['file']
+            and v['old_scope'].get('source_digest')==original['source_digest'] and v.get('period')==str(period)]
+        if len(extensions)!=1:continue  # No guessing an extension from a similar topic or another batch.
+        other,extension=extensions[0]
+        proof.update(kind='self_document_scope_extension',old_scope=original,authority=extension['authority'],decisions=extension['decisions'],
+            linked_scope_authority_rule=other,verification='当前真实权威明确扩展该原说明的口径，原说明范围限制不限制本批主集合；实际新旧口径仍各自按权威规则核验，不扩大其他制度。')
+        proofs[rid]=proof
     return proofs

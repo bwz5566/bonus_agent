@@ -199,6 +199,39 @@ def test_source_authority_proofs_require_current_actual_scope_and_all_substantiv
     assert 'need' not in source_authority_proofs(duplicate,c,'2027-01~2027-03')  # conflicting scope witnesses are not guessed
 
 
+@pytest.mark.parametrize('year,month',[(2027,3),(2032,6),(2028,1)])
+def test_document_own_scope_is_authority_not_global_population(year,month):
+    from bonus_agent.adaptive_authority import self_document_scope_limit
+    from bonus_agent.adaptive_compiler import source_semantic_recognizers,canonicalize_reviewed_rule_proposals
+    from bonus_agent.adaptive_source_semantics import source_unit_effects
+    month_label=f'{year}-{month:02d}';whole=f'{year}-01~{year}-12'
+    quote=f'适用范围：本说明的{year}{month:02d}核算；不自动适用于其他批次或其他规则。'
+    old={'file':'人员舍入说明.md','where':'第3行','text':quote}
+    assert self_document_scope_limit(quote)['declared_period']==month_label
+    assert not self_document_scope_limit(quote+' 所有小于0的奖金归零。')
+    assert not self_document_scope_limit(f'本期核算范围：{month_label}。')
+    assert not self_document_scope_limit(f'适用范围：本说明的{year}{month:02d}核算；不自动适用于其他批次，未回款不发。')
+    assert not any(e['effect']=='self_document_scope_limit' for e in source_unit_effects(old,source_semantic_recognizers('actual_source_effects_v10')))
+    candidate={'old':{'disposition':'operative','reason':'错把旧说明当作主集合','clauses':[{'quote':quote,'meaning':quote,'level':'source','operation':'population','kind':'policy'}]}}
+    witness={};_,actual,_=canonicalize_reviewed_rule_proposals(Catalog([]),{'old':old},candidate,semantic_witness=witness)
+    rule=actual['old:1'];assert rule['phase']=='reference_mapping' and rule['operation']=='validation' and rule['source_effect']=='self_document_scope_limit'
+    assert rule.get('formula') is None and witness['version']=='actual_source_effects_v11'
+    assert source_authority_proofs({'old':old},actual,month_label)['old:1']['kind']=='self_document_original_scope'
+    assert not source_authority_proofs({'old':old},actual,f'{year+1}-{month:02d}')
+    units={'old':old,'extension':{'file':'approved.md','where':'第1行','text':f'本文件记录本批已取得的真实财务确认。适用于{whole}。待确认事项，以下列已经确认的内容为准；原仅适用{month}月的舍入说明，现已由财务确认扩展为下列全期口径。'},
+        'limit':{'file':'notes.md','where':'第8行','text':f'已有的《人员舍入说明》明确只适用于{month}月，不自动扩大到其他月份。'},
+        'decision':{'file':'approved.md','where':'第2行','text':'按人员汇总后四舍五入到两位。'}}
+    full={**actual,'limit:1':{'unit':'limit','phase':'reference_mapping','operation':'validation','quote':units['limit']['text']},
+        'decision:1':{'unit':'decision','phase':'roster','operation':'validation','quote':units['decision']['text']}}
+    proof=source_authority_proofs(units,full,whole)['old:1']
+    assert proof['kind']=='self_document_scope_extension' and proof['linked_scope_authority_rule']=='limit:1'
+    assert proof['not_primary_population_filter'] and {v['decision_rule'] for v in proof['decisions']}=={'decision:1'}
+    no_decision={k:v for k,v in full.items() if k!='decision:1'}
+    assert 'old:1' not in source_authority_proofs(units,no_decision,whole)
+    no_link={k:v for k,v in full.items() if k!='limit:1'}
+    assert 'old:1' not in source_authority_proofs(units,no_link,whole)
+
+
 def test_native_table_caption_and_primary_sequence_do_not_become_duplicate_financial_rules():
     c=Catalog([]);title='计划收入 VS 实际收入 的奖金调整'
     c.tables['T1']=ParameterTable('T1','policy.pptx',3,1,title+' | 无计划时系数为1',[['','<50%','50%以上'],['收入任务','0.8','1.1']])

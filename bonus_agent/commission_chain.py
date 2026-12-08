@@ -3094,6 +3094,21 @@ def run_chain(llm,paths,out,*,scenario,period=None,answers=None,resume=True,max_
                 'example':'例如甲奖基数100元，乙奖另乘20%；只有这20%确实也适用甲奖时，才能用于甲奖。','decision_type':'policy',
                 'options':['本奖项适用这条规定（含共同规则）','只适用于其他奖项，不参与本奖项核算','仅为背景/说明或示例，不产生本次核算义务'],
                 'source':[{'id':rule['unit'],'quote':rule['quote']}]})
+        if adaptive and exc.details.get('actual_material_conflict') and exc.details.get('failure_code')=='document_scope_authority_missing':
+            d=exc.details;source=d['actual_source'];period=d['current_period'];text=(
+                f'《{source["file"]}》{source["where"]}写着「{source["quote"]}」，但本案选择的是{period}。'
+                '没有找到这份说明对本案生效的明确依据。请决定这份原件是上传错了、核算期间选择错了，还是应当提供本期正式适用说明。')
+            # Material acknowledgements are not a financial rule revision.
+            # Reopen only after actual changed source/period; do not ask the
+            # user the same question when no required material has changed.
+            if any(q.text==text and q.answer and not q.withdrawn and q.scope_fingerprint==state.get('question_scope') for q in ws.questions):
+                exc.details['blocked_without_request']=True;raise exc
+            question('reference_mapping',{'text':text,'identified':'实际原说明限定的适用期间与当前案卷期间不同，未读到同一说明的本期明确适用授权。',
+                'missing':'需要更正本案期间/上传范围，或补充明确本期适用的规则说明；仅点击已补充不等于材料已经更正。',
+                'impact':'把旧说明自动扩展会可能改变奖金规则；把旧说明当成主集合月份过滤则会错误漏算其他月份。',
+                'example':'例如一份原本只适用3月的人员舍入说明，被上传到1–6月核算。它不能直接规定其余月份如何舍入，也不能据此把其余月份从销售中删除。',
+                'decision_type':'material','options':['原说明或案卷期间选错了，我会更正实际材料或期间','本批确实使用这份说明，我会补充明确本期适用范围和实际生效口径的说明'],
+                'source':[{'id':source['unit'],'quote':source['quote']}]})
         if adaptive and exc.details.get('actual_material_conflict') and exc.details.get('failure_code')=='role_unit_conflict':
             d=exc.details;table=catalog.tables.get(d.get('table'));cell=d['cell'];claims=[]
             if table:
