@@ -5999,11 +5999,19 @@ class AdaptiveCompiler:
                         self.event('adaptive/hold_policy/actual_membership_condition',True,{'actual_proof':projection,'action':'保留原文字标记；复用当前原件完整项目键匹配的真实IF判断，不以文字、金额或默认值猜测资金条件。'})
                     physical_condition=actual_paired_source_contracts(cat,scope,datasets,aggregate['metrics'],{legacy:pair},rules,condition_probe,include_linked_metric_authority=True).get(legacy)
                     if physical_condition:semantic_meta['residual_condition_evidence_version']='actual_paired_source_v1'
-                from bonus_agent.adaptive_funding import required_membership_binding,normalize_required_membership_binding
+                from bonus_agent.adaptive_funding import (required_membership_binding,normalize_required_membership_binding,
+                    residual_operand_contract,normalize_residual_operand_binding,residual_operand_review_fields)
                 required_flag=required_membership_binding(physical_condition)
-                readonly=[{'path':['freeze_flag'],'value':required_flag,'source':{'kind':'unique_actual_authoritative_complete_membership',
-                    'actual_paired_source_contract':physical_condition,**({'upstream_categorical_projection':parts['source_condition_projections']['proofs'][legacy]} if 'source_condition_projections' in parts else {})}}] if required_flag is not None else None
+                actual_operands=residual_operand_contract(source_funding,rules,aggregate)
+                readonly=residual_operand_review_fields(actual_operands)
+                if required_flag is not None:
+                    readonly.append({'path':['freeze_flag'],'value':required_flag,'source':{'kind':'unique_actual_authoritative_complete_membership',
+                        'actual_paired_source_contract':physical_condition,**({'upstream_categorical_projection':parts['source_condition_projections']['proofs'][legacy]} if 'source_condition_projections' in parts else {})}})
+                if actual_operands:
+                    self.event('adaptive/hold_policy/actual_operand_source_contract',True,{'actual_formula_operands':actual_operands,
+                        'action':'按每条实际原文算式分别核验操作数，唯一可证明的上游指标由程序保留；有歧义的指标仍独立绑定，不把金额结果当作自己的输入。'})
                 def valid_binding(v):
+                    normalize_residual_operand_binding(v,actual_operands)
                     normalize_required_membership_binding(v,physical_condition)
                     sig=fingerprint(v)
                     if sig in compiled:return
@@ -6016,6 +6024,7 @@ class AdaptiveCompiler:
                      'actual_funding_rules':{rid:phase_rules[rid]['quote'] for rid in source_funding['rules']},
                      'unconditional_hold_formula':rules[source_funding['risk']]['formula'],
                      'verified_metrics':{k:{'label':m['label'],'type':m.get('type'),'rules':m['rules'],'expr':m['expr']} for k,m in aggregate['metrics'].items() if m.get('type') in ('number','bool')},
+                     **({'actual_formula_operand_contracts':actual_operands} if actual_operands else {}),
                      **({'actual_paired_source_contracts':{legacy:physical_condition}} if physical_condition else {}),
                      **({'program_required_freeze_flag':required_flag} if required_flag is not None else {}),
                      **_source_context(cat,units,phase_rules)},
@@ -6023,9 +6032,10 @@ class AdaptiveCompiler:
                     '不要编制额外金额公式、检查、参数或分支；冻结影响发放而非提成总额，正负全部按原文照算。'
                     'gross_symbols中每个原文非数字符号指向verified_metrics的实际数值ID；risk_symbols中的总额符号必须引用source_structure.ids.gross，其余为已核验实际系数。freeze_flag引用真实条件布尔指标。'
                     '输出{"gross_symbols":{"原文符号":{"ref":"实际指标ID"}},"risk_symbols":{"原文符号":{"ref":"实际指标ID"}},"freeze_flag":"实际布尔指标ID"}。独立复核只核对实际来源和符号绑定，不将总额改成应发金额。'
+                    +(' actual_formula_operand_contracts分别由gross_formula和unconditional_hold_formula的实际语法生成required_names，结果列名不在其自身公式的操作数中。gross_symbols绝不能引用尚未生成的source_structure.ids.gross；risk_symbols仅实际总额操作数可以使用该ID。fixed是实际来源和已执行指标表达式唯一证明的绑定，程序自动保留；对应项允许省略。仅填写未唯一证明的required_names，不能以另一条公式的操作数覆盖当前公式。' if actual_operands else '')
                     +(' actual_paired_source_contracts是真实当前完整键名单/物理状态证明；若membership.authority_proved=true，使用其实际metric_candidates中的完整键成员布尔指标，不以明细状态名字或金额相似替换；原文两个资金分支均须保留。' if physical_condition else '')
                     +(' program_required_freeze_flag是本批原件唯一已证明的名单输入条件，程序自动安装；允许省略该字段，只需编制两个金额符号。source_structure.ids是资金输出而不是冻结输入。独立审核应核对只读条件的实际来源，不用输出金额替代名单成员判断。' if required_flag is not None else ''),valid_binding,
-                    **({'review_readonly_fields':readonly,'review_instructions':'独立核对当前真实资金符号与已有实际数值指标。program_owned_candidate_fields中freeze_flag是程序由完整真实项目键、原文名单权限及当前实际覆盖核对独立确定的只读输入，完整合同包含该字段；检查实际证据及金额符号，不能把它当遗漏的编制字段或改成资金输出、文字状态。对确有原件冲突的条件必须给出具体证据。'} if readonly else {}))
+                    **({'review_readonly_fields':readonly,'review_instructions':'独立核对当前真实资金算式的各自操作数与真实已有指标。program_owned_candidate_fields保留程序由实际原文语法、真实已审核的唯一上游指标和完整物理条件证明的只读绑定；这些字段可能不在可编辑candidate中，但都在完整合同中。不得把gross公式的输出ID当作自身操作数，也不得把risk公式实际总额操作数或完整名单布尔条件改成别的金额/状态。对任何确有原文冲突或未证明的可编辑金额符号，应给出具体实际来源反例；无差异明确PASS。'} if readonly else {}))
                 valid_binding(binding)
                 merged,validated_digest,validated_result=compiled[fingerprint(binding)]
                 validated_basis=(validated_digest,validated_result)

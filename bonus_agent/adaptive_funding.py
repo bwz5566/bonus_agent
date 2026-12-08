@@ -340,6 +340,165 @@ def normalize_required_membership_binding(binding,physical_condition):
     return flag
 
 
+def literal_operand_names(formula):
+    """Read actual operands, not the left-hand result or model-produced keys.
+
+    A conservative lexical pass is checked by the existing literal parser.
+    Unsupported/ambiguous names leave symbol selection to the ordinary
+    independent compiler rather than fabricating a new formula.
+    """
+    text=normalized(formula)
+    text=re.sub(r'(?<![+*/\-,(])\([^()]{0,30}(?:规则|说明|制度|表格|原文)[^()]{0,20}第\d+(?:行|页|条|列)\)$','',text)
+    names=[];i=0
+    while i<len(text):
+        if fn:=re.match(r'(ROUND|MIN|MAX|ABS|IF)\(',text[i:],re.I):i+=len(fn[1]);continue
+        if num:=re.match(r'(?:\d+(?:\.\d+)?|\.\d+)(?:%|万元|亿元|万|亿|元)?',text[i:]):i+=len(num[0]);continue
+        if op:=next((x for x in ('>=','<=','==','!=','<>','+','-','*','/','>','<','=','(',')',',') if text.startswith(x,i)),None):i+=len(op);continue
+        if name:=re.match(r'[A-Za-z_\u3400-\u9fff][A-Za-z0-9_\u3400-\u9fff]{0,79}',text[i:]):
+            token=name[0]
+            if token not in names:names.append(token)
+            i+=len(token);continue
+        return None
+    try:parse_literal_formula(formula,{n:{'ref':f'actual_operand:{j}'} for j,n in enumerate(names)})
+    except ProgramError:return None
+    return names
+
+
+def _operand_metric_label(value):
+    text=normalized(value)
+    match=re.fullmatch(r'(.+?)\((?:实际|真实|原文|完整原文|已核验)[^()]*\)',text)
+    return match[1] if match else text
+
+
+def _coefficient_subject(value):
+    m=re.fullmatch(r'(.{2,60}?)(?:系数|系數|係数|係數)',value)
+    return m[1] if m else None
+
+
+def _actual_rate_shape(expr,metrics,seen=frozenset()):
+    """A coefficient lookup is not its ratio input or its amount output."""
+    if not isinstance(expr,dict):return None
+    if set(expr)=={'tier'} and isinstance(expr['tier'],dict):return 'rate' if expr['tier'].get('output')=='rate' else None
+    if set(expr) in ({'num'},{'param'}):return 'scalar'
+    if set(expr)=={'ref'} and expr['ref'] not in seen:
+        m=metrics.get(expr['ref'],{})
+        if m.get('type')=='number':return _actual_rate_shape(m.get('expr'),metrics,seen|{expr['ref']})
+    if expr.get('op')=='if' and len(expr.get('args',[]))==3:
+        outcomes=[_actual_rate_shape(x,metrics,seen) for x in expr['args'][1:]]
+        if 'rate' in outcomes and all(x in ('rate','scalar') for x in outcomes):return 'rate'
+    return None
+
+
+def _operand_source_evidence(name,mid,metrics,rules,consumer_subject):
+    m=metrics[mid]
+    if m.get('type')!='number' or m.get('expr') is None:return None
+    label=_operand_metric_label(m.get('label',''));term=normalized(name)
+    relevant={rid:rules[rid]['quote'] for rid in m.get('rules',[]) if rid in rules and isinstance(rules[rid].get('quote'),str)}
+    if not relevant:return None
+    exact={rid:q for rid,q in relevant.items() if term in normalized(q)}
+    if label==term and exact:
+        return {'kind':'actual_exact_named_metric','metric':mid,'actual_label':m['label'],'actual_source_rules':exact,
+            'metric_expression_digest':fingerprint(m['expr']),'binding_proved':True}
+    # A source-declared subject's coefficient may have a longer descriptive
+    # display name, e.g. a physical ratio's exact subject. This is weaker
+    # than textual identity, so require the actual tier-rate graph and a
+    # named physical definition that produced that coefficient. Never use
+    # numerical equality, ID spelling, or simply a shared character.
+    short=_coefficient_subject(term);subject=_coefficient_subject(label)
+    if not short or not subject or short not in subject or len(subject)-len(short)>8 or _actual_rate_shape(m['expr'],metrics)!='rate':return None
+    named={}
+    for rid,q in relevant.items():
+        raw=normalized(q);head=raw.split('|',1)[0] if '|' in raw else raw.split(':',1)[0] if ':' in raw else ''
+        if not head or not re.search(r'系数|系數|係数|係數',raw):continue
+        if head in (label,subject,subject+'比例',subject+'比率',subject+'率',subject+'金额',subject+'金額',subject+'达成率'):
+            named[rid]=q
+    if not named:return None
+    # A shorter symbol must not erase an actual department, product, period
+    # or customer segment qualifier. Only neutral measured-quantity words
+    # (or an explicit separate topic in the consumer's own original amount
+    # name) justify automatic abbreviation. Other real matches remain
+    # candidates for independent binding, even when there is just one.
+    before,_,after=subject.partition(short)
+    neutral=r'(?:(?:达成|達成|完成|比率|比例|率|应收款|應收款|应付款|應付款|应收|應收|应付|應付|款项|款項|金额|金額))*'
+    topics=set(re.split(r'[+、/,]',normalized(consumer_subject)))
+    abbreviation=(subject.count(short)==1 and bool(re.fullmatch(neutral,after)) and
+                  (bool(re.fullmatch(neutral,before)) or before in topics))
+    return {'kind':'actual_named_subject_rate_lookup','metric':mid,'actual_label':m['label'],'actual_subject':subject,'literal_subject':short,
+        'actual_source_rules':named,'actual_rate_expression':deepcopy(m['expr']),'metric_expression_digest':fingerprint(m['expr']),
+        'consumer_original_subject':consumer_subject,'binding_proved':abbreviation}
+
+
+def residual_operand_contract(plan,rules,available):
+    """Describe the exact original gross and risk operand domains.
+
+    Only unique, current-source-proven numeric producers are read-only.
+    Ambiguous subjects stay model-editable and still undergo independent
+    review. The new total can be a risk input, never its own gross input.
+    """
+    metrics=available['metrics'];gross=plan['ids']['gross'];labels=plan['labels']
+    gross_label=normalized(labels['gross']);risk_label=normalized(labels['risk'])
+    normal=normalized(rules[plan['normal']]['formula']);suffix='-'+risk_label
+    gross_aliases={gross_label,gross_label.replace('总金额','总额')}
+    linked_gross=normal[:-len(suffix)] if normal.endswith(suffix) and normal[:-len(suffix)] in gross_aliases else None
+    result={}
+    for slot,rid in [('gross_symbols',plan['gross']),('risk_symbols',plan['risk'])]:
+        literal=rules[rid]['formula'];text=normalized(literal)
+        # A label with arithmetic punctuation may itself be an explicitly
+        # defined compound operand. Do not split such an ambiguous token.
+        compound=any((label:=_operand_metric_label(m.get('label',''))) and re.search(r'[+*/-]',label) and label in text for m in metrics.values())
+        names=None if compound else literal_operand_names(literal)
+        if names is None:continue
+        proofs={};fixed={};candidates={}
+        risk_totals=[name for name in names if slot=='risk_symbols' and linked_gross and normalized(name) in gross_aliases]
+        for name in names:
+            if len(risk_totals)==1 and name==risk_totals[0]:
+                options=[{'kind':'actual_gross_output_consumed_only_by_risk','metric':gross,'actual_total_definition':rules[plan['gross']]['quote'],
+                    'actual_same_balance_definition':rules[plan['normal']]['quote'],'actual_risk_formula':rules[rid]['quote'],'binding_proved':True}]
+            else:
+                consumer=labels['gross'] if slot=='gross_symbols' else labels['risk']
+                options=[p for mid in metrics if mid not in plan['ids'].values() and (p:=_operand_source_evidence(name,mid,metrics,rules,consumer))]
+            candidates[name]=options
+            if len(options)==1 and options[0]['binding_proved']:
+                fixed[name]={'ref':options[0]['metric']};proofs[name]=options[0]
+        result[slot]={'actual_rule':rid,'actual_quote':rules[rid]['quote'],'literal':literal,'required_names':names,
+            'fixed':fixed,'fixed_proofs':proofs,'candidates':candidates,
+            'allowed_new_funding_input':gross if slot=='risk_symbols' and len(risk_totals)==1 else None}
+    return result
+
+
+def normalize_residual_operand_binding(binding,proof):
+    if not isinstance(binding,dict):return
+    for slot,p in proof.items():
+        current=binding.get(slot,{})
+        if not isinstance(current,dict) and set(p['fixed'])!=set(p['required_names']):continue
+        current=current if isinstance(current,dict) else {}
+        matched={};unresolved=set(p['required_names'])-set(p['fixed'])
+        for k,v in current.items():
+            if not isinstance(k,str):continue
+            key=normalized(k)
+            if key in unresolved and key in matched and matched[key]!=v:
+                raise ProgramError('同一实际金额符号返回了互相冲突的候选绑定，尚未证明唯一来源',owner='hold_policy',kind='binding',rules=[p['actual_rule']],details={'actual_operand':key})
+            matched[key]=v
+        # The original literal lexer proves the complete operand names. Its
+        # result label, invented constants and other formula's keys cannot
+        # stand in for an operand. Unproved actual bindings are not guessed.
+        binding[slot]={name:deepcopy(p['fixed'][name] if name in p['fixed'] else matched[normalized(name)])
+            for name in p['required_names'] if name in p['fixed'] or normalized(name) in matched}
+
+
+def residual_operand_review_fields(proof):
+    readonly=[]
+    for slot,p in proof.items():
+        if not p['fixed']:continue
+        if set(p['fixed'])==set(p['required_names']):
+            readonly.append({'path':[slot],'value':deepcopy(p['fixed']),'source':{'kind':'actual_proved_residual_operands','actual_operand_contract':p}})
+        else:
+            for name,ref in p['fixed'].items():
+                readonly.append({'path':[slot,name],'value':deepcopy(ref),'source':{'kind':'actual_proved_residual_operand','actual_rule':p['actual_rule'],
+                    'actual_operand':name,'actual_proof':p['fixed_proofs'][name]}})
+    return readonly
+
+
 def build_residual_funding(plan,rules,available,binding,*,physical_condition=None):
     owner='hold_policy';ids=plan['ids'];labels=plan['labels']
     if plan.get('unclassified_rules'):raise ProgramError('资金图存在尚未独立核验的真实补充义务',owner=owner,kind='coverage',rules=plan['unclassified_rules'])
