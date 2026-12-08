@@ -1479,6 +1479,34 @@ def verified_recipient_destination_routes(units):
     return result
 
 
+def verified_closed_debt_membership_routes(units):
+    """Prove the internal predicate/funding boundary from complete raw text.
+
+    The closed-list rule is a withholding business obligation. Its upstream
+    execution is a real boolean membership indicator; no ratio or money is
+    changed in that predicate stage. The downstream hold policy must actually
+    consume it. This evidence cannot prove a currently unbound reference or
+    authorize an exception, and leaves the stored financial contract unchanged.
+    """
+    result={}
+    for uid,source in units.items():
+        if any(source.get(k) for k in ('authority','superseded_entirely','structural_header','administrative_preamble','report_declaration')):continue
+        raw=source.get('active_text',source['text']).strip();norm=normalized(raw)
+        if not explicit_closed_debt_membership(raw,raw) or re.search(r'例外|豁免|除外|另行|部分.{0,12}不冻结',norm):continue
+        selected={'disposition':'operative','reason':'核对原件真实条件','clauses':[]}
+        normalize_compound_source_clauses(source,selected)
+        quotes=[c['quote'] for c in selected['clauses'] if explicit_closed_debt_membership(c['quote'],raw)] or [raw]
+        for quote in quotes:
+            clause={'quote':quote,'meaning':quote,'kind':'policy','level':'primary','operation':'adjustment'}
+            if route_clause(clause,source,None)!='coefficient_policy' or (clause['level'],clause['operation'])!=('primary','adjustment'):continue
+            result.setdefault(uid,[]).append({'quote':quote,'file':source.get('file'),'where':source.get('where'),
+                'route_kind':'closed_debt_membership_predicate','phase':'coefficient_policy','level':'primary','operation':'adjustment',
+                'value_type':'bool','does_not_change_money':True,'downstream_phase':'hold_policy',
+                'predicate':'按真实完整主对象键核对实际欠款清单成员，清单内为true、未列为false',
+                'explanation':'这是原文资金冻结规则的前置状态指标。coefficient_policy/adjustment是程序内部先计算调整条件（含bool）的节点，不表示将冻结金额当成乘法系数、主对象剔除或金额扣减。hold_policy才依据实际冻结状态执行资金暂扣和分配闭合。当前只证明原文条件及责任路由；后续仍须验证真实清单键源、例外、全对象布尔值及实际资金消费。'})
+    return result
+
+
 def verified_recipient_route_overwrites(units,routes,before,requested,effective):
     """Find actual reviewer changes that the executable route cancelled.
 
@@ -1513,7 +1541,9 @@ def verified_recipient_route_overwrites(units,routes,before,requested,effective)
 
 def verified_recipient_route_conflict_error(task,conflicts,plan):
     first=conflicts[0]
-    return ProgramError('独立审核仍要求改变已证明的角色份额归属路由；该修改会被实际程序规则覆盖，不能继续重复修订。',owner='scope_mapping',kind='contract',
+    funding=any(x.get('proof',{}).get('route_kind')=='closed_debt_membership_predicate' for x in conflicts)
+    message='独立审核仍按业务资金义务名称要求改变已证明的前置欠款布尔状态路由，而实际金额扣减由后续资金节点执行；不能继续重复同一内部标签修订。' if funding else '独立审核仍要求改变已证明的角色份额归属路由；该修改会被实际程序规则覆盖，不能继续重复修订。'
+    return ProgramError(message,owner='scope_mapping',kind='contract',
         location=f'{first.get("file")} / {first.get("where")}',rules=list(dict.fromkeys(x['unit'] for x in conflicts)),
         details={'failure_code':'verified_rule_route_conflict','task':task,'verified_route_reconciliation':conflicts,
             'local_attempts_exhausted':True,'blocked_without_request':True,'repair_plan':plan})

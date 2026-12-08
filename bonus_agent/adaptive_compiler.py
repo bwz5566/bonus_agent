@@ -5452,7 +5452,7 @@ class AdaptiveCompiler:
         from bonus_agent.adaptive_recovery import pending_source_rechecks,mark_source_rechecked
         from bonus_agent.adaptive_audit import retainable_source_review,deep_receipt
         source_rechecks=pending_source_rechecks(self.state,units)
-        from bonus_agent.adaptive_rules import verified_recipient_destination_routes,verified_recipient_route_conflict_error
+        from bonus_agent.adaptive_rules import verified_recipient_destination_routes,verified_recipient_route_conflict_error,verified_closed_debt_membership_routes
         from bonus_agent.commission_chain import source_binding_epoch
         # An irreducible semantic route conflict belongs to the actual source
         # clause, not to the hash of whatever batch happened to contain it.
@@ -5462,7 +5462,9 @@ class AdaptiveCompiler:
         for task,record in self.state.get('adaptive_review_pending',{}).items():
             if not record.get('route_reconciliation_exhausted') or record.get('epoch')!=source_binding_epoch(self.state) or record.get('digest')!=fingerprint(record.get('candidate')):continue
             prior=record.get('route_reconciliation',[])
-            current=verified_recipient_destination_routes({u:units[u] for u in {x['unit'] for x in prior} if u in units and u not in source_rechecks})
+            actual_units={u:units[u] for u in {x['unit'] for x in prior} if u in units and u not in source_rechecks}
+            current=verified_recipient_destination_routes(actual_units)
+            for uid,routes in verified_closed_debt_membership_routes(actual_units).items():current.setdefault(uid,[]).extend(routes)
             exact=[x for x in prior if x.get('proof') in current.get(x['unit'],[])]
             if exact:raise verified_recipient_route_conflict_error(task,exact,record['plan'])
         pending={};proofs=self.state.setdefault('adaptive_rule_unit_proofs',{})
@@ -5566,6 +5568,8 @@ class AdaptiveCompiler:
                 data['program_verified_endpoint_policies']=policies
             if recipient_routes:=verified_recipient_destination_routes(chunk):
                 data['program_verified_recipient_destinations']=recipient_routes
+            if funding_conditions:=verified_closed_debt_membership_routes(chunk):
+                data['program_verified_funding_conditions']=funding_conditions
             # Even where a formula's ultimate responsibility needs semantic
             # review, its actual complete arithmetic text is not a guess.
             from bonus_agent.adaptive_rules import explicit_formulas
@@ -5583,6 +5587,7 @@ class AdaptiveCompiler:
                 'program_verified_nonexecuting_source_links 是当前实物表格、原文标题和唯一完整公式之间已证明的关联，只需输出context、clauses=[]；程序在真实计算合同中保留关联并只执行同一公式一次，不是删除真实系数条件。核对关系是否有实际反例，不要把内部覆盖义务误判成新增计算。\n'
                 'program_verified_formula_notations 是实际原文明确声明的参考工作簿公式结构。其kind可表述为formula或policy，二者在本类真实来源中不改变计算；不要要求把参考表列地址直接绑定为当前输入字段。保留实际舍入/计算口径原文，真正可执行的公式由当前材料和变量绑定编制。\n'
                 'program_verified_recipient_roster_collections 是原件中已证明的纯人员分配名单收集。保持person层级，审核可用population、binding或assignment描述该名单义务，程序保留同一个roster覆盖责任；不增加一笔金额归属，不改变主业务对象范围。只对实际名单收集适用，不扩展到有金额、扣减或比例条件的条款。\n'
+                'program_verified_funding_conditions给出按当前完整原文已证明的资金冻结前置布尔条件。原文“清单内冻结、未列不冻结”在业务上属于资金暂扣口径，但程序先以coefficient_policy/primary/adjustment生成真实完整键清单成员bool，绝不是数值系数或金额运算；后续hold_policy才执行冻结金额、其他暂扣和资金闭合。保留该原文、level=primary及operation=adjustment，不把内部条件算子改为funding；核对原文条件、真实键关系、是否有例外及后续资金义务。尚未完成实际数据绑定不得声称已执行；有实际不同条件或例外必须独立指出，不能仅因该业务规则整体属于资金而重复改内部路由标签。\n'
                 'program_verified_report_formula_contexts 是当前原件明确要求以Excel公式列示的报表字段，程序依据真实输出标题、表达式、已有字段或标准角色原值公式证明其执行位置。仍完整保留公式及输出义务，按实际字段绑定、计算、写入并核验公式；审核保留report/report及export（真实核对可用report/validation），实际报表公式引文的kind可用formula、policy或output，不另填写执行formula属性。不要因附带算式把报表说明重复提升为主对象计奖或第二次人员分配。若其他实际业务规则确未定义资金或归属，指出缺的真实规则和责任，而非删除公式或重分类已证明的报表义务。\n'
                 'program_verified_endpoint_policies 只显示本组实际原生阶梯表适用的本期已明确端点原文及物理轴、标签。原表明确比较符号优先；未标注共享端点按该实际原文方向在后续阶梯合同中落实并逐档复算。不要重复询问同一已确认端点，也不因此推断其他表、负数规则、累进/整档算法或未来期间。\n'
                 '枚举严格分开：level只有source、primary、person、report；kind只有policy、formula、table、validation、output；parameter只属于operation。表格比例行通常是kind=table；实际适用到的主对象或人员决定level，而不是因为来源是参数表就归source。繁简混排的多行文字可用source_line（从1计的实际行号或连续行号列表）代替quote，程序直接取原件；不要改写引文。\n'

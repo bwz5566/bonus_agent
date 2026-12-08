@@ -1822,6 +1822,7 @@ def run_chain(llm,paths,out,*,scenario,period=None,answers=None,resume=True,max_
                 claimed_report_formulas=data.get('program_verified_report_formula_contexts',{});proved_report_formulas={u:e for u,e in claimed_report_formulas.get('units',{}).items() if u in audit_units}
                 literals={u:f for u,f in data.get('program_observed_literal_formulas',{}).items() if u in audit_units}
                 destination_routes={u:v for u,v in data.get('program_verified_recipient_destinations',{}).items() if u in audit_units}
+                funding_routes={u:v for u,v in data.get('program_verified_funding_conditions',{}).items() if u in audit_units}
                 audit_input={'period':label,'units':audit_units}
                 if proved:audit_input['program_verified_source_effects']={'version':claimed.get('version'),'units':proved}
                 if proved_links:audit_input['program_verified_nonexecuting_source_links']={'version':claimed_links.get('version'),'units':proved_links}
@@ -1830,6 +1831,7 @@ def run_chain(llm,paths,out,*,scenario,period=None,answers=None,resume=True,max_
                 if proved_report_formulas:audit_input['program_verified_report_formula_contexts']={'version':claimed_report_formulas.get('version'),'units':proved_report_formulas}
                 if literals:audit_input['program_observed_literal_formulas']=literals
                 if destination_routes:audit_input['program_verified_recipient_destinations']=destination_routes
+                if funding_routes:audit_input['program_verified_funding_conditions']=funding_routes
                 source_rechecks=repairs.pending_source_rechecks(state,audit_units)
                 if source_rechecks:
                     audit_input['actual_source_rechecks']={u:r['diagnostic'] for u,r in source_rechecks.items()}
@@ -1843,6 +1845,7 @@ def run_chain(llm,paths,out,*,scenario,period=None,answers=None,resume=True,max_
                 unit_keys={uid:fingerprint({'unit':u,'audit_policy':AUDIT_VERSION,'program_effects':proved.get(uid),'literal_formulas':literals.get(uid),'semantic_version':claimed.get('version') if uid in proved else None,
                     'reviewer':checker.name,'period':label,'answers':source_unit_answer_key(u,ws.questions),
                     **({'recipient_destination_routes':destination_routes[uid]} if uid in destination_routes else {}),
+                    **({'funding_condition_routes':funding_routes[uid]} if uid in funding_routes else {}),
                     **({'nonexecuting_source_link':proved_links[uid]} if uid in proved_links else {}),
                     **({'reference_formula_notation':proved_notations[uid]} if uid in proved_notations else {}),
                     **({'recipient_roster_collection':proved_collections[uid]} if uid in proved_collections else {}),
@@ -1889,6 +1892,7 @@ def run_chain(llm,paths,out,*,scenario,period=None,answers=None,resume=True,max_
                         if proved_report_formulas:audit_input['program_verified_report_formula_contexts']={'version':claimed_report_formulas.get('version'),'units':{u:v for u,v in proved_report_formulas.items() if u in pending}}
                         if literals:audit_input['program_observed_literal_formulas']={u:v for u,v in literals.items() if u in pending}
                         if destination_routes:audit_input['program_verified_recipient_destinations']={u:v for u,v in destination_routes.items() if u in pending}
+                        if funding_routes:audit_input['program_verified_funding_conditions']={u:v for u,v in funding_routes.items() if u in pending}
                     _,old_failure=prior_local_repair(audit_task,owner,audit_key)
                     audit_feedback=dump(old_failure) if old_failure else ''
                     audit_failures=set()
@@ -1979,6 +1983,7 @@ def run_chain(llm,paths,out,*,scenario,period=None,answers=None,resume=True,max_
                         if uid in proved:packet['program_verified_source_effects']={'version':claimed.get('version'),'units':{uid:proved[uid]}}
                         if uid in literals:packet['program_observed_literal_formulas']={uid:literals[uid]}
                         if uid in destination_routes:packet['program_verified_recipient_destinations']={uid:destination_routes[uid]}
+                        if uid in funding_routes:packet['program_verified_funding_conditions']={uid:funding_routes[uid]}
                         audit_feedback='';audit_failures=set()
                         for attempt in range(SOURCE_REVIEW_ATTEMPTS):
                             raw=ask(checker,task,packet,instructions+'\n【原文审核结论冲突，回到实际证据生产者】两份独立审核对同一实际原文是否产生核算义务意见相反。'
@@ -2413,7 +2418,7 @@ def run_chain(llm,paths,out,*,scenario,period=None,answers=None,resume=True,max_
                     review_data={**review_data,'applied_repair_plan':pending_deep_review['plan'],'repair_verification_instruction':'实际修订合同已通过程序校验；独立复查原反例及本版实际字段/公式，不能仅因补丁已执行就判定正确。'}
                     if pending_deep_review.get('route_reconciliation'):
                         review_data['verified_route_reconciliation']=pending_deep_review['route_reconciliation']
-                        review_data['repair_verification_instruction']='上次提出的内部路由标签未实际应用。请根据真实原文和已证明的金额范围独立判断：是否仅改变已有角色份额的去向，还是改变主对象批准前的金额？person/assignment包含组织奖金包和待分配，不等于实名员工。若原条件、份额范围及去向正确，请核验实际生效合同，不重复要求同一标签。存在实质业务反例时必须指出原文与实际金额范围/阶段的差异。'
+                        review_data['repair_verification_instruction']='上次提出的内部路由标签未实际应用。请根据verified_route_reconciliation中每项实际原文、编译阶段及业务金额范围独立判断。角色份额路由的person/assignment包含组织奖金包和待分配，不等于实名员工；闭合欠款清单路由的coefficient_policy/adjustment先生成真实bool状态，不计算任何金额或比例，hold_policy才消费该状态冻结资金。若实际原文条件、资金范围、执行责任及去向正确，请核验实际生效合同，不重复要求同一标签。存在实质业务反例时必须指出不同原文条件、真实金额范围或实际执行缺失。'
                     if pending_deep_review.get('effective_repair_reconciliation'):
                         review_data['effective_repair_reconciliation']=pending_deep_review['effective_repair_reconciliation']
                         review_data['repair_verification_instruction']+=' 上次建议的部分字段未实际生效或仅改变说明文字。逐项核对before、requested、effective和本版实际原文/程序证据。若有效合同本来正确，应解释依据并PASS；若仍有错误，提出不同且可执行、能改变真实错误值的修订。不要再次要求已经被规范化拒绝的同一改变。'
@@ -2508,18 +2513,29 @@ def run_chain(llm,paths,out,*,scenario,period=None,answers=None,resume=True,max_
                         plan['proposed_changes']=proposed_changes
                         plan['actual_changes']=candidate_changes(before_repair,draft)
                         state['adaptive_review_plans'][name]['plan']=plan
-                        if requested_repair is not None and data.get('program_verified_recipient_destinations'):
+                        if requested_repair is not None and (data.get('program_verified_recipient_destinations') or data.get('program_verified_funding_conditions')):
                             from bonus_agent.adaptive_rules import verified_recipient_route_overwrites
-                            route_conflicts=verified_recipient_route_overwrites(data['units'],data['program_verified_recipient_destinations'],before_repair,requested_repair,draft)
+                            for field in ('program_verified_recipient_destinations','program_verified_funding_conditions'):
+                                route_conflicts.extend(verified_recipient_route_overwrites(data['units'],data.get(field,{}),before_repair,requested_repair,draft))
                         if route_conflicts:
                             prior_conflicts=(pending_deep_review or {}).get('route_reconciliation',[])
                             prior_keys={(x['unit'],x['quote']) for x in prior_conflicts}
                             repeated=any((x['unit'],x['quote']) in prior_keys for x in route_conflicts)
                             model_advice=plan.get('model_advice')
+                            funding_conflict=any(x.get('proof',{}).get('route_kind')=='closed_debt_membership_predicate' for x in route_conflicts)
+                            recipient_conflict=any(x.get('proof',{}).get('route_kind')!='closed_debt_membership_predicate' for x in route_conflicts)
+                            route_causes=[];route_changes=[];route_checks=[]
+                            if funding_conflict:
+                                route_causes.append('审核把资金暂扣义务名称等同前置清单布尔条件的内部动作名称；谓词节点不执行金额扣减。')
+                                route_changes.append('核对原文清单内/未列条件及完整键来源，独立审核前置bool与后续资金消费的职责分离；保留其他真实例外及金额义务。')
+                                route_checks.extend(['前置条件仅计算实际清单成员bool，不剔除主对象或计算金额。','后续hold_policy实际消费该状态，执行全对象冻结与其他暂扣、资金闭合；若有实际例外不能使用未授权默认。'])
+                            if recipient_conflict:
+                                route_causes.append('审核混淆非实名资金接收方与归属阶段的内部动作名称；程序执行的归属账路由保留了原始金额范围。')
+                                route_changes.append('核对原件的缺位条件、该角色已有份额及组织奖金包去向；重新独立审核实际归属合同，不把内部标签冲突当作资金修订。')
+                                route_checks.extend(['确认该规则只改变既有角色份额的去向，不减少主对象批准金额。','核对组织奖金包作为非实名去向单列，归属金额与已批准奖金闭合。'])
+                            route_checks.append('独立审核必须核对实际原文及执行职责，不重复要求相同内部标签。')
                             plan=build_repair_plan(graph,owner,[name],advice={
-                                'cause':'审核混淆非实名资金接收方与归属阶段的内部动作名称；程序执行的归属账路由保留了原始金额范围。',
-                                'change':'核对原件的缺位条件、该角色已有份额及组织奖金包去向；重新独立审核实际归属合同，不把内部标签冲突当作资金修订。',
-                                'checks':['确认该规则只改变既有角色份额的去向，不减少主对象批准金额。','核对组织奖金包作为非实名去向单列，归属金额与已批准奖金闭合。','独立审核必须对实际生效合同给出结论，而不是重复已被拒绝的路由标签。']},
+                                'cause':'；'.join(route_causes),'change':'；'.join(route_changes),'checks':route_checks},
                                 diagnostic={'identified':review.get('reason','')},changes=candidate_changes(before_repair,draft),local=True)
                             plan.update(proposed_changes=proposed_changes,actual_changes=candidate_changes(before_repair,draft),
                                 route_reconciliation=route_conflicts,previous_model_advice=model_advice)
@@ -2532,7 +2548,7 @@ def run_chain(llm,paths,out,*,scenario,period=None,answers=None,resume=True,max_
                                     'route_reconciliation':route_conflicts,'route_reconciliation_exhausted':True}
                                 event(name+'/执行路由冲突未解决',False,{'conflicts':route_conflicts,'plan':plan,'action':'真实原文范围未变，拒绝重复覆盖；不拆片、不重新编制同一条款，不签发PASS'})
                                 raise verified_recipient_route_conflict_error(name,route_conflicts,plan)
-                            event(name+'/执行路由冲突复验',True,{'conflicts':route_conflicts,'plan':plan,'action':'上次建议的标签没有应用；保留实际归属合同，独立核对金额范围和接收去向'})
+                            event(name+'/执行路由冲突复验',True,{'conflicts':route_conflicts,'plan':plan,'action':'上次建议的标签没有应用；保留已证明的实际内部执行职责，独立核对原文条件、金额范围和实际消费或归属去向'})
                         if not route_conflicts:
                             effective_conflicts=repairs.effective_repair_conflicts(before_repair,requested_repair,draft)
                             if effective_conflicts:

@@ -1745,6 +1745,25 @@ def test_mixed_source_compounds_are_canonical_independent_of_model_sentence_grou
     assert again==canonical and again_ob==ob
 
 
+@pytest.mark.parametrize('entity,key',[('订单','订单编号'),('合同','合同号'),('项目','客户号')])
+def test_complete_debt_membership_proves_condition_route_not_a_money_coefficient(entity,key):
+    from bonus_agent.adaptive_rules import verified_closed_debt_membership_routes,verified_recipient_route_overwrites
+    from bonus_agent.adaptive_compiler import preflight_rule_candidate
+    raw=f'1. 本批按财务完整清单累计回顾。以月份、{key}两键匹配欠款清单；清单内{entity}冻结，未列{entity}不冻结。其他暂扣仍按现行规则。'
+    source={'text':raw,'file':'actual_policy.md','where':'5'};units={'D':source}
+    proof=verified_closed_debt_membership_routes(units)['D'][0]
+    assert proof['quote']==f'清单内{entity}冻结，未列{entity}不冻结'
+    assert proof['phase']=='coefficient_policy' and proof['operation']=='adjustment' and proof['downstream_phase']=='hold_policy'
+    assert proof['value_type']=='bool' and proof['does_not_change_money']
+    before={'units':{'D':{'disposition':'operative','reason':'原件匹配及冻结','clauses':[{'quote':raw,'meaning':raw,'level':'source','operation':'binding','kind':'policy'}]}}}
+    preflight_rule_candidate(units,before);request=deepcopy(before)
+    clause=next(c for c in request['units']['D']['clauses'] if c['quote']==proof['quote']);clause.update(phase='hold_policy',operation='funding')
+    effective=deepcopy(request);preflight_rule_candidate(units,effective)
+    conflict=verified_recipient_route_overwrites(units,{'D':[proof]},before,request,effective)
+    assert len(conflict)==1 and conflict[0]['requested']['phase']=='hold_policy' and conflict[0]['effective']['phase']=='coefficient_policy'
+    assert not verified_closed_debt_membership_routes({'D':{**source,'text':raw+' 未到期欠款豁免冻结。'}})
+
+
 def test_progressive_policy_rejects_whole_rate_times_base():
     from bonus_agent.adaptive_compiler import verify_progressive_amounts
     rules={'R1':{'quote':'实际阶梯金额按超额累进计算。'}}
