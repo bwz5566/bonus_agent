@@ -2333,6 +2333,72 @@ def annotate_native_reference_axis_contracts(catalog,units):
         u['native_interval_row_contract']={'phase':owner,'table':tid,'physical_row':row,'layouts':forms,'source_digest':fingerprint(u['text'])}
 
 
+def native_factor_unit_proofs(catalog,units,obligations,*,tables=None):
+    """Prove the value is a coefficient from its actual consuming definition.
+
+    The percentage axis is only a lookup input. A naked value in a proved
+    coefficient row is a multiplier; explicit value-cell/header units still
+    outrank this fallback. No model paraphrase, amount or department name is
+    used as unit evidence.
+    """
+    tables=native_interval_layouts(catalog) if tables is None else tables
+    matches=defaultdict(list);ratio_definitions={}
+    for rid,rule in obligations.items():
+        unit=units.get(rule.get('unit'),{});raw=unit.get('active_text',unit.get('text',''));quote=rule.get('quote','')
+        if unit.get('superseded_entirely') or unit.get('table') or rule.get('formula') or not normalized(quote) or normalized(quote) not in normalized(raw):continue
+        if m:=_reference_amount_definition(quote):ratio_definitions[rid]=(_source_term(m[2]).removesuffix('金额'),_source_term(m[1]))
+        if not _group_budget_definition(quote):continue
+        subject=normalized(raw.split('|',1)[0]);group=re.fullmatch(r'(.{1,30})达成(?:率|比例)',subject)
+        if not group:continue
+        candidates=[(tid,f) for tid,t in tables.items() if t['percent_axis'] and '预算' in normalized(t['title'])
+                    for f in t['forms'] if group[1] in normalized(f['rate_label'])]
+        if len(candidates)==1:
+            tid,f=candidates[0];matches[f['id']].append({'kind':'actual_group_budget_coefficient_unit','definition_rule':rid,
+                'definition_quote':quote,'definition_source':{'file':unit.get('file'),'where':unit.get('where')},
+                'table':tid,'actual_table_title':tables[tid]['title'],'actual_rate_label':f['rate_label'],'actual_layout':deepcopy(f['layout'])})
+    for uid,unit in units.items():
+        if any(unit.get(k) for k in ('superseded_entirely','table','authority','structural_header','administrative_preamble')):continue
+        raw=unit.get('active_text',unit.get('text',''))
+        if proof:=_native_reference_title_binding(catalog,unit,raw,ratio_definitions,tables):
+            tid=proof['table'];f,=tables[tid]['forms'];rid=proof['definition'];rule=obligations[rid];definition=units[rule['unit']]
+            matches[f['id']].append({'kind':'actual_reference_ratio_coefficient_unit','definition_rule':rid,
+                'definition_quote':rule['quote'],'definition_source':{'file':definition.get('file'),'where':definition.get('where')},
+                'table':tid,'actual_table_title':tables[tid]['title'],'actual_rate_label':f['rate_label'],'actual_layout':deepcopy(f['layout']),
+                'actual_caption':{'unit':uid,'file':unit.get('file'),'where':unit.get('where'),'quote':raw}})
+    # A common rule may be quoted twice; only one actual definition and
+    # one physical form justify this automatic fallback. Ambiguous sources
+    # stay in normal independent model/business review.
+    result={}
+    for name,proofs in matches.items():
+        distinct={fingerprint(p):p for p in proofs}
+        if len(distinct)==1:result[name]={**next(iter(distinct.values())),'unmarked_value_unit':'raw','explicit_value_unit_precedence':True}
+    return result
+
+
+def verify_native_factor_schedule_units(catalog,units,obligations,schedules,*,owner='coefficient_policy'):
+    """Recheck persisted/program-executed rates from current physical evidence."""
+    from bonus_agent.adaptive_interval_evidence import determined_native_rate_unit
+    from bonus_agent.adaptive_sources import convert_value
+    tables=native_interval_layouts(catalog);proofs=native_factor_unit_proofs(catalog,units,obligations,tables=tables)
+    forms={f['id']:f for t in tables.values() for f in t['forms']}
+    by_layout={fingerprint(p['actual_layout']):(forms[name],p) for name,p in proofs.items()}
+    for sid,s in schedules.items():
+        if not isinstance(s,dict) or not s.get('layout'):continue
+        form,proof=by_layout.get(fingerprint(s['layout']),(None,None))
+        if not proof:continue
+        wanted=determined_native_rate_unit(form,raw_factor=True);actual=s.get('rate_unit')
+        if not wanted or wanted==actual:continue
+        for i,value in enumerate(form['rates']):
+            correct=convert_value(value,{'kind':'number','unit':wanted,'nullable':False},location=str(proof['actual_layout']))
+            got=convert_value(value,{'kind':'number','unit':actual,'nullable':False},location=str(proof['actual_layout']))
+            if correct!=got:
+                layout=form['layout'];table=catalog.tables[proof['table']];row=layout['rows'][i] if layout['orientation']=='rows' else layout['rate_row'];col=layout['rate_column'] if layout['orientation']=='rows' else layout['columns'][i]
+                loc=f'{table.file}/{table.title} 第{row}行第{col}列'
+                raise ProgramError(f'{loc} 的实际系数 {value} 被选档合同按错误单位换算成 {got}；原文证明该值应为 {correct}。',owner=owner,kind='binding',metric=sid,location=loc,
+                    rules=[proof['definition_rule']],details={'failure_code':'physical_rate_unit','actual_raw':str(value),'actual_heading':form['rate_label'],
+                    'required_unit':wanted,'actual_unit':actual,'required_value':str(correct),'actual_value':str(got),'actual_factor_source_proof':proof})
+
+
 def _reference_snapshot_subjects(quote,known,*,period=None,require_period=False):
     """Recognize a complete, explicit shared reference snapshot obligation.
 
@@ -4593,6 +4659,8 @@ def replay_basis(catalog,saved,period):
     linked_metric_authority=paired_authority_version=='physical_member_metric_link_v1'
     units,obligations,decisions=_restore_obligations(catalog,saved,period)
     parts=saved['parts'];scope=parts['scope_mapping'];reference=parts['reference_mapping']
+    for phase in ('project_policy','coefficient_policy','hold_policy'):
+        verify_native_factor_schedule_units(catalog,units,obligations,parts.get(phase,{}).get('schedules',{}),owner=phase)
     scope_rules=_clauses_for(obligations,'scope_mapping');rechecked=deepcopy(scope)
     from bonus_agent.adaptive_scope import normalize_primary_projection,normalize_exact_numeric_predicates
     normalize_primary_projection(rechecked,obligations)
@@ -5337,6 +5405,7 @@ class AdaptiveCompiler:
             verify_native_boundary_execution,native_rate_floor_evidence,verify_native_rate_floor_execution)
         from bonus_core.engine.intervals import resolve_inclusions
         tables=native_interval_layouts(self.catalog)
+        factor_proofs=native_factor_unit_proofs(self.catalog,units,phase_rules,tables=tables)
         endpoints=endpoint_contracts(phase_rules,units,tables)
         owned_endpoint_rules={rid for p in endpoints.values() for rid in p['rules']}
         unresolved_endpoints={rid:r for rid,r in phase_rules.items() if rid not in owned_endpoint_rules and not units[r['unit']].get('table') and not r.get('formula') and possible_endpoint_obligation(r['quote'])}
@@ -5374,7 +5443,6 @@ class AdaptiveCompiler:
             # editable guesses. An omitted key means undetermined, null is
             # never an executable schedule enum. Negative monetary amounts
             # and negative observations used for rate lookup are distinct.
-            raw_factor=bool(factor_axes or phase=='coefficient_policy' and percent_axis and any(re.search(r'系数|系數',phase_rules[rid]['quote']+phase_rules[rid]['meaning']) for rid in rids))
             floor_proofs={name:p for name,w in physical_boundary_proofs.items() if factor_axes and positive_method=='whole' and
                 (p:=native_rate_floor_evidence(w,{rid:policy[rid]['quote'] for rid in low_rules}))}
             known_fields={};required_rule_prefixes={};field_proofs=[]
@@ -5382,6 +5450,8 @@ class AdaptiveCompiler:
                 fixed={};def_proof={'kind':'actual_native_schedule_metadata','physical_table':tid,'axis':f['axis'],'rate_label':f['rate_label'],
                     'method_rule_quotes':{rid:policy[rid]['quote'] for rid in method_rules},'table_title':table['title']}
                 if x:=determined_native_bound_unit(f,percent_axis):fixed['bound_unit']=x
+                raw_factor=bool(name in factor_proofs or re.search(r'系数|係数|系數|coefficient|factor',str(f['rate_label']),re.I)
+                    or phase=='coefficient_policy' and percent_axis and any(re.search(r'系数|系數|係数',phase_rules[rid]['quote']) for rid in physical_form_rules[name]))
                 if x:=determined_native_rate_unit(f,raw_factor=raw_factor):fixed['rate_unit']=x
                 if positive_method:fixed['method']=positive_method
                 if signed:fixed['negative']='signed'
@@ -5393,7 +5463,9 @@ class AdaptiveCompiler:
                     actual_source=deepcopy(def_proof)
                     if field=='negative' and name in floor_proofs:actual_source.update(kind='actual_rate_lookup_floor',**floor_proofs[name])
                     if field=='below' and name in physical_boundary_proofs:actual_source['first_actual_row']=physical_boundary_proofs[name]['rows'][0]
-                    if field=='rate_unit':actual_source['raw_actual_values']=list(f['rates'])
+                    if field=='rate_unit':
+                        actual_source['raw_actual_values']=list(f['rates'])
+                        if name in factor_proofs:actual_source['actual_factor_source_proof']=factor_proofs[name]
                     if field=='bound_unit':actual_source['raw_actual_labels']=list(f['labels'])
                     if field=='method':actual_source['native_rule_quotes']={rid:phase_rules[rid]['quote'] for rid in physical_form_rules[name]}
                     if field=='endpoint_policy':actual_source['actual_endpoint_authority']=endpoints[name]

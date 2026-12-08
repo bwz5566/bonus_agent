@@ -300,6 +300,60 @@ def test_native_interval_axis_and_rate_units_are_independent_physical_contracts(
         with pytest.raises(ProgramError,match='明示单位'):read_schedules(cat,bad)
 
 
+@pytest.mark.parametrize('value_label,values,expected',[
+    ('团队任务',('0.65','1.1'),('0.65','1.1')),
+    ('团队任务（%）',('65','110'),('0.65','1.1')),
+    ('团队任务',('65%','110%'),('0.65','1.1')),
+])
+def test_native_factor_from_actual_group_definition_not_percentage_axis_or_model_meaning(value_label,values,expected):
+    from bonus_agent.adaptive_compiler import AdaptiveCompiler,native_factor_unit_proofs,verify_native_factor_schedule_units
+    from bonus_agent.adaptive_sources import read_schedules
+    cat=Catalog([]);cat.tables['budget']=ParameterTable('budget','rules.pptx',4,1,'本期团队销售预算与实际销售完成值',
+        [['','50%以下','50%以上'],[value_label,*values],['另一个费率（%）','3','5']])
+    quote='团队达成比例 | 对应月份，团队，求和实际金额/预算金额，查不到预算金额时，匹配系数指定1'
+    units={'u':{'file':'rules.md','where':'第1行','text':quote},
+           'n':{'table':'budget','row':2,'file':'rules.pptx','where':'第4页','text':value_label+' | '+' | '.join(values)},
+           'other':{'table':'budget','row':3,'file':'rules.pptx','where':'第4页','text':'另一个费率（%） | 3 | 5'}}
+    rules={rid:{'unit':uid,'quote':u['text'],'meaning':'大模型错误猜单位为百分数','kind':'table' if uid!='u' else 'policy','phase':'coefficient_policy'} for rid,uid in [('d','u'),('n','n'),('other','other')] for u in [units[uid]]}
+    proofs=native_factor_unit_proofs(cat,units,rules);assert set(proofs)=={'interval_budget_r2'}
+    assert proofs['interval_budget_r2']['definition_rule']=='d'
+    def request(task,data,prompt,validate,**kw):
+        edits={sid:{'bound_unit':'percent','rate_unit':'percent','method':'whole','negative':'signed','below':'first','includes':[True,True],'rules':[]} for sid in data['required_schedule_ids']}
+        obj={'schedules':edits};validate(obj);return obj
+    fragment,_=AdaptiveCompiler(cat,'2028-07',request,lambda *a:None,{})._compile_native_schedules('coefficient_policy',rules,units)
+    actual,_=read_schedules(cat,fragment['schedules']);assert tuple(x[1] for x in actual['interval_budget_r2'].steps)==tuple(D(x) for x in expected)
+    assert [str(x[1]) for x in actual['interval_budget_r3'].steps]==['0.03','0.05']
+    verify_native_factor_schedule_units(cat,units,rules,fragment['schedules'])
+    if value_label=='团队任务' and '%' not in values[0]:
+        bad=deepcopy(fragment['schedules']);bad['interval_budget_r2']['rate_unit']='percent'
+        with pytest.raises(ProgramError) as exc:verify_native_factor_schedule_units(cat,units,rules,bad)
+        assert exc.value.details['failure_code']=='physical_rate_unit'
+    # The source definition must match the real table and row, not just the
+    # presence of a percentage axis or coefficient words elsewhere.
+    assert not native_factor_unit_proofs(cat,units,{k:v for k,v in rules.items() if k!='d'})
+
+
+def test_actual_ratio_caption_proves_unmarked_native_multiplier_independently():
+    from bonus_agent.adaptive_compiler import native_factor_unit_proofs,verify_native_factor_schedule_units,AdaptiveCompiler
+    from bonus_agent.adaptive_sources import read_schedules
+    cat=Catalog([]);title='滞纳金额 VS 该账户 月平均交易金额'
+    cat.tables['r']=ParameterTable('r','rules.pptx',9,1,title,[['','<20%','20%以上'],['该账户月平均交易金额','1','0.82']])
+    q='费用滞纳比例 | 对应账户，费用滞纳金额/账户月平均金额，查不到费用滞纳金额时，匹配系数指定1'
+    units={'caption':{'file':'rules.pptx','where':'第9页','text':title},'def':{'file':'guide.xlsx','where':'政策!2','text':q},
+           'row':{'table':'r','row':2,'file':'rules.pptx','where':'第9页','text':'该账户月平均交易金额 | 1 | 0.82'}}
+    rules={'def':{'unit':'def','quote':q,'meaning':'账户比值','phase':'coefficient_policy','kind':'policy'},
+           'row':{'unit':'row','quote':units['row']['text'],'meaning':'百分比档位','phase':'coefficient_policy','kind':'table'}}
+    # Match the existing strict native amount/same-page caption grammar.
+    title='滞纳金额 VS 该账户 月平均销售金额';cat.tables['r'].title=title;units['caption']['text']=title
+    proofs=native_factor_unit_proofs(cat,units,rules);assert proofs['interval_r_r2']['definition_rule']=='def'
+    def request(task,data,prompt,validate,**kw):
+        sid,=data['required_schedule_ids'];obj={'schedules':{sid:{'bound_unit':'percent','rate_unit':'percent','method':'whole','negative':'signed','below':'first','includes':[True,True],'rules':[]}}};validate(obj);return obj
+    frag,_=AdaptiveCompiler(cat,'2028-07',request,lambda *a:None,{})._compile_native_schedules('coefficient_policy',rules,units)
+    compiled,_=read_schedules(cat,frag['schedules']);assert [str(x[1]) for x in compiled['interval_r_r2'].steps]==['1','0.82']
+    verify_native_factor_schedule_units(cat,units,rules,frag['schedules'])
+    units['caption']['where']='第8页';assert not native_factor_unit_proofs(cat,units,rules)
+
+
 def test_downstream_source_counterexample_reaudits_the_rejected_unit_in_formal_runner(tmp_path,monkeypatch):
     """Fault injection of an actual omitted source span after total approval.
 
