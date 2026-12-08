@@ -1880,6 +1880,51 @@ def test_native_context_receipt_must_match_current_source_and_real_review():
         assert link['linked_source_status']=='separate_source_requires_review' and 'linked_source_receipt' not in link
 
 
+@settings(max_examples=25,deadline=None)
+@given(st.integers(2,20),st.integers(1,8))
+def test_physical_sheet_identity_normalizes_only_unique_real_source(width,extra):
+    from openpyxl.utils import get_column_letter
+    from bonus_agent.adaptive_sources import normalize_dataset_source_identities
+    from bonus_agent.adaptive_compiler import _binding_context
+    cat=Catalog([]);headers=tuple(f'字段{i}' for i in range(width))
+    cat.sheets={'S1':Sheet('S1','a.xlsx','sheet1',[headers,(1,)*width]),
+                'S2':Sheet('S2','b.xlsx','Sheet1',[headers,(2,)*width]),
+                'S3':Sheet('S3','c.xlsx','Sheet1',[headers[:-1],(3,)*(width-1)]),
+                'S4':Sheet('S4','d.xlsx','明细',[headers,(4,)*width])}
+    make=lambda name:{'sheet':name,'header_row':1,'columns':{'first':'A','last':get_column_letter(width)}}
+    sources=[make('sheet1'),make('Sheet1'),make('明细')];ds={'orders':{'sources':sources}};snapshot=deepcopy(ds)
+    proof=normalize_dataset_source_identities(cat,ds)
+    assert [s['sheet'] for s in sources]==['S1','S2','S4'] and [p['actual_sheet'] for p in proof]==['S1','S2','S4']
+    assert proof[1]['resolution']=='exact_physical_name_and_unique_column_layout' and proof[1]['excluded_same_name_sources'][0]['id']=='S3'
+    assert all(a['columns']==b['columns'] for a,b in zip(sources,snapshot['orders']['sources']))
+    assert normalize_dataset_source_identities(cat,ds)==[]
+    profile=_binding_context(cat,{'sheets':{k:{'kind':'data'} for k in cat.sheets}},'basis')
+    assert all(p['id']==p['contract_sheet_value'] and 'sheet' not in p and p['physical_sheet_name']==cat.sheets[p['id']].name for p in profile)
+    # A second equally compatible same-named workbook is not a guessable
+    # source. Exact unique file qualification separately proves identity.
+    cat.sheets['SX']=Sheet('SX','extra.xlsx','Sheet1',[headers+tuple(f'额外{i}' for i in range(extra)),(9,)*(width+extra)])
+    ambiguous={'orders':{'sources':[make('Sheet1')]}}
+    with pytest.raises(ProgramError) as exc:normalize_dataset_source_identities(cat,ambiguous)
+    assert exc.value.details['failure_code']=='physical_sheet_identity' and {s['id'] for s in exc.value.details['compatible_physical_sources']}=={'S2','SX'}
+    assert ambiguous['orders']['sources'][0]['sheet']=='Sheet1'
+    qualified={'orders':{'sources':[{**make('Sheet1'),'file':'b.xlsx'}]}}
+    normalize_dataset_source_identities(cat,qualified);assert qualified['orders']['sources'][0]['sheet']=='S2' and 'file' not in qualified['orders']['sources'][0]
+    wrong={'orders':{'sources':[{**make('S2'),'file':'extra.xlsx'}]}}
+    with pytest.raises(ProgramError):normalize_dataset_source_identities(cat,wrong)
+    wrong_case={'orders':{'sources':[make('SHEET1')]}}
+    with pytest.raises(ProgramError):normalize_dataset_source_identities(cat,wrong_case)
+
+
+def test_physical_sheet_identity_is_canonical_for_parameter_and_schedule_cells():
+    from bonus_agent.adaptive_sources import read_parameters,read_schedules
+    cat=Catalog([]);cat.sheets={'S1':Sheet('S1','params.xlsx','费率',[('档位','比例'),('100元以下','5%'),('100元以上','8%')])}
+    p={'rate':{'source':{'sheet':'params.xlsx/费率','row':2,'column':'B'},'kind':'ratio','unit':'percent','rules':[]}}
+    values,_=read_parameters(cat,p);assert values['rate']==D('.05') and p['rate']['source']['sheet']=='S1'
+    specs={'tier':{'layout':{'sheet':'费率','orientation':'rows','rows':[2,3],'band_column':1,'rate_column':2},
+        'bound_unit':'raw','rate_unit':'percent','method':'progressive','negative':'signed','below':'first','includes':[True,True],'rules':[]}}
+    tables,_=read_schedules(cat,specs);assert specs['tier']['layout']['sheet']=='S1' and tables['tier'].steps[1][1]==D('.08')
+
+
 def test_progressive_policy_rejects_whole_rate_times_base():
     from bonus_agent.adaptive_compiler import verify_progressive_amounts
     rules={'R1':{'quote':'实际阶梯金额按超额累进计算。'}}

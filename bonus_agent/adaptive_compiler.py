@@ -20,7 +20,7 @@ from bonus_agent.adaptive_rules import (PHASES,LEVELS,OPERATIONS,coverage,rule_u
     explicit_person_rounding_clause,explicit_role_amount_clause,explicit_pending_conservation_clause,explicit_pending_assignment_clause,explicit_unfilled_role_destination,
     explicit_closed_debt_membership,explicit_primary_reference_authority,explicit_reference_coefficient_selection,explicit_primary_month_partitions,
     conditional_literal_definition,compile_conditional_literal,conditional_binding_symbols,annotate_named_formula_dependencies,explicit_eligibility_zero_definition)
-from bonus_agent.adaptive_sources import compile_inputs,read_datasets,read_parameters,read_schedules,convert_value
+from bonus_agent.adaptive_sources import compile_inputs,read_datasets,read_parameters,read_schedules,convert_value,normalize_dataset_source_identities
 from bonus_agent.adaptive_funding import recognize_residual_funding,build_residual_funding,replay_residual_funding,recognize_project_rounding,validate_funding_rounding,materialize_literal_single_offset
 from bonus_agent.adaptive_role_matrix import (recognize_role_matrix,category_domains,compile_matrix_binding,
     validate_matrix_scope,normalize_matrix_scope,contingent_candidate,infer_matrix_binding,recognize_native_recipients,infer_person_rounding)
@@ -56,6 +56,7 @@ DATASET_HELP='''数据集合同：datasets={"语义ID":{"label":"用途","fields
 同一语义数据集可绑定多源，每个来源单独列位置/表头；多层表头用header_rows:[真实从上到下的行号]，header_row为最后一层。宽表可声明unpivot:{"columns":["真实值列",...],"label":"由实际表头生成的字段ID","value":"实际格值字段ID"}，可选label_row指定表头层、columns单列可带unit；只对真实列生成逻辑记录，标签/value不用再放columns。真实纵向合并区域的身份/日期字段由实际锚格继承，金额不自动重复。若原文明示来源只取当前期或历史窗口，可用row_scope:{"field":"实际日期/月字段","window":"period/year_to_date/to_date","rules":["实际适用条款ID"]}，先核验日期再读本范围数值；无原文不得缩小历史。不同来源单位时 columns字段值可为{"column":"实际列","unit":"raw/percent/permille/wan/yi"}。实际标题提供月度的宽表可用 constants:{"月份字段":{"period":"month"}}；不能把不知月份的表当本月。同一语义列恰有一个来源；缺值保持null，0不是缺失。先明确原始明细还是已汇总唯一对象，再定义去重/加总；不要根据金额猜。'''
 DATASET_HELP+='\n若实际表存在不参与的非空物理行段，必须注明 excluded_ranges:[{"start":实际行,"end":实际行,"reason":"为何不参与","rules":[实际条款ID]}]，不能截断未解释的物理行。制度表若当参数查找数据集使用，dataset.purpose="lookup"；不可由它创建项目主集合。实际原始外键须用relationships校验全表，不只验证有计算结果的匹配行。'
 DATASET_HELP+='\n多来源的同一语义字段若在某一真实来源完全没有列，必须 fields 中声明 nullable:true，且该来源使用 absent_fields:{"该语义字段":{"reason":"实际表头缺少此字段的证据","rules":[相关原文条款ID]}}；程序填真实缺失null并保留缺列来源，不得绑定不相关列、填0或假设业务状态。非空字段与粒度键不能声明缺列；每个来源的columns/constants/absent_fields合计应恰好覆盖语义字段。'
+DATASET_HELP+='\n【物理来源ID】合同中的sources[].sheet与工作表参数坐标的sheet只能填physical_sheets中的id/contract_sheet_value。例如输入{id:"S4",file:"订单.xlsx",physical_sheet_name:"Sheet1"}，合同必须返回sheet:"S4"。physical_sheet_name仅是该工作簿原名，不是唯一来源ID；多个文件可以都有Sheet1。遇到来源ID反例时按真实id修复，不改原工作表名或大小写。'
 DATASET_HELP+='\n数据集只读真实物理字段或有明确来源的常量。求和、计数、是否满足出货/资格条件等派生指标应在后续公式节点编译，不能声明成所有来源均absent_fields的原始字段。原始明细可有多个相同项目键；population.keys定义主对象分组，不要把同一批明细重新声明为已经汇总的唯一项目数据集。'
 DATASET_HELP+='\nrelationships匹配数量还支持optional_many：若原文允许参考表存在主明细没有的对象，参考表到主明细的关联可匹配0行或多行并记录实际数量，不是必存在外键。真实要求每条业务记录都匹配目标时仍用exactly_one/at_least_one。'
 DATASET_HELP+='\n若实际原文明示只有本期记录必须匹配身份/关联目标，relationships可附scope:{"field":"这个关联的实际月/日期字段","window":"period","rules":[明确限定该关联校验期间的原文ID]}。只限定这条关系校验，不删除历史明细，不把本期真实孤儿记录变为可选匹配。'
@@ -1218,9 +1219,17 @@ def _compact(rules):return {k:{'meaning':v['meaning'],'kind':v['kind'],'phase':v
 def _binding_context(catalog,inventory,stage):
     # Provide actual header/coordinate candidates for every data or mixed
     # source. Names and language do not decide whether it is visible.
-    return [dict(s.profile(1,compact=True),material_kind=inventory['sheets'][sid]['kind'],
-                 **({'formula_or_error_columns':s.unresolved_columns[:32],'formula_or_error_column_count':len(s.unresolved_columns)} if s.unresolved_columns else {}))
-            for sid,s in catalog.sheets.items() if inventory['sheets'][sid]['kind'] in ('data','mixed','rule')]
+    result=[]
+    for sid,s in catalog.sheets.items():
+        if inventory['sheets'][sid]['kind'] not in ('data','mixed','rule'):continue
+        profile=s.profile(1,compact=True)
+        # Do not expose an overloaded "sheet": "Sheet1" next to the
+        # executable contract's identically named field. Only id is a
+        # binding value; the original name remains visible as evidence.
+        profile['physical_sheet_name']=profile.pop('sheet');profile['contract_sheet_value']=sid
+        result.append(dict(profile,material_kind=inventory['sheets'][sid]['kind'],
+            **({'formula_or_error_columns':s.unresolved_columns[:32],'formula_or_error_column_count':len(s.unresolved_columns)} if s.unresolved_columns else {})))
+    return result
 
 
 def _schema_summary(data,*,physical=False):
@@ -4937,9 +4946,12 @@ def validate_scope_contract(cat,inventory,rules,period,v,*,parent_period=None,ev
     """The real primary binding gate, shared by compilation and replay tests."""
     event=event or (lambda *args,**kwargs:None);scope_rules=_clauses_for(rules,'scope_mapping')
     contract(v,required=('datasets','population'),label='项目范围绑定',owner='scope_mapping')
+    scope_proofs=[]
+    if identities:=normalize_dataset_source_identities(cat,v['datasets'],owner='scope_mapping'):
+        proof={'kind':'physical_sheet_identities','resolved_sources':identities,'reason':'真实来源ID与工作簿名、表名及物理列位置唯一对应；未修改任何列映射、规则或金额。'}
+        scope_proofs.append(proof);event('scope_mapping/physical_sheet_identities',True,proof)
     canonical_program(v,period)
     from bonus_agent.adaptive_scope import normalize_primary_projection,normalize_exact_numeric_predicates
-    scope_proofs=[]
     if projection:=normalize_primary_projection(v,rules):
         scope_proofs.append(projection);event('scope_mapping/physical_primary_projection',True,projection)
     if changes:=normalize_primary_key_occurrences(cat,v,rules):
@@ -4998,6 +5010,8 @@ def validate_reference_contract(cat,inventory,rules,period,scope,v,*,authority_p
     """Real reference binding gate, including executable source authority evidence."""
     event=event or (lambda *args,**kwargs:None);datasets=deepcopy(scope['datasets'])
     contract(v,required=('datasets','checks'),optional=('structural_checks','authority_proofs','history_contract','source_checks','source_check_proofs','workflow_overview_proofs'),label='参考源绑定',owner='reference_mapping')
+    if identities:=normalize_dataset_source_identities(cat,v['datasets'],owner='reference_mapping'):
+        event('reference_mapping/physical_sheet_identities',True,{'resolved_sources':identities,'reason':'由实际原件的唯一来源身份恢复合同S编号，不改变列映射或规则。'})
     from bonus_agent.adaptive_reference_evidence import prepare_authoritative_key_views,explicit_recipient_sources
     absent=[a for a in explicit_recipient_sources(cat,rules) if not a['source_present']]
     if absent:
@@ -6481,6 +6495,8 @@ class AdaptiveCompiler:
             if isinstance(v,dict) and isinstance(v.get('notes'),str):v.pop('notes')
             contract(v,required=('datasets',),optional=('context_sources',),label='人员源绑定',owner='roster')
             try:
+                if identities:=normalize_dataset_source_identities(self.catalog,v['datasets'],owner='roster'):
+                    self.event('adaptive/roster/physical_sheet_identities',True,{'resolved_sources':identities,'reason':'仅恢复实际唯一来源ID，不修改人员、比例或金额。'})
                 from bonus_agent.adaptive_material_disposition import validate_context_sources
                 data=deepcopy(datasets);_merge_map(data,v['datasets'],'人员数据集','roster')
                 context_proof=validate_context_sources(self.catalog,saved['inventory'],data,obligations,v.get('context_sources',{}))

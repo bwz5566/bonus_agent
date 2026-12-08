@@ -558,6 +558,14 @@ def describe_adaptive_failure(diagnostic):
         problem=text or '需要将待确认描述与实际有效确认原文关联后继续。'
         if d.get('actual_confirmation'):facts.append('实际确认依据：'+_show(d['actual_confirmation'],600)+'。')
         steps=['核对本批期间、确认文件和真实标记取值，采用已经明确的有效口径。','只重验引用这项确认的规则，不重新读取无关已核验原文；若确有两条相冲突的明确口径才询问。']
+    elif code=='physical_sheet_identity':
+        category='program';title='系统把 Excel 标签页名称当成唯一来源编号，无法确定要读哪一个文件。'
+        cause='多个 Excel 文件可以都有 Sheet1。执行合同必须引用当前材料清单里的唯一 S 编号，不是工作表原名，也不是表名大小写有误。'
+        problem=text or '尚未唯一绑定实际物理来源。'
+        if d.get('requested_sheet') is not None:facts.append('模型实际填写：'+_show(d['requested_sheet'])+'。')
+        if d.get('compatible_physical_sources'):facts.append('真实可选来源：'+_show(d['compatible_physical_sources'],1000)+'。')
+        example='例如订单.xlsx 的 Sheet1 是 S1，人员.xlsx 的 Sheet1 是 S2。把订单来源写成 Sheet1 不唯一；应写 S1，不能靠大小写猜。'
+        steps=['按实际文件、表名、表头和列位置唯一恢复正确 S 编号。','只有一个匹配来源时程序自动规范化；有多个真实候选时回编制节点根据规则和实际字段重新绑定，再独立复核，不要求用户改 Excel 表名。']
     elif code=='progressive_amount_endpoint_not_decisive':
         category='program';title='这道端点选择题不会改变原文要求的分段累进奖金，不应先卡住核算。'
         cause='系统把在整档费率表中选择一个费率，与按区间金额分别计奖后相加，混成了同一件事。'

@@ -523,8 +523,10 @@ class Catalog:
 
     def sheet(self, spec):
         sid = spec.get('sheet') if isinstance(spec,dict) else None
-        if sid not in self.sheets:
-            raise ChainError(f'原始材料中不存在工作表 {sid!r}')
+        if not isinstance(sid,str) or sid not in self.sheets:
+            named=[f'{s.id} = 《{s.file}》/{s.name}' for s in self.sheets.values() if isinstance(sid,str) and s.name.casefold()==sid.casefold()]
+            available=named or [f'{s.id} = 《{s.file}》/{s.name}' for s in self.sheets.values()]
+            raise ChainError(f'合同 sheet={sid!r} 不是本次原件的唯一工作表ID；该物理表名可能实际存在。请使用真实S编号而非修改表名大小写。实际来源：'+ '；'.join(available))
         return self.sheets[sid]
 
     def profiles(self, keywords=(), sample=2):

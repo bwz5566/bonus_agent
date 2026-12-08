@@ -24,6 +24,75 @@ from bonus_agent.source_months import month_heading
 FIELD_KINDS={'text','id','number','money','ratio','month','date','bool'}
 
 
+def canonical_sheet_identity(catalog,spec,*,owner,path=(),allowed_ids=None,compatible=None):
+    """Resolve a physical source reference, without guessing a workbook.
+
+    The executable contract always uses the catalog's unique S ID. A model
+    may echo a physical workbook sheet name instead. Normalize only an
+    unambiguous exact source (or a uniquely compatible physical layout).
+    Two same-named, compatible sheets are a technical binding counterexample,
+    not authority to choose either by order, similarity or expected money.
+    """
+    if not isinstance(spec,dict) or 'sheet' not in spec:return None
+    requested=spec['sheet'];qualified_file=spec.get('file');allowed=set(catalog.sheets if allowed_ids is None else allowed_ids)
+    def describe(s):return {'id':s.id,'file':s.file,'physical_sheet_name':s.name}
+    def error(candidates,reason,rejected=()):
+        ids=[describe(s) for s in catalog.sheets.values() if s.id in allowed]
+        raise ProgramError('合同字段 sheet 必须填本次材料的唯一 S 编号，不是 Excel 工作表名称。'
+            f'当前字段 {list(path)!r} 填了 {requested!r}；{reason}。请从实际 id/file/physical_sheet_name 中选择真实 S 编号，不能通过更改 Sheet1 的大小写解决。',
+            owner=owner,kind='binding',dataset=path[1] if len(path)>1 and path[0]=='datasets' else None,
+            details={'failure_code':'physical_sheet_identity','actual_path':list(path),'requested_sheet':requested,'explicit_file':qualified_file,
+                'compatible_physical_sources':[describe(s) for s in candidates],'incompatible_physical_sources':list(rejected),'available_sheet_ids':ids})
+    if not isinstance(requested,str) or not requested or qualified_file is not None and not isinstance(qualified_file,str):
+        error([], '来源标识不是可核对的字符串')
+    if requested in catalog.sheets:
+        sheet=catalog.sheets[requested]
+        if sheet.id not in allowed or qualified_file is not None and qualified_file!=sheet.file:
+            error([sheet],'实际S编号与当前来源范围或回显文件不一致')
+        if 'file' not in spec:return None
+        candidates=[sheet];rejected=[];mode='exact_catalog_id_and_verified_file_echo'
+    else:
+        candidates=[s for s in catalog.sheets.values() if s.id in allowed and (qualified_file is None or s.file==qualified_file)
+            and requested in (s.name,f'{s.file}/{s.name}',f'{s.file} / {s.name}',f'{s.file}::{s.name}')]
+        rejected=[];mode='exact_physical_name'
+        if len(candidates)>1 and compatible is not None:
+            valid=[]
+            for s in candidates:
+                try:compatible(s)
+                except (ChainError,ProgramError,TypeError,ValueError,IndexError,KeyError) as exc:rejected.append({**describe(s),'actual_layout_failure':str(exc)[:500]})
+                else:valid.append(s)
+            candidates=valid;mode='exact_physical_name_and_unique_column_layout'
+        if len(candidates)!=1:
+            error(candidates,'当前物理名称没有唯一匹配的实际工作表' if not candidates else '多个真实工作簿具有相同名称且均符合实际列位置，不能猜测',rejected)
+        sheet=candidates[0]
+    proof={'actual_path':list(path),'requested_sheet':requested,'actual_sheet':sheet.id,'actual_file':sheet.file,
+        'actual_physical_sheet_name':sheet.name,'resolution':mode,'excluded_same_name_sources':rejected}
+    if qualified_file is not None:proof['verified_file_echo']=qualified_file
+    spec['sheet']=sheet.id;spec.pop('file',None)
+    return proof
+
+
+def normalize_dataset_source_identities(catalog,datasets,*,owner='scope_mapping',allowed_ids=None):
+    """Canonicalize the explicit physical source slots before any row read."""
+    if not isinstance(datasets,dict):return []
+    result=[]
+    for name,ds in datasets.items():
+        if not isinstance(ds,dict) or not isinstance(ds.get('sources'),list):continue
+        for i,src in enumerate(ds['sources']):
+            if not isinstance(src,dict) or 'sheet' not in src:continue
+            def layout(sheet):
+                columns=src.get('columns')
+                if not isinstance(columns,dict) or not columns:raise ChainError('候选没有可核对的物理列，无法消解同名工作表')
+                cols={f:v.get('column') if isinstance(v,dict) else v for f,v in columns.items()}
+                sheet.validate({**src,'sheet':sheet.id,'columns':cols},tuple(cols),allow_empty=True)
+            allowed=allowed_ids.get(name) if isinstance(allowed_ids,dict) else allowed_ids
+            if proof:=canonical_sheet_identity(catalog,src,owner=owner,path=('datasets',name,'sources',i,'sheet'),allowed_ids=allowed,compatible=layout):
+                if isinstance(src.get('columns'),dict):
+                    proof['actual_bound_columns']={f:v.get('column') if isinstance(v,dict) else v for f,v in src['columns'].items()}
+                result.append(proof)
+    return result
+
+
 def convert_value(value,spec,*,location='',unit=None):
     """Convert one atomic value without treating a missing value as zero."""
     kind=spec['kind'];unit=unit or spec.get('unit','raw')
@@ -333,6 +402,7 @@ def read_datasets(catalog: Catalog, specs: dict, *, period, owner='scope_mapping
     a merged monetary value is never multiplied across rows.
     """
     if not isinstance(specs,dict):raise ProgramError('数据集合同须为对象',owner=owner)
+    normalize_dataset_source_identities(catalog,specs,owner=owner)
     result={};diagnostics={}
     for name,ds in specs.items():
         try:
@@ -594,6 +664,7 @@ def read_literal(catalog,source):
                 return part['token'],f'{location}/第{index}行：{lines[index-1]}'
             return raw,location
         if 'sheet' in source:
+            canonical_sheet_identity(catalog,source,owner='project_policy',path=('parameter','source','sheet'))
             contract(source,required=('sheet','row','column'),label='工作表参数坐标')
             s=catalog.sheet(source);r=source['row'];col=source['column']
             c=column_index_from_string(col) if isinstance(col,str) else col
@@ -672,6 +743,9 @@ def read_schedules(catalog,specs,*,owner='project_policy'):
                 else:raise ProgramError(f'{name} 未知阶梯表布局',owner=owner)
                 source={k:layout[k] for k in source_keys if k in layout}
                 if len(source)!=1:raise ProgramError(f'{name} layout 必须指向一个实际表',owner=owner)
+                if 'sheet' in source:
+                    canonical_sheet_identity(catalog,source,owner=owner,path=('schedules',name,'layout','sheet'))
+                    layout['sheet']=source['sheet']
                 if orientation=='rows':raw_bands=[{'label':{**source,'row':r,'column':layout['band_column']},'rate':{**source,'row':r,'column':layout['rate_column']}} for r in layout['rows']]
                 else:raw_bands=[{'label':{**source,'row':layout['band_row'],'column':c},'rate':{**source,'row':layout['rate_row'],'column':c}} for c in layout['columns']]
                 # Independent revalidation of native physical headers. Do
