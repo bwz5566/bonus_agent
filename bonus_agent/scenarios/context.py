@@ -26,7 +26,7 @@ def _stage_document(reg, sc, name, text):
 
 
 def agent_brief(reg: Registry, sc: Scenario, files: list[str | Path], *, use_memory: bool = True,
-                confirmations=(), output_source=None) -> str:
+                confirmations=(), output_source=None,memory_root=None) -> str:
     parts = [f"【场景】{sc.name}" + (f"：{sc.description.strip()}" if sc.description.strip() else "")
              + "\n本批次按这个场景计算，只用这个场景的规则和输入格式。"]
     guide = guide_file(reg, sc)
@@ -54,7 +54,8 @@ def agent_brief(reg: Registry, sc: Scenario, files: list[str | Path], *, use_mem
                      + "\n\n".join(f"《{file.name}》原文：\n" + file.read_text(encoding="utf-8").strip()
                                       for file in confirmations))
     if use_memory and sc.memory:
-        mem = reg.memory(sc.id).brief()
+        from bonus_agent.scenarios.memory import ScenarioMemory
+        mem = (ScenarioMemory(memory_root/'memory.yaml') if memory_root is not None else reg.memory(sc.id)).brief()
         if mem:
             parts.append("【场景记忆】以前在这个场景里财务确认过的口径，以及已发布案卷的修复检查提示。问答口径在本次材料同样适用时可以采用，"
                          "在 note 里注明“沿用场景记忆”；修复提示仅原案验证，不能直接当成费率或默认政策。"
@@ -80,6 +81,7 @@ class AgentScenario:
     period_confirmation: str = ''
     award_scheme: str = ''
     award_target: str = ''  # explicit one-award scope, case-local, not a financial rule
+    business_scope: dict = field(default_factory=dict) # exact current organization/award applicability
 
 
 def expand(paths: list[str | Path]) -> list[Path]:
@@ -113,8 +115,16 @@ def _matching_confirmations(sc, materials, guide, period):
 
 
 def prepare(reg: Registry, scenario_id: str, materials: list[str | Path], *, use_memory: bool = True,
-            period: str | None = None, execution_override=None, native_preparation=False, include_input_contract=False) -> AgentScenario:
+            period: str | None = None, execution_override=None, native_preparation=False, include_input_contract=False,
+            legacy_namespace=False) -> AgentScenario:
     sc = reg.get(scenario_id)
+    from bonus_agent.scenarios.scope import validate_organization_materials,scope_note
+    if sc.independent_scope:raise ScenarioError('独立部门核算请先通过正式编制入口明确所属事业群/部门；不能加载共享规则版本。')
+    if sc.business_scope:
+        try:validate_organization_materials(sc.organization_scope,materials)
+        except ValueError as exc:raise ScenarioError(str(exc)) from None
+    scope={} if legacy_namespace else sc.business_scope
+    state_root=reg.data_dir(sc.id) if legacy_namespace else reg.state_dir(sc.id)
     guide = guide_file(reg, sc)
     output = _stage_document(reg, sc, f"场景输出要求（{sc.name}）.md", sc.outputs.strip())
     confirmations = _matching_confirmations(sc, materials, guide, period)
@@ -129,15 +139,16 @@ def prepare(reg: Registry, scenario_id: str, materials: list[str | Path], *, use
     cases = [{"id": c.id, "files": [str(sc.file(f)) for f in c.data], "expected": str(sc.file(c.expected)), "period": c.period}
              for c in sc.acceptance]
     brief = (f'【场景】{sc.name}；按当前实际规则、材料及本批答复核算。' if native_preparation and is_adaptive_execution(execution)
-             else agent_brief(reg, sc, expand(materials), use_memory=use_memory,confirmations=confirmations, output_source=output))
+             else agent_brief(reg, sc, expand(materials), use_memory=use_memory,confirmations=confirmations, output_source=output,memory_root=state_root))
+    if scope:brief+='\n'+scope_note(scope)
     return AgentScenario(sc.id, brief, ([guide] if guide else []) + supplements,
                          sc.outputs.strip(), cases, sc.inputs, supplements, execution,
-                         reg.data_dir(sc.id) / 'commission_rules' / 'versions.json' if is_adaptive_execution(execution) else None,
-                         bool(use_memory and sc.memory),reg.data_dir(sc.id)/'adaptive_memory.json',bool(use_memory),
-                         award_scheme=LEGACY_SCHEME if sc.id=='sales_commission' else sc.name)
+                         state_root / 'commission_rules' / 'versions.json' if is_adaptive_execution(execution) else None,
+                         bool(use_memory and sc.memory),state_root/'adaptive_memory.json',bool(use_memory),
+                         award_scheme=LEGACY_SCHEME if sc.id=='sales_commission' else sc.name,business_scope=scope)
 
 
-def prepare_author_case(reg: Registry, scenario_id, materials, out, *,use_memory=True,period=None,resume=True,award_target=None,require_award=False):
+def prepare_author_case(reg: Registry, scenario_id, materials, out, *,use_memory=True,period=None,resume=True,award_target=None,require_award=False,organization_scope=None):
     """One formal new-author route for Web/CLI, retain actual old contracts."""
     from bonus_agent import case as cs
     old=cs.load_case(Path(out),lightweight=True) if out and resume else None
@@ -145,6 +156,13 @@ def prepare_author_case(reg: Registry, scenario_id, materials, out, *,use_memory
     legacy=bool(workspace and not workspace.get('workflow',{}).get('fixed_commission'))
     from bonus_agent.award_scope import normalize_target
     prior=workspace.get('workflow',{}).get('fixed_commission') or {}
+    from bonus_agent.scenarios.scope import normalize_organization,actual_organization_claims,validate_organization_materials,scope_record,scope_note
+    try:organization=normalize_organization(organization_scope)
+    except ValueError as exc:raise ScenarioError(str(exc)) from None
+    previous_scope=prior.get('business_scope') or {}
+    if previous_scope and organization and organization!=previous_scope['organization']:
+        raise ScenarioError('本案卷原有所属事业群/部门不同。请新建案卷，不能覆盖原有规则、金额和审批。')
+    organization=organization or previous_scope.get('organization','')
     try:target=normalize_target(award_target)
     except ValueError as exc:raise ScenarioError(str(exc)) from None
     previous_target=prior.get('award_target','')
@@ -162,13 +180,39 @@ def prepare_author_case(reg: Registry, scenario_id, materials, out, *,use_memory
         # This generic scene can be used for wholly different departments and
         # awards. Only the actual materials uploaded for this case apply;
         # do not inject a previous scene guide, confirmations or input schema.
-        return AgentScenario('other_bonus','只核算本案已选奖项，按实际材料审核范围。',execution='adaptive',
-            award_scheme='其他奖·'+target,award_target=target,use_memory=False,memory_requested=False)
+        if organization:
+            try:validate_organization_materials(organization,materials)
+            except ValueError as exc:raise ScenarioError(str(exc)) from None
+        scope=scope_record(organization,target,'independent') if organization else {}
+        return AgentScenario('other_bonus','只核算本案已选奖项，按实际材料审核范围。'+scope_note(scope),execution='adaptive',
+            award_scheme='其他奖·'+target,award_target=target,use_memory=False,memory_requested=False,business_scope=scope)
     if not scenario_id:
         if legacy:return None
-        return AgentScenario('','按本批真实奖金制度和材料核算；不开启跨案场景记忆。',execution='adaptive',award_scheme='奖金核算')
+        scope=scope_record(organization,'奖金','independent') if organization else {}
+        if organization:
+            try:validate_organization_materials(organization,materials)
+            except ValueError as exc:raise ScenarioError(str(exc)) from None
+        return AgentScenario('','按本批真实奖金制度和材料核算；不开启跨案场景记忆。'+scope_note(scope),execution='adaptive',award_scheme='奖金核算',business_scope=scope)
+    sc=reg.get(scenario_id)
+    if sc.independent_scope:
+        if not organization:
+            observed={c['organization'] for c in actual_organization_claims(materials)}
+            if len(observed)==1:organization=next(iter(observed))
+        if not organization:raise ScenarioError('请填写本案实际所属事业群或部门，例如“第二事业群/工程部”；如果材料的制度标题已明确唯一事业群，也可直接上传。独立核算不会沿用第三事业群口径。')
+        try:validate_organization_materials(organization,materials)
+        except ValueError as exc:raise ScenarioError(str(exc)) from None
+        scope=scope_record(organization,sc.award_name or sc.name,'independent')
+        if previous_scope and scope!=previous_scope:raise ScenarioError('所属组织或奖项已经变化，请为新部门新建案卷。')
+        return AgentScenario(sc.id,scope_note(scope),execution='adaptive',award_scheme=LEGACY_SCHEME,
+                             use_memory=False,memory_requested=False,business_scope=scope)
+    if sc.business_scope:
+        if organization and organization!=sc.organization_scope:
+            raise ScenarioError(f'所选场景仅适用「{sc.organization_scope}」，你填写的是「{organization}」。请选择其他事业群/部门独立核算或更正组织，不共享本场景规则。')
+        if previous_scope and previous_scope!=sc.business_scope:raise ScenarioError('所选场景的组织/奖项范围与原案卷不同，请新建案卷。')
+    elif organization:
+        raise ScenarioError('这个共享场景未配置所属组织；请使用独立部门核算场景，或先明确场景的实际组织范围。')
     last=((old or {}).get('rounds') or [{}])[-1]
     include_template=not workspace or any(str(name).startswith('场景输入要求（') for name in last.get('files',{}))
     return prepare(reg,scenario_id,materials,use_memory=use_memory,period=period,
         execution_override='generic' if legacy else 'adaptive',native_preparation=not legacy,
-        include_input_contract=include_template)
+        include_input_contract=include_template,legacy_namespace=bool(workspace and not previous_scope))

@@ -605,6 +605,9 @@ def source_rule_review_instructions(packet):
         value=packet.get(name)
         return bool(value.get('units')) if isinstance(value,dict) and 'version' in value and 'units' in value else bool(value)
     focused=[base]
+    if packet.get('business_scope'):
+        from bonus_agent.scenarios.scope import scope_note
+        focused.append(scope_note(packet['business_scope']))
     for key,content in guidance.items():
         if present(key):focused.append(key+'：'+content)
     if any(e.get('effect')=='self_document_scope_limit' for effects in packet.get('program_verified_source_effects',{}).get('units',{}).values() for e in effects):

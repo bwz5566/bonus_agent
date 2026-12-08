@@ -165,7 +165,7 @@ class Store:
         return d
 
     def create(self, name: str, by: str, scenario: str | None = None, mode: str = "author", memory: bool = True,
-               period: str | None = None, execution: str | None = None, award_target: str = '') -> str:
+               period: str | None = None, execution: str | None = None, award_target: str = '', organization_scope: str = '') -> str:
         """scenario 为空：通用流程（不分场景）。mode：author 编制（智能体起草规则）/ compute 计算（按已发布的规则版本）。"""
         if mode not in MODES or (mode == "compute" and not scenario):
             raise ValueError("计算模式要选场景")
@@ -177,6 +177,7 @@ class Store:
                 **({"scenario": scenario, "mode": mode, "memory": memory} if scenario else {}),
                 **({'execution':execution} if execution and mode=='author' else {}),
                 **({'award_target':award_target} if award_target else {}),
+                **({'organization_scope':organization_scope} if organization_scope else {}),
                 **({"period": period} if period else {})}
         (d / "meta.json").write_text(json.dumps(meta, ensure_ascii=False), encoding="utf-8")
         self.audit(cid, by, "新建案卷", name=name, **({"scenario": scenario, "mode": MODES[mode]} if scenario else {}))
@@ -521,9 +522,12 @@ class Runner:
             if meta.get('execution')=='adaptive' or meta.get('scenario') or new:
                 from bonus_agent.scenarios.context import prepare_author_case
                 scenario = prepare_author_case(self.registry,meta.get('scenario'),materials,d/'out',use_memory=meta.get('memory',True),
-                    period=meta.get('period'),resume=not new,award_target=meta.get('award_target'))
+                    period=meta.get('period'),resume=not new,award_target=meta.get('award_target'),organization_scope=meta.get('organization_scope'))
             if scenario:
                 scenario.period_confirmation=meta.get('period_confirmation','')
+                if getattr(scenario,'business_scope',None) and not meta.get('organization_scope'):
+                    meta['organization_scope']=scenario.business_scope['organization']
+                    self.store.save_meta(job.cid,meta)
             budget_dir = d / ".model_budget"
             self._progress(job, '等待后台执行资源')
             with self.slots, cs.case_lock(budget_dir):
@@ -1219,7 +1223,8 @@ def create_app(root: str | Path, llm_factory: Callable[[], object], *, max_paral
         if not sid:
             return "通用"
         try:
-            name = registry.get(sid).name
+            scene=registry.get(sid);name=scene.display_name
+            if scene.independent_scope and m.get('organization_scope'):name=m['organization_scope']+'·'+(scene.award_name or scene.name)
         except ScenarioError:
             name = sid
         return f"{name} · {MODES.get(m.get('mode', 'author'), '')}"
@@ -1239,16 +1244,18 @@ def create_app(root: str | Path, llm_factory: Callable[[], object], *, max_paral
                        f"<td class='mut'>{e(m['created_by'])} · {e(m['created'][:16])}</td></tr>" for cid, m, c in store.cases(running=running))
         scs, bad = scenarios()
         vers = {sc.id: registry.releases(sc.id) for sc in scs}
-        srows = "".join(f"<tr><td><a href='/scenarios/{e(sc.id)}'>{e(sc.name)}</a></td>"
+        srows = "".join(f"<tr><td><a href='/scenarios/{e(sc.id)}'>{e(sc.display_name)}</a></td>"
                         f"<td>{e(vers[sc.id][-1].version + f'（共 {len(vers[sc.id])} 个）') if vers[sc.id] else '<span class=mut>还没有发布</span>'}</td>"
                         f"<td class='mut'>{e(sc.description)}</td></tr>" for sc in scs)
-        options = "".join(f"<option value='{e(sc.id)}'>{e(sc.name)}</option>" for sc in scs)
+        options = "".join(f"<option value='{e(sc.id)}'>{e(sc.display_name)}</option>" for sc in scs)
         new = form("/cases", "<p><input type='text' name='name' placeholder='如 2026 年 9 月提成' required></p>"
                              "<p>场景 <select name='scenario'>" + options + "<option value=''>通用（不分场景，自适应）</option></select> "
                              "<label><input type='radio' name='mode' value='author' checked> 编制：智能体读材料起草规则</label> "
                              "<label><input type='radio' name='mode' value='compute'> 计算：按已发布的规则版本直接算</label></p>"
                              "<p>本次奖项 <input type='text' name='award_target' maxlength='100' placeholder='其他奖时填写一个具体奖项名称'> "
                              "<span class='mut'>选择其他奖编制时必填。只核算该奖项，独立审核完整制度中的适用和不适用规则；不沿用其他奖的记忆。</span></p>"
+                             "<p>所属事业群/部门 <input type='text' name='organization_scope' maxlength='100' placeholder='如 第二事业群/工程部'> "
+                             "<span class='mut'>第三事业群提成奖仅使用该事业群的规则。其他部门请选择独立核算并填写实际组织；不继承其他部门的费率、历史答复和审批。</span></p>"
                              f"<p>核算期间 <input type='text' name='period' placeholder='{PH}' style='max-width:22em'> "
                              "<span class='mut'>所有新编制奖金使用同一自适应流程，必须明确本次核算期间。可先填写，也可在上传后采用材料中明确写出的期间。</span></p>"
                              "<p><label class='mut'><input type='checkbox' name='memory' value='1' checked> 编制时参考场景记忆"
@@ -1272,17 +1279,28 @@ def create_app(root: str | Path, llm_factory: Callable[[], object], *, max_paral
         sid, mode = str(f.get("scenario", "")).strip() or None, str(f.get("mode", "author"))
         try:
             from bonus_agent.award_scope import normalize_target
+            from bonus_agent.scenarios.scope import normalize_organization
             target=normalize_target(f.get('award_target'))
+            organization=normalize_organization(f.get('organization_scope'))
             if mode=='author' and sid=='other_bonus' and not target:
                 raise ValueError('其他奖请填写本次要核算的一个具体奖项名称，避免把整份制度中的多个奖金重复计算。')
             if target and (sid!='other_bonus' or mode!='author'):
                 raise ValueError('独立奖项名称只用于其他奖金编制；提成奖仍按原场景核算。')
             period = norm_period(f.get("period"))
+            scene=None
             if sid:
-                registry.get(sid)
+                scene=registry.get(sid)
+                if scene.business_scope and organization and organization!=scene.organization_scope:
+                    raise ValueError(f'所选场景仅适用「{scene.organization_scope}」，请更正组织或选择其他事业群/部门独立核算。')
+                if scene.business_scope:organization=scene.organization_scope
+                if organization and not scene.business_scope and not scene.independent_scope and sid!='other_bonus':
+                    raise ValueError('所选共享场景未配置实际组织范围，请选择独立部门核算或正确的专用场景。')
+                if scene.independent_scope and mode=='compute':
+                    raise ValueError('独立部门核算只能按本案原件编制，不能选择其他部门已发布的规则。')
                 if mode == "compute":
                     rl.get_release(registry, sid)
-            cid = store.create(name, u["display"], sid, mode, memory=f.get("memory") == "1" and not target, period=period,execution='adaptive' if mode=='author' else None,award_target=target)
+            cid = store.create(name, u["display"], sid, mode, memory=f.get("memory") == "1" and not target and not (scene and scene.independent_scope),
+                               period=period,execution='adaptive' if mode=='author' else None,award_target=target,organization_scope=organization)
         except (ScenarioError, ValueError) as err:
             raise HTTPException(400, str(err)) from None
         return back(cid)
@@ -1332,6 +1350,8 @@ def create_app(root: str | Path, llm_factory: Callable[[], object], *, max_paral
         editor, approver, busy = "editor" in u["roles"], "approver" in u["roles"], runner.running(cid)
         msg = request.query_params.get("msg", "")
         parts = [f"<h1>{e(m['name'])}</h1>"]
+        if m.get('organization_scope'):
+            parts.append(f"<p class='mut'>本案组织范围：<strong>{e(m['organization_scope'])}</strong> · 各部门按本期实际制度独立适用，不自动共享其他组织的口径</p>")
         if m.get('award_target'):
             parts.append(f"<p class='mut'>本案卷仅核算：<strong>{e(m['award_target'])}</strong> · 不共享其他奖项的规则记忆和审批</p>")
         if msg:
@@ -1959,7 +1979,10 @@ def create_app(root: str | Path, llm_factory: Callable[[], object], *, max_paral
         d=case_dir(cid);idle(cid);f=await posted(request,u)
         kind=str(f.get('kind','discrepancy'))
         meta=store.meta(cid)
-        rule_store=registry.data_dir(meta['scenario'])/'commission_rules'/'versions.json' if meta.get('scenario') else None
+        existing=cr.state_of(cs.load_case(d/'out',lightweight=True)) or {}
+        # Historical case authority keeps its original store. Current
+        # independent cases have no cross-case store at all.
+        rule_store=Path(existing['rule_store']) if existing.get('rule_store') else None
         try:
             revision=cr.submit(d/'out',by=u['display'],kind=kind,stage=str(f.get('stage','unknown')),
                 owner=str(f.get('owner','')),description=str(f.get('description',''))[:20000],
@@ -2194,9 +2217,9 @@ def create_app(root: str | Path, llm_factory: Callable[[], object], *, max_paral
             mrows = form(f"/scenarios/{sid}/memory/delete", mrows + "<p><button>删除选中的记忆</button></p>", u["csrf"])
         adaptive_summary=''
         from bonus_agent.scenarios.identity import is_adaptive_execution
-        if is_adaptive_execution(sc.execution):
+        if is_adaptive_execution(sc.execution) and not sc.independent_scope:
             from bonus_agent.adaptive_memory import AdaptiveMemory,memory_record_problem,memory_record_time
-            stored_memory=AdaptiveMemory(registry.data_dir(sid)/'adaptive_memory.json',sid)
+            stored_memory=AdaptiveMemory(registry.state_dir(sid)/'adaptive_memory.json',sid)
             active_sources=sum(not memory_record_problem('sources',x) for x in stored_memory.data['sources'].values());active_repairs=sum(not memory_record_problem('repairs',x) for x in stored_memory.data['repairs'].values())
             withdrawn=sum(len(x) for x in stored_memory.data.get('withdrawals',{}).values())
             adaptive_summary=f"<div id='adaptive-history'><h3>历史经验（可核对、可停用）</h3><p>正在使用的规则候选 {active_sources} 项；修复经验 {active_repairs} 项；已停用 {withdrawn} 项。经验只用于辅助识别，同原件才可参考，仍须本批复核；它不是财务批准，也不会继承旧金额。</p>"
@@ -2226,15 +2249,15 @@ def create_app(root: str | Path, llm_factory: Callable[[], object], *, max_paral
                     adaptive_summary+=form(f'/scenarios/{sid}/adaptive-memory/withdraw',rows+"<p><label>为什么不再使用选中的经验？<input name='reason' required placeholder='例如：材料里的规则曾被错误理解'></label></p><p><button>停用选中的历史经验（保留原记录）</button></p>",u['csrf'])
                 else:adaptive_summary+=rows or "<p class='mut'>没有符合条件的经验。</p>"
             adaptive_summary+='</div>'
-        body = (f"<h1>{e(sc.name)}</h1><section><p>{e(sc.description)}</p><p class='mut'>场景包：{e(sc.dir)}</p>"
-                f"<p class='mut'>规则版本和记忆：{e(registry.data_dir(sid))}</p></section>"
+        body = (f"<h1>{e(sc.display_name)}</h1><section><p>{e(sc.description)}</p><p class='mut'>场景包：{e(sc.dir)}</p>"
+                f"<p class='mut'>规则版本和记忆：{e('独立案卷，不共享' if sc.independent_scope else registry.state_dir(sid))}</p></section>"
                 f"<section><h2>场景说明</h2>" + (f"<pre>{e(guide)}</pre>" if guide else "<p class='mut'>还没有场景说明（guide.md）</p>") + "</section>"
                 f"<section><h2>输入模板</h2>" + (f"<pre>{e(template_text(sc))}</pre>" if sc.inputs else "<p class='mut'>还没有输入模板，计算前不做格式检查</p>") + "</section>"
                 f"<section><h2>规则版本</h2>" + (f"<div class='wrap'><table><tr><th>版本</th><th>发布人</th><th>时间</th><th>说明</th><th>来源</th><th>验收</th></tr>{vrows}</table></div>"
                                               if rels else "<p class='mut'>还没有发布</p>") + "</section>"
                 f"<section><h2>场景记忆</h2><p class='mut'>发布规则版本时记下的、财务确认过的口径，编制时交给智能体参考。</p>"
                 + adaptive_summary + (mrows or "<p class='mut'>尚无旧版规则发布记忆</p>") + "</section>")
-        return page(sc.name, body, u)
+        return page(sc.display_name, body, u)
 
     @app.post('/scenarios/{sid}/adaptive-memory/withdraw')
     async def adaptive_memory_withdraw(sid: str, request: Request, u: dict = Depends(user)):
@@ -2249,7 +2272,7 @@ def create_app(root: str | Path, llm_factory: Callable[[], object], *, max_paral
             section,sep,key=str(raw).partition(':')
             if not sep or section not in ('sources','repairs') or not key:raise HTTPException(400,'选中的经验格式无效，请刷新后选择')
             selections.append((section,key))
-        try:AdaptiveMemory(registry.data_dir(sid)/'adaptive_memory.json',sid).withdraw(selections,str(f.get('reason','')),u['display'])
+        try:AdaptiveMemory(registry.state_dir(sid)/'adaptive_memory.json',sid).withdraw(selections,str(f.get('reason','')),u['display'])
         except (ValueError,cs.CaseBusyError) as err:raise HTTPException(409,str(err)) from None
         return RedirectResponse(f'/scenarios/{sid}#adaptive-history',status_code=303)
 

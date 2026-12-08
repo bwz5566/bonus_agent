@@ -93,6 +93,9 @@ class Scenario(_Strict):
     acceptance: list[AcceptanceCase] = Field(default_factory=list)
     confirmed_batches: list[ConfirmedBatch] = Field(default_factory=list)
     execution: Literal['adaptive','generic','sales_commission_v1','sales_commission_v2'] = 'adaptive'
+    organization_scope: str = ""     # real organization, separate from storage/scene name
+    award_name: str = ""             # actual award label within that organization
+    independent_scope: bool = False # current case only; never inject/share scene financial rules
     _dir: Path = PrivateAttr(default=Path("."))
 
     @field_validator("id")
@@ -101,6 +104,21 @@ class Scenario(_Strict):
         if not ID.fullmatch(v):
             raise ValueError("场景编号只能用小写字母、数字、下划线，字母开头")
         return v
+
+    @field_validator("organization_scope")
+    @classmethod
+    def _organization(cls,v):
+        from bonus_agent.scenarios.scope import normalize_organization
+        return normalize_organization(v)
+
+    @property
+    def business_scope(self) -> dict:
+        from bonus_agent.scenarios.scope import scope_record
+        return scope_record(self.organization_scope,self.award_name or self.name,'configured') if self.organization_scope and not self.independent_scope else {}
+
+    @property
+    def display_name(self) -> str:
+        return self.organization_scope+(self.award_name or self.name) if self.business_scope else self.name
 
     @property
     def dir(self) -> Path:
@@ -134,7 +152,7 @@ class Scenario(_Strict):
 
     @property
     def label(self) -> str:
-        return f"{self.name}（{self.id}）"
+        return f"{self.display_name}（{self.id}）"
 
 
 def load_scenario(directory: str | Path) -> Scenario:
@@ -196,6 +214,16 @@ class Registry:
             raise ScenarioError(f"场景编号不对：{scenario_id!r}")
         return self.home / scenario_id
 
+    def state_dir(self, scenario_id: str) -> Path:
+        """Scope durable rule versions/memory separately; keep staged file names.
+
+        Old unscoped state is deliberately not copied into a newly scoped
+        namespace. Existing exact case contracts retain their original paths.
+        """
+        from bonus_agent.recovery import fingerprint
+        sc=self.get(scenario_id);root=self.data_dir(scenario_id)
+        return root/'organization_scopes'/fingerprint(sc.business_scope)[:24] if sc.business_scope else root
+
     # 规则版本、记忆的具体操作见 releases.py、memory.py
     def releases(self, scenario_id: str):
         from bonus_agent.scenarios.releases import list_releases
@@ -207,7 +235,7 @@ class Registry:
 
     def memory(self, scenario_id: str):
         from bonus_agent.scenarios.memory import ScenarioMemory
-        return ScenarioMemory(self.data_dir(scenario_id) / "memory.yaml")
+        return ScenarioMemory(self.state_dir(scenario_id) / "memory.yaml")
 
 
 def default_registry() -> Registry:

@@ -52,13 +52,16 @@ class Release:
 
 
 def list_releases(reg: Registry, scenario_id: str) -> list[Release]:
-    root = reg.data_dir(scenario_id) / "releases"
+    sc=reg.get(scenario_id)
+    if sc.independent_scope:return []
+    root = reg.state_dir(scenario_id) / "releases"
     if not root.is_dir():
         return []
     out = []
     for d in root.iterdir():
         if VERSION.fullmatch(d.name) and (d / RELEASE_FILE).is_file():
             info = yaml.safe_load((d / RELEASE_FILE).read_text(encoding="utf-8")) or {}
+            if sc.business_scope and info.get('business_scope')!=sc.business_scope:continue
             out.append(Release(scenario_id, d.name, d, info))
     return sorted(out, key=lambda r: int(VERSION.fullmatch(r.version).group(1)))
 
@@ -104,6 +107,7 @@ def publish(reg: Registry, scenario_id: str, template_dir: str | Path, by: str, 
     """把已确认的计算模板发布成场景的下一个规则版本。验收用例没全部对上时拒绝发布。"""
     from bonus_core.template import Template, TemplateError
     sc = reg.get(scenario_id)
+    if sc.independent_scope:raise PublishError('独立部门案卷不可发布为跨部门共享规则。需单独配置明确所属组织的场景及验收材料。')
     if not by.strip():
         raise PublishError("要写明发布人")
     if not sc.acceptance:
@@ -117,7 +121,7 @@ def publish(reg: Registry, scenario_id: str, template_dir: str | Path, by: str, 
     bad = [a for a in acc if not a["ok"]]
     if bad:
         raise PublishError("验收没通过，不能发布：\n" + "\n".join(f"「{a['id']}」" + "；".join(a["lines"]) for a in bad))
-    root = reg.data_dir(scenario_id) / "releases"
+    root = reg.state_dir(scenario_id) / "releases"
     root.mkdir(parents=True, exist_ok=True)
     have = list_releases(reg, scenario_id)
     version = f"v{(int(VERSION.fullmatch(have[-1].version).group(1)) if have else 0) + 1}"
@@ -143,6 +147,7 @@ def publish(reg: Registry, scenario_id: str, template_dir: str | Path, by: str, 
         "published_by": by, "published_at": datetime.now().isoformat(timespec="seconds"),
         "note": note, "source": source, "confirmed": tpl.manifest.get("confirmed"),
         "acceptance": acc,
+        **({"business_scope":sc.business_scope} if sc.business_scope else {}),
         **({"impact": imp} if imp else {}),
     }
     (tmp / RELEASE_FILE).write_text(yaml.safe_dump(info, allow_unicode=True, sort_keys=False), encoding="utf-8")
@@ -172,6 +177,10 @@ def compute(reg: Registry, scenario_id: str, data_files: list[str | Path], out: 
     sc = reg.get(scenario_id)
     rel = get_release(reg, scenario_id, version)
     files = [Path(f) for f in data_files]
+    if sc.business_scope:
+        from bonus_agent.scenarios.scope import validate_organization_materials
+        try:validate_organization_materials(sc.organization_scope,files)
+        except ValueError as exc:raise ScenarioError(str(exc)) from None
     rep = check_inputs(sc, files)
     out = Path(out)
     out.mkdir(parents=True, exist_ok=True)
@@ -184,6 +193,7 @@ def compute(reg: Registry, scenario_id: str, data_files: list[str | Path], out: 
     from bonus_core.template import sha256
     (out / "run.json").write_text(json.dumps({
         "scenario": scenario_id, "version": rel.version, "at": datetime.now().isoformat(timespec="seconds"),
+        **({"business_scope":sc.business_scope} if sc.business_scope else {}),
         "period": str(tpl.last_period) if tpl.last_period else None,
         "inputs": {p.name: sha256(p) for p in files}, "outputs": [p.name for p in written],
         "warnings": [str(w) for w in warnings]}, ensure_ascii=False, indent=1), encoding="utf-8")

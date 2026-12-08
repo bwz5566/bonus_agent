@@ -1,0 +1,7 @@
+id: department_commission
+name: 其他事业群/部门提成奖（独立核算）
+description: 指定实际所属事业群或部门，按本案上传的现行制度及业务材料独立核算。不继承第三事业群或其他部门的规则、历史答复、计算模板和审批。
+execution: adaptive
+award_name: 提成奖
+independent_scope: true
+memory: false

@@ -76,6 +76,73 @@ def test_local_pack_overrides_builtin_and_home_is_local(tmp_path, monkeypatch):
     assert Registry([tmp_path / "scen"]).get("sales_commission").name == "环境变量里的"     # 环境变量的目录最先
 
 
+def test_scoped_commission_isolates_memory_and_rules_without_renaming_original_sources(tmp_path,monkeypatch):
+    from bonus_agent.scenarios.context import prepare_author_case
+    from bonus_agent.scenarios.scope import scope_note
+    monkeypatch.delenv("BONUS_SCENARIO_DIRS",raising=False);monkeypatch.delenv("BONUS_SCENARIO_HOME",raising=False)
+    root=tmp_path/'scenarios';pack=make_pack(root,'sales_commission',acceptance=False,execution='adaptive',
+        name='提成奖金计算',organization_scope='第三事業群',award_name='提成奖')
+    registry=Registry([root]);sc=registry.get('sales_commission')
+    assert sc.name=='提成奖金计算' and sc.display_name=='第三事业群提成奖'
+    legacy=registry.data_dir(sc.id);(legacy/'adaptive_memory.json').write_text('legacy memory not scoped','utf8')
+    current=tmp_path/'实际制度.md';current.write_text('# 第三事业群激励制度\n不同部门的提成规则各自定义。\n其他事业群的示例不能作为本案规则。','utf8')
+    scene=prepare_author_case(registry,sc.id,[current],tmp_path/'new',period='2027-01',use_memory=True)
+    assert scene.business_scope=={'organization':'第三事业群','award':'提成奖','mode':'configured'}
+    assert scene.files[0].name=='场景说明（提成奖金计算）.md' # material/confirmation identity is unchanged
+    assert scene.memory_store==registry.state_dir(sc.id)/'adaptive_memory.json' and scene.memory_store.parent!=legacy
+    assert scene.rule_store.parent.parent==registry.state_dir(sc.id) and not scene.memory_store.exists()
+    assert '不得把一个部门的规则默认扩展' in scope_note(scene.business_scope)
+    # Changing a shared scene's configured organization creates a different
+    # state namespace; it never inherits the previous organization's memory.
+    old_namespace=registry.state_dir(sc.id)
+    metadata=yaml.safe_load((pack/'scenario.yaml').read_text('utf8'));metadata['organization_scope']='第二事业群'
+    (pack/'scenario.yaml').write_text(yaml.safe_dump(metadata,allow_unicode=True),'utf8')
+    assert registry.state_dir(sc.id)!=old_namespace
+    assert not registry.state_dir(sc.id).exists()
+
+
+def test_explicit_other_group_material_cannot_use_configured_third_group_guides(tmp_path,monkeypatch):
+    from bonus_agent.scenarios.context import prepare_author_case
+    monkeypatch.delenv("BONUS_SCENARIO_DIRS",raising=False);monkeypatch.delenv("BONUS_SCENARIO_HOME",raising=False)
+    root=tmp_path/'scenarios';make_pack(root,'sales_commission',acceptance=False,execution='adaptive',
+        organization_scope='第三事业群',award_name='提成奖')
+    registry=Registry([root]);other=tmp_path/'真实规则.md';other.write_text('# 第二事業群提成制度\n按交付件数计奖。','utf8')
+    with pytest.raises(ScenarioError,match='第二事业群'):
+        prepare_author_case(registry,'sales_commission',[other],tmp_path/'wrong',period='2027-01')
+    assert not (registry.data_dir('sales_commission')/'staged').exists()
+    with pytest.raises(ScenarioError,match='仅适用'):
+        prepare_author_case(registry,'sales_commission',[],tmp_path/'wrong2',organization_scope='第二事业群')
+    independent=prepare_author_case(registry,'department_commission',[other],tmp_path/'proper',period='2027-01',
+        organization_scope='第二事业群/工程部',use_memory=True)
+    assert independent.business_scope=={'organization':'第二事业群/工程部','award':'提成奖','mode':'independent'}
+    assert independent.files==[] and independent.supplements==[] and independent.rule_store is None
+    assert independent.memory_store is None and not independent.use_memory
+    inferred=prepare_author_case(registry,'department_commission',[other],tmp_path/'inferred',period='2027-01')
+    assert inferred.business_scope['organization']=='第二事业群'
+    with pytest.raises(ScenarioError,match='填写本案实际'):
+        prepare_author_case(registry,'department_commission',[],tmp_path/'unknown')
+
+
+def test_organization_scope_is_bound_to_review_and_financial_contract_identity():
+    from bonus_agent.adaptive_compiler import AdaptiveCompiler
+    from bonus_agent.adaptive_source_semantics import source_rule_review_instructions
+    from bonus_agent.commission_chain import ADAPTIVE_MODE,source_binding_epoch,basis_contract_digest
+    from bonus_agent.commission_sources import Catalog
+    from bonus_agent.scenarios.scope import scope_record
+    first=scope_record('第三事业群','提成奖','configured');second=scope_record('第二事业群','提成奖','configured')
+    state={'mode':ADAPTIVE_MODE,'files':{},'period':'202701','business_scope':first}
+    other={**state,'business_scope':second}
+    assert source_binding_epoch(state)!=source_binding_epoch(other)
+    assert basis_contract_digest(state)!=basis_contract_digest(other)
+    seen={}
+    def request(task,data,prompt,validate,**kwargs):
+        seen.update(data=data,prompt=prompt,kwargs=kwargs);return {}
+    compiler=AdaptiveCompiler(Catalog([]),'202701',request,lambda *args:None,state)
+    compiler.ask('adaptive/rules/current','scope_mapping',{'units':{}},'只抽取当前原文',lambda v:None)
+    assert seen['data']['business_scope']==first and '第三事业群' in seen['prompt']
+    assert '不同部门' in source_rule_review_instructions(seen['data'])
+
+
 def test_bad_packs_and_ids_are_reported(tmp_path, reg):
     with pytest.raises(ScenarioError, match="没有场景 nope"):
         reg.get("nope")

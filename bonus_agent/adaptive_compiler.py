@@ -5142,6 +5142,11 @@ class AdaptiveCompiler:
         self.memory=memory
 
     def ask(self,name,owner,data,prompt,validate,**options):
+        if scope:=self.state.get('business_scope'):
+            from bonus_agent.scenarios.scope import scope_note
+            data={**data,'business_scope':deepcopy(scope)}
+            guidance=scope_note(scope);prompt+='\n'+guidance
+            if options.get('review_instructions') is not None:options={**options,'review_instructions':options['review_instructions']+'\n'+guidance}
         return self.request(name,data,prompt,validate,owner=owner,**options)
 
     def preflight_residual_funding_boundary(self,rules,witness):

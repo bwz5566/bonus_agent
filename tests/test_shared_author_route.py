@@ -35,6 +35,36 @@ def test_old_workspace_keeps_real_legacy_route_and_new_round_can_migrate(tmp_pat
     assert s.execution=='adaptive' and uses_fixed(s,out,False)
 
 
+def test_old_unscoped_commission_case_keeps_original_namespace(tmp_path):
+    reg=Registry(home=tmp_path/'scenarios');out=tmp_path/'old_commission';out.mkdir()
+    cs.save_case(out,{'created':'2027-01-01','rounds':[],'workspace':{'workflow':{'fixed_commission':{'mode':ADAPTIVE_MODE,'status':'APPROVED','period':'202701','files':{}}}}})
+    old=prepare_author_case(reg,'sales_commission',[],out,period='2027-01',resume=True)
+    assert not old.business_scope
+    assert old.rule_store==reg.data_dir('sales_commission')/'commission_rules'/'versions.json'
+    new=prepare_author_case(reg,'sales_commission',[],tmp_path/'new',period='2027-01')
+    assert new.business_scope['organization']=='第三事业群' and new.rule_store!=old.rule_store
+
+
+def test_independent_department_actual_entry_keeps_scope_through_approval_and_calculation(tmp_path):
+    from bonus_agent.scenarios import ScenarioError
+    files=_write_sources(tmp_path/'materials');out=tmp_path/'case';reg=Registry(home=tmp_path/'scenarios')
+    ctx=prepare_author_case(reg,'department_commission',files,out,organization_scope='工程部',use_memory=True,period='2027-01')
+    c=Contracts();c.bad_gross=False;llm=FakeLLM(c.primary,name='fixture-flash');llm.checker_llm=FakeLLM(c.reviewer,name='fixture-pro')
+    result=run_agent(llm,files,out,scenario=ctx,period='2027-01',max_steps=300)
+    assert result.status=='AWAITING_TOTAL_CONFIRMATION',result.error
+    state=rv.state_of(cs.load_case(out));assert state['business_scope']==ctx.business_scope
+    assert state['rule_store'] is None and not state['adaptive_memory']['enabled']
+    with pytest.raises(ScenarioError,match='所属事业群/部门不同'):
+        prepare_author_case(reg,'department_commission',files,out,organization_scope='生产部',period='2027-01')
+    cs.confirm_totals(out,scheme_name(state),rv.receipt_token(state),'测试财务')
+    resume=prepare_author_case(reg,'department_commission',files,out,period='2027-01')
+    assert resume.business_scope==ctx.business_scope and not resume.use_memory
+    done=run_agent(llm,files,out,scenario=resume,period='2027-01',max_steps=300)
+    assert done.status=='OK',done.error
+    final=rv.state_of(cs.load_case(out));assert final['business_scope']==ctx.business_scope and rv.approval_matches(final)
+    assert D(final['basis_view']['pool'])==D('108.80')
+
+
 def test_other_award_real_engine_uses_actual_scheme_and_report_after_human_gate(tmp_path):
     files=_write_sources(tmp_path/'materials');out=tmp_path/'case';reg=Registry(home=tmp_path/'scenarios');ctx=prepare_author_case(reg,'other_bonus',files,out,use_memory=False,period='2027-01')
     c=Contracts();c.bad_gross=False;llm=FakeLLM(c.primary,name='fixture-flash');llm.checker_llm=FakeLLM(c.reviewer,name='fixture-pro')
