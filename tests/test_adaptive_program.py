@@ -1806,6 +1806,55 @@ def test_proved_pure_category_route_is_readonly_but_actual_rule_content_remains_
     assert not verified_derived_classification_routes({'U':{**source,'authority':{'owner':'coefficient_policy'}}})
 
 
+@pytest.mark.parametrize('group,shares',[('售后支持人员',('35','65')),('设计成员',('12.5','87.5')),('技术角色',('20','80'))])
+def test_category_standard_and_named_recipient_composition_use_proved_independent_routes(group,shares):
+    from bonus_agent.adaptive_rules import (verified_derived_classification_routes,explicit_recipient_composition,verified_recipient_composition_routes,verified_rule_route_review_fields)
+    from bonus_agent.adaptive_compiler import preflight_rule_candidate
+    from bonus_agent.adaptive_review_packets import project_program_owned_review,validate_projected_review_patch
+    note='按照新订单的奖励标准执行（新客户标准也按照首次签约6个月为界限）'
+    composition=f'{group}包括服务({shares[0]}%)、技术({shares[1]}%)'
+    units={'R':{'text':'备注：\n'+note,'file':'actual_policy.pptx','where':'第6页'},
+           'M':{'text':composition,'file':'actual_policy.pptx','where':'第3页'}}
+    proof=verified_derived_classification_routes(units);assert 'R' in proof and 'M' not in proof
+    future=next(p for p in proof['R'] if p['quote']==note);assert future['value_type']=='category_and_standard_applicability' and '冲突' in future['explanation']
+    v=explicit_recipient_composition(composition);assert v['sum_percent']=='100' and [p['component'] for p in v['components']]==['服务','技术']
+    assert not explicit_recipient_composition(f'{group}包括服务(30%)、技术(30%)')
+    assert not explicit_recipient_composition(f'{group}包括服务(50%)、服务(50%)')
+    assert not explicit_recipient_composition(composition+'，另外变更项目提成率')
+    assert not verified_derived_classification_routes({'R':{**units['R'],'text':note+'，扣减奖金20元'}})
+    assert not verified_derived_classification_routes({'R':{**units['R'],'text':note.replace('执行','执行，额外奖励3%')}})
+    def row(q,kind,level='primary',operation='parameter'):
+        return {'disposition':'operative','reason':'真实原文','clauses':[{'quote':q,'meaning':q,'kind':kind,'level':level,'operation':operation}]}
+    draft={'units':{'R':row(note,'policy'),'M':row(composition,'table')}}
+    preflight_rule_candidate(units,draft)
+    assert draft['units']['R']['clauses'][0]['operation']=='validation'
+    assert draft['units']['M']['clauses'][0]['phase']=='roster' and draft['units']['M']['clauses'][0]['operation']=='parameter'
+    old={'units':{'R':row(note,'policy'),'M':row(composition,'table','person','adjustment')}}
+    preflight_rule_candidate(units,old);assert old['units']['M']['clauses'][0]['operation']=='adjustment'
+    assert verified_recipient_composition_routes(units,old)['M'][0]['operation']=='adjustment'
+    fields=verified_rule_route_review_fields(units,draft);assert len(fields)==6
+    editable,projection=project_program_owned_review(draft,fields)
+    for uid in ('M','R'):
+        assert 'operation' not in editable['units'][uid]['clauses'][0]
+        with pytest.raises(ProgramError):validate_projected_review_patch({'status':'REVISE','patches':[{'op':'set','path':['units',uid,'clauses',0,'operation'],'value':'funding'}]},projection,owner='scope_mapping',task='actual',candidate=draft)
+    assert editable['units']['M']['clauses'][0]['quote']==composition  # percentages remain visible and reviewable
+
+
+def test_all_program_proved_source_effect_routes_use_same_readonly_review_protocol():
+    from bonus_agent.adaptive_compiler import preflight_rule_candidate,source_semantic_recognizers
+    from bonus_agent.adaptive_rules import verified_rule_route_review_fields
+    from bonus_agent.adaptive_source_semantics import actual_source_effect_witness
+    from bonus_agent.adaptive_review_packets import project_program_owned_review
+    raw='先合计每个项目的销售金额，再按项目算阶梯提成和各项系数'
+    units={'S':{'text':raw,'file':'rule.md','where':'第4行'}}
+    draft={'units':{'S':{'disposition':'operative','reason':'实际原文','clauses':[{'quote':raw,'meaning':raw,'kind':'policy','level':'source','operation':'binding'}]}}}
+    preflight_rule_candidate(units,draft);witness=actual_source_effect_witness(units,source_semantic_recognizers());assert witness['S']
+    fields=verified_rule_route_review_fields(units,draft,source_effects=witness)
+    assert fields and {p['path'][-1] for p in fields}=={'phase','level','operation'}
+    assert all(p['source']['route_kind']=='canonical_source_effect' for p in fields)
+    view,_=project_program_owned_review(draft,fields);assert view['units']['S']['clauses'][0]['quote']==draft['units']['S']['clauses'][0]['quote']
+
+
 @pytest.mark.parametrize('action',['验收','出货','回款'])
 def test_review_projection_preserves_both_complete_literal_assignments(action):
     from bonus_agent.adaptive_source_semantics import source_effect_review_witness,complete_source_assignment_evidence,effective_source_review_semantics

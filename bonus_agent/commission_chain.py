@@ -1955,6 +1955,7 @@ def run_chain(llm,paths,out,*,scenario,period=None,answers=None,resume=True,max_
                 complete_assignments={u:v for u,v in data.get('program_verified_complete_formula_sources',{}).items() if u in audit_units}
                 destination_routes={u:v for u,v in data.get('program_verified_recipient_destinations',{}).items() if u in audit_units}
                 classification_routes={u:v for u,v in data.get('program_verified_classification_routes',{}).items() if u in audit_units}
+                recipient_compositions={u:v for u,v in data.get('program_verified_recipient_compositions',{}).items() if u in audit_units}
                 funding_routes={u:v for u,v in data.get('program_verified_funding_conditions',{}).items() if u in audit_units}
                 funding_actions={u:v for u,v in data.get('program_verified_primary_funding_actions',{}).items() if u in audit_units}
                 audit_input={'period':label,'units':audit_units}
@@ -1967,6 +1968,7 @@ def run_chain(llm,paths,out,*,scenario,period=None,answers=None,resume=True,max_
                 if complete_assignments:audit_input['program_verified_complete_formula_sources']=complete_assignments
                 if destination_routes:audit_input['program_verified_recipient_destinations']=destination_routes
                 if classification_routes:audit_input['program_verified_classification_routes']=classification_routes
+                if recipient_compositions:audit_input['program_verified_recipient_compositions']=recipient_compositions
                 if funding_routes:audit_input['program_verified_funding_conditions']=funding_routes
                 if funding_actions:audit_input['program_verified_primary_funding_actions']=funding_actions
                 source_rechecks=repairs.pending_source_rechecks(state,audit_units)
@@ -2033,6 +2035,7 @@ def run_chain(llm,paths,out,*,scenario,period=None,answers=None,resume=True,max_
                         if complete_assignments:audit_input['program_verified_complete_formula_sources']={u:v for u,v in complete_assignments.items() if u in pending}
                         if destination_routes:audit_input['program_verified_recipient_destinations']={u:v for u,v in destination_routes.items() if u in pending}
                         if classification_routes:audit_input['program_verified_classification_routes']={u:v for u,v in classification_routes.items() if u in pending}
+                        if recipient_compositions:audit_input['program_verified_recipient_compositions']={u:v for u,v in recipient_compositions.items() if u in pending}
                         if funding_routes:audit_input['program_verified_funding_conditions']={u:v for u,v in funding_routes.items() if u in pending}
                         if funding_actions:audit_input['program_verified_primary_funding_actions']={u:v for u,v in funding_actions.items() if u in pending}
                     _,old_failure=prior_local_repair(audit_task,owner,audit_key)
@@ -2127,6 +2130,7 @@ def run_chain(llm,paths,out,*,scenario,period=None,answers=None,resume=True,max_
                         if uid in complete_assignments:packet['program_verified_complete_formula_sources']={uid:complete_assignments[uid]}
                         if uid in destination_routes:packet['program_verified_recipient_destinations']={uid:destination_routes[uid]}
                         if uid in classification_routes:packet['program_verified_classification_routes']={uid:classification_routes[uid]}
+                        if uid in recipient_compositions:packet['program_verified_recipient_compositions']={uid:recipient_compositions[uid]}
                         if uid in funding_routes:packet['program_verified_funding_conditions']={uid:funding_routes[uid]}
                         if uid in funding_actions:packet['program_verified_primary_funding_actions']={uid:funding_actions[uid]}
                         audit_feedback='';audit_failures=set()
@@ -2561,9 +2565,13 @@ def run_chain(llm,paths,out,*,scenario,period=None,answers=None,resume=True,max_
                     if candidate_proof:=candidate_evidence(draft):
                         review_data={**review_data,'program_verified_candidate_evidence':candidate_proof}
                 if adaptive and name.startswith('adaptive/rules/') and not invalid:
-                    from bonus_agent.adaptive_source_semantics import effective_source_review_semantics
-                    from bonus_agent.adaptive_rules import verified_primary_funding_action_routes,derived_classification_review_fields
-                    actual_review_readonly_fields.extend(derived_classification_review_fields(data.get('units',{}),draft))
+                    from bonus_agent.adaptive_source_semantics import effective_source_review_semantics,actual_source_effect_witness
+                    from bonus_agent.adaptive_compiler import source_semantic_recognizers
+                    from bonus_agent.adaptive_rules import verified_primary_funding_action_routes,verified_rule_route_review_fields,verified_recipient_composition_routes
+                    actual_review_readonly_fields.extend(verified_rule_route_review_fields(data.get('units',{}),draft,
+                        source_effects=actual_source_effect_witness(data.get('units',{}),source_semantic_recognizers())))
+                    if composition:=verified_recipient_composition_routes(data.get('units',{}),draft):
+                        review_data={**review_data,'program_verified_recipient_compositions':{**data.get('program_verified_recipient_compositions',{}),**composition}}
                     if source_semantics:=effective_source_review_semantics(data.get('units',{}),draft):
                         review_data={**review_data,'program_verified_effective_source_semantics':source_semantics}
                     if actions:=verified_primary_funding_action_routes(data.get('units',{}),draft):
@@ -2697,7 +2705,7 @@ def run_chain(llm,paths,out,*,scenario,period=None,answers=None,resume=True,max_
                         plan['proposed_changes']=proposed_changes
                         plan['actual_changes']=candidate_changes(before_repair,draft)
                         state['adaptive_review_plans'][name]['plan']=plan
-                        route_fields=('program_verified_recipient_destinations','program_verified_funding_conditions','program_verified_primary_funding_actions','program_verified_classification_routes')
+                        route_fields=('program_verified_recipient_destinations','program_verified_funding_conditions','program_verified_primary_funding_actions','program_verified_classification_routes','program_verified_recipient_compositions')
                         if requested_repair is not None and any(review_data.get(field) for field in route_fields):
                             from bonus_agent.adaptive_rules import verified_recipient_route_overwrites
                             for field in route_fields:

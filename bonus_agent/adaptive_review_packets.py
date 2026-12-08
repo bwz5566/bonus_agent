@@ -86,11 +86,11 @@ def project_program_owned_review(candidate,fields,*,owner='project_policy'):
         try:
             for k in path[:-1]:parent=parent[k]
             if not isinstance(parent,dict):fail('已校验完整合同缺少实际字典字段',path=path)
-            if proof['source'].get('kind')=='actual_derived_classification_route':
+            if proof['source'].get('kind') in ('actual_derived_classification_route','actual_proved_rule_route'):
                 from bonus_agent.adaptive_rules import normalized
                 actual_quote=parent.get('quote','');witnessed=proof['source']['quote']
                 if not isinstance(actual_quote,str) or normalized(actual_quote).rstrip('。.;；')!=normalized(witnessed).rstrip('。.;；'):
-                    fail('原文分类责任所在实际条款已改变；不得移动或替换已证明原文以保持相同标签',path=path)
+                    fail('原文责任所在实际条款已改变；不得移动或替换已证明原文以保持相同标签',path=path)
             if proof.get('mode')=='required_prefix':
                 required=proof['value'];actual=parent[path[-1]]
                 if not isinstance(required,list) or not required or not isinstance(actual,list) or actual[:len(required)]!=required:

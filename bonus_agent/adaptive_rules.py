@@ -1231,6 +1231,26 @@ def explicit_rule_effect(quote,source=None):
     return {'effect':kind,'phase':phase,'level':level,'operation':operation,'quote':quote,'capability':RULE_EFFECT_BOUNDARIES[kind]['effect']}
 
 
+def explicit_recipient_composition(quote):
+    """Exact named personnel group's complete original percentage vector.
+
+    This proves recipient-grain ownership, not the current distribution or
+    that the people are present. It cannot turn an unrelated project's
+    rate, a partial vector, or an additional money rule into a role share.
+    """
+    q=re.sub(r'^(?:[-*]|\d+[.、)])','',normalized(quote)).rstrip('。.;；')
+    if re.search(r'示例|例如|举例|例外|除外|扣减|冻结|另行|归零|项目总额|订单总额|提成率|奖金率|费率|[=<>;；。]',q):return None
+    head=re.fullmatch(r'(?P<name>[^(),，、;；:%]{1,60}?(?:人员|人員|成员|成員|角色|岗位|崗位))(?:包括|包含|构成为|構成為|构成比例为|構成比例為)[:：]?(?P<body>.+)',q)
+    if not head:return None
+    parts=[]
+    for item in re.split(r'[,，、]',head['body']):
+        match=re.fullmatch(r'([^(),，、;%]{1,40})\((\d+(?:\.\d+)?)%\)',item)
+        if not match:return None
+        parts.append({'component':match[1],'percent_literal':match[2],'ratio':str(D(match[2])/100)})
+    if len(parts)<2 or len({p['component'] for p in parts})!=len(parts) or sum((D(p['percent_literal']) for p in parts),D(0))!=100:return None
+    return {'actual_group':head['name'],'components':parts,'sum_percent':'100','effect':'recipient_composition'}
+
+
 def normalize_compound_source_clauses(source,selected):
     """Decompose complete recognized source sentences before model routing.
 
@@ -1366,6 +1386,12 @@ def route_clause(clause,source,formula):
     if authority_owner not in PHASES and kind!='output':
         if not formula and (explicit_role_dictionary_line(quote,full_source) or explicit_roster_collection(quote)):
             phase='roster';level='person';operation='assignment'
+        elif not formula and explicit_recipient_composition(quote):
+            # Historical correct person-level actions are compatible. A
+            # model cannot move this existing recipient vector into the
+            # pre-approval project parameter phase solely by using the word
+            # "parameter". No actual percentage is changed here.
+            if phase!='roster' or level!='person':phase='roster';level='person';operation='parameter'
         elif not formula and explicit_reward_aggregate_basis(quote):
             phase='project_policy';level='primary';operation='calculation'
         elif explicit_primary_reference_authority(quote):
@@ -1522,16 +1548,27 @@ def verified_derived_classification_routes(units):
     """
     result={}
     expected=('project_policy','primary','validation')
+    def standard_reference(q):
+        # A named category standard reference can include a description of
+        # how to classify the object. The actual selected rate standard is
+        # a genuine further obligation, not a second numerical parameter;
+        # neither its applicability nor a conflicting table column is
+        # decided by this internal route witness.
+        category=r'(?:新|老|旧|舊|成熟|试用|試用|正式)(?:项目|項目|客户|客戶|产品|產品|订单|訂單|合同|业务|業務|员工|員工|人员|人員)'
+        m=re.fullmatch(r'(?:(?:备注|備註|说明|說明)[:：])?(?:按照|按|依据|依據|采用|採用|使用)'+category+r'(?:的)?(?:奖励|獎勵|提成|计奖|計獎|奖金|獎金|费率|費率)?(?:标准|標準)(?:执行|執行|计算|計算|核算|计提|計提)\(([^()]+)\)',q)
+        return bool(m and (e:=explicit_rule_effect(m[1])) and e['effect']=='derived_classification' and not re.search(r'扣|冻结|凍結|额外|額外|分配|比例|费率|費率|奖金|獎金|提成|金额|金額|[%=]',m[1]))
     for uid,source in units.items():
         if any(source.get(k) for k in ('authority','superseded_entirely','structural_header','administrative_preamble','report_declaration','table')):continue
         raw=source.get('active_text',source['text']);spans=[]
         if re.match(r'^(?:[-*]\s*|\d+[.、]\s*)?(?:例如|示例|举例|计算示例|旧规则|废止|作废|草案)',raw.strip()):continue
-        for line in raw.splitlines():
+        for line in [raw.strip(),*raw.splitlines()]:
             for quote in [line.strip(),*(x.strip() for x in re.split(r'(?<=[。；;])',line))]:
                 if quote and quote not in spans:spans.append(quote)
         for quote in spans:
             q=normalized(quote).rstrip('。.;；')
-            if re.search(r'[;；。=%％×*/<>]|奖金|獎金|提成|奖励|獎勵|金额|金額|费率|費率|比例|系数|係數|扣减|扣減|冻结|凍結|分配|封顶|封頂|例外|除外|另行|豁免|不参与|不參與|剔除|排除|示例|例如|举例|旧规则|廢止',q):continue
+            if re.search(r'[;；。=%％×*/<>]|金额|金額|比例|系数|係數|扣减|扣減|冻结|凍結|分配|封顶|封頂|例外|除外|另行|豁免|不参与|不參與|剔除|排除|示例|例如|举例|旧规则|廢止',q):continue
+            named_standard=standard_reference(q)
+            if re.search(r'奖金|獎金|提成|奖励|獎勵|费率|費率',q) and not named_standard:continue
             effect=explicit_rule_effect(quote,source)
             if not effect or effect['effect']!='derived_classification' or explicit_formulas(quote):continue
             try:
@@ -1541,9 +1578,28 @@ def verified_derived_classification_routes(units):
                 else:
                     result.setdefault(uid,[]).append({'route_kind':'derived_classification_producer','quote':quote,'file':source.get('file'),'where':source.get('where'),
                         'phase':expected[0],'level':expected[1],'operation':expected[2],'actual_effect':effect['effect'],
-                        'value_type':'category','does_not_change_money_directly':True,
-                        'explanation':'这是真实原文前置类别计算，后续费率/公式必须消费真实分类。project_policy/primary/validation是当前程序兼容的内部责任标签，不表示只做数据质量校验或不生成分类；adjustment在通用路由指向系数阶段，不能用另一标签覆盖已证明的类别生产职责。原文期限、边界、例外和适用对象仍须独立核对，不能据此认定已计算金额。'})
+                        'value_type':'category_and_standard_applicability' if named_standard else 'category','does_not_change_money_directly':True,
+                        'explanation':'这是真实原文前置类别及其制度标准适用义务，后续费率/公式必须消费真实分类。project_policy/primary/validation是当前程序兼容的内部责任标签，不表示只做数据质量校验或不生成分类；adjustment在通用路由指向系数阶段，不能用另一标签覆盖已证明的类别生产职责。原文期限、边界、例外、适用对象和选用标准仍须独立核对；若实际费率栏与页备注冲突且本期真的命中，必须核对原件或提问，不能据此认定已计算金额或授权另一标准。'})
             except ProgramError:continue
+    return result
+
+
+def verified_recipient_composition_routes(units,candidate=None):
+    result={}
+    for uid,source in units.items():
+        if any(source.get(k) for k in ('authority','superseded_entirely','structural_header','administrative_preamble','report_declaration','table')):continue
+        raw=source.get('active_text',source['text']);spans=list(dict.fromkeys([raw.strip(),*(x.strip() for x in raw.splitlines())]))
+        for quote in spans:
+            if not (composition:=explicit_recipient_composition(quote)):continue
+            actual={'quote':quote,'meaning':quote,'kind':'table','level':'primary','operation':'parameter'}
+            if candidate is not None:
+                matches=[c for c in candidate.get('units',{}).get(uid,{}).get('clauses',[]) if normalized(c.get('quote','')).rstrip('。.;；')==normalized(quote).rstrip('。.;；')]
+                if len(matches)!=1 or matches[0].get('formula') or matches[0].get('kind')=='output':continue
+                actual=deepcopy(matches[0])
+            if route_clause(actual,source,None)!='roster' or actual['level']!='person':continue
+            result.setdefault(uid,[]).append({'route_kind':'recipient_composition','quote':quote,'file':source.get('file'),'where':source.get('where'),
+                'phase':'roster','level':'person','operation':actual['operation'],'actual_composition':composition,
+                'explanation':'原文是具名人员组的完整构成比例，真实购买/订单/项目提成总额必须先确认；构成是确认后的角色或人员归属层参数。正确的person内部parameter/assignment/adjustment等标签可兼容，不能把它改为主对象计奖参数。只证明原文比例和归属阶段，不能把这组数值当作本期实际名单或新增项目费率。'})
     return result
 
 
@@ -1627,6 +1683,48 @@ def verified_primary_funding_action_routes(units,candidate=None):
                 'route_kind':'primary_funding_action','phase':'hold_policy','level':'primary','operation':'funding',
                 'effect_scope':'actual_primary_funding_before_approval','actual_execution_verified':False,
                 'explanation':'原文明确规定主对象资金的实际处理动作或去向，不只是生成上游状态。funding登记该条真实资金执行义务，不代表此原文抽取节点已经计算金额。条件可由上游布尔指标提供，但后续hold_policy必须执行原文资金动作、核验金额及闭合；不能因为包含条件就把整条资金处理规则改成仅布尔标记。'})
+    return result
+
+
+def verified_rule_route_review_fields(units,candidate,*,source_effects=None):
+    """Protect every current, independently reproducible route label.
+
+    These are internal execution responsibilities, not approved financial
+    values. A reviewer still sees the original clause and its editable
+    substantive interpretation, and the later engine has to execute and
+    independently review the obligation. Any ambiguous proof stays editable.
+    """
+    routes={}
+    canonical_effects={}
+    for uid,effects in (source_effects or {}).items():
+        if uid not in units:continue
+        u=units[uid]
+        for effect in effects:
+            if effect.get('effect')=='role_table_unit_descriptor':continue  # two explicitly compatible review labels
+            if any(k not in effect for k in ('quote','phase','level','operation')):continue
+            canonical_effects.setdefault(uid,[]).append({'route_kind':'canonical_source_effect','quote':effect['quote'],'file':u.get('file'),'where':u.get('where'),
+                'phase':effect['phase'],'level':effect['level'],'operation':effect['operation'],'actual_source_effect':deepcopy(effect)})
+    packets=(verified_derived_classification_routes(units),verified_recipient_destination_routes(units),
+             verified_recipient_composition_routes(units,candidate),verified_closed_debt_membership_routes(units),
+             verified_primary_funding_action_routes(units,candidate),canonical_effects)
+    for packet in packets:
+        for uid,items in packet.items():
+            for item in items:
+                if item not in routes.setdefault(uid,[]):routes[uid].append(item)
+    result=[];fields=('phase','level','operation')
+    for uid,proofs in routes.items():
+        clauses=candidate.get('units',{}).get(uid,{}).get('clauses',[])
+        for i,clause in enumerate(clauses):
+            quote=clause.get('quote','')
+            if not isinstance(quote,str) or clause.get('kind')=='output':continue
+            exact=[p for p in proofs if normalized(p['quote']).rstrip('。.;；')==normalized(quote).rstrip('。.;；')]
+            if clause.get('formula'):exact=[p for p in exact if p.get('route_kind')=='canonical_source_effect' and normalized(p.get('actual_source_effect',{}).get('formula') or '')==normalized(clause['formula'])]
+            if not exact or len({tuple(p[k] for k in fields) for p in exact})!=1:continue
+            if any(clause.get(k)!=exact[0][k] for k in fields):continue
+            proof=exact[0]
+            for k in fields:
+                result.append({'path':['units',uid,'clauses',i,k],'value':proof[k],
+                    'source':{'kind':'actual_proved_rule_route','source_unit':uid,'actual_clause_index':i,**proof}})
     return result
 
 

@@ -5649,7 +5649,7 @@ class AdaptiveCompiler:
         from bonus_agent.adaptive_recovery import pending_source_rechecks,mark_source_rechecked
         from bonus_agent.adaptive_audit import retainable_source_review,deep_receipt
         source_rechecks=pending_source_rechecks(self.state,units)
-        from bonus_agent.adaptive_rules import verified_recipient_destination_routes,verified_recipient_route_conflict_error,verified_closed_debt_membership_routes,verified_primary_funding_action_routes,verified_derived_classification_routes
+        from bonus_agent.adaptive_rules import verified_recipient_destination_routes,verified_recipient_route_conflict_error,verified_closed_debt_membership_routes,verified_primary_funding_action_routes,verified_derived_classification_routes,verified_recipient_composition_routes
         from bonus_agent.commission_chain import source_binding_epoch
         # An irreducible semantic route conflict belongs to the actual source
         # clause, not to the hash of whatever batch happened to contain it.
@@ -5662,6 +5662,7 @@ class AdaptiveCompiler:
             actual_units={u:units[u] for u in {x['unit'] for x in prior} if u in units and u not in source_rechecks}
             current=verified_recipient_destination_routes(actual_units)
             for uid,routes in verified_derived_classification_routes(actual_units).items():current.setdefault(uid,[]).extend(routes)
+            for uid,routes in verified_recipient_composition_routes(actual_units,record.get('candidate')).items():current.setdefault(uid,[]).extend(routes)
             for uid,routes in verified_closed_debt_membership_routes(actual_units).items():current.setdefault(uid,[]).extend(routes)
             for uid,routes in verified_primary_funding_action_routes(actual_units).items():current.setdefault(uid,[]).extend(routes)
             for uid,routes in verified_primary_funding_action_routes(actual_units,record.get('candidate')).items():
@@ -5790,6 +5791,8 @@ class AdaptiveCompiler:
                 data['program_verified_recipient_destinations']=recipient_routes
             if classification_routes:=verified_derived_classification_routes(chunk):
                 data['program_verified_classification_routes']=classification_routes
+            if recipient_compositions:=verified_recipient_composition_routes(chunk):
+                data['program_verified_recipient_compositions']=recipient_compositions
             if funding_conditions:=verified_closed_debt_membership_routes(chunk):
                 data['program_verified_funding_conditions']=funding_conditions
             if funding_actions:=verified_primary_funding_action_routes(chunk):
