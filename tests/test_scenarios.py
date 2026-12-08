@@ -141,6 +141,17 @@ def test_organization_scope_normalizes_group_variants_and_respects_explicit_depa
         validate_organization_materials('第三事业群',[separate])
 
 
+def test_business_scope_keeps_unlabelled_current_supporting_materials_but_not_other_orgs(tmp_path):
+    from bonus_agent.scenarios.scope import validate_organization_materials,scope_note,scope_record
+    table_note=tmp_path/'本批取数说明.md';table_note.write_text('预算数据按月份列与实际区域关联。缺失值保留为空。','utf8')
+    assert validate_organization_materials('第三事业群',[table_note])==[]
+    note=scope_note(scope_record('第三事业群','提成奖','configured'))
+    assert '没有组织标注不等于另一组织的制度' in note and '不得把一个部门的规则默认扩展' in note and '跨案复用必须核对' in note
+    foreign=tmp_path/'第四事业群提成制度.md';foreign.write_text('# 第四事业群提成制度\n本期按人员核算。','utf8')
+    with pytest.raises(ValueError,match='第四事业群'):
+        validate_organization_materials('第三事业群',[table_note,foreign])
+
+
 def test_organization_scope_is_bound_to_review_and_financial_contract_identity():
     from bonus_agent.adaptive_compiler import AdaptiveCompiler
     from bonus_agent.adaptive_source_semantics import source_rule_review_instructions

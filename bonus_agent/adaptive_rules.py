@@ -1686,6 +1686,45 @@ def verified_primary_funding_action_routes(units,candidate=None):
     return result
 
 
+def actual_normalized_rule_route(source,clause):
+    """Witness the actual route normalizer, not another semantic guess.
+
+    In addition to explicit source-effect grammars, route_clause has many
+    source-specific compatibility/ownership corrections. A reviewer must
+    not repeatedly propose a merely equivalent enum value that this real
+    validator will normalize back. Re-run the exact currently reviewed
+    source clause with the legitimate alternate input labels and record the
+    actual effective equivalences. This does NOT prove the business rule is
+    correct: the original quote, scope, condition, kind, formula and meaning
+    remain available for an independent substantive review.
+    """
+    quote=clause.get('quote');raw=source.get('active_text',source.get('text',''));fields=('phase','level','operation')
+    if not isinstance(quote,str) or not normalized(quote) or normalized(quote) not in normalized(raw) or clause.get('kind') not in KINDS or clause.get('kind')=='output':return None
+    actual=tuple(clause.get(k) for k in fields)
+    if actual[0] not in PHASES or actual[1] not in LEVELS or actual[2] not in OPERATIONS:return None
+    def replay(level,operation):
+        probe={'quote':quote,'meaning':clause.get('meaning') or quote,'kind':clause['kind'],'level':level,'operation':operation}
+        if clause.get('formula'):probe['formula']=clause['formula']
+        try:route_clause(probe,source,clause.get('formula'))
+        except ProgramError:return None
+        if probe.get('kind')!=clause['kind']:return None
+        return tuple(probe.get(k) for k in fields)
+    if replay(actual[1],actual[2])!=actual:return None
+    trials=[]
+    choices={'source':('population','binding','validation'),'primary':('calculation','parameter','adjustment','funding','validation'),
+             'person':('assignment','binding','parameter','calculation','adjustment','funding','validation'),'report':('report',)}
+    for level,operations in choices.items():
+        for operation in operations:
+            if (level,operation)==actual[1:]:continue
+            if replay(level,operation)==actual:trials.append({'level':level,'operation':operation})
+    if not trials:return None
+    note='程序已用当前原件同一真实条款及同一kind/formula实际重放责任规范化；所列替代内部枚举全部得到同一本期生效路由，改这些词不改变执行合同。只读的是实际程序路由，不是财务正确性的判断。独立审核原文的真实主对象、辅助数据、适用范围、条件、例外、金额及应执行责任；若确有实质责任错误，要指出具体原文和实际不同义务或实际可修订内容，不能把一个已证明会规范回原值的枚举补丁当修复。'
+    if actual[0]=='roster' and {'level':'source','operation':'population'} in trials and re.search(r'名单|名册|名單|名冊',quote):note+='筛选条件只作用原文真实名单，不等于筛选销售主集合；后续名单范围及项目关联仍须核验。'
+    return {'route_kind':'actual_normalized_route_equivalence','quote':quote,'file':source.get('file'),'where':source.get('where'),
+        **dict(zip(fields,actual)),'actual_source_kind':clause['kind'],'equivalent_actual_input_routes':trials,
+        'explanation':note}
+
+
 def verified_rule_route_review_fields(units,candidate,*,source_effects=None):
     """Protect every current, independently reproducible route label.
 
@@ -1712,19 +1751,34 @@ def verified_rule_route_review_fields(units,candidate,*,source_effects=None):
             for item in items:
                 if item not in routes.setdefault(uid,[]):routes[uid].append(item)
     result=[];fields=('phase','level','operation')
-    for uid,proofs in routes.items():
+    for uid,source in units.items():
+        proofs=routes.get(uid,[])
         clauses=candidate.get('units',{}).get(uid,{}).get('clauses',[])
         for i,clause in enumerate(clauses):
             quote=clause.get('quote','')
             if not isinstance(quote,str) or clause.get('kind')=='output':continue
             exact=[p for p in proofs if normalized(p['quote']).rstrip('。.;；')==normalized(quote).rstrip('。.;；')]
             if clause.get('formula'):exact=[p for p in exact if p.get('route_kind')=='canonical_source_effect' and normalized(p.get('actual_source_effect',{}).get('formula') or '')==normalized(clause['formula'])]
+            if not exact:
+                # All the program's actual normalization rules share this
+                # fallback. No hard-coded list of current failed rule IDs or
+                # individual source sentences is needed for label disputes.
+                if equivalence:=actual_normalized_rule_route(source,clause):exact=[equivalence]
             if not exact or len({tuple(p[k] for k in fields) for p in exact})!=1:continue
             if any(clause.get(k)!=exact[0][k] for k in fields):continue
             proof=exact[0]
             for k in fields:
                 result.append({'path':['units',uid,'clauses',i,k],'value':proof[k],
                     'source':{'kind':'actual_proved_rule_route','source_unit':uid,'actual_clause_index':i,**proof}})
+            # Unlike ordinary model-declared kind labels, a complete actual
+            # canonical source effect owns its own kind as well. Preserve
+            # it only when both that physical effect and the actual draft
+            # agree exactly; the formula/quote/actual business meaning are
+            # still independently reviewable.
+            typed=[p for p in exact if p.get('route_kind')=='canonical_source_effect' and p.get('actual_source_effect',{}).get('kind')==clause.get('kind')]
+            if len(typed)==1:
+                result.append({'path':['units',uid,'clauses',i,'kind'],'value':clause['kind'],
+                    'source':{'kind':'actual_proved_rule_route','source_unit':uid,'actual_clause_index':i,**typed[0]}})
     return result
 
 

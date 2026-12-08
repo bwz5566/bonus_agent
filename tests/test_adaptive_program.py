@@ -1850,9 +1850,38 @@ def test_all_program_proved_source_effect_routes_use_same_readonly_review_protoc
     draft={'units':{'S':{'disposition':'operative','reason':'实际原文','clauses':[{'quote':raw,'meaning':raw,'kind':'policy','level':'source','operation':'binding'}]}}}
     preflight_rule_candidate(units,draft);witness=actual_source_effect_witness(units,source_semantic_recognizers());assert witness['S']
     fields=verified_rule_route_review_fields(units,draft,source_effects=witness)
-    assert fields and {p['path'][-1] for p in fields}=={'phase','level','operation'}
+    assert fields and {p['path'][-1] for p in fields}=={'phase','level','operation','kind'}
     assert all(p['source']['route_kind']=='canonical_source_effect' for p in fields)
     view,_=project_program_owned_review(draft,fields);assert view['units']['S']['clauses'][0]['quote']==draft['units']['S']['clauses'][0]['quote']
+
+
+@pytest.mark.parametrize('name,limit',[('分配名单','只取核算月的行'),('发放人员名单','仅取本期行'),('归属名册','筛选当期对应行')])
+def test_actual_route_equivalence_uses_real_normalizer_not_a_hardcoded_failed_rule(name,limit):
+    from bonus_agent.adaptive_rules import actual_normalized_rule_route,verified_rule_route_review_fields,route_clause
+    from bonus_agent.adaptive_compiler import preflight_rule_candidate
+    from bonus_agent.adaptive_review_packets import project_program_owned_review,validate_projected_review_patch
+    raw=f'{name}{limit}。';source={'text':raw,'file':'guide.md','where':'第3行'};units={'A':source}
+    draft={'units':{'A':{'disposition':'operative','reason':'真实名单范围','clauses':[{'quote':raw,'meaning':raw,'kind':'policy','level':'source','operation':'population'}]}}}
+    preflight_rule_candidate(units,draft);cl=draft['units']['A']['clauses'][0]
+    assert (cl['phase'],cl['level'],cl['operation'])==('roster','person','binding')
+    proof=actual_normalized_rule_route(source,cl);assert proof and {'level':'source','operation':'population'} in proof['equivalent_actual_input_routes']
+    assert proof['quote']==raw and proof['route_kind']=='actual_normalized_route_equivalence'
+    # The proof is the result of re-running the actual routing for every
+    # advertised equivalent input pair, not a claim to an untested result.
+    for trial in proof['equivalent_actual_input_routes']:
+        probe={**cl,**trial};route_clause(probe,source,cl.get('formula'));assert all(probe[k]==cl[k] for k in ('level','operation','phase'))
+    fields=verified_rule_route_review_fields(units,draft);view,projection=project_program_owned_review(draft,fields)
+    assert view['units']['A']['clauses'][0]['quote']==raw and len(fields)==3
+    with pytest.raises(ProgramError):validate_projected_review_patch({'status':'REVISE','patches':[{'op':'set','path':['units','A','clauses',0,'operation'],'value':'population'}]},projection,owner='scope_mapping',task='actual',candidate=draft)
+    # A different real source clause which has no proved normalization
+    # remains editable. Nor does a proven auxiliary filter become a primary
+    # sales filter because their surface syntax is similar.
+    plain={'quote':'按实际业务资料判断质量情况','meaning':'真实含义','kind':'policy','phase':'project_policy','level':'primary','operation':'calculation'}
+    assert actual_normalized_rule_route({'text':plain['quote'],'file':'x','where':'1'},plain) is None
+    assert not actual_normalized_rule_route({'text':'另一份规则','file':'x','where':'1'},cl)
+    sales={**cl,'quote':'销售明细只取核算月的行。','phase':'scope_mapping','level':'source','operation':'population'}
+    other={'text':sales['quote'],'file':'sales.md','where':'1'};p=actual_normalized_rule_route(other,sales)
+    if p:assert p['phase']=='scope_mapping' and p['level']=='source'
 
 
 @pytest.mark.parametrize('action',['验收','出货','回款'])
