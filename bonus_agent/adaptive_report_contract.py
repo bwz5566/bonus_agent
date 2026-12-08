@@ -187,6 +187,77 @@ def _funding_bindings(fields,rules,basis,metrics,obligations):
     return bindings
 
 
+def _metric_subject(label):
+    return re.split(r'[（(]',norm(label),maxsplit=1)[0]
+
+
+def _division_operand_proven(term,mid,metrics,rid):
+    """A literal operand must be the reviewed metric attached to this rule.
+
+    Descriptive amount names may expand a short literal by one qualifier
+    (e.g. a named period total may specify the activity measured). Require
+    the same subject and unit, not a similar ID or equal numerical values.
+    """
+    m=metrics.get(mid,{})
+    if m.get('type')!='number' or rid not in m.get('rules',[]):return False
+    actual=_metric_subject(m.get('label',''));term=norm(term)
+    if actual==term:return True
+    n=len(actual)-len(term)
+    return 0<n<=8 and len(term)>=5 and any(actual[:i]+actual[i+n:]==term for i in range(3,len(term)-1))
+
+
+def _reviewed_division_display(fields,bindings,basis,metrics,obligations):
+    """Expose a named, already evaluated tier input without redoing funding.
+
+    Only a literal named division in the real calculation source and a
+    unique exact division node of the reviewed graph establish a display
+    field. A conditional tier skipped because its numerator is missing did
+    not evaluate a ratio: preserve blank, not the tier's fallback factor.
+    No new source query, schedule, period, assumption or payable is made.
+    """
+    proofs=[];available=basis['metric_fields']
+    for field in fields:
+        label=field['display_label'];subject=norm(label)
+        if label!=field['label'] or label in bindings or any(_metric_subject(v)==subject for v in available.values()):continue
+        if not re.search(r'(?:率|比例|比值|占比)$',subject):continue
+        matches=[]
+        for rid,rule in obligations.items():
+            if rule.get('phase')=='export':continue
+            quote=rule.get('quote','');named=re.match(r'^\s*[-*]*\s*([^|=＝]+?)\s*[|=＝]\s*(.+)$',quote,re.S)
+            if not named or norm(named[1])!=subject:continue
+            divisions=re.findall(r'([\w]+)\s*[/÷]\s*([\w]+)',named[2])
+            if len(divisions)!=1:continue
+            numerator,denominator=divisions[0]
+            for mid,metric in metrics.items():
+                if mid not in available or metric.get('type')!='number' or rid not in metric.get('rules',[]):continue
+                consumer=metric.get('expr');tier=consumer;guard=None;path=[]
+                if isinstance(consumer,dict) and consumer.get('op')=='if':
+                    args=consumer.get('args',[])
+                    if len(args)!=3 or not isinstance(args[0],dict) or args[0].get('op')!='is_missing' or len(args[0].get('args',[]))!=1:continue
+                    if isinstance(args[1],dict) and set(args[1])!={'num'} or args[1] is not None and not isinstance(args[1],(int,float,D,dict)):continue
+                    guard=args[0];tier=args[2];path=['args',2]
+                if not isinstance(tier,dict) or set(tier)!={'tier'} or tier['tier'].get('output')!='rate':continue
+                quotient=tier['tier'].get('value');path+=['tier','value']
+                if not isinstance(quotient,dict) or quotient.get('op')!='div' or len(quotient.get('args',[]))!=2:continue
+                a,b=quotient['args']
+                if any(not isinstance(x,dict) or set(x)!={'ref'} or x['ref'] not in available for x in (a,b)):continue
+                if guard and guard['args'][0]!=a:continue
+                if _metric_subject(metrics.get(a['ref'],{}).get('label',''))!=norm(numerator):continue
+                if not _division_operand_proven(numerator,a['ref'],metrics,rid) or not _division_operand_proven(denominator,b['ref'],metrics,rid):continue
+                expr={'op':'if','args':[deepcopy(guard),None,deepcopy(quotient)]} if guard else deepcopy(quotient)
+                location={k:rule.get('source',{})[k] for k in ('file','where') if k in (rule.get('source') or {})}
+                witness={'kind':'verified_calculation_subexpression','label':label,'consumer':mid,'consumer_digest':fingerprint(consumer),
+                         'calculation_rule':rid,'calculation_quote':quote,'calculation_location':location,'expression_path':path,
+                         'operands':{'numerator':a['ref'],'denominator':b['ref']},'rules':[field['rule']]}
+                display='report:'+fingerprint(witness)[:16]
+                matches.append({**witness,'source':{'display':display},'metric':{'label':label,'expr':expr,'formula':numerator+'/'+denominator,
+                    'rules':[field['rule']],'definition':f'只读展示已核验计算指标 {mid} 的实际比例子表达式；未执行该比例的缺值分支留空，不改变任何核算金额'}})
+        # Two different calculation paths or source definitions need their
+        # own review, even if their values happen to be identical today.
+        if len(matches)==1:proofs.append(matches[0])
+    return proofs
+
+
 def _formula_requirements(rules,fields):
     """A physical formula heading governs its contiguous explicit field list."""
     by_rule=defaultdict(list)
@@ -280,12 +351,14 @@ def derive_report_requirements(obligations,basis,settlement,metrics,scope,period
         label=field['display_label']
         if label==field['label'] and label not in bindings and label in basis['key_fields']:
             bindings[label]={'label':label,'source':{'key':label},'rules':[field['rule']],'kind':'actual_key_label'}
+    displays=_reviewed_division_display(fields,bindings,basis,metrics,obligations)
     # Bind the physical quote and position. Canonical clause annotations can
     # be richer in a live compiler than in a frozen historical index.
     return {'version':VERSION,'source_digest':fingerprint({rid:{'quote':r['quote'],'source':{k:(r.get('source') or {})[k] for k in ('file','where') if k in (r.get('source') or {})}} for rid,r in rules.items()}),
             'bindings':list(bindings.values()),'requested_columns':[{'label':x['display_label'],'rules':[x['rule']]} for x in fields],
             'formula_columns':_formula_requirements(rules,fields),
-            'monthly':_monthly_contract(rules,basis,settlement,scope,metrics,period)}
+            'monthly':_monthly_contract(rules,basis,settlement,scope,metrics,period),
+            **({'display_subexpressions':displays} if displays else {})}
 
 
 def normalize_report_aliases(aliases,requirements):
@@ -302,9 +375,11 @@ def normalize_report_aliases(aliases,requirements):
 def enforce_report_requirements(layout,basis,settlement,requirements,metrics,*,repair=True):
     """Validate/normalize report-only fields.  Never mutate basis or settlement."""
     changes=[];columns=layout['columns'];by={norm(c['label']):c for c in columns}
-    for binding in requirements['bindings']:
+    for binding in requirements['bindings']+requirements.get('display_subexpressions',[]):
         label=binding['label'];source=binding['source'];column=by.get(norm(label))
-        if column is not None and column.get('source')==source:continue
+        display=source.get('display')
+        metric_ok=not display or layout.get('display_metrics',{}).get(display)==binding['metric']
+        if column is not None and column.get('source')==source and metric_ok:continue
         if not repair:
             raise ProgramError(f'报表列「{label}」未绑定到实际应有的业务阶段',owner='export',kind='binding',rules=binding['rules'],
                 details={'failure_code':'report_semantic_binding','column':label,'actual':column.get('source') if column else None,'expected':source,'proof':binding})
@@ -314,6 +389,7 @@ def enforce_report_requirements(layout,basis,settlement,requirements,metrics,*,r
             columns.append(column);by[norm(label)]=column
         else:
             column['source']=deepcopy(source);column['rules']=list(dict.fromkeys(column.get('rules',[])+binding['rules']))
+        if display:layout.setdefault('display_metrics',{})[display]=deepcopy(binding['metric'])
         changes.append({'column':label,'before':before,'after':source,'proof':binding})
     # A derived classifier and its raw physical attribute are different
     # things. Give the real raw attribute a readable label without renaming

@@ -19,6 +19,55 @@ def unique(field):return {'query':{'dataset':'$project','aggregate':'unique','ma
 def metric(label,expr,kind='number'):return {'label':label,'expr':expr,'type':kind,'rules':[],'owner':'project_policy'}
 
 
+def test_named_ratio_inside_reviewed_tier_is_a_read_only_report_column():
+    from bonus_agent.adaptive_report_contract import derive_report_requirements,enforce_report_requirements
+    from bonus_agent.adaptive_report_layout import report_plan,normalize_aliases,build_report_layout,display_value
+    from bonus_agent.adaptive_export import validate_layout
+    rid='calculation:1';out='report:1'
+    rules={rid:{'quote':'退货比例 | 按店铺号，退货金额/店铺月平均金额，查不到退货金额时系数指定1','phase':'coefficient_policy'},
+           out:{'quote':'计算列：退货比例、退货系数','phase':'export'}}
+    quotient=op('div',ref('returns'),ref('monthly'))
+    factor=op('if',op('is_missing',ref('returns')),1,{'tier':{'value':quotient,'schedule':'real','output':'rate'}})
+    ms={'returns':{**metric('退货金额（按店铺号匹配）',0),'rules':[rid]},
+        'monthly':{**metric('店铺月平均销售金额',200),'rules':[rid]},
+        'factor':{**metric('退货系数',factor),'rules':[rid]}}
+    basis={'key_fields':['shop'],'metric_fields':{k:v['label'] for k,v in ms.items()},'projects':{}}
+    original=deepcopy(ms)
+    requirements=derive_report_requirements(rules,basis,None,ms,{},'2027-01')
+    proof,=requirements['display_subexpressions']
+    assert proof['label']=='退货比例' and proof['consumer']=='factor' and proof['calculation_rule']==rid
+    plan=report_plan({out:rules[out]},verified_displays=requirements['display_subexpressions'])
+    assert [c['label'] for c in plan['base']]==['退货系数']
+    # The real failure shape: an amount was suggested, then removed. Both
+    # forms must converge to the same actual executable display contract.
+    for raw in ({'退货系数':ref('factor'),'退货比例':ref('returns')},{'退货系数':ref('factor')}):
+        aliases=normalize_aliases({'aliases':raw},plan,basis,requirements=requirements)
+        layout=build_report_layout(plan,{out:rules[out]},aliases,basis,None)
+        enforce_report_requirements(layout,basis,None,requirements,ms,repair=True)
+        validate_layout(layout,basis)
+        enforce_report_requirements(layout,basis,None,requirements,ms,repair=False)
+        col=next(c for c in layout['columns'] if c['label']=='退货比例')
+        assert col['source']==proof['source']
+        expr=layout['display_metrics'][col['source']['display']]['expr']
+        assert display_value(expr,{'metrics':{'returns':D('25'),'monthly':D('200')}})==D('.125')
+        assert display_value(expr,{'metrics':{'returns':D('-25'),'monthly':D('200')}})==D('-.125')
+        assert display_value(expr,{'metrics':{'returns':None,'monthly':None}}) is None
+        assert display_value(expr,{'metrics':{'returns':D('0'),'monthly':D('200')}})==0
+        layout['display_metrics'][col['source']['display']]['expr']=ref('returns')
+        with pytest.raises(ProgramError,match='未绑定'):
+            enforce_report_requirements(layout,basis,None,requirements,ms,repair=False)
+    assert original==ms
+    # A differently defined actual ratio takes precedence, and two genuinely
+    # distinct eligible formula paths must never be guessed between.
+    other=deepcopy(ms);other['ratio']={**metric('退货比例',quotient),'rules':[rid]}
+    other_b={**basis,'metric_fields':{k:v['label'] for k,v in other.items()}}
+    assert 'display_subexpressions' not in derive_report_requirements(rules,other_b,None,other,{},'2027-01')
+    other=deepcopy(ms);other['monthly2']={**metric('店铺月平均订单金额',300),'rules':[rid]}
+    other['factor2']={**metric('另一系数',op('if',op('is_missing',ref('returns')),1,{'tier':{'value':op('div',ref('returns'),ref('monthly2')),'schedule':'other','output':'rate'}})),'rules':[rid]}
+    other_b={**basis,'metric_fields':{k:v['label'] for k,v in other.items()}}
+    assert 'display_subexpressions' not in derive_report_requirements(rules,other_b,None,other,{},'2027-01')
+
+
 def example_report(*,frozen=True,casefold=False,period='2027-11~2027-12'):
     """Different names/months, real typed selectors, two deductions and a real role allocation."""
     fields={k:{'kind':v,'nullable':False} for k,v in [('accounting_cycle','month'),('agreement','id'),

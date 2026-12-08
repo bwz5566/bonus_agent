@@ -7205,7 +7205,8 @@ class AdaptiveCompiler:
             layout=default_layout();validate(layout);self.state['adaptive_output_contract']=layout
             self.state['adaptive_output_coverage']=coverage(obligations,{'export':layout},phases=['export'],formula_bindings=layout['formula_bindings'],metrics=fragment['metrics'],parameters=parameter_ids,keys=basis['key_fields'],person_metrics=pm,person_keys=pk)
             return layout
-        if plan:=report_plan(layout_rules,direct_primary=bool(basis.get('primary_grain_proof')),automatic_labels=[f['label'] for f in outcome_fields]):
+        if plan:=report_plan(layout_rules,direct_primary=bool(basis.get('primary_grain_proof')),automatic_labels=[f['label'] for f in outcome_fields],
+                             verified_displays=requirements.get('display_subexpressions',[])):
             requested={alias_norm(x['label']):x['label'] for x in plan['base']};suggestions={}
             # Prior genuine model layout proposals can suggest display aliases.
             # They are not accepted outputs, and no role amount is taken from
@@ -7230,11 +7231,12 @@ class AdaptiveCompiler:
                     'actual_report_requirements':requirements,
                     'actual_non_column_report_rules':{rid:r['quote'] for rid,r in layout_rules.items() if rid not in column_rules},
                     'display_only_formulas':plan['derived'],'project_identity_columns':plan['identity'],
+                    **({'verified_calculation_displays':plan['verified_displays']} if plan.get('verified_displays') else {}),
                     **({'actual_outcome_columns':outcome_fields} if outcome_fields else {}),
                     'automatic_sections':{'roles':list(self.state['adaptive_roster_contract']['roles']),'real_role_rows':len(settlement['rows']),
                         'named_and_pending_recipients':len(settlement['people']),'per_project_role_total_check':True}},
                 '只把requested_columns中的真实基础展示名称逐项绑定到已计算的项目key或ref；只输出{"aliases":{"真实要求列名":{"key":"实际项目键"}或{"ref":"实际指标ID"}}}。project_keys为实际key值清单；available_metrics是实际ref ID到描述的字典，即使指标是文本、日期或布尔值也仍使用ref及完整字典键，不能将描述或简称当作新项目键。'
-                'display_only_formulas由程序从原文及已核验数据生成，不要求模型创建指标；project_identity_columns直接引用实际项目编号。actual_outcome_columns的原因来自实际已执行的资金公式分支、约束和舍入，由程序生成，不编造解释或别名。角色人名、角色金额及实名/待分配汇总、末列资金核对已由实际结算和导出器自动生成，不是缺字段，不要返回它们或虚构人员指标。'
+                'display_only_formulas由程序从原文及已核验数据生成，不要求模型创建指标；verified_calculation_displays是从原文、已核验计算表达式路径证明并由程序生成的只读中间值，已经解决这些列的来源、缺值和公式，不是缺指标，不加入aliases；project_identity_columns直接引用实际项目编号。actual_outcome_columns的原因来自实际已执行的资金公式分支、约束和舍入，由程序生成，不编造解释或别名。角色人名、角色金额及实名/待分配汇总、末列资金核对已由实际结算和导出器自动生成，不是缺字段，不要返回它们或虚构人员指标。'
                 'actual_non_column_report_rules是原文的汇总、审计或章节要求，校验程序自动生成的实际汇总与追溯是否覆盖它们，不把这些句子拆成列。核对实际资金去向与原文语义，区别项目毛额、暂扣后余额、实际可分配和真实冻结/欠款金额。不要变更计算或重复输出规则ID、公式、章节、missing_fields。',valid_aliases,
                 archive_epoch='report-aliases-v2:'+fingerprint({'plan':plan,'keys':basis['key_fields'],'metrics':basis['metric_fields'],'requirements':requirements}),
                 **({'case_archive_draft':archived_aliases} if archived_aliases else {}))
@@ -7249,7 +7251,7 @@ class AdaptiveCompiler:
                 'person_keys':pk,'person_metrics':personal.get('metric_fields',{}),'person_funding':personal.get('funding'),
                 **({'actual_record_views_already_verified':self.state['adaptive_record_detail_proof']['views']} if record_specs else {}),
                 **({'actual_outcome_columns':outcome_fields} if outcome_fields else {})},
-            '仅根据输出要求安排已经计算的表格，不改变规则或金额。全部项目键、所有已编制指标、实际角色明细及实名/待分配汇总都会保留。'
+            '仅根据输出要求安排已经计算的表格，不改变规则或金额。全部项目键、所有已编制指标、实际角色明细及实名/待分配汇总都会保留。actual_report_requirements.display_subexpressions是已证明且由程序自动生成的只读中间指标，不需要另行绑定，不能把金额或系数当比例。'
             '为本次要求的列名称、顺序和分组指定实际来源；不要新造金额列。若已提供actual_record_views_already_verified，逐条实际物理记录明细已由独立节点处理，本节点不将其记录编号、标记或行内计算值误作项目/人员汇总字段。actual_outcome_columns的实际结果原因也由已执行公式生成，不需要再次编制。输出{"columns":[{"label":"报表字段名","source":{"ref":"真实指标ID"}或{"key":"真实项目键"},"rules":[对应输出条款ID]}],"sections":{"project/summary/roles/parameters/trace/coverage/approvals":{"rules":[对应输出条款ID]}},"groups":[{"label":"分组名","layer":"project或person","by":[{"key":"本层实际键"}或{"ref":"本层实际指标ID"}],"metrics":[本层汇总数值指标ID],"rules":[条款ID]}],"rules":[全局输出条款ID],"formula_bindings":{明示输出公式条款ID:{"target":"相同的已计算指标ID","symbols":{...}}}}。分组的键和指标必须来自同一实际计算层，不跨层混用。'
             '按要求增加project_totals:[{"metric":"实际项目金额指标ID","label":"汇总名称","rules":[条款ID]}]。如有独立人员层，可增加person_columns（同columns格式但引用实际person_keys/person_metrics）、person_totals（同project_totals格式但引用实际人员指标）、sections.person。需要汇总各金额列时，涵盖两层实际金额列，不把费率、比例、系数或编号当成金额加总。人员层公式目标用person:指标ID。明确输出要求无法由现有指标满足时，给出具体缺失字段及应返回补充的责任节点。',validate)
         validate(layout);self.state['adaptive_output_contract']=layout
