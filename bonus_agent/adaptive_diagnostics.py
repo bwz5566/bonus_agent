@@ -143,6 +143,22 @@ def describe_adaptive_failure(diagnostic):
             steps=['核对原文实际条件、转移的份额范围和接收去向，统一审核与执行阶段。','只在新的有效证据或程序修订后重新独立审核；若金额范围改变，再按责任节点复算并重新确认。']
         for item in d.get('verified_route_reconciliation',[])[:4]:
             facts.append(f'《{item.get("file")}》{item.get("where")}：{item.get("quote")}；审核建议 {_pairs(item.get("requested"))}；实际生效 {_pairs(item.get("effective"))}')
+    elif code=='source_constant_binding':
+        category='program';title='程序生成的数据字段没有引用实际原件，不需要财务补写技术参数。'
+        cause='模型把直接填写的文字/数值当成数据源定位，但当前取数接口需要真正的单元格坐标或规则原文。'
+        facts.append(f'工作表 {d.get("source_sheet")}，表头第 {d.get("actual_header_row")} 行，来源视图 {d.get("source_view")}，字段 {d.get("field")}：提交 {_show(d.get("actual_constant"))}。')
+        if d.get('actual_physical_headers'):facts.append('实际相关列：'+_pairs(d['actual_physical_headers']))
+        problem='先核实该字段是否已经存在于完整的已绑定原件；若需要新增，必须绑定实际表头、单元格或连续原文。不能猜常量，更不能重复展开同一行造成重复分配。'
+        example='例如名单原件已经有“设计组”一列姓名，不能再虚构一个“设计组”常量同时把同一名单展开两次；应直接复用已核验的实际列或真正的源坐标。'
+        steps=['只重验出错的数据源、字段与当前实际需求，保留已确认资金。','完整通过真实取数、唯一性和人员份额的独立审核后再计算下游金额。']
+    elif code=='recipient_text_priority_conflict':
+        category='material';title='实际名单的姓名列与文字比例存在冲突，需要确认真正应分给谁。'
+        actual=d.get('actual_recipient_conflict',{});proof=actual.get('actual_evidence',{})
+        cause='当前同一角色的两类实际姓名来源不一致，或多人没有明确份额，而原文没有明确本批处理口径。'
+        for row in proof.get('actual_conflict_examples',[])[:3]:facts.append(f'{row.get("source")}：姓名列 {_show(row.get("actual_names"))}；比例文字 {_show(row.get("actual_share_text"))}。')
+        problem='不能把旧批名单优先级当成本批新规则；具体人员和份额必须以用户确认或修正的原件为准。'
+        example='例如角色有100元，姓名列为甲、乙，而比例文字为甲50%、丙50%；若不确认真正名单，就不知道另一半归乙还是丙。'
+        steps=['核对当前原件具体行和列，确认真实生效的名单/比例规则或补正名单。','重新绑定该角色和逐项目人员份额；上游已确认总额保持不变，人员结果重新独立核验。']
     elif code=='review_thinking_required':
         category='program';title='独立审核尚未获得经过深度思考的结论。';cause=text
         problem='本次核验不能用普通模型回复、程序匹配结果或旧审核代替真实深度审核。'

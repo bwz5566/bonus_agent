@@ -469,7 +469,18 @@ def read_datasets(catalog: Catalog, specs: dict, *, period, owner='scope_mapping
                         constant_values[f]=convert_value(window.end.strftime('%Y%m'),fields[f],location=f'{name}.{f} 核算期')
                         constant_locations[f]='本版核算期间'
                     else:
-                        literal,loc=read_literal(catalog,source)
+                        try:literal,loc=read_literal(catalog,source)
+                        except ProgramError as exc:
+                            exc.owner=owner;exc.dataset=exc.dataset or name;exc.location=exc.location or f'{sheet.file}/{sheet.name}!{h}'
+                            actual_headers={get_column_letter(i+1):str(v) for i,v in enumerate(sheet.header_values(src)) if v not in (None,'')}
+                            relevant=list(dict.fromkeys([*raw_cols.values(),*(c for c,v in actual_headers.items() if isinstance(source,str) and normalized(v)==normalized(source)),*list(actual_headers)[:16]]))[:40]
+                            exc.details={**exc.details,'failure_code':exc.details.get('failure_code','source_constant_binding'),
+                                'source_view':source_number,'field':f,'source_sheet':sheet.id,'actual_constant':source,
+                                'actual_header_row':h,'actual_physical_headers':{c:actual_headers[c] for c in relevant if c in actual_headers},
+                                'actual_physical_header_count':len(actual_headers),
+                                'actual_bound_columns':raw_cols,'actual_field_kind':fields[f].get('kind'),'actual_field_rule_ids':fields[f].get('rules',[]),
+                                'reason':'该字段的常量必须有实际单元格或连续原文参照，原始字符串不是来源坐标；不能为了通过而虚构常量。若同一物理宽表已经绑定完整字段，不应重复创建衍生数据表。'}
+                            raise
                         # A source-backed month header is different from a
                         # general date scalar. Resolve its year explicitly.
                         header_source=(isinstance(source,dict) and source.get('sheet')==sheet.id and source.get('row') in hrows and fields[f]['kind']=='month')

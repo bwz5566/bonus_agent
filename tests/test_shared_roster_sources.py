@@ -6,8 +6,8 @@ import pytest
 from hypothesis import given, strategies as st
 
 from bonus_agent.adaptive_primary import DIRECT, apply_primary_contract, direct_primary_recipient_contract
-from bonus_agent.adaptive_role_matrix import recognize_native_recipients, recipient_worked_examples
-from bonus_agent.adaptive_sources import compile_inputs
+from bonus_agent.adaptive_role_matrix import recognize_native_recipients, recipient_worked_examples,proven_existing_native_roster
+from bonus_agent.adaptive_sources import compile_inputs,read_datasets
 from bonus_agent.commission_sources import Catalog, Sheet
 from bonus_core.engine.adaptive import CalculationProgram, ProgramError
 
@@ -87,6 +87,51 @@ def test_detail_wide_does_not_hide_duplicate_or_scalar_or_guess_two_fallback_nam
     with pytest.raises(ProgramError,match='不能猜测'):
         p.settlement({'roles':{'design':{'label':'设计组','rate':1,'rules':[],'recipients':spec}},
             'rounding':{'when':'after_sum','digits':2,'rules':[]},'rules':[]},b)
+
+
+def test_current_named_share_equivalence_reuses_actual_wide_source_without_inventing_priority():
+    c,ds,rules,matrix=wide_fixture();rules.pop('W');ds['staff']['grain']['kind']='unique'
+    c.sheets['S2'].rows[2]=('B','乙','丙','乙25%，丙75%')
+    p,b,_=program(c,ds,'base','item','amount')
+    inventory={'sheets':{sid:{'kind':'data'} for sid in c.sheets}}
+    reuse=proven_existing_native_roster(c,matrix,rules,ds,b,inventory,period='202701',actual_data=p.inputs.datasets)
+    assert reuse['actual_existing_datasets']['staff']['matched_exactly_once']==3 and reuse['source_mapping_only']
+    assert reuse==proven_existing_native_roster(c,matrix,rules,ds,b,inventory,period='202701')
+    assert recognize_native_recipients(c,matrix,rules,ds,b,period='202701') is None  # frozen older proof policy
+    recognized=recognize_native_recipients(c,matrix,rules,ds,b,period='202701',actual_data=p.inputs.datasets,allow_current_text_equivalence=True)
+    assert recognized==recognize_native_recipients(c,matrix,rules,ds,b,period='202701',allow_current_text_equivalence=True)
+    source=recognized['design']['sources'][0];proof=source['actual_text_equivalence']
+    assert proof['actual_projects']==3 and proof['named_text_rows']==1 and proof['blank_single_name_rows']==1 and proof['blank_empty_name_rows']==1
+    assert proof['actual_conflict_count']==0 and proof['does_not_authorize_future_conflicts'] and 'actual_text_priority_rules' not in source
+    spec=recognized['design']['recipients'];settled=p.settlement({'roles':{'design':{'label':'设计组','rate':1,'rules':[],'recipients':spec}},
+        'rounding':{'when':'after_sum','digits':2,'rules':[]},'rules':[]},b)
+    assert {r['name']:r['amount'] for r in settled['people']}=={'甲':D(100),'乙':D(50),'丙':D(150),'设计组未分配':D(300)}
+    extra=deepcopy(inventory);extra['sheets']['S3']={'kind':'data'}
+    assert proven_existing_native_roster(c,matrix,rules,ds,b,extra,period='202701') is None
+    contrary={**rules,'other':{'quote':'设计组D列的文字比例不使用，以B/C姓名列为准。'}}
+    assert recognize_native_recipients(c,matrix,contrary,ds,b,period='202701',allow_current_text_equivalence=True) is None
+
+
+@pytest.mark.parametrize('change,reason',[
+    ('different_names','named_text_and_name_columns_disagree'),('no_shares','multiple_names_without_shares'),('duplicate','duplicate_recipient_identity')])
+def test_current_named_share_conflict_is_evidence_not_automatic_priority(change,reason):
+    c,ds,rules,matrix=wide_fixture();rules.pop('W');ds['staff']['grain']['kind']='unique'
+    if change=='no_shares':c.sheets['S2'].rows[2]=('B','乙','丙',None)
+    if change=='duplicate':c.sheets['S2'].rows[2]=('B','乙','丙','乙25%，乙75%')
+    p,b,_=program(c,ds,'base','item','amount');conflicts=[]
+    assert recognize_native_recipients(c,matrix,rules,ds,b,period='202701',actual_data=p.inputs.datasets,allow_current_text_equivalence=True,text_conflicts=conflicts) is None
+    assert conflicts[0]['actual_evidence']['actual_conflict_reasons']=={reason:1}
+    assert conflicts[0]['actual_evidence']['actual_conflict_examples'][0]['key']==['B']
+    assert conflicts[0]['name_columns']==['B','C'] and conflicts[0]['share_column']=='D'
+
+
+def test_invalid_structural_constant_reports_the_actual_source_field_and_header():
+    c=Catalog([]);c.sheets['S1']=Sheet('S1','staff.xlsx','current',[('任务编号','设计组'),('A','甲')])
+    ds={'roster':dataset('S1','item',{'item':field('id'),'person':field('text'),'role':field('text')},{'item':'A','person':'B'})}
+    ds['roster']['sources'][0]['constants']={'role':'设计组'}
+    with pytest.raises(ProgramError) as err:read_datasets(c,ds,period='202701',owner='roster')
+    e=err.value;assert e.dataset=='roster' and e.owner=='roster' and e.details['failure_code']=='source_constant_binding'
+    assert e.details['field']=='role' and e.details['actual_constant']=='设计组' and e.details['actual_physical_headers']['B']=='设计组'
 
 
 def direct_fixture():

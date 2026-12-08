@@ -448,7 +448,53 @@ def infer_matrix_binding(matrix,basis):
     return {'selectors':selectors,'cases':[{'values':list(k),'vector':v} for k,v in combinations.items()]}
 
 
-def recognize_native_recipients(catalog,matrix,rules,datasets,basis,*,period=None,actual_data=None):
+def observed_named_share_agreement(dataset,basis,name_fields,share_field):
+    """Prove equality of the *current actual* named recipients and text shares.
+
+    The actual name columns must give the same identities as every named
+    percentage entry. An empty share may name at most one person. This is
+    neither authorization to prefer one conflicting source nor a rule for a
+    future batch. Duplicate or missing current object rows cannot prove it.
+    """
+    keys=basis['key_fields'];wanted={tuple(p['key_values'][k] for k in keys) for p in basis['projects'].values()}
+    rows=defaultdict(list)
+    for row in dataset.rows:
+        key=tuple(row.values[k] for k in keys)
+        if key in wanted:rows[key].append(row)
+    if not wanted or set(rows)!=wanted or any(len(v)!=1 for v in rows.values()):return None
+    counts=Counter();reasons=Counter();conflicts=[];observations=[]
+    for key in sorted(wanted,key=str):
+        row=rows[key][0];names=[str(row.values[f]) for f in name_fields if row.values.get(f) not in (None,'')]
+        text=row.values.get(share_field);entries=[];reason=None
+        if text in (None,''):
+            counts['blank_single' if len(names)==1 else 'blank_empty' if not names else 'blank_multiple']+=1
+            if len(names)>1:reason='multiple_names_without_shares'
+        else:
+            counts['named_text']+=1
+            for part in re.split(r'[,，、;；\n]+',str(text)):
+                m=re.fullmatch(r'\s*(.+?)\s*(\d+(?:\.\d+)?)\s*([%％‰])\s*',part)
+                if not m or not m[1].strip():reason='shared_text_is_not_complete_named_percentages';break
+                entries.append((m[1].strip(),Decimal(m[2])/(1000 if m[3]=='‰' else 100)))
+            if not reason and (len({n for n,_ in entries})!=len(entries) or len(set(names))!=len(names)):
+                reason='duplicate_recipient_identity'
+            if not reason and {n for n,_ in entries}!=set(names):reason='named_text_and_name_columns_disagree'
+            if not reason and (any(not 0<=share<=1 for _,share in entries) or sum((share for _,share in entries),Decimal(0))>1):
+                reason='named_shares_outside_accepted_range'
+        observed={'key':list(key),'source':row.source,'actual_names':names,'actual_share_text':text,'parsed_shares':entries}
+        observations.append(observed)
+        if reason:
+            counts['conflicts']+=1;reasons[reason]+=1
+            if len(conflicts)<4:conflicts.append({**observed,'reason':reason})
+    return {'kind':'actual_named_share_agreement','actual_key_fields':list(keys),'actual_projects':len(wanted),
+            'name_fields':list(name_fields),'share_field':share_field,'named_text_rows':counts['named_text'],
+            'blank_single_name_rows':counts['blank_single'],'blank_empty_name_rows':counts['blank_empty'],
+            'actual_conflict_count':counts['conflicts'],'actual_conflict_reasons':dict(reasons),'actual_conflict_examples':conflicts,
+            'actual_current_rows_digest':fingerprint(observations),'equivalent_on_current_actual_rows':not conflicts,
+            'does_not_authorize_future_conflicts':True}
+
+
+def recognize_native_recipients(catalog,matrix,rules,datasets,basis,*,period=None,actual_data=None,
+                                allow_current_text_equivalence=False,text_conflicts=None):
     """Strict wide-roster recognition using actual physical role-name headers
     and adjacent share columns. No fixed dataset, column letters, person,
     customer, percentage, or project IDs. Fall back when ambiguous.
@@ -499,6 +545,15 @@ def recognize_native_recipients(catalog,matrix,rules,datasets,basis,*,period=Non
             if not re.search(r'(?:单一|仅一|只有一)(?:姓名|人员|人名|人)(?:时)?(?:按|为|取)?100%',actual):continue
             result.append(rid)
         return sorted(result)
+    def current_text_priority_claims(sheet,named,share,stem):
+        # Do not use observed equivalence to overrule a real, potentially
+        # different original authority statement about these actual columns.
+        col=get_column_letter(share[0]).casefold();refs=[]
+        for rid,r in rules.items():
+            q=semantic_label(r['quote'])
+            if stem not in q or r.get('formula'):continue
+            if re.search(r'(?<![a-z])'+re.escape(col)+r'(?:列)?(?![a-z])|文字(?:名单|比例|份额)|姓名列',q) and re.search(r'以.{0,30}为准|优先|不采用|不使用|忽略|覆盖|不参与|不按|仅用|只用|有文字时|非空时|为空时',q):refs.append(rid)
+        return sorted(refs)
     def policy(r):
         return semantic_label(r['quote'])
     def actual_share_shape(sheet,source,header,column):
@@ -525,7 +580,7 @@ def recognize_native_recipients(catalog,matrix,rules,datasets,basis,*,period=Non
     result={};actual_keys=set(basis['key_fields'])
     for role_id,row in matrix['rows'].items():
         stem=semantic_label(row['source_label'])
-        candidates=[]
+        candidates=[];conflicting=[]
         for name,ds in datasets.items():
             if ds.get('grain',{}).get('kind') not in ('unique','detail') or set(ds['grain']['keys'])!=actual_keys or not ds.get('sources'):continue
             uniqueness=observed_wide_grain(name,ds)
@@ -556,10 +611,22 @@ def recognize_native_recipients(catalog,matrix,rules,datasets,basis,*,period=Non
                     # has no unambiguous recipient. Retain the actual source
                     # for the ordinary binding/financial clarification path.
                     definitions=[];break
-                priority=[]
+                priority=[];agreement=None
                 if period is not None and len(named)>1:
                     priority=explicit_text_priority(sheet,named,share,stem)
-                    if not priority:definitions=[];break
+                    if not priority and allow_current_text_equivalence and len(ds['sources'])==1 and not current_text_priority_claims(sheet,named,share,stem):
+                        try:
+                            if actual_data is not None and name in actual_data:observed_data=actual_data[name]
+                            else:
+                                from bonus_agent.adaptive_sources import read_datasets
+                                observed_data=read_datasets(catalog,{name:ds},period=period,owner='roster')[0][name]
+                            agreement=observed_named_share_agreement(observed_data,basis,[x[1] for x in named],share[1])
+                        except (ProgramError,KeyError,ValueError,TypeError):agreement=None
+                        if agreement and not agreement['equivalent_on_current_actual_rows']:
+                            conflicting.append({'dataset':name,'role':row['source_label'],'file':sheet.file,'sheet':sheet.name,'sheet_id':sheet.id,
+                                'header_row':header,'name_columns':[get_column_letter(x[0]) for x in named],'share_column':get_column_letter(share[0]),
+                                'actual_evidence':agreement,'rules':sorted(set(default_rules+pending_rules+matching_rules))})
+                    if not priority and not (agreement and agreement['equivalent_on_current_actual_rows']):definitions=[];break
                 label=re.sub(r'(?:\d+|姓名|人员|名称)$','',named[0][2]).strip()
                 if not label:definitions=[];break
                 pairs=[{'name':x[1]} for x in named]
@@ -576,12 +643,16 @@ def recognize_native_recipients(catalog,matrix,rules,datasets,basis,*,period=Non
                 definitions.append((label,spec))
                 source_proofs.append({'sheet':source['sheet'],'header_row':header,'names':[{'column':x[0],'field':x[1],'header':x[2]} for x in named],
                                       'share':{'column':share[0],'field':share[1],'header':share[2],'kind':share[3]},
-                                      **({'actual_text_priority_rules':{rid:rules[rid]['quote'] for rid in priority}} if priority else {})})
+                                      **({'actual_text_priority_rules':{rid:rules[rid]['quote'] for rid in priority}} if priority else {}),
+                                      **({'actual_text_equivalence':agreement} if agreement else {})})
             if definitions and all(v==definitions[0] for v in definitions):
                 label,spec=definitions[0];candidates.append({'label':label,'recipients':spec,'sources':source_proofs,
                     **({'actual_wide_key_uniqueness':uniqueness} if uniqueness else {})})
         if len(candidates)>1:return None
         if candidates:result[role_id]=candidates[0];continue
+        if conflicting:
+            if len(conflicting)==1 and text_conflicts is not None:text_conflicts.append(conflicting[0])
+            return None  # do not turn a real conflicting named roster into a pending role
         role_pending=[rid for rid,r in rules.items() if stem in policy(r) and re.search(r'未分配|待分配|单独挂',policy(r))]
         if not role_pending:return None
         # The explicit named pending category must appear in the actual rule,
@@ -590,6 +661,43 @@ def recognize_native_recipients(catalog,matrix,rules,datasets,basis,*,period=Non
         if not any(semantic_label(pending) in policy(rules[rid]) for rid in role_pending):return None
         result[role_id]={'label':label,'recipients':{'kind':'pending','label':pending,'rules':sorted(role_pending)},'sources':[]}
     return result
+
+
+def proven_existing_native_roster(catalog,matrix,rules,datasets,basis,inventory,*,period,actual_data=None):
+    """Prove all physical roster fields are already in the accepted basis.
+
+    This is a mapping-only proof: it deliberately does not decide text-share
+    priority, identity or amounts. The subsequent native role contract must
+    independently verify those rules and all actual contributions.
+    """
+    from bonus_agent.adaptive_material_disposition import unused_data_sheets
+    from bonus_agent.adaptive_reference_evidence import validate_named_recipient_contract
+    from bonus_agent.adaptive_sources import read_datasets
+    if not matrix or unused_data_sheets(inventory,datasets) or any(r.get('formula') for r in rules.values()):return None
+    # Only an already bound physically unique wide source can replace a
+    # redundant mapping request. A new detail/long source stays explicit.
+    structural=recognize_native_recipients(catalog,matrix,rules,datasets,basis)
+    if structural is None:return None
+    keys=basis['key_fields'];wanted={tuple(p['key_values'][k] for k in keys) for p in basis['projects'].values()}
+    if not wanted:return None
+    names={x['recipients']['dataset'] for x in structural.values() if x['recipients']['kind']!='pending'}
+    if not names:return None
+    proof={}
+    try:
+        for name in sorted(names):
+            d=datasets[name]
+            if d['grain']['kind']!='unique' or set(d['grain']['keys'])!=set(keys):return None
+            actual=actual_data[name] if actual_data is not None and name in actual_data else read_datasets(catalog,{name:d},period=period,owner='roster')[0][name]
+            counts=Counter(tuple(row.values[k] for k in keys) for row in actual.rows)
+            if any(counts[k]!=1 for k in wanted):return None
+            proof[name]={'actual_projects':len(wanted),'matched_exactly_once':len(wanted),'actual_other_rows':sum(n for k,n in counts.items() if k not in wanted),
+                'actual_key_fields':list(keys),'matched_key_digest':fingerprint(sorted(wanted,key=str)),
+                'actual_source_contract_digest':fingerprint(d)}
+        validate_named_recipient_contract(catalog,rules,datasets,{rid:{'label':v['label'],'recipients':v['recipients'],'rules':v['recipients']['rules']} for rid,v in structural.items()})
+    except (ProgramError,KeyError,ValueError,TypeError):return None
+    return {'kind':'existing_physical_native_roster','actual_existing_datasets':proof,
+            'actual_role_fields':{rid:{'label':v['label'],'dataset':v['recipients'].get('dataset'),'physical_sources':v['sources']} for rid,v in structural.items()},
+            'all_actual_data_sheets_bound':True,'source_mapping_only':True,'requires_actual_recipient_policy_and_all_amount_review':True}
 
 
 def recipient_worked_examples(rules):

@@ -3127,6 +3127,34 @@ def run_chain(llm,paths,out,*,scenario,period=None,answers=None,resume=True,max_
                 'example':'例如一份原本只适用3月的人员舍入说明，被上传到1–6月核算。它不能直接规定其余月份如何舍入，也不能据此把其余月份从销售中删除。',
                 'decision_type':'material','options':['原说明或案卷期间选错了，我会更正实际材料或期间','本批确实使用这份说明，我会补充明确本期适用范围和实际生效口径的说明'],
                 'source':[{'id':source['unit'],'quote':source['quote']}]})
+        if adaptive and exc.details.get('actual_material_conflict') and exc.details.get('failure_code')=='recipient_text_priority_conflict':
+            actual=exc.details['actual_recipient_conflict'];proof=actual['actual_evidence'];examples=proof['actual_conflict_examples'];first=examples[0]
+            role=actual['role'];col=actual['share_column'];cols='/'.join(actual['name_columns']);sh=catalog.sheets.get(actual['sheet_id']);claims=[]
+            if sh:
+                from openpyxl.utils.cell import column_index_from_string
+                rows={actual['header_row']}
+                for example in examples:
+                    m=re.search(r'!(?:[A-Z]{0,3})(\d+)$',str(example['source']))
+                    if m:rows.add(int(m[1]))
+                for ri in sorted(rows):
+                    for ci in [*actual['name_columns'],col]:
+                        value=sh.literal(ri,column_index_from_string(ci),display=True)
+                        if value not in (None,''):claims.append({'sheet':sh.id,'row':ri,'column':ci,'value':str(value)})
+            for rid in actual['rules']:
+                source=state.get('adaptive_rule_obligation_index',{}).get(rid)
+                if source:claims.append({'id':source['unit'],'quote':source['quote']})
+            priority_only=set(proof['actual_conflict_reasons'])=={'named_text_and_name_columns_disagree'}
+            text=(f'《{actual["file"]}》的「{actual["sheet"]}」表，{role}的{cols}列填写姓名，{col}列填写姓名及比例。'
+                  f'本批有{proof["actual_conflict_count"]}个实际项目的姓名或份额不能直接对应。例如{first["source"]}：姓名列为{first["actual_names"]}，文字比例为{first["actual_share_text"]!r}。'
+                  '现有原件没有明确处理这种差异的当前规则。请确认应如何分配，或更正名单。')
+            if any(q.text==text and q.answer and not q.withdrawn for q in ws.questions):
+                exc.details['blocked_without_request']=True;raise exc
+            options=[f'{role}：{col}列有文字时按{col}列姓名及比例，{col}列为空时按{cols}中的现有姓名（单一姓名100%）；多人无明确比例时另行确认。',
+                     '以更正后的实际姓名与个人比例名单为准，我会补充真实材料或明确其他分配规则。'] if priority_only else ['我会补充明确每名人员比例的修正名单或正式分配规则。']
+            question('roster',{'text':text,'identified':'已逐实际项目读取姓名列及文字比例，冲突并非主集合金额或技术格式推测。',
+                'missing':'当前真正姓名、个人份额及两类来源冲突时的生效口径。','impact':'不同名单可能把同一个角色份额分给不同人员，不能据期望金额选人。',
+                'example':'例如角色有100元，姓名列为甲、乙，文字比例写甲50%、丙50%；如果没有明确哪份名单为准，乙和丙的50元归属无法确定。',
+                'decision_type':'policy' if priority_only else 'material','options':options,'source':claims})
         if adaptive and exc.details.get('actual_material_conflict') and exc.details.get('failure_code')=='role_unit_conflict':
             d=exc.details;table=catalog.tables.get(d.get('table'));cell=d['cell'];claims=[]
             if table:

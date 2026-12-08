@@ -23,7 +23,7 @@ from bonus_agent.adaptive_rules import (PHASES,LEVELS,OPERATIONS,coverage,rule_u
 from bonus_agent.adaptive_sources import compile_inputs,read_datasets,read_parameters,read_schedules,convert_value,normalize_dataset_source_identities
 from bonus_agent.adaptive_funding import recognize_residual_funding,build_residual_funding,replay_residual_funding,recognize_project_rounding,validate_funding_rounding,materialize_literal_single_offset
 from bonus_agent.adaptive_role_matrix import (recognize_role_matrix,category_domains,compile_matrix_binding,
-    validate_matrix_scope,normalize_matrix_scope,contingent_candidate,infer_matrix_binding,recognize_native_recipients,infer_person_rounding)
+    validate_matrix_scope,normalize_matrix_scope,contingent_candidate,infer_matrix_binding,recognize_native_recipients,infer_person_rounding,proven_existing_native_roster)
 from bonus_agent.recovery import fingerprint
 from bonus_core.engine.adaptive import (CalculationProgram,Inputs,ProgramError,contract,names,OPERATORS,
     apply_person_program,CONTRIBUTION_DATASET,CONTRIBUTION_FIELDS,canonical_program,canonical_roster,canonical_expression,Context,Record,enforce_population_period)
@@ -1285,6 +1285,7 @@ def compact_review_role_proof(proof):
     result['role_rows']={k:{f:v[f] for f in ('source_label','label','rules','row') if f in v} for k,v in proof.get('role_rows',{}).items()}
     result['recipient_sources']=proof.get('recipient_sources')
     if proof.get('unit_evidence'):result['unit_evidence']=proof['unit_evidence']
+    if proof.get('existing_mapping_proof'):result['existing_mapping_proof']=proof['existing_mapping_proof']
     return result
 
 
@@ -4813,11 +4814,15 @@ def replay_settlement(catalog,saved,roster,period,*,basis=None,overrides=(),attr
             # Legacy unique-grain contracts retain their frozen evidence.
             # New observed detail grain or multi-name priority clauses must
             # be independently re-proved against current physical sources.
+            equivalence=any(any(src.get('actual_text_equivalence') for src in v['sources']) for v in native['recipient_sources'].values())
             observed=any(v.get('actual_wide_key_uniqueness') or any(src.get('actual_text_priority_rules') for src in v['sources'])
                          for v in native['recipient_sources'].values())
-            recognized=recognize_native_recipients(catalog,matrix,native_rules,datasets,current,period=period if observed else None)
+            recognized=recognize_native_recipients(catalog,matrix,native_rules,datasets,current,period=period if observed or equivalence else None,allow_current_text_equivalence=equivalence)
             if recognized!=native['recipient_sources'] or any(roster['roles'][k]['label']!=v['label'] or roster['roles'][k]['recipients']!=v['recipients'] for k,v in (recognized or {}).items()):
                 raise ProgramError('当前物理名单表头/相邻份额列不再支持已保存的人员来源合同',owner='roster',kind='binding')
+        if existing:=native.get('existing_mapping_proof'):
+            actual=proven_existing_native_roster(catalog,matrix,native_rules,datasets,current,saved['inventory'],period=period)
+            if roster['datasets'] or actual!=existing:raise ProgramError('已保存人员来源复用证据与当前真实完整名单字段或项目键不一致',owner='roster',kind='coverage')
     parameters=deepcopy(fragment['parameters']);schedules=deepcopy(fragment['schedules'])
     _merge_map(parameters,roster['parameters'],'人员参数','roster');_merge_map(schedules,roster['schedules'],'人员阶梯','roster')
     # The approved basis snapshot must stay unchanged when roster inputs are
@@ -4921,7 +4926,8 @@ def replay_settlement(catalog,saved,roster,period,*,basis=None,overrides=(),attr
         settlement['deferred_rules']=deepcopy(roster.get('deferred_rules',[]))
         if native:
             settlement['native_role_proof']={'binding':native['binding'],'vectors':matrix['vectors'],'role_rows':matrix['rows'],
-                'recipient_sources':native.get('recipient_sources'),**({'unit_evidence':matrix['unit_evidence']} if 'unit_evidence' in matrix else {})}
+                'recipient_sources':native.get('recipient_sources'),**({'unit_evidence':matrix['unit_evidence']} if 'unit_evidence' in matrix else {}),
+                **({'existing_mapping_proof':native['existing_mapping_proof']} if native.get('existing_mapping_proof') else {})}
     settlement['input_parameter_evidence']={k:v for k,v in p.inputs.parameter_evidence.items() if k not in current['parameter_evidence']}
     if context_proof:settlement['source_dispositions']=context_proof
     return p,current,settlement,obligations
@@ -6592,9 +6598,20 @@ class AdaptiveCompiler:
             return p,b,s
         from bonus_agent.adaptive_material_disposition import context_source_options
         from bonus_agent.adaptive_reference_evidence import explicit_recipient_sources
+        matrix=recognize_role_matrix(self.catalog,units,attribution_rules) if not separate else None
+        reuse=proven_existing_native_roster(self.catalog,matrix,attribution_rules,datasets,basis,saved['inventory'],period=self.period,
+            actual_data=prepared[0].inputs.datasets if prepared else None) if not overrides and not direct_grain else None
+        self.state.pop('adaptive_existing_roster_mapping_proof',None)
         context_options=context_source_options(self.catalog,saved['inventory'],datasets,obligations)
         named_recipients=explicit_recipient_sources(self.catalog,obligations)
-        mapping=self.ask('adaptive/roster/mapping','roster',{'period':self.period,'rules':_compact(rules),'physical_sheets':profile,'already_bound':_schema_summary(datasets),'project_keys':basis['key_fields'],
+        if reuse:
+            mapping={'datasets':{}};valid_map(mapping)
+            task='adaptive/roster/mapping';receipt={'status':'PASS','inputs':fingerprint(reuse),'output':fingerprint(mapping),'reviewer':'程序',
+                'review':'已经审核的实际原件宽表具有全部真实角色字段和完整项目键，当前每项目匹配一次，无新的未绑定数据表；不重复展开或新增来源常量。仅证明物理映射，后续独立审核实际归属规则及金额。','confidence':'deterministic_existing_roster_mapping'}
+            self.state['specs'][task]=deepcopy(mapping);self.state['receipts'][task]=receipt;self.state.setdefault('task_owners',{})[task]='roster'
+            self.state['adaptive_existing_roster_mapping_proof']=deepcopy(reuse)
+            self.event(task+'/existing_physical_roster',True,{'receipt':receipt,'actual_proof':reuse,'action':'复用实际已审核原件字段，不改变已确认基数或人员业务规则；继续原生角色绑定及独立审核。'})
+        else:mapping=self.ask('adaptive/roster/mapping','roster',{'period':self.period,'rules':_compact(rules),'physical_sheets':profile,'already_bound':_schema_summary(datasets),'project_keys':basis['key_fields'],
             **({'actual_recipient_source_authorities':named_recipients} if named_recipients else {}),**({'unbound_material_purpose_options':context_options} if context_options else {})},
             '只绑定尚未登记的人员及份额真实来源。总额已经确认，不修改项目规则或人员金额。已有数据集中实际人员主表、参数和身份字段应直接复用，不重复绑定。原先只有项目键视图时可建立同一实际原件的独立完整姓名/份额投影视图，不能使用历史底稿金额，也不要读取未使用的公式列。可按人员唯一ID或明确的姓名口径，支持长表、宽表、多个名单源和各角色不同粒度。'
             '对于还有未绑定的工作表，先核对其真实用途；若是本期原文未要求直接读取、且已有实际数据集完成对应取数的辅助表，可以提交context_sources:{实际S编号:{"reason":"核对实际原件和规则，具体解释为何只是辅助资料，不声明金额相等","covered_by":[真实已绑定数据集ID],"rule_ids":[对应真实取数条款ID]}}。covered_by仅列具有实际共同字段及直接原文依据的生产者；同原件纯键视图或只共享月收入等字段但没有对应授权的其他数据集不是额外辅助证据。程序归并这种证据引用不删除上游数据集、金额、原文或辅助原件；不能因相同表头推定单元格、份额或金额相同。程序检查所有真实表、原文、实际共同字段和数据集；独立审核须明确核对每个辅助用途，存在真正来源冲突时交财务或回责任节点修复，绝不能排除原文指定的表、全表质量义务或借此删减必要数据。'
@@ -6633,7 +6650,6 @@ class AdaptiveCompiler:
             result=replay_settlement(self.catalog,saved,candidate,self.period,basis=basis,overrides=overrides,attribution_only=v.get('person_program_required',False),prepared=prepared)
             if not v.get('person_program_required',False):validated.clear();validated[fingerprint(candidate)]=result
         role_context=_source_context(self.catalog,units,attribution_rules)
-        matrix=recognize_role_matrix(self.catalog,units,attribution_rules) if not separate else None
         if matrix is not None:
             roster=self._compile_native_matrix_roster(basis,attribution_rules,units,data,fragment,matrix,valid_roster,prepared=prepared)
         elif len(attribution_rules)>20 or len(str(role_context))>16000:
@@ -6687,8 +6703,10 @@ class AdaptiveCompiler:
                      if re.search(r'本批|本期|本次|累计回顾|累計回顧|仅按|只按',v['clause']['quote'])}
         scope=self.ask('adaptive/roster/native_scope','roster',{'period':self.period,'actual_role_rows':matrix['rows'],'matrix_rule_ids':matrix['rule_ids'],
                     'conditional_event_candidates':[rid for rid,r in rules.items() if contingent_candidate(r)],'data_contracts':schema,
+                    **({'actual_existing_roster_mapping':self.state['adaptive_existing_roster_mapping_proof']} if self.state.get('adaptive_existing_roster_mapping_proof') else {}),
                     'approved_current_scope':scope_rules,'rules':{rid:{'quote':r['quote'],'meaning':r['meaning'],'operation':r['operation'],'level':r['level']} for rid,r in rules.items()}},
             '制度真实矩阵每个向量已恰好覆盖100%，本期只能使用这些真实角色行，不得为后续补发、新人奖励、历史扣抵等另行造角色。'
+            '若存在actual_existing_roster_mapping，它仅证明已审核的完整宽表物理字段与本期全部主对象对应，无需重复创建长表或常量；实际文字比例、姓名关系和金额仍在后续核验。'
             '只给出每一实际角色的原文名称；程序会自动构造当前全部角色、共享规则ID及来源，不要重抄规则ID列表。'
             'conditional_event_candidates 是明确另期条件/事件的候选，核对当前核算范围和实际材料：若属于以往暂扣的后续释放、人员更换、另行决策等、当前池没有独立触发事实，记录deferred，保留原文和缺少的实际事件凭证，不虚构本期金额。若当前业务明确要求该额外结算且缺证据，返回有例子的业务问题。'
             '人员累计后舍入属于正常分配，不是需要另编的人员计奖层；只有当前确有额外个人计奖/扣抵规则才person_program_required=true。'
@@ -6737,7 +6755,14 @@ class AdaptiveCompiler:
                 if shape not in examples and len(examples)<8:examples[shape]={'source':record.source,'fields':{k:record.values.get(k) for k in fields}}
             profiles[dsid]={'actual_rows':len(ds.rows),'nonempty_patterns':[{'fields':list(k),'rows':v} for k,v in count.items()],'representative_rows':list(examples.values())}
         combined={'roles':{},'parameters':params,'schedules':{},'formula_bindings':{}}
-        native_recipients=recognize_native_recipients(cat,matrix,rules,datasets,basis,period=self.period,actual_data=probe.inputs.datasets)
+        text_conflicts=[]
+        native_recipients=recognize_native_recipients(cat,matrix,rules,datasets,basis,period=self.period,actual_data=probe.inputs.datasets,
+            allow_current_text_equivalence=True,text_conflicts=text_conflicts)
+        if text_conflicts:
+            conflict=text_conflicts[0]
+            raise ProgramError('实际同一角色的姓名列与姓名比例文字存在当前对象差异，原件没有明确的当前优先规则，不能猜测人员金额',
+                owner='roster',kind='material',dataset=conflict['dataset'],location=f'{conflict["file"]}/{conflict["sheet"]}',rules=conflict['rules'],
+                details={'failure_code':'recipient_text_priority_conflict','actual_material_conflict':True,'actual_recipient_conflict':conflict})
         for rid,rate in rates.items():
             role=scope['roles'][rid];chosen=set(role['rules'])|set(scope['global_rules'])|set(rate['rules'])
             role_rules={k:v for k,v in rules.items() if k in chosen}
@@ -6763,7 +6788,7 @@ class AdaptiveCompiler:
                     'project_keys':basis['key_fields'],'data_contracts':schema,'actual_roster_profiles':profiles,
                     'rules':{k:{'quote':v['quote'],'meaning':v['meaning']} for k,v in role_rules.items()}},
                 '只编制这一个真实角色的人员名单和个人份额。制度角色费率已经由程序从真实矩阵冻结，不得返回rate、参数或换算分母。'
-                '用实际项目键准确匹配名单，包括每个对象的所属月份（不是全期结束月）。比例型字段已经按其真实单位标准化。若同一角色的名单有明确姓名+百分比文本，选text_share并以该文字名单优先；文字为空才使用真实姓名/数值列。真实单人份额列即使被保守声明为text，纯数值也用pairs.share；同一单人份额列确实混有纯数值与姓名百分比时，可同时绑定该真实列为pairs.share和text_share。多人名单仅有一个纯数值时不要猜对应人。单一姓名缺比例按实际明确的100%规则处理。明确剩余/空名如何待分配，不能把缺名或NPD的份额丢掉。'
+                '用实际项目键准确匹配名单，包括每个对象的所属月份（不是全期结束月）。比例型字段已经按其真实单位标准化。若同一角色有真实姓名+百分比文本，只有实际原文明确优先或当前实际对象的姓名与文字份额全部一致时，才可使用text_share优先；实际冲突需核对原件或向财务确认，不能套用旧批规则。文字为空时使用真实姓名/数值列。真实单人份额列即使被保守声明为text，纯数值也用pairs.share；同一单人份额列确实混有纯数值与姓名百分比时，可同时绑定该真实列为pairs.share和text_share。多人名单仅有一个纯数值时不要猜对应人。单一姓名缺比例按实际明确的100%规则处理。明确剩余/空名如何待分配，不能把缺名或NPD的份额丢掉。'
                 '输出{"recipients":{"kind":"rows/columns","dataset":"实际名单ID","match":{"实际名单字段":{"key":"实际项目键"}},"pairs":[{"name":"真实姓名字段","id":"可选唯一身份字段","share":"可选个人份额字段"}],"text_share":"可选明确姓名加百分比字段","missing_share":"single/equal/remaining_equal/error","default_share":仅single时的真实数值,"missing":"pending/error","pending_label":"需要时的真实待分配类别","duplicates":"error/identical/sum","rules":[实际规则ID]}}。无实际名单的角色用{"recipients":{"kind":"pending","label":"真实待分配类别","rules":[实际规则ID]}}。不要编制费率表达式。',valid_recipient,archive_epoch='native-recipient:'+fingerprint({'role':base_role,'rules':role_rules,'schema':schema}))
             combined['roles'][rid]=assembled(recipient)
         if native_recipients is not None:
@@ -6774,7 +6799,8 @@ class AdaptiveCompiler:
         def final_contract(v):
             contract(v,required=('rounding','rules','formula_bindings'),label='角色归属全局规则',owner='roster')
             result=deepcopy(combined);result.update(rounding=v['rounding'],rules=sorted(set(v['rules'])|set(scope['global_rules'])),formula_bindings=v['formula_bindings'],
-                distribution_kind='roles',person_program_required=scope['person_program_required'],native_matrix={'scope':scope,'binding':binding,'recipient_sources':native_recipients,'unit_contract_version':'role_units_v1'},deferred_rules=deferred)
+                distribution_kind='roles',person_program_required=scope['person_program_required'],native_matrix={'scope':scope,'binding':binding,'recipient_sources':native_recipients,'unit_contract_version':'role_units_v1',
+                    **({'existing_mapping_proof':deepcopy(self.state['adaptive_existing_roster_mapping_proof'])} if self.state.get('adaptive_existing_roster_mapping_proof') else {})},deferred_rules=deferred)
             if worked:result['worked_examples']=deepcopy(worked)
             return result
         explicit_rounding=infer_person_rounding(rules)
