@@ -577,6 +577,71 @@ def select_native_context_links(links,unit_ids):
     return {'rows':deepcopy(rows),'sources':{sid:deepcopy(v) for sid,v in links.get('sources',{}).items() if sid in ids}}
 
 
+def native_table_row_scope(all_units,chunk,unit_proofs=None,*,tables=None,max_preview_rows=20,max_directory_rows=128):
+    """Address every physical row of the actual table, with one owner.
+
+    The current source packet can own only a subset: some rows may have an
+    exact independent receipt, others are scheduled source obligations in
+    another packet. A missing row in the editable packet must never be
+    interpreted as an omitted physical rate or added a second time.
+    """
+    from bonus_agent.adaptive_audit import deep_receipt
+    unit_proofs=unit_proofs or {};tables=tables or {};result={}
+    keys={(u.get('file'),u['table']) for u in chunk.values() if u.get('table') and type(u.get('row')) is int}
+    def raw(u):return u.get('active_text',u.get('text',''))
+    for file,tid in sorted(keys,key=str):
+        siblings=sorted(((uid,u) for uid,u in all_units.items() if u.get('file')==file and u.get('table')==tid and type(u.get('row')) is int),key=lambda x:(x[1]['row'],x[0]))
+        if not siblings:continue
+        physical=tables.get(tid);original_rows=getattr(physical,'rows',None)
+        nonempty=[i for i,row in enumerate(original_rows,1) if any(c is not None and str(c).strip() for c in row)] if original_rows is not None else None
+        positions=[u['row'] for _,u in siblings];owned=[uid for uid,_ in siblings if uid in chunk];directory=[]
+        for uid,u in siblings:
+            prior=unit_proofs.get(uid,{});receipt=prior.get('receipt',{});proposal=prior.get('proposal',{})
+            clauses=proposal.get('clauses',[]) if isinstance(proposal,dict) else [];disposition=proposal.get('disposition') if isinstance(proposal,dict) else None
+            valid=(disposition=='context' and clauses==[]) or (disposition in ('operative','output') and bool(clauses) and all(isinstance(c,dict) and isinstance(c.get('quote'),str) and normalized(c['quote']) and normalized(c['quote']) in normalized(raw(u)) for c in clauses))
+            approved=prior.get('digest')==fingerprint(u) and deep_receipt(receipt) and not receipt.get('semantic_review',{}).get('simulated') and valid
+            status=('owned_current_packet' if uid in chunk else 'superseded_original_row' if u.get('superseded_entirely') else
+                    'structural_header' if u.get('structural_header') else 'separate_row_already_independently_reviewed' if approved else 'separate_row_pending_independent_review')
+            entry={'unit':uid,'physical_row':u['row'],'actual_location':{'file':file,'where':u.get('where')},'status':status,'actual_quote_digest':fingerprint(raw(u))}
+            if len(siblings)<=max_preview_rows or uid in chunk:entry['actual_row_quote']=raw(u)
+            if status=='separate_row_already_independently_reviewed':entry['actual_review_receipt']={'task':prior.get('task'),'receipt_digest':fingerprint(receipt)}
+            if status=='superseded_original_row':entry['superseded_by']=u.get('superseded_by',[])
+            directory.append(entry)
+        key=tid if tid not in result else str(file)+'/'+str(tid)
+        from collections import Counter
+        full_digest=fingerprint(directory);counts=dict(Counter(e['status'] for e in directory));physical_complete=nonempty is not None and len(positions)==len(set(positions)) and set(positions)==set(nonempty)
+        complete=physical_complete and all(e['status'] in ('owned_current_packet','structural_header','superseded_original_row') for e in directory)
+        full=len(directory)<=max_directory_rows;visible=directory
+        if not full:
+            indices={0,len(directory)-1}|{i+j for i,e in enumerate(directory) if e['unit'] in chunk for j in (-1,0,1) if 0<=i+j<len(directory)}
+            visible=[e for i,e in enumerate(directory) if i in indices]
+        result[key]={'actual_table':tid,'file':file,'actual_row_directory':visible,'owned_unit_ids':owned,
+            'physical_nonempty_rows':nonempty if nonempty is None or len(nonempty)<=max_directory_rows else None,
+            'physical_nonempty_row_count':len(nonempty) if nonempty is not None else None,
+            'full_physical_directory_proved':physical_complete,
+            'directory_has_all_rows_in_payload':full,'full_local_row_directory_digest':full_digest,'actual_unit_count':len(directory),'row_ownership_counts':counts,
+            'complete_current_table_owned':complete,
+            'rule_ownership':'仅owned_unit_ids在此片输出/修订；其他真实行由自己的片独立核验，当前片不得扩增、重复登记或把片内合计/费率档数当全表。最后在完整实际原件与下游全表参数合同中验证全部档位、比例和覆盖。'}
+    return result
+
+
+def select_native_table_row_scope(scope,unit_ids):
+    """An independent sub/recheck packet owns only its actual source IDs."""
+    allowed=set(unit_ids);result={}
+    for tid,proof in scope.items():
+        o=[uid for uid in proof['owned_unit_ids'] if uid in allowed]
+        if not o:continue
+        p=deepcopy(proof);p['owned_unit_ids']=o
+        removed=len(proof['owned_unit_ids'])-len(o)
+        if removed:
+            counts=p.get('row_ownership_counts',{});counts['owned_current_packet']=len(o);counts['separate_row_current_batch_not_this_review']=counts.get('separate_row_current_batch_not_this_review',0)+removed
+        for entry in p['actual_row_directory']:
+            if entry['status']=='owned_current_packet' and entry['unit'] not in allowed:entry['status']='separate_row_current_batch_not_this_review'
+        p['complete_current_table_owned']=proof['complete_current_table_owned'] and removed==0
+        result[tid]=p
+    return result
+
+
 def source_rule_review_instructions(packet):
     """Build a focused prompt for this actual source packet, not all phases.
 
@@ -601,6 +666,7 @@ def source_rule_review_instructions(packet):
         'program_verified_report_formula_contexts':'真实Excel公式列示及输出字段，保留完整公式和输出义务。按实际输出字段绑定、写入和回读；report/report或真实report/validation，kind可formula/policy/output，不另填执行formula字段。不要因输出附带算式重复计算主对象或人员金额。',
         'program_verified_report_field_contexts':'仅此已证明的连续报表字段父子来源关系：owned_quote是本单元唯一实际引文；linked_source_quote是另一个真实原文ID的上下文，该父行的公式/输出要求由它自己的源规则独立覆盖。子行不复制父行、不因父行未出现在当前候选而判定遗漏；完整报表仍实际执行两者并核验。若父行状态已独立审核，不能重复要求登记同一引文。',
         'program_verified_native_source_contexts':'仅核对该实际原生表的rows.owned_quote；context_source_ids指向另一真实物理原文或表头，sources给出各自引文与当前审核状态。title/table_header是同页阅读上下文，不是本数值行额外拥有的条款。实际例外、条件、参数由其自己的原文ID独立覆盖并在后续实际绑定和计算中共同执行。已独立审核的例外不需在每个表行的quote或meaning重复登记；状态separate_source_requires_review的原文仍须各自审核，physical_structural_*_preserved只说明真实结构上下文已经保留，不是已审核金额规则。审查实际行参数及适用关系，不因另一原文未重复出现在当前候选而判遗漏；此证据不证明后续公式或金额已正确。',
+        'program_verified_native_table_row_scope':'这是当前物理制度表的完整实际行目录及独立审核归属状态。只输出/修订owned_unit_ids并逐行核对当前真实行；already_independently_reviewed表示原件与独立回执已核对，pending_independent_review表示另片的真实原件仍待审核，二者均不属于本片候选。不要因为当前片只有同一表的若干行，就判断整张表缺最低档、角色比例不满100%等，更不能将兄弟行添加到本片units。原表真实行数和最后全表校验由程序核对，当前片并不宣称整张表已经通过。若真正物理原件缺档或冲突，指出实际完整表而非当前片子集。',
         'program_verified_endpoint_policies':'仅此实际原生阶梯表和已明确本期端点原文/物理轴。表内明确比较符号优先，未标注共享边界按实际确认方向复算，不重复询问或扩展到其他表、负数、累进算法和未来期间。',
         'program_verified_continuous_amount_endpoints':'仅这些实际金额阶梯表，原文明确分段超额累进。程序用当前真实费率和端点对两种未标注共享边界归属逐一复算，累进金额完全相同。这里只抽取实际规则和档位，不把假设的整档费率当成累进金额；不需财务决定一个不影响该金额的理论边界，也不得推定财务已确认左闭或右闭。后续真实需要离散档位、整档费率或边界类别且影响计算时仍须核对相应原文或交互确认。',
         'program_verified_recipient_destinations':'仅此实际缺位角色的已有份额或角色未分配完的算后余额归属组织奖金包/待分配，并按原文保留各角色未分配追踪；person/assignment是确认后归属账，不是减少主对象已批准金额，也不限于实名个人。核对份额范围、条件及实际去向并保持全额闭合，不按接收方名称换内部路由。',

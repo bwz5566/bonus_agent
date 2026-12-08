@@ -719,13 +719,20 @@ def segment_long_rule_units(units,*,target=4200):
 
 
 def unit_chunks(units,*,max_chars=4800,max_units=8):
-    """Small deterministic chunks; no accumulated conversation history."""
-    chunk={};size=0
+    """Bounded deterministic chunks, keeping each physical table together.
+
+    A small complete native table is a natural review unit. A genuinely
+    large table or a table partly reviewed in an earlier round may still
+    require several source chunks; their actual row ownership is proved
+    separately rather than inferring missing rows from any one chunk.
+    """
+    chunk={};size=0;family=None
     for uid,unit in units.items():
         cost=len(unit['text'])+len(unit.get('title',''))+100
-        if chunk and (len(chunk)>=max_units or size+cost>max_chars):
+        table_family=(unit.get('file'),unit['table']) if unit.get('table') else None
+        if chunk and (len(chunk)>=max_units or size+cost>max_chars or family!=table_family and (family is not None or table_family is not None)):
             yield chunk;chunk={};size=0
-        chunk[uid]=unit;size+=cost
+        chunk[uid]=unit;size+=cost;family=table_family
     if chunk:yield chunk
 
 

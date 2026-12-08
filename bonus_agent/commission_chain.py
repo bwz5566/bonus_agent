@@ -634,10 +634,23 @@ def validate_review_protocol(name,draft,review,data,*,owner,require_reason=False
             raise invalid('PASS不能同时提出修改；有反例须返回REVISE和实际非空补丁')
         return
     if status!='REVISE':raise invalid('必须明确PASS/REVISE或真实业务问题')
+    owned=set(data.get('units',{})) if name.startswith('adaptive/rules/') and isinstance(data.get('units'),dict) else None
+    def check_rule_units(keys,*,allow_partial=False):
+        if owned is None:return
+        if not isinstance(keys,dict):raise invalid('规则修订必须保留当前实际units对象')
+        supplied=set(keys);extra=sorted(supplied-owned);missing=[] if allow_partial else sorted(owned-supplied)
+        if extra or missing:
+            physical={e['unit']:{'table':t.get('actual_table'),'physical_row':e.get('physical_row'),'status':e.get('status')}
+                for t in data.get('program_verified_native_table_row_scope',{}).values() for e in t.get('actual_row_directory',[]) if e['unit'] in extra}
+            raise invalid(f'规则审核仅能修改当前片实际原文：多出 {extra}、缺少 {missing}；其他实际制度表行已在其独立片或待独立审核，不属于当前片。不能以当前片的部分档位判断全表缺档或比例不足100%。请核对本片owned_unit_ids，保留全局原件覆盖。',
+                {'owned_units':sorted(owned),'extra_units':extra,'missing_units':missing,'actual_separate_native_rows':physical})
+    if owned is not None and isinstance(review.get('replacement'),dict) and 'units' in review['replacement']:
+        check_rule_units(review['replacement']['units'],allow_partial=True)
     try:
         merged=reviewed_candidate(name,draft,review,data,owner=owner,adaptive=True)
     except (ProgramError,KeyError,TypeError,ValueError,IndexError) as exc:
         raise invalid(str(exc),exc.diagnostic() if isinstance(exc,ProgramError) else None) from exc
+    if owned is not None:check_rule_units(merged.get('units'))
     if not merged or fingerprint(merged)==fingerprint(draft):
         raise invalid('REVISE没有产生实际候选变更；无具体反例时请明确PASS')
 
@@ -1943,7 +1956,7 @@ def run_chain(llm,paths,out,*,scenario,period=None,answers=None,resume=True,max_
         if adaptive and name.startswith('adaptive/rules/') and isinstance(data.get('units'),dict):
             from bonus_agent.adaptive_rules import independent_source_units,validate_clause_chunk,validate_independent_obligations,reconcile_independent_source_candidate
             from bonus_agent.adaptive_compiler import preflight_rule_candidate
-            from bonus_agent.adaptive_source_semantics import source_rule_review_instructions
+            from bonus_agent.adaptive_source_semantics import source_rule_review_instructions,select_native_context_links,select_native_table_row_scope
             audit_units=independent_source_units(data['units'])
             if audit_units:
                 claimed=data.get('program_verified_source_effects',{});proved={u:e for u,e in claimed.get('units',{}).items() if u in audit_units}
@@ -1958,6 +1971,7 @@ def run_chain(llm,paths,out,*,scenario,period=None,answers=None,resume=True,max_
                 recipient_compositions={u:v for u,v in data.get('program_verified_recipient_compositions',{}).items() if u in audit_units}
                 funding_routes={u:v for u,v in data.get('program_verified_funding_conditions',{}).items() if u in audit_units}
                 funding_actions={u:v for u,v in data.get('program_verified_primary_funding_actions',{}).items() if u in audit_units}
+                native_context=data.get('program_verified_native_source_contexts',{});native_rows=data.get('program_verified_native_table_row_scope',{})
                 audit_input={'period':label,'units':audit_units}
                 if proved:audit_input['program_verified_source_effects']={'version':claimed.get('version'),'units':proved}
                 if proved_links:audit_input['program_verified_nonexecuting_source_links']={'version':claimed_links.get('version'),'units':proved_links}
@@ -1971,6 +1985,8 @@ def run_chain(llm,paths,out,*,scenario,period=None,answers=None,resume=True,max_
                 if recipient_compositions:audit_input['program_verified_recipient_compositions']=recipient_compositions
                 if funding_routes:audit_input['program_verified_funding_conditions']=funding_routes
                 if funding_actions:audit_input['program_verified_primary_funding_actions']=funding_actions
+                if nctx:=select_native_context_links(native_context,audit_units):audit_input['program_verified_native_source_contexts']=nctx
+                if nrows:=select_native_table_row_scope(native_rows,audit_units):audit_input['program_verified_native_table_row_scope']=nrows
                 source_rechecks=repairs.pending_source_rechecks(state,audit_units)
                 if source_rechecks:
                     audit_input['actual_source_rechecks']={u:r['diagnostic'] for u,r in source_rechecks.items()}
@@ -2038,6 +2054,9 @@ def run_chain(llm,paths,out,*,scenario,period=None,answers=None,resume=True,max_
                         if recipient_compositions:audit_input['program_verified_recipient_compositions']={u:v for u,v in recipient_compositions.items() if u in pending}
                         if funding_routes:audit_input['program_verified_funding_conditions']={u:v for u,v in funding_routes.items() if u in pending}
                         if funding_actions:audit_input['program_verified_primary_funding_actions']={u:v for u,v in funding_actions.items() if u in pending}
+                        audit_input.pop('program_verified_native_source_contexts',None);audit_input.pop('program_verified_native_table_row_scope',None)
+                        if nctx:=select_native_context_links(native_context,pending):audit_input['program_verified_native_source_contexts']=nctx
+                        if nrows:=select_native_table_row_scope(native_rows,pending):audit_input['program_verified_native_table_row_scope']=nrows
                     _,old_failure=prior_local_repair(audit_task,owner,audit_key)
                     audit_feedback=dump(old_failure) if old_failure else ''
                     audit_failures=set()
@@ -2133,6 +2152,8 @@ def run_chain(llm,paths,out,*,scenario,period=None,answers=None,resume=True,max_
                         if uid in recipient_compositions:packet['program_verified_recipient_compositions']={uid:recipient_compositions[uid]}
                         if uid in funding_routes:packet['program_verified_funding_conditions']={uid:funding_routes[uid]}
                         if uid in funding_actions:packet['program_verified_primary_funding_actions']={uid:funding_actions[uid]}
+                        if nctx:=select_native_context_links(native_context,{uid}):packet['program_verified_native_source_contexts']=nctx
+                        if nrows:=select_native_table_row_scope(native_rows,{uid}):packet['program_verified_native_table_row_scope']=nrows
                         audit_feedback='';audit_failures=set()
                         for attempt in range(SOURCE_REVIEW_ATTEMPTS):
                             raw=ask(checker,task,packet,source_rule_review_instructions(packet)+'\n【原文审核结论冲突，回到实际证据生产者】两份独立审核对同一实际原文是否产生核算义务意见相反。'

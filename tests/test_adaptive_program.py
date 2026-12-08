@@ -2000,6 +2000,54 @@ def test_native_context_receipt_must_match_current_source_and_real_review():
         assert link['linked_source_status']=='separate_source_requires_review' and 'linked_source_receipt' not in link
 
 
+def test_native_table_row_scope_proves_already_reviewed_and_pending_siblings_without_expanding_packet():
+    from types import SimpleNamespace
+    from bonus_agent.adaptive_source_semantics import native_table_row_scope,select_native_table_row_scope,source_rule_review_instructions
+    from bonus_agent.adaptive_rules import unit_chunks
+    from bonus_agent.adaptive_audit import VERSION
+    from bonus_agent.commission_chain import validate_review_protocol
+    from bonus_agent.recovery import fingerprint
+    def row(t,n,content):return {'file':'policy.pptx','where':f'policy.pptx/P2.{t}.R{n}.C1','table':t,'row':n,'title':'实际制度表','text':content}
+    p={'file':'policy.pptx','where':'第2页','text':'真实同页说明'}
+    units={'prose':p,'H':{**row('T',1,'类别 | 比例'),'structural_header':True},'a':row('T',2,'销售 | 30%'),
+           'b':row('T',3,'服务 | 20%'),'c':row('T',4,'研发 | 50%'),'other':row('U',2,'维护 | 10%')}
+    receipt={'status':'PASS','semantic_review':{'semantic_review_policy':VERSION,'thinking':True,'decision':'PASS','response_digest':'actual-receipt'}}
+    def selected(uid):return {'disposition':'operative','reason':'真实费率','clauses':[{'quote':units[uid]['text'],'meaning':'实际费率','kind':'table','phase':'roster','level':'person','operation':'parameter'}]}
+    proofs={'a':{'digest':fingerprint(units['a']),'task':'adaptive/rules/old','receipt':receipt,'proposal':selected('a')}}
+    tables={'T':SimpleNamespace(rows=[['类别','比例'],['销售','30%'],['服务','20%'],['研发','50%']])}
+    owned={'b':units['b']};snapshot=deepcopy(units)
+    scope=native_table_row_scope(units,owned,proofs,tables=tables);t=scope['T']
+    assert units==snapshot and t['full_physical_directory_proved'] and not t['complete_current_table_owned'] and t['owned_unit_ids']==['b']
+    status={r['unit']:r['status'] for r in t['actual_row_directory']}
+    assert status=={'H':'structural_header','a':'separate_row_already_independently_reviewed','b':'owned_current_packet','c':'separate_row_pending_independent_review'}
+    assert next(x for x in t['actual_row_directory'] if x['unit']=='a')['actual_review_receipt']['receipt_digest']==fingerprint(receipt)
+    wrong=deepcopy(proofs);wrong['a']['digest']='foreign';assert native_table_row_scope(units,owned,wrong,tables=tables)['T']['actual_row_directory'][1]['status']=='separate_row_pending_independent_review'
+    medium=native_table_row_scope(units,{'b':units['b'],'c':units['c']},proofs,tables=tables,max_preview_rows=2)
+    sub=select_native_table_row_scope(medium,{'b'});assert sub['T']['owned_unit_ids']==['b']
+    assert next(x for x in sub['T']['actual_row_directory'] if x['unit']=='c')['status']=='separate_row_current_batch_not_this_review'
+    assert 'actual_row_quote' not in sub['T']['actual_row_directory'][1] and sub['T']['full_physical_directory_proved']
+    data={'units':owned,'program_verified_native_table_row_scope':scope};assert 'program_verified_native_table_row_scope' in source_rule_review_instructions(data)
+    draft={'units':{'b':selected('b')}}
+    for foreign in ('a','c'):
+        patch={'status':'REVISE','reason':'模型误认为全表缺行','patches':[{'op':'set','path':['units',foreign],'value':selected(foreign)}]}
+        with pytest.raises(ProgramError,match='当前片实际原文') as exc:validate_review_protocol('adaptive/rules/current',draft,patch,data,owner='scope_mapping',require_reason=True)
+        assert exc.value.details['cause']['actual_separate_native_rows'][foreign]['status']==status[foreign]
+    replace={'status':'REVISE','reason':'跨片重复','replacement':{'units':{'a':selected('a')}}}
+    with pytest.raises(ProgramError,match='当前片实际原文'):validate_review_protocol('adaptive/rules/current',draft,replace,data,owner='scope_mapping')
+    valid={'status':'REVISE','reason':'真实当前行解释','patches':[{'op':'set','path':['units','b','clauses',0,'meaning'],'value':'实际服务占比20%'}]}
+    validate_review_protocol('adaptive/rules/current',draft,valid,data,owner='scope_mapping')
+    assert [list(x) for x in unit_chunks(units,max_units=8,max_chars=10000)]==[['prose'],['H','a','b','c'],['other']]
+    assert [list(x) for x in unit_chunks(units,max_units=2,max_chars=10000)]==[['prose'],['H','a'],['b','c'],['other']]
+    # A large actual table remains bounded in the prompt, while the program
+    # proves its full directory. A non-header first row is a real pending
+    # obligation, not automatically structural context.
+    many={f'R{i}':row('B',i,f'类别{i} | 1%') for i in range(1,401)}
+    large=native_table_row_scope(many,{'R200':many['R200']},tables={'B':SimpleNamespace(rows=[[f'类别{i}','1%'] for i in range(1,401)])})['B']
+    assert large['full_physical_directory_proved'] and large['physical_nonempty_row_count']==400 and not large['directory_has_all_rows_in_payload']
+    assert large['row_ownership_counts']['separate_row_pending_independent_review']==399 and len(large['actual_row_directory'])<=5
+    assert next(r for r in large['actual_row_directory'] if r['unit']=='R1')['status']=='separate_row_pending_independent_review'
+
+
 @settings(max_examples=25,deadline=None)
 @given(st.integers(2,20),st.integers(1,8))
 def test_physical_sheet_identity_normalizes_only_unique_real_source(width,extra):

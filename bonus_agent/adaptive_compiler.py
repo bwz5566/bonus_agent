@@ -5747,7 +5747,7 @@ class AdaptiveCompiler:
         self.state['adaptive_continuous_amount_policies']=deepcopy(continuous_amount_policies)
         def compile_rule_chunk(chunk):
             task='adaptive/rules/'+fingerprint(chunk)[:16]
-            from bonus_agent.adaptive_source_semantics import source_rule_review_projection,native_source_context_links
+            from bonus_agent.adaptive_source_semantics import source_rule_review_projection,native_source_context_links,native_table_row_scope
             # Only current accepted source candidates whose actual input,
             # answer scope and independent receipt survived the checks above
             # may be described as already reviewed in a linked-source proof.
@@ -5759,6 +5759,8 @@ class AdaptiveCompiler:
             table_titles={tid:t.title_sources for tid,t in cat.tables.items() if t.title_sources}
             if native_context:=native_source_context_links(units,chunk,accepted_proofs,title_sources=table_titles):
                 data['program_verified_native_source_contexts']=native_context
+            if native_rows:=native_table_row_scope(units,chunk,accepted_proofs,tables=cat.tables):
+                data['program_verified_native_table_row_scope']=native_rows
             from bonus_agent.adaptive_recovery import source_semantic_context
             from bonus_agent.commission_chain import source_binding_epoch
             if failures:=source_semantic_context(self.state,chunk,epoch=source_binding_epoch(self.state),profile=self.state.get('profile')):
