@@ -1511,6 +1511,60 @@ def verified_recipient_destination_routes(units):
     return result
 
 
+def verified_derived_classification_routes(units):
+    """Prove the canonical producer of a pure actual category transition.
+
+    The legacy operation label is part of the executable route rather than
+    a second business decision. Only an original single classification
+    span with no arithmetic, money action, exception or population filter
+    qualifies. The actual condition, threshold and category outputs remain
+    reviewable; later calculation must actually use the resulting class.
+    """
+    result={}
+    expected=('project_policy','primary','validation')
+    for uid,source in units.items():
+        if any(source.get(k) for k in ('authority','superseded_entirely','structural_header','administrative_preamble','report_declaration','table')):continue
+        raw=source.get('active_text',source['text']);spans=[]
+        if re.match(r'^(?:[-*]\s*|\d+[.、]\s*)?(?:例如|示例|举例|计算示例|旧规则|废止|作废|草案)',raw.strip()):continue
+        for line in raw.splitlines():
+            for quote in [line.strip(),*(x.strip() for x in re.split(r'(?<=[。；;])',line))]:
+                if quote and quote not in spans:spans.append(quote)
+        for quote in spans:
+            q=normalized(quote).rstrip('。.;；')
+            if re.search(r'[;；。=%％×*/<>]|奖金|獎金|提成|奖励|獎勵|金额|金額|费率|費率|比例|系数|係數|扣减|扣減|冻结|凍結|分配|封顶|封頂|例外|除外|另行|豁免|不参与|不參與|剔除|排除|示例|例如|举例|旧规则|廢止',q):continue
+            effect=explicit_rule_effect(quote,source)
+            if not effect or effect['effect']!='derived_classification' or explicit_formulas(quote):continue
+            try:
+                for operation in ('calculation','validation','adjustment'):
+                    probe={'quote':quote,'meaning':quote,'kind':'policy','level':'primary','operation':operation}
+                    if (route_clause(probe,source,None),probe['level'],probe['operation'])!=expected:break
+                else:
+                    result.setdefault(uid,[]).append({'route_kind':'derived_classification_producer','quote':quote,'file':source.get('file'),'where':source.get('where'),
+                        'phase':expected[0],'level':expected[1],'operation':expected[2],'actual_effect':effect['effect'],
+                        'value_type':'category','does_not_change_money_directly':True,
+                        'explanation':'这是真实原文前置类别计算，后续费率/公式必须消费真实分类。project_policy/primary/validation是当前程序兼容的内部责任标签，不表示只做数据质量校验或不生成分类；adjustment在通用路由指向系数阶段，不能用另一标签覆盖已证明的类别生产职责。原文期限、边界、例外和适用对象仍须独立核对，不能据此认定已计算金额。'})
+            except ProgramError:continue
+    return result
+
+
+def derived_classification_review_fields(units,candidate):
+    """Per-clause read-only routing leaves, recomputed for the actual draft."""
+    routes=verified_derived_classification_routes(units);result=[]
+    for uid,proofs in routes.items():
+        clauses=candidate.get('units',{}).get(uid,{}).get('clauses',[])
+        for i,clause in enumerate(clauses):
+            quote=clause.get('quote','')
+            if not isinstance(quote,str) or clause.get('formula') or clause.get('kind')=='output':continue
+            matches=[p for p in proofs if normalized(p['quote']).rstrip('。.;；')==normalized(quote).rstrip('。.;；')]
+            if len(matches)!=1:continue
+            proof=matches[0];fields=('phase','level','operation')
+            if any(clause.get(field)!=proof[field] for field in fields):continue
+            for field in fields:
+                result.append({'path':['units',uid,'clauses',i,field],'value':proof[field],
+                    'source':{'kind':'actual_derived_classification_route','source_unit':uid,'actual_clause_index':i,**proof}})
+    return result
+
+
 def verified_closed_debt_membership_routes(units):
     """Prove the internal predicate/funding boundary from complete raw text.
 
@@ -1611,7 +1665,9 @@ def verified_recipient_route_overwrites(units,routes,before,requested,effective)
 def verified_recipient_route_conflict_error(task,conflicts,plan):
     first=conflicts[0]
     kinds={x.get('proof',{}).get('route_kind') for x in conflicts}
-    message='独立审核仍混淆前置状态指标与实际资金动作的已证明责任路由；两者不能互相替代，不能继续重复同一内部标签修订。' if kinds.intersection({'closed_debt_membership_predicate','primary_funding_action'}) else '独立审核仍要求改变已证明的角色份额归属路由；该修改会被实际程序规则覆盖，不能继续重复修订。'
+    if 'derived_classification_producer' in kinds:message='独立审核仍要求改变实际原文纯分类生产职责的内部标签；程序已保留真实类别计算，须核实实际原文与适用范围，而非重复覆盖标签。'
+    elif kinds.intersection({'closed_debt_membership_predicate','primary_funding_action'}):message='独立审核仍混淆前置状态指标与实际资金动作的已证明责任路由；两者不能互相替代，不能继续重复同一内部标签修订。'
+    else:message='独立审核仍要求改变已证明的角色份额归属路由；该修改会被实际程序规则覆盖，不能继续重复修订。'
     return ProgramError(message,owner='scope_mapping',kind='contract',
         location=f'{first.get("file")} / {first.get("where")}',rules=list(dict.fromkeys(x['unit'] for x in conflicts)),
         details={'failure_code':'verified_rule_route_conflict','task':task,'verified_route_reconciliation':conflicts,

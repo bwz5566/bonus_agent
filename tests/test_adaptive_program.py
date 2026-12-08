@@ -1764,6 +1764,48 @@ def test_complete_debt_membership_proves_condition_route_not_a_money_coefficient
     assert not verified_closed_debt_membership_routes({'D':{**source,'text':raw+' 未到期欠款豁免冻结。'}})
 
 
+@pytest.mark.parametrize('anchor,months,entity',[('量产',18,'项目'),('首次发货',6,'客户'),('签约',30,'合同')])
+def test_proved_pure_category_route_is_readonly_but_actual_rule_content_remains_reviewable(anchor,months,entity):
+    from bonus_agent.adaptive_rules import verified_derived_classification_routes,derived_classification_review_fields,verified_recipient_route_overwrites
+    from bonus_agent.adaptive_compiler import preflight_rule_candidate
+    from bonus_agent.adaptive_source_semantics import source_rule_review_instructions
+    from bonus_agent.adaptive_review_packets import project_program_owned_review,validate_projected_review_patch
+    from bonus_agent.commission_chain import reviewed_candidate
+    from bonus_agent.adaptive_audit import review_evidence,VERSION
+    from bonus_agent.recovery import fingerprint
+    q=f'{anchor}后{months}个月的新{entity}会转为老{entity}'
+    first='保留原始业务编号。';raw=first+'\n'+q
+    source={'file':'actual_policy.pptx','where':'第2页','text':raw};units={'U':source}
+    proofs=verified_derived_classification_routes(units);assert len(proofs['U'])==1
+    proof=proofs['U'][0];assert proof['quote']==q and proof['phase']=='project_policy' and proof['operation']=='validation' and proof['value_type']=='category'
+    assert 'program_verified_classification_routes' in source_rule_review_instructions({'units':units,'program_verified_classification_routes':proofs})
+    draft={'units':{'U':{'disposition':'operative','reason':'实际原文分类和字段保留','clauses':[
+        {'quote':first,'meaning':first,'level':'source','operation':'binding','kind':'policy'},
+        {'quote':q,'meaning':q,'level':'primary','operation':'adjustment','kind':'policy'}]}}}
+    preflight_rule_candidate(units,draft);actual=draft['units']['U']['clauses'][1];assert actual['operation']=='validation' and actual['phase']=='project_policy'
+    fields=derived_classification_review_fields(units,draft);assert len(fields)==3 and fields[0]['path'][:4]==['units','U','clauses',1]
+    view,projection=project_program_owned_review(draft,fields,owner='scope_mapping');assert projection['full_candidate_digest']==fingerprint(draft)
+    assert view['units']['U']['clauses'][0]==draft['units']['U']['clauses'][0] and not {'phase','operation','level'}&view['units']['U']['clauses'][1].keys()
+    assert view['units']['U']['clauses'][1]['quote']==q
+    base=['units','U','clauses'];review=lambda p:{'status':'REVISE','reason':'actual source','patches':[p]}
+    for patch in ({'op':'set','path':base+[1,'operation'],'value':'adjustment'},
+                  {'op':'remove','path':base+[0]}, {'op':'remove','path':base+[1]},
+                  {'op':'set','path':base+[1,'quote'],'value':first}):
+        with pytest.raises(ProgramError):validate_projected_review_patch(review(patch),projection,owner='scope_mapping',task='actual',candidate=draft)
+    editable=review({'op':'set','path':base+[1,'meaning'],'value':q+'，按实际制度确定分类'})
+    validate_projected_review_patch(editable,projection,owner='scope_mapping',task='actual',candidate=draft)
+    updated=reviewed_candidate('adaptive/rules/actual',draft,editable,{'units':units},owner='scope_mapping',adaptive=True)
+    preflight_rule_candidate(units,updated);assert updated['units']['U']['clauses'][1]['operation']=='validation'
+    response={'status':'PASS','reason':'核对实际期限、类别和程序证明的路由'}
+    event={'node':'actual/独立复核','status':'PASS','result':response,'review_base':draft,'review_base_digest':fingerprint(draft),
+        'request':{'semantic_review_policy':VERSION,'thinking':True,'actual_review_projection':projection,'simulated':True}}
+    assert review_evidence([event],'actual',response,candidate=draft)['reviewed_full_candidate_digest']==fingerprint(draft)
+    for suffix in ('，扣减奖金100元','，这类合同不参与核算','，特定产品除外','，费率改为1%'):
+        bad={'U':{**source,'text':q+suffix}};assert not verified_derived_classification_routes(bad)
+    assert not verified_derived_classification_routes({'U':{**source,'text':'示例：'+q}})
+    assert not verified_derived_classification_routes({'U':{**source,'authority':{'owner':'coefficient_policy'}}})
+
+
 @pytest.mark.parametrize('action',['验收','出货','回款'])
 def test_review_projection_preserves_both_complete_literal_assignments(action):
     from bonus_agent.adaptive_source_semantics import source_effect_review_witness,complete_source_assignment_evidence,effective_source_review_semantics

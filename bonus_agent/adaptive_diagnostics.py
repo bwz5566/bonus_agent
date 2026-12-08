@@ -131,7 +131,12 @@ def describe_adaptive_failure(diagnostic):
     elif code=='verified_rule_route_conflict':
         category='program';title='审核与程序对实际原文的执行责任存在冲突。不是材料缺失，也不是金额已经计算错误。'
         kinds={item.get('proof',{}).get('route_kind') for item in d.get('verified_route_reconciliation',[])}
-        if kinds.intersection({'primary_funding_action','closed_debt_membership_predicate'}):
+        if 'derived_classification_producer' in kinds:
+            cause='原文明确了由实际日期、期限等判定项目类别，程序与审核对内部计算责任名称产生冲突；不是缺少业务数据。'
+            problem='核对真实原文的类别、期限和适用对象，以及分类结果是否进入相应费率；不能仅凭内部“校验”与“调整”的称呼要求重复修订。'
+            example='例如某项目满规定期限从新项目转老项目，程序应先生成真实类别，再用对应费率算提成。分类标签本身不是扣款或乘数。'
+            steps=['按真实原文重验分类责任与实际条件，不更改原文或人为指定费率。','对确有不同分类或费率的实际对象复算；真正有歧义时列明原文和金额影响，请财务确认。']
+        elif kinds.intersection({'primary_funding_action','closed_debt_membership_predicate'}):
             cause='程序的原文路由与独立审核建议不一致。两次核对仍互相覆盖，需重新核实程序的原文识别是否准确，不能预先认定任一方正确。'
             problem='需要区分真正改变金额的资金动作、用于判断的状态条件、以及只约束文件适用范围或解释的说明。程序未将冲突修订认作通过。'
             example='例如“本说明只补充舍入时点，其他冻结规则不变”只是口径边界；“项目未回款时冻结本期提成”才是实际资金动作。查名单得到真假也不是再次扣款。'

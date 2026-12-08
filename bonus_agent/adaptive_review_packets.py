@@ -66,7 +66,8 @@ def project_program_owned_review(candidate,fields,*,owner='project_policy'):
     """Lossless review projection: editable draft plus exact read-only evidence.
 
     Only caller-declared, already verified dictionary leaves can be
-    separated. A program-required list prefix stays visible with its actual
+    separated, including a dictionary leaf within a stable existing array
+    element. A program-required list prefix stays visible with its actual
     indices; optional suffix members remain editable. Array indexes never
     shift, the full actual contract remains the approval identity, and every
     omitted leaf is actually transmitted with its physical source proof.
@@ -78,13 +79,18 @@ def project_program_owned_review(candidate,fields,*,owner='project_policy'):
         if not isinstance(proof,dict) or set(proof) not in ({'path','value','source'},{'path','value','source','mode'}) or not isinstance(proof['source'],dict) or not proof['source'] or proof.get('mode','fixed') not in ('fixed','required_prefix'):
             fail('程序只读字段需有实际值、路径及真实来源证明')
         path=proof['path']
-        if not isinstance(path,list) or not path or any(not isinstance(k,str) or not k for k in path):
+        if not isinstance(path,list) or not path or not isinstance(path[-1],str) or any(not ((isinstance(k,str) and bool(k)) or (type(k) is int and k>=0)) for k in path):
             fail('程序只读证明只能拆分实际字典字段，不能移动数组或创建新路径',path=path)
         if any(_prefix(path,p) or _prefix(p,path) for p in paths):fail('程序只读审核字段路径重叠',path=path)
         paths.append(path);parent=view
         try:
             for k in path[:-1]:parent=parent[k]
             if not isinstance(parent,dict):fail('已校验完整合同缺少实际字典字段',path=path)
+            if proof['source'].get('kind')=='actual_derived_classification_route':
+                from bonus_agent.adaptive_rules import normalized
+                actual_quote=parent.get('quote','');witnessed=proof['source']['quote']
+                if not isinstance(actual_quote,str) or normalized(actual_quote).rstrip('。.;；')!=normalized(witnessed).rstrip('。.;；'):
+                    fail('原文分类责任所在实际条款已改变；不得移动或替换已证明原文以保持相同标签',path=path)
             if proof.get('mode')=='required_prefix':
                 required=proof['value'];actual=parent[path[-1]]
                 if not isinstance(required,list) or not required or not isinstance(actual,list) or actual[:len(required)]!=required:
@@ -117,6 +123,13 @@ def validate_projected_review_patch(review,projection,*,owner,task,candidate=Non
         path=patch.get('path') if isinstance(patch,dict) else None
         if isinstance(path,list):
             for proof in projection['fields']:
+                # Removing an earlier array element would shift a protected
+                # dictionary leaf even when its new numeric path happens to
+                # have an equal value. No array element is deleted by the
+                # view itself; unrelated later/sibling fields stay editable.
+                if patch.get('op')=='remove':
+                    for i,part in enumerate(proof['path'][:-1]):
+                        if type(part) is int and len(path)==i+1 and path[:i]==proof['path'][:i] and type(path[i]) is int and path[i]<=part:blocked(path,proof)
                 if proof.get('mode')=='required_prefix':
                     prefix=proof['path'];required=proof['value']
                     if path==prefix:

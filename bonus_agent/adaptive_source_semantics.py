@@ -586,7 +586,7 @@ def source_rule_review_instructions(packet):
     """
     base=(
         '只覆盖当前一小组实际原文，不构造金额合同或猜测节点名称。保留所有真实条件、例外、参数、范围和资金/人员义务，不能将实际义务作背景省略。引用仅能来自该unit.text或active_text内连续原文；title、table_header及明确的其他来源关联是只读上下文，不能把另一个原文ID的引文复制成本单元义务。多行可用source_line实际行号或连续行号列表。标题、纯说明context必须clauses=[]并说明理由。每个原文单元恰一项；一个条款对应一个实际义务，不能虚构公式。\n'
-        'level仅source/primary/person/report；source为物理原始表、字段关联、主集合、完整性，primary为真实主对象上的计算、比率、条件及资金处理，person为确认后的归属、身份、角色和个人汇总（实际去向也可为组织或未分配），report为结果输出。kind仅policy/formula/table/validation/output；原生数值或费率表行通常table。operation仅population主集合、binding字段关联、calculation普通指标、adjustment前置调节值或状态、funding主对象资金动作、assignment确认后归属、validation实际校验、parameter制度参数、report输出；程序据level和operation派生内部路由。勿将责任标签当作已执行金额。主对象资金动作与条件指标、确认后人员归属不同；直接核对实际原文的作用和金额范围。\n'
+        'level仅source/primary/person/report；source为物理原始表、字段关联、主集合、完整性，primary为真实主对象上的计算、比率、条件及资金处理，person为确认后的归属、身份、角色和个人汇总（实际去向也可为组织或未分配），report为结果输出。kind仅policy/formula/table/validation/output；原生数值或费率表行通常table。operation仅population主集合、binding字段关联、calculation普通指标、adjustment调节系数或相应前置条件（不是所有分类）、funding主对象资金动作、assignment确认后归属、validation实际校验或程序已证明的特定内部兼容路由、parameter制度参数、report输出；程序据level和operation派生内部路由。勿将责任标签当作已执行金额。主对象资金动作与条件指标、确认后人员归属不同；直接核对实际原文的作用和金额范围。\n'
         '原生制度表table_header/title只是实际上下文；参数进入真正消费指标，物理输入单位属source/binding。authority.owner若存在仅为实际财务指定的责任，程序派生其phase。币种、税前税后声明及已证实纯文档交叉引用为report/report，不变成额外数值参数。实际计奖期间属source/population。跨主对象与人员层的段落分别登记各自真实义务。若active_text存在仅它有效。\n'
         '逐个实际ID输出{"units":{ID:{"disposition":"operative/context/output","reason":"真实理由","clauses":[{"quote":"实际连续原文","meaning":"真实义务","level":"source/primary/person/report","operation":"population/binding/calculation/adjustment/funding/assignment/validation/parameter/report","kind":"policy/formula/table/validation/output"}]}}}。')
     guidance={
@@ -594,6 +594,7 @@ def source_rule_review_instructions(packet):
         'program_verified_nonexecuting_source_links':'真实原生表格、标题与唯一完整公式的关联，只需context且clauses=[]；同一计算在合同中执行一次。独立核对实际关系，不另造一次调整。',
         'program_verified_formula_notations':'真实参考工作簿的公式结构，kind可formula或policy；不要直接把参考底稿列地址当输入字段，保留真实条件、舍入和变量关系。',
         'program_verified_recipient_roster_collections':'真实纯人员名单收集，保持person层，population/binding/assignment均为同一roster责任；只对已证明的名单收集适用，不扩展到金额、扣减或比例规则。',
+        'program_verified_classification_routes':'仅这些实际原文纯分类义务由project_policy产生真实类别并供后续费率/公式选择。程序兼容的phase/level/operation为project_policy/primary/validation，validation在这个已证明的执行路由不是只检查质量，也不是忽略类别运算；不因为类别发生变化就将它改为系数adjustment。复核实际期限、类别、条件及原文是否完整；真实分类责任已由程序重建，其内部字段只读。不扩展到原文其他数值、金额、过滤、条件例外或其他部门。',
         'program_verified_funding_conditions':'仅该证明列出的完整清单成员原文属于前置状态计算。coefficient_policy/primary/adjustment可生成实际成员bool，不是数值系数或资金扣减；hold_policy在后续实际消费状态。不得把这些原文改为funding，也不得将此结论扩展到其他明确的资金动作；键、例外及实际金额仍须绑定复验。',
         'program_verified_primary_funding_actions':'仅该证明列出的实际原文明确要求主对象资金处理动作。条件可以由上游状态提供，funding是后续hold_policy实施资金义务的责任标签，不表示抽取节点已经计算金额。不能把实际资金动作弱化成仅生成bool；保留真实动作和金额范围，必要时纠正仅说明前置状态的候选meaning。',
         'program_verified_report_formula_contexts':'真实Excel公式列示及输出字段，保留完整公式和输出义务。按实际输出字段绑定、写入和回读；report/report或真实report/validation，kind可formula/policy/output，不另填执行formula字段。不要因输出附带算式重复计算主对象或人员金额。',
