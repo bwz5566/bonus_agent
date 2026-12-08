@@ -77,23 +77,36 @@ def _balance_signature(mid,metrics,leaves,seen=frozenset()):
     """Prove a linear balance by the expression graph, NEVER by equal totals."""
     if mid in leaves:return {mid:1}
     if mid in seen or mid not in metrics:return None
-    def walk(expr):
-        if isinstance(expr,dict):
-            if set(expr)=={'ref'}:return _balance_signature(expr['ref'],metrics,leaves,seen|{mid})
-            if set(expr)=={'num'}:
-                try:return {} if D(str(expr['num']))==0 else None
-                except ValueError:return None
-            if expr.get('op') in ('add','sub','neg'):
-                args=expr.get('args',[]);parts=[walk(x) for x in args]
-                if not parts or any(x is None for x in parts):return None
-                sums=defaultdict(int)
-                for i,part in enumerate(parts):
-                    sign=-1 if expr['op']=='neg' or expr['op']=='sub' and i else 1
-                    for k,v in part.items():sums[k]+=sign*v
-                return {k:v for k,v in sums.items() if v}
-        elif type(expr) in (int,float,D) and expr==0:return {}
-        return None
-    return walk(metrics[mid].get('expr'))
+    return _balance_expression_signature(metrics[mid].get('expr'),metrics,leaves,seen|{mid})
+
+
+def _balance_expression_signature(expr,metrics,leaves,seen=frozenset()):
+    if isinstance(expr,dict):
+        if set(expr)=={'ref'}:return _balance_signature(expr['ref'],metrics,leaves,seen)
+        if set(expr)=={'num'}:
+            try:return {} if D(str(expr['num']))==0 else None
+            except ValueError:return None
+        if expr.get('op') in ('add','sub','neg'):
+            args=expr.get('args',[]);parts=[_balance_expression_signature(x,metrics,leaves,seen) for x in args]
+            if not parts or any(x is None for x in parts):return None
+            sums=defaultdict(int)
+            for i,part in enumerate(parts):
+                sign=-1 if expr['op']=='neg' or expr['op']=='sub' and i else 1
+                for k,v in part.items():sums[k]+=sign*v
+            return {k:v for k,v in sums.items() if v}
+    elif type(expr) in (int,float,D) and expr==0:return {}
+    return None
+
+
+def _amount_expression_paths(expr,path=()):
+    """Actual amount branches, not conditions, labels, or query filters."""
+    if not isinstance(expr,dict):return
+    op=expr.get('op');args=expr.get('args',[])
+    if op in ('add','sub','neg'):yield expr,path
+    if op=='if':indices=range(1,len(args))
+    elif op in ('add','sub','neg','mul','div','min','max','round'):indices=range(len(args))
+    else:return
+    for i in indices:yield from _amount_expression_paths(args[i],(*path,'args',i))
 
 
 def _deduction_stem(s):
@@ -106,6 +119,13 @@ def _deduction_stem(s):
 
 def _gross_stem(s):
     return norm(s).replace('总金额','总额')
+
+
+def _allocation_stem(s):
+    # The authoritative funding node is already the project/object-level
+    # allocation. Compare its plain label, preserving any actual stage word
+    # such as 未舍入 or 扣前. Generic object prefixes alone are not a stage.
+    return re.sub(r'^(?:本期|本次|项目|订单|合同|核算对象)','',s)
 
 
 def _funding_bindings(fields,rules,basis,metrics,obligations):
@@ -135,6 +155,7 @@ def _funding_bindings(fields,rules,basis,metrics,obligations):
             actual_topics={x for v in dest.values() for x in re.split(r'[+、/,和与]',_deduction_stem(v)) if len(x)>=2}
             if m and re.search(r'之前|扣除前|扣减前|扣款前',m[2]) and _gross_stem(m[1])==_gross_stem(funding['labels']['total']) and any(x in norm(m[2]) for x in actual_topics):target=total
             elif _gross_stem(label)==_gross_stem(funding['labels']['total']):target=total
+            elif not exact and not re.search(r'[（(]',label) and _allocation_stem(norm(label))==_allocation_stem(_metric_subject(funding['labels']['alloc'])):target=alloc
             else:
                 stems=[k for k,v in dest.items() if _deduction_stem(v) and _deduction_stem(v)==_deduction_stem(label)
                        and re.search(r'暂扣|不发放|冻结|扣减|扣除|抵扣|扣款',label)]
@@ -172,18 +193,41 @@ def _funding_bindings(fields,rules,basis,metrics,obligations):
             signature={total:1,**{k:-1 for k in passed}}
             candidates=[k for k in _refs(metrics.get(following,{}).get('expr')) if k not in {total,alloc,funding['payable'],*dest}
                         and _balance_signature(k,metrics,leaves)==signature]
-            if len(candidates)!=1:continue
-            mid=candidates[0]
+            if len(candidates)>1:continue
+            mid=candidates[0] if candidates else None;projection=None
+            if mid is None:
+                # Some correct compiled policies inline the actual previous
+                # balance in the next hold's amount branch. Expose that
+                # exact reviewed subtree rather than asking the reviewer to
+                # choose an unrelated payable/allocated metric.
+                from bonus_agent.adaptive_report_layout import validate_display_expr
+                matches={};consumer=metrics.get(following,{}).get('expr')
+                for expr,path in _amount_expression_paths(consumer):
+                    if _balance_expression_signature(expr,metrics,leaves)!=signature:continue
+                    try:validate_display_expr(expr,basis)
+                    except ProgramError:continue
+                    sig=fingerprint(expr);matches.setdefault(sig,{'expr':expr,'paths':[]})['paths'].append(list(path))
+                if len(matches)!=1:continue
+                selected=next(iter(matches.values()));projection=deepcopy(selected['expr'])
+                witness={'label':label,'rules':[field['rule']],'kind':'verified_inline_funding_balance','total':total,'prior_deductions':list(passed),
+                         'next_deduction':following,'consumer':following,'consumer_digest':fingerprint(consumer),'expression_paths':selected['paths'],
+                         'actual_output_quote':rules[field['rule']]['quote'],'expression_digest':fingerprint(projection)}
+                metric_id='report:'+fingerprint(witness)[:16]
+                display={'label':label,'expr':projection,'formula':funding['labels']['total']+'−'+'−'.join('('+dest[k]+')' for k in passed),'rules':[field['rule']],
+                         'definition':'展示下一实际扣减公式已使用的前一资金阶段；保留项目原值，未新增扣减或分配。'}
             for key,p in basis['projects'].items():
                 vals=p['metrics'];expected=F(str(vals[total]))-sum((F(str(vals[k])) for k in passed),F(0))
-                actual_value=F(str(vals[mid]))
+                from bonus_agent.adaptive_report_layout import display_value
+                actual_value=F(str(vals[mid] if mid is not None else display_value(projection,p)))
                 if abs(actual_value-expected)>F(1,10**24)*max(1,abs(expected)):
                     raise ProgramError('报表中间资金阶段与实际核算表达式不一致',owner='export',kind='check',key=key,
                         rules=[field['rule']],details={'failure_code':'report_semantic_binding','column':label,'expected':str(expected),
                         'actual':str(actual_value),'metric':mid,'actual_source_quote':rules[field['rule']]['quote']})
-            bindings[label]={'label':label,'source':{'ref':mid},'rules':[field['rule']],'kind':'verified_intermediate_balance',
-                             'total':total,'prior_deductions':list(passed),'next_deduction':following,
-                             'expression_digest':fingerprint(metrics[mid]['expr'])}
+            if mid is not None:
+                bindings[label]={'label':label,'source':{'ref':mid},'rules':[field['rule']],'kind':'verified_intermediate_balance',
+                                 'total':total,'prior_deductions':list(passed),'next_deduction':following,
+                                 'expression_digest':fingerprint(metrics[mid]['expr'])}
+            else:bindings[label]={**witness,'source':{'display':metric_id},'metric':display}
     return bindings
 
 
@@ -351,7 +395,8 @@ def derive_report_requirements(obligations,basis,settlement,metrics,scope,period
         label=field['display_label']
         if label==field['label'] and label not in bindings and label in basis['key_fields']:
             bindings[label]={'label':label,'source':{'key':label},'rules':[field['rule']],'kind':'actual_key_label'}
-    displays=_reviewed_division_display(fields,bindings,basis,metrics,obligations)
+    displays=[v for v in bindings.values() if 'display' in v['source']]+_reviewed_division_display(fields,bindings,basis,metrics,obligations)
+    bindings={k:v for k,v in bindings.items() if 'display' not in v['source']}
     # Bind the physical quote and position. Canonical clause annotations can
     # be richer in a live compiler than in a frozen historical index.
     return {'version':VERSION,'source_digest':fingerprint({rid:{'quote':r['quote'],'source':{k:(r.get('source') or {})[k] for k in ('file','where') if k in (r.get('source') or {})}} for rid,r in rules.items()}),

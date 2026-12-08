@@ -66,6 +66,48 @@ def test_named_ratio_inside_reviewed_tier_is_a_read_only_report_column():
     other['factor2']={**metric('另一系数',op('if',op('is_missing',ref('returns')),1,{'tier':{'value':op('div',ref('returns'),ref('monthly2')),'schedule':'other','output':'rate'}})),'rules':[rid]}
     other_b={**basis,'metric_fields':{k:v['label'] for k,v in other.items()}}
     assert 'display_subexpressions' not in derive_report_requirements(rules,other_b,None,other,{},'2027-01')
+    # A later display-only formula may use the intermediate without
+    # declaring a duplicate project ref or changing its missing-value rule.
+    later={**rules,out:{'quote':'计算列：退货比例、退货系数、显示校验（退货比例×退货系数）','phase':'export'}}
+    req=derive_report_requirements(later,basis,None,ms,{},'2027-01')
+    plan=report_plan({out:later[out]},verified_displays=req['display_subexpressions'])
+    layout=build_report_layout(plan,{out:later[out]},{'退货系数':ref('factor')},basis,None)
+    validate_layout(layout,basis)
+    derived=next(x['expr'] for x in layout['display_metrics'].values() if x['label']=='显示校验')
+    assert display_value(derived,{'metrics':{'returns':D(25),'monthly':D(200),'factor':D('.8')}})==D('.1')
+
+
+def test_inline_funding_stage_cannot_be_confused_with_post_hold_payable():
+    from bonus_agent.adaptive_report_contract import derive_report_requirements,enforce_report_requirements
+    from bonus_agent.adaptive_report_layout import report_plan,normalize_aliases,build_report_layout,display_value
+    from bonus_agent.adaptive_export import validate_layout
+    gross='g';first='quality';second='debt';payable='payable';alloc='alloc'
+    balance=op('sub',ref(gross),ref(first));flag=ref('blocked')
+    # The intermediate is physically executed in two alternative branches,
+    # not stored as its own metric. The funding label has a generic object
+    # prefix and a genuine rounding annotation.
+    ms={'g':metric('奖励总金额',120),'quality':metric('质量暂扣',20),'blocked':metric('欠款标记',True,'bool'),
+        'debt':metric('客户欠款暂扣',op('if',flag,balance,0)),
+        'payable':metric('正常分配',op('if',flag,0,balance)),
+        'alloc':metric('订单分配金额（正常分配保留到分）',op('round',ref(payable),2))}
+    basis={'key_fields':['order'],'metric_fields':{k:v['label'] for k,v in ms.items()},
+        'funding':{'total':gross,'payable':payable,'alloc':alloc,'destinations':{first:'质量暂扣',second:'客户欠款暂扣'},
+                   'labels':{'total':'奖励总金额','alloc':ms[alloc]['label']}},
+        'projects':{'A':{'key_values':{'order':'A'},'metrics':{'g':D(120),'quality':D(20),'blocked':True,'debt':D(100),'payable':D(0),'alloc':D(0)}},
+                    'B':{'key_values':{'order':'B'},'metrics':{'g':D(-80),'quality':D(-5),'blocked':False,'debt':D(0),'payable':D(-75),'alloc':D(-75)}}}}
+    rules={'report':{'quote':'奖励总额、质量暂扣、应发奖励总额、欠款不发放、分配金额。','phase':'export','source':{'file':'report.md','where':'第3行'}}}
+    original=deepcopy(ms);req=derive_report_requirements(rules,basis,None,ms,{},'2027-01')
+    proof,=req['display_subexpressions'];assert proof['kind']=='verified_inline_funding_balance' and proof['consumer']==second
+    assert proof['metric']['expr']==balance and proof['label']=='应发奖励总额'
+    assert next(b for b in req['bindings'] if b['label']=='分配金额')['source']==ref(alloc)
+    plan=report_plan(rules,verified_displays=req['display_subexpressions'])
+    aliases=normalize_aliases({'aliases':{'应发奖励总额':ref(payable)}},plan,basis,requirements=req)
+    layout=build_report_layout(plan,rules,aliases,basis,None)
+    enforce_report_requirements(layout,basis,None,req,ms,repair=True);validate_layout(layout,basis)
+    assert [display_value(proof['metric']['expr'],p) for p in basis['projects'].values()]==[D(100),D(-75)]
+    assert original==ms
+    conflict={**rules,'other':{'quote':'应发奖励总额=正常分配','phase':'hold_policy'}}
+    assert 'display_subexpressions' not in derive_report_requirements(conflict,basis,None,ms,{},'2027-01')
 
 
 def example_report(*,frozen=True,casefold=False,period='2027-11~2027-12'):

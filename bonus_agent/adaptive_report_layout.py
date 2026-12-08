@@ -236,8 +236,25 @@ def build_report_layout(plan,rules,aliases,basis,settlement):
             result["columns"].append({"label":label,"source":{"identity":"project"},"rules":[rid]});continue
         match=re.fullmatch(r"(.+?)[（(](.+)[）)]",label);derived=derived_by_origin.get(norm(match[2])) if match else None
         if derived is None:raise ProgramError("展示公式原文识别不完整",owner="export")
-        symbols={operand:aliases[source_label] for operand,source_label in derived["operands"].items()}
-        expr=_guard_division(parse_literal_formula(derived["formula"],symbols))
+        # An explicitly requested display formula may consume another
+        # program-proven read-only intermediate. Inline its exact scalar
+        # expression; never require a nonexistent approved funding ref.
+        symbols={};subexpressions={}
+        for operand,source_label in derived['operands'].items():
+            if source_label not in projections:symbols[operand]=aliases[source_label];continue
+            proof=projections[source_label];temporary='display_projection:'+proof['source']['display']
+            while temporary in basis['metric_fields']:temporary+=':'
+            symbols[operand]={'ref':temporary};subexpressions[temporary]=proof['metric']['expr']
+        def substitute(expr):
+            if isinstance(expr,dict):
+                if set(expr)=={'ref'} and expr['ref'] in subexpressions:return deepcopy(subexpressions[expr['ref']])
+                return {k:substitute(v) for k,v in expr.items()}
+            if isinstance(expr,list):return [substitute(v) for v in expr]
+            return expr
+        # Keep the ordinary source formula lexer strict: program-owned
+        # placeholders are substituted only after literal parsing, before
+        # the final display expression's actual-ref validation.
+        expr=_guard_division(substitute(parse_literal_formula(derived['formula'],symbols)))
         mid="report:"+fingerprint([rid,derived["label"],derived["formula"]])[:16]
         result["display_metrics"][mid]={"label":derived["label"],"expr":expr,"formula":derived["formula"],"rules":[rid],
                                         "definition":"仅展示；分母为0时留空，不改变任何核算金额"}

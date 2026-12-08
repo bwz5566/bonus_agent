@@ -7236,7 +7236,7 @@ class AdaptiveCompiler:
                     'automatic_sections':{'roles':list(self.state['adaptive_roster_contract']['roles']),'real_role_rows':len(settlement['rows']),
                         'named_and_pending_recipients':len(settlement['people']),'per_project_role_total_check':True}},
                 '只把requested_columns中的真实基础展示名称逐项绑定到已计算的项目key或ref；只输出{"aliases":{"真实要求列名":{"key":"实际项目键"}或{"ref":"实际指标ID"}}}。project_keys为实际key值清单；available_metrics是实际ref ID到描述的字典，即使指标是文本、日期或布尔值也仍使用ref及完整字典键，不能将描述或简称当作新项目键。'
-                'display_only_formulas由程序从原文及已核验数据生成，不要求模型创建指标；verified_calculation_displays是从原文、已核验计算表达式路径证明并由程序生成的只读中间值，已经解决这些列的来源、缺值和公式，不是缺指标，不加入aliases；project_identity_columns直接引用实际项目编号。actual_outcome_columns的原因来自实际已执行的资金公式分支、约束和舍入，由程序生成，不编造解释或别名。角色人名、角色金额及实名/待分配汇总、末列资金核对已由实际结算和导出器自动生成，不是缺字段，不要返回它们或虚构人员指标。'
+                'display_only_formulas由程序从原文及已核验数据生成，不要求模型创建指标；verified_calculation_displays是从原文、已核验计算表达式路径证明并由程序生成的只读中间值（含实际比例、扣减前后不同资金阶段），已经解决这些列的来源、缺值和公式，不是缺指标，不加入aliases，不需要询问其缺失ref；project_identity_columns直接引用实际项目编号。actual_outcome_columns的原因来自实际已执行的资金公式分支、约束和舍入，由程序生成，不编造解释或别名。角色人名、角色金额及实名/待分配汇总、末列资金核对已由实际结算和导出器自动生成，不是缺字段，不要返回它们或虚构人员指标。'
                 'actual_non_column_report_rules是原文的汇总、审计或章节要求，校验程序自动生成的实际汇总与追溯是否覆盖它们，不把这些句子拆成列。核对实际资金去向与原文语义，区别项目毛额、暂扣后余额、实际可分配和真实冻结/欠款金额。不要变更计算或重复输出规则ID、公式、章节、missing_fields。',valid_aliases,
                 archive_epoch='report-aliases-v2:'+fingerprint({'plan':plan,'keys':basis['key_fields'],'metrics':basis['metric_fields'],'requirements':requirements}),
                 **({'case_archive_draft':archived_aliases} if archived_aliases else {}))
