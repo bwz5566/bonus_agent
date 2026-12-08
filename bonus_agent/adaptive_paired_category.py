@@ -97,7 +97,7 @@ def category_pair_branches(definition,actual,metrics,proof):
     return i,yes,no,condition
 
 
-def actual_paired_membership_contracts(catalog,scope,datasets,metrics,pairs,obligations,program,categories,*,include_linked_metric_authority=False):
+def actual_paired_membership_contracts(catalog,scope,datasets,metrics,pairs,obligations,program,categories,*,include_linked_metric_authority=False,registered_list_membership=False):
     """Prove a current, explicitly authorized status-list membership source.
 
     The rule must name list-based withholding, the actual reference worksheet
@@ -110,6 +110,7 @@ def actual_paired_membership_contracts(catalog,scope,datasets,metrics,pairs,obli
     from bonus_agent.adaptive_compiler import _complete_object_match
     if not pairs:return {}
     groups=program.prepare_population()[0];pop=scope['population'];keys=pop['keys'];result={}
+    registered_checked=False;registered_proof=None
     def member_query(expr,name,match):
         if not isinstance(expr,dict):return False
         q=expr.get('query') if set(expr)=={'query'} else None
@@ -155,6 +156,21 @@ def actual_paired_membership_contracts(catalog,scope,datasets,metrics,pairs,obli
                         if not siblings or not is_authority(authority_id,'；'.join(obligations[k]['quote'] for k in siblings)):continue
                         authority[authority_id]=rule['quote'];metric_links[authority_id]={'actual_metric':mid,'matching_physical_binding_rule_ids':siblings,
                             'actual_source_unit':unit,'actual_source_location':deepcopy(location)}
+            # Explicit, original batch-specific list authority can also
+            # establish the closed set when no independent status column
+            # exists. It must be admitted via the registered source, and
+            # the exact witnessed Boolean must cite that authority.
+            actual_registered=None
+            if registered_list_membership and not any(explicit_closed_debt_membership(q) for q in authority.values()):
+                if not registered_checked:
+                    from bonus_agent.adaptive_debt_list import registered_list_membership_contract
+                    registered_proof=registered_list_membership_contract(catalog,scope,datasets,obligations,program)
+                    registered_checked=True
+                if (registered_proof and registered_proof['dataset']==name and registered_proof['complete_physical_match']==match
+                        and set(printed)&set(registered_proof['worksheet_rules'])
+                        and any(set(m['rules'])&set(registered_proof['authority_rules']) for m in candidates.values())):
+                    actual_registered=registered_proof
+                    authority.update(actual_registered['authority_rules'])
             if not authority:continue
             ds=program.inputs.datasets.get(name)
             if ds is None:continue
@@ -169,9 +185,10 @@ def actual_paired_membership_contracts(catalog,scope,datasets,metrics,pairs,obli
                 'worksheet_rules':printed,'physical_sources':[{'file':s.file,'sheet':s.name} for s in physical],
                 'incomplete_condition_index':incomplete,'closed_list_explicit':closed,'source_status_objectwise_agrees':same,
                 'actual_objects':len(groups),'matched_objects':len(selected),'unmatched_list_objects':len(members-set(groups)),
-                'different_examples':different,'authority_proved':bool(groups) and (closed or same is True),
+                'different_examples':different,'authority_proved':bool(groups) and (closed or same is True or actual_registered is not None),
                 'rule_id':rid,'source_conditions':pair['conditions'],'meaning':'原件明确由清单冻结，完整主键成员查询才是金额条件；销售明细状态如存在仅作为逐对象交叉核对。清单外本期项目不因参考表额外行被加入。',
-                **({'linked_metric_authority_proofs':metric_links} if metric_links else {})})
+                **({'linked_metric_authority_proofs':metric_links} if metric_links else {}),
+                **({'registered_list_membership':actual_registered} if actual_registered else {})})
         if len(choices)==1:result[rid]=choices[0]
     return result
 
@@ -210,14 +227,14 @@ def membership_pair_branches(definition,actual,metrics,proof):
     return i,yes,no,condition
 
 
-def actual_paired_source_contracts(catalog,scope,datasets,metrics,pairs,obligations,program,*,include_linked_metric_authority=False):
+def actual_paired_source_contracts(catalog,scope,datasets,metrics,pairs,obligations,program,*,include_linked_metric_authority=False,registered_list_membership=False):
     categories=actual_paired_category_contracts(catalog,scope,metrics,pairs,program)
-    memberships=actual_paired_membership_contracts(catalog,scope,datasets,metrics,pairs,obligations,program,categories,include_linked_metric_authority=include_linked_metric_authority)
+    memberships=actual_paired_membership_contracts(catalog,scope,datasets,metrics,pairs,obligations,program,categories,include_linked_metric_authority=include_linked_metric_authority,registered_list_membership=registered_list_membership)
     return {rid:{**({'category':categories[rid]} if rid in categories else {}),**({'membership':memberships[rid]} if rid in memberships else {})}
             for rid in sorted(set(categories)|set(memberships))}
 
 
-def reviewed_membership_projections(catalog,scope,datasets,metrics,pairs,obligations,program,*,include_linked_metric_authority=False):
+def reviewed_membership_projections(catalog,scope,datasets,metrics,pairs,obligations,program,*,include_linked_metric_authority=False,registered_list_membership=False):
     """Expose a proved upstream categorical membership predicate as Boolean.
 
     The reviewed text metric stays unchanged for reporting. Its exact IF
@@ -231,7 +248,7 @@ def reviewed_membership_projections(catalog,scope,datasets,metrics,pairs,obligat
     from bonus_agent.recovery import fingerprint
     if not pairs:return None
     original=actual_paired_source_contracts(catalog,scope,datasets,metrics,pairs,obligations,program,
-        include_linked_metric_authority=include_linked_metric_authority)
+        include_linked_metric_authority=include_linked_metric_authority,registered_list_membership=registered_list_membership)
     proposed={};origins={}
     for mid,m in metrics.items():
         expr=m.get('expr');rids=m.get('rules',[])
@@ -246,7 +263,7 @@ def reviewed_membership_projections(catalog,scope,datasets,metrics,pairs,obligat
         origins[ident]={'origin_metric':mid,'actual_if':deepcopy(expr),'actual_labels':[yes,no]}
     if not proposed:return None
     all_proofs=actual_paired_source_contracts(catalog,scope,datasets,{**metrics,**proposed},pairs,obligations,program,
-        include_linked_metric_authority=include_linked_metric_authority)
+        include_linked_metric_authority=include_linked_metric_authority,registered_list_membership=registered_list_membership)
     accepted={};proofs={}
     for rid,pair in pairs.items():
         if original.get(rid,{}).get('membership',{}).get('authority_proved'):continue

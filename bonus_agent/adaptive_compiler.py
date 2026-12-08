@@ -2736,7 +2736,7 @@ def bind_actual_parameter_provenance(catalog,fragment,requirements):
     return proof
 
 
-def source_reference_adjustments(catalog,scope,datasets,units,obligations,history,schedules,*,period=None):
+def source_reference_adjustments(catalog,scope,datasets,units,obligations,history,schedules,*,period=None,registered_list_membership=False):
     """Compile only complete literal source-ratio and list-membership rules.
 
     The current snapshot's additive monetary rows, original group column,
@@ -2828,6 +2828,20 @@ def source_reference_adjustments(catalog,scope,datasets,units,obligations,histor
                 op('gt',{'query':{'dataset':name,'aggregate':'count','match':match,'empty':'zero','nulls':'ignore'}},0),'bool',[*flags,*membership])
             covered.update(rid for rid in [*flags,*membership] if obligations[rid]['phase']=='coefficient_policy')
             proof['membership']={'metric':mid,'dataset':name,'match':match,'rules':[*flags,*membership]}
+    # Some current, verified batch decisions expressly say to freeze the
+    # debt list and include its actual status labels without separately
+    # spelling out "未列不冻结". Recheck the registered original, complete
+    # key and all present rows. An absent row is not an unknown status.
+    if registered_list_membership and period and not possible_exception and 'membership' not in proof and getattr(catalog,'registered_confirmation_proofs',None):
+        from bonus_agent.adaptive_debt_list import registered_list_membership_contract
+        probe=_compile_prefix(catalog,datasets,pop,_empty_fragment(),period,calculate=False,allow_unbound=True)
+        if actual:=registered_list_membership_contract(catalog,scope,datasets,obligations,probe):
+            name=actual['dataset'];match=actual['complete_physical_match'];rs=[*flags,*actual['authority_rules']]
+            mid=f'source_freeze_list:{pop["dataset"]}:{name}'
+            result[mid]=metric('欠款清单实际完整项目键冻结标记',
+                op('gt',{'query':{'dataset':name,'aggregate':'count','match':match,'empty':'zero','nulls':'ignore'}},0),'bool',rs)
+            covered.update(rid for rid in rs if obligations[rid]['phase']=='coefficient_policy')
+            proof['membership']={'metric':mid,'dataset':name,'match':match,'rules':rs,'registered_list_membership':actual}
     # Exact unique project ratio lookup is an upstream value, not yet the
     # complete categorized coefficient. Leave its rule live for factor selection.
     for rid,r in obligations.items():
@@ -4606,6 +4620,7 @@ def _restore_obligations(catalog,saved,period=None):
         restore_catalog(catalog)
         from bonus_agent.registered_confirmations import restore_registrations
         registration=restore_registrations(catalog,saved,period)
+        if registration:catalog.registered_confirmation_proofs=registration
         units,_=prepared_rule_units(catalog,saved['inventory'],period,registration_proofs=registration)
         if scope:=saved.get('award_scope_contract'):
             units=apply_scope(catalog,units,scope)
@@ -4734,6 +4749,11 @@ def replay_basis(catalog,saved,period):
     if paired_authority_version not in (None,'physical_member_metric_link_v1'):
         raise ProgramError('已保存的完整键成员条件证据版本不可识别',owner='hold_policy',kind='coverage')
     linked_metric_authority=paired_authority_version=='physical_member_metric_link_v1'
+    from bonus_agent.adaptive_debt_list import VERSION as debt_list_version
+    registered_list_version=saved.get('registered_list_membership_version')
+    if registered_list_version not in (None,debt_list_version):
+        raise ProgramError('已保存的登记名单成员证据版本不可识别',owner='coefficient_policy',kind='coverage')
+    registered_list_enabled=registered_list_version==debt_list_version
     units,obligations,decisions=_restore_obligations(catalog,saved,period)
     parts=saved['parts'];scope=parts['scope_mapping'];reference=parts['reference_mapping']
     for phase in ('project_policy','coefficient_policy','hold_policy'):
@@ -4820,7 +4840,7 @@ def replay_basis(catalog,saved,period):
     grouped,_,grouped_proof=source_group_budget_coefficients(catalog,scope,datasets,units,obligations,attrs,parts['coefficient_policy']['schedules'],period,scope_probe,wide=saved.get('source_semantic_version') in ('actual_source_effects_v10','actual_source_effects_v11','actual_source_effects_v12','actual_source_effects_v13','actual_source_effects_v14'),normalized_month_axis=budget_source_version=='actual_normalized_month_budget_v1')
     if any(parts['coefficient_policy']['metrics'].get(k)!=v for k,v in grouped.items()):
         raise ProgramError('已保存分组销售及预算系数未使用实际原文分组和唯一参考关系',owner='coefficient_policy',kind='coverage')
-    adjustments,_,_=source_reference_adjustments(catalog,scope,datasets,units,obligations,expected_history,parts['coefficient_policy']['schedules'],period=period)
+    adjustments,_,_=source_reference_adjustments(catalog,scope,datasets,units,obligations,expected_history,parts['coefficient_policy']['schedules'],period=period,registered_list_membership=registered_list_enabled)
     if any(parts['coefficient_policy']['metrics'].get(k)!=v for k,v in adjustments.items()):
         raise ProgramError('已保存参考系数或冻结标记未执行真实原文匹配、当前快照金额及明确缺值口径，需要重新编译',owner='coefficient_policy',kind='coverage')
     if 'source_attributes' in parts and parts['source_attributes'].get('metrics')!=attrs:
@@ -4844,11 +4864,11 @@ def replay_basis(catalog,saved,period):
                 legacy=source_plan['legacy'];pair=obligations[legacy].get('paired_formula')
                 condition_probe=_compile_prefix(catalog,datasets,scope['population'],_empty_fragment(),period,calculate=False,allow_unbound=True)
                 if 'source_condition_projections' in parts:
-                    actual=reviewed_membership_projections(catalog,scope,datasets,fragment['metrics'],{legacy:pair} if pair else {},obligations,condition_probe,include_linked_metric_authority=linked_metric_authority)
+                    actual=reviewed_membership_projections(catalog,scope,datasets,fragment['metrics'],{legacy:pair} if pair else {},obligations,condition_probe,include_linked_metric_authority=linked_metric_authority,registered_list_membership=registered_list_enabled)
                     if actual is None or actual!=parts['source_condition_projections']:
                         raise ProgramError('已保存分类条件无法从本批原文、实际完整键名单及上游已审核指标重现，必须返回真实条件绑定',owner=phase,kind='coverage',rules=[legacy])
                     _merge_map(fragment['metrics'],actual['metrics'],'原件名单分类布尔条件',phase)
-                physical_condition=actual_paired_source_contracts(catalog,scope,datasets,fragment['metrics'],{legacy:pair} if pair else {},obligations,condition_probe,include_linked_metric_authority=linked_metric_authority).get(legacy)
+                physical_condition=actual_paired_source_contracts(catalog,scope,datasets,fragment['metrics'],{legacy:pair} if pair else {},obligations,condition_probe,include_linked_metric_authority=linked_metric_authority,registered_list_membership=registered_list_enabled).get(legacy)
                 if not physical_condition:raise ProgramError('已保存资金条件的当前实际物理来源证明不能重现，需要返回实际条件绑定节点',owner=phase,kind='coverage',rules=[legacy])
             replay_residual_funding(source_plan,obligations,fragment,parts[phase],physical_condition=physical_condition)
         candidate=_validate_fragment(deepcopy(parts[phase]),phase,funding=phase=='hold_policy',period=period)
@@ -4917,7 +4937,7 @@ def replay_basis(catalog,saved,period):
     verify_policy_index_usage(assertion_receipts,p.metrics,fragment['schedules'],financial_ids,fragment['parameters'])
     from bonus_agent.adaptive_paired_category import actual_paired_source_contracts
     paired_sources=actual_paired_source_contracts(catalog,scope,datasets,fragment['metrics'],
-        {rid:r['paired_formula'] for rid,r in obligations.items() if r.get('paired_formula')},obligations,p,include_linked_metric_authority=linked_metric_authority)
+        {rid:r['paired_formula'] for rid,r in obligations.items() if r.get('paired_formula')},obligations,p,include_linked_metric_authority=linked_metric_authority,registered_list_membership=registered_list_enabled)
     funding_coverage={rid:{'components':[{'phase':'hold_policy','path':['program_funding_reconciliation',rid]}],'execution_evidence':w}
                       for rid,w in funding_witnesses.items()}
     proof=coverage(obligations,{ph:parts[ph] for ph in BASIS_PHASES},phases=BASIS_PHASES,
@@ -5915,9 +5935,11 @@ class AdaptiveCompiler:
         adjusted=self._apply_rule_ownership_overrides(units,proposals,answer_key)
         if adjusted!=proposals:proposals,rules,decisions=canonicalize_reviewed_rule_proposals(cat,units,adjusted,semantic_witness=semantic_witness)
         finalize_scope(cat,rules)
+        from bonus_agent.adaptive_debt_list import VERSION as debt_list_version
         semantic_meta={'source_semantic_version':semantic_witness['version'],'source_semantic_digest':semantic_witness['digest'],
                        'paired_source_authority_version':'physical_member_metric_link_v1',
                        'group_budget_source_version':'actual_normalized_month_budget_v1',
+                       'registered_list_membership_version':debt_list_version,
                        'source_reader_version':cat.reader_version,'material_source_proof':material_proof,
                        **({'primary_grain_contract':primary_decision} if primary_decision is not None else {}),**({'award_scope_contract':award_scope} if award_scope else {})}
         if self.state.get('partition_parent_period'):semantic_meta['partition_parent_period']=self.state['partition_parent_period']
@@ -6049,12 +6071,12 @@ class AdaptiveCompiler:
                 if pair:=rules[legacy].get('paired_formula'):
                     from bonus_agent.adaptive_paired_category import actual_paired_source_contracts,reviewed_membership_projections
                     condition_probe=_compile_prefix(cat,datasets,scope['population'],_empty_fragment(),period,calculate=False,allow_unbound=True)
-                    projection=reviewed_membership_projections(cat,scope,datasets,aggregate['metrics'],{legacy:pair},rules,condition_probe,include_linked_metric_authority=True)
+                    projection=reviewed_membership_projections(cat,scope,datasets,aggregate['metrics'],{legacy:pair},rules,condition_probe,include_linked_metric_authority=True,registered_list_membership=True)
                     if projection:
                         parts['source_condition_projections']=deepcopy(projection)
                         _merge_map(aggregate['metrics'],projection['metrics'],'原件名单分类布尔条件',phase)
                         self.event('adaptive/hold_policy/actual_membership_condition',True,{'actual_proof':projection,'action':'保留原文字标记；复用当前原件完整项目键匹配的真实IF判断，不以文字、金额或默认值猜测资金条件。'})
-                    physical_condition=actual_paired_source_contracts(cat,scope,datasets,aggregate['metrics'],{legacy:pair},rules,condition_probe,include_linked_metric_authority=True).get(legacy)
+                    physical_condition=actual_paired_source_contracts(cat,scope,datasets,aggregate['metrics'],{legacy:pair},rules,condition_probe,include_linked_metric_authority=True,registered_list_membership=True).get(legacy)
                     if physical_condition:semantic_meta['residual_condition_evidence_version']='actual_paired_source_v1'
                 from bonus_agent.adaptive_funding import (required_membership_binding,normalize_required_membership_binding,
                     residual_operand_contract,normalize_residual_operand_binding,residual_operand_review_fields)
@@ -6201,7 +6223,7 @@ class AdaptiveCompiler:
         paired_sources={}
         if phase_pairs:
             pair_probe=_compile_prefix(self.catalog,datasets,scope['population'],_empty_fragment(),self.period,calculate=False,allow_unbound=True)
-            paired_sources=actual_paired_source_contracts(self.catalog,scope,datasets,previous['metrics'],phase_pairs,all_rules,pair_probe,include_linked_metric_authority=True)
+            paired_sources=actual_paired_source_contracts(self.catalog,scope,datasets,previous['metrics'],phase_pairs,all_rules,pair_probe,include_linked_metric_authority=True,registered_list_membership=True)
         def enrich_paired_context(data,group,available):
             paired={rid:phase_pairs[rid] for rid in group['rules'] if rid in phase_pairs}
             if not paired:return False
@@ -6312,7 +6334,7 @@ class AdaptiveCompiler:
                 receipt={'status':'PASS','inputs':fingerprint({'scope':scope,'datasets':datasets,'rules':{r:all_rules[r] for r in grouped_covered},'schedules':prepared['schedules']}),'output':fingerprint(proof),'reviewer':'程序','review':'按实际物理字段、已审核唯一预算关联、原文分组/缺值口径和真实系数轴编译','confidence':'deterministic_group_budget'}
                 self.state.setdefault('specs',{})[task]=deepcopy(proof);self.state.setdefault('receipts',{})[task]=receipt;self.state.setdefault('task_owners',{})[task]=phase
                 self.event(task,True,{'receipt':receipt,'proof':proof})
-            adjustments,adjusted_covered,adjustment_proof=source_reference_adjustments(self.catalog,scope,datasets,units,all_rules,history,prepared['schedules'],period=self.period)
+            adjustments,adjusted_covered,adjustment_proof=source_reference_adjustments(self.catalog,scope,datasets,units,all_rules,history,prepared['schedules'],period=self.period,registered_list_membership=True)
             if adjustments:
                 _merge_map(prepared['metrics'],adjustments,'真实参考金额及冻结标记',phase);table_covered.update(adjusted_covered)
                 task='adaptive/coefficient_policy/source_reference_adjustments'

@@ -3572,6 +3572,13 @@ def run_chain(llm,paths,out,*,scenario,period=None,answers=None,resume=True,max_
                     event('adaptive/questions/internal_review_packet_withdrawn',True,{'question_id':q.id,'actual_protocol_issue':packet_issue,'action':q.withdrawn})
                     continue
                 if q.scope_fingerprint==state.get('question_scope'):
+                    from bonus_agent.adaptive_debt_list import verified_registered_debt_question
+                    if source_binding_epoch(previous)==source_binding_epoch(state) and (debt:=verified_registered_debt_question(catalog,previous,q.model_dump())):
+                        count=debt['actual_list_rows'];target=debt['actual_target'];matched=target['matching_list_rows']
+                        actual_status=f'原表实际状态为「{target["matched_list_status"]}」，属于已登记冻结口径' if matched else '原表无匹配行，并不是状态未知'
+                        q.withdrawn=f'程序核对：本期欠款清单有{count}条记录，实际状态均有本批已登记财务依据。原问题举例项目在完整主键下匹配{matched}条，{actual_status}。已撤回错误提问；未填写或推定新的财务答复。'
+                        event('adaptive/questions/registered_debt_membership_withdrawn',True,{'question_id':q.id,'actual_source_proof':debt,'action':q.withdrawn})
+                        continue
                     from bonus_agent.adaptive_review_packets import verified_wide_view_question
                     if source_binding_epoch(previous)==source_binding_epoch(state) and (view:=verified_wide_view_question(catalog,previous,q.related,q.model_dump(),q.evidence,label)):
                         q.withdrawn='程序核对：实际宽表已按原件各物理表头形成对应月份及金额字段；选择数据库内部宽表/长表形式不需要财务决定。原合同仍需独立审核，未填写或推定用户答复。'
