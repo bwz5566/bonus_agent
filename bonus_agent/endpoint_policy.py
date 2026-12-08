@@ -39,21 +39,8 @@ def possible_endpoint_obligation(quote):
     return bool(re.search(r'档|檔|阶梯|階梯|区间|區間',q) and re.search(r'端点|端點|边界|邊界|上下界|上界|下界|比较符号|比較符號|左开|左開|左闭|左閉|等于|等於|刚好|剛好|恰好',q))
 
 
-def verified_endpoint_source_policies(catalog,period,*,units=None,table_ids=None,layouts=None):
-    """Project literal current endpoint declarations to their actual axes.
-
-    This is a source/physical-table proof before calculation, not a guessed
-    choice of an interval or a financial user answer. A different axis,
-    conflicting declarations, or an explicitly out-of-period note cannot
-    resolve a question. The schedule compiler still verifies its actual
-    bound labels, units, inclusions and monetary method separately.
-    """
+def _current_source_units(sources,period):
     from bonus_core.data.period import Period
-    if catalog is None:return {}
-    sources=units if units is not None else catalog.blocks
-    if layouts is None:
-        from bonus_agent.adaptive_compiler import native_interval_layouts
-        layouts=native_interval_layouts(catalog)
     try:current=Period.parse(str(period)) if period else None
     except ValueError:current=None
     allowed={}
@@ -65,9 +52,25 @@ def verified_endpoint_source_policies(catalog,period,*,units=None,table_ids=None
             except ValueError:window=None
             valid=bool(current and window and window.start<=current.start and current.end<=window.end)
             allowed[u['file']]=allowed.get(u['file'],True) and valid
+    return {uid:u for uid,u in sources.items() if not u.get('table') and not u.get('superseded_entirely') and allowed.get(u['file']) is not False}
+
+
+def verified_endpoint_source_policies(catalog,period,*,units=None,table_ids=None,layouts=None):
+    """Project literal current endpoint declarations to their actual axes.
+
+    This is a source/physical-table proof before calculation, not a guessed
+    choice of an interval or a financial user answer. A different axis,
+    conflicting declarations, or an explicitly out-of-period note cannot
+    resolve a question. The schedule compiler still verifies its actual
+    bound labels, units, inclusions and monetary method separately.
+    """
+    if catalog is None:return {}
+    sources=_current_source_units(units if units is not None else catalog.blocks,period)
+    if layouts is None:
+        from bonus_agent.adaptive_compiler import native_interval_layouts
+        layouts=native_interval_layouts(catalog)
     declarations=[]
     for uid,u in sources.items():
-        if u.get('table') or u.get('superseded_entirely') or allowed.get(u['file']) is False:continue
         quote=u.get('active_text',u.get('text',''));d=declared_endpoint_policy(quote)
         if not d:continue
         if d.get('conflict'):return {}  # material conflict needs independent handling
@@ -89,6 +92,86 @@ def verified_endpoint_source_policies(catalog,period,*,units=None,table_ids=None
             t=catalog.tables[tid]
             result[tid]={'table':tid,'file':t.file,'page':t.page,'title':t.title,'forms':forms,
                 'actual_table_digest':fingerprint({'rows':t.rows,'title':t.title})}
+    return result
+
+
+def verified_progressive_amount_endpoints(catalog,period,*,units=None,table_ids=None,layouts=None):
+    """Prove a *non-decision* for actual continuous progressive amounts.
+
+    A shared boundary only matters to a discrete band/rate selection. When
+    the original method explicitly defines a regional marginal award and
+    the physical tables are contiguous monetary rate bands, evaluate both
+    possible assignments of every unmarked boundary. Neither is a financial
+    endpoint confirmation. Leave unfamiliar, conflicting or whole-rate
+    methods to the actual consumer/finance rather than guessing a default.
+    """
+    from decimal import Decimal,localcontext
+    from fractions import Fraction
+    from bonus_agent.adaptive_interval_evidence import determined_native_bound_unit,determined_native_rate_unit
+    from bonus_agent.adaptive_sources import convert_value
+    from bonus_core.engine.intervals import ordered_intervals
+    from bonus_core.engine.commission import tier_amount,tier_check
+    if catalog is None:return {}
+    if layouts is None:
+        from bonus_agent.adaptive_compiler import native_interval_layouts
+        layouts=native_interval_layouts(catalog)
+    sources=_current_source_units(units if units is not None else catalog.blocks,period)
+    # This proof is not permission to ignore explicit or disputed endpoint
+    # policy. Those obligations have their own normal source-bound handling.
+    if any(possible_endpoint_obligation(u.get('active_text',u.get('text',''))) for u in sources.values()):return {}
+    declarations=[];contrary=[]
+    for uid,u in sources.items():
+        quote=u.get('active_text',u.get('text',''));q=normalized(quote).strip('。.;；')
+        if re.search(r'整档|整檔|全额(?:计算|計算)|全額(?:计算|計算)|非累进|非累進|不(?:按|采用|使用)?(?:超额|超額)?累[进進]',q):contrary.append(q)
+        # Positive, complete method declaration (not an example, question,
+        # refusal or one half of an alternative). The subject and the stated
+        # mapping scope must both be present; no inference from rate values.
+        m=re.fullmatch(r'(?:销售|銷售)?阶梯(?P<award>提成|佣金|奖金|獎金)[|:：=]按(?:区域|區域|地区|地區)(?:对应|對應|分别|分別|适用|適用)(?:超额|超額)累[进進](?:阶梯|階梯)?(?:比例|费率|費率)?(?:计算|計算)',q)
+        if m:declarations.append({'unit':uid,'file':u['file'],'where':u['where'],'quote':quote,
+            'award_subject':m['award'],'source_digest':fingerprint(quote),'explicit_method':'progressive','scope':'by_region'})
+    if not declarations or contrary:return {}
+    result={}
+    for tid,layout in layouts.items():
+        if table_ids is not None and tid not in table_ids:continue
+        if layout.get('percent_axis'):continue
+        forms=[];table=catalog.tables[tid]
+        award_text=normalized(str(table.title))
+        matching=[d for d in declarations if d['award_subject'] in award_text]
+        if not matching:continue
+        for form in layout.get('forms',[]):
+            # The criterion is money, not a performance percentage or score;
+            # coefficient axes and raw multiplier values are not amount bands.
+            axis=normalized(str(form['axis']));rate_label=normalized(str(form['rate_label']))
+            bound=determined_native_bound_unit(form,False);rate_unit=determined_native_rate_unit(form)
+            if (bound not in ('raw','wan','yi') or rate_unit not in ('percent','permille') or
+                not re.search(r'销售额|銷售額|销售金额|銷售金額|金额|金額|RMB|CNY|元|万元|億元',axis,re.I) or
+                re.search(r'系数|係数|coefficient|factor',rate_label,re.I)):
+                forms=[];break
+            try:
+                iv=intervals_for_schedule(form['labels'],bound)
+                left=resolve_inclusions(iv,[True]*len(iv),default_shared=True)
+                right=resolve_inclusions(iv,[True]*len(iv),default_shared=False)
+                order,low=ordered_intervals(iv,left);other_order,other_low=ordered_intervals(iv,right)
+                if order!=other_order or low!=other_low:forms=[];break
+                rates=[convert_value(raw,{'kind':'number','unit':rate_unit,'nullable':False}) for raw in form['rates']]
+                a=tuple((x,rates[i],flag) for x,i,flag in zip(low,order,left));b=tuple((x,rates[i],flag) for x,i,flag in zip(low,order,right))
+                probes=[]
+                with localcontext() as ctx:
+                    ctx.prec=80
+                    for i,(x,l,r) in enumerate(zip(low,left,right)):
+                        if i==0 or l==r:continue
+                        aa=tier_amount(x,a,'progressive','error');bb=tier_amount(x,b,'progressive','error')
+                        ea=tier_check(x,a,'progressive','error');eb=tier_check(x,b,'progressive','error')
+                        if not (Fraction(aa)==Fraction(bb)==ea==eb):raise ValueError('actual amount not invariant')
+                        probes.append({'exact_shared_amount':str(x),'previous_label':str(iv[order[i-1]].label),'current_label':str(iv[order[i]].label),
+                            'lower_band_rate':str(a[i-1][1]),'upper_band_rate':str(a[i][1]),'amount_under_both_assignments':str(aa)})
+                forms.append({'id':form['id'],'axis':form['axis'],'rate_label':form['rate_label'],'source_layout':form['layout'],
+                    'actual_labels':form['labels'],'actual_shared_boundary_probes':probes})
+            except (ValueError,TypeError,KeyError,ProgramError,ArithmeticError):forms=[];break
+        if forms and len(forms)==len(layout['forms']) and any(f['actual_shared_boundary_probes'] for f in forms):
+            result[tid]={'table':tid,'file':table.file,'page':table.page,'title':table.title,'forms':forms,
+                'actual_authority':deepcopy(matching),'method':'progressive','amount_invariant_only':True,'endpoint_policy_confirmed':False,
+                'discrete_rate_consumer_still_requires_authority':True,'actual_table_digest':fingerprint({'rows':table.rows,'title':table.title})}
     return result
 
 

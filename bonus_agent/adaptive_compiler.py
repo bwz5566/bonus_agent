@@ -5540,9 +5540,12 @@ class AdaptiveCompiler:
                     proposals[uid]=actual['units'][uid];proofs[uid]={'digest':fingerprint(pending.pop(uid)),'answer_key':answer_key,'task':task,'proposal':deepcopy(proposals[uid]),'receipt':proof}
             if recovered:= [k for k in proposals if k in proofs and proofs[k].get('receipt',{}).get('recovered')]:
                 self.event('adaptive/rules/历史原文逐条重验',True,{'reused_units':recovered,'note':'仅复用同源、实际候选指纹及深度PASS均可证明的条款；REVISE和未核验替换稿只可重新编制及审核'})
-        from bonus_agent.endpoint_policy import verified_endpoint_source_policies
-        endpoint_source_policies=verified_endpoint_source_policies(cat,period,units=calculation_units(cat,units))
+        from bonus_agent.endpoint_policy import verified_endpoint_source_policies,verified_progressive_amount_endpoints
+        actual_calculation_units=calculation_units(cat,units)
+        endpoint_source_policies=verified_endpoint_source_policies(cat,period,units=actual_calculation_units)
+        continuous_amount_policies=verified_progressive_amount_endpoints(cat,period,units=actual_calculation_units)
         self.state['adaptive_endpoint_source_policies']=deepcopy(endpoint_source_policies)
+        self.state['adaptive_continuous_amount_policies']=deepcopy(continuous_amount_policies)
         def compile_rule_chunk(chunk):
             task='adaptive/rules/'+fingerprint(chunk)[:16]
             from bonus_agent.adaptive_source_semantics import source_rule_review_projection,native_source_context_links
@@ -5583,6 +5586,8 @@ class AdaptiveCompiler:
             table_ids={u.get('table') for u in chunk.values() if u.get('table')}
             if policies:={t:endpoint_source_policies[t] for t in sorted(table_ids) if t in endpoint_source_policies}:
                 data['program_verified_endpoint_policies']=policies
+            if continuous:={t:continuous_amount_policies[t] for t in sorted(table_ids) if t in continuous_amount_policies}:
+                data['program_verified_continuous_amount_endpoints']=continuous
             if recipient_routes:=verified_recipient_destination_routes(chunk):
                 data['program_verified_recipient_destinations']=recipient_routes
             if funding_conditions:=verified_closed_debt_membership_routes(chunk):

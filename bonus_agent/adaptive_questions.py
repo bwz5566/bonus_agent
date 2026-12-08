@@ -153,13 +153,9 @@ def already_confirmed_marker_question(catalog,question,evidence):
     return list(unique.values()) if unique else None
 
 
-def already_confirmed_endpoint_question(catalog,question,evidence,period,*,verified_policies=None):
-    """Resolve only a repeated endpoint question tied to actual native axes.
-
-    The original rule, not a model recommendation or synthetic user answer,
-    must explicitly determine every questioned physical interval table.
-    """
-    from bonus_agent.endpoint_policy import possible_endpoint_obligation,verified_endpoint_source_policies
+def _questioned_native_endpoint_tables(catalog,question,evidence):
+    """Identify the actual physical scope of a single endpoint question."""
+    from bonus_agent.endpoint_policy import possible_endpoint_obligation
     if catalog is None or question.get('decision_type')!='policy' or question.get('answer') or question.get('withdrawn'):return None
     q=normalized(question.get('text',''))
     if not possible_endpoint_obligation(q):return None
@@ -185,11 +181,24 @@ def already_confirmed_endpoint_question(catalog,question,evidence,period,*,verif
     if named and (not named<=set(catalog.tables) or not matched<=named):return None
     tables=named or matched
     pages={int(x) for x in re.findall(r'第(\d+)页',q)}
+    pages.update(int(x) for x in re.findall(r'(?<![A-Za-z0-9_])P(\d+)(?![A-Za-z0-9_])',q,re.I))
     if pages:
         actual_pages={catalog.tables[t].page for t in tables}
         # If more pages are explicitly questioned, do not assume they are
         # the cited one. Resolve only the actual physically matching tables.
         if not pages<=actual_pages:return None
+    return tables
+
+
+def already_confirmed_endpoint_question(catalog,question,evidence,period,*,verified_policies=None):
+    """Resolve only a repeated endpoint question tied to actual native axes.
+
+    The original rule, not a model recommendation or synthetic user answer,
+    must explicitly determine every questioned physical interval table.
+    """
+    from bonus_agent.endpoint_policy import verified_endpoint_source_policies
+    tables=_questioned_native_endpoint_tables(catalog,question,evidence)
+    if not tables:return None
     proofs=(verified_endpoint_source_policies(catalog,period,table_ids=tables) if verified_policies is None
             else {t:verified_policies[t] for t in tables if t in verified_policies})
     if set(proofs)!=tables:return None
@@ -199,6 +208,25 @@ def already_confirmed_endpoint_question(catalog,question,evidence,period,*,verif
     return {'tables':proofs,'actual_authority':list(sources.values()),'direction':next(
         f['direction'] for p in proofs.values() for f in p['forms']),
         'applied_to_current_period':str(period),'source_evidence':list(evidence),'source_only_not_user_answer':True}
+
+
+def deferred_progressive_endpoint_question(catalog,question,evidence,period,*,verified_policies=None):
+    """Defer an amount-invariant hypothetical boundary, not a real rate choice.
+
+    The caller must be in source extraction. A later actual discrete-rate
+    consumer can still raise the same business question with its actual value.
+    """
+    from bonus_agent.endpoint_policy import verified_progressive_amount_endpoints
+    tables=_questioned_native_endpoint_tables(catalog,question,evidence)
+    if not tables:return None
+    if question.get('actual_rate_consumer') or re.search(r'输出档位|输出整档|档位分类|档位标签|原始档位费率|整档费率作为',normalized(question.get('text',''))):return None
+    proofs=(verified_progressive_amount_endpoints(catalog,period,table_ids=tables) if verified_policies is None
+            else {t:verified_policies[t] for t in tables if t in verified_policies})
+    if set(proofs)!=tables:return None
+    actual={fingerprint(d):d for p in proofs.values() for d in p['actual_authority']}
+    return {'tables':proofs,'actual_authority':list(actual.values()),'applied_to_current_period':str(period),
+            'source_evidence':list(evidence),'source_only_not_user_answer':True,'endpoint_policy_confirmed':False,
+            'action':'仅连续的累进金额不需要本次决定；保留实际未标注端点。后续如果真实整档费率/类别消费在同一边界存在不同结果，必须独立核对原文或发起财务确认。'}
 
 
 def _norm(x):return re.sub(r'[^\w%]', '',unicodedata.normalize('NFKC',str(x))).casefold()

@@ -74,6 +74,10 @@ class Schedule:
     negative: str = 'error'
     below: str = 'first'
     evidence: tuple = ()
+    # Unmarked, unauthorised shared boundaries of a continuous amount
+    # schedule. Its technical lower-bound representation is not a business
+    # decision for a discrete rate lookup at this exact value.
+    unresolved_rate_boundaries: tuple = ()
 
 
 @dataclass
@@ -594,6 +598,13 @@ class CalculationProgram:
             steps=schedule.steps
             if ctx.trace is not None:ctx.trace.append({'kind':'schedule','id':sid,'value':v,'evidence':schedule.evidence})
             if x['output']=='rate':
+                if any(v==_native(boundary,exact) for boundary in schedule.unresolved_rate_boundaries):
+                    boundary=next(i for i,step in enumerate(steps) if v==_native(step[0],exact))
+                    before,after=steps[boundary-1],steps[boundary]
+                    raise ProgramError(f'{sid} 实际观测值 {v} 恰好位于未明确归属的共享边界；原文累进金额不受影响，但本公式直接选择整档费率，会在 {before[1]} 与 {after[1]} 之间改变结果。请核对是否应计算累进金额，若真实需要整档费率则确认边界口径。',kind='binding',
+                        details={'failure_code':'progressive_rate_endpoint_needed','schedule':sid,'actual_value':v,'lower_rate':before[1],'upper_rate':after[1],
+                                 'actual_boundary_evidence':[schedule.evidence[i] for i in (boundary-1,boundary) if i<len(schedule.evidence)],
+                                 'actual_rate_consumer':True,'source_method':'progressive','actual_consumer_expression':x})
                 if v<steps[0][0] and schedule.below=='error':raise ProgramError(f'{sid} 观测值 {v} 低于第一档',kind='data',
                     details={'failure_code':'tier_below_first','schedule':sid,'actual_value':v,'first_boundary':steps[0][0],'source':schedule.evidence,'below_policy':schedule.below})
                 if v<steps[0][0] and schedule.below=='zero':return _native(0,exact)

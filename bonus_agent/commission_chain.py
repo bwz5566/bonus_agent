@@ -1368,7 +1368,7 @@ def run_chain(llm,paths,out,*,scenario,period=None,answers=None,resume=True,max_
         business_owner=node
         if adaptive:
             from bonus_agent.adaptive_questions import (verified_question_evidence,question_scope,decision_identity,same_business_decision,
-                decision_owner,contradicted_missing_parameter_table,already_confirmed_marker_question,already_confirmed_endpoint_question,internal_review_packet_question)
+                decision_owner,contradicted_missing_parameter_table,already_confirmed_marker_question,already_confirmed_endpoint_question,deferred_progressive_endpoint_question,internal_review_packet_question)
             if packet_issue:=internal_review_packet_question(q,node):
                 raise ChainError(f'{node} {packet_issue["reason"]}：{packet_issue["internal_fields"]}；不需要财务提供程序字段。')
             evidence=verified_question_evidence(catalog,q.get('evidence') or q.get('source') or [])
@@ -1391,6 +1391,12 @@ def run_chain(llm,paths,out,*,scenario,period=None,answers=None,resume=True,max_
                     owner=business_owner,kind='coverage',rules=[a['unit'] for a in actual],location=actual[0]['file']+' / '+actual[0]['where'],
                     details={'failure_code':'already_authorized_source_decision','actual_confirmed_rules':actual,
                         'actual_endpoint_authority':endpoint,'original_question':text})
+            scoped_continuous=state.get('adaptive_continuous_amount_policies',{} if state.get('award_target') else None)
+            if node=='scope_mapping' and (continuous:=deferred_progressive_endpoint_question(catalog,q,evidence,label,verified_policies=scoped_continuous)):
+                actual=continuous['actual_authority']
+                raise ProgramError('当前原文明确按超额累进分段计算。未标注的相邻共享边界在两种归属下累进金额完全一样，不能将整档费率猜测当成实际缺项；先保留真实档位原文并继续。未确认的离散选档仍留待实际消费节点。',
+                    owner=business_owner,kind='coverage',rules=[a['unit'] for a in actual],location=actual[0]['file']+' / '+actual[0]['where'],
+                    details={'failure_code':'progressive_amount_endpoint_not_decisive','actual_continuous_amount_proof':continuous,'original_question':text})
             if proof:=already_confirmed_marker_question(catalog,q,evidence):
                 raise ProgramError('当前材料已经明确确认同一剔除标记的处理方式；待确认说明要求以本批财务确认的内容为准。不得要求财务再次决定，也不生成用户答复；按实际已确认原文完成当前规则编制。',
                     owner=business_owner,kind='coverage',rules=[p['unit'] for p in proof],location=proof[0]['file']+' / '+proof[0]['where'],
@@ -1919,7 +1925,7 @@ def run_chain(llm,paths,out,*,scenario,period=None,answers=None,resume=True,max_
                         if unresolved_questions(raw):
                             try:question(owner,unresolved_questions(raw)[0])
                             except ProgramError as exc:
-                                if exc.details.get('failure_code') not in ('already_authorized_source_decision','false_parameter_table_absence'):raise
+                                if exc.details.get('failure_code') not in ('already_authorized_source_decision','false_parameter_table_absence','progressive_amount_endpoint_not_decisive'):raise
                                 audit_feedback=dump(exc.diagnostic());event(audit_task,False,{'diagnostic':exc.diagnostic(),'attempt':audit_attempt+1,'action':'当前实际原件已提供问题所称缺项，只重编本规则片段，不需要财务答复'})
                                 check_source_retry(audit_failures,exc,raw,audit_attempt,audit_task)
                                 continue
@@ -2012,7 +2018,7 @@ def run_chain(llm,paths,out,*,scenario,period=None,answers=None,resume=True,max_
                             if unresolved_questions(raw):
                                 try:question(owner,unresolved_questions(raw)[0])
                                 except ProgramError as exc:
-                                    if exc.details.get('failure_code') not in ('already_authorized_source_decision','false_parameter_table_absence'):raise
+                                    if exc.details.get('failure_code') not in ('already_authorized_source_decision','false_parameter_table_absence','progressive_amount_endpoint_not_decisive'):raise
                                     audit_feedback=dump(exc.diagnostic())
                                     check_source_retry(audit_failures,exc,raw,attempt,task)
                                     continue
@@ -2435,7 +2441,7 @@ def run_chain(llm,paths,out,*,scenario,period=None,answers=None,resume=True,max_
                         'source_audit_reconciliation_instruction':'本单元之前的独立审核已按实际原文重新核对；检查当前生效解释及全部真实条款。旧审核只作历史证据，不能再次当成必须执行的旧口径。'}
                 if resolved_source_question:
                     review_data={**review_data,'resolved_source_question':resolved_source_question,
-                        'source_question_resolution_instruction':'上次提问已经由程序逐字核对当前真实原件及适用范围而消解；不是财务新答复。核对同一实际候选，不重复询问已明确的事项。'}
+                        'source_question_resolution_instruction':('上次假设的共享边界不改变原文规定的连续累进金额，已按真实表逐端点证明；这不是端点业务答复。仅核对当前实际原文候选，保留离散档位真正有影响时的确认权限。' if resolved_source_question.get('details',{}).get('failure_code')=='progressive_amount_endpoint_not_decisive' else '上次提问已经由程序逐字核对当前真实原件及适用范围而消解；不是财务新答复。核对同一实际候选，不重复询问已明确的事项。')}
                 if pending_deep_review and fingerprint(draft)==pending_deep_review['digest']:
                     review_data={**review_data,'applied_repair_plan':pending_deep_review['plan'],'repair_verification_instruction':'实际修订合同已通过程序校验；独立复查原反例及本版实际字段/公式，不能仅因补丁已执行就判定正确。'}
                     if pending_deep_review.get('route_reconciliation'):
@@ -2500,7 +2506,7 @@ def run_chain(llm,paths,out,*,scenario,period=None,answers=None,resume=True,max_
                             'review_questions':unresolved_questions(review),'group':data.get('group',{})})
                     try:question(owner,unresolved_questions(review)[0])
                     except ProgramError as exc:
-                        if not adaptive or invalid or exc.owner!=owner or exc.details.get('failure_code')!='already_authorized_source_decision':raise
+                        if not adaptive or invalid or exc.owner!=owner or exc.details.get('failure_code') not in ('already_authorized_source_decision','progressive_amount_endpoint_not_decisive'):raise
                         # This is an independently verifiable source fact,
                         # not a need for a new financial answer. Preserve the
                         # currently valid candidate and redo only its review.
@@ -3314,7 +3320,7 @@ def run_chain(llm,paths,out,*,scenario,period=None,answers=None,resume=True,max_
         event('inventory',True,{'files':len(files),'sheets':len(catalog.sheets),'parameter_tables':len(catalog.tables),'source_blocks':len(catalog.blocks),'period':label,
             **({'source_formulas':formula_count,'verification':'实际取数时核验；未使用的公式不阻断盘点'} if formula_count else {})})
         if adaptive:
-            from bonus_agent.adaptive_questions import contradicted_missing_parameter_table,already_confirmed_endpoint_question,internal_review_packet_question
+            from bonus_agent.adaptive_questions import contradicted_missing_parameter_table,already_confirmed_endpoint_question,deferred_progressive_endpoint_question,internal_review_packet_question
             for q in ws.questions:
                 if q.answer or q.withdrawn or not q.blocking:continue
                 if packet_issue:=internal_review_packet_question(q.model_dump(),q.related):
@@ -3328,6 +3334,12 @@ def run_chain(llm,paths,out,*,scenario,period=None,answers=None,resume=True,max_
                         sources='；'.join(f'《{a["file"]}》{a["where"]}' for a in actual)
                         q.withdrawn=f'程序核对：{sources} 已明确本期上述实际阶梯表未标注边界为{endpoint["direction"]}，原表明确比较符号优先。重复提问撤回，未填写或推定新的财务答复。'
                         event('adaptive/questions/already_authorized_endpoint_withdrawn',True,{'question_id':q.id,'actual_source_proof':endpoint,'action':q.withdrawn})
+                        continue
+                    scoped_continuous=state.get('adaptive_continuous_amount_policies',{} if state.get('award_target') else None)
+                    if q.related=='scope_mapping' and (continuous:=deferred_progressive_endpoint_question(catalog,q.model_dump(),q.evidence,label,verified_policies=scoped_continuous)):
+                        sources='；'.join(f'《{a["file"]}》{a["where"]}' for a in continuous['actual_authority'])
+                        q.withdrawn=f'程序核对：{sources} 明确按超额累进分段计算，已对实际金额阶梯两种共享边界归属逐项复算，所得阶梯金额完全相同。撤回只针对理论边界的重复等待，未确认任何左闭/右闭口径；若后续真实离散选档有影响，仍应询问。'
+                        event('adaptive/questions/continuous_amount_endpoint_deferred',True,{'question_id':q.id,'actual_source_proof':continuous,'action':q.withdrawn})
                         continue
                 if proof:=contradicted_missing_parameter_table(catalog,q.model_dump()):
                     q.withdrawn=f'程序核对：实际文件《{proof["file"]}》中的「{proof["header"]}」表已读取，有{proof["rows"]}条真实参数行。原问题将尚未编译参数误报为缺材料，撤回；没有填写或推定财务答复。'

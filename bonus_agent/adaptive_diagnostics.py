@@ -558,6 +558,19 @@ def describe_adaptive_failure(diagnostic):
         problem=text or '需要将待确认描述与实际有效确认原文关联后继续。'
         if d.get('actual_confirmation'):facts.append('实际确认依据：'+_show(d['actual_confirmation'],600)+'。')
         steps=['核对本批期间、确认文件和真实标记取值，采用已经明确的有效口径。','只重验引用这项确认的规则，不重新读取无关已核验原文；若确有两条相冲突的明确口径才询问。']
+    elif code=='progressive_amount_endpoint_not_decisive':
+        category='program';title='这道端点选择题不会改变原文要求的分段累进奖金，不应先卡住核算。'
+        cause='系统把在整档费率表中选择一个费率，与按区间金额分别计奖后相加，混成了同一件事。'
+        problem=text or '实际材料已明确超额累进，未明确的共享边界不改变该累进金额。'
+        example='例如前100元按5%，100元以上的超出部分按8%；正好100元时都是5元，不是100×8%=8元。'
+        steps=['保留实际费率和未标明的端点，不填造财务口径，继续核对累进金额。','只有后续某条公式实际需要整档费率或类别，并且边界归属会改变真实结果，才重新询问。']
+    elif code=='progressive_rate_endpoint_needed':
+        category='program';title='某条公式在实际未明确的档位边界直接选择费率，可能改变金额。'
+        cause='当前规则规定分段累进，但这条实际公式使用了整档查费率的方式；如果原文确实需要整档，则缺少相邻档位的明确端点归属。'
+        problem=text or '同一实际观测值落在共享边界，两种整档费率不同。'
+        if d.get('actual_boundary_evidence'):facts.append('实际档位来源：'+_show(d['actual_boundary_evidence'],700)+'。')
+        example='例如基数正好100元，前档5%、后档8%。分段累进仍是5元，整档乘算则可能是5元或8元。'
+        steps=['先核对该实际公式是否应使用分段金额；若是，自动修正公式并重新复算。','真实规则若要求整档费率，列出实际边界、费率和原文发起确认，不猜测端点。']
     elif code=='review_facet_no_progress':
         category='program';title='当前小段审核提供的修改没有使合同继续通过，系统已停止重复修改。'
         cause='同一个真实定义被反复改回旧版本，或者有限的有效修订之后仍有未解决的审核反例。'

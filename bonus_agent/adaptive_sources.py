@@ -731,7 +731,11 @@ def read_schedules(catalog,specs,*,owner='project_policy'):
             if s['method']=='progressive' and bounds[0]<0:raise ValueError('超额累进不能从负下限凭空累计金额')
             steps=tuple((lo,bands[i],inc) for lo,i,inc in zip(bounds,order,includes))
             evidence=tuple({**refs[i],'lower':lo,'inclusive':inc,'upper':intervals[i].upper} for lo,i,inc in zip(bounds,order,includes))
-            result[name]=Schedule(steps,s['method'],s['negative'],s['below'],evidence)
+            unresolved=()
+            if s['method']=='progressive' and not s.get('endpoint_policy') and s.get('interpretation','intervals')=='intervals':
+                unresolved=tuple(bounds[j] for j in range(1,len(order)) if intervals[order[j]].include_lower is None and
+                    intervals[order[j-1]].include_upper is None and bands[order[j-1]]!=bands[order[j]])
+            result[name]=Schedule(steps,s['method'],s['negative'],s['below'],evidence,unresolved)
             proof[name]={'kind':'schedule','bands':evidence,'rules':s['rules'],'method':s['method'],'negative':s['negative'],'below':s['below']}
         except (ProgramError,ChainError,ValueError,TypeError) as exc:
             if isinstance(exc,ProgramError):exc.owner=owner;exc.metric=name;raise

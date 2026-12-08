@@ -111,3 +111,56 @@ def test_native_ambiguous_shared_endpoints_remain_editable_unless_actual_authori
     not_overridden=native_boundary_evidence({'labels':['<100%','100-200% (含)','200%+'],'rates':['0.7','0.8','0.9']},'percent',
         endpoint={'default_shared':True,'rules':['actual_authority']})
     assert not_overridden['fixed_lower_inclusions']==[True,True,False]
+
+
+@settings(max_examples=24,deadline=None)
+@given(st.integers(1,100000),st.integers(1,20),st.integers(21,40))
+def test_progressive_question_deferred_only_for_actual_continuous_money(bound,r1,r2):
+    from bonus_agent.endpoint_policy import verified_progressive_amount_endpoints
+    from bonus_agent.adaptive_questions import deferred_progressive_endpoint_question
+    cat=Catalog([]);cat.blocks['R1']={'file':'method.md','where':'第1行','text':'阶梯提成 | 按区域对应超额累进阶梯比例计算'}
+    cat.blocks['scope']={'file':'method.md','where':'第2行','text':'仅适用于核算期间 2027-03。'}
+    cat.tables['T1']=t=ParameterTable('T1','policy.pptx',3,1,'区域销售提成',[['销售额阶梯（元）','新项目'],[f'{bound}元以下',f'{r1}%'],[f'{bound}元以上',f'{r2}%']])
+    cat.tables['T2']=ParameterTable('T2','policy.pptx',4,1,'销售提成调整系数',[['达成率','系数'],['100%以下','0.5'],['100%以上','1.2']])
+    q={'decision_type':'policy','text':f'第3页T1销售额阶梯端点{bound}元恰好相等时，归入哪一档？'}
+    evidence=[{'file':t.location(2,1),'quote':f'{bound}元以下','ok':True,'kind':'physical_cell'}]
+    facts=verified_progressive_amount_endpoints(cat,'202703');assert set(facts)=={'T1'}
+    proof=deferred_progressive_endpoint_question(cat,q,evidence,'202703');assert proof and proof['endpoint_policy_confirmed'] is False
+    probe=facts['T1']['forms'][0]['actual_shared_boundary_probes'][0]
+    assert D(probe['exact_shared_amount'])==bound and D(probe['amount_under_both_assignments'])==D(bound)*D(r1)/100
+    assert not deferred_progressive_endpoint_question(cat,q,evidence,'202704')
+    assert not deferred_progressive_endpoint_question(cat,{**q,'text':q['text']+' 同时按T2确定？'},evidence,'202703')
+    assert not deferred_progressive_endpoint_question(cat,{**q,'text':q['text']+' 需要输出整档费率'},evidence,'202703')
+    assert not deferred_progressive_endpoint_question(cat,{**q,'text':q['text']+' 计算方法是超额累进还是全额计算？'},evidence,'202703')
+    assert not deferred_progressive_endpoint_question(cat,q,[{**evidence[0],'quote':'不存在的档位'}],'202703')
+    cat.blocks['conflict']={'file':'another.md','where':'第4行','text':'阶梯提成按整档费率全额计算'}
+    assert not verified_progressive_amount_endpoints(cat,'202703')
+    del cat.blocks['conflict']
+    cat.blocks['policy']={'file':'confirmed.md','where':'第1行','text':'对本批制度阶梯表中未注明比较符号的相邻销售额档位，区间为左闭右开。'}
+    assert not deferred_progressive_endpoint_question(cat,q,evidence,'202703')
+    assert already_confirmed_endpoint_question(cat,q,evidence,'202703')
+
+
+def test_ambiguous_progressive_boundary_never_guesses_discrete_rate():
+    from bonus_agent.adaptive_sources import read_schedules
+    from bonus_core.engine.adaptive import CalculationProgram,Inputs,Context
+    cat=Catalog([]);cat.tables['T1']=ParameterTable('T1','policy.pptx',1,1,'实际金额比例',[
+        ['金额阶梯（元）','奖金率'],['100元以下','5%'],['100元以上','8%']])
+    s={'bound_unit':'raw','rate_unit':'percent','method':'progressive','negative':'signed','below':'first',
+       'includes':[True,True],'rules':['method'],'layout':{'table':'T1','orientation':'rows','rows':[2,3],'band_column':1,'rate_column':2}}
+    tables,_=read_schedules(cat,{'award':s});assert tables['award'].unresolved_rate_boundaries==(D(100),)
+    program=object.__new__(CalculationProgram);program.inputs=Inputs({},schedules=tables)
+    def evaluate(value,output,exact=False):return program.eval({'tier':{'schedule':'award','value':value,'output':output}},Context(),exact=exact)
+    for exact in (False,True):
+        assert evaluate(100,'amount',exact)==5
+        with pytest.raises(ProgramError) as err:evaluate(100,'rate',exact)
+        assert err.value.details['failure_code']=='progressive_rate_endpoint_needed' and err.value.details['lower_rate']==D('.05') and err.value.details['upper_rate']==D('.08')
+        assert evaluate(99,'rate',exact)==(D('.05') if not exact else __import__('fractions').Fraction(1,20))
+    # A real bound policy or explicit physical mark resolves the exact rate;
+    # whole amount is kept on its own, separately reviewed semantics.
+    authorized=deepcopy(s);authorized['includes']=[True,False];authorized['endpoint_policy']={'default_shared':False,'rule_ids':['method']}
+    tables,_=read_schedules(cat,{'award':authorized});assert not tables['award'].unresolved_rate_boundaries
+    program.inputs=Inputs({},schedules=tables);assert evaluate(100,'rate')==D('.05')
+    explicit=deepcopy(s);explicit['includes']=[True,False];cat.tables['T1'].rows[1][0]='<=100元';cat.tables['T1'].rows[2][0]='>100元'
+    tables,_=read_schedules(cat,{'award':explicit});assert not tables['award'].unresolved_rate_boundaries
+    whole=deepcopy(s);whole['method']='whole';tables,_=read_schedules(cat,{'award':{**whole,'includes':[True,False]}});assert not tables['award'].unresolved_rate_boundaries
