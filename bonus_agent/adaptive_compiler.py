@@ -23,7 +23,7 @@ from bonus_agent.adaptive_rules import (PHASES,LEVELS,OPERATIONS,coverage,rule_u
 from bonus_agent.adaptive_sources import compile_inputs,read_datasets,read_parameters,read_schedules,convert_value,normalize_dataset_source_identities
 from bonus_agent.adaptive_funding import recognize_residual_funding,build_residual_funding,replay_residual_funding,recognize_project_rounding,validate_funding_rounding,materialize_literal_single_offset
 from bonus_agent.adaptive_role_matrix import (recognize_role_matrix,category_domains,compile_matrix_binding,
-    validate_matrix_scope,normalize_matrix_scope,contingent_candidate,infer_matrix_binding,recognize_native_recipients,infer_person_rounding,proven_existing_native_roster)
+    validate_matrix_scope,normalize_matrix_scope,contingent_candidate,infer_matrix_binding,recognize_native_recipients,infer_person_rounding,proven_existing_native_roster,prove_current_native_roster_grains)
 from bonus_agent.recovery import fingerprint
 from bonus_core.engine.adaptive import (CalculationProgram,Inputs,ProgramError,contract,names,OPERATORS,
     apply_person_program,CONTRIBUTION_DATASET,CONTRIBUTION_FIELDS,canonical_program,canonical_roster,canonical_expression,Context,Record,enforce_population_period)
@@ -6559,23 +6559,39 @@ class AdaptiveCompiler:
         source_direct=source_direct if separate else None
         attribution_rules=assignment_rules if separate else rules
         profile=_binding_context(self.catalog,saved['inventory'],'roster')
-        def valid_map(v):
+        matrix=recognize_role_matrix(self.catalog,units,attribution_rules) if not separate else None
+        mapping_proofs={}
+        def valid_map(v,*,propose_context=False):
             # Non-executable explanatory text is not a new dataset field.
             if isinstance(v,dict) and isinstance(v.get('notes'),str):v.pop('notes')
             contract(v,required=('datasets',),optional=('context_sources',),label='人员源绑定',owner='roster')
             try:
                 if identities:=normalize_dataset_source_identities(self.catalog,v['datasets'],owner='roster'):
                     self.event('adaptive/roster/physical_sheet_identities',True,{'resolved_sources':identities,'reason':'仅恢复实际唯一来源ID，不修改人员、比例或金额。'})
-                from bonus_agent.adaptive_material_disposition import validate_context_sources,normalize_redundant_context_producers
+                from bonus_agent.adaptive_material_disposition import (validate_context_sources,normalize_redundant_context_producers,
+                    complete_unique_context_proposals,material_disposition_review_evidence)
+                grain_proofs=prove_current_native_roster_grains(self.catalog,matrix,attribution_rules,datasets,v['datasets'],basis,period=self.period) if propose_context and not overrides else {}
+                changes={k:p for k,p in grain_proofs.items() if p['before_grain']!=p['effective_grain']}
+                if changes:self.event('adaptive/roster/actual_wide_grain_verified',True,{'actual_changes':changes,
+                    'action':'按真实当前完整项目键严格读原件，所有项目恰好匹配一行后才将宽名单登记为unique/error；不猜测未来重复或改变人员份额。此候选仍须真实独立审核。'})
                 data=deepcopy(datasets);_merge_map(data,v['datasets'],'人员数据集','roster')
-                if changes:=normalize_redundant_context_producers(self.catalog,saved['inventory'],data,obligations,v.get('context_sources',{})):
+                context=v.get('context_sources',{})
+                if changes:=normalize_redundant_context_producers(self.catalog,saved['inventory'],data,obligations,context):
                     self.event('adaptive/roster/context_source_evidence_normalized',True,{'actual_changes':changes,
                         'action':'只移除已有真实权威生产来源完全覆盖的无独立原文依据或同原件纯键投影重复证据引用；所有实际数据集、原件、规则和金额保留，辅助用途仍须独立审核。'})
-                context_proof=validate_context_sources(self.catalog,saved['inventory'],data,obligations,v.get('context_sources',{}))
+                if propose_context and (changes:=complete_unique_context_proposals(self.catalog,saved['inventory'],data,obligations,context)):
+                    v['context_sources']=context
+                    self.event('adaptive/roster/complete_actual_material_proposals',True,{'actual_changes':changes,
+                        'action':'当前唯一实际生产来源及直接原文证明。所有材料都必须登记；修复遗漏或错误引用仅为待独立审核的辅助用途候选，不改变数据集与真实份额。'})
+                context_proof=validate_context_sources(self.catalog,saved['inventory'],data,obligations,context)
                 _validate_data_use(saved['inventory'],data,complete=True,context_sources=context_proof)
                 from bonus_agent.adaptive_sources import validate_row_scope_authority
                 validate_row_scope_authority(data,obligations,owner='roster')
                 read_datasets(self.catalog,v['datasets'],period=self.period,owner='roster')
+                if propose_context:
+                    proof=material_disposition_review_evidence(self.catalog,saved['inventory'],data,obligations,context)
+                    mapping_proofs.clear();mapping_proofs[fingerprint(v)]={'candidate_digest':fingerprint(v),'complete_actual_material_disposition':proof,
+                        'actual_current_wide_roster_grains':grain_proofs,'actual_source_validation_only':True,'independent_review_still_required':True}
             except ProgramError as exc:
                 exc.owner='roster';raise
         # A reviewed person-primary graph has already computed the terminal
@@ -6606,7 +6622,6 @@ class AdaptiveCompiler:
             return p,b,s
         from bonus_agent.adaptive_material_disposition import context_source_options
         from bonus_agent.adaptive_reference_evidence import explicit_recipient_sources
-        matrix=recognize_role_matrix(self.catalog,units,attribution_rules) if not separate else None
         reuse=proven_existing_native_roster(self.catalog,matrix,attribution_rules,datasets,basis,saved['inventory'],period=self.period,
             actual_data=prepared[0].inputs.datasets if prepared else None) if not overrides and not direct_grain else None
         self.state.pop('adaptive_existing_roster_mapping_proof',None)
@@ -6623,7 +6638,9 @@ class AdaptiveCompiler:
             **({'actual_recipient_source_authorities':named_recipients} if named_recipients else {}),**({'unbound_material_purpose_options':context_options} if context_options else {})},
             '只绑定尚未登记的人员及份额真实来源。总额已经确认，不修改项目规则或人员金额。已有数据集中实际人员主表、参数和身份字段应直接复用，不重复绑定。原先只有项目键视图时可建立同一实际原件的独立完整姓名/份额投影视图，不能使用历史底稿金额，也不要读取未使用的公式列。可按人员唯一ID或明确的姓名口径，支持长表、宽表、多个名单源和各角色不同粒度。'
             '对于还有未绑定的工作表，先核对其真实用途；若是本期原文未要求直接读取、且已有实际数据集完成对应取数的辅助表，可以提交context_sources:{实际S编号:{"reason":"核对实际原件和规则，具体解释为何只是辅助资料，不声明金额相等","covered_by":[真实已绑定数据集ID],"rule_ids":[对应真实取数条款ID]}}。covered_by仅列具有实际共同字段及直接原文依据的生产者；同原件纯键视图或只共享月收入等字段但没有对应授权的其他数据集不是额外辅助证据。程序归并这种证据引用不删除上游数据集、金额、原文或辅助原件；不能因相同表头推定单元格、份额或金额相同。程序检查所有真实表、原文、实际共同字段和数据集；独立审核须明确核对每个辅助用途，存在真正来源冲突时交财务或回责任节点修复，绝不能排除原文指定的表、全表质量义务或借此删减必要数据。'
-            +DATASET_HELP+'\n输出{"datasets":{...},"context_sources":{...}}；没有辅助判定可省context_sources，已有全部所需数据或制度明确待分配，可返回空 datasets。',valid_map)
+            +DATASET_HELP+'\n输出{"datasets":{...},"context_sources":{...}}；没有辅助判定可省context_sources，已有全部所需数据或制度明确待分配，可返回空 datasets。',lambda v:valid_map(v,propose_context=True),
+            candidate_evidence=lambda v:mapping_proofs.get(fingerprint(v)),
+            review_instructions='独立审核当前人员数据集、实际源身份、完整项目键、名单与比例字段、期间和辅助材料用途。program_verified_candidate_evidence是当前候选实际程序校验后的证据，不是旧金额或通过结论。actual_current_wide_roster_grains证明当前真实原件每项目恰好一行，不推断未来数据粒度。complete_actual_material_disposition列出所有必须登记的实际物理数据表及当前实际生产者、共同字段和直接原文授权；辅助表没有直接取数义务才可作为辅助，授权应指向实际生产者而非要求其直接指定辅助表。不能仅删除辅助用途而留下未登记真实数据表，不能用泛化项目匹配文字替代实际指定来源的原文；若发现辅助材料实际为必读、存在冲突或有未绑定必要字段，请指出具体原件、原文、实际字段并给出可验证替代绑定。程序的证明不替代独立业务判断，实际真实反例请继续修订。只核对本节点人员来源，不修改已确认项目金额。')
         data=deepcopy(datasets);_merge_map(data,mapping['datasets'],'人员数据集','roster')
         validated={}
         # A role list is dynamic. The policy phase needs its own complete

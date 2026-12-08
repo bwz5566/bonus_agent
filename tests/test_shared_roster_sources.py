@@ -89,6 +89,27 @@ def test_detail_wide_does_not_hide_duplicate_or_scalar_or_guess_two_fallback_nam
             'rounding':{'when':'after_sum','digits':2,'rules':[]},'rules':[]},b)
 
 
+@pytest.mark.parametrize('change',['none','duplicate','missing','other_grain','different_names'])
+def test_current_wide_roster_grain_only_promotes_actual_complete_unique_matching(change):
+    from bonus_agent.adaptive_role_matrix import prove_current_native_roster_grains
+    c,ds,rules,matrix=wide_fixture()
+    _,basis,_=program(c,{'base':ds['base']},'base','item','amount')
+    candidate=deepcopy(ds['staff']);candidate['grain'].update(keys=[],duplicates='identical')
+    if change=='duplicate':c.sheets['S2'].rows.append(('A','甲',None,None))
+    if change=='missing':c.sheets['S2'].rows.pop()
+    if change=='other_grain':candidate['grain']['duplicates']='sum'
+    if change=='different_names':rules.pop('W') # actual conflicting named text has no authority
+    new={'staff':candidate};before=deepcopy(new)
+    actual=prove_current_native_roster_grains(c,matrix,rules,{'base':ds['base']},new,basis,period='202701')
+    if change=='none':
+        assert actual['staff']['matched_exactly_once']==3 and actual['staff']['actual_project_count']==3
+        assert actual['staff']['proof_applies_only_to_current_actual_rows'] and actual['staff']['independent_review_still_required']
+        assert candidate['grain']=={'kind':'unique','keys':['item'],'duplicates':'error','rules':[]}
+        assert {k:v for k,v in candidate.items() if k!='grain'}=={k:v for k,v in before['staff'].items() if k!='grain'}
+    else:
+        assert not actual and new==before
+
+
 def test_current_named_share_equivalence_reuses_actual_wide_source_without_inventing_priority():
     c,ds,rules,matrix=wide_fixture();rules.pop('W');ds['staff']['grain']['kind']='unique'
     c.sheets['S2'].rows[2]=('B','乙','丙','乙25%，丙75%')

@@ -700,6 +700,55 @@ def proven_existing_native_roster(catalog,matrix,rules,datasets,basis,inventory,
             'all_actual_data_sheets_bound':True,'source_mapping_only':True,'requires_actual_recipient_policy_and_all_amount_review':True}
 
 
+def prove_current_native_roster_grains(catalog,matrix,rules,existing,candidates,basis,*,period):
+    """Prove a new wide roster's actual grain before independent review.
+
+    A model may declare detail/empty keys even when the audited native role
+    layout has a single physical row for each complete current object key.
+    Strictly read it as unique/error, require every current object exactly
+    once and validate the actual role columns/source authority. Only then
+    may that candidate use a unique roster grain; no new business policy,
+    roster row, person, share or future deduplication rule is introduced.
+    """
+    from bonus_agent.adaptive_sources import read_datasets
+    from bonus_agent.adaptive_reference_evidence import validate_named_recipient_contract
+    if not matrix or not isinstance(candidates,dict):return {}
+    keys=basis['key_fields'];wanted={tuple(p['key_values'][k] for k in keys) for p in basis['projects'].values()}
+    if not wanted:return {}
+    result={}
+    for name,d in candidates.items():
+        if not isinstance(d,dict) or not isinstance(d.get('grain'),dict):continue
+        grain=d['grain'];kind=grain.get('kind');duplicates=grain.get('duplicates');declared=grain.get('keys',[])
+        if not isinstance(declared,list) or not all(isinstance(k,str) for k in declared) or not isinstance(d.get('fields'),dict):continue
+        if kind not in ('detail','unique') or duplicates not in ('error','identical') or not set(keys)<=set(d['fields']):continue
+        if kind=='unique' and set(declared)!=set(keys) or kind=='detail' and not set(declared)<=set(keys):continue
+        sources=d.get('sources')
+        if not isinstance(sources,list) or len(sources)!=1 or not isinstance(sources[0],dict) or not isinstance(sources[0].get('columns'),dict) or not set(keys)<=set(sources[0]['columns']):continue
+        trial=deepcopy(d);trial['grain']={**grain,'kind':'unique','keys':list(keys),'duplicates':'error'}
+        combined={**existing,**candidates,name:trial}
+        try:
+            actual=read_datasets(catalog,{name:trial},period=period,owner='roster')[0][name]
+            counts=Counter(tuple(r.values[k] for k in keys) for r in actual.rows)
+            if any(counts[k]!=1 for k in wanted):continue
+            selected=recognize_native_recipients(catalog,matrix,rules,combined,basis,period=period,actual_data={name:actual},allow_current_text_equivalence=True)
+            if not selected:continue
+            role_fields={rid:v for rid,v in selected.items() if v['recipients'].get('dataset')==name}
+            if not role_fields:continue
+            validate_named_recipient_contract(catalog,rules,combined,{rid:{'label':v['label'],'recipients':v['recipients'],'rules':v['recipients']['rules']} for rid,v in selected.items()})
+        except (ProgramError,KeyError,ValueError,TypeError):continue
+        before=deepcopy(grain)
+        if kind!='unique' or duplicates!='error':d['grain']=trial['grain']
+        sh=catalog.sheet(d['sources'][0])
+        result[name]={'actual_source':{'file':sh.file,'sheet':sh.name,'sheet_id':sh.id,'header_row':d['sources'][0]['header_row'],
+                                     'key_columns':{k:d['sources'][0]['columns'][k] for k in keys}},
+                      'before_grain':before,'effective_grain':deepcopy(d['grain']),'actual_project_count':len(wanted),
+                      'matched_exactly_once':len(wanted),'actual_other_source_rows':sum(n for k,n in counts.items() if k not in wanted),
+                      'current_key_digest':fingerprint(sorted(wanted,key=str)),
+                      'actual_role_columns':{rid:v['sources'] for rid,v in role_fields.items()},
+                      'proof_applies_only_to_current_actual_rows':True,'independent_review_still_required':True}
+    return result
+
+
 def recipient_worked_examples(rules):
     """Verify explicitly non-operative numerical examples of role allocation.
 

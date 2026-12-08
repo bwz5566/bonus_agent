@@ -42,6 +42,37 @@ def test_generic_amount_header_cannot_dispose_a_different_business_source():
     with pytest.raises(ProgramError):validate_context_sources(cat,inv,data,rules,{'S2':{'reason':'都含金额','covered_by':['stock'],'rule_ids':['R:1']}})
 
 
+def test_missing_or_wrong_supporting_proposal_uses_only_unique_current_actual_authority():
+    from bonus_agent.adaptive_material_disposition import complete_unique_context_proposals,material_disposition_review_evidence
+    cat=Catalog.__new__(Catalog);cat.sheets={
+        'S1':Sheet('S1','现行预算.xlsx','预算',[('月份','部门','预算金额'),('202701','D1',100)]),
+        'S2':Sheet('S2','历史底稿.xlsx','历史预算',[('月份','部门','预算金额'),('202612','D1',10)]),
+        'S3':Sheet('S3','另一预算.xlsx','另一预算',[('月份','部门','预算金额'),('202701','D1',200)])}
+    inv={'sheets':{s:{'kind':'data'} for s in cat.sheets}}
+    data={'official':{'label':'预算','fields':{'m':{'kind':'month','nullable':False},'d':{'kind':'id','nullable':False},'amount':{'kind':'money','nullable':False,'rules':['R1']}},
+        'sources':[{'sheet':'S1','header_row':1,'columns':{'m':'A','d':'B','amount':'C'}}],'grain':{'kind':'unique','keys':['m','d'],'duplicates':'error'},'rules':['R1','M']}}
+    rules={'R1':{'quote':'按《现行预算.xlsx》实际预算金额计算','phase':'reference_mapping'},'M':{'quote':'按月份部门匹配','phase':'roster'}}
+    # A generic match rule alone cannot establish a supporting purpose.
+    proposed={'S2':{'reason':'旧审核给出错误通用引用','covered_by':['official'],'rule_ids':['M']}}
+    before=deepcopy(data);changes=complete_unique_context_proposals(cat,inv,data,rules,proposed)
+    assert {x['sheet'] for x in changes}=={'S2','S3'} and all(x['requires_independent_source_purpose_review'] for x in changes)
+    assert proposed['S2']['rule_ids']==proposed['S3']['rule_ids']==['R1'] and data==before
+    evidence=material_disposition_review_evidence(cat,inv,data,rules,proposed)
+    assert evidence['complete_material_disposition'] and evidence['independent_review_still_required']
+    assert evidence['actual_required_data_sheets']==['S1','S2','S3']
+    assert evidence['actual_supporting_sources']['S2']['actual_producers'][0]['actual_producer_authority']['R1']['quote']==rules['R1']['quote']
+    assert not complete_unique_context_proposals(cat,inv,data,rules,proposed)
+    mandatory={**rules,'X':{'quote':'必须读取《历史底稿.xlsx》实际预算','phase':'reference_mapping'}}
+    pending={};complete_unique_context_proposals(cat,inv,data,mandatory,pending)
+    assert 'S2' not in pending
+    with pytest.raises(ProgramError,match='S2'): _validate_data_use(inv,data,complete=True,context_sources=validate_context_sources(cat,inv,data,mandatory,pending))
+    # Two separately authorised possible producers are a real ambiguity, not
+    # permission to pick the first table or compare a preferred amount.
+    second=deepcopy(data['official']);second['sources'][0]['sheet']='S3';second['rules']=['R3'];second['fields']['amount']['rules']=['R3']
+    data2={**data,'second':second};rules2={**rules,'R3':{'quote':'按《另一预算.xlsx》实际预算金额计算','phase':'reference_mapping'}}
+    pending={};assert not complete_unique_context_proposals(cat,inv,data2,rules2,pending) and pending=={}
+
+
 def test_redundant_key_citation_does_not_block_the_actual_recipient_source():
     cat=Catalog.__new__(Catalog);cat.sheets={
         'S1':Sheet('S1','已确认名单.xlsx','名单',[('月份','订单编号','客户经理1','实际比例'),('202701','A','甲','100%')]),

@@ -138,6 +138,11 @@ class Contracts:
     def primary(self,msg):return json.dumps(self.reply(msg),ensure_ascii=False)
     def reviewer(self,msg):
         payload=json.loads(msg[-1]['content']);node=payload['current_node']
+        if node=='adaptive/roster/mapping' and payload.get('candidate_validation',{}).get('status')=='PASS':
+            evidence=payload['input']['program_verified_candidate_evidence']
+            assert evidence['candidate_digest']==fingerprint(payload['candidate'])
+            assert evidence['complete_actual_material_disposition']['complete_material_disposition']
+            assert evidence['independent_review_still_required']
         if node.startswith('adaptive/source_obligation_audit/'):
             # Source-first reviewer receives actual source units, but not the
             # primary candidate. The fixture has its own source interpretation.

@@ -257,3 +257,65 @@ def normalize_redundant_context_producers(cat,inventory,datasets,rules,proposed)
             'original_reason':item['reason'],'verified_reason':reason,'datasets_unchanged':True})
         item.update(replacement)
     return changes
+
+
+def complete_unique_context_proposals(cat,inventory,datasets,rules,proposed):
+    """Repair missing/invalid *proposals* using a unique actual producer.
+
+    Material closure is mandatory, but a model may omit a sheet or cite the
+    wrong actual original rule during repair. Only propose a disposition if
+    there is exactly one current source-purpose option and the complete
+    existing source validator accepts it. A directly required sheet, an
+    ambiguous producer, or a missing real field cannot be disposed this way.
+    This is not independent approval and cannot replace source-purpose review.
+    """
+    from copy import deepcopy
+    if not isinstance(proposed,dict):return []
+    changes=[]
+    for sid,options in context_source_options(cat,inventory,datasets,rules).items():
+        prior=proposed.get(sid)
+        if prior is not None:
+            try:validate_context_sources(cat,inventory,datasets,rules,{sid:prior})
+            except ProgramError as exc:rejected=exc.diagnostic()
+            else:continue
+        else:rejected={'failure_code':'missing_material_disposition','sheet':sid}
+        candidates=options['possible_actual_producers']
+        if len(candidates)!=1:continue
+        selected=candidates[0];name=selected['dataset'];ids=sorted(selected['rule_sources'])
+        if not ids:continue
+        item={'reason':f'《{options["file"]}》「{options["sheet"]}」是待独立审核的辅助来源用途候选；当前唯一具直接原文授权的生产数据集为 {name}，实际共同字段 '+
+                '、'.join(selected['shared_actual_value_headers'])+'，已核对真实生产来源条款 '+ '、'.join(ids)+
+                '。本表仍保留；仅证明来源用途，不声明单元格或金额相等，既有数据集及全部业务规则不删除。',
+              'covered_by':[name],'rule_ids':ids}
+        try:proof=validate_context_sources(cat,inventory,datasets,rules,{sid:item})[sid]
+        except ProgramError:continue
+        proposed[sid]=item
+        changes.append({'sheet':sid,'actual_rejected_proposal':deepcopy(prior),'actual_rejection':rejected,
+                        'current_proposed_disposition':deepcopy(item),'actual_validated_source_proof':proof,
+                        'requires_independent_source_purpose_review':True,'datasets_unchanged':True})
+    return changes
+
+
+def material_disposition_review_evidence(cat,inventory,datasets,rules,proposed):
+    """Current exact candidate evidence, distinct from possible mappings.
+
+    The reviewer must see all physical sheets, the selected producers' exact
+    original authority and actual shared fields. A supporting sheet need not
+    be named as an input by the original rule; that would make it mandatory.
+    A competing actual required source or missing field remains challengeable.
+    """
+    proof=validate_context_sources(cat,inventory,datasets,rules,proposed)
+    unbound=unused_data_sheets(inventory,datasets)
+    if set(proof)!=unbound:raise ProgramError('尚有实际业务表未完成材料用途登记',owner='roster',kind='coverage',details={'failure_code':'source_disposition','missing_sheets':sorted(unbound-set(proof))})
+    actual={}
+    for sid,record in proof.items():
+        sources=[]
+        for producer in record['actual_producers']:
+            authority={rid:{'quote':rules[rid]['quote'],'source':rules[rid].get('source',{})} for rid in producer['actual_authority_rule_ids']}
+            sources.append({**producer,'actual_producer_authority':authority})
+        actual[sid]={**record,'actual_producers':sources,'must_be_accounted_for_in_complete_inventory':True,
+                     'authority_names_producer_not_supporting_sheet':True,'actual_direct_mandatory_source_rule_absent':True}
+    return {'actual_required_data_sheets':sorted(sid for sid,v in inventory['sheets'].items() if v['kind'] in ('data','mixed')),
+            'actually_bound_sheets':sorted({s['sheet'] for d in datasets.values() for s in d['sources']}),
+            'actual_supporting_sources':actual,'complete_material_disposition':True,'independent_review_still_required':True,
+            'meaning':'完整材料闭合的当前程序证据：所有实际数据表均已绑定或登记辅助用途。直接原文授权指向实际生产数据集，而非必须读取的辅助表；辅助表不直接参与金额。不能仅删除条目使物理表未登记；若发现必须直接读取的新实际原文或缺失字段，提出具体反例和实际替代绑定。'}
