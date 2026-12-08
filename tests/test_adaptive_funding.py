@@ -296,3 +296,32 @@ def test_shared_query_export_paginates_and_retains_every_project(tmp_path,monkey
         assert len(links)==2 and all(row[3]==6 for row in links)
         assert len(list(book['提成奖核算底稿'].values))==4
     finally:book.close()
+
+
+@pytest.mark.parametrize('entity,rounding,digits,columns',[('项目','保留到分',2,'AB-AC'),('订单','四舍五入到3位',3,'M-N'),('合同','保留到一位',1,'AA-AF')])
+def test_reference_workpaper_structure_preserves_actual_primary_rounding_without_column_bindings(entity,rounding,digits,columns):
+    from bonus_agent.adaptive_source_semantics import reference_project_rounding_contract,reference_rounding_review_fields,source_rule_review_instructions
+    from bonus_agent.adaptive_compiler import preflight_rule_candidate,normalize_calculation_phases
+    from bonus_agent.adaptive_review_packets import project_program_owned_review
+    from bonus_agent.adaptive_funding import recognize_project_rounding
+    from bonus_agent.commission_sources import Catalog
+    first=f'旧版参考底稿的公式结构：{entity}“分配奖金金额”先按正常可分配金额{rounding}。'
+    second=f'该列结构为 ROUND({columns}, {digits})，不包含任何结果值。'
+    raw=first+second;units={'R':{'text':raw,'file':'actual_confirmation.md','where':'第7行'}}
+    proof=reference_project_rounding_contract(units['R']);assert proof and proof['actual_precision_only']==digits and not proof['executable_reference_columns']
+    assert 'program_verified_project_rounding_notations' in source_rule_review_instructions({'units':units,'program_verified_project_rounding_notations':{'R':proof}})
+    for quotes in ([raw],[first,second]):
+        draft={'units':{'R':{'disposition':'operative','reason':'旧参考说明','clauses':[{'quote':q,'meaning':'参考检查','level':'source','operation':'validation','kind':'validation'} for q in quotes]}}}
+        preflight_rule_candidate(units,draft);clauses=draft['units']['R']['clauses'];assert len(clauses)==1
+        assert clauses[0]['quote']==raw and clauses[0]['phase']=='hold_policy' and clauses[0]['operation']=='funding' and 'formula' not in clauses[0]
+        again=deepcopy(draft);preflight_rule_candidate(units,again);assert again==draft
+        fields=reference_rounding_review_fields(units,draft);assert len(fields)==4
+        visible,projection=project_program_owned_review(draft,fields)
+        assert visible['units']['R']['clauses'][0]['quote']==raw and projection['full_candidate_digest']==fingerprint(draft)
+    # Historical mistaken reference owner or changed review label must be
+    # reconnected to the actual funding operator, not to a source column.
+    rules={'r':{'unit':'R','quote':raw,'formula':None,'phase':'reference_mapping','level':'source','operation':'validation','kind':'validation'}}
+    normalize_calculation_phases(Catalog([]),units,rules)
+    assert rules['r']['phase']=='hold_policy' and recognize_project_rounding(rules,extended=True)['digits']==digits
+    for bad in (raw.replace('先按','仅在报表中显示'),raw.replace(f', {digits})',f', {(digits+1)%8})'),raw+'另外扣减奖金10元。',raw.replace('不包含任何结果值','已有最终结果值'),second):
+        assert reference_project_rounding_contract({**units['R'],'text':bad}) is None

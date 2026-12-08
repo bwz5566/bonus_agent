@@ -658,6 +658,7 @@ def source_rule_review_instructions(packet):
         'program_verified_source_effects':'程序按实际连续原文已证明的义务及内部执行责任，必须保留。仍独立核对当前原文条件；如有真实反例指出差异，不仅因阶段名称重复编制。',
         'program_verified_nonexecuting_source_links':'真实原生表格、标题与唯一完整公式的关联，只需context且clauses=[]；同一计算在合同中执行一次。独立核对实际关系，不另造一次调整。',
         'program_verified_formula_notations':'真实参考工作簿的公式结构，kind可formula或policy；不要直接把参考底稿列地址当输入字段，保留真实条件、舍入和变量关系。',
+        'program_verified_project_rounding_notations':'仅这些完整实际原文同时明确主对象正常可分配金额先舍入、参考ROUND列结构不含结果。原文精度是hold_policy真实资金义务，不是参考表的额外完整性检查。程序保留完整一项实际原文、只读资金责任及精度证据，不能按参考列号绑定本批输入或重复生成资金算式；独立核对真实适用金额、精度及规则是否与其他当前原件一致，后续实际计算/舍入和资金闭合必须验证。',
         'program_verified_recipient_roster_collections':'真实纯人员名单收集，保持person层，population/binding/assignment均为同一roster责任；只对已证明的名单收集适用，不扩展到金额、扣减或比例规则。',
         'program_verified_classification_routes':'仅这些实际原文分类及具名制度标准适用义务由project_policy产生真实类别并供后续费率/公式选择。程序兼容的phase/level/operation为project_policy/primary/validation，validation在这个已证明的执行路由不是只检查质量，也不是忽略类别运算；不因为类别发生变化就将它改为系数adjustment或另一个parameter标签。复核实际期限、类别、条件、实际部门标准及原文是否完整；内部责任字段只读，不代表原文适用标准已经决定。不扩展到原文其他数值、金额、过滤、条件例外或其他部门。',
         'program_verified_recipient_compositions':'这些实际原文的具名人员角色构成比例完整闭合100%，是确认后归属层参数，不能因数字出现在制度页而归到项目费率或计奖基数。程序保持已证明的roster/person责任，正确的person内部参数或调整标签兼容；实际比例原文、名单、适用对象与金额归属仍须独立核对，不推定每位成员已存在或应发当前金额。',
@@ -750,6 +751,55 @@ def verified_reference_formula_notations(units):
                                 'meaning':'实际参考工作簿公式结构，仅作为当前业务口径的原文证据；不将参考列地址当成本批实际输入绑定'})
         if expressions:result[uid]=expressions
     return result
+
+
+def reference_project_rounding_contract(unit):
+    """Complete primary precision rule with a non-executable workpaper notation.
+
+    The original must explicitly require rounding the normal allocatable
+    primary amount first, and separately say the reference ROUND structure
+    contains no result values. Merely showing a reference expression or a
+    report display format cannot acquire a new accounting operation. No
+    referenced workbook column is bound to current inputs.
+    """
+    from bonus_agent.adaptive_funding import recognize_project_rounding
+    from bonus_agent.adaptive_rules import explicit_rounding_precisions
+    if any(unit.get(k) for k in ('authority','superseded_entirely','structural_header','administrative_preamble','report_declaration')):return None
+    actual=unit.get('active_text',unit['text']);notations=verified_reference_formula_notations({'actual':unit}).get('actual',[])
+    if len(notations)!=1:return None
+    q=re.sub(r'^(?:[-*]|\d+[.、)])','',normalized(actual)).rstrip('。.;；');parts=q.split('。')
+    if len(parts)!=2:return None
+    head,sep,policy=parts[0].partition(':')
+    if not sep or not re.fullmatch(r'[^:;。]{0,80}(?:参考|底稿|工作表|工作簿)[^:;。]{0,25}(?:公式(?:的)?结构|公式示意)',head):return None
+    obj=r'(?:每个|逐个|每笔|逐笔|每项)?(?:项目|订单|合同|主对象|对象)'
+    label=r'(?:[“「"](?:[^”」";。]{1,30})(?:金额|提成|奖金|奖励)[”」"]|(?:的)?(?:分配|可分配|正常分配)(?:提成|奖金|奖励)?金额)?'
+    rounding=r'(?:四舍五入(?:保留)?|保留)(?:(?:到|至)分|(?:到|至)?(?:小数点后)?[0-8零一二两三四五六七八]位(?:\(元\))?)'
+    if not re.fullmatch(obj+label+r'先(?:按|将|对)(?:正常可分配|正常分配|本次可分配|可分配|归属)(?:金额|(?:提成|奖金|奖励)(?:金额)?)'+rounding,policy):return None
+    matched=recognize_project_rounding({'actual':{'quote':policy}},extended=True)
+    precise=explicit_rounding_precisions(policy)
+    if not matched or len(precise)!=1:return None
+    expr=normalized(notations[0]['expression']);col=r'\$?[A-Z]{1,3}\$?\d*'
+    form=re.fullmatch(r'ROUND\('+col+r'(?:[-+]'+col+r')?,([0-8])\)',expr,re.I)
+    if not form or int(form[1])!=matched['digits']:return None
+    if not re.fullmatch(r'该(?:列|字段)(?:公式)?结构(?:为|是)'+re.escape(expr)+r'[,，](?:不包含(?:任何)?结果值|不含(?:任何)?结果值|未提供(?:任何)?结果值)',parts[1],re.I):return None
+    return {'actual_quote':actual,'file':unit['file'],'where':unit['where'],'actual_source_digest':fingerprint(actual),
+        'actual_precision_only':matched['digits'],'actual_reference_notation':notations[0],'phase':'hold_policy','level':'primary','operation':'funding','kind':'policy',
+        'executable_reference_columns':False,'explanation':'原文实际要求主对象正常可分配金额先舍入，属于资金计算的真实精度义务；旧底稿ROUND只说明公式结构，不含参考结果，不将列号绑定为本期输入，不重复计算资金。当前资金图、真实公式及舍入后的金额仍须独立核验。'}
+
+
+def verified_reference_project_rounding_contracts(units):
+    return {uid:p for uid,u in units.items() if (p:=reference_project_rounding_contract(u))}
+
+
+def reference_rounding_review_fields(units,candidate):
+    fields=[]
+    for uid,p in verified_reference_project_rounding_contracts(units).items():
+        for i,c in enumerate(candidate.get('units',{}).get(uid,{}).get('clauses',[])):
+            if _clean(c.get('quote','')).lstrip('-*')!=_clean(p['actual_quote']).lstrip('-*') or c.get('formula'):continue
+            if any(c.get(k)!=p[k] for k in ('phase','level','operation','kind')):continue
+            for k in ('phase','level','operation','kind'):
+                fields.append({'path':['units',uid,'clauses',i,k],'value':p[k],'source':{'kind':'actual_proved_rule_route','route_kind':'reference_project_rounding','quote':c['quote'],'source_unit':uid,'actual_clause_index':i,'actual_rounding_contract':p}})
+    return fields
 
 
 def verified_recipient_roster_collections(units):
@@ -933,6 +983,20 @@ def preflight_source_candidate(units,proposal,recognizers):
     working=deepcopy(proposal['units']);known=actual_source_effect_witness(units,recognizers);rejected=[]
     notations=verified_reference_formula_notations(units)
     report_contexts=verified_report_formula_contexts(units)
+    for uid,p in verified_reference_project_rounding_contracts(units).items():
+        selected=working[uid];contract(selected,required=('disposition','reason','clauses'),label=f'{uid} 原文义务',owner='scope_mapping')
+        actual=selected.get('clauses',[]);old=actual[0] if isinstance(actual,list) and len(actual)==1 and isinstance(actual[0],dict) else None
+        complete=old and _clean(old.get('quote','')).lstrip('-*')==_clean(p['actual_quote']).lstrip('-*') and old.get('level')=='primary' and old.get('operation')=='funding' and old.get('kind')=='policy'
+        if complete:
+            old.pop('formula',None);old.update(phase='hold_policy',level='primary',operation='funding',kind='policy')
+            selected['disposition']='operative'
+        else:
+            # The complete actual unit is proved, so a mistaken split or
+            # reference-only model route cannot discard the actual precision
+            # obligation. Keep the actual unmodified full source and still
+            # require independent semantic PASS.
+            working[uid]={'disposition':'operative','reason':'原文实际项目金额舍入及参考公式结构共同定义一项精度义务',
+                'clauses':[{'quote':p['actual_quote'],'meaning':p['explanation'],'kind':'policy','phase':'hold_policy','level':'primary','operation':'funding'}]}
     for uid,observed in notations.items():
         # A model may echo the exact reference expression in the executable
         # field. Preserve its source citation/classification, but never bind

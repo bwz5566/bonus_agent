@@ -239,6 +239,8 @@ def normalize_calculation_phases(catalog,units,obligations,*,legacy_role_units=F
                         if (d:=_reference_amount_definition(r['quote']))}
     linked_history_constraints=_linked_history_window_constraints(obligations)
     project_rounding=recognize_project_rounding(obligations) or {}
+    from bonus_agent.adaptive_source_semantics import verified_reference_project_rounding_contracts
+    reference_rounding=verified_reference_project_rounding_contracts(units)
     # A complete physical role allocation matrix (including conditional
     # rate cells) proves the recipient grain independently of an LLM's
     # description of a single row. Require actual person/allocation purpose
@@ -263,6 +265,8 @@ def normalize_calculation_phases(catalog,units,obligations,*,legacy_role_units=F
     for rid,rule in obligations.items():
         source=units[rule['unit']]
         if source.get('authority'):continue
+        if (reference:=reference_rounding.get(rule['unit'])) and not rule.get('formula') and normalized(rule['quote']).strip('-*。.;；')==normalized(reference['actual_quote']).strip('-*。.;；'):
+            rule.update(phase='hold_policy',level='primary',operation='funding');continue
         # The effect is witnessed by the actual clause, not by a predicted
         # stage or its position in the document. In particular a category
         # transition and an auxiliary reshape must never become a sale filter.
@@ -5769,7 +5773,7 @@ class AdaptiveCompiler:
             if rechecks:={u:source_rechecks[u]['diagnostic'] for u in chunk if u in source_rechecks}:
                 data['actual_source_rechecks']=rechecks
             from bonus_agent.adaptive_source_semantics import (actual_source_effect_witness,verified_nonexecuting_source_links,
-                verified_reference_formula_notations,verified_recipient_roster_collections,verified_report_formula_contexts,
+                verified_reference_formula_notations,verified_recipient_roster_collections,verified_report_formula_contexts,verified_reference_project_rounding_contracts,
                 source_effect_review_witness,complete_source_assignment_evidence,source_rule_review_instructions,SOURCE_SEMANTIC_VERSION)
             if source_effects:=actual_source_effect_witness(chunk,source_semantic_recognizers()):
                 links=verified_nonexecuting_source_links(chunk,source_effects)
@@ -5780,6 +5784,8 @@ class AdaptiveCompiler:
                 data['program_verified_complete_formula_sources']=assignments
             if notations:=verified_reference_formula_notations(chunk):
                 data['program_verified_formula_notations']={'version':'source_review_notations_v1','units':notations}
+            if rounding_notations:=verified_reference_project_rounding_contracts(chunk):
+                data['program_verified_project_rounding_notations']=rounding_notations
             if collections:=verified_recipient_roster_collections(chunk):
                 data['program_verified_recipient_roster_collections']={'version':'source_review_roster_collection_v1','units':collections}
             if report_formulas:=verified_report_formula_contexts(chunk):

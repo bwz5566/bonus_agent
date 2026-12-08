@@ -158,7 +158,7 @@ def recognize_project_rounding(rules,*,extended=False):
         q=normalized(r['quote'])
         actual=explicit_rounding_precisions(q)
         object_prefix=r'(?:每个|逐个|每笔|逐笔|每项)?' if extended else r'(?:每个|逐个|每笔|逐笔|每项)'
-        if actual and re.search(object_prefix+r'(?:项目|订单|合同|主对象|对象)[^。；;]{0,55}(?:正常可分配|正常分配|可分配|归属)(?:提成|奖金|金额|奖励)[^。；;]{0,25}(?:四舍五入|保留(?:到|至)分)',q) and not re.search(r'(?:不|不得|禁止|无需)(?:进行)?(?:四舍五入|保留到分)',q):
+        if actual and re.search(object_prefix+r'(?:项目|订单|合同|主对象|对象)[^。；;]{0,55}(?:正常可分配|正常分配|可分配|归属)(?:提成|奖金|金额|奖励)[^。；;]{0,25}(?:四舍五入|保留(?:到|至)分|保留(?:到|至)?(?:小数点后)?[0-8零一二两三四五六七八]位)',q) and not re.search(r'(?:不|不得|禁止|无需)(?:进行)?(?:四舍五入|保留(?:到|至)分|保留(?:到|至)?(?:小数点后)?[0-8零一二两三四五六七八]位)',q):
             if len(actual)!=1:return None
             precisions[rid]=next(iter(actual))
     if not precisions or len(set(precisions.values()))!=1:return None

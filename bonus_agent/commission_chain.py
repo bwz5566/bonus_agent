@@ -1962,6 +1962,7 @@ def run_chain(llm,paths,out,*,scenario,period=None,answers=None,resume=True,max_
                 claimed=data.get('program_verified_source_effects',{});proved={u:e for u,e in claimed.get('units',{}).items() if u in audit_units}
                 claimed_links=data.get('program_verified_nonexecuting_source_links',{});proved_links={u:e for u,e in claimed_links.get('units',{}).items() if u in audit_units}
                 claimed_notations=data.get('program_verified_formula_notations',{});proved_notations={u:e for u,e in claimed_notations.get('units',{}).items() if u in audit_units}
+                rounding_notations={u:v for u,v in data.get('program_verified_project_rounding_notations',{}).items() if u in audit_units}
                 claimed_collections=data.get('program_verified_recipient_roster_collections',{});proved_collections={u:e for u,e in claimed_collections.get('units',{}).items() if u in audit_units}
                 claimed_report_formulas=data.get('program_verified_report_formula_contexts',{});proved_report_formulas={u:e for u,e in claimed_report_formulas.get('units',{}).items() if u in audit_units}
                 literals={u:f for u,f in data.get('program_observed_literal_formulas',{}).items() if u in audit_units}
@@ -1976,6 +1977,7 @@ def run_chain(llm,paths,out,*,scenario,period=None,answers=None,resume=True,max_
                 if proved:audit_input['program_verified_source_effects']={'version':claimed.get('version'),'units':proved}
                 if proved_links:audit_input['program_verified_nonexecuting_source_links']={'version':claimed_links.get('version'),'units':proved_links}
                 if proved_notations:audit_input['program_verified_formula_notations']={'version':claimed_notations.get('version'),'units':proved_notations}
+                if rounding_notations:audit_input['program_verified_project_rounding_notations']=rounding_notations
                 if proved_collections:audit_input['program_verified_recipient_roster_collections']={'version':claimed_collections.get('version'),'units':proved_collections}
                 if proved_report_formulas:audit_input['program_verified_report_formula_contexts']={'version':claimed_report_formulas.get('version'),'units':proved_report_formulas}
                 if literals:audit_input['program_observed_literal_formulas']=literals
@@ -2045,6 +2047,7 @@ def run_chain(llm,paths,out,*,scenario,period=None,answers=None,resume=True,max_
                         if proved:audit_input['program_verified_source_effects']={'version':claimed.get('version'),'units':{u:v for u,v in proved.items() if u in pending}}
                         if proved_links:audit_input['program_verified_nonexecuting_source_links']={'version':claimed_links.get('version'),'units':{u:v for u,v in proved_links.items() if u in pending}}
                         if proved_notations:audit_input['program_verified_formula_notations']={'version':claimed_notations.get('version'),'units':{u:v for u,v in proved_notations.items() if u in pending}}
+                        if rounding_notations:audit_input['program_verified_project_rounding_notations']={u:v for u,v in rounding_notations.items() if u in pending}
                         if proved_collections:audit_input['program_verified_recipient_roster_collections']={'version':claimed_collections.get('version'),'units':{u:v for u,v in proved_collections.items() if u in pending}}
                         if proved_report_formulas:audit_input['program_verified_report_formula_contexts']={'version':claimed_report_formulas.get('version'),'units':{u:v for u,v in proved_report_formulas.items() if u in pending}}
                         if literals:audit_input['program_observed_literal_formulas']={u:v for u,v in literals.items() if u in pending}
@@ -2145,6 +2148,7 @@ def run_chain(llm,paths,out,*,scenario,period=None,answers=None,resume=True,max_
                             'actual_native_parameter_tables':native_table_context(uid,unit,catalog),
                             'later_review_reason':str(review.get('reason',''))[:1000]}
                         if uid in proved:packet['program_verified_source_effects']={'version':claimed.get('version'),'units':{uid:proved[uid]}}
+                        if uid in rounding_notations:packet['program_verified_project_rounding_notations']={uid:rounding_notations[uid]}
                         if uid in literals:packet['program_observed_literal_formulas']={uid:literals[uid]}
                         if uid in complete_assignments:packet['program_verified_complete_formula_sources']={uid:complete_assignments[uid]}
                         if uid in destination_routes:packet['program_verified_recipient_destinations']={uid:destination_routes[uid]}
@@ -2586,11 +2590,14 @@ def run_chain(llm,paths,out,*,scenario,period=None,answers=None,resume=True,max_
                     if candidate_proof:=candidate_evidence(draft):
                         review_data={**review_data,'program_verified_candidate_evidence':candidate_proof}
                 if adaptive and name.startswith('adaptive/rules/') and not invalid:
-                    from bonus_agent.adaptive_source_semantics import effective_source_review_semantics,actual_source_effect_witness
+                    from bonus_agent.adaptive_source_semantics import effective_source_review_semantics,actual_source_effect_witness,reference_rounding_review_fields
                     from bonus_agent.adaptive_compiler import source_semantic_recognizers
                     from bonus_agent.adaptive_rules import verified_primary_funding_action_routes,verified_rule_route_review_fields,verified_recipient_composition_routes
-                    actual_review_readonly_fields.extend(verified_rule_route_review_fields(data.get('units',{}),draft,
-                        source_effects=actual_source_effect_witness(data.get('units',{}),source_semantic_recognizers())))
+                    precision_fields=reference_rounding_review_fields(data.get('units',{}),draft)
+                    fixed={tuple(f['path']) for f in precision_fields}
+                    actual_review_readonly_fields.extend(precision_fields)
+                    actual_review_readonly_fields.extend(f for f in verified_rule_route_review_fields(data.get('units',{}),draft,
+                        source_effects=actual_source_effect_witness(data.get('units',{}),source_semantic_recognizers())) if tuple(f['path']) not in fixed)
                     if composition:=verified_recipient_composition_routes(data.get('units',{}),draft):
                         review_data={**review_data,'program_verified_recipient_compositions':{**data.get('program_verified_recipient_compositions',{}),**composition}}
                     if source_semantics:=effective_source_review_semantics(data.get('units',{}),draft):
