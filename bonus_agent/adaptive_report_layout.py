@@ -209,6 +209,31 @@ def normalize_aliases(candidate,plan,basis,*,requirements=None,repairs=None):
     return actual
 
 
+def verified_alias_review_fields(plan,basis,requirements):
+    """Project actual named key/ref bindings out of editable model aliases.
+
+    A proved intermediate may already be an approved scalar metric. It is
+    still a ref in the complete executable report, unlike a new report-only
+    display expression. The same source requirement that deterministically
+    installs that ref owns its review field; do not ask an LLM to delete or
+    recreate it. Unproved/ambiguous requested columns remain editable.
+    """
+    base={x['label'] for x in plan['base']};by={};conflicts=set()
+    for b in requirements.get('bindings',[]):
+        label=b.get('label');source=b.get('source')
+        if label not in base or not isinstance(source,dict) or len(source)!=1 or not b.get('rules'):continue
+        kind,ident=next(iter(source.items()))
+        if not isinstance(ident,str) or not (kind=='key' and ident in basis['key_fields'] or kind=='ref' and ident in basis['metric_fields']):continue
+        resolved,_=normalize_field_source(source,basis['key_fields'],basis['metric_fields'])
+        if resolved!=source:continue
+        if label in by and by[label]['source']!=source:conflicts.add(label)
+        else:by.setdefault(label,b)
+    return [{'path':['aliases',label],'value':deepcopy(b['source']),
+        'source':{'kind':'actual_proved_report_alias','actual_report_requirement':deepcopy(b),
+                  'representation':'完整输出合同中的已有key/ref，不是另算的display；程序固定真实来源，独立审核原文和已核验资金阶段'}}
+        for label,b in by.items() if label not in conflicts]
+
+
 def _guard_division(expr):
     if not isinstance(expr,dict) or "op" not in expr:return expr
     op=expr["op"];args=[_guard_division(v) for v in expr["args"]]

@@ -95,6 +95,36 @@ def test_report_aliases_repair_all_protocol_references_and_actual_requirements_b
     assert layout['columns'][1]['source']=={'ref':'source:staff:department'}
 
 
+def test_proved_scalar_intermediate_is_readonly_alias_not_a_display_expression():
+    from copy import deepcopy
+    from bonus_agent.adaptive_report_layout import verified_alias_review_fields
+    from bonus_agent.adaptive_review_packets import project_program_owned_review
+    from bonus_agent.recovery import fingerprint
+
+    rules={'out':{'quote':'计算列：应发奖励总额、服务费、订单编号','phase':'export'}}
+    plan=report_plan(rules)
+    basis={'key_fields':['order'],'metric_fields':{'gross':'奖励总额','pre_debt':'风险后已核算余额','fee':'费用来源'}}
+    requirements={'bindings':[{'label':'应发奖励总额','source':{'ref':'pre_debt'},'rules':['out'],
+                               'kind':'verified_intermediate_balance','total':'gross','prior_deductions':['risk']},
+                              {'label':'订单编号','source':{'key':'order'},'rules':['out'],'kind':'actual_key_label'}]}
+    # The real reviewer tried to remove a correct deterministic alias. Its
+    # absence must normalize to the same full contract, but the independent
+    # editable packet must not invite an edit to that program-owned value.
+    candidate={'aliases':{'服务费':{'ref':'fee'}}}
+    actual=normalize_aliases(candidate,plan,basis,requirements=requirements)
+    fields=verified_alias_review_fields(plan,basis,requirements)
+    assert {tuple(f['path']) for f in fields}=={('aliases','应发奖励总额'),('aliases','订单编号')}
+    visible,projection=project_program_owned_review(candidate,fields)
+    assert visible['aliases']=={'服务费':{'ref':'fee'}}
+    assert projection['full_candidate_digest']==fingerprint(candidate)
+    assert actual['应发奖励总额']=={'ref':'pre_debt'}
+    layout=build_report_layout(plan,rules,actual,basis,None)
+    assert next(c for c in layout['columns'] if c['label']=='应发奖励总额')['source']=={'ref':'pre_debt'}
+    assert not layout.get('display_metrics')
+    invalid=deepcopy(requirements);invalid['bindings'][0]['source']={'ref':'not_a_metric'}
+    assert {tuple(f['path']) for f in verified_alias_review_fields(plan,basis,invalid)}=={('aliases','订单编号')}
+
+
 def test_report_aliases_reject_ambiguous_names_and_return_all_bad_columns():
     rules={'out':{'quote':'原始列：项目号、原始金额、实际金额、说明','phase':'export'}};plan=report_plan(rules)
     basis={'key_fields':['id','same'],'metric_fields':{'one':'same','two':'same','money':'真实金额'}}

@@ -7295,7 +7295,7 @@ class AdaptiveCompiler:
 
     def build_report(self,basis,settlement,obligations,*,program=None):
         from bonus_agent.adaptive_export import default_layout,validate_layout,verify_explicit_output_fields
-        from bonus_agent.adaptive_report_layout import report_plan,normalize_aliases,build_report_layout,alias_norm
+        from bonus_agent.adaptive_report_layout import report_plan,normalize_aliases,build_report_layout,alias_norm,verified_alias_review_fields
         from bonus_agent.adaptive_record_detail import record_output_rules,ordinary_output_rules,record_profiles,build_record_details,missing_record_query_error
         from bonus_agent.adaptive_outcome import requested_outcome_fields,build_outcome_explanations
         from bonus_agent.adaptive_report_contract import (derive_report_requirements,enforce_report_requirements,report_context)
@@ -7391,7 +7391,10 @@ class AdaptiveCompiler:
             return layout
         if plan:=report_plan(layout_rules,direct_primary=bool(basis.get('primary_grain_proof')),automatic_labels=[f['label'] for f in outcome_fields],
                              verified_displays=requirements.get('display_subexpressions',[])):
-            requested={alias_norm(x['label']):x['label'] for x in plan['base']};suggestions={}
+            readonly_aliases=verified_alias_review_fields(plan,basis,requirements)
+            fixed_alias_labels={v['path'][1] for v in readonly_aliases}
+            editable_columns=[x for x in plan['base'] if x['label'] not in fixed_alias_labels]
+            requested={alias_norm(x['label']):x['label'] for x in editable_columns};suggestions={}
             # Prior genuine model layout proposals can suggest display aliases.
             # They are not accepted outputs, and no role amount is taken from
             # those proposals. The new scoped reviewer checks just these names.
@@ -7410,9 +7413,10 @@ class AdaptiveCompiler:
             def valid_aliases(v):validate(scoped_layout(v))
             archived_aliases=revalidated_case_draft(self.state,'adaptive/export/column_aliases','export',valid_aliases)
             column_rules={v['rule'] for v in plan['columns']}
-            reply=self.ask('adaptive/export/column_aliases','export',{'requested_columns':plan['base'],'project_keys':basis['key_fields'],
+            reply=self.ask('adaptive/export/column_aliases','export',{'requested_columns':editable_columns,'all_actual_base_columns':plan['base'],'project_keys':basis['key_fields'],
                     'available_metrics':basis['metric_fields'],'actual_funding':basis['funding'],'previous_actual_model_suggestions':suggestions,
                     'actual_report_requirements':requirements,
+                    'program_bound_aliases':{x['path'][1]:x['source'] for x in readonly_aliases},
                     'actual_non_column_report_rules':{rid:r['quote'] for rid,r in layout_rules.items() if rid not in column_rules},
                     'display_only_formulas':plan['derived'],'project_identity_columns':plan['identity'],
                     **({'verified_calculation_displays':plan['verified_displays']} if plan.get('verified_displays') else {}),
@@ -7420,9 +7424,11 @@ class AdaptiveCompiler:
                     'automatic_sections':{'roles':list(self.state['adaptive_roster_contract']['roles']),'real_role_rows':len(settlement['rows']),
                         'named_and_pending_recipients':len(settlement['people']),'per_project_role_total_check':True}},
                 '只把requested_columns中的真实基础展示名称逐项绑定到已计算的项目key或ref；只输出{"aliases":{"真实要求列名":{"key":"实际项目键"}或{"ref":"实际指标ID"}}}。project_keys为实际key值清单；available_metrics是实际ref ID到描述的字典，即使指标是文本、日期或布尔值也仍使用ref及完整字典键，不能将描述或简称当作新项目键。'
-                'display_only_formulas由程序从原文及已核验数据生成，不要求模型创建指标；verified_calculation_displays是从原文、已核验计算表达式路径证明并由程序生成的只读中间值（含实际比例、扣减前后不同资金阶段），已经解决这些列的来源、缺值和公式，不是缺指标，不加入aliases，不需要询问其缺失ref；project_identity_columns直接引用实际项目编号。actual_outcome_columns的原因来自实际已执行的资金公式分支、约束和舍入，由程序生成，不编造解释或别名。角色人名、角色金额及实名/待分配汇总、末列资金核对已由实际结算和导出器自动生成，不是缺字段，不要返回它们或虚构人员指标。'
+                'display_only_formulas由程序从原文及已核验数据生成，不要求模型创建指标。verified_calculation_displays专指source为display的报表专用表达式，不进入aliases；program_bound_aliases是source为已有key/ref的实际已证明绑定（包括可能已经是算完的中间余额），程序将其保留在完整aliases执行合同，模型可以省略。两者都已证明来源，但执行表示不同，不得把已有ref误当display或删除该列。project_identity_columns直接引用实际项目编号。actual_outcome_columns的原因来自实际已执行的资金公式分支、约束和舍入，由程序生成，不编造解释或别名。角色人名、角色金额及实名/待分配汇总、末列资金核对已由实际结算和导出器自动生成，不是缺字段，不要返回它们或虚构人员指标。'
                 'actual_non_column_report_rules是原文的汇总、审计或章节要求，校验程序自动生成的实际汇总与追溯是否覆盖它们，不把这些句子拆成列。核对实际资金去向与原文语义，区别项目毛额、暂扣后余额、实际可分配和真实冻结/欠款金额。不要变更计算或重复输出规则ID、公式、章节、missing_fields。',valid_aliases,
-                archive_epoch='report-aliases-v2:'+fingerprint({'plan':plan,'keys':basis['key_fields'],'metrics':basis['metric_fields'],'requirements':requirements}),
+                archive_epoch='report-aliases-v3:'+fingerprint({'plan':plan,'keys':basis['key_fields'],'metrics':basis['metric_fields'],'requirements':requirements}),
+                **({'review_readonly_fields':readonly_aliases,
+                    'review_instructions':'独立核验真正需要模型绑定的requested_columns及其实际源指标。program_owned_candidate_fields及program_bound_aliases表示原文与已批准实际计算图证明的已有key/ref字段，已保留在完整输出合同；editable_candidate可能隐藏这些值。它们不是source为display的报表专用计算表达式，不能要求删除或重复编制。所有真实输出列仍需保留；若已证明列的实际原文或资金阶段有具体矛盾，指出该真实原文和实际表达式反例，不用对只读别名提交补丁。'} if readonly_aliases else {}),
                 **({'case_archive_draft':archived_aliases} if archived_aliases else {}))
             layout=scoped_layout(reply);validate(layout)
             self.state['adaptive_output_contract']=layout
