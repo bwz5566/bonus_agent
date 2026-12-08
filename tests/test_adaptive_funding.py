@@ -87,6 +87,67 @@ def test_residual_funding_consumes_actual_closed_membership_proof_from_other_sou
     assert exc.value.owner=='hold_policy' and exc.value.details['failure_code']=='paired_membership_authority'
 
 
+def test_text_membership_condition_projects_only_a_unique_physical_approved_predicate():
+    from types import SimpleNamespace
+    from bonus_agent.adaptive_paired_category import actual_paired_source_contracts,reviewed_membership_projections
+    from bonus_agent.adaptive_funding import required_membership_binding,normalize_required_membership_binding
+    from bonus_agent.adaptive_rules import literal_branch_pair
+    from bonus_agent.adaptive_review_packets import project_program_owned_review
+    rules=source_rules();rules['f']['quote']='项目订单存在未回款，冻结金额=项目奖金总金额；项目订单全部已回款，冻结金额='+rules['f']['formula']
+    pair=literal_branch_pair(rules['f']['quote']);assert pair;rules['f']['paired_formula']=pair
+    rules['AUTH']={'quote':'按欠款清单标记不发。','source':{'file':'guide.md','where':'第3行'},'unit':'U','phase':'coefficient_policy'}
+    rules['BIND']={'quote':'按月份及订单编号匹配实际欠款清单。','source':rules['AUTH']['source'],'unit':'U','phase':'reference_mapping'}
+    rules['LIST']={'quote':'项目存在未回款，整个项目冻结奖金发放','source':{'file':'list.xlsx','where':'register!D1'},'phase':'hold_policy'}
+    main={'fields':{'month':{'kind':'month'},'order':{'kind':'id'},'paid':{'kind':'text'}},'sources':[{'sheet':'main','header_row':1,'columns':{'month':'A','order':'B','paid':'C'}}]}
+    listing={'fields':{'m':{'kind':'month','rules':['BIND']},'o':{'kind':'id','rules':['BIND']}},'sources':[{'sheet':'list','header_row':1,'columns':{'m':'A','o':'B'}}],
+        'grain':{'kind':'unique','keys':['m','o'],'rules':['BIND']},'rules':['BIND']}
+    scope={'population':{'dataset':'record','keys':['month','order']},'datasets':{'record':main}};datasets={**scope['datasets'],'outstanding':listing}
+    def sheet(src):
+        return SimpleNamespace(file='main.xlsx' if src['sheet']=='main' else 'list.xlsx',name='orders' if src['sheet']=='main' else 'register',header_values=lambda s:['月份','订单编号','回款状态'])
+    cat=SimpleNamespace(sheet=sheet)
+    groups={('202701','A'):[SimpleNamespace(values={'month':'202701','order':'A','paid':'未回款'},source='row1')],
+            ('202702','A'):[SimpleNamespace(values={'month':'202702','order':'A','paid':'已回款'},source='row2')]}
+    prog=SimpleNamespace(prepare_population=lambda:(groups,{}),inputs=SimpleNamespace(datasets={'outstanding':SimpleNamespace(rows=[SimpleNamespace(values={'m':'202701','o':'A'})])}))
+    predicate={'op':'gt','args':[{'query':{'dataset':'outstanding','aggregate':'count','match':{'m':{'key':'month'},'o':{'key':'order'}},'empty':'zero','nulls':'ignore'}},0]}
+    text_metric={**metric('名单分类',{'op':'if','args':[predicate,'冻结','不冻结']},'text'),'rules':['AUTH'],'owner':'coefficient_policy'}
+    metrics={'source:record:paid':{**metric('回款状态',unique('paid'),'text'),'owner':'scope_mapping'},'label':text_metric}
+    def project(m=metrics,r=rules):return reviewed_membership_projections(cat,scope,datasets,m,{'f':pair},r,prog,include_linked_metric_authority=True)
+    assert 'membership' not in actual_paired_source_contracts(cat,scope,datasets,metrics,{'f':pair},rules,prog,include_linked_metric_authority=True)['f']
+    before=deepcopy(metrics);projection=project();assert projection and before==metrics and projection==project()
+    mid=projection['proofs']['f']['metric'];assert projection['metrics'][mid]['expr']==predicate and projection['metrics'][mid]['type']=='bool'
+    proof=projection['proofs']['f']['actual_membership_evidence'];assert proof['matched_objects']==1 and proof['actual_objects']==2 and proof['source_status_objectwise_agrees']
+    expanded={**metrics,**projection['metrics']};condition=actual_paired_source_contracts(cat,scope,datasets,expanded,{'f':pair},rules,prog,include_linked_metric_authority=True)['f']
+    assert required_membership_binding(condition)==mid and project(expanded) is None
+    plan=recognize_residual_funding(rules={k:v for k,v in rules.items() if v['phase']=='hold_policy' and k!='LIST'});assert plan
+    upstream={'metrics':{**expanded,'amount':metric('金额',100),'rate':metric('费率',.1),'qc':metric('质检系数',.9),'storage':metric('滞留系数',.8)}}
+    bound={'gross_symbols':{'基数':ref('amount'),'费率':ref('rate')},'risk_symbols':{'奖金总额':ref(plan['ids']['gross']),'质检系数':ref('qc'),'滞留系数':ref('storage')},'freeze_flag':plan['ids']['freeze']}
+    assert normalize_required_membership_binding(bound,condition)==mid and bound['freeze_flag']==mid
+    no_flag={k:v for k,v in bound.items() if k!='freeze_flag'};normalize_required_membership_binding(no_flag,condition);assert no_flag==bound
+    readable,readonly=project_program_owned_review(bound,[{'path':['freeze_flag'],'value':mid,'source':{'actual_membership':proof}}],owner='hold_policy')
+    assert 'freeze_flag' not in readable and readonly['full_candidate_digest']==fingerprint(bound)
+    result=build_residual_funding(plan,rules,upstream,bound,physical_condition=condition)
+    replay_residual_funding(plan,rules,upstream,result,physical_condition=condition)
+    for labels in ('action_reversed','status_reversed','irrelevant','same','partial_key','constant'):
+        wrong=deepcopy(metrics);args=wrong['label']['expr']['args']
+        if labels=='action_reversed':args[1:]=['不冻结','冻结']
+        elif labels=='status_reversed':args[1:]=['已回款','未回款']
+        elif labels=='irrelevant':args[1:]=['发放','不发放']
+        elif labels=='same':args[1:]=['冻结','冻结']
+        elif labels=='partial_key':del args[0]['args'][0]['query']['match']['m']
+        else:args[0]=True
+        assert project(wrong) is None, labels
+    status=deepcopy(metrics);status['label']['expr']['args'][1:]=['未回款','已回款'];assert project(status)
+    ambiguous={**metrics,'duplicate':deepcopy(text_metric)};assert project(ambiguous) is None
+    unrelated=deepcopy(rules);unrelated['AUTH']['unit']='different';assert project(r=unrelated) is None
+    # The same customer/order in a new month is not the same list member.
+    # If the source status actually disagrees and the original source has
+    # not established a closed-list precedence, do not fix it by choosing
+    # the observed text or arbitrarily selecting a Boolean.
+    groups[('202702','A')][0].values['paid']='未回款';assert project() is None
+    proposal={'gross_symbols':{},'risk_symbols':{},'freeze_flag':'actual_choice'}
+    assert normalize_required_membership_binding(proposal,{'membership':{'authority_proved':False,'metric_candidates':{mid:{}}}}) is None and proposal['freeze_flag']=='actual_choice'
+
+
 def test_reviewed_residual_companions_prove_whole_conditions_and_duplicate_formula():
     from bonus_agent.adaptive_funding import complete_residual_companions
     from bonus_agent.adaptive_rules import literal_branch_pair

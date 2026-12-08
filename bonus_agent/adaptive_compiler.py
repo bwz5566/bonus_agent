@@ -4746,6 +4746,8 @@ def replay_basis(catalog,saved,period):
     if 'source_attributes' in parts and parts['source_attributes'].get('metrics')!=attrs:
         raise ProgramError('底层原始属性与实际唯一粒度合同不一致',owner='scope_mapping',kind='binding')
     fragment['metrics'].update(attrs);source_plan=None
+    if 'source_condition_projections' in parts and (saved.get('residual_condition_evidence_version')!='actual_paired_source_v1' or not str(parts['hold_policy']['funding']['total']).startswith('source_funding:')):
+        raise ProgramError('已保存名单分类条件没有对应的原文资金分支，必须重新核验',owner='hold_policy',kind='coverage')
     for phase in METRIC_PHASES:
         if phase=='hold_policy' and str(parts[phase]['funding']['total']).startswith('source_funding:'):
             source_plan=recognize_residual_funding(_clauses_for(obligations,phase))
@@ -4758,9 +4760,14 @@ def replay_basis(catalog,saved,period):
             physical_condition=None
             if saved.get('residual_condition_evidence_version') is not None:
                 if saved['residual_condition_evidence_version']!='actual_paired_source_v1':raise ProgramError('已保存资金条件证据版本不可识别',owner=phase,kind='coverage')
-                from bonus_agent.adaptive_paired_category import actual_paired_source_contracts
+                from bonus_agent.adaptive_paired_category import actual_paired_source_contracts,reviewed_membership_projections
                 legacy=source_plan['legacy'];pair=obligations[legacy].get('paired_formula')
                 condition_probe=_compile_prefix(catalog,datasets,scope['population'],_empty_fragment(),period,calculate=False,allow_unbound=True)
+                if 'source_condition_projections' in parts:
+                    actual=reviewed_membership_projections(catalog,scope,datasets,fragment['metrics'],{legacy:pair} if pair else {},obligations,condition_probe,include_linked_metric_authority=linked_metric_authority)
+                    if actual is None or actual!=parts['source_condition_projections']:
+                        raise ProgramError('已保存分类条件无法从本批原文、实际完整键名单及上游已审核指标重现，必须返回真实条件绑定',owner=phase,kind='coverage',rules=[legacy])
+                    _merge_map(fragment['metrics'],actual['metrics'],'原件名单分类布尔条件',phase)
                 physical_condition=actual_paired_source_contracts(catalog,scope,datasets,fragment['metrics'],{legacy:pair} if pair else {},obligations,condition_probe,include_linked_metric_authority=linked_metric_authority).get(legacy)
                 if not physical_condition:raise ProgramError('已保存资金条件的当前实际物理来源证明不能重现，需要返回实际条件绑定节点',owner=phase,kind='coverage',rules=[legacy])
             replay_residual_funding(source_plan,obligations,fragment,parts[phase],physical_condition=physical_condition)
@@ -5944,11 +5951,21 @@ class AdaptiveCompiler:
                 compiled={};physical_condition=None
                 legacy=source_funding['legacy']
                 if pair:=rules[legacy].get('paired_formula'):
-                    from bonus_agent.adaptive_paired_category import actual_paired_source_contracts
+                    from bonus_agent.adaptive_paired_category import actual_paired_source_contracts,reviewed_membership_projections
                     condition_probe=_compile_prefix(cat,datasets,scope['population'],_empty_fragment(),period,calculate=False,allow_unbound=True)
+                    projection=reviewed_membership_projections(cat,scope,datasets,aggregate['metrics'],{legacy:pair},rules,condition_probe,include_linked_metric_authority=True)
+                    if projection:
+                        parts['source_condition_projections']=deepcopy(projection)
+                        _merge_map(aggregate['metrics'],projection['metrics'],'原件名单分类布尔条件',phase)
+                        self.event('adaptive/hold_policy/actual_membership_condition',True,{'actual_proof':projection,'action':'保留原文字标记；复用当前原件完整项目键匹配的真实IF判断，不以文字、金额或默认值猜测资金条件。'})
                     physical_condition=actual_paired_source_contracts(cat,scope,datasets,aggregate['metrics'],{legacy:pair},rules,condition_probe,include_linked_metric_authority=True).get(legacy)
                     if physical_condition:semantic_meta['residual_condition_evidence_version']='actual_paired_source_v1'
+                from bonus_agent.adaptive_funding import required_membership_binding,normalize_required_membership_binding
+                required_flag=required_membership_binding(physical_condition)
+                readonly=[{'path':['freeze_flag'],'value':required_flag,'source':{'kind':'unique_actual_authoritative_complete_membership',
+                    'actual_paired_source_contract':physical_condition,**({'upstream_categorical_projection':parts['source_condition_projections']['proofs'][legacy]} if 'source_condition_projections' in parts else {})}}] if required_flag is not None else None
                 def valid_binding(v):
+                    normalize_required_membership_binding(v,physical_condition)
                     sig=fingerprint(v)
                     if sig in compiled:return
                     candidate=build_residual_funding(source_funding,rules,aggregate,v,physical_condition=physical_condition)
@@ -5961,12 +5978,15 @@ class AdaptiveCompiler:
                      'unconditional_hold_formula':rules[source_funding['risk']]['formula'],
                      'verified_metrics':{k:{'label':m['label'],'type':m.get('type'),'rules':m['rules'],'expr':m['expr']} for k,m in aggregate['metrics'].items() if m.get('type') in ('number','bool')},
                      **({'actual_paired_source_contracts':{legacy:physical_condition}} if physical_condition else {}),
+                     **({'program_required_freeze_flag':required_flag} if required_flag is not None else {}),
                      **_source_context(cat,units,phase_rules)},
                     '仅绑定真实原文两个金额算式的完整符号，以及已核验的冻结条件布尔指标。程序已从原文证明总额、每项目无条件暂扣、命中冻结条件时的剩余余额、资金守恒及项目舍入的明确拓扑。'
                     '不要编制额外金额公式、检查、参数或分支；冻结影响发放而非提成总额，正负全部按原文照算。'
                     'gross_symbols中每个原文非数字符号指向verified_metrics的实际数值ID；risk_symbols中的总额符号必须引用source_structure.ids.gross，其余为已核验实际系数。freeze_flag引用真实条件布尔指标。'
                     '输出{"gross_symbols":{"原文符号":{"ref":"实际指标ID"}},"risk_symbols":{"原文符号":{"ref":"实际指标ID"}},"freeze_flag":"实际布尔指标ID"}。独立复核只核对实际来源和符号绑定，不将总额改成应发金额。'
-                    +(' actual_paired_source_contracts是真实当前完整键名单/物理状态证明；若membership.authority_proved=true，使用其实际metric_candidates中的完整键成员布尔指标，不以明细状态名字或金额相似替换；原文两个资金分支均须保留。' if physical_condition else ''),valid_binding)
+                    +(' actual_paired_source_contracts是真实当前完整键名单/物理状态证明；若membership.authority_proved=true，使用其实际metric_candidates中的完整键成员布尔指标，不以明细状态名字或金额相似替换；原文两个资金分支均须保留。' if physical_condition else '')
+                    +(' program_required_freeze_flag是本批原件唯一已证明的名单输入条件，程序自动安装；允许省略该字段，只需编制两个金额符号。source_structure.ids是资金输出而不是冻结输入。独立审核应核对只读条件的实际来源，不用输出金额替代名单成员判断。' if required_flag is not None else ''),valid_binding,
+                    **({'review_readonly_fields':readonly,'review_instructions':'独立核对当前真实资金符号与已有实际数值指标。program_owned_candidate_fields中freeze_flag是程序由完整真实项目键、原文名单权限及当前实际覆盖核对独立确定的只读输入，完整合同包含该字段；检查实际证据及金额符号，不能把它当遗漏的编制字段或改成资金输出、文字状态。对确有原件冲突的条件必须给出具体证据。'} if readonly else {}))
                 valid_binding(binding)
                 merged,validated_digest,validated_result=compiled[fingerprint(binding)]
                 validated_basis=(validated_digest,validated_result)
@@ -7285,6 +7305,7 @@ class AdaptiveCompiler:
         fragment=_empty_fragment()
         fragment['metrics'].update(saved['parts'].get('source_attributes',{}).get('metrics',{}))
         for phase in METRIC_PHASES:_merge_fragment(fragment,saved['parts'][phase],phase)
+        _merge_map(fragment['metrics'],saved['parts'].get('source_condition_projections',{}).get('metrics',{}),'已核验原件名单分类布尔条件','export')
         _merge_map(fragment['metrics'],saved['parts'].get('report_metrics',{}).get('metrics',{}),'已核验输出记录数','export')
         personal=settlement.get('person_basis') or {};person_plan=settlement.get('person_plan') or {};pm=person_plan.get('program',{}).get('metrics',{});pk=personal.get('key_fields',[])
         parameter_ids={**fragment['parameters'],**self.state['adaptive_roster_contract'].get('parameters',{})}

@@ -217,6 +217,65 @@ def actual_paired_source_contracts(catalog,scope,datasets,metrics,pairs,obligati
             for rid in sorted(set(categories)|set(memberships))}
 
 
+def reviewed_membership_projections(catalog,scope,datasets,metrics,pairs,obligations,program,*,include_linked_metric_authority=False):
+    """Expose a proved upstream categorical membership predicate as Boolean.
+
+    The reviewed text metric stays unchanged for reporting. Its exact IF
+    predicate can be consumed by a downstream funding branch only if the
+    actual complete-key list, its original authority and the original two
+    conditions prove that predicate. Neither a metric name nor a text
+    value's truthiness is an executable funding condition. Saved proofs are
+    reconstructed from the current upstream contract and original files.
+    """
+    from bonus_agent.adaptive_rules import normalized
+    from bonus_agent.recovery import fingerprint
+    if not pairs:return None
+    original=actual_paired_source_contracts(catalog,scope,datasets,metrics,pairs,obligations,program,
+        include_linked_metric_authority=include_linked_metric_authority)
+    proposed={};origins={}
+    for mid,m in metrics.items():
+        expr=m.get('expr');rids=m.get('rules',[])
+        if m.get('type')!='text' or not rids or not isinstance(m.get('owner'),str) or not isinstance(m.get('label'),str) or not isinstance(expr,dict) or set(expr)!={'op','args'} or expr['op']!='if':continue
+        args=expr['args']
+        if not isinstance(args,list) or len(args)!=3:continue
+        pred,yes,no=args
+        if not isinstance(pred,dict) or not all(isinstance(v,str) and v.strip() for v in (yes,no)) or normalized(yes)==normalized(no):continue
+        ident='source_condition:'+fingerprint({'origin':mid,'actual_if':expr,'rules':rids})[:20]
+        if ident in metrics or ident in proposed:continue
+        proposed[ident]={'label':m['label']+'（原件完整名单成员布尔条件）','expr':deepcopy(pred),'type':'bool','rules':list(rids),'owner':m['owner']}
+        origins[ident]={'origin_metric':mid,'actual_if':deepcopy(expr),'actual_labels':[yes,no]}
+    if not proposed:return None
+    all_proofs=actual_paired_source_contracts(catalog,scope,datasets,{**metrics,**proposed},pairs,obligations,program,
+        include_linked_metric_authority=include_linked_metric_authority)
+    accepted={};proofs={}
+    for rid,pair in pairs.items():
+        if original.get(rid,{}).get('membership',{}).get('authority_proved'):continue
+        member=all_proofs.get(rid,{}).get('membership',{})
+        if not member.get('authority_proved'):continue
+        candidates=member['metric_candidates']
+        # A genuine alternative executable list predicate must not be
+        # disambiguated by a convenient display label or matching totals.
+        if len(candidates)!=1:continue
+        ident=next(iter(candidates))
+        if ident not in proposed:continue
+        origin=origins[ident];yes,no=map(normalized,origin['actual_labels']);labels=_labels(pair);i=member['incomplete_condition_index']
+        if labels and [yes,no]==[normalized(labels[i]),normalized(labels[1-i])]:
+            label_proof={'kind':'literal_complementary_condition_labels','actual_rule':rid,'actual_labels':origin['actual_labels']}
+        else:
+            # The worksheet proof already identifies the action on the
+            # incomplete class. The exact action/negated-action labels may
+            # present the SAME predicate (e.g. 冻结/不冻结). Do not mistake a
+            # substring of "冻结奖金发放" such as 发放 for the action, or
+            # reverse the polarity of an approved membership test.
+            action_rules={k:q for k,q in member['worksheet_rules'].items()
+                if yes in re.findall(r'冻结|不发放|不发',normalized(q))}
+            if no!='不'+yes or yes.startswith('不') or not action_rules:continue
+            label_proof={'kind':'literal_action_and_its_negation','actual_action':yes,'actual_worksheet_rules':action_rules,'actual_labels':origin['actual_labels']}
+        accepted[ident]=proposed[ident];proofs[rid]={'metric':ident,**origin,'label_proof':label_proof,'actual_membership_evidence':member}
+    if not accepted:return None
+    return {'metrics':accepted,'proofs':proofs}
+
+
 PAIRED_SOURCE_GUIDANCE=('原文互补双分支条件必须绑定完整IF及两个金额算式；actual_paired_source_contracts包含当前逐对象实际来源证明。membership.authority_proved=true表示原文已授权完整键名单成员判断，优先直接使用metric_candidates中的真实布尔指标（成员=true、非成员=false；也允许同一布尔指标明确true/false的两分支保护）。'
     'source_status_objectwise_agrees=true证明本批明细状态与授权名单逐对象完全相同，不要凭假设另一批可能冲突就要求改变当前金额；两种实际条件确实等价才可按当前原件复核。原文优先名单；实际有冲突且未明确哪份优先须提问。'
     'category.exhaustive=true且不存在冲突的名单授权时，可直接按物理状态与两类原文字面值比较，或同源第二类保护、未知分支null。nullable不代表本批实际有空白。actual_existing_formula_dependencies给出已编译金额的真实算式；结构完全相同的分支可以直接引用，不需重复展开。symbols只需绑定两条金额算式的实际因子，条件由IF独立验证；若明确绑定原文两个条件符号，只允许与实际谓词及其真实互补布尔指标一致。')

@@ -321,6 +321,25 @@ def complete_residual_companions(plan,rules,decision):
     return result
 
 
+def required_membership_binding(physical_condition):
+    """A single physically proved, authoritative list is a fixed input.
+
+    Do not resolve genuine disputes or alternate executable predicates by
+    their names or their current aggregate amounts.
+    """
+    proof=(physical_condition or {}).get('membership',{})
+    candidates=proof.get('metric_candidates',{})
+    return next(iter(candidates)) if proof.get('authority_proved') and len(candidates)==1 else None
+
+
+def normalize_required_membership_binding(binding,physical_condition):
+    flag=required_membership_binding(physical_condition)
+    if flag is not None:
+        contract(binding,required=('gross_symbols','risk_symbols'),optional=('freeze_flag',),label='原文资金符号绑定',owner='hold_policy')
+        binding['freeze_flag']=flag
+    return flag
+
+
 def build_residual_funding(plan,rules,available,binding,*,physical_condition=None):
     owner='hold_policy';ids=plan['ids'];labels=plan['labels']
     if plan.get('unclassified_rules'):raise ProgramError('资金图存在尚未独立核验的真实补充义务',owner=owner,kind='coverage',rules=plan['unclassified_rules'])
