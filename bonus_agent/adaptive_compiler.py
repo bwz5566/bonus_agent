@@ -247,12 +247,12 @@ def normalize_calculation_phases(catalog,units,obligations,*,legacy_role_units=F
     # description of a single row. Require actual person/allocation purpose
     # AND a complete 100%-conserving native matrix before rerouting.
     role_tables=set()
-    from bonus_agent.adaptive_role_units import role_unit_policy,table_policies
+    from bonus_agent.adaptive_role_units import role_rule_policy,table_policies
     if legacy_role_units:
         default_context={r:v for r,v in obligations.items() if not units[v['unit']].get('table') and re.search(r'角色|分成|份额|比例',v['quote'])
                          and re.search(r'未标|未注明|无单位|裸数|默认',v['quote']) and re.search(r'百分数|百分比|%',v['quote'])}
     else:
-        default_context={r:v for r,v in obligations.items() if not units[v['unit']].get('table') and not v.get('formula') and (role_unit_policy(v['quote']) or v.get('source_effect')=='role_table_unit_descriptor')}
+        default_context={r:v for r,v in obligations.items() if not units[v['unit']].get('table') and (role_rule_policy(v) or (not v.get('formula') and v.get('source_effect')=='role_table_unit_descriptor'))}
     for tid,t in catalog.tables.items():
         if tid in tables or len(t.rows)<3:continue
         role_context=normalized(t.title+' '+str(t.rows[0]))
@@ -4660,15 +4660,16 @@ def source_semantic_recognizers(version=None):
     from bonus_agent.adaptive_binding_evidence import source_binding_demand
     from bonus_agent.adaptive_rounding_contract import shared_rounding_spans
     from bonus_agent.adaptive_source_assertions import assertion_spans
-    from bonus_agent.adaptive_role_units import role_unit_policy_spans
+    from bonus_agent.adaptive_role_units import role_unit_policy_spans,role_product_policy
     return {**({} if version=='actual_source_effects_v3' else {'physical_binding':source_binding_demand}),
             **({} if version in ('actual_source_effects_v3','actual_source_effects_v4') else {'shared_rounding':shared_rounding_spans}),
              **({} if version in ('actual_source_effects_v3','actual_source_effects_v4','actual_source_effects_v5') else {'source_assertions':lambda raw,unit=None:assertion_spans(raw,unit=unit,include_schema_lookup=version!='actual_source_effects_v6',include_reference_evidence=version not in LEGACY_SEMANTIC_VERSIONS)}),
              **({} if version in LEGACY_ROLE_UNIT_VERSIONS else {'role_units':role_unit_policy_spans}),
-             **({'self_document_scope':True} if version in (None,'actual_source_effects_v11','actual_source_effects_v12','actual_source_effects_v13','actual_source_effects_v14') else {}),
-             **({'self_document_nonreplacement':True} if version in (None,'actual_source_effects_v12','actual_source_effects_v13','actual_source_effects_v14') else {}),
-             **({'role_table_unit_descriptor':True} if version in (None,'actual_source_effects_v13','actual_source_effects_v14') else {}),
-             **({'self_document_registered_scope':True} if version in (None,'actual_source_effects_v14') else {}),
+             **({'self_document_scope':True} if version in (None,'actual_source_effects_v11','actual_source_effects_v12','actual_source_effects_v13','actual_source_effects_v14','actual_source_effects_v15') else {}),
+             **({'self_document_nonreplacement':True} if version in (None,'actual_source_effects_v12','actual_source_effects_v13','actual_source_effects_v14','actual_source_effects_v15') else {}),
+             **({'role_table_unit_descriptor':True} if version in (None,'actual_source_effects_v13','actual_source_effects_v14','actual_source_effects_v15') else {}),
+             **({'self_document_registered_scope':True} if version in (None,'actual_source_effects_v14','actual_source_effects_v15') else {}),
+             **({'role_product':role_product_policy} if version in (None,'actual_source_effects_v15') else {}),
              'group_budget':_group_budget_definition,'reference_ratio':_reference_amount_definition,
             'history_average':_standalone_year_to_object_average,'history_constraint':_history_window_prohibition,
             'literal_category':_literal_category_clause,'elapsed_category':_elapsed_category_clause}
@@ -4699,7 +4700,7 @@ def canonicalize_reviewed_rule_proposals(catalog,units,proposals,*,semantic_witn
     # The actual scoped default unit is needed when proving the native role
     # matrix, before classifying its numeric rows. Old frozen contracts never
     # acquire a new policy; their exact semantic version controls this proof.
-    descriptor_witness={uid:part for uid,part in witness['units'].items() if any(e['effect']=='role_table_unit_descriptor' for e in part['effects'])}
+    descriptor_witness={uid:part for uid,part in witness['units'].items() if any(e['effect'] in ('role_table_unit_descriptor','recipient_role_product_policy') for e in part['effects'])}
     if descriptor_witness:apply_source_effects(obligations,{'units':descriptor_witness})
     normalize_calculation_phases(catalog,executable,obligations,legacy_role_units=version in LEGACY_ROLE_UNIT_VERSIONS)
     normalize_direct_primary_phases(units,obligations)
@@ -4709,7 +4710,7 @@ def canonicalize_reviewed_rule_proposals(catalog,units,proposals,*,semantic_witn
     # dependency routing AFTER those table effects too. Otherwise a factor
     # table can be moved behind the formula that needs it.
     if any('primary_grain_roles' in u for u in units.values()):normalize_direct_primary_phases(units,obligations)
-    if version in ('actual_source_effects_v10','actual_source_effects_v11','actual_source_effects_v12','actual_source_effects_v13','actual_source_effects_v14'):
+    if version in ('actual_source_effects_v10','actual_source_effects_v11','actual_source_effects_v12','actual_source_effects_v13','actual_source_effects_v14','actual_source_effects_v15'):
         from bonus_agent.adaptive_rules import literal_branch_pair
         for r in obligations.values():
             if r.get('formula') and (pair:=literal_branch_pair(r['quote'])):r['paired_formula']=pair
@@ -4776,7 +4777,7 @@ def replay_basis(catalog,saved,period):
     ref_rechecked=deepcopy(reference)
     from bonus_agent.adaptive_reference_evidence import prepare_authoritative_key_views,verify_policy_index_usage
     prepare_authoritative_key_views(catalog,scope,ref_rechecked,obligations)
-    if saved.get('source_semantic_version') in ('actual_source_effects_v9','actual_source_effects_v10','actual_source_effects_v11','actual_source_effects_v12','actual_source_effects_v13','actual_source_effects_v14'):
+    if saved.get('source_semantic_version') in ('actual_source_effects_v9','actual_source_effects_v10','actual_source_effects_v11','actual_source_effects_v12','actual_source_effects_v13','actual_source_effects_v14','actual_source_effects_v15'):
         from bonus_agent.adaptive_history import prepare_history_contract
         prepare_history_contract(catalog,saved['inventory'],obligations,period,scope,ref_rechecked,parent_period=saved.get('partition_parent_period'))
     reference_links=apply_actual_source_rule_links(catalog,scope,ref_rechecked['datasets'],obligations)
@@ -4837,7 +4838,7 @@ def replay_basis(catalog,saved,period):
     budget_source_version=saved.get('group_budget_source_version')
     if budget_source_version not in (None,'actual_normalized_month_budget_v1'):
         raise ProgramError('已保存月度预算来源证据版本不可识别',owner='coefficient_policy',kind='coverage')
-    grouped,_,grouped_proof=source_group_budget_coefficients(catalog,scope,datasets,units,obligations,attrs,parts['coefficient_policy']['schedules'],period,scope_probe,wide=saved.get('source_semantic_version') in ('actual_source_effects_v10','actual_source_effects_v11','actual_source_effects_v12','actual_source_effects_v13','actual_source_effects_v14'),normalized_month_axis=budget_source_version=='actual_normalized_month_budget_v1')
+    grouped,_,grouped_proof=source_group_budget_coefficients(catalog,scope,datasets,units,obligations,attrs,parts['coefficient_policy']['schedules'],period,scope_probe,wide=saved.get('source_semantic_version') in ('actual_source_effects_v10','actual_source_effects_v11','actual_source_effects_v12','actual_source_effects_v13','actual_source_effects_v14','actual_source_effects_v15'),normalized_month_axis=budget_source_version=='actual_normalized_month_budget_v1')
     if any(parts['coefficient_policy']['metrics'].get(k)!=v for k,v in grouped.items()):
         raise ProgramError('已保存分组销售及预算系数未使用实际原文分组和唯一参考关系',owner='coefficient_policy',kind='coverage')
     adjustments,_,_=source_reference_adjustments(catalog,scope,datasets,units,obligations,expected_history,parts['coefficient_policy']['schedules'],period=period,registered_list_membership=registered_list_enabled)
@@ -4851,7 +4852,7 @@ def replay_basis(catalog,saved,period):
     for phase in METRIC_PHASES:
         if phase=='hold_policy' and str(parts[phase]['funding']['total']).startswith('source_funding:'):
             source_plan=recognize_residual_funding(_clauses_for(obligations,phase))
-            if source_plan is None and saved.get('source_semantic_version') in ('actual_source_effects_v10','actual_source_effects_v11','actual_source_effects_v12','actual_source_effects_v13','actual_source_effects_v14'):
+            if source_plan is None and saved.get('source_semantic_version') in ('actual_source_effects_v10','actual_source_effects_v11','actual_source_effects_v12','actual_source_effects_v13','actual_source_effects_v14','actual_source_effects_v15'):
                 from bonus_agent.adaptive_funding import complete_residual_companions
                 source_plan=recognize_residual_funding(_clauses_for(obligations,phase),extended=True,allow_partial=True)
                 if source_plan and source_plan.get('unclassified_rules'):
@@ -4898,7 +4899,7 @@ def replay_basis(catalog,saved,period):
         'parameters':{k:ph for ph in METRIC_PHASES for k in parts[ph]['parameters']},'schedules':{k:ph for ph in METRIC_PHASES for k in parts[ph]['schedules']}}
     inputs=compile_inputs(catalog,datasets,fragment['parameters'],fragment['schedules'],period=period,owners=owners)
     p=CalculationProgram(inputs,plan,period)
-    if saved.get('source_semantic_version') in ('actual_source_effects_v10','actual_source_effects_v11','actual_source_effects_v12','actual_source_effects_v13','actual_source_effects_v14'):
+    if saved.get('source_semantic_version') in ('actual_source_effects_v10','actual_source_effects_v11','actual_source_effects_v12','actual_source_effects_v13','actual_source_effects_v14','actual_source_effects_v15'):
         from bonus_agent.endpoint_policy import verify_endpoint_usage
         layouts=native_interval_layouts(catalog)
         for phase in ('project_policy','coefficient_policy'):
@@ -4910,7 +4911,7 @@ def replay_basis(catalog,saved,period):
     for m in p.metrics.values():validate_numeric_literals(m['expr'],m['rules'],obligations,owner=m.get('owner','project_policy'))
     verify_parameter_usage(fragment['parameters'],fragment['schedules'],{'metrics':p.metrics,'population':p.population,'checks':p.checks},obligations,owner='hold_policy')
     financial_ids=_financial_metrics(p)
-    if saved.get('source_semantic_version') in ('actual_source_effects_v10','actual_source_effects_v11','actual_source_effects_v12','actual_source_effects_v13','actual_source_effects_v14'):
+    if saved.get('source_semantic_version') in ('actual_source_effects_v10','actual_source_effects_v11','actual_source_effects_v12','actual_source_effects_v13','actual_source_effects_v14','actual_source_effects_v15'):
         verify_explicit_group_scope(catalog,scope,obligations,p.metrics,financial_ids)
     verify_progressive_amounts(p.metrics,fragment['schedules'],obligations,financial_ids=financial_ids,catalog=catalog)
     unused=[v['metrics'][3] for v in grouped_proof.values() if v['metrics'][3] not in financial_ids]
@@ -5040,7 +5041,7 @@ def replay_settlement(catalog,saved,roster,period,*,basis=None,overrides=(),attr
         from bonus_agent.adaptive_role_units import verify_role_unit_consumers
         unit_proofs=verify_role_unit_consumers(catalog,obligations,roster,matrix)
     roster_plan=canonical_roster({k:roster[k] for k in ('roles','rounding','rules')},period)
-    if saved.get('source_semantic_version') in ('actual_source_effects_v9','actual_source_effects_v10','actual_source_effects_v11','actual_source_effects_v12','actual_source_effects_v13','actual_source_effects_v14'):
+    if saved.get('source_semantic_version') in ('actual_source_effects_v9','actual_source_effects_v10','actual_source_effects_v11','actual_source_effects_v12','actual_source_effects_v13','actual_source_effects_v14','actual_source_effects_v15'):
         from bonus_agent.adaptive_reference_evidence import validate_named_recipient_contract
         validate_named_recipient_contract(catalog,obligations,datasets,roster_plan['roles'])
     if stated:=roster.get('source_direct_attribution'):
@@ -6045,20 +6046,30 @@ class AdaptiveCompiler:
             funding_witness={}
             source_funding=recognize_residual_funding(phase_rules,diagnostic=funding_witness) if phase=='hold_policy' else None
             if phase=='hold_policy' and source_funding is None:
-                from bonus_agent.adaptive_funding import complete_residual_companions,signed_value_policy_proof
+                from bonus_agent.adaptive_funding import (complete_residual_companions,signed_value_policy_proof,
+                    proved_signed_companion_assignments,normalize_proved_signed_companions)
                 source_funding=recognize_residual_funding(phase_rules,diagnostic=funding_witness,extended=True,allow_partial=True)
                 if source_funding and source_funding.get('unclassified_rules'):
                     pending=source_funding;additional=pending['unclassified_rules']
+                    signed_proved=proved_signed_companion_assignments(phase_rules,additional)
+                    def valid_companions(v):
+                        normalize_proved_signed_companions(v,signed_proved)
+                        return complete_residual_companions(pending,phase_rules,v)
+                    signed_readonly=[{'path':['assignments',rid],'value':p['assignment'],'source':p['source']} for rid,p in signed_proved.items()]
                     decision=self.ask('adaptive/hold_policy/residual_companions',phase,
                         {'verified_topology':{k:v for k,v in pending.items() if k!='rules'},
                          'actual_original_core':{rid:phase_rules[rid]['quote'] for rid in phase_rules if rid not in additional},
                          'additional_original_clauses':{rid:{'quote':phase_rules[rid]['quote'],'formula':phase_rules[rid].get('formula')} for rid in additional},
-                         'actual_signed_value_policy_proofs':{rid:p for rid in additional if not phase_rules[rid].get('formula') and (p:=signed_value_policy_proof(phase_rules[rid]['quote']))}},
+                         'actual_signed_value_policy_proofs':{rid:p for rid in additional if not phase_rules[rid].get('formula') and (p:=signed_value_policy_proof(phase_rules[rid]['quote']))},
+                         'program_proved_signed_assignments':signed_proved},
                         '当前资金图的真实原文已经证明无条件扣减、条件暂扣余额、正常归属和舍入的共同结构。只核对未分类的真实补充原文，不能创造数值、改写条件或根据计算结果倒推。'
                         '逐条分配责任：same_risk_formula=重复声明同一实际扣减的完整字面公式，其余文字仅确认现有加法、余额条件、闭合；confirmed_same_graph=明确引用并沿用已展示的现行分类规则，不另增条件；signed_values=明确负值也按同一算式保留符号；separate=有新的独立扣减、条件、金额、舍入等，现有资金图不足。真实不同义务必须选separate，不能为求通过而丢弃。'
                         'actual_signed_value_policy_proofs含程序从完整原文核对的有符号算式和禁止擅自归零等保护语句；禁止归零不是另一个归零公式。该原文仍是实际资金和人员后续复算的义务。若还有真实独立动作，指出完整原文，不新增未写明的动作或字段。'
-                        '返回{"assignments":{"每个additional_original_clauses实际ID":{"quote":"完整真实原文","effect":"上述枚举","reason":"为何是同一原文义务或不同计算"}}}。独立复核逐条核对，不接受遗漏。重复字面公式随后还须通过程序实际结构等价验证。',
-                        lambda v:complete_residual_companions(pending,phase_rules,v))
+                        '返回{"assignments":{"每个additional_original_clauses实际ID":{"quote":"完整真实原文","effect":"上述枚举","reason":"为何是同一原文义务或不同计算"}}}。独立复核逐条核对，不接受遗漏。重复字面公式随后还须通过程序实际结构等价验证。'
+                        'program_proved_signed_assignments是程序已按完整原文证明的有符号运算责任，保留在完整合同；无需自行添加formula、actual_signed_value_policy_proofs或新增字段。',
+                        valid_companions,
+                        **({'review_readonly_fields':signed_readonly,
+                            'review_instructions':'核对剩余真实补充义务是否另有金额动作、例外或实际不同算式。program_owned_candidate_fields保留程序从完整原文逐段核验的同一有符号算式责任，完整合同已包含它；不可将禁止归零编成归零公式，也不用补写程序内部证明字段。人员汇总是否保留负号还会在真实人员计算中独立核验；本审核只核对资金补充原文责任。若实际原文明确另有义务，须指出对应真实条款和反例；否则无差异明确PASS。'} if signed_readonly else {}))
                     source_funding=complete_residual_companions(pending,phase_rules,decision)
                     if source_funding is not None:semantic_meta['residual_companion_contract']=decision
             if phase=='hold_policy' and source_funding is None:self.preflight_residual_funding_boundary(phase_rules,funding_witness)

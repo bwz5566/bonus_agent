@@ -257,7 +257,16 @@ def signed_value_policy_proof(quote):
     never removed. A new zero floor, absolute value, or extra deduction still
     requires its own actual financial contract.
     """
-    q=normalized(quote);subject=r'负(?:值|数|基数|金额|提成|奖金|的后续金额|的金额)'
+    # Source blocks retain Markdown/Word list punctuation. Remove only an
+    # actual presentation marker at the start of a physical line BEFORE
+    # whitespace normalization. A minus in a value or expression is not a
+    # list marker. Keep the full original quote and every removed marker.
+    markers=[]
+    def presentation(m):
+        markers.append(m['marker']);return ''
+    plain=re.sub(r'(?m)^[ \t]*(?P<marker>[-*+•][ \t]+|\d{1,3}[.)][ \t]+|\d{1,3}、[ \t]*|[（(]\d{1,3}[）)][ \t]+)(?=[^\r\n])',
+                 presentation,str(quote))
+    q=normalized(plain);subject=r'负(?:值|数|基数|金额|提成|奖金|的后续金额|的金额)'
     subjects=subject+r'(?:(?:或|和|及|、)'+subject+r')*'
     prohibit=r'(?:不得|不能|不应|不允许|禁止)';action=r'(?:归零|置零|记为0|设为0|取绝对值|改为正值)'
     negated=re.compile(r'(?:'+prohibit+r'(?:擅自|直接|一律)?(?:将|把)?'+subjects+r'|'+subjects+prohibit+r')(?:擅自|直接|一律)?'+action)
@@ -284,7 +293,31 @@ def signed_value_policy_proof(quote):
             if m:=re.fullmatch(r'(?:财务(?:原)?答复|财务确认)[:：][“"](.+)[”"]',span):span=m[1]
             if not positive.fullmatch(span):return None
     return {'kind':'same_signed_formula','actual_quote':quote,'actual_preserve_sign_statements':ordinary,
-        'actual_prohibitions_against_changing_sign':protected,'does_not_add_new_money_action':True}
+        'actual_prohibitions_against_changing_sign':protected,'does_not_add_new_money_action':True,
+        **({'actual_presentation_markers':markers} if markers else {})}
+
+
+def proved_signed_companion_assignments(rules,additional):
+    """Only a complete, separately verified same-formula sign policy is fixed.
+
+    The strict prohibition path in signed_value_policy_proof checks EVERY
+    other statement; older broad sign hints remain editable. The actual
+    funding graph and downstream person computation must still be verified.
+    """
+    result={}
+    for rid in additional:
+        r=rules[rid]
+        if r.get('formula') or not (p:=signed_value_policy_proof(r['quote'])) or not p['actual_prohibitions_against_changing_sign']:continue
+        result[rid]={'assignment':{'quote':r['quote'],'effect':'signed_values',
+             'reason':'原文每段均明确同一金额算式保留符号或禁止擅自改变负号；不新增独立扣减、条件或金额，资金及人员仍须按真实算式复算。'},
+             'source':p}
+    return result
+
+
+def normalize_proved_signed_companions(decision,proved):
+    if isinstance(decision,dict) and isinstance(decision.get('assignments'),dict):
+        for rid,p in proved.items():decision['assignments'][rid]=deepcopy(p['assignment'])
+    return decision
 
 
 def complete_residual_companions(plan,rules,decision):

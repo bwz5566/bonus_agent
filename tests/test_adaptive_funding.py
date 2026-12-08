@@ -191,6 +191,36 @@ def test_signed_money_prohibitions_do_not_become_positive_zero_operations(quote)
         with pytest.raises(ProgramError):complete_residual_companions(plan,r,decision)
 
 
+@pytest.mark.parametrize('marker',['- ','* ','+ ','• ','12. ','7、','（3） '])
+def test_actual_presentation_markers_are_not_money_actions(marker):
+    from bonus_agent.adaptive_funding import (signed_value_policy_proof,proved_signed_companion_assignments,
+        normalize_proved_signed_companions,complete_residual_companions)
+    from bonus_agent.adaptive_review_packets import project_program_owned_review
+    quote=marker+'负提成按原公式保留符号。财务原答复：“负值按同一公式进入暂扣、可分配和人员汇总”。不能将负提成或负的后续金额擅自归零。'
+    proof=signed_value_policy_proof(quote)
+    assert proof and proof['actual_quote']==quote and proof['actual_presentation_markers']==[marker]
+    rule={'quote':quote,'formula':None}
+    good={'signed':rule};proved=proved_signed_companion_assignments(good,['signed'])
+    draft={'assignments':{'signed':{'quote':quote,'effect':'separate','reason':'incorrect','formula':'invented'}}}
+    normalize_proved_signed_companions(draft,proved)
+    assert draft['assignments']['signed']['effect']=='signed_values' and 'formula' not in draft['assignments']['signed']
+    assert complete_residual_companions({'unclassified_rules':['signed']},good,draft)['companion_rules']==['signed']
+    fields=[{'path':['assignments','signed'],'value':proved['signed']['assignment'],'source':proved['signed']['source']}]
+    editable,witness=project_program_owned_review(draft,fields,owner='hold_policy')
+    assert editable=={'assignments':{}} and witness['fields'][0]['source']['actual_quote']==quote
+    for extra in ('另扣50元。','部分负值归零。','负奖金另行分配。','员工低于0则不计算。'):
+        bad={'signed':{**rule,'quote':quote+extra}}
+        assert not signed_value_policy_proof(bad['signed']['quote'])
+        assert not proved_signed_companion_assignments(bad,['signed'])
+
+
+def test_actual_negative_numeric_expression_is_not_a_presentation_marker():
+    from bonus_agent.adaptive_funding import signed_value_policy_proof,proved_signed_companion_assignments
+    quote='-100元奖励按原公式保留符号。不能将负奖金归零。'
+    assert not signed_value_policy_proof(quote)
+    assert not proved_signed_companion_assignments({'r':{'quote':quote,'formula':None}},['r'])
+
+
 def test_complete_funding_core_reassesses_only_real_extra_obligations_once():
     from bonus_agent.adaptive_compiler import AdaptiveCompiler
     from bonus_agent.commission_sources import Catalog

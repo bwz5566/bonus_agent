@@ -18,10 +18,10 @@ from bonus_agent.recovery import fingerprint
 from bonus_core.engine.adaptive import ProgramError,contract
 
 
-SOURCE_SEMANTIC_VERSION='actual_source_effects_v14'
+SOURCE_SEMANTIC_VERSION='actual_source_effects_v15'
 LEGACY_ROLE_UNIT_VERSIONS=frozenset(('actual_source_effects_v3','actual_source_effects_v4','actual_source_effects_v5','actual_source_effects_v6','actual_source_effects_v7'))
 LEGACY_SEMANTIC_VERSIONS=LEGACY_ROLE_UNIT_VERSIONS|{'actual_source_effects_v8'}
-SUPPORTED_SEMANTIC_VERSIONS=LEGACY_SEMANTIC_VERSIONS|{'actual_source_effects_v9','actual_source_effects_v10','actual_source_effects_v11','actual_source_effects_v12','actual_source_effects_v13',SOURCE_SEMANTIC_VERSION}
+SUPPORTED_SEMANTIC_VERSIONS=LEGACY_SEMANTIC_VERSIONS|{'actual_source_effects_v9','actual_source_effects_v10','actual_source_effects_v11','actual_source_effects_v12','actual_source_effects_v13','actual_source_effects_v14',SOURCE_SEMANTIC_VERSION}
 PRIMARY_ENTITIES=r'项目|合同|订单|对象|主对象|交易'
 _STAGES={
     'authority':('reference_mapping','source','validation','validation'),
@@ -53,6 +53,7 @@ _STAGES={
     'recipient_unassigned':('roster','person','assignment','policy'),
     'recipient_role_directory':('roster','person','assignment','policy'),
     'role_unit_policy':('roster','person','parameter','policy'),
+    'recipient_role_product_policy':('roster','person','assignment','policy'),
     'role_table_unit_descriptor':('roster','person','parameter','table'),
     'shared_rounding_contract':('roster','person','validation','validation'),
     'shared_rounding_display':('roster','person','validation','validation'),
@@ -270,6 +271,8 @@ def source_unit_effects(unit,recognizers):
     # grain or force a coefficient out of its actual direct-primary phase.
     direct=unit.get('primary_grain')=='direct_recipient_primary'
     def eligible(effect):return effect and (not direct or effect['effect'] in ('authority','reference_scope_observation','preserve_source_null','self_document_nonreplacement_guard'))
+    if not direct and recognizers.get('role_product') and (product:=recognizers['role_product'](raw)):
+        return [_effect(raw,0,len(raw),'recipient_role_product_policy',detail=product)]
     if proof:=_confirmed_marker_provenance(unit,raw):
         return [_effect(raw,0,len(raw),'confirmed_marker_provenance',detail=deepcopy(proof))]
     # A heading and its fully proved actual role/duty dictionary are one
@@ -693,6 +696,8 @@ def source_rule_review_instructions(packet):
         focused.append('实际补充说明的非替代边界：本句的主语是文档、动作是仅补充某一口径且不替代其他制度；protected_topics中的冻结、计算基数等只是被保留的原制度主题，不是本句发出的扣款或新公式。登记为source/validation，后续按实际原件分别核验、执行其他规则；若同段另有真实金额动作须保留，不得把其他真实条款省略或授权缺失口径。')
     if any(e.get('effect')=='role_table_unit_descriptor' for effects in packet.get('program_verified_source_effects',{}).get('units',{}).values() for e in effects):
         focused.append('实际制度表描述：程序已核对本行的连续实际描述表头、唯一原生制度表标题、角色行、类别列及明确默认单位。此行没有实际费率数值。审查用source/binding/table描述来源，或用person/parameter/table描述同一单位的消费，均可；唯一执行消费为roster/person/parameter（仅该实际表的裸数单位元数据）。程序保留合法审查表述，不因这两个内部标签互相覆盖或重复修订。核对实际范围和单位是否一致；具体费率只从原生制度表的实际单元格读取并验证完整角色份额，明示单位优先；真正冲突仍须解决，其他数值和规则不受影响。')
+    if any(e.get('effect')=='recipient_role_product_policy' for effects in packet.get('program_verified_source_effects',{}).get('units',{}).values() for e in effects):
+        focused.append('实际角色裸数解释与名单个人份额相乘属于已确认项目金额之后的人员归属。原文明确排除本期金额的算例只校验单位及乘积，不是新项目奖金或独立扣减公式。程序保留完整原文及该实际消费责任；明示单位优先，实际比例与人员仍由本批制度和名单读取。')
     if present('program_verified_complete_formula_sources') or present('program_verified_effective_source_semantics'):
         keys='、'.join(k for k in ('program_verified_complete_formula_sources','program_verified_effective_source_semantics') if present(k))
         focused.append(keys+'：按实际记录核对完整条件、目标、全部赋值（含仅变量/常数）。互补条件的同一条原文编译为一个条件合同；旧formula单值只是兼容投影，不能仅据此认定遗漏或要求拆分双计。condition_relationship=not_proven不得推定互补。确有实体差异指出具体分支和原文，后续仍须实际绑定及复算。')

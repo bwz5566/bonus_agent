@@ -762,6 +762,19 @@ def recipient_worked_examples(rules):
     from bonus_core.data.numeric import normalize_number
     result={};n=r'[+-]?(?:\d+(?:\.\d+)?|\.\d+)'
     for rid,r in rules.items():
+        if r.get('phase')=='roster' and r.get('source_effect')=='recipient_role_product_policy':
+            from bonus_agent.adaptive_role_units import role_product_policy
+            policy=role_product_policy(r['quote'])
+            if policy is None:
+                raise ProgramError('角色份额与个人比例的实际原文证据不能重现',owner='roster',kind='coverage',rules=[rid])
+            if example:=policy.get('worked_product_example'):
+                if not example['consistent']:
+                    raise ProgramError('原文角色裸数、个人比例或乘积示例与明示口径不一致；请核对示例原文，不把示例金额用于本期',owner='roster',kind='material',
+                        rules=[rid],location=(r.get('source') or {}).get('where'),details={'failure_code':'recipient_worked_example','actual_material_conflict':True,'actual_quote':r['quote'],'actual_product_example':example})
+                result[rid]={'kind':'recipient_worked_example','actual_quote':r['quote'],
+                    'example':{k:example[k] for k in ('base','role_rate','person_share','calculated')},
+                    'engine_expression':{'op':'mul','args':[{'ref':'@alloc'},{'ref':'@role_rate'},{'ref':'@share'}]}}
+            continue
         if r.get('phase')!='roster' or not r.get('formula'):continue
         q=normalized(r['quote']);formula=normalized(r['formula']);at=q.find(formula)
         if at<0:continue

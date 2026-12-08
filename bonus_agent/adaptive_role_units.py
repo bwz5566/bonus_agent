@@ -84,6 +84,50 @@ def role_unit_policy(quote):
     return policy
 
 
+def role_product_policy(quote):
+    """Complete role/personal share multiplication rule with optional example.
+
+    A bare role value and a separately expressed individual share are two
+    different unit domains. The paired wording and the explicit non-current
+    example disclaimer are required; an example alone is never authority.
+    No original number is a production amount.
+    """
+    from bonus_agent.adaptive_rules import normalized
+    from bonus_core.data.numeric import normalize_number
+    from fractions import Fraction
+    q=normalized(quote).rstrip('。.;；')
+    q=re.sub(r'^(?:[-*+•]|\d{1,3}[.、)])','',q)
+    role=r'(?:制度(?:表)?(?:中)?(?:的)?)?(?:角色|岗位|崗位)(?:分成比例|分配比例|份额|比例|权重)?'
+    share=r'(?:名单|名册|名單)(?:中)?(?:的)?个人(?:份额|比例|分配比例)'
+    lead=role+r'(?:裸数|未标(?:明|注)?单位|未注明单位)(?:时)?(?:默认)?(?:按|以)(?P<unit>'+_UNIT+r')(?:解释|换算|计算|读取|处理),'+share+r'(?:按|以)(?:其)?原文(?:明示)?单位(?:解释|换算|计算|读取|处理),(?:两者|二者)相乘(?:计算)?'
+    m=re.fullmatch(lead,q)
+    example=None
+    if not m:
+        labeled=r'(?:(?:财务)?(?:已确认的)?(?:通用)?(?:例子|示例|举例)|例如)[:：]?'
+        sample=r'(?:项目|订单|合同|主对象|交易)(?:正常)?可分配(?:金额|奖金|提成)(?P<base>'+_NUM+r')(?:元)?,'
+        sample+=r'(?:制度)?(?:角色|岗位)(?:值|裸数|比例|份额)(?P<bare>'+_NUM+r')[、,]'+share+r'(?P<share>'+_NUM+r'[%‰]),'
+        sample+=r'(?:该人|该员工|个人)(?:原始|原值)(?:金额|提成|奖金)=(?P<formula>(?P<fbase>'+_NUM+r')\*(?P<frole>'+_NUM+r'[%‰])\*(?P<fshare>'+_NUM+r'[%‰])=(?P<stated>'+_NUM+r'))(?:元)?'
+        disclaimer=r'(?:该例|本例|此例|该示例|本示例)(?:是|仅为|仅用于|用作)?(?:计算口径|核算口径|分配口径|计算|公式|算式)?(?:示意|说明|演示|参考),(?:不是|不代表|不作为|不用于|不得作为)(?:本期|本批|实际)(?:核算)?金额'
+        m=re.fullmatch(lead+r'[。；;]'+labeled+sample+r'[。；;]'+disclaimer,q)
+        if not m:return None
+        base=Decimal(m['base']);bare=Decimal(m['bare']);person=normalize_number(m['share'],kind='ratio').value
+        role_rate=scale_decimal(bare,_unit(m['unit']),quotient_representation=True)
+        fbase=Decimal(m['fbase']);frole=normalize_number(m['frole'],kind='ratio').value;fshare=normalize_number(m['fshare'],kind='ratio').value
+        stated=Decimal(m['stated']);calculated=Fraction(base)*Fraction(role_rate)*Fraction(person)
+        example={'base':str(base),'role_rate':str(role_rate),'person_share':str(person),'calculated':str(stated),
+                 'actual_formula':m['formula'],'actual_calculated_fraction':str(calculated),
+                 'consistent':base==fbase and role_rate==frole and person==fshare and 0<=role_rate<=1 and 0<=person<=1 and calculated==Fraction(stated)}
+    return {'target':None,'unit':_unit(m['unit']),'mode':'default','actual_product_policy':True,'individual_unit':'actual_source_unit',
+            **({'worked_product_example':example} if example is not None else {})}
+
+
+def role_rule_policy(rule):
+    """The new compound recognizer is invoked only by its versioned effect."""
+    if rule.get('source_effect')=='recipient_role_product_policy':
+        return role_product_policy(rule.get('quote',''))
+    return role_unit_policy(rule.get('quote','')) if not rule.get('formula') else None
+
+
 def role_table_context(table):
     """For an unnamed generic declaration, require an actual role-allocation
     table label. A table merely containing the word 比例 or values summing to
@@ -215,7 +259,7 @@ def table_policies(table, rules):
     for rid,r in rules.items():
         if not r.get('formula') and (p:=_descriptor_policy(table,r)):
             selected[rid]={**p,'quote':r['quote'],'source':r.get('source',{})};continue
-        p=role_unit_policy(r.get('quote','')) if not r.get('formula') else None
+        p=role_rule_policy(r)
         if not p:continue
         if p['target']:
             # Named scope is literal. Titles can have a regional prefix and
@@ -303,7 +347,7 @@ def verify_role_unit_consumers(catalog,rules,roster,matrix=None):
     normalized value and must not apply a second implicit scale factor.
     Unknown layouts remain explicit missing proofs, not guessed numbers.
     """
-    needed={rid:r for rid,r in rules.items() if r.get('phase')=='roster' and not r.get('formula') and (role_unit_policy(r['quote']) or r.get('source_effect')=='role_table_unit_descriptor')}
+    needed={rid:r for rid,r in rules.items() if r.get('phase')=='roster' and (role_rule_policy(r) or (not r.get('formula') and r.get('source_effect')=='role_table_unit_descriptor'))}
     if not needed:return {}
     evidence={};used=set()
     if matrix is not None:

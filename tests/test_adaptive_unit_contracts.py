@@ -62,6 +62,48 @@ def test_default_percent_must_not_leak_to_unrelated_table_or_ordinary_numbers():
             read_literal(cat,{'block':'P','quote':cat.blocks['P']['text'],'value':invented})
 
 
+@settings(max_examples=25,deadline=None)
+@given(base=st.integers(1,500000),role=st.integers(0,100),share=st.integers(0,100))
+def test_role_bare_units_and_individual_share_example_stays_in_recipient_layer(base,role,share):
+    from bonus_agent.adaptive_compiler import source_semantic_recognizers
+    from bonus_agent.adaptive_source_semantics import source_unit_effects
+    from bonus_agent.adaptive_role_matrix import recipient_worked_examples
+    from bonus_agent.adaptive_role_units import role_product_policy,table_policies
+    total=D(base)*D(role)*D(share)/10000
+    q=(f'- 制度角色裸数按百分数解释，名单个人份额按其原文单位解释，两者相乘。'
+       f'财务已确认的通用例子：项目可分配金额{base}元，角色值{role}、名单个人份额{share}%，该人原始金额={base}×{role}%×{share}%={total}元。'
+       '该例是计算口径示意，不是本期金额。')
+    u={'file':'decision.md','where':'3','text':q}
+    p={'U':proposal([q],'primary','funding')}
+    _,rules,_=canonicalize_reviewed_rule_proposals(Catalog([]),{'U':u},p)
+    r=rules['U:1']
+    assert r['source_effect']=='recipient_role_product_policy' and r['phase']=='roster' and r['quote'].rstrip('。')==q.rstrip('。')
+    assert not any(e['effect']=='recipient_role_product_policy' for e in source_unit_effects(u,source_semantic_recognizers('actual_source_effects_v14')))
+    actual=role_product_policy(q)
+    assert actual['unit']=='percent' and actual['worked_product_example']['consistent']
+    ex=recipient_worked_examples(rules)['U:1']
+    assert D(ex['example']['calculated'])==total and ex['engine_expression']['args']==[{'ref':'@alloc'},{'ref':'@role_rate'},{'ref':'@share'}]
+    t=ParameterTable('T1','rules.pptx',1,1,'协作奖金分配比例',[['角色','类别'],['支持岗','25'],['实施岗','75']])
+    assert table_policies(t,rules)['U:1']['unit']=='percent'
+    other=ParameterTable('T2','rules.pptx',1,2,'销售预算达成系数',[['区间','系数'],['A','25'],['B','75']])
+    assert not table_policies(other,rules)
+    assert not role_product_policy(q+'另扣100元。')
+    assert not role_product_policy(q.replace('不是本期金额','必须用作本期金额'))
+    assert not source_unit_effects({**u,'primary_grain':'direct_recipient_primary'},source_semantic_recognizers())
+
+
+def test_recipient_example_conflict_is_preserved_as_material_issue_not_production_value():
+    from bonus_agent.adaptive_role_units import role_product_policy
+    from bonus_agent.adaptive_role_matrix import recipient_worked_examples
+    q=('制度角色裸数按百分数解释，名单个人份额按其原文单位解释，两者相乘。'
+       '示例：订单可分配金额800元，角色值40、名单个人份额50%，个人原始金额=800×40%×50%=100元。该例是计算口径示意，不是本期金额。')
+    p=role_product_policy(q);assert p and not p['worked_product_example']['consistent']
+    u={'U':{'file':'rule.md','where':'1','text':q}}
+    _,rules,_=canonicalize_reviewed_rule_proposals(Catalog([]),u,{'U':proposal([q])})
+    with pytest.raises(ProgramError) as err:recipient_worked_examples(rules)
+    assert err.value.kind=='material' and err.value.details['actual_material_conflict']
+
+
 @settings(max_examples=30,deadline=None)
 @given(points=st.integers(0,1000))
 def test_explicit_decimal_header_and_percent_cell_override_scoped_default_once(points):
