@@ -1040,6 +1040,36 @@ def explicit_deferred_recipient_clause(quote):
                 or re.search(r'(?:待|等到)(?:实际|完整|具体|实名|人员|分配|角色)*(?:名单|名單)(?:提供|补齐|确认|到齐)(?:后|後)(?:再|方可|才)?(?:分配|归属|歸屬)',q))
 
 
+def explicit_role_remainder_destination(quote):
+    """An explicitly unpaid/unassigned portion of an existing role share.
+
+    A role's remaining share transferred to an organization pool is still
+    attribution, not a new deduction of the entire approved object. Accept
+    only the complete direct disposition and an optional literal reporting
+    instruction for the same unassigned amount; no new amount or formula.
+    """
+    text=re.sub(r'^(?:[-*]|\d+[.、)])','',normalized(quote)).rstrip('。;；.')
+    role=r'(?:角色|岗位|崗位)'
+    remainder=r'(?:没分完|沒分完|未分完|未完全分配|未分配完(?:毕|畢)?|尚未分配完|剩余未分配|剩餘未分配)'
+    amount=r'(?:金额|金額|份额|份額|部分)'
+    target=r'[“”"「」『』]?(?:[\w\-]{0,30}(?:奖金|獎金)(?:包|池)|待分配|未分配)[“”"「」『』]?'
+    pending=r'(?:[“"「『][\w*]{0,20}(?:未分配|待分配)[”"」』]|(?:各|该|該)?(?:角色|岗位|崗位)?(?:未分配|待分配))'
+    report=r'(?:[;,](?:结果|結果|报表|報表|底稿)(?:里|裏|中)?(?:应|應|须|須|需|要)?按'+role+r'(?:分别|分別|单独|單獨)?(?:列出|列示|展示|汇总|匯總|记为|記為)'+pending+amount+r'(?:,(?:方便|便于|便於|用于|用於)(?:核对|核對|对账|對賬))?)?'
+    return bool(re.fullmatch(r'(?:各|每个|每個|该|該|本)?'+role+remainder+r'(?:的)?'+amount+
+        r'(?:最终|最終|最后|最後|统一|統一)?(?:算进|算進|算入|归入|歸入|归集到|歸集到|计入|計入|并入|併入|转入|轉入|记入|記入)'+target+report,text))
+
+
+def annotate_role_remainder_routes(units):
+    """Invalidate only an affected old source-unit review with new evidence."""
+    from bonus_agent.recovery import fingerprint
+    for source in units.values():
+        if any(source.get(k) for k in ('authority','superseded_entirely','structural_header','administrative_preamble','report_declaration')):continue
+        raw=source.get('active_text',source['text']).strip()
+        quotes=[raw] if explicit_role_remainder_destination(raw) else [line.strip() for line in raw.splitlines() if explicit_role_remainder_destination(line)]
+        if quotes:source['verified_role_remainder_route']={'version':'existing_role_remainder_v1','quote':quotes[0],
+            'quotes':quotes,'source_digest':fingerprint(raw),'phase':'roster','level':'person','operation':'assignment'}
+
+
 def explicit_unfilled_role_destination(quote):
     """The explicitly missing named role's share stays in recipient routing.
 
@@ -1047,6 +1077,7 @@ def explicit_unfilled_role_destination(quote):
     portion, and an explicit pool/pending destination. A whole-project hold or
     deduction is not equivalent and must retain its own funding obligation.
     """
+    if explicit_role_remainder_destination(quote):return True
     text=re.sub(r'^(?:[-*]|\d+[.、)])','',normalized(quote)).rstrip('。;；.')
     role=r'[\u4e00-\u9fff]{1,24}?(?:负责人|負責人|执行人|執行人|经理|經理|主管|代表|专员|專員|岗位|崗位|角色)'
     destination=r'[“”"「」『』]?(?:[\u4e00-\u9fff]{0,30}(?:奖金|獎金)(?:包|池)|待分配|未分配)[“”"「」『』]?'
@@ -1475,7 +1506,8 @@ def verified_recipient_destination_routes(units):
             result.setdefault(uid,[]).append({'quote':quote,'file':source.get('file'),'where':source.get('where'),
                 'phase':'roster','level':'person','operation':'assignment','amount_scope':'existing_role_share',
                 'stage':'after_confirmed_primary_pool','destination_kind':'organizational_pool_or_pending',
-                'explanation':'原文明确缺位角色仅转移该角色已有份额。person/assignment是归属账的内部名称，包含组织奖金包及非实名待分配；不增减主对象已确认金额。'})
+                'explanation':('原文明确角色没分完/剩余未分配部分仅转移其已有余额，仍保留各角色未分配追踪。' if explicit_role_remainder_destination(quote) else '原文明确缺位角色仅转移该角色已有份额。')+
+                    'person/assignment是归属账的内部名称，包含组织奖金包及非实名待分配；不增减主对象已确认金额。'})
     return result
 
 

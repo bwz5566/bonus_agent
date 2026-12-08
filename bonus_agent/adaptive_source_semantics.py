@@ -598,7 +598,7 @@ def source_rule_review_instructions(packet):
         'program_verified_native_source_contexts':'仅核对该实际原生表的rows.owned_quote；context_source_ids指向另一真实物理原文或表头，sources给出各自引文与当前审核状态。title/table_header是同页阅读上下文，不是本数值行额外拥有的条款。实际例外、条件、参数由其自己的原文ID独立覆盖并在后续实际绑定和计算中共同执行。已独立审核的例外不需在每个表行的quote或meaning重复登记；状态separate_source_requires_review的原文仍须各自审核，physical_structural_*_preserved只说明真实结构上下文已经保留，不是已审核金额规则。审查实际行参数及适用关系，不因另一原文未重复出现在当前候选而判遗漏；此证据不证明后续公式或金额已正确。',
         'program_verified_endpoint_policies':'仅此实际原生阶梯表和已明确本期端点原文/物理轴。表内明确比较符号优先，未标注共享边界按实际确认方向复算，不重复询问或扩展到其他表、负数、累进算法和未来期间。',
         'program_verified_continuous_amount_endpoints':'仅这些实际金额阶梯表，原文明确分段超额累进。程序用当前真实费率和端点对两种未标注共享边界归属逐一复算，累进金额完全相同。这里只抽取实际规则和档位，不把假设的整档费率当成累进金额；不需财务决定一个不影响该金额的理论边界，也不得推定财务已确认左闭或右闭。后续真实需要离散档位、整档费率或边界类别且影响计算时仍须核对相应原文或交互确认。',
-        'program_verified_recipient_destinations':'仅此实际缺位角色的已有份额归属组织奖金包/待分配，person/assignment是确认后归属账，不是减少主对象已批准金额，也不限于实名个人。核对份额范围、条件及实际去向并保持全额闭合，不按接收方名称换内部路由。',
+        'program_verified_recipient_destinations':'仅此实际缺位角色的已有份额或角色未分配完的算后余额归属组织奖金包/待分配，并按原文保留各角色未分配追踪；person/assignment是确认后归属账，不是减少主对象已批准金额，也不限于实名个人。核对份额范围、条件及实际去向并保持全额闭合，不按接收方名称换内部路由。',
         'program_observed_literal_formulas':'实际字面算术表达式；不得漏摘或改写，也不代表已涵盖只含变量或常数的赋值。',
     }
     def present(name):

@@ -4441,6 +4441,8 @@ def prepared_rule_units(catalog,inventory,period):
     annotate_native_reference_axis_contracts(catalog,units)
     from bonus_agent.adaptive_role_units import annotate_role_table_unit_descriptors
     annotate_role_table_unit_descriptors(catalog,units)
+    from bonus_agent.adaptive_rules import annotate_role_remainder_routes
+    annotate_role_remainder_routes(units)
     return units,confirmed
 
 

@@ -38,6 +38,38 @@ def test_verified_role_destination_is_post_approval_not_a_primary_deduction(role
     assert actual['amount_scope'] == 'existing_role_share'
 
 
+@pytest.mark.parametrize('quote',[
+    '- 角色没分完的金额最终算进事业部奖金包；结果里按角色单独列出“××未分配”金额，方便核对。',
+    '各岗位未分配完的份额归入质量中心奖金池，结果中按岗位分别列示待分配金额。',
+    '每个角色剩余未分配部分统一转入团队奖金池。',
+])
+def test_verified_role_remainder_transfers_only_existing_role_amount(quote):
+    from bonus_agent.adaptive_rules import (verified_recipient_destination_routes,verified_primary_funding_action_routes,
+        route_clause,explicit_role_remainder_destination,annotate_role_remainder_routes)
+    from bonus_agent.recovery import fingerprint
+    source={'file':'rules.md','where':'第2行','text':quote};units={'R':source}
+    assert explicit_role_remainder_destination(quote)
+    prior=fingerprint(source);annotate_role_remainder_routes(units)
+    assert fingerprint(source)!=prior and source['verified_role_remainder_route']['quote']==quote
+    assert verified_primary_funding_action_routes(units)=={}
+    proofs=verified_recipient_destination_routes(units)['R']
+    assert any(x['quote']==quote and x['amount_scope']=='existing_role_share' and x['stage']=='after_confirmed_primary_pool' for x in proofs)
+    wrong={'quote':quote,'meaning':quote,'kind':'policy','level':'primary','operation':'funding','phase':'hold_policy'}
+    assert route_clause(wrong,source,None)=='roster' and (wrong['level'],wrong['operation'])==('person','assignment')
+
+
+@pytest.mark.parametrize('quote',[
+    '角色未分完的金额从项目可分配金额中扣除，再转入事业部奖金包。',
+    '项目未分配完的金额最终算进事业部奖金包。',
+    '角色未分完的金额归入事业部奖金包；另外项目再扣除50元。',
+    '当角色没有人时，全部项目奖金归入事业部奖金包。',
+    '角色没分完的金额最终算进事业部奖金包；结果按角色列示未分配金额，并乘以50%重新计算。',
+])
+def test_role_remainder_recognizer_does_not_rewrite_new_deductions_or_whole_project_money(quote):
+    from bonus_agent.adaptive_rules import explicit_role_remainder_destination
+    assert not explicit_role_remainder_destination(quote)
+
+
 class DestinationConflict(Contracts):
     def __init__(self, *, persistent=False):
         super().__init__()
