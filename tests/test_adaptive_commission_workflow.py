@@ -10,6 +10,7 @@ import json
 from pathlib import Path
 from types import SimpleNamespace
 
+import pytest
 from openpyxl import Workbook,load_workbook
 
 from bonus_agent.agent import run_agent
@@ -821,6 +822,34 @@ def test_interrupted_mapping_facets_resume_latest_verified_candidate_without_rec
     assert not any(e['round']==2 and e['node'] in ('scope_mapping/解析','scope_mapping/独立复核') for e in after['events'])
     assert any(e['round']==2 and e['node'].startswith('scope_mapping/review_facets/') and e['node'].endswith('/重验') for e in after['events'])
     assert D(after['basis_view']['pool'])==D('108.8')
+
+
+@pytest.mark.parametrize('persistent',[False,True])
+def test_invalid_independent_mapping_patch_rechecks_same_facet_without_recompiling(tmp_path,persistent):
+    from bonus_agent.llm import LLMError
+    class WrongPatch(Contracts):
+        def __init__(self):super().__init__();self.bad_gross=False;self.patch_calls=0;self.first_facet=None
+        def reviewer(self,msg):
+            payload=json.loads(msg[-1]['content']);node=payload['current_node']
+            if node=='scope_mapping':raise LLMError('完整审核输出未完成（finish_reason=length）')
+            if node.startswith('scope_mapping/review_facets/'):
+                if payload['review_facet']['kind']=='fields' and (self.first_facet is None or self.first_facet==node):
+                    self.first_facet=node;self.patch_calls+=1
+                    if self.patch_calls==1 or persistent:
+                        ds=next(iter(payload['candidate']['datasets']));field=next(iter(payload['candidate']['datasets'][ds]['fields']))
+                        return json.dumps({'status':'REVISE','reason':'该字段类型需要修改','patches':[{'op':'set','path':['datasets',ds,'fields',field,'kind'],'value':'invalid-kind'}],
+                            'repair_advice':{'cause':'示例错误审核','change':'修改字段类型','checks':['实际完整字段合同通过']}},ensure_ascii=False)
+                    assert self.patch_calls==2
+                    assert '未通过' in json.dumps(payload,ensure_ascii=False) or '未通过' in json.dumps(msg,ensure_ascii=False)
+                return json.dumps({'status':'PASS','reason':'实际候选字段与原件一致，撤销错误补丁'},ensure_ascii=False)
+            return super().reviewer(msg)
+    paths=_write_sources(tmp_path/'materials');out=tmp_path/'case';c=WrongPatch();primary=FakeLLM(c.primary,name='fixture-flash');primary.checker_llm=FakeLLM(c.reviewer,name='fixture-pro')
+    ar=run_agent(primary,paths,out,scenario=SimpleNamespace(execution=ADAPTIVE_MODE,files=[],rule_store=None),period='2027-01',max_steps=250)
+    state=rv.state_of(cs.load_case(out));assert c.patch_calls==2
+    assert sum(e['node']=='scope_mapping/解析' for e in state['events'])==1
+    assert any(e['node']==c.first_facet+'/修订反例重验' for e in state['events'])
+    if persistent:assert ar.status=='FAILED' and state.get('receipts',{}).get('scope_mapping',{}).get('status')!='PASS'
+    else:assert ar.status=='AWAITING_TOTAL_CONFIRMATION' and D(state['basis_view']['pool'])==D('108.8'),ar.error
 
 
 def test_answer_only_invalidates_source_evidence_with_actual_question_reference(tmp_path):

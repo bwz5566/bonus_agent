@@ -1741,42 +1741,65 @@ def run_chain(llm,paths,out,*,scenario,period=None,answers=None,resume=True,max_
                         criteria+=' 当前片段rules不是全案规则表。actual_linked_rule_references是本片段候选已真实引用的其他原文及其负责阶段；actual_candidate_rule_index是全候选实际引用ID的存在性与责任索引。不得仅因其他阶段的真实规则未出现在本片段rules而删除、判不存在或要求重复执行。只核对当前绑定是否确实符合实际引文和物理位置；若真实错误，指出对应原文及实际字段反例。'
                     if any(p.get('kind')=='actual_source_population_membership' for p in facet['input'].get('program_verified_scope_equivalences',[])):
                         criteria+=' program_verified_scope_equivalences含程序独立从当前实际原件逐物理行重算的完整主集合。核对实际全部期间、排除条件及真实成员指纹；不得以旧说明适用月份或其他阶段的规则再过滤真实合格行。若有不在证明中的真实排除原文，必须指出具体原文和实际受影响记录。'
-                    try:
-                        response=ask(checker,task,facet['input'],criteria,
-                            candidate=facet['candidate'],review=True,think=True,owner=owner,review_facet=facet,full_candidate=work,
-                            candidate_validation={'status':'PASS','candidate_digest':fingerprint(work),'scope':'完整合同实际程序校验已通过；本轮独立审核指定片段'})
-                    except (LLMError,ProgramError) as exc:
-                        # A larger response allowance did not suffice for this
-                        # facet. Split the actual field/rule group, not the
-                        # same full contract or its financial formula.
-                        too_large=isinstance(exc,LLMError) and 'finish_reason=length' in str(exc) or isinstance(exc,ProgramError) and exc.details.get('failure_code')=='context_budget'
-                        if too_large and ((facet['kind']=='fields' and chunk_size>1) or (facet['kind']=='global' and rule_chunk>1 and len(facet['rule_ids'])>1)):
-                            old_sizes=(chunk_size,rule_chunk)
-                            if facet['kind']=='fields':chunk_size=max(1,chunk_size//2)
-                            else:rule_chunk=max(1,rule_chunk//2)
-                            split_count+=1;resplit=True;save_pending();event(task+'/细分',True,{'actual_protocol':getattr(exc,'protocol_details',{}),'before':old_sizes,'after':[chunk_size,rule_chunk],
-                                'action':'实际原文和合同不变，按更小字段/规则片段重新复核；保留未改变的实际回执'});break
-                        raise
-                    if unresolved_questions(response):return work,response,None
-                    if response.get('status')=='REVISE':
-                        validate_facet_review(facet,response,work,owner=owner)
-                        revised=reviewed_candidate(task,work,response,facet['input'],owner=owner,adaptive=True)
-                        plan=build_repair_plan(graph,owner,[name],advice=review_advice(response,owner=owner,task=task),
-                            diagnostic={'identified':response.get('reason','')},changes=candidate_changes(work,revised),local=True)
-                        event(task+'/审核修复方案',True,{'plan':plan,'status':'PROPOSED','action':'真实分片修改先重验完整合同，再深度复核受影响片段'})
-                        preserve_explicit_source_columns(catalog,work,revised,owner=owner)
-                        validator(revised)
-                        digest=fingerprint(revised);progress=repairs.candidate_progress(revised)
-                        if progress in seen:
-                            raise ProgramError('分片审核补丁没有产生新的可验证合同或回到已尝试版本；不能把重复修订当成通过',owner=owner,kind='contract',
-                                details={'failure_code':'review_facet_no_progress','facet':fid,'task':name,'local_attempts_exhausted':True,'actual_candidate_digest':digest,'actual_review':response})
-                        seen.add(progress);revisions+=1;work=revised;changed=True
-                        event(task+'/补丁重验',True,{'review_input':key,'actual_patches':response['patches'],'new_candidate_digest':digest,'repair_plan':plan,
-                            'action':'完整合同实际校验通过；重新独立核对受影响片段后才可产生最终PASS'});save_pending();break
-                    proof={'status':'PASS','reviewer':checker.name,'task':task,'input':key,'fragment_digest':fingerprint(facet['candidate']),
-                           'response':copy.deepcopy(response),'response_digest':fingerprint(response),'rule_ids':facet['rule_ids'],
-                           'semantic_review':review_evidence(state['events'],task,response,candidate=facet['candidate'])}
-                    cache[key]=proof
+                    if facet['input'].get('actual_primary_key_bindings'):
+                        criteria+=' actual_primary_key_bindings列出当前完整合同所有真实主键字段及其实际物理列、关联原文；只读，不把其他分片未显示的主键误作缺失。'
+                    if facet['input'].get('actual_same_header_field_roles'):
+                        criteria+=' actual_same_header_field_roles明确同一实际表头各物理列及每个字段是否主键。非主键辅助字段可以保留不同原始列供实际原文比较，不能把辅助列改成主键列来替代正确的主键；actual_comparison_rules保留真实选择与比较列，记录的旧项目数量不是新材料验收目标。若真实主键错误，应提出该主键所在片段或全局的真实反例，不改另一辅助字段来代替它。'
+                    rejected={};local_feedback=''
+                    while True:
+                        try:
+                            response=ask(checker,task,facet['input'],criteria,feedback=local_feedback,
+                                candidate=facet['candidate'],review=True,think=True,owner=owner,review_facet=facet,full_candidate=work,
+                                candidate_validation={'status':'PASS','candidate_digest':fingerprint(work),'scope':'完整合同实际程序校验已通过；本轮独立审核指定片段'})
+                        except (LLMError,ProgramError) as exc:
+                            # A larger response allowance did not suffice for this
+                            # facet. Split the actual field/rule group, not the
+                            # same full contract or its financial formula.
+                            too_large=isinstance(exc,LLMError) and 'finish_reason=length' in str(exc) or isinstance(exc,ProgramError) and exc.details.get('failure_code')=='context_budget'
+                            if too_large and ((facet['kind']=='fields' and chunk_size>1) or (facet['kind']=='global' and rule_chunk>1 and len(facet['rule_ids'])>1)):
+                                old_sizes=(chunk_size,rule_chunk)
+                                if facet['kind']=='fields':chunk_size=max(1,chunk_size//2)
+                                else:rule_chunk=max(1,rule_chunk//2)
+                                split_count+=1;resplit=True;save_pending();event(task+'/细分',True,{'actual_protocol':getattr(exc,'protocol_details',{}),'before':old_sizes,'after':[chunk_size,rule_chunk],
+                                    'action':'实际原文和合同不变，按更小字段/规则片段重新复核；保留未改变的实际回执'});break
+                            raise
+                        if unresolved_questions(response):return work,response,None
+                        if response.get('status')=='REVISE':
+                            validate_facet_review(facet,response,work,owner=owner)
+                            revised=reviewed_candidate(task,work,response,facet['input'],owner=owner,adaptive=True)
+                            proposed_changes=candidate_changes(work,revised)
+                            plan=build_repair_plan(graph,owner,[name],advice=review_advice(response,owner=owner,task=task),
+                                diagnostic={'identified':response.get('reason','')},changes=proposed_changes,local=True)
+                            event(task+'/审核修复方案',True,{'plan':plan,'status':'PROPOSED','action':'真实分片修改先重验完整合同，再深度复核受影响片段'})
+                            try:
+                                preserve_explicit_source_columns(catalog,work,revised,owner=owner)
+                                validator(revised)
+                                digest=fingerprint(revised);progress=repairs.candidate_progress(revised)
+                                if progress in seen:
+                                    raise ProgramError('分片审核补丁没有产生新的可验证合同或回到已尝试版本；不能把重复修订当成通过',owner=owner,kind='contract',
+                                        details={'failure_code':'review_facet_no_progress','actual_candidate_digest':digest})
+                            except ProgramError as exc:
+                                # The original full candidate remains valid.
+                                # A bad independent-review patch is a review
+                                # counterexample, NOT a reason to regenerate
+                                # unrelated Flash data or accept the patch.
+                                actual=exc.diagnostic();signature=fingerprint({'patches':response['patches'],'failure':actual.get('details',{}).get('failure_code'),'identified':actual['identified']})
+                                feedback={'current_candidate_unchanged':True,'actual_candidate_digest':fingerprint(work),'actual_rejected_patches':response['patches'],
+                                          'actual_local_validation_failure':actual,'action':'该补丁未通过完整合同实际校验，未生效。重新独立核对原候选和实际物理来源/主键；若原候选正确则明确PASS，否则提供不同且可核验的修订，不重复本次无效补丁。'}
+                                exhausted=signature in rejected or len(rejected)>=2
+                                event(task+'/修订反例重验',False,{'counterexample':feedback,'repair_plan':plan,'repeat_exhausted':exhausted})
+                                if exhausted:
+                                    raise ProgramError('独立分片重复要求无法通过程序实物校验的修订；原合同保留，不将无效补丁送回全量编制',owner=owner,kind=exc.kind,rules=exc.rules,location=exc.location,
+                                        details={'failure_code':'review_facet_invalid_patch_repeated','facet':fid,'task':name,'actual_counterexample':feedback,'repair_plan':plan,'local_attempts_exhausted':True,'blocked_without_request':True}) from exc
+                                rejected[signature]=feedback;local_feedback=dump(feedback);continue
+                            seen.add(progress);revisions+=1;work=revised;changed=True
+                            event(task+'/补丁重验',True,{'review_input':key,'actual_patches':response['patches'],'new_candidate_digest':digest,'repair_plan':plan,
+                                'action':'完整合同实际校验通过；重新独立核对受影响片段后才可产生最终PASS'});save_pending();break
+                        proof={'status':'PASS','reviewer':checker.name,'task':task,'input':key,'fragment_digest':fingerprint(facet['candidate']),
+                               'response':copy.deepcopy(response),'response_digest':fingerprint(response),'rule_ids':facet['rule_ids'],
+                               'semantic_review':review_evidence(state['events'],task,response,candidate=facet['candidate'])}
+                        cache[key]=proof;break
+                    if changed or resplit:break
                 final_proofs.append(proof)
             if changed or resplit:continue
             if len(final_proofs)!=len(facets):raise ProgramError('分片独立复核缺少实际片段回执',owner=owner,kind='coverage')

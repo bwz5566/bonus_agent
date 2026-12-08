@@ -121,6 +121,25 @@ def test_mapping_review_packets_cover_every_actual_field_rule_and_global_depende
     with pytest.raises(ProgramError):validate_facet_review(first,{'status':'REVISE','replacement':scope},scope,owner='scope_mapping')
 
 
+def test_mapping_field_facet_knows_actual_primary_key_column_and_alternative_same_header():
+    fields={k:{'kind':'text','nullable':False,'rules':r} for k,r in [('order',['key']),('member',['key','choice']),('member_raw',['compare'])]}
+    ds={'label':'实际订单','fields':fields,'grain':{'kind':'detail','keys':['order','member'],'duplicates':'keep'},'relationships':[],
+        'sources':[{'sheet':'S1','header_row':1,'start_row':2,'columns':{'order':'A','member':'E','member_raw':'C'}}],'rules':['key']}
+    scope={'datasets':{'detail':ds},'population':{'dataset':'detail','keys':['order','member'],'where':True,'rules':['key']}}
+    catalogue={'key':{'quote':'订单号、会员简称2是主键。','phase':'scope_mapping'},
+               'choice':{'quote':'会员简称2取订单明细E列，按实际财务确认。','phase':'scope_mapping'},
+               'compare':{'quote':'按本期非零交易记录核对订单二键。原始订单表的C、E两列会员简称在3条记录上不同；E二键对分配名单、毛利率均能匹配完整的本期5个订单，C列只能匹配4个。这里的订单数只是字段选择的覆盖证据；从新材料重新计算，不作为预设行数或验收目标。','phase':'reference_mapping'}}
+    data={'period':'2027-01','rules':{'key':catalogue['key']},'physical_sheets':[{'id':'S1','file':'orders.xlsx','header_candidates':[{'row':1,'cells':{'A':'订单号','C':'会员简称','E':'会员简称'}}]}]}
+    facets=mapping_review_facets(data,scope,field_chunk=1,actual_rule_catalogue=catalogue)
+    f=next(x for x in facets if x['kind']=='fields' and x['input']['reviewed_fields']==['member_raw']);p=f['input']
+    assert p['actual_primary_key_bindings']['sources'][0]['columns']['member']=='E'
+    assert p['actual_primary_key_bindings']['rules']['choice']['quote']==catalogue['choice']['quote']
+    group,=p['actual_same_header_field_roles'];assert group['heading']=='会员简称'
+    assert {v['field']:(v['column'],v['is_population_key']) for v in group['fields']}=={'member':('E',True),'member_raw':('C',False)}
+    assert group['actual_comparison_rules'][0]['selected_column']=='E' and group['actual_comparison_rules'][0]['alternate_columns']==['C']
+    assert 'member' not in f['candidate']['datasets']['detail']['fields']  # read-only, not patchable in this facet
+
+
 def test_mapping_packets_preserve_cross_phase_obligations_constants_and_unbound_headers():
     scope,rules=_projection();normalize_primary_projection(scope,rules);ds=scope['datasets']['detail']
     ds['fields']['unit_rate']={'kind':'ratio','nullable':False,'rules':['rate']}

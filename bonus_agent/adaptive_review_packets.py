@@ -217,6 +217,64 @@ def _summary(ds):
             'sources':[{k:deepcopy(v) for k,v in s.items() if k in ('sheet','header_row','header_rows','start_row','end_row','columns','constants','skip','excluded_ranges','absent_fields','unpivot','row_scope')} for s in ds.get('sources',[])]}
 
 
+def _actual_primary_key_bindings(population,datasets,external,catalogue):
+    """The complete current key directory, independent of packet boundaries."""
+    if not isinstance(population,dict) or not isinstance(population.get('keys'),list):return None
+    ident=population.get('dataset');ds=datasets.get(ident) or (external.get(ident) if isinstance(external,dict) else None)
+    if not isinstance(ds,dict) or not isinstance(ds.get('sources'),list):return None
+    keys=population['keys'];sources=[];ids=set(population.get('rules',[]))
+    for field in keys:
+        value=ds.get('fields',{}).get(field,{})
+        if isinstance(value,dict):ids.update(value.get('rules',[]))
+    for idx,src in enumerate(ds['sources']):
+        if not isinstance(src,dict):continue
+        item={'source_index':idx,**{k:deepcopy(src[k]) for k in ('sheet','header_row','header_rows') if k in src}}
+        for kind in ('columns','constants','absent_fields'):
+            if isinstance(src.get(kind),dict):item[kind]={f:deepcopy(src[kind][f]) for f in keys if f in src[kind]}
+        sources.append(item)
+    return {'dataset':ident,'keys':list(keys),'sources':sources,
+            'rules':{rid:{k:deepcopy(catalogue[rid][k]) for k in ('quote','phase','source') if k in catalogue[rid]} for rid in sorted(ids) if isinstance(catalogue.get(rid),dict)},
+            'note':'这是当前完整候选真正的主对象键及物理来源；其他字段只是实际取数/比较/属性，不能因同名或引用同一规则就当作主键。仍须逐项核查实际原文。'}
+
+
+def _actual_same_header_field_roles(ident,ds,population,profiles,catalogue):
+    """Show read-only sibling columns even if their fields are in other facets."""
+    from bonus_agent.adaptive_rules import normalized
+    from bonus_agent.adaptive_reference_evidence import reference_observation
+    from openpyxl.utils import column_index_from_string
+    groups=[];primary=set(population.get('keys',[])) if isinstance(population,dict) and population.get('dataset')==ident else set()
+    grain=set((ds.get('grain') or {}).get('keys',[]))
+    observations={rid:ref for rid,item in catalogue.items() if isinstance(item,dict) and (ref:=reference_observation(item.get('quote','')))}
+    for i,src in enumerate(ds['sources']):
+        profile=next((p for p in profiles if _profile_id(p)==src.get('sheet')),None)
+        if not profile:continue
+        header=next((h.get('cells') for h in profile.get('header_candidates',[]) if isinstance(h,dict) and h.get('row')==src.get('header_row') and isinstance(h.get('cells'),dict)),None)
+        if not header:continue
+        occurrences={}
+        for col,label in header.items():
+            if not isinstance(col,str) or not isinstance(label,str) or not normalized(label):continue
+            try:column_index_from_string(col)
+            except ValueError:continue
+            occurrences.setdefault(normalized(label),[]).append(col)
+        for heading,actual_columns in occurrences.items():
+            if len(actual_columns)<2:continue
+            actual_columns.sort(key=column_index_from_string);bindings=[]
+            for field,binding in src.get('columns',{}).items():
+                col=binding.get('column') if isinstance(binding,dict) else binding
+                if col not in actual_columns:continue
+                bindings.append({'field':field,'column':col,'occurrence':actual_columns.index(col)+1,
+                                 'is_population_key':field in primary,'is_dataset_key':field in grain})
+            if len({b['column'] for b in bindings})<2:continue
+            comparison=[]
+            for rid,obs in observations.items():
+                if obs['heading']==heading and set(obs['columns'])<=set(actual_columns):
+                    comparison.append({'rule':rid,'quote':catalogue[rid]['quote'],'selected_column':obs['selected'],
+                                       'alternate_columns':[c for c in obs['columns'] if c!=obs['selected']],'counts_are_targets':False})
+            groups.append({'source_index':i,'sheet':src['sheet'],'header_row':src.get('header_row'),'heading':heading,
+                           'physical_columns':actual_columns,'fields':bindings,'actual_comparison_rules':comparison})
+    return groups
+
+
 def mapping_review_facets(data,candidate,*,field_chunk=DEFAULT_FIELD_CHUNK,rule_chunk=12,actual_rule_catalogue=None):
     """Return a complete plan, or None when the supplied shape is unsupported.
 
@@ -241,6 +299,7 @@ def mapping_review_facets(data,candidate,*,field_chunk=DEFAULT_FIELD_CHUNK,rule_
     summary={ident:_summary(ds) for ident,ds in datasets.items()}
     external=data.get('already_bound',{})
     population=deepcopy(candidate.get('population',data.get('population')))
+    catalogue={**rules,**(actual_rule_catalogue or {})}
     facets=[];covered=[];reviewed_rules=set()
     def subset(ids):return {rid:deepcopy(rule) for rid,rule in rules.items() if rid in ids}
     def add(ident,kind,fragment,context,prefixes,*,global_scope=False,rule_ids=()):
@@ -261,6 +320,7 @@ def mapping_review_facets(data,candidate,*,field_chunk=DEFAULT_FIELD_CHUNK,rule_
         if not isinstance(value,dict):return value
         return {k:{f:v[f] for f in ('label','purpose','grain','grain_contract','relationships','fields','sources','physical_bindings','rules') if f in v} if isinstance(v,dict) else v for k,v in value.items() if ids is None or k in ids}
     base={'period':data.get('period'),'actual_population':population}
+    if primary:=_actual_primary_key_bindings(population,datasets,external,catalogue):base['actual_primary_key_bindings']=primary
     for ident,ds in datasets.items():
         root=('datasets',ident);related_sheets=_physical_ids(ds)
         for rel in ds.get('relationships') or []:
@@ -298,6 +358,7 @@ def mapping_review_facets(data,candidate,*,field_chunk=DEFAULT_FIELD_CHUNK,rule_
             if not ds['sources']:prefixes.append((*root,'sources'))
             add('structure_'+fingerprint(ident)[:14],'structure',{'datasets':{ident:structure}},context,prefixes,rule_ids=actual_rules&set(rules))
         fields=list(ds['fields'])
+        header_roles=_actual_same_header_field_roles(ident,ds,population,source_profiles,catalogue)
         # A physically bound unknown field is not silently omitted; the
         # complete validator must catch it before segmented review.
         if any((set(s.get('columns',{}))|set(s.get('constants',{}))|set(s.get('absent_fields',{})))-set(fields) for s in ds['sources']):return None
@@ -317,8 +378,10 @@ def mapping_review_facets(data,candidate,*,field_chunk=DEFAULT_FIELD_CHUNK,rule_
             # absent; their identities remain in the read-only summary.
             read_only={k:summary[ident][k] for k in ('label','purpose','grain','relationships')}
             read_only['field_catalogue']={k:{f:v[f] for f in ('label','kind','nullable','unit') if f in v} for k,v in ds['fields'].items()}
+            group_roles=[g for g in header_roles if set(names)&{x['field'] for x in g['fields']}]
             add('fields_'+fingerprint([ident,names])[:14],'fields',{'datasets':{ident:part}},
-                {**context,'actual_dataset_schema':read_only,'rules':subset(selected),'reviewed_fields':names},prefixes,rule_ids=selected&set(rules))
+                {**context,'actual_dataset_schema':read_only,'rules':subset(selected),'reviewed_fields':names,
+                 **({'actual_same_header_field_roles':group_roles} if group_roles else {})},prefixes,rule_ids=selected&set(rules))
     root_part={k:deepcopy(v) for k,v in candidate.items() if k!='datasets'}
     # Keep actual header candidates even for a source missing from the proposed
     # binding. Otherwise no independent reviewer can detect an omitted table.
