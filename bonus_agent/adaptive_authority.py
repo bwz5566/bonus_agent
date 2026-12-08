@@ -91,6 +91,29 @@ def self_document_scope_limit(quote):
         'not_primary_population_filter':True,'explicit_extension_required':True}
 
 
+def self_document_registered_scope_limit(quote):
+    """Recognize a complete batch-registration boundary, not the registration.
+
+    A historical decision compilation can be restricted to an exact set of
+    registered input fingerprints as well as a period. No amount/approval
+    rule is swallowed; extra financial statements must retain their own duty.
+    """
+    from bonus_core.data.period import Period
+    q=re.sub(r'^(?:[-*]|\d+[.、)])','',normalized(quote)).strip('。.;；')
+    period=r'\d{4}(?:[-年/.]?\d{1,2}月?|[Qq][1-4])?(?:(?:~|～|至|到|—)\d{4}[-年/.]?\d{1,2}月?)?'
+    m=re.fullmatch(r'(?:只|仅|僅)适用于(?:核算|计算|计奖)期间(?P<period>'+period+r')[,，]且(?:本批|本次)'
+        r'(?P<count>[1-9]\d{0,4})份(?:原始)?(?:上传)?材料(?P<guide>(?:和|及|与)场景说明)?的(?:文件)?(?:指纹|哈希)'
+        r'(?:全部|均)与(?:登记|注册|已确认)版本一致的(?:案卷|批次)[。;；]'
+        r'其他期间、制度(?:修订|变更)、(?:原始)?(?:数据|材料)变动时重新核对适用范围[。;；]'
+        r'(?:本|该)(?:文件|说明|文档)(?:整理|记录|汇总)(?:此前|先前)已(?:收到|取得)的财务答复(?:和|及|与)已核对的原文定位[,，]'
+        r'不是参考答案[,，]不确认任何本期核算结果[,，](?:也|并)?不替代本案(?:总额确认|金额确认)(?:或|及|和)独立复核',q)
+    if not m:return None
+    try:window=Period.parse(m['period'])
+    except ValueError:return None
+    return {'kind':'self_document_registered_scope_limit','declared_period':window.label,'raw_material_count':int(m['count']),
+        'includes_guide':bool(m['guide']),'requires_actual_registration':True,'does_not_approve_amounts':True,'not_primary_population_filter':True}
+
+
 def self_document_nonreplacement_guard(quote):
     """A supplement's explicit non-replacement limit is not a money action.
 
@@ -136,6 +159,21 @@ def source_authority_proofs(units,obligations,period):
         original=_evidence(rule['unit'],unit,quote) if unit and not unit.get('superseded_entirely') else None
         if not original:continue
         proof={'rules':[rid],'requirement':original,'period':str(period)}
+        if rule.get('source_effect')=='self_document_registered_scope_limit':
+            from bonus_agent.registered_confirmations import VERSION
+            from bonus_core.data.period import Period
+            limit=self_document_registered_scope_limit(quote);actual=unit.get('registered_confirmation_proof') or {}
+            try:current=Period.parse(period)
+            except ValueError:current=None
+            if (limit and actual.get('version')==VERSION and actual.get('period')==limit['declared_period']
+                    and current and actual.get('verified_period')==current.label
+                    and len(actual.get('raw_material_names',[]))==limit['raw_material_count']
+                    and (not limit['includes_guide'] or actual.get('guide_name'))
+                    and actual.get('input_hashes',{}).get(unit.get('file'))==actual.get('document_sha256')):
+                proof.update(kind=limit['kind'],boundary=limit,registration=actual,does_not_approve_amounts=True,
+                    verification='程序已对本批实际登记组织、期间、上传材料、场景说明及确认文件的指纹重新核对。只证明说明的适用范围；各业务条款仍需分别绑定、计算、独立复核及本版总额确认。')
+                proofs[rid]=proof
+            continue
         if rule.get('source_effect')=='self_document_nonreplacement_guard':
             guard=self_document_nonreplacement_guard(quote)
             if guard:

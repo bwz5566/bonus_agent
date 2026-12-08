@@ -274,7 +274,20 @@ def test_confirmed_batch_is_citable_only_for_exact_materials_and_period(tmp_path
     output = next(p for p in matched.files if p.name.startswith("场景输出要求"))
     assert spec["outputs"] in output.read_text(encoding="utf-8") and output.name in matched.brief
     assert {confirmation, output} <= set(matched.supplements)
+    from bonus_agent.registered_confirmations import verify_registrations,restore_registrations
+    from bonus_agent.commission_sources import Catalog
+    from bonus_core.engine.adaptive import ProgramError
+    actual_files=[material,*matched.files];actual_hashes=fingerprint(actual_files)
+    checked=verify_registrations(matched.registered_confirmations,actual_hashes,[material.name],'202609',{})
+    assert checked[confirmation.name]['material_hashes']==spec['confirmed_batches'][0]['material_hashes']
+    assert checked[confirmation.name]['raw_material_names']==[material.name]
+    catalog=Catalog(actual_files);catalog.registered_confirmation_proofs=checked;saved={'registered_confirmation_proofs':checked}
+    assert restore_registrations(catalog,saved,'202609')==checked
+    with pytest.raises(ProgramError):restore_registrations(catalog,saved,'202608')
+    bad={confirmation.name:{**checked[confirmation.name],'document_sha256':'0'*64}}
+    with pytest.raises(ProgramError):restore_registrations(catalog,{'registered_confirmation_proofs':bad},'202609')
     assert confirmation not in prepare(reg, sc.id, [material], period="2026-08").files
+    assert not prepare(reg, sc.id, [material], period="2026-08").registered_confirmations
     assert confirmation not in prepare(reg, sc.id, [material]).files
     assert confirmation not in prepare(reg, sc.id, [material, confirmation], period="2026-09").files
     confirmation.write_text("已被修改", encoding="utf-8")

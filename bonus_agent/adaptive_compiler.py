@@ -4428,7 +4428,7 @@ def _validate_global_bindings(catalog,inventory,obligations,datasets,*,owner,com
     return dict(receipts)
 
 
-def prepared_rule_units(catalog,inventory,period):
+def prepared_rule_units(catalog,inventory,period,*,registration_proofs=None):
     """One current-source context for initial proofs and exact resume proofs.
 
     All annotations are reconstructed from actual sources, never inherited
@@ -4445,6 +4445,12 @@ def prepared_rule_units(catalog,inventory,period):
     annotate_role_remainder_routes(units)
     from bonus_agent.adaptive_questions import annotate_recipient_share_branch_proofs
     annotate_recipient_share_branch_proofs(catalog,units,period)
+    from bonus_agent.adaptive_authority import self_document_registered_scope_limit
+    if registration_proofs is None:registration_proofs=getattr(catalog,'registered_confirmation_proofs',{})
+    for unit in units.values():
+        unit.pop('registered_confirmation_proof',None)
+        if unit.get('file') in registration_proofs and self_document_registered_scope_limit(unit.get('active_text',unit['text'])):
+            unit['registered_confirmation_proof']=deepcopy(registration_proofs[unit['file']])
     return units,confirmed
 
 
@@ -4455,7 +4461,9 @@ def _restore_obligations(catalog,saved,period=None):
         from bonus_agent.adaptive_source_semantics import SUPPORTED_SEMANTIC_VERSIONS
         from bonus_agent.award_scope import restore_catalog,apply_scope,calculation_units,finalize_scope
         restore_catalog(catalog)
-        units,_=prepared_rule_units(catalog,saved['inventory'],period)
+        from bonus_agent.registered_confirmations import restore_registrations
+        registration=restore_registrations(catalog,saved,period)
+        units,_=prepared_rule_units(catalog,saved['inventory'],period,registration_proofs=registration)
         if scope:=saved.get('award_scope_contract'):
             units=apply_scope(catalog,units,scope)
         if 'primary_grain_contract' in saved:
@@ -4499,9 +4507,10 @@ def source_semantic_recognizers(version=None):
             **({} if version in ('actual_source_effects_v3','actual_source_effects_v4') else {'shared_rounding':shared_rounding_spans}),
              **({} if version in ('actual_source_effects_v3','actual_source_effects_v4','actual_source_effects_v5') else {'source_assertions':lambda raw,unit=None:assertion_spans(raw,unit=unit,include_schema_lookup=version!='actual_source_effects_v6',include_reference_evidence=version not in LEGACY_SEMANTIC_VERSIONS)}),
              **({} if version in LEGACY_ROLE_UNIT_VERSIONS else {'role_units':role_unit_policy_spans}),
-             **({'self_document_scope':True} if version in (None,'actual_source_effects_v11','actual_source_effects_v12','actual_source_effects_v13') else {}),
-             **({'self_document_nonreplacement':True} if version in (None,'actual_source_effects_v12','actual_source_effects_v13') else {}),
-             **({'role_table_unit_descriptor':True} if version in (None,'actual_source_effects_v13') else {}),
+             **({'self_document_scope':True} if version in (None,'actual_source_effects_v11','actual_source_effects_v12','actual_source_effects_v13','actual_source_effects_v14') else {}),
+             **({'self_document_nonreplacement':True} if version in (None,'actual_source_effects_v12','actual_source_effects_v13','actual_source_effects_v14') else {}),
+             **({'role_table_unit_descriptor':True} if version in (None,'actual_source_effects_v13','actual_source_effects_v14') else {}),
+             **({'self_document_registered_scope':True} if version in (None,'actual_source_effects_v14') else {}),
              'group_budget':_group_budget_definition,'reference_ratio':_reference_amount_definition,
             'history_average':_standalone_year_to_object_average,'history_constraint':_history_window_prohibition,
             'literal_category':_literal_category_clause,'elapsed_category':_elapsed_category_clause}
@@ -4542,7 +4551,7 @@ def canonicalize_reviewed_rule_proposals(catalog,units,proposals,*,semantic_witn
     # dependency routing AFTER those table effects too. Otherwise a factor
     # table can be moved behind the formula that needs it.
     if any('primary_grain_roles' in u for u in units.values()):normalize_direct_primary_phases(units,obligations)
-    if version in ('actual_source_effects_v10','actual_source_effects_v11','actual_source_effects_v12','actual_source_effects_v13'):
+    if version in ('actual_source_effects_v10','actual_source_effects_v11','actual_source_effects_v12','actual_source_effects_v13','actual_source_effects_v14'):
         from bonus_agent.adaptive_rules import literal_branch_pair
         for r in obligations.values():
             if r.get('formula') and (pair:=literal_branch_pair(r['quote'])):r['paired_formula']=pair
@@ -4602,7 +4611,7 @@ def replay_basis(catalog,saved,period):
     ref_rechecked=deepcopy(reference)
     from bonus_agent.adaptive_reference_evidence import prepare_authoritative_key_views,verify_policy_index_usage
     prepare_authoritative_key_views(catalog,scope,ref_rechecked,obligations)
-    if saved.get('source_semantic_version') in ('actual_source_effects_v9','actual_source_effects_v10','actual_source_effects_v11','actual_source_effects_v12','actual_source_effects_v13'):
+    if saved.get('source_semantic_version') in ('actual_source_effects_v9','actual_source_effects_v10','actual_source_effects_v11','actual_source_effects_v12','actual_source_effects_v13','actual_source_effects_v14'):
         from bonus_agent.adaptive_history import prepare_history_contract
         prepare_history_contract(catalog,saved['inventory'],obligations,period,scope,ref_rechecked,parent_period=saved.get('partition_parent_period'))
     reference_links=apply_actual_source_rule_links(catalog,scope,ref_rechecked['datasets'],obligations)
@@ -4660,7 +4669,7 @@ def replay_basis(catalog,saved,period):
     expected_history,_=source_period_averages(catalog,scope,obligations,period,scope_probe,history_period=saved.get('partition_parent_period'),history_binding=reference.get('history_contract'))
     if any(parts['coefficient_policy']['metrics'].get(k)!=v for k,v in expected_history.items()):
         raise ProgramError('已保存客户/主对象历史平均指标与实际原文明示窗口、金额及活动月份定义不一致',owner='coefficient_policy',kind='coverage')
-    grouped,_,grouped_proof=source_group_budget_coefficients(catalog,scope,datasets,units,obligations,attrs,parts['coefficient_policy']['schedules'],period,scope_probe,wide=saved.get('source_semantic_version') in ('actual_source_effects_v10','actual_source_effects_v11','actual_source_effects_v12','actual_source_effects_v13'))
+    grouped,_,grouped_proof=source_group_budget_coefficients(catalog,scope,datasets,units,obligations,attrs,parts['coefficient_policy']['schedules'],period,scope_probe,wide=saved.get('source_semantic_version') in ('actual_source_effects_v10','actual_source_effects_v11','actual_source_effects_v12','actual_source_effects_v13','actual_source_effects_v14'))
     if any(parts['coefficient_policy']['metrics'].get(k)!=v for k,v in grouped.items()):
         raise ProgramError('已保存分组销售及预算系数未使用实际原文分组和唯一参考关系',owner='coefficient_policy',kind='coverage')
     adjustments,_,_=source_reference_adjustments(catalog,scope,datasets,units,obligations,expected_history,parts['coefficient_policy']['schedules'],period=period)
@@ -4672,7 +4681,7 @@ def replay_basis(catalog,saved,period):
     for phase in METRIC_PHASES:
         if phase=='hold_policy' and str(parts[phase]['funding']['total']).startswith('source_funding:'):
             source_plan=recognize_residual_funding(_clauses_for(obligations,phase))
-            if source_plan is None and saved.get('source_semantic_version') in ('actual_source_effects_v10','actual_source_effects_v11','actual_source_effects_v12','actual_source_effects_v13'):
+            if source_plan is None and saved.get('source_semantic_version') in ('actual_source_effects_v10','actual_source_effects_v11','actual_source_effects_v12','actual_source_effects_v13','actual_source_effects_v14'):
                 from bonus_agent.adaptive_funding import complete_residual_companions
                 source_plan=recognize_residual_funding(_clauses_for(obligations,phase),extended=True,allow_partial=True)
                 if source_plan and source_plan.get('unclassified_rules'):
@@ -4714,7 +4723,7 @@ def replay_basis(catalog,saved,period):
         'parameters':{k:ph for ph in METRIC_PHASES for k in parts[ph]['parameters']},'schedules':{k:ph for ph in METRIC_PHASES for k in parts[ph]['schedules']}}
     inputs=compile_inputs(catalog,datasets,fragment['parameters'],fragment['schedules'],period=period,owners=owners)
     p=CalculationProgram(inputs,plan,period)
-    if saved.get('source_semantic_version') in ('actual_source_effects_v10','actual_source_effects_v11','actual_source_effects_v12','actual_source_effects_v13'):
+    if saved.get('source_semantic_version') in ('actual_source_effects_v10','actual_source_effects_v11','actual_source_effects_v12','actual_source_effects_v13','actual_source_effects_v14'):
         from bonus_agent.endpoint_policy import verify_endpoint_usage
         layouts=native_interval_layouts(catalog)
         for phase in ('project_policy','coefficient_policy'):
@@ -4726,7 +4735,7 @@ def replay_basis(catalog,saved,period):
     for m in p.metrics.values():validate_numeric_literals(m['expr'],m['rules'],obligations,owner=m.get('owner','project_policy'))
     verify_parameter_usage(fragment['parameters'],fragment['schedules'],{'metrics':p.metrics,'population':p.population,'checks':p.checks},obligations,owner='hold_policy')
     financial_ids=_financial_metrics(p)
-    if saved.get('source_semantic_version') in ('actual_source_effects_v10','actual_source_effects_v11','actual_source_effects_v12','actual_source_effects_v13'):
+    if saved.get('source_semantic_version') in ('actual_source_effects_v10','actual_source_effects_v11','actual_source_effects_v12','actual_source_effects_v13','actual_source_effects_v14'):
         verify_explicit_group_scope(catalog,scope,obligations,p.metrics,financial_ids)
     verify_progressive_amounts(p.metrics,fragment['schedules'],obligations,financial_ids=financial_ids,catalog=catalog)
     unused=[v['metrics'][3] for v in grouped_proof.values() if v['metrics'][3] not in financial_ids]
@@ -4856,7 +4865,7 @@ def replay_settlement(catalog,saved,roster,period,*,basis=None,overrides=(),attr
         from bonus_agent.adaptive_role_units import verify_role_unit_consumers
         unit_proofs=verify_role_unit_consumers(catalog,obligations,roster,matrix)
     roster_plan=canonical_roster({k:roster[k] for k in ('roles','rounding','rules')},period)
-    if saved.get('source_semantic_version') in ('actual_source_effects_v9','actual_source_effects_v10','actual_source_effects_v11','actual_source_effects_v12','actual_source_effects_v13'):
+    if saved.get('source_semantic_version') in ('actual_source_effects_v9','actual_source_effects_v10','actual_source_effects_v11','actual_source_effects_v12','actual_source_effects_v13','actual_source_effects_v14'):
         from bonus_agent.adaptive_reference_evidence import validate_named_recipient_contract
         validate_named_recipient_contract(catalog,obligations,datasets,roster_plan['roles'])
     if stated:=roster.get('source_direct_attribution'):
@@ -4990,11 +4999,13 @@ def validate_scope_contract(cat,inventory,rules,period,v,*,parent_period=None,ev
     """The real primary binding gate, shared by compilation and replay tests."""
     event=event or (lambda *args,**kwargs:None);scope_rules=_clauses_for(rules,'scope_mapping')
     contract(v,required=('datasets','population'),label='项目范围绑定',owner='scope_mapping')
+    from bonus_agent.adaptive_sources import validate_unpivot_shapes
+    validate_unpivot_shapes(v['datasets'],owner='scope_mapping')
     scope_proofs=[]
     # A legacy draft may cite a document's own applicability note as a
     # population filter. The current semantic contract owns it separately.
     if isinstance(v.get('population'),dict) and isinstance(v['population'].get('rules'),list):
-        removed=[rid for rid in v['population']['rules'] if rules.get(rid,{}).get('source_effect')=='self_document_scope_limit']
+        removed=[rid for rid in v['population']['rules'] if rules.get(rid,{}).get('source_effect') in ('self_document_scope_limit','self_document_registered_scope_limit')]
         if removed:
             v['population']['rules']=[rid for rid in v['population']['rules'] if rid not in removed]
             proof={'kind':'document_scope_not_population_filter','actual_rules':{rid:rules[rid]['quote'] for rid in removed},'responsible_phase':'reference_mapping'}
@@ -5074,6 +5085,8 @@ def validate_reference_contract(cat,inventory,rules,period,scope,v,*,authority_p
     """Real reference binding gate, including executable source authority evidence."""
     event=event or (lambda *args,**kwargs:None);datasets=deepcopy(scope['datasets'])
     contract(v,required=('datasets','checks'),optional=('structural_checks','authority_proofs','history_contract','source_checks','source_check_proofs','workflow_overview_proofs'),label='参考源绑定',owner='reference_mapping')
+    from bonus_agent.adaptive_sources import validate_unpivot_shapes
+    validate_unpivot_shapes(v['datasets'],owner='reference_mapping')
     if identities:=normalize_dataset_source_identities(cat,v['datasets'],owner='reference_mapping'):
         event('reference_mapping/physical_sheet_identities',True,{'resolved_sources':identities,'reason':'由实际原件的唯一来源身份恢复合同S编号，不改变列映射或规则。'})
     from bonus_agent.adaptive_reference_evidence import prepare_authoritative_key_views,explicit_recipient_sources
@@ -5722,6 +5735,9 @@ class AdaptiveCompiler:
                        'paired_source_authority_version':'physical_member_metric_link_v1',
                        'source_reader_version':cat.reader_version,'material_source_proof':material_proof,
                        **({'primary_grain_contract':primary_decision} if primary_decision is not None else {}),**({'award_scope_contract':award_scope} if award_scope else {})}
+        if self.state.get('partition_parent_period'):semantic_meta['partition_parent_period']=self.state['partition_parent_period']
+        if registered:=getattr(cat,'registered_confirmation_proofs',{}):
+            semantic_meta['registered_confirmation_proofs']=deepcopy(registered)
         self.state['adaptive_source_semantics']=deepcopy(semantic_witness)
         self.event('adaptive/rules/source_semantic_contracts',True,{'version':semantic_witness['version'],'digest':semantic_witness['digest'],
             'actual_units':len(semantic_witness['units']),'changes':semantic_witness['changes'],
@@ -5741,6 +5757,15 @@ class AdaptiveCompiler:
         # an expired supplemental rule cannot become an accidental filter.
         from bonus_agent.adaptive_authority import source_authority_proofs
         authority_proofs=source_authority_proofs(units,rules,period)
+        missing_registration={rid:r for rid,r in rules.items() if r.get('source_effect')=='self_document_registered_scope_limit' and rid not in authority_proofs}
+        if missing_registration:
+            from bonus_agent.adaptive_authority import self_document_registered_scope_limit
+            rid,r=next(iter(missing_registration.items()));origin=units[r['unit']];limit=self_document_registered_scope_limit(r['quote'])
+            raise ProgramError(f'《{origin["file"]}》{origin["where"]}要求只能用于已登记组织、期间和原件指纹一致的批次，但当前实际登记凭证缺失或不符合这份文件的限定；不能直接复用旧财务答复。',
+                owner='reference_mapping',kind='material',rules=[rid],location=f'{origin["file"]}/{origin["where"]}',
+                details={'failure_code':'registered_confirmation_scope_missing','actual_material_conflict':True,'current_period':period,
+                    'declared_scope':limit,'actual_registered_proof':origin.get('registered_confirmation_proof'),
+                    'actual_source':{'unit':r['unit'],'file':origin['file'],'where':origin['where'],'quote':r['quote']}})
         unresolved_doc_scopes={rid:r for rid,r in rules.items() if r.get('source_effect')=='self_document_scope_limit' and rid not in authority_proofs}
         if unresolved_doc_scopes:
             rid,r=next(iter(unresolved_doc_scopes.items()));origin=units[r['unit']]

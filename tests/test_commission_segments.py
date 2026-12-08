@@ -91,17 +91,21 @@ def test_formal_runner_partitions_rule_versions_then_uses_one_real_parent_approv
     rule_store=tmp_path/'authorized_versions.json'
     rule_store.write_text(json.dumps({'versions':[{'id':'fictional-feb','field':'gross-formula','owner':'hold_policy','kind':'adaptive_clause',
         'label':'实际虚构2月规则','statement':changed,'value':changed,'original_quote':original,'original_unit_text':original,'from':'202702','to':'202702','by':'虚构测试财务'}]},ensure_ascii=False),encoding='utf8')
-    scenario=SimpleNamespace(id='fictional',execution=ADAPTIVE_MODE,files=[],rule_store=rule_store)
+    business_scope={'organization':'第二事业群/工程部','award':'提成奖','mode':'configured'}
+    scenario=SimpleNamespace(id='fictional',execution=ADAPTIVE_MODE,files=[],rule_store=rule_store,business_scope=business_scope)
     contract=Contracts();contract.bad_gross=False;contract.plan['population']['keys'].insert(0,'month')
     def run():
         llm=FakeLLM(contract.primary,name='fixture-flash');llm.checker_llm=FakeLLM(contract.reviewer,name='fixture-pro')
         return run_agent(llm,files,tmp_path/'out',scenario=scenario,period='2027-01~2027-02',max_steps=500)
     first=run();assert first.status=='AWAITING_TOTAL_CONFIRMATION',first.error
     out=tmp_path/'out';state=rv.state_of(cs.load_case(out));assert len(state['segment_records'])==2
+    assert state['business_scope']==business_scope
     from bonus_agent.adaptive_audit import deep_receipt
     assert deep_receipt(state['receipts']['basis_review']) and len(state['receipts']['basis_review']['semantic_review']['child_reviews'])==2
     assert D(state['basis_view']['pool'])==D('128.78')
-    for segment in state['segment_records']:assert not rv.state_of(cs.load_case(out/segment['relative'])).get('approval')
+    for segment in state['segment_records']:
+        child=rv.state_of(cs.load_case(out/segment['relative']))
+        assert not child.get('approval') and child['business_scope']==business_scope
     approval=cs.confirm_totals(out,SCHEME,rv.receipt_token(state),'虚构测试财务')
     assert len(approval['segment_approvals'])==2
     final=run();assert final.status=='OK',final.error
@@ -110,9 +114,9 @@ def test_formal_runner_partitions_rule_versions_then_uses_one_real_parent_approv
     assert D(details['settlement']['pending'])==D('20.79')
     assert (out/'result.xlsx').is_file()
     final_state=rv.state_of(cs.load_case(out))
-    assert deep_receipt(final_state['receipts']['settlement_review'])
+    assert deep_receipt(final_state['receipts']['settlement_review']) and final_state['business_scope']==business_scope
     for segment in final_state['segment_records']:
-        child=rv.state_of(cs.load_case(out/segment['relative']));assert child['approval']['parent_authority']['parent_token']==approval['token']
+        child=rv.state_of(cs.load_case(out/segment['relative']));assert child['approval']['parent_authority']['parent_token']==approval['token'];assert child['business_scope']==business_scope
 
 
 def test_formal_segments_apply_full_period_person_adjustments_once(tmp_path):

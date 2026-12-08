@@ -589,6 +589,19 @@ def describe_adaptive_failure(diagnostic):
         if d.get('first_missing_actual_rows'):facts.append('实际遗漏位置：'+_show(d['first_missing_actual_rows'],1000)+'。')
         example='例如核算1–9月，却把月份限制成9月，9月内部加总可以完全正确，但无法代表1–9月奖金。'
         steps=['按当前真实期间、全部原始明细及原文排除条件独立生成应参加集合。','仅在原件证明多余独立月份条件时自动修正；否则带实际遗漏行回责任绑定节点重编，再完整复核。']
+    elif code in ('registered_confirmation_scope_missing','registered_confirmation_changed'):
+        category='material';title='这份历史财务确认不是对所有部门、所有月份和所有新数据都有效。'
+        cause='原说明把适用范围限定在登记时的组织、期间及实际文件版本。当前完整登记凭证缺失或与原件不同，不能直接套用。'
+        problem=text or '需要核对本期正式确认的材料版本。'
+        if d.get('actual_source'):facts.append('具体原文：'+_show(d['actual_source'],1000)+'。')
+        example='例如原名单已确认甲占60%、乙占40%；新部门或新版名单写了其他比例，不能沿用旧确认。'
+        steps=['核对当前所属组织、核算期间和实际材料是否选错。','有真实变化时提供针对当前原件的新财务规则；不可根据旧结果补比例。']
+    elif code in ('unpivot_shape','review_facet_technical_question_repeated'):
+        category='program';title='数据绑定或审核误把宽表的内部展开方式当成业务口径。'
+        cause='程序应从实际表头识别月份等标签，再读取每列原始数值；模型不应另造解析协议，也不应让财务决定程序内部的长表或宽表存储方式。'
+        problem=text or '实际宽表物理列与当前审核描述不一致。'
+        example='例如预算表B列标题是1月收入，数值100元；展开成（1月，100元）并不会改变预算金额。'
+        steps=['保留实际原件及已验证列，给独立审核提供当前实际转换后的标签。','只修正当前责任片段并重新校验；若确有某个月的原始数据缺失，再请财务补充。']
     elif code=='document_scope_authority_missing':
         category='material';title='上传的规则说明只适用于原期间，但案卷选择了不同的核算期间。'
         cause='文件自己限制了适用范围，当前材料没有证明这份具体规则可以用于本案。不能把旧说明的月份当成整个核算范围。'

@@ -852,6 +852,50 @@ def test_invalid_independent_mapping_patch_rechecks_same_facet_without_recompili
     else:assert ar.status=='AWAITING_TOTAL_CONFIRMATION' and D(state['basis_view']['pool'])==D('108.8'),ar.error
 
 
+def test_formal_registered_document_boundary_closes_with_actual_source_receipt(tmp_path):
+    import yaml
+    from bonus_agent.scenarios import Registry
+    from bonus_agent.scenarios.context import prepare_author_case
+    from bonus_agent.adaptive_compiler import replay_basis
+    from bonus_agent.commission_sources import Catalog
+    from bonus_agent.commission_chain import basis_contract_digest
+    inputs=_write_sources(tmp_path/'materials');home=tmp_path/'scenarios';p=home/'sales_commission';p.mkdir(parents=True)
+    base={'id':'sales_commission','name':'虚构提成奖','execution':'adaptive','organization_scope':'第二事业群/工程部','award_name':'提成奖'}
+    cfg=p/'scenario.yaml';cfg.write_text(yaml.safe_dump(base,allow_unicode=True),'utf8')
+    (p/'guide.md').write_text('# 核算说明\n','utf8');reg=Registry([home]);out=tmp_path/'case'
+    original=prepare_author_case(reg,'sales_commission',inputs,out,period='2027-01',use_memory=False)
+    guide=next(x for x in original.files if x.name.startswith('场景说明'))
+    doc=p/'confirmed.md';quote=(f'仅适用于核算期间2027-01，且本批{len(inputs)}份原始上传材料和场景说明的文件指纹全部与登记版本一致的案卷。'
+        '其他期间、制度修订、原始数据变动时重新核对适用范围。本文件整理此前已收到的财务答复和已核对的原文定位，不是参考答案，不确认任何本期核算结果，也不替代本案总额确认或独立复核。')
+    doc.write_text('# 适用范围\n\n'+quote,'utf8')
+    base['confirmed_batches']=[{'period':'2027-01','material_hashes':cs.fingerprint(inputs+[guide]),'document':doc.name,'document_sha256':cs.sha256(doc)}]
+    cfg.write_text(yaml.safe_dump(base,allow_unicode=True),'utf8');scene=prepare_author_case(reg,'sales_commission',inputs,out,period='2027-01',use_memory=False)
+    class WithBoundary(Contracts):
+        def handle_units(self,data):
+            res=super().handle_units(data)
+            for uid,u in data['units'].items():
+                if u['text']==quote:
+                    assert u['registered_confirmation_proof']['business_scope']==scene.business_scope
+                    res['units'][uid]={'disposition':'operative','reason':'文档适用范围','clauses':[{'quote':quote,'meaning':quote,'phase':'reference_mapping','kind':'validation'}]}
+            return res
+        def reply(self,msg):
+            payload=json.loads(msg[-1]['content']);data=payload['input']
+            if payload['current_node']=='reference_mapping':
+                guard,=data['program_verified_authority_requirements'].values();assert guard['requirement']['quote'].rstrip('。')==quote.rstrip('。')
+                assert guard['does_not_approve_amounts'] and guard['rules'][0] not in data['rules']
+            return super().reply(msg)
+    c=WithBoundary();c.bad_gross=False;llm=FakeLLM(c.primary,name='fixture-flash');llm.checker_llm=FakeLLM(c.reviewer,name='fixture-pro')
+    ar=run_agent(llm,inputs,out,scenario=scene,period='2027-01',max_steps=250)
+    assert ar.status=='AWAITING_TOTAL_CONFIRMATION',ar.error
+    state=rv.state_of(cs.load_case(out));saved=state['adaptive_basis_contract']
+    assert state['business_scope']==scene.business_scope and D(state['basis_view']['pool'])==D('108.8') and not state.get('approval')
+    assert saved['registered_confirmation_proofs'][doc.name]['document_sha256']==cs.sha256(doc)
+    restored=Catalog([next(x for x in inputs+scene.files if x.name==name) for name in state['source_order']]);assert replay_basis(restored,saved,state['period'])[1]['pool']==D('108.8')
+    tampered=deepcopy(state);tampered['adaptive_basis_contract']['registered_confirmation_proofs'][doc.name]['document_sha256']='0'*64
+    assert basis_contract_digest(tampered)!=basis_contract_digest(state)
+    assert not prepare_author_case(reg,'sales_commission',inputs,tmp_path/'new',period='2027-02',use_memory=False).registered_confirmations
+
+
 def test_answer_only_invalidates_source_evidence_with_actual_question_reference(tmp_path):
     class QuestionOnce(Contracts):
         def __init__(self):super().__init__();self.bad_gross=False;self.asked=False

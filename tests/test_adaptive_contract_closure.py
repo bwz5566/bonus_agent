@@ -140,6 +140,37 @@ def test_mapping_field_facet_knows_actual_primary_key_column_and_alternative_sam
     assert 'member' not in f['candidate']['datasets']['detail']['fields']  # read-only, not patchable in this facet
 
 
+def test_mapping_wide_table_review_shows_actual_converted_labels_rejects_parser_objects():
+    from bonus_agent.commission_sources import Sheet
+    from bonus_agent.adaptive_sources import validate_unpivot_shapes,_unpivot_view
+    from bonus_agent.adaptive_compiler import validate_reference_contract
+    c=Catalog([]);c.sheets['S1']=Sheet('S1','targets.xlsx','Targets',[('地区','求和项:1月收入','求和项:2月收入'),('北方',120,150)])
+    fields={k:{'kind':kind,'nullable':False,'rules':['R']} for k,kind in [('area','text'),('month','month'),('target','money')]}
+    source={'sheet':'S1','header_row':1,'start_row':2,'columns':{'area':'A'},'unpivot':{'columns':['B','C'],'label':'month','value':'target'}}
+    ds={'label':'指标表','purpose':'lookup','fields':fields,'sources':[source],'grain':{'kind':'unique','keys':['area','month'],'duplicates':'error'},'rules':['R']}
+    candidate={'datasets':{'targets':ds},'checks':[]};data={'period':'203104','physical_sheets':[{'id':'S1','file':'targets.xlsx'}],
+        'rules':{'R':{'quote':'以实际对应月份和地区取指标。','phase':'reference_mapping'}}}
+    f=next(x for x in mapping_review_facets(data,candidate,actual_catalog=c) if x['kind']=='structure')
+    labels,=f['input']['actual_unpivot_label_values'];assert labels['label_is_field_id_not_parser']
+    assert [(x['column'],x['actual_converted_label']) for x in labels['actual_columns']]==[('B','203101'),('C','203102')]
+    from bonus_agent.adaptive_review_packets import verified_wide_view_question
+    state={'adaptive_mapping_pending':{'reference_mapping':{'candidate':candidate,'digest':fingerprint(candidate)}},
+        'events':[{'node':'reference_mapping/分片待审核合同','status':'PASS','result':{'candidate_digest':fingerprint(candidate)}}]}
+    question={'decision_type':'binding','text':'当前候选 targets 的 month、target 是否拆行？','options':['按B/C列拆成长表','保留宽表与对应月份列']}
+    evidence=[{'ok':True,'kind':'physical_cell','file':'targets.xlsx/Targets!B1','quote':'求和项:1月收入'}]
+    checked=verified_wide_view_question(c,state,'reference_mapping',question,evidence,'203104')
+    assert checked['representation_only'] and checked['candidate_digest']==fingerprint(candidate)
+    assert not verified_wide_view_question(c,state,'reference_mapping',{**question,'options':['拆成长表','保留宽表并把空值归零']},evidence,'203104')
+    assert not verified_wide_view_question(c,{**state,'events':[]},'reference_mapping',question,evidence,'203104')
+    assert not verified_wide_view_question(c,state,'reference_mapping',question,[{**evidence[0],'file':'targets.xlsx/Targets!D1'}],'203104')
+    bad=deepcopy(candidate);bad['datasets']['targets']['sources'][0]['unpivot']['label']={'field':'month','parse':{'pattern':'x','group':1}}
+    for validator in (lambda:validate_unpivot_shapes(bad['datasets'],owner='reference_mapping'),
+        lambda:_unpivot_view(c.sheets['S1'],bad['datasets']['targets']['sources'][0],fields,'203104','reference_mapping'),
+        lambda:validate_reference_contract(c,{}, {},'203104',{'datasets':{}},bad)):
+        with pytest.raises(ProgramError) as exc:validator()
+        assert exc.value.details['failure_code']=='unpivot_shape'
+
+
 def test_mapping_packets_preserve_cross_phase_obligations_constants_and_unbound_headers():
     scope,rules=_projection();normalize_primary_projection(scope,rules);ds=scope['datasets']['detail']
     ds['fields']['unit_rate']={'kind':'ratio','nullable':False,'rules':['rate']}
@@ -211,6 +242,46 @@ def test_multi_source_structure_review_is_physically_partitioned_and_path_scoped
         assert f['candidate']['datasets']['detail']['sources'][i]['end_row']==10
         assert all(path[3]==i for path in f['allowed_paths'])
         with pytest.raises(ProgramError):validate_facet_review(f,{'status':'REVISE','patches':[{'op':'set','path':['datasets','detail','sources',(i+1)%3,'end_row'],'value':20}]},scope,owner='scope_mapping')
+
+
+@pytest.mark.parametrize('period,count',[('2028-04',3),('2031-12',8),('2029-01~2029-02',2)])
+def test_registered_confirmation_scope_uses_actual_registered_files_not_row_filter(period,count):
+    from bonus_agent.adaptive_authority import self_document_registered_scope_limit
+    from bonus_agent.adaptive_compiler import source_semantic_recognizers,canonicalize_reviewed_rule_proposals
+    from bonus_agent.adaptive_source_semantics import source_unit_effects
+    from bonus_agent.registered_confirmations import verify_registrations
+    quote=(f'仅适用于核算期间 {period}，且本批 {count} 份原始上传材料和场景说明的文件指纹全部与登记版本一致的案卷。'
+           '其他期间、制度修订、原始数据变动时重新核对适用范围。'
+           '本文件整理此前已收到的财务答复和已核对的原文定位，不是参考答案，不确认任何本期核算结果，也不替代本案总额确认或独立复核。')
+    unit={'file':'decisions.md','where':'第5行','text':quote}
+    guard=self_document_registered_scope_limit(quote)
+    assert guard['declared_period']==period and guard['raw_material_count']==count and guard['includes_guide']
+    assert not self_document_registered_scope_limit(quote+' 所有小于0的奖金归零。')
+    assert not self_document_registered_scope_limit(quote.replace('不是参考答案','最终答案'))
+    old_effects=source_unit_effects(unit,source_semantic_recognizers('actual_source_effects_v13'))
+    assert not any(x['effect']=='self_document_registered_scope_limit' for x in old_effects)
+    candidate={'U':{'disposition':'operative','reason':'文档适用边界','clauses':[{'quote':quote,'meaning':quote,'level':'source','operation':'validation','kind':'validation'}]}}
+    _,rules,_=canonicalize_reviewed_rule_proposals(Catalog([]),{'U':unit},candidate)
+    assert rules['U:1']['source_effect']=='self_document_registered_scope_limit' and rules['U:1']['phase']=='reference_mapping'
+    assert not source_authority_proofs({'U':unit},rules,period)  # a self-claim isn't a registration
+    raw={f'raw{i}.xlsx':fingerprint(i) for i in range(count)}
+    registered={**raw,'guide.md':fingerprint('guide')};scope={'organization':'工程部','award':'业务奖','mode':'configured'}
+    entries={'decisions.md':{'period':period,'material_hashes':registered,'guide_name':'guide.md','document_sha256':fingerprint('decisions'),'business_scope':scope}}
+    actual={**registered,'decisions.md':fingerprint('decisions'),'output.md':fingerprint('report')}
+    proofs=verify_registrations(entries,actual,raw,period,scope)
+    unit['registered_confirmation_proof']=proofs['decisions.md']
+    result=source_authority_proofs({'U':unit},rules,period)['U:1']
+    assert result['kind']=='self_document_registered_scope_limit' and result['does_not_approve_amounts']
+    assert not source_authority_proofs({'U':unit},rules,'2039-01')
+    assert not source_authority_proofs({'U':{**unit,'registered_confirmation_proof':{**proofs['decisions.md'],'raw_material_names':[]}}},rules,period)
+    for changed in ({**actual,'raw0.xlsx':fingerprint('changed')},{**actual,'decisions.md':fingerprint('changed')}):
+        with pytest.raises(ValueError):verify_registrations(entries,changed,raw,period,scope)
+    with pytest.raises(ValueError):verify_registrations(entries,actual,raw,period,{**scope,'organization':'另一部门'})
+    with pytest.raises(ValueError):verify_registrations(entries,actual,list(raw)+['another.xlsx'],period,scope)
+    if '~' in period:
+        first=period.split('~')[0];child=verify_registrations(entries,actual,raw,first,scope,parent_period=period)
+        assert source_authority_proofs({'U':{**unit,'registered_confirmation_proof':child['decisions.md']}},rules,first)['U:1']['does_not_approve_amounts']
+        with pytest.raises(ValueError):verify_registrations(entries,actual,raw,first,scope)
 
 
 def test_source_authority_proofs_require_current_actual_scope_and_all_substantive_decisions():

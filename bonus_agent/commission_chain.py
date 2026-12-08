@@ -994,6 +994,8 @@ def basis_contract_digest(state):
         if 'source_reader_version' in saved:
             contract['adaptive_basis_contract']['source_reader_version']=saved['source_reader_version']
             contract['adaptive_basis_contract']['material_source_proof']=saved['material_source_proof']
+        if saved.get('registered_confirmation_proofs'):
+            contract['adaptive_basis_contract']['registered_confirmation_proofs']=saved['registered_confirmation_proofs']
         if scope:=saved.get('award_scope_contract'):
             # Bind approval to actual applicability, not nondeterministic
             # wording of a deep reviewer or just the sum of the awards.
@@ -1027,7 +1029,7 @@ def prior_approved_basis(stored,case):
             'basis_revision':stored.get('basis_revision',''),'revision_findings':copy.deepcopy(stored.get('revision_findings',{}).get('basis_review',[]))}
 
 
-def checkpoint_matches_source(checkpoint,*,mode,files,source_order,period,parent_period,scheme,route,revision_id,active_rules):
+def checkpoint_matches_source(checkpoint,*,mode,files,source_order,period,parent_period,scheme,route,revision_id,active_rules,business_scope=None,award_target=''):
     """An interrupted hot checkpoint can be a real reviewed prefix.
 
     It must belong to the exact current material/authority/model scope.
@@ -1038,6 +1040,7 @@ def checkpoint_matches_source(checkpoint,*,mode,files,source_order,period,parent
     return bool(isinstance(checkpoint,dict) and checkpoint.get('mode',MODE)==mode
         and checkpoint.get('files')==files and checkpoint.get('source_order')==source_order
         and checkpoint.get('period')==period and checkpoint.get('partition_parent_period')==parent_period
+        and (checkpoint.get('business_scope') or {})==(business_scope or {}) and checkpoint.get('award_target','')==award_target
         and scheme_name(checkpoint)==scheme and checkpoint.get('model_route_fingerprint')==route
         and checkpoint.get('revision_id','')==revision_id
         and fingerprint(checkpoint.get('active_rules',[]))==fingerprint(active_rules))
@@ -1103,6 +1106,12 @@ def run_chain(llm,paths,out,*,scenario,period=None,answers=None,resume=True,max_
         if not set(rv.period_months(label))<=set(rv.period_months(parent_period)):raise ChainError('规则区间超出已选择父核算期',owner='scope_mapping')
         material_files=[Path(p) for p in kwargs['partition_material_files']]
         if any(p not in files for p in material_files):raise ChainError('分段材料不属于本次原始输入',owner='scope_mapping')
+    from bonus_agent.registered_confirmations import verify_registrations
+    try:
+        registered_confirmations=verify_registrations(getattr(scenario,'registered_confirmations',{}),hashes,
+            [p.name for p in material_files],label,business_scope,parent_period=parent_period)
+    except ValueError as exc:
+        raise ChainError(str(exc),owner='scope_mapping',finance=True) from exc
     memory_requested=False if award_target or independent_business_scope else getattr(scenario,'memory_requested',None)
     settings=check_period_files(material_files,{'period':parent_period or label,'scenario':getattr(scenario,'id',''),
         'memory':getattr(scenario,'use_memory',False) if memory_requested is None else memory_requested},require_period=True,
@@ -1188,8 +1197,10 @@ def run_chain(llm,paths,out,*,scenario,period=None,answers=None,resume=True,max_
         if out and (out/CHECKPOINT).exists():
             from bonus_agent.commission_artifacts import hydrate_state
             cp=json.loads((out/CHECKPOINT).read_text(encoding='utf-8'))
+            if adaptive and isinstance(cp,dict) and cp.get('checkpoint_at',0)>(stored or {}).get('checkpoint_at',0) and ((cp.get('business_scope') or {})!=business_scope or cp.get('award_target','')!=award_target):
+                raise ChainError('当前未完成检查点的所属组织或奖项与本案选择不同。请新建案卷，不覆盖原有计算记录。',owner='scope_mapping')
             if adaptive and checkpoint_matches_source(cp,mode=mode,files=hashes,source_order=source_order,period=label,parent_period=parent_period,
-                    scheme=scheme,route=route_profile,revision_id=rv.active_id(ledger),active_rules=current_rules) and cp.get('checkpoint_at',0)>(stored or {}).get('checkpoint_at',0):
+                    scheme=scheme,route=route_profile,revision_id=rv.active_id(ledger),active_rules=current_rules,business_scope=business_scope,award_target=award_target) and cp.get('checkpoint_at',0)>(stored or {}).get('checkpoint_at',0):
                 # In particular, a process can stop during its very first
                 # round, before case.json exists. Reuse the actual newer
                 # checkpoint's independently reviewed prefix on a technical
@@ -1710,7 +1721,7 @@ def run_chain(llm,paths,out,*,scenario,period=None,answers=None,resume=True,max_
         while True:
             if name=='reference_mapping':data=reference_review_evidence(data,work)
             if name=='scope_mapping':data=scope_review_evidence(data,work)
-            facets=mapping_review_facets(data,work,field_chunk=chunk_size,rule_chunk=rule_chunk,actual_rule_catalogue=state.get('adaptive_rule_obligation_index',{}))
+            facets=mapping_review_facets(data,work,field_chunk=chunk_size,rule_chunk=rule_chunk,actual_rule_catalogue=state.get('adaptive_rule_obligation_index',{}),actual_catalog=catalog,actual_period=label)
             if facets is None:return None
             final_proofs=[];changed=False;resplit=False
             for facet in facets:
@@ -1745,6 +1756,8 @@ def run_chain(llm,paths,out,*,scenario,period=None,answers=None,resume=True,max_
                         criteria+=' actual_primary_key_bindings列出当前完整合同所有真实主键字段及其实际物理列、关联原文；只读，不把其他分片未显示的主键误作缺失。'
                     if facet['input'].get('actual_same_header_field_roles'):
                         criteria+=' actual_same_header_field_roles明确同一实际表头各物理列及每个字段是否主键。非主键辅助字段可以保留不同原始列供实际原文比较，不能把辅助列改成主键列来替代正确的主键；actual_comparison_rules保留真实选择与比较列，记录的旧项目数量不是新材料验收目标。若真实主键错误，应提出该主键所在片段或全局的真实反例，不改另一辅助字段来代替它。'
+                    if facet['input'].get('actual_unpivot_label_values'):
+                        criteria+=' actual_unpivot_label_values是程序从本候选实际原件每一物理表头执行真实标签转换后的结果。label/value是字段ID字符串，不是任意解析器；月份字段由引擎按实际表头和期间解析。不得把显示表头当作转换后的值或提交不存在的parse协议；如实际转换错，指出具体原件列、实际转换值及明确原文。'
                     rejected={};local_feedback=''
                     while True:
                         try:
@@ -1763,7 +1776,19 @@ def run_chain(llm,paths,out,*,scenario,period=None,answers=None,resume=True,max_
                                 split_count+=1;resplit=True;save_pending();event(task+'/细分',True,{'actual_protocol':getattr(exc,'protocol_details',{}),'before':old_sizes,'after':[chunk_size,rule_chunk],
                                     'action':'实际原文和合同不变，按更小字段/规则片段重新复核；保留未改变的实际回执'});break
                             raise
-                        if unresolved_questions(response):return work,response,None
+                        if inquiries:=unresolved_questions(response):
+                            from bonus_agent.adaptive_questions import verified_question_evidence
+                            from bonus_agent.adaptive_review_packets import verified_wide_view_question
+                            observed=[verified_wide_view_question(catalog,state,name,q,verified_question_evidence(catalog,q.get('evidence') or q.get('source') or []),label) for q in inquiries]
+                            if observed and all(observed):
+                                signature=fingerprint({'technical_wide_view':observed});feedback={'actual_already_bound_views':observed,
+                                    'action':'当前完整候选已经逐实际物理列展开，不需财务选择内部宽表/长表结构。按真实转换后的标签和值独立复核当前候选；真实业务问题另列。'}
+                                if signature in rejected or len(rejected)>=2:
+                                    raise ProgramError('独立审核重复将已实际绑定的宽表内部展开误作财务疑义；保留合同及真实证据，请重新审核指定片段。',owner=owner,kind='binding',
+                                        details={'failure_code':'review_facet_technical_question_repeated','actual_counterexample':feedback,'local_attempts_exhausted':True,'blocked_without_request':True})
+                                rejected[signature]=feedback;local_feedback=dump(feedback)
+                                event(task+'/实际宽表反馈',False,feedback);continue
+                            return work,response,None
                         if response.get('status')=='REVISE':
                             validate_facet_review(facet,response,work,owner=owner)
                             revised=reviewed_candidate(task,work,response,facet['input'],owner=owner,adaptive=True)
@@ -3175,6 +3200,18 @@ def run_chain(llm,paths,out,*,scenario,period=None,answers=None,resume=True,max_
                 'example':'例如甲奖基数100元，乙奖另乘20%；只有这20%确实也适用甲奖时，才能用于甲奖。','decision_type':'policy',
                 'options':['本奖项适用这条规定（含共同规则）','只适用于其他奖项，不参与本奖项核算','仅为背景/说明或示例，不产生本次核算义务'],
                 'source':[{'id':rule['unit'],'quote':rule['quote']}]})
+        if adaptive and exc.details.get('actual_material_conflict') and exc.details.get('failure_code')=='registered_confirmation_scope_missing':
+            d=exc.details;source=d['actual_source'];declared=d['declared_scope'];text=(
+                f'《{source["file"]}》{source["where"]}限定只能用于{declared["declared_period"]}及登记时完全相同的{declared["raw_material_count"]}份原始材料。'
+                f'本案选择的是{d["current_period"]}，实际没有符合这些限制的完整登记凭证。请核对是否选错部门、期间或上传了旧确认文件。')
+            if any(q.text==text and q.answer and not q.withdrawn and q.scope_fingerprint==state.get('question_scope') for q in ws.questions):
+                exc.details['blocked_without_request']=True;raise exc
+            question('reference_mapping',{'text':text,'identified':'文件本身明确限制旧财务答复的使用范围，不是项目数据字段。',
+                'missing':'当前组织、期间及原件版本的实际确认依据，或者符合当前批次的正式新说明。',
+                'impact':'不能把其他部门或旧数据的确认结果直接当成新材料的核算规则；本批金额尚未确认。',
+                'example':'例如旧名单的确认仅针对原来的文件；即使新名单同名，一个人的份额改了，就必须重新核对这份确认是否还适用。',
+                'decision_type':'material','options':['我会更正所属部门、期间或上传材料','我会提供明确针对当前部门、期间及原件版本的新业务确认文件'],
+                'source':[{'id':source['unit'],'quote':source['quote']}]})
         if adaptive and exc.details.get('actual_material_conflict') and exc.details.get('failure_code')=='document_scope_authority_missing':
             d=exc.details;source=d['actual_source'];period=d['current_period'];text=(
                 f'《{source["file"]}》{source["where"]}写着「{source["quote"]}」，但本案选择的是{period}。'
@@ -3418,6 +3455,7 @@ def run_chain(llm,paths,out,*,scenario,period=None,answers=None,resume=True,max_
     try:
         if checker is None:raise ChainError('固定提成链路需要单独配置独立复核模型（建议 deepseek-v4-pro）')
         catalog=Catalog(files)
+        catalog.registered_confirmation_proofs=registered_confirmations
         from bonus_agent.source_integrity import require_readable_structures,material_source_proof
         require_readable_structures(catalog)
         if adaptive:
@@ -3452,6 +3490,11 @@ def run_chain(llm,paths,out,*,scenario,period=None,answers=None,resume=True,max_
                     event('adaptive/questions/internal_review_packet_withdrawn',True,{'question_id':q.id,'actual_protocol_issue':packet_issue,'action':q.withdrawn})
                     continue
                 if q.scope_fingerprint==state.get('question_scope'):
+                    from bonus_agent.adaptive_review_packets import verified_wide_view_question
+                    if source_binding_epoch(previous)==source_binding_epoch(state) and (view:=verified_wide_view_question(catalog,previous,q.related,q.model_dump(),q.evidence,label)):
+                        q.withdrawn='程序核对：实际宽表已按原件各物理表头形成对应月份及金额字段；选择数据库内部宽表/长表形式不需要财务决定。原合同仍需独立审核，未填写或推定用户答复。'
+                        event('adaptive/questions/wide_view_technical_withdrawn',True,{'question_id':q.id,'actual_source_proof':view,'action':q.withdrawn})
+                        continue
                     scoped_endpoint_policies=state.get('adaptive_endpoint_source_policies',{} if state.get('award_target') else None)
                     if endpoint:=already_confirmed_endpoint_question(catalog,q.model_dump(),q.evidence,label,verified_policies=scoped_endpoint_policies):
                         actual=endpoint['actual_authority']

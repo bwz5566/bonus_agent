@@ -274,11 +274,33 @@ def repair_authorized_source_window(catalog,candidate,error,obligations,*,period
     return None
 
 
-def _unpivot_view(sheet,source,fields,period,owner):
+def _unpivot_shape(source,owner):
     if 'unpivot' not in source:return None,[]
     u=contract(source['unpivot'],required=('columns','label','value'),optional=('label_row','rules'),label='宽表展开',owner=owner)
-    label,value=u['label'],u['value'];columns=source_unpivot_columns(source)
-    if label==value or label not in fields or value not in fields or not columns or any(not isinstance(c,str) or not re.fullmatch(r'[A-Z]{1,3}',c) for c in columns) or len(columns)!=len(set(columns)):
+    if (not isinstance(u['label'],str) or not u['label'] or not isinstance(u['value'],str) or not u['value']
+            or not isinstance(u['columns'],list)):
+        raise ProgramError('宽表展开的label与value必须为已声明字段ID字符串，columns必须为实际物理列数组；不支持在label内提交自定义解析器。月份标签由程序从实际表头及期间核验后转换。',
+            owner=owner,kind='binding',details={'failure_code':'unpivot_shape','actual_unpivot':u})
+    columns=source_unpivot_columns(source)
+    if u['label']==u['value'] or not columns or any(not isinstance(c,str) or not re.fullmatch(r'[A-Z]{1,3}',c) for c in columns) or len(columns)!=len(set(columns)):
+        raise ProgramError('宽表展开需要实际不重复的物理列、不同的标签字段与数值字段',owner=owner,kind='binding',details={'failure_code':'unpivot_shape','actual_unpivot':u})
+    return u,columns
+
+
+def validate_unpivot_shapes(datasets,*,owner):
+    """Reject malformed model JSON before any normalizer hashes field IDs."""
+    if not isinstance(datasets,dict):return
+    for ds in datasets.values():
+        if not isinstance(ds,dict) or not isinstance(ds.get('sources'),list):continue
+        for src in ds['sources']:
+            if isinstance(src,dict):_unpivot_shape(src,owner)
+
+
+def _unpivot_view(sheet,source,fields,period,owner):
+    u,columns=_unpivot_shape(source,owner)
+    if u is None:return None,[]
+    label,value=u['label'],u['value']
+    if label not in fields or value not in fields:
         raise ProgramError('宽表展开需要实际不重复的物理列、不同的标签字段与数值字段',owner=owner,kind='binding')
     if 'label_row' in u and u['label_row'] not in sheet.header_indices(source):
         raise ProgramError('宽表标签必须来自实际选定的表头层，不能自行指定月份或类别',owner=owner,kind='binding')

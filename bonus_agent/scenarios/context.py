@@ -82,6 +82,7 @@ class AgentScenario:
     award_scheme: str = ''
     award_target: str = ''  # explicit one-award scope, case-local, not a financial rule
     business_scope: dict = field(default_factory=dict) # exact current organization/award applicability
+    registered_confirmations: dict = field(default_factory=dict, repr=False) # actual matched scenario registrations, never model-authored
 
 
 def expand(paths: list[str | Path]) -> list[Path]:
@@ -91,19 +92,19 @@ def expand(paths: list[str | Path]) -> list[Path]:
     return out
 
 
-def _matching_confirmations(sc, materials, guide, period):
+def _matching_confirmations(sc, materials, guide, period, *, scope=None):
     from bonus_agent.auto import collect_files
     from bonus_agent.case import fingerprint, sha256
     from bonus_core.data.period import Period
 
     if not period or not sc.confirmed_batches:
-        return []
+        return [],{}
     label = Period.parse(period).label
     matching_period = [entry for entry in sc.confirmed_batches if Period.parse(entry.period).label == label]
     if not matching_period:
-        return []
+        return [],{}
     hashes = fingerprint(collect_files(materials) + ([guide] if guide else []))
-    selected = []
+    selected = [];records={}
     for entry in matching_period:
         if entry.material_hashes != hashes:
             continue
@@ -111,7 +112,12 @@ def _matching_confirmations(sc, materials, guide, period):
         if not path.is_file() or sha256(path) != entry.document_sha256:
             raise ScenarioError(f"本批确认文件缺失或已修改：{entry.document}；须核对确认版本")
         selected.append(path)
-    return list(dict.fromkeys(selected))
+        record={'period':label,'material_hashes':dict(entry.material_hashes),'guide_name':guide.name if guide else None,
+                'document_sha256':entry.document_sha256,'business_scope':dict(scope or {})}
+        if path.name in records and records[path.name]!=record:
+            raise ScenarioError(f"本批确认文件名重复且登记不同：{path.name}；请核对实际确认来源")
+        records[path.name]=record
+    return list(dict.fromkeys(selected)),records
 
 
 def prepare(reg: Registry, scenario_id: str, materials: list[str | Path], *, use_memory: bool = True,
@@ -127,7 +133,7 @@ def prepare(reg: Registry, scenario_id: str, materials: list[str | Path], *, use
     state_root=reg.data_dir(sc.id) if legacy_namespace else reg.state_dir(sc.id)
     guide = guide_file(reg, sc)
     output = _stage_document(reg, sc, f"场景输出要求（{sc.name}）.md", sc.outputs.strip())
-    confirmations = _matching_confirmations(sc, materials, guide, period)
+    confirmations,registered = _matching_confirmations(sc, materials, guide, period,scope=scope)
     supplements = ([output] if output else []) + confirmations
     execution=execution_override or sc.execution
     if native_preparation and is_adaptive_execution(execution) and include_input_contract and sc.inputs:
@@ -145,7 +151,7 @@ def prepare(reg: Registry, scenario_id: str, materials: list[str | Path], *, use
                          sc.outputs.strip(), cases, sc.inputs, supplements, execution,
                          state_root / 'commission_rules' / 'versions.json' if is_adaptive_execution(execution) else None,
                          bool(use_memory and sc.memory),state_root/'adaptive_memory.json',bool(use_memory),
-                         award_scheme=LEGACY_SCHEME if sc.id=='sales_commission' else sc.name,business_scope=scope)
+                         award_scheme=LEGACY_SCHEME if sc.id=='sales_commission' else sc.name,business_scope=scope,registered_confirmations=registered)
 
 
 def prepare_author_case(reg: Registry, scenario_id, materials, out, *,use_memory=True,period=None,resume=True,award_target=None,require_award=False,organization_scope=None):

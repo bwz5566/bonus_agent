@@ -39,3 +39,8 @@ def test_hot_checkpoint_requires_actual_same_financial_and_model_scope():
                         ('active_rules',[]),('scheme','other'),('files',{'a.xlsx':'changed'}),
                         ('source_order',['other.xlsx']),('parent_period','2027-01..2027-02')]:
         assert not checkpoint_matches_source(cp,**{**args,field:value})
+    scope={'organization':'第三事业群','award':'提成奖','mode':'configured'}
+    assert checkpoint_matches_source({**cp,'business_scope':scope},**args,business_scope=scope)
+    assert not checkpoint_matches_source(cp,**args,business_scope=scope)
+    assert not checkpoint_matches_source({**cp,'business_scope':scope},**args,business_scope={**scope,'organization':'其他部门'})
+    assert not checkpoint_matches_source({**cp,'award_target':'奖项甲'},**args,award_target='奖项乙')

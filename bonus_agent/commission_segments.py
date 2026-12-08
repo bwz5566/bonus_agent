@@ -625,6 +625,10 @@ def run_segmented(llm,files,material_files,out,*,scenario,period,segments,ledger
         if cs.fingerprint(files)!=hashes:raise ProgramError('跨期计算期间实际输入材料改变，候选报表不发布。',
             owner='scope_mapping',kind='material',details={'failure_code':'publication_source_changed','blocked_without_request':True})
     scheme=scheme_for_run(scenario,previous,resume=resume);scheme_identity={'scheme':scheme} if scheme!=SCHEME else {}
+    business_scope=getattr(scenario,'business_scope',{}) or (previous.get('business_scope') or {} if resume else {})
+    if previous and resume and business_scope!=(previous.get('business_scope') or {}):
+        raise ProgramError('分段核算的所属组织或奖项已变化，请新建案卷，不能覆盖原有规则和审批。',owner='scope_mapping',kind='contract')
+    if business_scope:scheme_identity['business_scope']=deepcopy(business_scope)
     identity=fingerprint({'files':hashes,'period':period,'segments':segments,'profile':profile,'model':model_route_profile(llm),'revision':rv.active_id(ledger),**scheme_identity})
     revision=rv.active(ledger);rnd=cs.new_round(old,hashes);budget=run_budget or RunBudget(llm.usage.prompt_tokens+llm.usage.completion_tokens,max_tokens)
     budget.tighten(max_tokens);budget.bind(llm);started=time.monotonic();u0=vars(llm.usage).copy();steps=[];outputs={};results={};error='';diagnosis={}
@@ -661,7 +665,8 @@ def run_segmented(llm,files,material_files,out,*,scenario,period,segments,ledger
         child=_branch(out,record);child.mkdir(parents=True,exist_ok=True)
         rules_path=child/'effective_rule_versions.json';write_text(rules_path,json.dumps({'versions':record['rules']},ensure_ascii=False,default=str))
         child_scenario=SimpleNamespace(id=getattr(scenario,'id','sales_commission'),execution=ADAPTIVE_MODE,files=[],rule_store=rules_path,use_memory=getattr(scenario,'use_memory',False),
-            memory_store=getattr(scenario,'memory_store',None),memory_requested=getattr(scenario,'memory_requested',None),period_confirmation=getattr(scenario,'period_confirmation',''),award_scheme=scheme_name(state))
+            memory_store=getattr(scenario,'memory_store',None),memory_requested=getattr(scenario,'memory_requested',None),period_confirmation=getattr(scenario,'period_confirmation',''),award_scheme=scheme_name(state),
+            business_scope=deepcopy(business_scope),registered_confirmations=deepcopy(getattr(scenario,'registered_confirmations',{})))
         child_answers=[]
         for qid,link in state['segment_questions'].items():
             q=questions.get(qid)

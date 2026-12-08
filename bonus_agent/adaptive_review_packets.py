@@ -275,7 +275,55 @@ def _actual_same_header_field_roles(ident,ds,population,profiles,catalogue):
     return groups
 
 
-def mapping_review_facets(data,candidate,*,field_chunk=DEFAULT_FIELD_CHUNK,rule_chunk=12,actual_rule_catalogue=None):
+def _actual_unpivot_labels(catalog,ds,period):
+    if catalog is None:return []
+    from bonus_agent.adaptive_sources import _unpivot_view
+    results=[]
+    for index,src in enumerate(ds.get('sources',[])):
+        if not src.get('unpivot'):continue
+        # The complete actual candidate was validated before segmentation.
+        # Reuse the real physical header conversion, not an inferred parser.
+        sheet=catalog.sheets.get(src.get('sheet'))
+        if sheet is None:continue
+        u,cols=_unpivot_view(sheet,src,ds['fields'],period,'reference_mapping')
+        results.append({'source_index':index,'sheet':sheet.id,'label_field':u['label'],'value_field':u['value'],
+            'label_kind':ds['fields'][u['label']]['kind'],'actual_columns':[{'column':v['column'],'header_source':v['header_source'],
+            'actual_heading':v['heading'],'actual_converted_label':v['label']} for v in cols],
+            'label_is_field_id_not_parser':True})
+    return results
+
+
+def verified_wide_view_question(catalog,state,node,question,evidence,period):
+    """Only withdraw a technical representation question with an actual draft.
+
+    The long view must already bind the very same physical header and amount
+    columns; its locally validated full draft and event must corroborate it.
+    Real questions about missing values, choice of source, or business policy
+    are not resolved by this proof and no financial answer is generated.
+    """
+    import re
+    from bonus_agent.adaptive_rules import normalized
+    if node not in ('scope_mapping','reference_mapping','adaptive/roster/mapping') or question.get('answer') or question.get('decision_type')!='binding':return None
+    text=str(question.get('text',''));opts=question.get('options') or []
+    if not isinstance(opts,list) or len(opts)!=2 or not re.search(r'当前候选|候选字段|候选.{0,20}绑定',text):return None
+    if not any(re.search(r'长表|拆成|拆行|展开|逆透视',str(o)) for o in opts) or not any(re.search(r'保留宽表|保留原.{0,4}列|维持宽表',str(o)) for o in opts):return None
+    if any(re.search(r'归零|舍入|费率|扣款|暂扣|跨期|分配|剔除|排除|额外|忽略|替换来源|按.{0,12}平均',str(o)) for o in opts):return None
+    pending=state.get('adaptive_mapping_pending',{}).get(node) or {};candidate=pending.get('candidate')
+    if not isinstance(candidate,dict) or fingerprint(candidate)!=pending.get('digest'):return None
+    if not any(e.get('node')==node+'/分片待审核合同' and e.get('status')=='PASS' and e.get('result',{}).get('candidate_digest')==pending['digest'] for e in state.get('events',[])):return None
+    actual=[]
+    for ident,ds in candidate.get('datasets',{}).items():
+        if not re.search(r'(?<![\w])'+re.escape(ident)+r'(?![\w])',text):continue
+        for proof in _actual_unpivot_labels(catalog,ds,period):
+            if proof['label_kind']!='month' or not all(f in text for f in (proof['label_field'],proof['value_field'])):continue
+            cols=proof['actual_columns'];locations={v['header_source']:v['actual_heading'] for v in cols}
+            if not evidence or not all(e.get('ok') and e.get('kind')=='physical_cell' and e.get('file') in locations and normalized(e.get('quote',''))==normalized(locations[e['file']]) for e in evidence):continue
+            if len(cols)<2:continue
+            actual.append({'dataset':ident,'candidate_digest':pending['digest'],**proof,'representation_only':True})
+    return actual[0] if len(actual)==1 else None
+
+
+def mapping_review_facets(data,candidate,*,field_chunk=DEFAULT_FIELD_CHUNK,rule_chunk=12,actual_rule_catalogue=None,actual_catalog=None,actual_period=None):
     """Return a complete plan, or None when the supplied shape is unsupported.
 
     Structural/field packets preserve real array indexes and field paths.
@@ -335,6 +383,7 @@ def mapping_review_facets(data,candidate,*,field_chunk=DEFAULT_FIELD_CHUNK,rule_
         structure_summary['bound_source_fields']=[{'source':s.get('sheet'),'fields':list(s.get('columns',{})),'constants':list(s.get('constants',{})),'absent_fields':list(s.get('absent_fields',{}))} for s in ds['sources']]
         context={**base,'already_bound':prior_sources,'dataset_id':ident,'physical_sheets':source_profiles,'actual_dataset_schema':structure_summary,
             'rules':subset(actual_rules),'other_dataset_keys':{k:{'grain':v['grain'],'fields':list(v['fields']),'sources':[s.get('sheet') for s in v['sources']]} for k,v in summary.items() if k!=ident}}
+        if expanded:=_actual_unpivot_labels(actual_catalog,ds,actual_period or data.get('period')):context['actual_unpivot_label_values']=expanded
         structure={k:deepcopy(v) for k,v in ds.items() if k not in ('fields','sources')}
         source_structures=[{k:deepcopy(v) for k,v in s.items() if k not in ('columns','constants','absent_fields')} for s in ds['sources']]
         prefixes=[(*root,k) for k in ds if k not in ('fields','sources')]
