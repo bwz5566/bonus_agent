@@ -476,6 +476,91 @@ def source_rule_review_projection(all_units,chunk,unit_proofs=None):
     return visible,links
 
 
+def _native_page(unit):
+    """Exact physical slide scope; never infer a page from the unit ID."""
+    where=str(unit.get('where',''))
+    match=re.fullmatch(r'第(\d+)页(?:/.*)?',where) or re.search(r'(?:^|/)P(\d+)\.T\d+\.R\d+\.C\d+$',where)
+    return (unit.get('file'),int(match[1])) if match and unit.get('file') else None
+
+
+def native_source_context_links(all_units,chunk,unit_proofs=None,*,title_sources=None):
+    """Review-only ownership graph for native table rows and their context.
+
+    A table reader can repeat page prose and column headings on every row.
+    Those repetitions are not additional quotations owned by each row. Link
+    only exact current physical sources; one shared registry avoids repeating
+    the proof for every row. A link is not a rule/amount approval. The actual
+    source units, parameters and downstream execution obligations are intact.
+    """
+    from bonus_agent.adaptive_audit import deep_receipt
+    unit_proofs=unit_proofs or {};title_sources=title_sources or {}
+    prose={};headers={};sources={};rows={}
+    def raw(u):return u.get('active_text',u.get('text',''))
+    for sid,u in all_units.items():
+        if u.get('superseded_entirely') or u.get('authority') or not isinstance(raw(u),str) or not raw(u).strip():continue
+        if u.get('table') and u.get('row')==1:
+            # Table IDs are scoped to the actual source file and location.
+            headers.setdefault((u.get('file'),u['table']),[]).append(sid)
+        elif not u.get('table') and (page:=_native_page(u)):
+            prose.setdefault(page,{}).setdefault(normalized(raw(u)),[]).append(sid)
+    def register(sid,kind):
+        if sid in sources:return
+        unit=all_units[sid];quote=raw(unit);prior=unit_proofs.get(sid,{})
+        receipt=prior.get('receipt',{});proposal=prior.get('proposal',{})
+        link={'linked_source_unit':sid,'linked_source_kind':kind,'linked_source_quote':quote,
+              'linked_source_location':{'file':unit.get('file'),'where':unit.get('where')},
+              'linked_source_is_not_owned_quote':True,'linked_source_status':'separate_source_requires_review'}
+        clauses=proposal.get('clauses',[]) if isinstance(proposal,dict) else []
+        disposition=proposal.get('disposition') if isinstance(proposal,dict) else None
+        valid_selection=(disposition=='context' and clauses==[]) or (disposition in ('operative','output') and isinstance(clauses,list) and bool(clauses) and all(
+            isinstance(c,dict) and isinstance(c.get('quote'),str) and normalized(c['quote']) and normalized(c['quote']) in normalized(quote) for c in clauses))
+        if (prior.get('digest')==fingerprint(unit) and deep_receipt(receipt) and not receipt.get('semantic_review',{}).get('simulated') and valid_selection):
+            link.update(linked_source_status='separate_source_already_independently_reviewed',
+                linked_source_receipt={'task':prior.get('task'),'receipt_digest':fingerprint(receipt)},
+                linked_source_disposition=disposition,linked_source_accepted_clauses=deepcopy(clauses))
+        elif kind=='native_table_header' and unit.get('structural_header'):
+            link['linked_source_status']='physical_structural_header_preserved'
+        sources[sid]=link
+    for uid,unit in chunk.items():
+        tid=unit.get('table');row=unit.get('row');own=raw(unit)
+        if not tid or type(row) is not int or row<2 or unit.get('superseded_entirely'):continue
+        page=_native_page(unit);selected=[]
+        title=normalized(unit.get('title',''))
+        if page and title:
+            # Prefer the reader's actual page-shape IDs. For older readers,
+            # only a unique, whole source text at a title-component boundary
+            # on exactly the same file/page establishes a link.
+            components=title_sources.get(tid)
+            if components is not None:
+                candidates=[sid for sid,actual in components if sid in all_units and not all_units[sid].get('superseded_entirely')
+                    and not all_units[sid].get('authority') and not all_units[sid].get('table') and _native_page(all_units[sid])==page
+                    and normalized(raw(all_units[sid]))==normalized(actual) and ('|'+normalized(actual)+'|') in ('|'+title+'|')]
+            else:
+                candidates=[ids[0] for quote,ids in prose.get(page,{}).items() if len(ids)==1 and ('|'+quote+'|') in ('|'+title+'|')]
+            for sid in candidates:
+                if sid!=uid and sid not in selected:
+                    register(sid,'native_page_prose');selected.append(sid)
+        # A header match also requires the actual distinct physical first row.
+        header_quote=normalized(' | '.join(map(str,unit.get('table_header') or [])))
+        candidates=headers.get((unit.get('file'),tid),[])
+        if header_quote and len(candidates)==1:
+            sid=candidates[0];header=all_units[sid]
+            if sid!=uid and _native_page(header)==page and header.get('where')!=unit.get('where') and normalized(raw(header))==header_quote:
+                register(sid,'native_table_header');selected.append(sid)
+        if selected:
+            rows[uid]={'owned_quote':own,'owned_location':{'file':unit.get('file'),'where':unit.get('where')},
+                      'native_table':tid,'context_source_ids':selected}
+    return {'sources':sources,'rows':rows} if rows else {}
+
+
+def select_native_context_links(links,unit_ids):
+    """Keep exactly the relevant rows and their deduplicated source proof."""
+    rows={u:v for u,v in links.get('rows',{}).items() if u in unit_ids}
+    if not rows:return {}
+    ids={sid for row in rows.values() for sid in row['context_source_ids']}
+    return {'rows':deepcopy(rows),'sources':{sid:deepcopy(v) for sid,v in links.get('sources',{}).items() if sid in ids}}
+
+
 def source_rule_review_instructions(packet):
     """Build a focused prompt for this actual source packet, not all phases.
 
@@ -497,6 +582,7 @@ def source_rule_review_instructions(packet):
         'program_verified_primary_funding_actions':'仅该证明列出的实际原文明确要求主对象资金处理动作。条件可以由上游状态提供，funding是后续hold_policy实施资金义务的责任标签，不表示抽取节点已经计算金额。不能把实际资金动作弱化成仅生成bool；保留真实动作和金额范围，必要时纠正仅说明前置状态的候选meaning。',
         'program_verified_report_formula_contexts':'真实Excel公式列示及输出字段，保留完整公式和输出义务。按实际输出字段绑定、写入和回读；report/report或真实report/validation，kind可formula/policy/output，不另填执行formula字段。不要因输出附带算式重复计算主对象或人员金额。',
         'program_verified_report_field_contexts':'仅此已证明的连续报表字段父子来源关系：owned_quote是本单元唯一实际引文；linked_source_quote是另一个真实原文ID的上下文，该父行的公式/输出要求由它自己的源规则独立覆盖。子行不复制父行、不因父行未出现在当前候选而判定遗漏；完整报表仍实际执行两者并核验。若父行状态已独立审核，不能重复要求登记同一引文。',
+        'program_verified_native_source_contexts':'仅核对该实际原生表的rows.owned_quote；context_source_ids指向另一真实物理原文或表头，sources给出各自引文与当前独立审核状态。title/table_header是同页阅读上下文，不是本数值行额外拥有的条款。相邻原文中的例外、条件、参数仍由其自己的原文ID独立覆盖并在后续实际绑定和计算中共同执行。已独立审核的真实例外不需在每个表行的quote或meaning重复登记；没有审核回执的关联原文仍须各自审核。审查实际行参数及其适用关系，不因另一原文本身未重复出现在当前候选而判遗漏；此证据不证明后续公式或金额已正确。',
         'program_verified_endpoint_policies':'仅此实际原生阶梯表和已明确本期端点原文/物理轴。表内明确比较符号优先，未标注共享边界按实际确认方向复算，不重复询问或扩展到其他表、负数、累进算法和未来期间。',
         'program_verified_recipient_destinations':'仅此实际缺位角色的已有份额归属组织奖金包/待分配，person/assignment是确认后归属账，不是减少主对象已批准金额，也不限于实名个人。核对份额范围、条件及实际去向并保持全额闭合，不按接收方名称换内部路由。',
         'program_observed_literal_formulas':'实际字面算术表达式；不得漏摘或改写，也不代表已涵盖只含变量或常数的赋值。',

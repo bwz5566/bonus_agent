@@ -1835,6 +1835,51 @@ def test_report_field_context_is_separately_owned_source_not_an_extra_quote():
     assert not bad
 
 
+def test_native_table_context_links_are_exact_shared_and_page_scoped():
+    from bonus_agent.adaptive_source_semantics import native_source_context_links,select_native_context_links,source_rule_review_instructions
+    note='无本期目标的客户，客户任务系数固定为1';title='目标达成系数 | '+note;f='policy.pptx'
+    unit=lambda row,text:{'file':f,'where':f'{f}/P7.T1.R{row}.C1','table':'T','row':row,'title':title,'table_header':['类别','低','高'],'text':text}
+    units={'heading':{'file':f,'where':'第7页','text':note},'different_page':{'file':f,'where':'第8页','text':note},
+           'header':unit(1,'类别 | 低 | 高'),'a':unit(2,'区域任务 | 0.5 | 1.1'),'b':unit(3,'客户任务 | 0.6 | 1.2')}
+    chunk={k:units[k] for k in ('a','b')};original=deepcopy(units)
+    links=native_source_context_links(units,chunk,{})
+    assert units==original and set(links['sources'])=={'heading','header'} and set(links['rows'])=={'a','b'}
+    assert all(x['owned_quote']==units[uid]['text'] and set(x['context_source_ids'])=={'heading','header'} for uid,x in links['rows'].items())
+    assert links['sources']['heading']['linked_source_quote']==note and links['sources']['heading']['linked_source_is_not_owned_quote']
+    assert links['sources']['heading']['linked_source_status']=='separate_source_requires_review'
+    selected=select_native_context_links(links,{'b'});assert list(selected['rows'])==['b'] and set(selected['sources'])=={'heading','header'}
+    assert 'program_verified_native_source_contexts' in source_rule_review_instructions({'units':{'b':units['b']},'program_verified_native_source_contexts':selected})
+    assert not select_native_context_links(links,{'not_present'})
+    # Ambiguous same-page context without reader IDs must not be labelled as
+    # owned by one guessed source. Real reader IDs resolve the identity.
+    duplicate={**units,'another_heading':deepcopy(units['heading'])}
+    assert set(native_source_context_links(duplicate,chunk)['sources'])=={'header'}
+    assert set(native_source_context_links(duplicate,chunk,title_sources={'T':[('heading',note)]})['sources'])=={'heading','header'}
+    wrong_scope={**units,'heading':{**units['heading'],'file':'unrelated.pptx'}}
+    assert set(native_source_context_links(wrong_scope,chunk,title_sources={'T':[('heading',note)]})['sources'])=={'header'}
+    superseded={**units,'heading':{**units['heading'],'active_text':'新口径','superseded_entirely':True}}
+    assert set(native_source_context_links(superseded,chunk,title_sources={'T':[('heading',note)]})['sources'])=={'header'}
+
+
+def test_native_context_receipt_must_match_current_source_and_real_review():
+    from bonus_agent.adaptive_source_semantics import native_source_context_links
+    from bonus_agent.adaptive_audit import VERSION
+    from bonus_agent.recovery import fingerprint
+    note='无年度任务的对象按规定的系数计算';source={'file':'a.pptx','where':'第3页','text':note}
+    row={'file':'a.pptx','where':'a.pptx/P3.T2.R2.C1','table':'Q','row':2,'title':note,'text':'类别 | 0.7 | 1.05'}
+    units={'p':source,'r':row};chunk={'r':row};receipt={'status':'PASS','semantic_review':{'semantic_review_policy':VERSION,'thinking':True,'decision':'PASS','response_digest':'actual-receipt'}}
+    proof={'digest':fingerprint(source),'task':'adaptive/source-test','receipt':receipt,'proposal':{'disposition':'operative','clauses':[{'quote':note,'level':'primary','operation':'adjustment','phase':'coefficient_policy','kind':'policy'}]}}
+    def status(p):return native_source_context_links(units,chunk,{'p':p})['sources']['p']
+    approved=status(proof)
+    assert approved['linked_source_status']=='separate_source_already_independently_reviewed' and approved['linked_source_accepted_clauses']==proof['proposal']['clauses']
+    for invalid in ({**proof,'digest':'different-source'},
+        {**proof,'receipt':{**receipt,'status':'REVISE'}},
+        {**proof,'receipt':{**receipt,'semantic_review':{**receipt['semantic_review'],'simulated':True}}},
+        {**proof,'proposal':{'disposition':'operative','clauses':[{'quote':'并不存在的条款'}]}}):
+        link=status(invalid)
+        assert link['linked_source_status']=='separate_source_requires_review' and 'linked_source_receipt' not in link
+
+
 def test_progressive_policy_rejects_whole_rate_times_base():
     from bonus_agent.adaptive_compiler import verify_progressive_amounts
     rules={'R1':{'quote':'实际阶梯金额按超额累进计算。'}}

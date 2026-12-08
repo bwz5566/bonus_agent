@@ -5545,11 +5545,18 @@ class AdaptiveCompiler:
         self.state['adaptive_endpoint_source_policies']=deepcopy(endpoint_source_policies)
         def compile_rule_chunk(chunk):
             task='adaptive/rules/'+fingerprint(chunk)[:16]
-            from bonus_agent.adaptive_source_semantics import source_rule_review_projection
-            visible,report_context_links=source_rule_review_projection(units,chunk,proofs)
+            from bonus_agent.adaptive_source_semantics import source_rule_review_projection,native_source_context_links
+            # Only current accepted source candidates whose actual input,
+            # answer scope and independent receipt survived the checks above
+            # may be described as already reviewed in a linked-source proof.
+            accepted_proofs={sid:p for sid,p in proofs.items() if sid in proposals and proposals[sid]==p.get('proposal')}
+            visible,report_context_links=source_rule_review_projection(units,chunk,accepted_proofs)
             visible={uid:{**value,**({'source_lines':source_lines(chunk[uid])} if len(source_lines(chunk[uid]))>1 else {})} for uid,value in visible.items()}
             ids=set().union(*(unit_answer_ids[uid] for uid in chunk));options={'answer_ids':ids};data={'period':period,'units':visible}
             if report_context_links:data['program_verified_report_field_contexts']=report_context_links
+            table_titles={tid:t.title_sources for tid,t in cat.tables.items() if t.title_sources}
+            if native_context:=native_source_context_links(units,chunk,accepted_proofs,title_sources=table_titles):
+                data['program_verified_native_source_contexts']=native_context
             from bonus_agent.adaptive_recovery import source_semantic_context
             from bonus_agent.commission_chain import source_binding_epoch
             if failures:=source_semantic_context(self.state,chunk,epoch=source_binding_epoch(self.state),profile=self.state.get('profile')):
