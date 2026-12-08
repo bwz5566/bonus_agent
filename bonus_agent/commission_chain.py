@@ -864,13 +864,29 @@ def retained_complete_roster(stored,reviewer):
     if any(stored.get('task_owners',{}).get(k,k) in ('roster','settlement','settlement_review') for k in stored.get('feedback',{})):return None
     actual=next((e.get('result') for e in reversed(stored.get('events',[])) if e.get('node')=='settlement' and e.get('status')=='PASS'),None)
     if actual is None or fingerprint(actual)!=records['settlement'].get('result_digest'):return None
-    expected={'adaptive/roster/mapping':{'datasets':contract['datasets']},'adaptive/roster/native_scope':native['scope'],
+    # Preserve the actual reviewed source-disposition mapping, not a lossy
+    # reconstruction that drops context_sources. Empty optional context is
+    # harmless only when both the accepted spec and the contract agree.
+    mapping_task='adaptive/roster/mapping';mapping=specs.get(mapping_task)
+    if not isinstance(mapping,dict) or set(mapping)-{'datasets','context_sources'} or mapping.get('datasets')!=contract['datasets'] or mapping.get('context_sources',{})!=contract.get('context_sources',{}):return None
+    source_reuse=native.get('existing_mapping_proof')
+    if source_reuse:
+        # This specific program receipt proves physical mapping only. It is
+        # not a substitute for the independent native scope or final review.
+        # replay_settlement independently recomputes this full proof from
+        # current physical columns and project keys before any money is used.
+        mp=receipts.get(mapping_task,{})
+        if (not isinstance(source_reuse,dict) or mapping!={'datasets':{}} or source_reuse.get('kind')!='existing_physical_native_roster'
+                or not source_reuse.get('actual_existing_datasets') or not all(source_reuse.get(k) is True for k in ('all_actual_data_sheets_bound','source_mapping_only','requires_actual_recipient_policy_and_all_amount_review'))
+                or mp.get('confidence')!='deterministic_existing_roster_mapping' or mp.get('inputs')!=fingerprint(source_reuse)):return None
+    expected={mapping_task:mapping,'adaptive/roster/native_scope':native['scope'],
               'adaptive/roster/native_matrix_binding':native['binding'],'adaptive/roster/native_recipient_sources':native['recipient_sources'],
               'roster':{k:contract[k] for k in ('rounding','rules','formula_bindings')}}
     for task,value in expected.items():
         proof=receipts.get(task,{})
         if fingerprint(specs.get(task))!=fingerprint(value) or proof.get('status')!='PASS' or proof.get('output')!=fingerprint(value):return None
-        if proof.get('reviewer')!=(reviewer if task in ('adaptive/roster/mapping','adaptive/roster/native_scope') else '程序'):return None
+        expected_reviewer=(reviewer if task=='adaptive/roster/native_scope' or task==mapping_task and not source_reuse else '程序')
+        if proof.get('reviewer')!=expected_reviewer:return None
     return {'epoch':source_binding_epoch(stored),'basis_digest':stored['basis_digest'],'digest':fingerprint(contract),
             'contract':copy.deepcopy(contract),'specs':{k:copy.deepcopy(specs[k]) for k in expected},
             'receipts':{k:copy.deepcopy(receipts[k]) for k in expected},'reviewer':reviewer,'previous_identity':stored['identity'],

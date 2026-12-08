@@ -134,6 +134,59 @@ def test_invalid_structural_constant_reports_the_actual_source_field_and_header(
     assert e.details['field']=='role' and e.details['actual_constant']=='设计组' and e.details['actual_physical_headers']['B']=='设计组'
 
 
+@pytest.mark.parametrize('mapping_kind',['existing_physical','reviewed_context','reviewed_empty_context'])
+def test_completed_native_roster_retention_requires_exact_mapping_and_receipts(mapping_kind):
+    """A later reporting failure must not discard a complete recipient contract."""
+    from bonus_agent.commission_chain import ADAPTIVE_MODE, basis_contract_digest, retained_complete_roster
+    from bonus_agent.commission_revision import receipt_token
+    from bonus_agent.recovery import fingerprint
+    c,ds,rules,matrix=wide_fixture();rules.pop('W');ds['staff']['grain']['kind']='unique'
+    c.sheets['S2'].rows[2]=('B','乙','丙','乙25%，丙75%')
+    p,b,_=program(c,ds,'base','item','amount')
+    native={'scope':{'roles':{'design':{'label':'设计组'}}},'binding':{'selectors':[]},'unit_contract_version':'role_units_v1',
+            'recipient_sources':recognize_native_recipients(c,matrix,rules,ds,b,period='202701',allow_current_text_equivalence=True)}
+    actual=p.settlement({'roles':{'design':{'label':'设计组','rate':1,'rules':[],'recipients':native['recipient_sources']['design']['recipients']}},
+        'rounding':{'when':'after_sum','digits':2,'rules':[]},'rules':[]},b)
+    contract={'datasets':{},'native_matrix':native,'rounding':{'when':'after_sum','digits':2,'rules':[]},'rules':[],'formula_bindings':{}}
+    mapping={'datasets':{}}
+    if mapping_kind=='existing_physical':
+        native['existing_mapping_proof']=proven_existing_native_roster(c,matrix,rules,ds,b,{'sheets':{sid:{'kind':'data'} for sid in c.sheets}},period='202701')
+        assert native['existing_mapping_proof']
+    elif mapping_kind=='reviewed_context':
+        contract['context_sources']={'S3':{'covered_by':['staff'],'rule_ids':['M'],'reason':'独立模型已审核的辅助来源'}}
+        mapping['context_sources']=deepcopy(contract['context_sources'])
+    else:mapping['context_sources']={}
+    specs={'adaptive/roster/mapping':mapping,'adaptive/roster/native_scope':native['scope'],
+           'adaptive/roster/native_matrix_binding':native['binding'],'adaptive/roster/native_recipient_sources':native['recipient_sources'],
+           'roster':{k:contract[k] for k in ('rounding','rules','formula_bindings')}}
+    reviewer='independent-test-reviewer'
+    receipts={k:{'status':'PASS','output':fingerprint(v),'reviewer':reviewer if k in ('adaptive/roster/mapping','adaptive/roster/native_scope') else '程序'} for k,v in specs.items()}
+    if mapping_kind=='existing_physical':
+        receipts['adaptive/roster/mapping'].update(reviewer='程序',inputs=fingerprint(native['existing_mapping_proof']),confidence='deterministic_existing_roster_mapping')
+    s={'mode':ADAPTIVE_MODE,'identity':'new-fixture','files':{},'period':'202701','basis_digest':fingerprint(b),'confirmation_version':2,
+       'adaptive_roster_contract':contract,'node_receipts':{'roster':{'status':'PASS'},'settlement':{'status':'PASS','result_digest':fingerprint(actual)}},
+       'events':[{'node':'settlement','status':'PASS','result':actual}],'specs':specs,'receipts':receipts}
+    s['approval']={'identity':s['identity'],'digest':s['basis_digest'],'contract':basis_contract_digest(s),'token':receipt_token(s)}
+    retained=retained_complete_roster(s,reviewer)
+    assert retained and retained['contract']==contract and retained['specs']['adaptive/roster/mapping']==mapping
+    different=deepcopy(s);different['specs']['adaptive/roster/mapping']['datasets']['unverified']={}
+    different['receipts']['adaptive/roster/mapping']['output']=fingerprint(different['specs']['adaptive/roster/mapping'])
+    assert retained_complete_roster(different,reviewer) is None
+    different=deepcopy(s);different['receipts']['adaptive/roster/native_scope']['reviewer']='程序'
+    assert retained_complete_roster(different,reviewer) is None
+    different=deepcopy(s);different['approval']['token']='different'
+    assert retained_complete_roster(different,reviewer) is None
+    different=deepcopy(s);different['receipts']['adaptive/roster/mapping']['reviewer']='unknown'
+    assert retained_complete_roster(different,reviewer) is None
+    if mapping_kind=='existing_physical':
+        different=deepcopy(s);different['adaptive_roster_contract']['native_matrix']['existing_mapping_proof']['actual_existing_datasets']['staff']['actual_projects']=999
+        assert retained_complete_roster(different,reviewer) is None
+    else:
+        different=deepcopy(s);different['specs']['adaptive/roster/mapping']['context_sources']={'S99':{}}
+        different['receipts']['adaptive/roster/mapping']['output']=fingerprint(different['specs']['adaptive/roster/mapping'])
+        assert retained_complete_roster(different,reviewer) is None
+
+
 def direct_fixture():
     c=Catalog([]);c.sheets['S1']=Sheet('S1','awards.csv','people',[
         ('Staff Name','ID','本期应付'),('Same name','X1',10.34),('Same name','X2',16.78),('Zero','X3',0)])
