@@ -283,12 +283,13 @@ def complete_residual_companions(plan,rules,decision):
     return result
 
 
-def build_residual_funding(plan,rules,available,binding):
+def build_residual_funding(plan,rules,available,binding,*,physical_condition=None):
     owner='hold_policy';ids=plan['ids'];labels=plan['labels']
     if plan.get('unclassified_rules'):raise ProgramError('资金图存在尚未独立核验的真实补充义务',owner=owner,kind='coverage',rules=plan['unclassified_rules'])
     contract(binding,required=('gross_symbols','risk_symbols','freeze_flag'),label='原文资金符号绑定',owner=owner)
     known=available['metrics'];flag=binding['freeze_flag']
-    if not isinstance(flag,str) or flag not in known or known[flag].get('type')!='bool' or plan['condition'] not in normalized(known[flag]['label']):
+    member=(physical_condition or {}).get('membership',{});proved_member=bool(member.get('authority_proved') and isinstance(flag,str) and flag in member.get('metric_candidates',{}))
+    if not isinstance(flag,str) or flag not in known or known[flag].get('type')!='bool' or not proved_member and plan['condition'] not in normalized(known[flag]['label']):
         raise ProgramError('冻结条件必须是已经实际核验的对应业务布尔指标',owner=owner,kind='binding',rules=plan['freeze_rules'])
     def ref(mid):return {'ref':mid}
     def operation(op,*args):return {'op':op,'args':list(args)}
@@ -346,16 +347,29 @@ def build_residual_funding(plan,rules,available,binding):
         gross_branch=pair['expressions'][incomplete[0]];all_symbols={**ls,gross_branch:ref(ids['gross'])}
         from bonus_agent.adaptive_rules import verify_paired_literal
         pair_binding={'target':ids['freeze'],'symbols':all_symbols}
-        verify_paired_literal(pair,pair_binding,metrics[ids['freeze']]['expr'],{**known,**metrics},rules,{},rule_id=plan['legacy'])
+        try:
+            # The closed physical list can be authorised in a different
+            # source clause from the two amount branches. Do not require
+            # an upstream Boolean's labels or cited prose to repeat the
+            # same condition token when actual complete-key membership has
+            # already been independently proved from current sources.
+            verify_paired_literal(pair,pair_binding,metrics[ids['freeze']]['expr'],{**known,**metrics},rules,{},rule_id=plan['legacy'],physical_condition=physical_condition)
+        except ProgramError as exc:
+            exc.owner=owner;exc.metric=ids['freeze'];exc.rules=list(dict.fromkeys([plan['legacy'],*exc.rules]));exc.details={**exc.details,
+                'failure_code':exc.details.get('failure_code','paired_condition_source'),
+                'actual_condition_metric':flag,'actual_condition_expression':known[flag]['expr'],
+                'actual_condition_rules':{rid:rules[rid]['quote'] for rid in known[flag].get('rules',[]) if rid in rules},
+                'actual_physical_condition':physical_condition}
+            raise
         formulas[plan['legacy']]=pair_binding
     funding={'total':ids['gross'],'payable':ids['payable'],'alloc':ids['alloc'],'destinations':{ids['risk']:labels['risk'],ids['debt']:labels['debt']},'labels':{'total':labels['gross'],'alloc':labels['alloc']},'summary_digits':plan['digits'],'rules':plan['rules']}
     return {'metrics':metrics,'parameters':{},'schedules':{},'checks':[],'formula_bindings':formulas,'funding':funding}
 
 
-def replay_residual_funding(plan,rules,available,fragment):
+def replay_residual_funding(plan,rules,available,fragment,*,physical_condition=None):
     ids=plan['ids']
     try:binding={'gross_symbols':fragment['formula_bindings'][plan['gross']]['symbols'],'risk_symbols':fragment['formula_bindings'][plan['risk']]['symbols'],'freeze_flag':fragment['metrics'][ids['debt']]['expr']['args'][0]['ref']}
     except (KeyError,TypeError,IndexError) as exc:raise ProgramError('保存的来源资金合同不完整',owner='hold_policy',kind='coverage') from exc
-    expected=build_residual_funding(plan,rules,available,binding)
+    expected=build_residual_funding(plan,rules,available,binding,physical_condition=physical_condition)
     if expected!=fragment:raise ProgramError('保存的资金图与原文条件、完整余额或项目舍入不一致',owner='hold_policy',kind='coverage')
 

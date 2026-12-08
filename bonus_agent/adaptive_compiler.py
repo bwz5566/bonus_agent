@@ -4554,6 +4554,10 @@ def answer_owner_overrides(questions,rules):
 
 def replay_basis(catalog,saved,period):
     """Recompile only original, current-version bindings and actual rule units."""
+    paired_authority_version=saved.get('paired_source_authority_version')
+    if paired_authority_version not in (None,'physical_member_metric_link_v1'):
+        raise ProgramError('已保存的完整键成员条件证据版本不可识别',owner='hold_policy',kind='coverage')
+    linked_metric_authority=paired_authority_version=='physical_member_metric_link_v1'
     units,obligations,decisions=_restore_obligations(catalog,saved,period)
     parts=saved['parts'];scope=parts['scope_mapping'];reference=parts['reference_mapping']
     scope_rules=_clauses_for(obligations,'scope_mapping');rechecked=deepcopy(scope)
@@ -4650,7 +4654,15 @@ def replay_basis(catalog,saved,period):
                 if source_plan and source_plan.get('unclassified_rules'):
                     source_plan=complete_residual_companions(source_plan,obligations,saved.get('residual_companion_contract'))
             if source_plan is None:raise ProgramError('当前原文不再支持已保存的剩余余额暂扣资金图',owner=phase,kind='coverage')
-            replay_residual_funding(source_plan,obligations,fragment,parts[phase])
+            physical_condition=None
+            if saved.get('residual_condition_evidence_version') is not None:
+                if saved['residual_condition_evidence_version']!='actual_paired_source_v1':raise ProgramError('已保存资金条件证据版本不可识别',owner=phase,kind='coverage')
+                from bonus_agent.adaptive_paired_category import actual_paired_source_contracts
+                legacy=source_plan['legacy'];pair=obligations[legacy].get('paired_formula')
+                condition_probe=_compile_prefix(catalog,datasets,scope['population'],_empty_fragment(),period,calculate=False,allow_unbound=True)
+                physical_condition=actual_paired_source_contracts(catalog,scope,datasets,fragment['metrics'],{legacy:pair} if pair else {},obligations,condition_probe,include_linked_metric_authority=linked_metric_authority).get(legacy)
+                if not physical_condition:raise ProgramError('已保存资金条件的当前实际物理来源证明不能重现，需要返回实际条件绑定节点',owner=phase,kind='coverage',rules=[legacy])
+            replay_residual_funding(source_plan,obligations,fragment,parts[phase],physical_condition=physical_condition)
         candidate=_validate_fragment(deepcopy(parts[phase]),phase,funding=phase=='hold_policy',period=period)
         discarded,_=normalize_unbacked_sign_checks(candidate,obligations,available_metrics=fragment['metrics'])
         if discarded:raise ProgramError('已保存的额外正负值检查没有原文依据，需要重新审核该责任节点',owner=phase,kind='coverage',details={'unbacked_checks':discarded})
@@ -4717,7 +4729,7 @@ def replay_basis(catalog,saved,period):
     verify_policy_index_usage(assertion_receipts,p.metrics,fragment['schedules'],financial_ids,fragment['parameters'])
     from bonus_agent.adaptive_paired_category import actual_paired_source_contracts
     paired_sources=actual_paired_source_contracts(catalog,scope,datasets,fragment['metrics'],
-        {rid:r['paired_formula'] for rid,r in obligations.items() if r.get('paired_formula')},obligations,p)
+        {rid:r['paired_formula'] for rid,r in obligations.items() if r.get('paired_formula')},obligations,p,include_linked_metric_authority=linked_metric_authority)
     funding_coverage={rid:{'components':[{'phase':'hold_policy','path':['program_funding_reconciliation',rid]}],'execution_evidence':w}
                       for rid,w in funding_witnesses.items()}
     proof=coverage(obligations,{ph:parts[ph] for ph in BASIS_PHASES},phases=BASIS_PHASES,
@@ -5673,6 +5685,7 @@ class AdaptiveCompiler:
         if adjusted!=proposals:proposals,rules,decisions=canonicalize_reviewed_rule_proposals(cat,units,adjusted,semantic_witness=semantic_witness)
         finalize_scope(cat,rules)
         semantic_meta={'source_semantic_version':semantic_witness['version'],'source_semantic_digest':semantic_witness['digest'],
+                       'paired_source_authority_version':'physical_member_metric_link_v1',
                        'source_reader_version':cat.reader_version,'material_source_proof':material_proof,
                        **({'primary_grain_contract':primary_decision} if primary_decision is not None else {}),**({'award_scope_contract':award_scope} if award_scope else {})}
         self.state['adaptive_source_semantics']=deepcopy(semantic_witness)
@@ -5785,11 +5798,17 @@ class AdaptiveCompiler:
                 # The original policy proves a complete residual-withholding
                 # topology. Do not ask a model to generate several mutually
                 # dependent arithmetic groups or a second funding selection.
-                compiled={}
+                compiled={};physical_condition=None
+                legacy=source_funding['legacy']
+                if pair:=rules[legacy].get('paired_formula'):
+                    from bonus_agent.adaptive_paired_category import actual_paired_source_contracts
+                    condition_probe=_compile_prefix(cat,datasets,scope['population'],_empty_fragment(),period,calculate=False,allow_unbound=True)
+                    physical_condition=actual_paired_source_contracts(cat,scope,datasets,aggregate['metrics'],{legacy:pair},rules,condition_probe,include_linked_metric_authority=True).get(legacy)
+                    if physical_condition:semantic_meta['residual_condition_evidence_version']='actual_paired_source_v1'
                 def valid_binding(v):
                     sig=fingerprint(v)
                     if sig in compiled:return
-                    candidate=build_residual_funding(source_funding,rules,aggregate,v)
+                    candidate=build_residual_funding(source_funding,rules,aggregate,v,physical_condition=physical_condition)
                     proof_contract={'inventory':inventory,'clause_proposals':proposals,'parts':{**parts,phase:candidate},**semantic_meta}
                     result=replay_basis(cat,proof_contract,period)
                     compiled.clear();compiled[sig]=(candidate,fingerprint(proof_contract),result)
@@ -5798,11 +5817,13 @@ class AdaptiveCompiler:
                      'actual_funding_rules':{rid:phase_rules[rid]['quote'] for rid in source_funding['rules']},
                      'unconditional_hold_formula':rules[source_funding['risk']]['formula'],
                      'verified_metrics':{k:{'label':m['label'],'type':m.get('type'),'rules':m['rules'],'expr':m['expr']} for k,m in aggregate['metrics'].items() if m.get('type') in ('number','bool')},
+                     **({'actual_paired_source_contracts':{legacy:physical_condition}} if physical_condition else {}),
                      **_source_context(cat,units,phase_rules)},
                     '仅绑定真实原文两个金额算式的完整符号，以及已核验的冻结条件布尔指标。程序已从原文证明总额、每项目无条件暂扣、命中冻结条件时的剩余余额、资金守恒及项目舍入的明确拓扑。'
                     '不要编制额外金额公式、检查、参数或分支；冻结影响发放而非提成总额，正负全部按原文照算。'
                     'gross_symbols中每个原文非数字符号指向verified_metrics的实际数值ID；risk_symbols中的总额符号必须引用source_structure.ids.gross，其余为已核验实际系数。freeze_flag引用真实条件布尔指标。'
-                    '输出{"gross_symbols":{"原文符号":{"ref":"实际指标ID"}},"risk_symbols":{"原文符号":{"ref":"实际指标ID"}},"freeze_flag":"实际布尔指标ID"}。独立复核只核对实际来源和符号绑定，不将总额改成应发金额。',valid_binding)
+                    '输出{"gross_symbols":{"原文符号":{"ref":"实际指标ID"}},"risk_symbols":{"原文符号":{"ref":"实际指标ID"}},"freeze_flag":"实际布尔指标ID"}。独立复核只核对实际来源和符号绑定，不将总额改成应发金额。'
+                    +(' actual_paired_source_contracts是真实当前完整键名单/物理状态证明；若membership.authority_proved=true，使用其实际metric_candidates中的完整键成员布尔指标，不以明细状态名字或金额相似替换；原文两个资金分支均须保留。' if physical_condition else ''),valid_binding)
                 valid_binding(binding)
                 merged,validated_digest,validated_result=compiled[fingerprint(binding)]
                 validated_basis=(validated_digest,validated_result)
@@ -5911,7 +5932,7 @@ class AdaptiveCompiler:
         paired_sources={}
         if phase_pairs:
             pair_probe=_compile_prefix(self.catalog,datasets,scope['population'],_empty_fragment(),self.period,calculate=False,allow_unbound=True)
-            paired_sources=actual_paired_source_contracts(self.catalog,scope,datasets,previous['metrics'],phase_pairs,all_rules,pair_probe)
+            paired_sources=actual_paired_source_contracts(self.catalog,scope,datasets,previous['metrics'],phase_pairs,all_rules,pair_probe,include_linked_metric_authority=True)
         def enrich_paired_context(data,group,available):
             paired={rid:phase_pairs[rid] for rid in group['rules'] if rid in phase_pairs}
             if not paired:return False

@@ -97,7 +97,7 @@ def category_pair_branches(definition,actual,metrics,proof):
     return i,yes,no,condition
 
 
-def actual_paired_membership_contracts(catalog,scope,datasets,metrics,pairs,obligations,program,categories):
+def actual_paired_membership_contracts(catalog,scope,datasets,metrics,pairs,obligations,program,categories,*,include_linked_metric_authority=False):
     """Prove a current, explicitly authorized status-list membership source.
 
     The rule must name list-based withholding, the actual reference worksheet
@@ -131,13 +131,31 @@ def actual_paired_membership_contracts(catalog,scope,datasets,metrics,pairs,obli
             printed={k:r['quote'] for k,r in obligations.items() if '存在未'+token in normalized(r['quote']) and re.search('冻结|不发',r['quote']) and
                 any(r.get('source',{}).get('file')==s.file and str(r.get('source',{}).get('where','')).startswith(s.name+'!') for s in physical)}
             if not printed:continue
-            linked=set(data.get('rules',[]))|set(data.get('grain',{}).get('rules',[]))|{k for f in data['fields'].values() for k in f.get('rules',[])}
-            authority={k:obligations[k]['quote'] for k in linked if k in obligations and (explicit_closed_debt_membership(obligations[k]['quote']) or
-                re.search(r'(?:按|以|根据|依据).{0,25}(?:清单|名单).{0,25}(?:冻结|标记不发|不发放)',normalized(obligations[k]['quote']))) and
-                not re.search(r'豁免|例外|除外',obligations[k]['quote'])}
-            if not authority:continue
             candidates={mid:{'expr':deepcopy(m['expr']),'rules':list(m.get('rules',[]))} for mid,m in metrics.items() if m.get('type')=='bool' and member_query(m.get('expr'),name,match)}
             if not candidates:continue
+            linked=set(data.get('rules',[]))|set(data.get('grain',{}).get('rules',[]))|{k for f in data['fields'].values() for k in f.get('rules',[])}
+            def is_authority(k,source_text=''):
+                return k in obligations and (explicit_closed_debt_membership(obligations[k]['quote'],source_text) or
+                    re.search(r'(?:按|以|根据|依据).{0,25}(?:清单|名单).{0,25}(?:冻结|标记不发|不发放)',normalized(obligations[k]['quote']))) and not re.search(r'豁免|例外|除外',obligations[k]['quote'])
+            authority={k:obligations[k]['quote'] for k in linked if is_authority(k)};metric_links={}
+            if include_linked_metric_authority:
+                # A source-binding clause and its sibling closed-list
+                # obligation are legitimately owned by different stages.
+                # Accept the latter only when the already-witnessed complete
+                # key member producer actually cites it *and* a physical
+                # binding citation has the same exact original source unit.
+                # Merely using "冻结" in a metric's name is never evidence.
+                for mid,m in candidates.items():
+                    for authority_id in m['rules']:
+                        if authority_id in authority or authority_id not in obligations:continue
+                        rule=obligations[authority_id];location=rule.get('source',{});unit=rule.get('unit')
+                        siblings=[k for k in sorted(linked) if k in obligations and location.get('file') and location.get('where') and
+                            obligations[k].get('source')==location and (not unit or obligations[k].get('unit')==unit) and
+                            re.search(r'清单|名单',obligations[k]['quote'])]
+                        if not siblings or not is_authority(authority_id,'；'.join(obligations[k]['quote'] for k in siblings)):continue
+                        authority[authority_id]=rule['quote'];metric_links[authority_id]={'actual_metric':mid,'matching_physical_binding_rule_ids':siblings,
+                            'actual_source_unit':unit,'actual_source_location':deepcopy(location)}
+            if not authority:continue
             ds=program.inputs.datasets.get(name)
             if ds is None:continue
             inverse={v['key']:k for k,v in match.items()};members={tuple(r.values[inverse[k]] for k in keys) for r in ds.rows}
@@ -152,7 +170,8 @@ def actual_paired_membership_contracts(catalog,scope,datasets,metrics,pairs,obli
                 'incomplete_condition_index':incomplete,'closed_list_explicit':closed,'source_status_objectwise_agrees':same,
                 'actual_objects':len(groups),'matched_objects':len(selected),'unmatched_list_objects':len(members-set(groups)),
                 'different_examples':different,'authority_proved':bool(groups) and (closed or same is True),
-                'rule_id':rid,'source_conditions':pair['conditions'],'meaning':'原件明确由清单冻结，完整主键成员查询才是金额条件；销售明细状态如存在仅作为逐对象交叉核对。清单外本期项目不因参考表额外行被加入。'})
+                'rule_id':rid,'source_conditions':pair['conditions'],'meaning':'原件明确由清单冻结，完整主键成员查询才是金额条件；销售明细状态如存在仅作为逐对象交叉核对。清单外本期项目不因参考表额外行被加入。',
+                **({'linked_metric_authority_proofs':metric_links} if metric_links else {})})
         if len(choices)==1:result[rid]=choices[0]
     return result
 
@@ -191,9 +210,9 @@ def membership_pair_branches(definition,actual,metrics,proof):
     return i,yes,no,condition
 
 
-def actual_paired_source_contracts(catalog,scope,datasets,metrics,pairs,obligations,program):
+def actual_paired_source_contracts(catalog,scope,datasets,metrics,pairs,obligations,program,*,include_linked_metric_authority=False):
     categories=actual_paired_category_contracts(catalog,scope,metrics,pairs,program)
-    memberships=actual_paired_membership_contracts(catalog,scope,datasets,metrics,pairs,obligations,program,categories)
+    memberships=actual_paired_membership_contracts(catalog,scope,datasets,metrics,pairs,obligations,program,categories,include_linked_metric_authority=include_linked_metric_authority)
     return {rid:{**({'category':categories[rid]} if rid in categories else {}),**({'membership':memberships[rid]} if rid in memberships else {})}
             for rid in sorted(set(categories)|set(memberships))}
 

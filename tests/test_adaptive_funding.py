@@ -48,6 +48,45 @@ def test_explicit_residual_funding_preserves_signed_total_and_two_destinations()
     assert witness['core_complete'] and witness['unclassified_rules']==['extra']
 
 
+def test_residual_funding_consumes_actual_closed_membership_proof_from_other_source_clause():
+    from types import SimpleNamespace
+    from bonus_agent.adaptive_rules import literal_branch_pair
+    from bonus_agent.adaptive_paired_category import actual_paired_source_contracts
+    rules=source_rules();rules['f']['quote']=rules['f']['quote'].replace('项目存在未回款','项目订单存在未回款').replace('；全部已回款','；项目订单全部已回款')
+    plan=recognize_residual_funding(rules);assert plan
+    pair=literal_branch_pair(rules['f']['quote']);assert pair;rules['f']['paired_formula']=pair
+    # The Boolean producer cites the actual valid closed-list rule; that
+    # rule does NOT repeat the later amount formula's "回款" condition token.
+    rules['AUTH']={'quote':'清单内项目冻结，未列项目不冻结。','unit':'U_confirmed','source':{'file':'confirmed.md','where':'第1行'},'phase':'coefficient_policy'}
+    rules['BIND']={'quote':'按项目编号匹配实际欠款清单。','unit':'U_confirmed','source':{'file':'confirmed.md','where':'第1行'},'phase':'reference_mapping'}
+    rules['LIST']={'quote':'项目存在未回款，整个项目冻结奖金发放','source':{'file':'list.xlsx','where':'register!C1'},'phase':'hold_policy'}
+    main={'fields':{'id':{'kind':'id'}},'sources':[{'sheet':'S1','header_row':1,'columns':{'id':'A'}}]}
+    listing={'fields':{'list_id':{'kind':'id','rules':['BIND']}},'sources':[{'sheet':'S2','header_row':1,'columns':{'list_id':'A'}}],
+             'grain':{'kind':'unique','keys':['list_id'],'rules':['BIND']},'rules':['BIND']}
+    scope={'population':{'dataset':'detail','keys':['id']},'datasets':{'detail':main}};datasets={**scope['datasets'],'authorized_list':listing}
+    def sheet(src):return SimpleNamespace(file='detail.xlsx' if src['sheet']=='S1' else 'list.xlsx',name='records' if src['sheet']=='S1' else 'register',header_values=lambda s:['项目编号'])
+    cat=SimpleNamespace(sheet=sheet)
+    expr={'op':'gt','args':[{'query':{'dataset':'authorized_list','aggregate':'count','match':{'list_id':{'key':'id'}},'empty':'zero','nulls':'ignore'}},0]}
+    m={'amount':metric('金额',100),'rate':metric('费率',.1),'qc':metric('质检系数',.9),'storage':metric('滞留系数',.8),
+       'blocked':{**metric('欠付清单冻结标记',expr,'bool'),'rules':['AUTH'],'owner':'coefficient_policy'},
+       'wrong':{**metric('欠付冻结标记',False,'bool'),'rules':['AUTH'],'owner':'coefficient_policy'}}
+    upstream={'metrics':m};groups={('A',):[SimpleNamespace(values={'id':'A'},source='row-a')],('B',):[SimpleNamespace(values={'id':'B'},source='row-b')]}
+    prog=SimpleNamespace(prepare_population=lambda:(groups,{}),inputs=SimpleNamespace(datasets={'authorized_list':SimpleNamespace(rows=[SimpleNamespace(values={'list_id':'A'})])}))
+    assert not actual_paired_source_contracts(cat,scope,datasets,m,{'f':pair},rules,prog)  # legacy proof policy
+    proof=actual_paired_source_contracts(cat,scope,datasets,m,{'f':pair},rules,prog,include_linked_metric_authority=True)['f'];assert proof['membership']['authority_proved'] and proof['membership']['matched_objects']==1
+    assert proof['membership']['linked_metric_authority_proofs']['AUTH']['matching_physical_binding_rule_ids']==['BIND']
+    foreign=deepcopy(rules);foreign['AUTH']['source']['where']='第2行'
+    assert not actual_paired_source_contracts(cat,scope,datasets,m,{'f':pair},foreign,prog,include_linked_metric_authority=True)
+    binding={'gross_symbols':{'基数':ref('amount'),'费率':ref('rate')},'risk_symbols':{'奖金总额':ref(plan['ids']['gross']),'质检系数':ref('qc'),'滞留系数':ref('storage')},'freeze_flag':'blocked'}
+    with pytest.raises(ProgramError) as exc:build_residual_funding(plan,rules,upstream,binding)
+    assert exc.value.owner=='hold_policy' and exc.value.details['actual_condition_metric']=='blocked' and exc.value.rules==['f']
+    f=build_residual_funding(plan,rules,upstream,binding,physical_condition=proof)
+    condition=f['formula_bindings']['f']['paired_condition'];assert condition['mode']=='authoritative_complete_key_membership' and set(condition['source_rules'])=={'AUTH','LIST'}
+    replay_residual_funding(plan,rules,upstream,f,physical_condition=proof)
+    with pytest.raises(ProgramError) as exc:build_residual_funding(plan,rules,upstream,{**binding,'freeze_flag':'wrong'},physical_condition=proof)
+    assert exc.value.owner=='hold_policy' and exc.value.details['failure_code']=='paired_membership_authority'
+
+
 def test_reviewed_residual_companions_prove_whole_conditions_and_duplicate_formula():
     from bonus_agent.adaptive_funding import complete_residual_companions
     from bonus_agent.adaptive_rules import literal_branch_pair
