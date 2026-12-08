@@ -11,21 +11,22 @@ from __future__ import annotations
 from copy import deepcopy
 import re
 
-from bonus_agent.adaptive_authority import authority_requirement_kind,self_document_scope_limit
+from bonus_agent.adaptive_authority import authority_requirement_kind,self_document_scope_limit,self_document_nonreplacement_guard
 from bonus_agent.adaptive_rules import (normalized, explicit_primary_sum_sequence,
     explicit_formulas, conditional_literal_definition, literal_branch_pair, source_spans_missing,_primary_money_flow,_source_quote,explicit_role_dictionary_line)
 from bonus_agent.recovery import fingerprint
 from bonus_core.engine.adaptive import ProgramError,contract
 
 
-SOURCE_SEMANTIC_VERSION='actual_source_effects_v11'
+SOURCE_SEMANTIC_VERSION='actual_source_effects_v12'
 LEGACY_ROLE_UNIT_VERSIONS=frozenset(('actual_source_effects_v3','actual_source_effects_v4','actual_source_effects_v5','actual_source_effects_v6','actual_source_effects_v7'))
 LEGACY_SEMANTIC_VERSIONS=LEGACY_ROLE_UNIT_VERSIONS|{'actual_source_effects_v8'}
-SUPPORTED_SEMANTIC_VERSIONS=LEGACY_SEMANTIC_VERSIONS|{'actual_source_effects_v9','actual_source_effects_v10',SOURCE_SEMANTIC_VERSION}
+SUPPORTED_SEMANTIC_VERSIONS=LEGACY_SEMANTIC_VERSIONS|{'actual_source_effects_v9','actual_source_effects_v10','actual_source_effects_v11',SOURCE_SEMANTIC_VERSION}
 PRIMARY_ENTITIES=r'项目|合同|订单|对象|主对象|交易'
 _STAGES={
     'authority':('reference_mapping','source','validation','validation'),
     'self_document_scope_limit':('reference_mapping','source','validation','validation'),
+    'self_document_nonreplacement_guard':('reference_mapping','source','validation','validation'),
     'reference_scope_observation':('reference_mapping','source','validation','validation'),
     'primary_field_origin':('scope_mapping','source','binding','policy'),
     'reference_object_keys':('reference_mapping','source','binding','policy'),
@@ -205,6 +206,8 @@ def _confirmed_marker_provenance(unit,raw):
 def _ordinary_effect(raw,start,end,recognizers,*,history_constraint=False):
     a,b,q=_span(raw,start,end)
     if not q:return None
+    if recognizers.get('self_document_nonreplacement') and (guard:=self_document_nonreplacement_guard(q)):
+        return _effect(raw,a,b,'self_document_nonreplacement_guard',detail=guard)
     if auth:=authority_requirement_kind(q):return _effect(raw,a,b,'authority',detail=auth)
     if _reference_scope_observation(q):return _effect(raw,a,b,'reference_scope_observation')
     if recognizers.get('physical_binding') and (demand:=recognizers['physical_binding'](q)):
@@ -259,7 +262,7 @@ def source_unit_effects(unit,recognizers):
     # separate order/work records. Do not mistake those for the recipient
     # grain or force a coefficient out of its actual direct-primary phase.
     direct=unit.get('primary_grain')=='direct_recipient_primary'
-    def eligible(effect):return effect and (not direct or effect['effect'] in ('authority','reference_scope_observation','preserve_source_null'))
+    def eligible(effect):return effect and (not direct or effect['effect'] in ('authority','reference_scope_observation','preserve_source_null','self_document_nonreplacement_guard'))
     if proof:=_confirmed_marker_provenance(unit,raw):
         return [_effect(raw,0,len(raw),'confirmed_marker_provenance',detail=deepcopy(proof))]
     # A heading and its fully proved actual role/duty dictionary are one
@@ -599,6 +602,8 @@ def source_rule_review_instructions(packet):
         if present(key):focused.append(key+'：'+content)
     if any(e.get('effect')=='self_document_scope_limit' for effects in packet.get('program_verified_source_effects',{}).get('units',{}).values() for e in effects):
         focused.append('实际文档自身适用范围：只确定该文件/说明原有的适用期间及禁止自动扩展，不是销售明细等主集合的全局月份过滤。按程序已证实source/validation归属原文；当期是否有明确延伸、是否有真实适用范围冲突由后续来源权威验证，不能据此把跨期主集合缩成该文件原月份。未经确证不扩大口径。')
+    if any(e.get('effect')=='self_document_nonreplacement_guard' for effects in packet.get('program_verified_source_effects',{}).get('units',{}).values() for e in effects):
+        focused.append('实际补充说明的非替代边界：本句的主语是文档、动作是仅补充某一口径且不替代其他制度；protected_topics中的冻结、计算基数等只是被保留的原制度主题，不是本句发出的扣款或新公式。登记为source/validation，后续按实际原件分别核验、执行其他规则；若同段另有真实金额动作须保留，不得把其他真实条款省略或授权缺失口径。')
     if present('program_verified_complete_formula_sources') or present('program_verified_effective_source_semantics'):
         keys='、'.join(k for k in ('program_verified_complete_formula_sources','program_verified_effective_source_semantics') if present(k))
         focused.append(keys+'：按实际记录核对完整条件、目标、全部赋值（含仅变量/常数）。互补条件的同一条原文编译为一个条件合同；旧formula单值只是兼容投影，不能仅据此认定遗漏或要求拆分双计。condition_relationship=not_proven不得推定互补。确有实体差异指出具体分支和原文，后续仍须实际绑定及复算。')

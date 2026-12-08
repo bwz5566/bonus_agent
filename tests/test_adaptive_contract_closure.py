@@ -236,7 +236,7 @@ def test_document_own_scope_is_authority_not_global_population(year,month):
     candidate={'old':{'disposition':'operative','reason':'错把旧说明当作主集合','clauses':[{'quote':quote,'meaning':quote,'level':'source','operation':'population','kind':'policy'}]}}
     witness={};_,actual,_=canonicalize_reviewed_rule_proposals(Catalog([]),{'old':old},candidate,semantic_witness=witness)
     rule=actual['old:1'];assert rule['phase']=='reference_mapping' and rule['operation']=='validation' and rule['source_effect']=='self_document_scope_limit'
-    assert rule.get('formula') is None and witness['version']=='actual_source_effects_v11'
+    assert rule.get('formula') is None and witness['version']=='actual_source_effects_v12'
     assert source_authority_proofs({'old':old},actual,month_label)['old:1']['kind']=='self_document_original_scope'
     assert not source_authority_proofs({'old':old},actual,f'{year+1}-{month:02d}')
     units={'old':old,'extension':{'file':'approved.md','where':'第1行','text':f'本文件记录本批已取得的真实财务确认。适用于{whole}。待确认事项，以下列已经确认的内容为准；原仅适用{month}月的舍入说明，现已由财务确认扩展为下列全期口径。'},

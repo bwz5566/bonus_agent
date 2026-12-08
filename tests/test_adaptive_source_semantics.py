@@ -22,6 +22,56 @@ def proposal(quotes, level='primary', operation='calculation'):
         {'quote':q,'meaning':q,'kind':'policy','level':level,'operation':operation} for q in quotes]}
 
 
+@settings(max_examples=24,deadline=None)
+@given(document=st.sampled_from(['本说明','本补充文件','该文件','本通知','本约定']),
+       verb=st.sampled_from(['仅补充','只说明','仅明确','只澄清']),
+       topic=st.sampled_from(['舍入时点','金额精度','人员身份格式','实际归属方式','发放条件']),
+       replacement=st.sampled_from(['不替代','不修改','不得取代','不改变']),
+       policy=st.sampled_from(['制度','现行政策','原有规则']),
+       protected=st.lists(st.sampled_from(['比例','计算基数','冻结','暂扣','费率','扣款','发放']),min_size=1,max_size=4,unique=True))
+def test_document_nonreplacement_is_not_a_new_funding_action(document,verb,topic,replacement,policy,protected):
+    from bonus_agent.adaptive_authority import self_document_nonreplacement_guard
+    from bonus_agent.adaptive_rules import verified_primary_funding_action_routes
+    from bonus_agent.adaptive_compiler import source_semantic_recognizers
+    from bonus_agent.adaptive_source_semantics import source_unit_effects,source_rule_review_instructions
+    quote=f'{document}{verb}{topic}，{replacement}{policy}中的'+'、'.join(protected)+'等其他口径。'
+    unit={'file':'supplement.md','where':'第7行','text':quote};units={'U':unit}
+    proof=self_document_nonreplacement_guard(quote)
+    assert proof and proof['supplemented_topic']==topic and proof['protected_topics']==protected
+    wrong={'units':{'U':proposal([quote],operation='funding')}}
+    preflight_rule_candidate(units,wrong)
+    effective=wrong['units']['U']['clauses'][0]
+    assert (effective['phase'],effective['level'],effective['operation'],effective['kind'])==('reference_mapping','source','validation','validation')
+    assert not verified_primary_funding_action_routes(units) and not verified_primary_funding_action_routes(units,wrong)
+    effects=source_unit_effects(unit,source_semantic_recognizers())
+    assert len(effects)==1 and effects[0]['effect']=='self_document_nonreplacement_guard'
+    assert '非替代边界' in source_rule_review_instructions({'units':units,'program_verified_source_effects':{'version':'actual_source_effects_v12','units':{'U':effects}}})
+    _,rules,_=canonicalize_reviewed_rule_proposals(Catalog([]),units,wrong['units'])
+    assert rules['U:1']['source_effect']=='self_document_nonreplacement_guard' and rules['U:1']['phase']=='reference_mapping'
+    authority=source_authority_proofs(units,rules,'2028-03')['U:1']
+    assert authority['boundary']==proof and authority['requirement']['quote'].rstrip('。')==quote.rstrip('。')
+    assert authority['requirement']['source_digest']==fingerprint(quote)
+    assert not any(e['effect']=='self_document_nonreplacement_guard' for e in source_unit_effects(unit,source_semantic_recognizers('actual_source_effects_v11')))
+    assert self_document_nonreplacement_guard(quote.rstrip('。')+'，但未回款项目冻结奖金。') is None
+    assert self_document_nonreplacement_guard(quote+'项目未回款时冻结奖金。') is None
+
+
+def test_nonreplacement_guard_preserves_adjacent_real_financial_action():
+    from bonus_agent.adaptive_rules import verified_primary_funding_action_routes
+    guard='本文件仅明确金额精度，不修改原制度中的费率、计算基数、暂扣等其他规则。'
+    action='项目订单存在未回款，整个项目冻结奖金发放。'
+    u={'U':{'file':'policy.md','where':'8','text':guard+action}}
+    candidate={'units':{'U':proposal([guard,action],operation='funding')}}
+    preflight_rule_candidate(u,candidate)
+    clauses=candidate['units']['U']['clauses']
+    assert len(clauses)==2 and clauses[0]['operation']=='validation' and clauses[1]['operation']=='funding'
+    actual=verified_primary_funding_action_routes(u,candidate)
+    assert [v['quote'] for v in actual['U']]==[action]
+    _,rules,_=canonicalize_reviewed_rule_proposals(Catalog([]),u,candidate['units'])
+    assert [r['phase'] for r in rules.values()]==['reference_mapping','hold_policy']
+    assert len(source_authority_proofs(u,rules,'2028-03'))==1
+
+
 @settings(max_examples=30,deadline=None)
 @given(entity=st.sampled_from(['合同','订单','交易','项目']),verb=st.sampled_from(['合计','汇总','求和']),
        opener=st.sampled_from(['','- ','2. ']),separator=st.sampled_from(['，','；','。']),

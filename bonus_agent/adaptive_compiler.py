@@ -4482,7 +4482,8 @@ def source_semantic_recognizers(version=None):
             **({} if version in ('actual_source_effects_v3','actual_source_effects_v4') else {'shared_rounding':shared_rounding_spans}),
              **({} if version in ('actual_source_effects_v3','actual_source_effects_v4','actual_source_effects_v5') else {'source_assertions':lambda raw,unit=None:assertion_spans(raw,unit=unit,include_schema_lookup=version!='actual_source_effects_v6',include_reference_evidence=version not in LEGACY_SEMANTIC_VERSIONS)}),
              **({} if version in LEGACY_ROLE_UNIT_VERSIONS else {'role_units':role_unit_policy_spans}),
-             **({'self_document_scope':True} if version in (None,'actual_source_effects_v11') else {}),
+             **({'self_document_scope':True} if version in (None,'actual_source_effects_v11','actual_source_effects_v12') else {}),
+             **({'self_document_nonreplacement':True} if version in (None,'actual_source_effects_v12') else {}),
              'group_budget':_group_budget_definition,'reference_ratio':_reference_amount_definition,
             'history_average':_standalone_year_to_object_average,'history_constraint':_history_window_prohibition,
             'literal_category':_literal_category_clause,'elapsed_category':_elapsed_category_clause}
@@ -4518,7 +4519,7 @@ def canonicalize_reviewed_rule_proposals(catalog,units,proposals,*,semantic_witn
     # dependency routing AFTER those table effects too. Otherwise a factor
     # table can be moved behind the formula that needs it.
     if any('primary_grain_roles' in u for u in units.values()):normalize_direct_primary_phases(units,obligations)
-    if version in ('actual_source_effects_v10','actual_source_effects_v11'):
+    if version in ('actual_source_effects_v10','actual_source_effects_v11','actual_source_effects_v12'):
         from bonus_agent.adaptive_rules import literal_branch_pair
         for r in obligations.values():
             if r.get('formula') and (pair:=literal_branch_pair(r['quote'])):r['paired_formula']=pair
@@ -4578,7 +4579,7 @@ def replay_basis(catalog,saved,period):
     ref_rechecked=deepcopy(reference)
     from bonus_agent.adaptive_reference_evidence import prepare_authoritative_key_views,verify_policy_index_usage
     prepare_authoritative_key_views(catalog,scope,ref_rechecked,obligations)
-    if saved.get('source_semantic_version') in ('actual_source_effects_v9','actual_source_effects_v10','actual_source_effects_v11'):
+    if saved.get('source_semantic_version') in ('actual_source_effects_v9','actual_source_effects_v10','actual_source_effects_v11','actual_source_effects_v12'):
         from bonus_agent.adaptive_history import prepare_history_contract
         prepare_history_contract(catalog,saved['inventory'],obligations,period,scope,ref_rechecked,parent_period=saved.get('partition_parent_period'))
     reference_links=apply_actual_source_rule_links(catalog,scope,ref_rechecked['datasets'],obligations)
@@ -4636,7 +4637,7 @@ def replay_basis(catalog,saved,period):
     expected_history,_=source_period_averages(catalog,scope,obligations,period,scope_probe,history_period=saved.get('partition_parent_period'),history_binding=reference.get('history_contract'))
     if any(parts['coefficient_policy']['metrics'].get(k)!=v for k,v in expected_history.items()):
         raise ProgramError('已保存客户/主对象历史平均指标与实际原文明示窗口、金额及活动月份定义不一致',owner='coefficient_policy',kind='coverage')
-    grouped,_,grouped_proof=source_group_budget_coefficients(catalog,scope,datasets,units,obligations,attrs,parts['coefficient_policy']['schedules'],period,scope_probe,wide=saved.get('source_semantic_version') in ('actual_source_effects_v10','actual_source_effects_v11'))
+    grouped,_,grouped_proof=source_group_budget_coefficients(catalog,scope,datasets,units,obligations,attrs,parts['coefficient_policy']['schedules'],period,scope_probe,wide=saved.get('source_semantic_version') in ('actual_source_effects_v10','actual_source_effects_v11','actual_source_effects_v12'))
     if any(parts['coefficient_policy']['metrics'].get(k)!=v for k,v in grouped.items()):
         raise ProgramError('已保存分组销售及预算系数未使用实际原文分组和唯一参考关系',owner='coefficient_policy',kind='coverage')
     adjustments,_,_=source_reference_adjustments(catalog,scope,datasets,units,obligations,expected_history,parts['coefficient_policy']['schedules'],period=period)
@@ -4648,7 +4649,7 @@ def replay_basis(catalog,saved,period):
     for phase in METRIC_PHASES:
         if phase=='hold_policy' and str(parts[phase]['funding']['total']).startswith('source_funding:'):
             source_plan=recognize_residual_funding(_clauses_for(obligations,phase))
-            if source_plan is None and saved.get('source_semantic_version') in ('actual_source_effects_v10','actual_source_effects_v11'):
+            if source_plan is None and saved.get('source_semantic_version') in ('actual_source_effects_v10','actual_source_effects_v11','actual_source_effects_v12'):
                 from bonus_agent.adaptive_funding import complete_residual_companions
                 source_plan=recognize_residual_funding(_clauses_for(obligations,phase),extended=True,allow_partial=True)
                 if source_plan and source_plan.get('unclassified_rules'):
@@ -4690,7 +4691,7 @@ def replay_basis(catalog,saved,period):
         'parameters':{k:ph for ph in METRIC_PHASES for k in parts[ph]['parameters']},'schedules':{k:ph for ph in METRIC_PHASES for k in parts[ph]['schedules']}}
     inputs=compile_inputs(catalog,datasets,fragment['parameters'],fragment['schedules'],period=period,owners=owners)
     p=CalculationProgram(inputs,plan,period)
-    if saved.get('source_semantic_version') in ('actual_source_effects_v10','actual_source_effects_v11'):
+    if saved.get('source_semantic_version') in ('actual_source_effects_v10','actual_source_effects_v11','actual_source_effects_v12'):
         from bonus_agent.endpoint_policy import verify_endpoint_usage
         layouts=native_interval_layouts(catalog)
         for phase in ('project_policy','coefficient_policy'):
@@ -4702,7 +4703,7 @@ def replay_basis(catalog,saved,period):
     for m in p.metrics.values():validate_numeric_literals(m['expr'],m['rules'],obligations,owner=m.get('owner','project_policy'))
     verify_parameter_usage(fragment['parameters'],fragment['schedules'],{'metrics':p.metrics,'population':p.population,'checks':p.checks},obligations,owner='hold_policy')
     financial_ids=_financial_metrics(p)
-    if saved.get('source_semantic_version') in ('actual_source_effects_v10','actual_source_effects_v11'):
+    if saved.get('source_semantic_version') in ('actual_source_effects_v10','actual_source_effects_v11','actual_source_effects_v12'):
         verify_explicit_group_scope(catalog,scope,obligations,p.metrics,financial_ids)
     verify_progressive_amounts(p.metrics,fragment['schedules'],obligations,financial_ids=financial_ids,catalog=catalog)
     unused=[v['metrics'][3] for v in grouped_proof.values() if v['metrics'][3] not in financial_ids]
@@ -4828,7 +4829,7 @@ def replay_settlement(catalog,saved,roster,period,*,basis=None,overrides=(),attr
         from bonus_agent.adaptive_role_units import verify_role_unit_consumers
         unit_proofs=verify_role_unit_consumers(catalog,obligations,roster,matrix)
     roster_plan=canonical_roster({k:roster[k] for k in ('roles','rounding','rules')},period)
-    if saved.get('source_semantic_version') in ('actual_source_effects_v9','actual_source_effects_v10','actual_source_effects_v11'):
+    if saved.get('source_semantic_version') in ('actual_source_effects_v9','actual_source_effects_v10','actual_source_effects_v11','actual_source_effects_v12'):
         from bonus_agent.adaptive_reference_evidence import validate_named_recipient_contract
         validate_named_recipient_contract(catalog,obligations,datasets,roster_plan['roles'])
     if stated:=roster.get('source_direct_attribution'):

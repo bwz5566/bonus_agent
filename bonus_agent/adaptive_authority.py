@@ -35,6 +35,7 @@ def _operative_decisions(units,obligations,authorities,topic,*,file=None):
     results=[]
     for rid,rule in obligations.items():
         unit=units.get(rule['unit'],{});quote=str(rule.get('quote',''));q=normalized(quote)
+        if rule.get('source_effect')=='self_document_nonreplacement_guard':continue
         if unit.get('file') not in authorities or (file and unit.get('file')!=file) or unit.get('superseded_entirely'):continue
         if topic not in _topics(q) or re.search(r'是否|待确认|示例|举例|须依据|应有明确证据',q):continue
         if not re.search(r'用于|适用|采用|按.{0,100}(?:计算|累计|汇总|四舍五入|除|匹配|冻结|处理|执行)|四舍五入|取值',q):continue
@@ -90,6 +91,37 @@ def self_document_scope_limit(quote):
         'not_primary_population_filter':True,'explicit_extension_required':True}
 
 
+def self_document_nonreplacement_guard(quote):
+    """A supplement's explicit non-replacement limit is not a money action.
+
+    Require the complete document-subject, exclusive supplemental topic,
+    negative replacement predicate and existing-policy noun scope. A word
+    such as "冻结" or "计算基数" in that scope is a named topic, not a new
+    instruction to freeze or calculate funds. Mixed/conditional financial
+    instructions are deliberately excluded from this source-only proof.
+    """
+    q=re.sub(r'^(?:[-*]|\d+[.、)])','',normalized(quote)).strip('。.;；')
+    m=re.fullmatch(r'(?P<document>(?:本|该|該)(?:补充|補充)?(?:说明|說明|文件|文档|文檔|通知|材料|规则|規則|约定|約定))'
+        r'(?:仅|僅|只)(?:用于|用於)?(?:补充|補充|说明|說明|明确|明確|澄清)(?P<topic>[^,，。；;]{1,45})[,，;；]'
+        r'(?:并|並)?(?:不|不得|不能)(?:替代|取代|改变|改變|修改|调整|調整|覆盖|覆蓋|变更|變更)'
+        r'(?P<policy>(?:现行|現行|原有|原|已确认|已確認)?(?:制度|政策|规则|規則|办法|辦法|规定|規定))'
+        r'(?:中|内|內)?(?:的)?(?P<other>[^,，。；;]{1,100})',q)
+    if not m:return None
+    # Only bounded title/noun phrases, not hidden definitions, numeric
+    # assignments, exceptions, conditions or an additional imperative.
+    noun_ending=r'(?:时点|時點|时间|時間|时机|時機|方式|方法|口径|口徑|基数|基數|比例|费率|費率|系数|系數|单位|單位|精度|范围|範圍|条件|條件|标准|標準|规则|規則|规定|規定|字段|格式|流程|要求|资格|資格|归属|歸屬|冻结|凍結|暂扣|暫扣|发放|發放|汇总|匯總|计算|計算|分配|身份|名单|名單|周期|期限|扣款)'
+    forbidden=r'\d|[=%％+*/<>]|必须|必須|须|須|应当|應當|一律|全部|另行|额外|額外|同时|同時|此外|但是|但|否则|否則|如果|若|当|當|则|則|除外|豁免|等于|等於|改为|改為|设为|設為|取值|计入|計入|扣除|补发|補發|冻结(?:奖金|提成)|凍結(?:獎金|提成)'
+    def noun(x):return bool(re.fullmatch(r'[A-Za-z\u3400-\u9fff]{0,36}'+noun_ending,x) and not re.search(forbidden,x))
+    if not noun(m['topic']):return None
+    tail=re.fullmatch(r'(?P<topics>.*?)(?:等)?(?:其他|其它|其餘)?(?:口径|口徑|规则|規則|规定|規定|条款|條款|政策|办法|辦法|要求)',m['other'])
+    if not tail:return None
+    protected=[x for x in re.split(r'、|以及|及|和|与|與',tail['topics']) if x]
+    if not all(noun(x) for x in protected):return None
+    return {'kind':'self_document_nonreplacement_guard','document_subject':m['document'],
+            'supplemented_topic':m['topic'],'existing_policy':m['policy'],'protected_topics':protected,
+            'does_not_replace_other_rules':True,'introduces_no_new_financial_action':True}
+
+
 def source_authority_proofs(units,obligations,period):
     """Return only source-backed procedural rule proofs, never guessed values.
 
@@ -104,6 +136,13 @@ def source_authority_proofs(units,obligations,period):
         original=_evidence(rule['unit'],unit,quote) if unit and not unit.get('superseded_entirely') else None
         if not original:continue
         proof={'rules':[rid],'requirement':original,'period':str(period)}
+        if rule.get('source_effect')=='self_document_nonreplacement_guard':
+            guard=self_document_nonreplacement_guard(quote)
+            if guard:
+                proof.update(kind=guard['kind'],boundary=guard,
+                    verification='实际补充说明只约束自身解释范围，不新增资金动作或更改其他制度。各实际比例、计算、扣减及其他规则仍由原件各自的真实义务独立核验和执行；本声明不授权填补缺失规则。')
+                proofs[rid]=proof
+            continue
         if rule.get('source_effect')=='confirmed_marker_provenance':
             markers=unit.get('current_confirmed_marker_evidence') or [];decisions=[]
             for marker in markers:

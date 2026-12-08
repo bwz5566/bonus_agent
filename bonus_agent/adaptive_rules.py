@@ -1515,6 +1515,7 @@ def verified_primary_funding_action_routes(units,candidate=None):
     mixed/unknown clauses and other recipient/population effects are not
     inferred. The proof describes the downstream obligation, not execution.
     """
+    from bonus_agent.adaptive_authority import self_document_nonreplacement_guard
     result={}
     for uid,source in units.items():
         if any(source.get(k) for k in ('authority','superseded_entirely','structural_header','administrative_preamble','report_declaration')):continue
@@ -1524,6 +1525,7 @@ def verified_primary_funding_action_routes(units,candidate=None):
         for item in clauses:
             quote=item.get('quote','');kind=item.get('kind','policy')
             if not isinstance(quote,str) or not normalized(quote) or normalized(quote) not in normalized(raw):continue
+            if self_document_nonreplacement_guard(quote):continue  # actual document boundary, not a funding predicate
             if item.get('level') in ('person','report') or kind=='output' or explicit_formulas(quote) or literal_branch_pair(quote,require_complementary=False):continue
             if explicit_closed_debt_membership(quote,raw) or len([x for x in re.split(r'[。；;]',quote.strip()) if x.strip()])!=1:continue
             if not _primary_money_flow(quote,'',level='primary',kind=kind):continue
