@@ -1645,6 +1645,12 @@ def run_chain(llm,paths,out,*,scenario,period=None,answers=None,resume=True,max_
             data['program_verified_reference_source_receipts']=source['receipts']
         return data
 
+    def scope_review_evidence(data,candidate):
+        data={k:v for k,v in data.items() if k!='program_verified_scope_equivalences'}
+        if (source:=state.get('adaptive_scope_normalization_proofs')) and source.get('candidate_digest')==fingerprint(candidate):
+            data['program_verified_scope_equivalences']=source['proofs']
+        return data
+
     def review_binding_facets(name,data,draft,validator,*,owner):
         """Review the actual complete mapping in bounded, addressable parts.
 
@@ -1673,6 +1679,7 @@ def run_chain(llm,paths,out,*,scenario,period=None,answers=None,resume=True,max_
         from bonus_agent.adaptive_audit import (request_evidence,review_evidence,review_advice,repair_plan as build_repair_plan,candidate_changes)
         while True:
             if name=='reference_mapping':data=reference_review_evidence(data,work)
+            if name=='scope_mapping':data=scope_review_evidence(data,work)
             facets=mapping_review_facets(data,work,field_chunk=chunk_size,rule_chunk=rule_chunk,actual_rule_catalogue=state.get('adaptive_rule_obligation_index',{}))
             if facets is None:return None
             final_proofs=[];changed=False;resplit=False
@@ -1702,6 +1709,8 @@ def run_chain(llm,paths,out,*,scenario,period=None,answers=None,resume=True,max_
                     elif name=='adaptive/roster/mapping':criteria+=' 只绑定实际人员和份额来源，不重新计算已确认项目金额、不预设人员分配公式。'
                     if facet['input'].get('actual_linked_rule_references') or facet['input'].get('actual_candidate_rule_index'):
                         criteria+=' 当前片段rules不是全案规则表。actual_linked_rule_references是本片段候选已真实引用的其他原文及其负责阶段；actual_candidate_rule_index是全候选实际引用ID的存在性与责任索引。不得仅因其他阶段的真实规则未出现在本片段rules而删除、判不存在或要求重复执行。只核对当前绑定是否确实符合实际引文和物理位置；若真实错误，指出对应原文及实际字段反例。'
+                    if any(p.get('kind')=='actual_source_population_membership' for p in facet['input'].get('program_verified_scope_equivalences',[])):
+                        criteria+=' program_verified_scope_equivalences含程序独立从当前实际原件逐物理行重算的完整主集合。核对实际全部期间、排除条件及真实成员指纹；不得以旧说明适用月份或其他阶段的规则再过滤真实合格行。若有不在证明中的真实排除原文，必须指出具体原文和实际受影响记录。'
                     try:
                         response=ask(checker,task,facet['input'],criteria,
                             candidate=facet['candidate'],review=True,think=True,owner=owner,review_facet=facet,full_candidate=work,
@@ -2473,7 +2482,7 @@ def run_chain(llm,paths,out,*,scenario,period=None,answers=None,resume=True,max_
                 facet_proof=None;segmented=None
                 from bonus_agent.adaptive_review_packets import MAPPING_NODES,mapping_review_needed
                 if adaptive and name in MAPPING_NODES and not invalid:
-                    if (scope_proof:=state.get('adaptive_scope_normalization_proofs')) and scope_proof.get('candidate_digest')==fingerprint(draft):review_data={**review_data,'program_verified_scope_equivalences':scope_proof['proofs']}
+                    if name=='scope_mapping':review_data=scope_review_evidence(review_data,draft)
                     if name=='reference_mapping':review_data=reference_review_evidence(review_data,draft)
                     from bonus_agent.adaptive_review_packets import mapping_linked_rule_evidence
                     if linked:=mapping_linked_rule_evidence(draft,state.get('adaptive_rule_obligation_index',{}),review_data.get('rules',{})):
@@ -2490,6 +2499,8 @@ def run_chain(llm,paths,out,*,scenario,period=None,answers=None,resume=True,max_
                             current_review_instructions=source_rule_review_instructions(review_data)
                         if adaptive and name in MAPPING_NODES and review_data.get('actual_linked_rule_references'):
                             current_review_instructions+='\nactual_linked_rule_references是当前完整候选实际引用的真实跨阶段原文。rules只列本阶段责任，不是全案规则表。不要仅因另阶段真实ID未列rules而删除；独立核对它与实际物理绑定的关系。另阶段的公式、金额义务仍需该阶段执行。'
+                        if adaptive and name=='scope_mapping' and any(p.get('kind')=='actual_source_population_membership' for p in review_data.get('program_verified_scope_equivalences',[])):
+                            current_review_instructions+='\n完整主集合已由程序按实际所选期间及真实原文逐行独立重算。不能添加会漏算合格行的月份等限制；有真实不同规则需指明原文及实际反例，不以其他文档原适用期限猜测主集合。'
                         review=ask(checker,name,review_data,current_review_instructions+('\n已授权规则必须按版本记录解释，不可用被明确替代的原口径否定新版本。' if rules else ''),candidate=draft,
                                    feedback=invalid if adaptive else invalid or (feedback if rejected_previous_review is None else ''),review=True,think=deep_review,owner=owner,
                                    candidate_validation={'status':'FAIL' if invalid else 'PASS','candidate_digest':fingerprint(draft)},

@@ -558,6 +558,14 @@ def describe_adaptive_failure(diagnostic):
         problem=text or '需要将待确认描述与实际有效确认原文关联后继续。'
         if d.get('actual_confirmation'):facts.append('实际确认依据：'+_show(d['actual_confirmation'],600)+'。')
         steps=['核对本批期间、确认文件和真实标记取值，采用已经明确的有效口径。','只重验引用这项确认的规则，不重新读取无关已核验原文；若确有两条相冲突的明确口径才询问。']
+    elif code=='source_population_membership_mismatch':
+        category='program';title='系统选出的核算记录与实际完整期间及排除规则不一致。'
+        cause='候选筛选条件或文件源范围删掉了本应参与的真实记录，或保留了原文明确排除的记录；总金额内部对账相等也不能证明没有漏算。'
+        problem=text or '实际主集合未与原件逐行闭合。'
+        facts.append(f'程序独立核对遗漏 {d.get("missing_rows","未知")} 行、额外 {d.get("extra_rows","未知")} 行。')
+        if d.get('first_missing_actual_rows'):facts.append('实际遗漏位置：'+_show(d['first_missing_actual_rows'],1000)+'。')
+        example='例如核算1–9月，却把月份限制成9月，9月内部加总可以完全正确，但无法代表1–9月奖金。'
+        steps=['按当前真实期间、全部原始明细及原文排除条件独立生成应参加集合。','仅在原件证明多余独立月份条件时自动修正；否则带实际遗漏行回责任绑定节点重编，再完整复核。']
     elif code=='document_scope_authority_missing':
         category='material';title='上传的规则说明只适用于原期间，但案卷选择了不同的核算期间。'
         cause='文件自己限制了适用范围，当前材料没有证明这份具体规则可以用于本案。不能把旧说明的月份当成整个核算范围。'

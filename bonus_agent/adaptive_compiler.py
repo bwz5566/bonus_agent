@@ -4737,6 +4737,8 @@ def replay_basis(catalog,saved,period):
             proof[rid]['applicability']={'kind':rule['kind'],'actual_rule':obligations[rid]['quote'],
                 'current_scope':'仅计算当前主对象及两个已明确的暂扣去向；往期补发须按另期实际触发凭证核算'}
     basis=p.basis();validate_explicit_zero_exclusion(catalog,scope,scope_rules,p)
+    from bonus_agent.adaptive_population_closure import verify_primary_population_membership
+    verify_primary_population_membership(catalog,scope,obligations,period,p,partition_proof)
     from bonus_agent.adaptive_primary import direct_witness,apply_primary_contract,direct_scope_check,direct_funding_check
     direct_grain=apply_primary_contract(units,saved['primary_grain_contract']) if 'primary_grain_contract' in saved else direct_witness(units)
     if direct_grain:
@@ -4948,6 +4950,14 @@ def validate_scope_contract(cat,inventory,rules,period,v,*,parent_period=None,ev
     event=event or (lambda *args,**kwargs:None);scope_rules=_clauses_for(rules,'scope_mapping')
     contract(v,required=('datasets','population'),label='项目范围绑定',owner='scope_mapping')
     scope_proofs=[]
+    # A legacy draft may cite a document's own applicability note as a
+    # population filter. The current semantic contract owns it separately.
+    if isinstance(v.get('population'),dict) and isinstance(v['population'].get('rules'),list):
+        removed=[rid for rid in v['population']['rules'] if rules.get(rid,{}).get('source_effect')=='self_document_scope_limit']
+        if removed:
+            v['population']['rules']=[rid for rid in v['population']['rules'] if rid not in removed]
+            proof={'kind':'document_scope_not_population_filter','actual_rules':{rid:rules[rid]['quote'] for rid in removed},'responsible_phase':'reference_mapping'}
+            scope_proofs.append(proof);event('scope_mapping/document_scope_reference_removed',True,proof)
     if identities:=normalize_dataset_source_identities(cat,v['datasets'],owner='scope_mapping'):
         proof={'kind':'physical_sheet_identities','resolved_sources':identities,'reason':'真实来源ID与工作簿名、表名及物理列位置唯一对应；未修改任何列映射、规则或金额。'}
         scope_proofs.append(proof);event('scope_mapping/physical_sheet_identities',True,proof)
@@ -4991,6 +5001,18 @@ def validate_scope_contract(cat,inventory,rules,period,v,*,parent_period=None,ev
     partition_proof=validate_primary_source_month_partitions(cat,v,rules)
     v['population']['rules']=list(dict.fromkeys(v['population']['rules']+primary_population_invariants(scope_rules)+list(partition_proof)))
     if partition_proof:event('scope_mapping/source_month_partitions',True,{'proof':partition_proof,'reason':'原文月段、实际源文件和所有物理行已核对，不需要模型生成SQL式月份检查'})
+    from bonus_agent.adaptive_population_closure import verify_primary_population_membership
+    if membership:=verify_primary_population_membership(cat,v,rules,period,p,partition_proof,allow_repair=True):
+        if membership.get('normalized_month_predicate'):
+            p=_compile_prefix(cat,v['datasets'],v['population'],_empty_fragment(),period,allow_unbound=True)
+            actual=verify_primary_population_membership(cat,v,rules,period,p,partition_proof)
+            if actual is None:raise ProgramError('自动修复后无法重新证明实际主集合完整性',owner='scope_mapping',kind='coverage')
+            membership['actual_recompiled_membership']=actual
+            validate_explicit_zero_exclusion(cat,v,scope_rules,p)
+            if direct_proof:
+                from bonus_agent.adaptive_primary import direct_scope_check
+                direct_scope_check(direct_proof,p,p._basis)
+        scope_proofs.append(membership);event('scope_mapping/actual_population_membership',True,membership)
     try:
         coverage(rules,{'scope_mapping':v},phases=['scope_mapping'],keys=p.keys)
     except ProgramError as exc:
