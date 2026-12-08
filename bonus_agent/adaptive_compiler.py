@@ -5551,12 +5551,15 @@ class AdaptiveCompiler:
             if rechecks:={u:source_rechecks[u]['diagnostic'] for u in chunk if u in source_rechecks}:
                 data['actual_source_rechecks']=rechecks
             from bonus_agent.adaptive_source_semantics import (actual_source_effect_witness,verified_nonexecuting_source_links,
-                verified_reference_formula_notations,verified_recipient_roster_collections,verified_report_formula_contexts,SOURCE_SEMANTIC_VERSION)
+                verified_reference_formula_notations,verified_recipient_roster_collections,verified_report_formula_contexts,
+                source_effect_review_witness,complete_source_assignment_evidence,SOURCE_SEMANTIC_VERSION)
             if source_effects:=actual_source_effect_witness(chunk,source_semantic_recognizers()):
                 links=verified_nonexecuting_source_links(chunk,source_effects)
                 if links:data['program_verified_nonexecuting_source_links']={'version':'source_review_links_v1','units':links}
                 executable={u:v for u,v in source_effects.items() if u not in links}
-                if executable:data['program_verified_source_effects']={'version':SOURCE_SEMANTIC_VERSION,'units':executable}
+                if executable:data['program_verified_source_effects']={'version':SOURCE_SEMANTIC_VERSION,'units':source_effect_review_witness(executable)}
+            if assignments:=complete_source_assignment_evidence(chunk):
+                data['program_verified_complete_formula_sources']=assignments
             if notations:=verified_reference_formula_notations(chunk):
                 data['program_verified_formula_notations']={'version':'source_review_notations_v1','units':notations}
             if collections:=verified_recipient_roster_collections(chunk):
@@ -5583,7 +5586,7 @@ class AdaptiveCompiler:
                 elif remembered:
                     data['current_source_memory_hints']={'units':remembered,'note':'仅为同一实际原件的历史候选规则；必须依据本期资料及独立复核重验，不是授权口径或金额'}
             reply=self.ask(task,'scope_mapping',data,
-                '只覆盖当前一小组原文，不构造公式合同或节点名称。program_verified_source_effects是程序按本组真实连续原文证明的义务，必须保留；不要重复猜测这些阶段。program_observed_literal_formulas是实际原文中的完整字面算式，仍须核对全部条件及责任，不可漏摘或以另一条近似算式代替。其余实际原文仍需独立完整分析。逐个真实unit ID返回 {"disposition":"operative/context/output","reason":"实际理由","clauses":[{"quote":"unit.text 或 active_text 内真实连续原文，不许引用title上下文","meaning":"一个可验证业务义务","level":"source/primary/person/report","operation":"population/binding/calculation/adjustment/funding/assignment/validation/parameter/report","kind":"policy/formula/table/validation/output"}]}。\n'
+                '只覆盖当前一小组原文，不构造公式合同或节点名称。program_verified_source_effects是程序按本组真实连续原文证明的义务，必须保留；不要重复猜测这些阶段。program_observed_literal_formulas列出实际字面算术表达式，但不等于完整条件赋值。program_verified_complete_formula_sources和program_verified_effective_source_semantics提供原件以及当前实际生效条款中完整条件、目标和各分支（含仅变量或常数赋值）。互补条件的完整成对原文保留同一条规则，程序将其编译为一个条件合同；单formula字段只是兼容投影，不代表只保留该分支，不能仅据它要求拆分或重复计算。若完整条件、真实表达式或适用关系确有差异，指出哪一个分支及实际原文；condition_relationship=not_proven不得擅自推定互补。后续仍须真实条件绑定、逐分支复算及资金闭合。其余实际原文仍需独立完整分析。逐个真实unit ID返回 {"disposition":"operative/context/output","reason":"实际理由","clauses":[{"quote":"unit.text 或 active_text 内真实连续原文，不许引用title上下文","meaning":"一个可验证业务义务","level":"source/primary/person/report","operation":"population/binding/calculation/adjustment/funding/assignment/validation/parameter/report","kind":"policy/formula/table/validation/output"}]}。\n'
                 'program_verified_nonexecuting_source_links 是当前实物表格、原文标题和唯一完整公式之间已证明的关联，只需输出context、clauses=[]；程序在真实计算合同中保留关联并只执行同一公式一次，不是删除真实系数条件。核对关系是否有实际反例，不要把内部覆盖义务误判成新增计算。\n'
                 'program_verified_formula_notations 是实际原文明确声明的参考工作簿公式结构。其kind可表述为formula或policy，二者在本类真实来源中不改变计算；不要要求把参考表列地址直接绑定为当前输入字段。保留实际舍入/计算口径原文，真正可执行的公式由当前材料和变量绑定编制。\n'
                 'program_verified_recipient_roster_collections 是原件中已证明的纯人员分配名单收集。保持person层级，审核可用population、binding或assignment描述该名单义务，程序保留同一个roster覆盖责任；不增加一笔金额归属，不改变主业务对象范围。只对实际名单收集适用，不扩展到有金额、扣减或比例条件的条款。\n'

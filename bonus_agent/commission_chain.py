@@ -1821,6 +1821,7 @@ def run_chain(llm,paths,out,*,scenario,period=None,answers=None,resume=True,max_
                 claimed_collections=data.get('program_verified_recipient_roster_collections',{});proved_collections={u:e for u,e in claimed_collections.get('units',{}).items() if u in audit_units}
                 claimed_report_formulas=data.get('program_verified_report_formula_contexts',{});proved_report_formulas={u:e for u,e in claimed_report_formulas.get('units',{}).items() if u in audit_units}
                 literals={u:f for u,f in data.get('program_observed_literal_formulas',{}).items() if u in audit_units}
+                complete_assignments={u:v for u,v in data.get('program_verified_complete_formula_sources',{}).items() if u in audit_units}
                 destination_routes={u:v for u,v in data.get('program_verified_recipient_destinations',{}).items() if u in audit_units}
                 funding_routes={u:v for u,v in data.get('program_verified_funding_conditions',{}).items() if u in audit_units}
                 audit_input={'period':label,'units':audit_units}
@@ -1830,6 +1831,7 @@ def run_chain(llm,paths,out,*,scenario,period=None,answers=None,resume=True,max_
                 if proved_collections:audit_input['program_verified_recipient_roster_collections']={'version':claimed_collections.get('version'),'units':proved_collections}
                 if proved_report_formulas:audit_input['program_verified_report_formula_contexts']={'version':claimed_report_formulas.get('version'),'units':proved_report_formulas}
                 if literals:audit_input['program_observed_literal_formulas']=literals
+                if complete_assignments:audit_input['program_verified_complete_formula_sources']=complete_assignments
                 if destination_routes:audit_input['program_verified_recipient_destinations']=destination_routes
                 if funding_routes:audit_input['program_verified_funding_conditions']=funding_routes
                 source_rechecks=repairs.pending_source_rechecks(state,audit_units)
@@ -1846,6 +1848,7 @@ def run_chain(llm,paths,out,*,scenario,period=None,answers=None,resume=True,max_
                     'reviewer':checker.name,'period':label,'answers':source_unit_answer_key(u,ws.questions),
                     **({'recipient_destination_routes':destination_routes[uid]} if uid in destination_routes else {}),
                     **({'funding_condition_routes':funding_routes[uid]} if uid in funding_routes else {}),
+                    **({'complete_source_assignments':complete_assignments[uid]} if uid in complete_assignments else {}),
                     **({'nonexecuting_source_link':proved_links[uid]} if uid in proved_links else {}),
                     **({'reference_formula_notation':proved_notations[uid]} if uid in proved_notations else {}),
                     **({'recipient_roster_collection':proved_collections[uid]} if uid in proved_collections else {}),
@@ -1891,6 +1894,7 @@ def run_chain(llm,paths,out,*,scenario,period=None,answers=None,resume=True,max_
                         if proved_collections:audit_input['program_verified_recipient_roster_collections']={'version':claimed_collections.get('version'),'units':{u:v for u,v in proved_collections.items() if u in pending}}
                         if proved_report_formulas:audit_input['program_verified_report_formula_contexts']={'version':claimed_report_formulas.get('version'),'units':{u:v for u,v in proved_report_formulas.items() if u in pending}}
                         if literals:audit_input['program_observed_literal_formulas']={u:v for u,v in literals.items() if u in pending}
+                        if complete_assignments:audit_input['program_verified_complete_formula_sources']={u:v for u,v in complete_assignments.items() if u in pending}
                         if destination_routes:audit_input['program_verified_recipient_destinations']={u:v for u,v in destination_routes.items() if u in pending}
                         if funding_routes:audit_input['program_verified_funding_conditions']={u:v for u,v in funding_routes.items() if u in pending}
                     _,old_failure=prior_local_repair(audit_task,owner,audit_key)
@@ -1982,6 +1986,7 @@ def run_chain(llm,paths,out,*,scenario,period=None,answers=None,resume=True,max_
                             'later_review_reason':str(review.get('reason',''))[:1000]}
                         if uid in proved:packet['program_verified_source_effects']={'version':claimed.get('version'),'units':{uid:proved[uid]}}
                         if uid in literals:packet['program_observed_literal_formulas']={uid:literals[uid]}
+                        if uid in complete_assignments:packet['program_verified_complete_formula_sources']={uid:complete_assignments[uid]}
                         if uid in destination_routes:packet['program_verified_recipient_destinations']={uid:destination_routes[uid]}
                         if uid in funding_routes:packet['program_verified_funding_conditions']={uid:funding_routes[uid]}
                         audit_feedback='';audit_failures=set()
@@ -2408,6 +2413,10 @@ def run_chain(llm,paths,out,*,scenario,period=None,answers=None,resume=True,max_
                     state.get('feedback',{}).pop(name,None)
                     event(name,True,{'receipt':state['receipts'][name]});return draft
                 review_data={**data,'independently_identified_source_obligations':source_audit} if source_audit else data
+                if adaptive and name.startswith('adaptive/rules/') and not invalid:
+                    from bonus_agent.adaptive_source_semantics import effective_source_review_semantics
+                    if source_semantics:=effective_source_review_semantics(data.get('units',{}),draft):
+                        review_data={**review_data,'program_verified_effective_source_semantics':source_semantics}
                 if source_resolutions:
                     review_data={**review_data,'actual_source_audit_reconciliations':source_resolutions,
                         'source_audit_reconciliation_instruction':'本单元之前的独立审核已按实际原文重新核对；检查当前生效解释及全部真实条款。旧审核只作历史证据，不能再次当成必须执行的旧口径。'}
@@ -2430,7 +2439,7 @@ def run_chain(llm,paths,out,*,scenario,period=None,answers=None,resume=True,max_
                             'repair_review_note':'这是此前具体反例；核对当前已提交候选是否按真实来源解决它，不能假设旧实际值仍是当前值。'}
                 if rules:
                     rule_sources={sid:catalog.blocks[sid] for sid in rv.authorized_source_ids(draft) if sid in catalog.blocks}
-                    review_data={**data,'authorized_rule_sources':rule_sources}
+                    review_data={**review_data,'authorized_rule_sources':rule_sources}
                 deep_review=True  # every actual independent semantic review; program checks remain separate
                 facet_proof=None;segmented=None
                 from bonus_agent.adaptive_review_packets import MAPPING_NODES,mapping_review_needed

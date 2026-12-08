@@ -1764,6 +1764,32 @@ def test_complete_debt_membership_proves_condition_route_not_a_money_coefficient
     assert not verified_closed_debt_membership_routes({'D':{**source,'text':raw+' 未到期欠款豁免冻结。'}})
 
 
+@pytest.mark.parametrize('action',['验收','出货','回款'])
+def test_review_projection_preserves_both_complete_literal_assignments(action):
+    from bonus_agent.adaptive_source_semantics import source_effect_review_witness,complete_source_assignment_evidence,effective_source_review_semantics
+    from bonus_agent.adaptive_compiler import preflight_rule_candidate,source_semantic_recognizers,canonicalize_reviewed_rule_proposals
+    from bonus_agent.adaptive_source_semantics import actual_source_effect_witness
+    raw=f'冻结金额 | 订单存在未{action}，冻结金额=订单奖金；订单全部已{action}，冻结金额=订单奖金*(1-质量系数)'
+    units={'U':{'file':'actual_rules.xlsx','where':'Sheet1!5','text':raw}}
+    witness=actual_source_effect_witness(units,source_semantic_recognizers());saved=deepcopy(witness)
+    data=complete_source_assignment_evidence(units)['U'];assert data['condition_relationship']=='complementary' and len(data['branches'])==2
+    assert data['branches'][0]['expression']=='订单奖金'
+    review=source_effect_review_witness(witness);assert witness==saved
+    if witness.get('U'):
+        effect=next(e for e in review['U'] if e.get('complete_formula_contract'))
+        assert effect['complete_formula_contract']['branches']==data['branches'] and 'formula' not in effect
+    draft={'units':{'U':{'disposition':'operative','reason':'保留真实两个条件','clauses':[{'quote':raw,'meaning':raw,'level':'primary','operation':'funding','kind':'formula'}]}}}
+    preflight_rule_candidate(units,draft);effective=effective_source_review_semantics(units,draft)['U'][0]
+    assert effective['complete_formula_contract']['branches']==data['branches'] and effective['canonical_formula_field_is_not_full_contract']
+    assert effective['formula_field_matches_original_assignment'] and effective['compiled_as_one_conditional_contract']
+    _,rules,_=canonicalize_reviewed_rule_proposals(Catalog([]),units,draft['units']);assert rules['U:1']['paired_formula']['expressions']==[v['expression'] for v in data['branches']]
+    wrong={**units['U'],'text':raw.replace('全部已'+action,'部分已'+action)}
+    assert complete_source_assignment_evidence({'U':wrong})['U']['condition_relationship']=='not_proven'
+    ambiguous=deepcopy(draft);ambiguous['units']['U']['clauses'][0]['quote']=wrong['text']
+    assert not effective_source_review_semantics({'U':wrong},ambiguous)['U'][0]['compiled_as_one_conditional_contract']
+    assert not complete_source_assignment_evidence({'U':{**units['U'],'title':'计算示例'}})
+
+
 def test_progressive_policy_rejects_whole_rate_times_base():
     from bonus_agent.adaptive_compiler import verify_progressive_amounts
     rules={'R1':{'quote':'实际阶梯金额按超额累进计算。'}}

@@ -376,6 +376,70 @@ def actual_source_effect_witness(units,recognizers):
     return {uid:effects for uid,unit in units.items() if (effects:=source_unit_effects(unit,recognizers))}
 
 
+def _complete_assignment_contract(quote):
+    # A plain identifier assignment is a real RHS even though the arithmetic
+    # extractor used by legacy single-formula fields does not report it.
+    pair=literal_branch_pair(quote,require_complementary=False)
+    if not pair:return None
+    complementary=literal_branch_pair(quote) is not None
+    return {'target':pair['target'],'branches':[{'condition':condition,'expression':expression}
+                for condition,expression in zip(pair['conditions'],pair['expressions'])],
+            'condition_relationship':'complementary' if complementary else 'not_proven',
+            'condition_token':pair['condition_token'],'requires_actual_condition_and_symbol_binding':True}
+
+
+def complete_source_assignment_evidence(units):
+    """Complete original assignments, including non-arithmetic RHSs."""
+    result={}
+    for uid,unit in units.items():
+        if any(unit.get(k) for k in ('authority','structural_header','superseded_entirely','administrative_preamble','report_declaration')):continue
+        quote=unit.get('active_text',unit['text'])
+        if re.match(r'^(?:[-*]\s*|\d+[.、]\s*)?(?:例如|示例|举例|计算示例|旧规则|废止|作废|草案)',quote.strip()) or re.fullmatch(r'(?:计算|核算|分配|计奖)?(?:示例|举例|旧规则|废止规则|作废规则|草案)',normalized(unit.get('title',''))):continue
+        if assignment:=_complete_assignment_contract(quote):
+            result[uid]={**assignment,'quote':quote,'file':unit.get('file'),'where':unit.get('where')}
+    return result
+
+
+def source_effect_review_witness(witness):
+    """Expose full semantics in the review-only view, not stored contracts.
+
+    The historical source effect's ``formula`` is a compatibility projection
+    for one arithmetic RHS. Never present it as the complete paired meaning.
+    Both actual original branches are independently reviewed and later bound.
+    """
+    result=deepcopy(witness)
+    for effects in result.values():
+        for effect in effects:
+            if assignment:=_complete_assignment_contract(effect.get('quote','')):
+                effect['complete_formula_contract']=assignment
+                effect['canonical_formula_field_projection']=effect.pop('formula',None)
+                effect['projection_note']='formula的旧单值投影不是全部执行公式。complete_formula_contract列出完整原文赋值，包括仅有变量/常数的分支；只有已证明互补的条件才作为单一条件公式，实际条件和符号仍须后续绑定及复算。'
+    return result
+
+
+def effective_source_review_semantics(units,candidate):
+    """Tie reviewed literal semantics to the exact normalized candidate."""
+    result={}
+    for uid,selected in candidate.get('units',{}).items():
+        if uid not in units or not isinstance(selected,dict):continue
+        unit=units[uid];raw=normalized(unit.get('active_text',unit['text']))
+        for i,clause in enumerate(selected.get('clauses',[])):
+            quote=clause.get('quote','')
+            if not isinstance(quote,str) or not normalized(quote) or normalized(quote) not in raw:continue
+            assignment=_complete_assignment_contract(quote)
+            if not assignment:continue
+            display=clause.get('formula');matches=isinstance(display,str) and normalized(display) in {b['expression'] for b in assignment['branches']}
+            result.setdefault(uid,[]).append({'actual_clause_id':f'{uid}:{i+1}','actual_quote':quote,
+                'actual_location':{'file':unit.get('file'),'where':unit.get('where')},
+                'actual_route':{k:clause.get(k) for k in ('phase','level','operation')},
+                'canonical_formula_field':display,'canonical_formula_field_is_not_full_contract':True,
+                'formula_field_matches_original_assignment':matches,'complete_formula_contract':assignment,
+                'compiled_as_one_conditional_contract':bool(matches and assignment['condition_relationship']=='complementary'),
+                'actual_execution_verified':False,
+                'note':'当前是规范化的原文语义审核，而非金额验收。程序用实际成对原文编译为一个条件合同；不得用单formula兼容字段推断漏了分支，也不能重复计算两笔金额。核对完整原文及真实条件是否互补；后续必须验证实际对象分类及各分支符号、金额和资金闭合。'})
+    return result
+
+
 def verified_nonexecuting_source_links(units,effects):
     """A proved comparison axis is source linkage, not another calculation.
 
