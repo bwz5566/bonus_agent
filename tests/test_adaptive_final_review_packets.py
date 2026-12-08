@@ -30,6 +30,49 @@ def test_settlement_source_directory_includes_every_presented_upstream_and_roste
                 source=row.get('clause',row)['source'];assert (facet['input'].get('source_files',{})|facet['input'].get('facet_source_files',{}))[source['file']]==packet['source_files'][source['file']]
 
 
+def test_settlement_keeps_exact_current_department_routes_and_real_same_page_upstream_note():
+    from bonus_agent.adaptive_compiler import compact_settlement_review_sources
+    from bonus_agent.adaptive_review import source_rule,verified_counterexample,ReviewEvidenceError
+    def record(phase,file,page,quote):return {'clause':{'phase':phase,'source':{'file':file,'where':f'第{page}页'},'quote':quote},'components':[]}
+    selector=[{'ref':'department'},{'ref':'class'}]
+    note='本部门特殊类别按新标准执行'
+    entry={'file':'policy.pptx','page':4,'table':'T2','actual_title':'部门C提成｜'+note,'header':['金额','新费率','旧费率']}
+    routes=[{'metric':'fee','schedule':s,'tables':['T2'],'values':['C',cat],'selectors':selector} for s,cat in [('old','旧'),('new','新')]]
+    index={'kind':'policy_source_index','entries':[entry],'actual_dispatch':routes,'usage_pending':False}
+    def project(value,cat,sched):return {'metrics':{'fee':value},'key_values':{'id':str(value)},'traces':{'fee':[{'kind':'schedule_selection','selectors':selector,'values':['C',cat],'schedule':sched}]}}
+    basis={'rule_coverage':{'I':{**record('reference_mapping','guide.md',1,'政策定位第4页'), 'execution_evidence':index},
+                    'NOTE':record('project_policy','policy.pptx',4,note),
+                    'OTHER_DEPT':record('project_policy','other.pptx',4,note),
+                    'OTHER_PAGE':record('project_policy','policy.pptx',5,note)},
+           'projects':{'a':project(10,'新','new')},'source_assertion_proofs':{'I':index}}
+    settlement={'rule_coverage':{}}
+    before=deepcopy(basis);packet=compact_settlement_review_sources(basis,settlement,{})
+    proof=packet['rule_coverage']['I']['actual_source_evidence'];assert basis==before
+    assert [r['current_execution']['observed_projects'] for r in proof['actual_dispatch']]==[0,1]
+    assert [n['id'] for n in proof['entries'][0]['related_original_rules']]==['NOTE']
+    assert 'NOTE' not in packet['rule_coverage']  # not a second full project prompt
+    assert source_rule(packet,'NOTE',note)['phase']=='project_policy'
+    for fake in ('I','OTHER_DEPT','OTHER_PAGE'):
+        with pytest.raises(ReviewEvidenceError):source_rule(packet,fake,note)
+    # New source pop actually uses the old column. Retain genuine evidence
+    # so an upstream discrepancy can be routed instead of being dismissed.
+    basis['projects']['b']=project(5,'旧','old')
+    packet=compact_settlement_review_sources(basis,settlement,{})
+    evidence=packet['rule_coverage']['I']['actual_source_evidence']
+    assert evidence['actual_dispatch'][0]['current_execution']['observed_projects']==1
+    rev={'counterexample':{'rule_id':'NOTE','quote':note,'object':'b','target':'fee','actual':5,'expected':10}}
+    actual=verified_counterexample(packet,rev,basis=basis,settlement=settlement,person=False)
+    assert actual['locator']['key']=='b' and actual['rule_phase']=='project_policy'
+    # Evidence for missing trace is expressly unknown, not a dormant route.
+    del basis['projects']['b']['traces']
+    packet=compact_settlement_review_sources(basis,settlement,{})
+    observation=packet['rule_coverage']['I']['actual_source_evidence']['actual_dispatch'][0]['current_execution']
+    assert not observation['all_project_traces_available'] and observation['observed_projects'] is None
+    fraudulent=deepcopy(packet)
+    fraudulent['rule_coverage']['I']['actual_source_evidence']['entries'][0]['related_original_rules'][0]['source']['where']='第5页'
+    with pytest.raises(ReviewEvidenceError):source_rule(fraudulent,'NOTE',note)
+
+
 def test_split_final_source_directory_keeps_exact_local_file_aliases():
     directory={f'D{i}':f'{i}真实制度和材料来源'*18+'.md' for i in range(80)}
     data={'source_files':directory,'rule_coverage':{'R1':{'quote':'实际原文','phase':'reference_mapping','source':{'file':'D77','where':'第3行'}}}}

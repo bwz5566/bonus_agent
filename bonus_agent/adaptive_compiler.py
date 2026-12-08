@@ -1280,6 +1280,18 @@ def compact_settlement_review_sources(basis,settlement,identity_rules):
     upstream={rid:v for rid,v in basis.get('rule_coverage',{}).items()
               if v['clause'].get('phase') in ('scope_mapping','reference_mapping','hold_policy') or rid in identity_rules}
     rule_coverage=compact_review_coverage(upstream,source_files=file_index)
+    # A declared department/age rate route is NOT evidence that any current
+    # project used it. The basis review already distinguishes the two from
+    # all actual traces. Preserve that narrowly scoped evidence (including
+    # real notes on the same policy page) in the personnel audit as well.
+    # Never reopen the whole project contract because a future category may
+    # trigger a different rule; never hide a currently triggered exception.
+    from bonus_agent.adaptive_reference_evidence import current_policy_index_review
+    policy_indexes={rid:p for rid,p in basis.get('source_assertion_proofs',{}).items() if rid in rule_coverage and p.get('kind')=='policy_source_index'}
+    if isinstance(basis.get('projects'),dict):
+        for rid,p in current_policy_index_review(policy_indexes,basis['projects'],basis.get('rule_coverage',{})).items():
+            if p.get('dispatch_semantics'):
+                rule_coverage[rid]['actual_source_evidence']={k:p[k] for k in ('kind','entries','usage_pending','actual_dispatch','dispatch_semantics') if k in p}
     return {'coverage':coverage,'rule_coverage':rule_coverage,'source_files':{code:file for file,code in file_index.items()}}
 
 
@@ -7239,6 +7251,7 @@ class AdaptiveCompiler:
         return payload,(
             '独立核对实际角色比例、名单唯一身份、所有分配去向及舍入。complete_projects.rows的每行是role_id、person_id、role_rate、share、raw等显式具名字段的真实映射；role_row_fields仅列实际字段名，绝不是数组下标。source_files还原真实文件名。先看review_scope，若全体标志为false，complete_projects是有明确采样范围的完整项目例子，不可把样本之和与全体总额比较；程序已逐对象精确复核。若全体标志为true，逐项核对全部项目。'
             '必须按identity_source_rules实际原文和identity_checks的人员身份字段核对；若原文允许姓名重名，则同名但不同唯一编号的人员不是冲突，不能合并。每项目只归一人是按该项目的实际身份数判断，不是要求不同员工的姓名不同。若有actual_primary_identity_handoff，按实际物理姓名和唯一人员编号证明核算对象的已确认最终实发直接归本人，不再添加个人份额列或第二次人员计奖。'
+            '若审核涉及已确认上游部门、地区或项目类别的制度索引，actual_dispatch是声明路线，current_execution才是全体本期项目的真实命中。仅当all_project_traces_available=true且observed_projects=0才证明本批未触发；不因可能的未来老项目等条件撤销本批已确认金额，也不把未触发分支当未来授权。实际命中且有原文冲突时，引用entries.related_original_rules中的真实条款ID、连续原文、实际命中的对象和责任节点核对或提出具体业务问题，不用索引条款代替页面备注。'
             '若有独立人员核算层，基础归属不是应得或最终实发；personal_metric_directory还原人员实际指标短ID，每个人的metric_values按具名ID读取实际值；personal_metric_ids仅列实际ID。actual_query_evidence给出本人的实际源值、坐标及查询结果。按该员工真实计奖系数及原文公式核验，绝不能用其他人的系数或假设系数为1。若要否定已双路径核对的字面公式结果，须说明哪个实际输入、关联、独立口径或原文绑定有错误，并指向那个真实字段/合同，而非将上游归属金额当最终应得。核对人员全集、汇总、计奖调整、实际抵扣及全过程资金去向。若有native_role_source_proof，重点独立核查物理制度表的类别列/条件分支、实际项目类别路由及同角色姓名与相邻份额字段；制度角色率和个人份额绝不可互换。核对separate_event_rules的实际条件证据；另期释放、赔付或单独决策政策不因存在文字就创造本期份额。若当前材料明确触发则给出实际来源反例。'
             '若有actual_acceptance_checklist或actual_shared_rounding_proof，必须核对当前人员相关验收事项及两层实际舍入，任何其他扣款均须有真实原文授权；不得将单纯展示或检查说明当新的计算规则。若有actual_recipient_worked_examples，核查写明的示例只证明共用金额乘积算子，真实本期金额仍来自实际已审批项目、真实角色表及名单份额，不能把示例数值原样用于本期。'
             '输出{"status":"PASS","reason":"具体来源、核验依据及为什么成立"}或{"status":"REVISE","owner":"roster（或以实际前置原文/合同反例证明的责任节点）","reason":"实际错误","counterexample":{"rule_id":"实际提供的条款ID","quote":"实际连续原文","object":"有错的实际项目或人员编号","target":"确有错误的指标/字段","actual":"当前事实","expected":"按原文正确事实"},"repair_advice":{"cause":"根因","change":"具体修改方案","checks":["实际复验条件"]}}或questions。')

@@ -12,6 +12,7 @@ from datetime import date, datetime
 from decimal import Decimal
 from fractions import Fraction
 import json
+import re
 
 from bonus_agent.adaptive_rules import normalized
 from bonus_agent.recovery import fingerprint
@@ -44,6 +45,24 @@ def source_rule(data,rule_id,quote,*,settlement=False):
         rules=dict(data.get('rule_coverage',{}));rules.update(data.get('identity_source_rules',{}));rules.update({k:v.get('clause',{}) for k,v in data.get('coverage',{}).items()})
     else:rules=data.get('rule_coverage',{})
     rule=rules.get(rule_id) if isinstance(rule_id,str) else None
+    if rule is None and isinstance(rule_id,str):
+        # A current physically verified policy index may show an actual
+        # note from a different upstream phase without resending all that
+        # phase's rules to the recipient reviewer. Only its witnessed exact
+        # source clause is eligible, not arbitrary IDs mentioned by a model.
+        related={}
+        for record in data.get('rule_coverage',{}).values():
+            proof=record.get('actual_source_evidence',{})
+            if proof.get('kind')!='policy_source_index' or not proof.get('dispatch_semantics'):continue
+            for entry in proof.get('entries',[]):
+                for actual in entry.get('related_original_rules',[]):
+                    location=actual.get('source',{});where=str(location.get('where',''));page=re.search(r'第\s*(\d+)\s*页|(?:^|[/\s])(?:P|page|slide)\s*(\d+)(?=[.\s/]|$)',where,re.I)
+                    quoted=actual.get('quote')
+                    if (actual.get('id')==rule_id and location.get('file')==entry.get('file') and actual.get('phase') and page and
+                        int(next(g for g in page.groups() if g is not None))==entry.get('page') and isinstance(quoted,str) and normalized(quoted) and normalized(quoted) in normalized(str(entry.get('actual_title','')))):
+                        value={k:actual[k] for k in ('quote','source','phase')}
+                        related[fingerprint(value)]=value
+        if len(related)==1:rule=next(iter(related.values()))
     if not isinstance(rule,dict) or not isinstance(quote,str) or not normalized(quote) or normalized(quote) not in normalized(rule.get('quote','')):
         raise ReviewEvidenceError('复核引用的规则ID或真实连续原文不属于当前有效材料')
     return rule
