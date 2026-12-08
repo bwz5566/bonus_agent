@@ -19,7 +19,8 @@ from bonus_agent.adaptive_rules import (PHASES,LEVELS,OPERATIONS,coverage,rule_u
     validate_clause_chunk,validate_source_inventory,validate_numeric_literals,verify_parameter_usage,normalized,primary_population_invariants,parse_literal_formula,
     explicit_person_rounding_clause,explicit_role_amount_clause,explicit_pending_conservation_clause,explicit_pending_assignment_clause,explicit_unfilled_role_destination,
     explicit_closed_debt_membership,explicit_primary_reference_authority,explicit_reference_coefficient_selection,explicit_primary_month_partitions,
-    conditional_literal_definition,compile_conditional_literal,conditional_binding_symbols,annotate_named_formula_dependencies,explicit_eligibility_zero_definition)
+    conditional_literal_definition,compile_conditional_literal,conditional_binding_symbols,annotate_named_formula_dependencies,explicit_eligibility_zero_definition,
+    explicit_named_report_output,explicit_person_award_action)
 from bonus_agent.adaptive_sources import compile_inputs,read_datasets,read_parameters,read_schedules,convert_value,normalize_dataset_source_identities
 from bonus_agent.adaptive_funding import recognize_residual_funding,build_residual_funding,replay_residual_funding,recognize_project_rounding,validate_funding_rounding,materialize_literal_single_offset
 from bonus_agent.adaptive_role_matrix import (recognize_role_matrix,category_domains,compile_matrix_binding,
@@ -265,6 +266,12 @@ def normalize_calculation_phases(catalog,units,obligations,*,legacy_role_units=F
     for rid,rule in obligations.items():
         source=units[rule['unit']]
         if source.get('authority'):continue
+        if not rule.get('formula') and explicit_named_report_output(rule['quote'],source):
+            rule.update(phase='export',level='report',operation='report',kind='output');continue
+        from bonus_agent.adaptive_primary import DIRECT
+        if (not rule.get('formula') and rule.get('kind')!='output' and source.get('primary_grain')!=DIRECT
+                and (action:=explicit_person_award_action(rule['quote']))):
+            rule.update(phase=action['phase'],level=action['level'],operation=action['operation']);continue
         if (reference:=reference_rounding.get(rule['unit'])) and not rule.get('formula') and normalized(rule['quote']).strip('-*。.;；')==normalized(reference['actual_quote']).strip('-*。.;；'):
             rule.update(phase='hold_policy',level='primary',operation='funding');continue
         # The effect is witnessed by the actual clause, not by a predicted
@@ -4523,8 +4530,9 @@ def prepared_rule_units(catalog,inventory,period,*,registration_proofs=None):
     annotate_native_reference_axis_contracts(catalog,units)
     from bonus_agent.adaptive_role_units import annotate_role_table_unit_descriptors
     annotate_role_table_unit_descriptors(catalog,units)
-    from bonus_agent.adaptive_rules import annotate_role_remainder_routes
+    from bonus_agent.adaptive_rules import annotate_role_remainder_routes,annotate_explicit_recipient_report_routes
     annotate_role_remainder_routes(units)
+    annotate_explicit_recipient_report_routes(units)
     from bonus_agent.adaptive_questions import annotate_recipient_share_branch_proofs
     annotate_recipient_share_branch_proofs(catalog,units,period)
     from bonus_agent.adaptive_authority import self_document_registered_scope_limit
@@ -5364,6 +5372,9 @@ class AdaptiveCompiler:
             return bool(r.get('binding_assertions') or r['operation'] in ('binding','validation') and
                         (re.search(r'表头|列名|字段名|外键|主键|关联键|唯一键|物理列|原始列|第\d+列',q) or
                          re.search(r'匹配|关联',q) and re.search(r'按.{0,40}(?:键|编码|编号|字段|列)',q)))
+        from bonus_agent.adaptive_primary import DIRECT
+        personal={rid:p for rid,r in targets.items() if not r.get('formula') and units[r['unit']].get('primary_grain')!=DIRECT
+                  and (p:=explicit_person_award_action(r['quote']))}
         def reassign(v):
             contract(v,required=('assignments',),label='缺失规则实际责任复核',owner='scope_mapping')
             if not isinstance(v['assignments'],dict) or set(v['assignments'])!=set(targets):
@@ -5380,6 +5391,7 @@ class AdaptiveCompiler:
                 # A redundant known phase is advisory only. The executable
                 # phase is always derived from actual source/level/action.
                 a.pop('phase',None)
+                if level=='person' and rid in personal:operation=personal[rid]['operation']
                 a.pop('effect',None);a.update(level=level,operation=operation)
                 rule=targets[rid];uid=rule['unit'];index=int(rid.rsplit(':',1)[1])-1
                 clause=revised[uid]['clauses'][index]
@@ -5398,7 +5410,7 @@ class AdaptiveCompiler:
                 quote=before['quote']
                 if after['phase']=='export' and before['kind']!='output' and (before.get('formula') or not re.search(r'输出|报表|展示|列示',quote)):
                     raise ProgramError(f'{rid} 实际计算/绑定不能改成仅报表展示',owner='scope_mapping',kind='coverage',rules=[rid])
-                if after['phase']=='roster' and before['level']!='person' and not re.search(r'人[员員]|[员員]工|个人|個人|角色|份[额額]|人名|名单|岗位|负责人|收款人',quote):
+                if after['phase']=='roster' and before['level']!='person' and rid not in personal and not re.search(r'人[员員]|[员員]工|个人|個人|角色|份[额額]|人名|名单|岗位|负责人|收款人',quote):
                     raise ProgramError(f'{rid} 缺少实际人员归属依据，不能跨越总额确认边界',owner='scope_mapping',kind='coverage',rules=[rid])
                 moved[rid]={'old_phase':before['phase'],'new_phase':after['phase']}
             return canonical,new_rules,moved
@@ -5406,10 +5418,11 @@ class AdaptiveCompiler:
         data={'failed_phase':exc.owner,'concrete_failure':exc.diagnostic(),
               'missing_rules':{rid:{**r,'actual_source_unit':units[r['unit']]} for rid,r in targets.items()},
               'phase_boundaries':RULE_EFFECT_BOUNDARIES}
+        if personal:data['actual_recipient_action_proofs']=personal
         try:
             response=self.ask(task,'scope_mapping',data,
                 '当前节点缺失下列真实条款覆盖，或同一指标组已经用不同可执行路线仍无法完成；必须依据concrete_failure和原文本身检查实际影响类型。先判断是否改变参加核算的原始记录集合、仅计算对象分类/标准、绑定辅助表形状与关联、计算指标、项目资金闭合、实际人员份额或只展示。新老/档次/类别的判断不是删除原始记录，辅助表整理不是业务主集合，角色份额不是项目暂扣。只独立确认每条原文究竟属于哪个真实层级和动作；如果实际仍是当前节点义务，应保留原归属，不得为了通过而迁移。不能改原文、公式、业务含义、费率、分配对象，不能删条款或标背景。'
-                '每条实际ID优先返回 assignments:{ID:{"effect":"phase_boundaries中一个实际键","reason":"按原文实际核对的责任依据"}}；亦可返回phase_boundaries中明确的level、operation组合。effect是语义效果，level只能使用其登记的实际层级；不要发明新的枚举。concrete_failure若有actual_primary_sources和named_source_targets，必须区分真实主表与仅在参考表内的规则。程序决定阶段、核验所有原文并重新编译。仅财务实际疑义返回questions。',
+                '每条实际ID优先返回 assignments:{ID:{"effect":"phase_boundaries中一个实际键","operation":"该effect登记的真实具体动作","reason":"按原文实际核对的责任依据"}}；亦可返回phase_boundaries中明确的level、operation组合。effect是语义效果，level只能使用其登记的实际层级；不要发明新的枚举。recipient包括具体人员归属以及对本人奖金的调整，不能将扣个人奖金一律改成assignment。actual_recipient_action_proofs是当前原文明确的自然人奖惩对象/动作，只证明责任，不证明实际触发、金额或人员名单，尚未到实际归属时不要求先造名单。concrete_failure若有actual_primary_sources和named_source_targets，必须区分真实主表与仅在参考表内的规则。程序决定阶段、核验所有原文并重新编译。仅财务实际疑义返回questions。',
                 lambda v:reassign(v))
         except ProgramError:
             attempt['status']='FAILED'

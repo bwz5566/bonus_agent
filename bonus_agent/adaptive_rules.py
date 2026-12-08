@@ -535,6 +535,30 @@ def document_report_declaration(unit):
     return declared[0]
 
 
+def explicit_named_report_output(quote,source):
+    """A complete physical output-name | already named value(s) declaration.
+
+    This only establishes the consumer. A field caption is neither a new
+    amount nor proof that that amount exists. Instructions, expressions,
+    conditions and mixed original units still need substantive review.
+    """
+    if source.get('authority') or source.get('superseded_entirely'):return None
+    q=normalized(quote).rstrip('。.;；')
+    raw=normalized(source.get('active_text',source.get('text',''))).rstrip('。.;；')
+    if not q or q!=raw:return None
+    m=re.fullmatch(r'(?:输出|輸出)(?:Excel|报表|報表|表格|工作簿|电子表格)[-:—](?P<label>[^|]+)\|(?P<values>[^|]+)',q,re.I)
+    if not m:return None
+    values=re.split(r'[,、]',m['values']);label=m['label']
+    nouns=r'(?:金额|金額|总额|總額|提成|奖金|獎金|佣金|返利|收入|费用|費用|编号|編號|日期|名称|名稱|姓名|类别|類別|编码|編碼|标记|標記|状态|狀態|比例|费率|費率|系数|係數|数量|數量|份额|份額|尾差|差额|差額|合计|合計)'
+    def name(x):
+        return bool(re.fullmatch(r'[\w\u3400-\u9fff]{1,48}'+nouns,x) and not re.search(
+            r'^(?:按|根据|依据|仅|只|若|如果|当|先|再|另|须|必须|应当|需要|将|把)|计算|扣除|扣减|加发|减去|加上|乘以|除以|取整|舍入|归零|为零|不发放|不计入',x))
+    if not name(label) or not all(name(v) for v in values):return None
+    return {'route_kind':'explicit_named_report_output','quote':quote,'file':source.get('file'),'where':source.get('where'),
+        'phase':'export','level':'report','operation':'report','kind':'output','output_label':label,'existing_value_labels':values,
+        'explanation':'原件完整输出字段行只指定报表名称和已计算的指标名称，不新增金额、资金条件或金额计算。仍须正式核验报表实际来源和展示。'}
+
+
 def explicit_period_population(quote):
     """Route an actual stated date range to population, never a rate."""
     q=normalized(quote).rstrip('。.;；')
@@ -1024,6 +1048,62 @@ def explicit_role_amount_clause(quote):
         and re.search(r'(?:项目|項目|合同|订单|訂單|主对象).{0,12}(?:分配|可分配|应得|應得)(?:金额|金額|奖金|獎金)',text))
 
 
+def explicit_person_award_action(quote):
+    """Prove a conditional award to a person or a deduction of their award.
+
+    Distinguish the actual recipient/account from a whole-project reserve.
+    Do not infer that the condition occurred, invent a rate, or suppress an
+    additional primary-funding clause. A combined responsibility exemption
+    and subsequent personal award can remain one original source clause.
+    """
+    q=re.sub(r'^(?:[-*]|\d+[.、)])','',normalized(quote)).rstrip('。.;；')
+    parts=[x for x in re.split(r'[;；]',q) if x]
+    if not parts:return None
+    condition=r'(?:若|如果|当|如)[^,;。()]{1,100},'
+    exemption=condition+r'(?:非[^,;。]{1,25}责任|责任不归[^,;。]{1,25}),不(?:做|适用|实施|予以)?(?:以上|上述)?处罚'
+    if len(parts)>1 and not all(re.fullmatch(exemption,x) for x in parts[:-1]):return None
+    body=parts[-1]
+    role_suffix=r'(?:员工|員工|人员|人員|专员|專員|主管|经理|經理|技师|技師|工程师|工程師|顾问|顧問|审核员|審核員|代表|经办人|负责人|負責人|责任人)'
+    person=r'(?:新(?:人|员工|業務員|业务员|同事)|(?:该|该名|相关|实际|责任)?(?:业务员|業務員|销售员|銷售員|'+role_suffix+r'|[\u3400-\u9fff]{1,20}'+role_suffix+r'))'
+    money=r'(?:奖金|獎金|奖励金额|獎勵金額|提成|佣金|奖金金额|提成金额|佣金金额|回款金额|追回金额|收入|实际应得金额)'
+    basis=r'(?:(?:按照|按|依据|根据)[^,;。()]{0,55}'+money+r',)?'
+    fraction=r'(?:(?:以|按)(?:(?:一定|实际|约定|核定|批准|指定|确认|规定|相应)(?:的)?比例|\d+(?:\.\d+)?(?:%|‰|元)))?'
+    decision=r'[^,;。()]{1,35}(?:决策|決策|决定|決定|确认|確認|审批|審批|核定|确定)'
+    suffix=r'(?:,(?:具体)?(?:奖励|奖酬|计奖)?(?:比例|金额|数额)由'+decision+r')?'
+    award=condition+basis+fraction+r'(?:奖励给|獎勵給|奖励予|奖励给与|给予奖励给|奖给)'+person+r'(?:本人)?'+suffix
+    individual=r'(?:'+person+r'(?:的)?|[\u3400-\u9fff]{2,24}的)(?:个人|個人|本人)(?:的)?(?:奖金|獎金|提成|佣金)'
+    penalty=condition+r'(?:扣减|扣減|扣除|扣发|扣發)'+individual+r'(?:\d+(?:\.\d+)?(?:%|‰|元))?(?:\((?:一事一议,)?'+decision+r'\))?'
+    if re.fullmatch(award,body):op='assignment'
+    elif len(parts)==1 and re.fullmatch(penalty,body):op='adjustment'
+    else:return None
+    return {'kind':'explicit_person_award_action','actual_quote':quote,'phase':'roster','level':'person','operation':op,
+        'actual_action':body,'preserved_exemptions':parts[:-1],
+        'explanation':'原文明确奖励给自然人或扣减个人奖金；不是从主对象提成总额再扣一次。实际触发记录、人员身份、比例/金额和决策凭证仍须核验，未提供时不得自行假定。'}
+
+
+def annotate_explicit_recipient_report_routes(units):
+    """Only source units with new actual evidence need another review.
+
+    This metadata is reconstructed from original text. It invalidates the
+    corresponding old source-review candidate without erasing other
+    independent receipts or the previously frozen calculation.
+    """
+    from bonus_agent.recovery import fingerprint
+    for source in units.values():
+        if any(source.get(k) for k in ('authority','superseded_entirely','structural_header','administrative_preamble')):continue
+        raw=source.get('active_text',source['text']).strip()
+        if report:=explicit_named_report_output(raw,source):
+            source['verified_named_output_route']={'version':'actual_named_output_v1','source_digest':fingerprint(raw),'proof':report}
+        personal=[]
+        for line in raw.splitlines():
+            for quote in [line.strip(),*(x.strip() for x in re.split(r'(?<=[。；;])',line))]:
+                if not quote or any(p['actual_quote']==quote for p in personal):continue
+                if action:=explicit_person_award_action(quote):
+                    personal.append({k:v for k,v in action.items() if k not in ('phase','level')})
+        if personal:source['verified_person_award_actions']={'version':'actual_person_award_v1','source_digest':fingerprint(raw),'actual_actions':personal,
+            'grain_boundary':'若真实主核算对象是项目/订单，个人奖惩属于人员账；若直接以人员为主对象，按已确认的实际个人资金计算链路处理。只证明原文主体，不证明当前已经触发。'}
+
+
 def explicit_pending_conservation_clause(quote):
     """Pending attribution is part of the confirmed project pool, not a deduction."""
     text=normalized(quote)
@@ -1270,6 +1350,17 @@ def normalize_compound_source_clauses(source,selected):
     raw=source.get('active_text',source['text']).strip()
     def clause(quote,level,operation,kind='policy'):
         return {'quote':quote,'meaning':quote,'kind':kind,'level':level,'operation':operation}
+    if proof:=explicit_named_report_output(raw,source):
+        prior=selected.get('clauses',[])
+        one=prior[0] if isinstance(prior,list) and len(prior)==1 and isinstance(prior[0],dict) else None
+        if one and normalized(one.get('quote','')).rstrip('。.;；')==normalized(raw).rstrip('。.;；') and not one.get('formula'):
+            # Preserve an existing complete actual quotation and its meaning,
+            # but give it its proved consumer rather than the model's phase.
+            one.pop('effect',None);one.update(phase='export',level='report',operation='report',kind='output')
+            if selected.get('disposition')=='context':selected['disposition']='output'
+        else:
+            selected.update(disposition='output',reason=proof['explanation'],clauses=[clause(raw,'report','report','output')])
+        return
     if standalone_reference_population_boundary(raw):
         selected.update(disposition='operative',reason='原件明确排除仅存在于参考表的记录；这是主集合的实际执行约束，不是背景说明',
             clauses=[clause(raw,'source','population')])
@@ -1381,7 +1472,7 @@ def route_clause(clause,source,formula):
         if phase not in PHASES[:2] or level!='source' or operation not in ('population','binding','validation'):
             phase='reference_mapping';level='source';operation='binding'
     if authority_owner not in PHASES and not formula and not actual_assertions:
-        if base_amount_declaration(quote):
+        if explicit_named_report_output(quote,source) or base_amount_declaration(quote):
             phase='export';level='report';operation='report';kind=clause['kind']='output'
         elif any(normalized(x['quote']).rstrip('。.;；')==normalized(quote).rstrip('。.;；') for x in source.get('document_citations',[])):
             # The actual referenced document is loaded. Its effective rates
@@ -1474,6 +1565,9 @@ def route_clause(clause,source,formula):
         if effect:=explicit_rule_effect(quote,source):
             phase,level,operation=effect['phase'],effect['level'],effect['operation']
     from bonus_agent.adaptive_primary import direct_phase,DIRECT
+    if (authority_owner not in PHASES and not actual_assertions and not native_owner and not formula and kind!='output'
+            and source.get('primary_grain')!=DIRECT and (action:=explicit_person_award_action(quote))):
+        phase,level,operation=action['phase'],action['level'],action['operation']
     if authority_owner not in PHASES and source.get('primary_grain')==DIRECT and not actual_assertions and kind!='output' and not formula:
         # A required-record check conditioned on a calculated eligibility
         # flag cannot execute before the eligibility/filter metrics exist.
@@ -1763,8 +1857,14 @@ def verified_rule_route_review_fields(units,candidate,*,source_effects=None):
         clauses=candidate.get('units',{}).get(uid,{}).get('clauses',[])
         for i,clause in enumerate(clauses):
             quote=clause.get('quote','')
-            if not isinstance(quote,str) or clause.get('kind')=='output':continue
-            exact=[p for p in proofs if normalized(p['quote']).rstrip('。.;；')==normalized(quote).rstrip('。.;；')]
+            if not isinstance(quote,str):continue
+            if clause.get('kind')=='output':
+                # Only a complete named-output declaration proves these
+                # labels; general reporting prose is still editable.
+                named=explicit_named_report_output(quote,source)
+                if not named or clause.get('formula'):continue
+                exact=[named]
+            else:exact=[p for p in proofs if normalized(p['quote']).rstrip('。.;；')==normalized(quote).rstrip('。.;；')]
             if clause.get('formula'):exact=[p for p in exact if p.get('route_kind')=='canonical_source_effect' and normalized(p.get('actual_source_effect',{}).get('formula') or '')==normalized(clause['formula'])]
             if not exact:
                 # All the program's actual normalization rules share this
@@ -1782,7 +1882,8 @@ def verified_rule_route_review_fields(units,candidate,*,source_effects=None):
             # it only when both that physical effect and the actual draft
             # agree exactly; the formula/quote/actual business meaning are
             # still independently reviewable.
-            typed=[p for p in exact if p.get('route_kind')=='canonical_source_effect' and p.get('actual_source_effect',{}).get('kind')==clause.get('kind')]
+            typed=[p for p in exact if (p.get('route_kind')=='canonical_source_effect' and p.get('actual_source_effect',{}).get('kind')==clause.get('kind'))
+                   or (p.get('route_kind')=='explicit_named_report_output' and clause.get('kind')=='output')]
             if len(typed)==1:
                 result.append({'path':['units',uid,'clauses',i,'kind'],'value':clause['kind'],
                     'source':{'kind':'actual_proved_rule_route','source_unit':uid,'actual_clause_index':i,**typed[0]}})
