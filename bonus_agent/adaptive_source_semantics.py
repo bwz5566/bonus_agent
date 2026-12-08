@@ -18,10 +18,10 @@ from bonus_agent.recovery import fingerprint
 from bonus_core.engine.adaptive import ProgramError,contract
 
 
-SOURCE_SEMANTIC_VERSION='actual_source_effects_v12'
+SOURCE_SEMANTIC_VERSION='actual_source_effects_v13'
 LEGACY_ROLE_UNIT_VERSIONS=frozenset(('actual_source_effects_v3','actual_source_effects_v4','actual_source_effects_v5','actual_source_effects_v6','actual_source_effects_v7'))
 LEGACY_SEMANTIC_VERSIONS=LEGACY_ROLE_UNIT_VERSIONS|{'actual_source_effects_v8'}
-SUPPORTED_SEMANTIC_VERSIONS=LEGACY_SEMANTIC_VERSIONS|{'actual_source_effects_v9','actual_source_effects_v10','actual_source_effects_v11',SOURCE_SEMANTIC_VERSION}
+SUPPORTED_SEMANTIC_VERSIONS=LEGACY_SEMANTIC_VERSIONS|{'actual_source_effects_v9','actual_source_effects_v10','actual_source_effects_v11','actual_source_effects_v12',SOURCE_SEMANTIC_VERSION}
 PRIMARY_ENTITIES=r'项目|合同|订单|对象|主对象|交易'
 _STAGES={
     'authority':('reference_mapping','source','validation','validation'),
@@ -52,6 +52,7 @@ _STAGES={
     'recipient_unassigned':('roster','person','assignment','policy'),
     'recipient_role_directory':('roster','person','assignment','policy'),
     'role_unit_policy':('roster','person','parameter','policy'),
+    'role_table_unit_descriptor':('roster','person','parameter','table'),
     'shared_rounding_contract':('roster','person','validation','validation'),
     'shared_rounding_display':('roster','person','validation','validation'),
     'shared_rounding_exclusion':('roster','person','validation','validation'),
@@ -254,6 +255,9 @@ def source_unit_effects(unit,recognizers):
         proof=unit['native_reference_axis_contract']
         if normalized(proof.get('quote',''))==normalized(raw):
             return [_effect(raw,0,len(raw),'reference_axis_title',detail=deepcopy(proof))]
+    if recognizers.get('role_table_unit_descriptor') and (proof:=unit.get('role_table_unit_descriptor')):
+        if proof.get('source_digest')==fingerprint(raw) and proof.get('actual_rate_values_not_in_descriptor') is True:
+            return [_effect(raw,0,len(raw),'role_table_unit_descriptor',detail=deepcopy(proof))]
     if proof:=unit.get('native_interval_row_contract'):
         if proof['source_digest']==fingerprint(raw):
             kind={'project_policy':'native_interval_project_row','coefficient_policy':'native_interval_coefficient_row'}[proof['phase']]
@@ -416,6 +420,9 @@ def source_effect_review_witness(witness):
     result=deepcopy(witness)
     for effects in result.values():
         for effect in effects:
+            if effect.get('effect')=='role_table_unit_descriptor':
+                proof=effect['detail'];effect['review_route']=proof['review_route'];effect['execution_route']=proof['execution_route']
+                effect['projection_note']='实际制度表描述是来源范围和裸数单位元数据。审查可采用source/binding/table说明其来源性质，或person/parameter/table说明同一真实制度单位的消费；唯一执行消费节点是roster。当前描述行没有费率数值，不产生新增分配或主对象资金。两种审查表述共享同一实际证据，不互相覆盖。'
             if assignment:=_complete_assignment_contract(effect.get('quote','')):
                 effect['complete_formula_contract']=assignment
                 effect['canonical_formula_field_projection']=effect.pop('formula',None)
@@ -604,6 +611,8 @@ def source_rule_review_instructions(packet):
         focused.append('实际文档自身适用范围：只确定该文件/说明原有的适用期间及禁止自动扩展，不是销售明细等主集合的全局月份过滤。按程序已证实source/validation归属原文；当期是否有明确延伸、是否有真实适用范围冲突由后续来源权威验证，不能据此把跨期主集合缩成该文件原月份。未经确证不扩大口径。')
     if any(e.get('effect')=='self_document_nonreplacement_guard' for effects in packet.get('program_verified_source_effects',{}).get('units',{}).values() for e in effects):
         focused.append('实际补充说明的非替代边界：本句的主语是文档、动作是仅补充某一口径且不替代其他制度；protected_topics中的冻结、计算基数等只是被保留的原制度主题，不是本句发出的扣款或新公式。登记为source/validation，后续按实际原件分别核验、执行其他规则；若同段另有真实金额动作须保留，不得把其他真实条款省略或授权缺失口径。')
+    if any(e.get('effect')=='role_table_unit_descriptor' for effects in packet.get('program_verified_source_effects',{}).get('units',{}).values() for e in effects):
+        focused.append('实际制度表描述：程序已核对本行的连续实际描述表头、唯一原生制度表标题、角色行、类别列及明确默认单位。此行没有实际费率数值。审查用source/binding/table描述来源，或用person/parameter/table描述同一单位的消费，均可；唯一执行消费为roster/person/parameter（仅该实际表的裸数单位元数据）。程序保留合法审查表述，不因这两个内部标签互相覆盖或重复修订。核对实际范围和单位是否一致；具体费率只从原生制度表的实际单元格读取并验证完整角色份额，明示单位优先；真正冲突仍须解决，其他数值和规则不受影响。')
     if present('program_verified_complete_formula_sources') or present('program_verified_effective_source_semantics'):
         keys='、'.join(k for k in ('program_verified_complete_formula_sources','program_verified_effective_source_semantics') if present(k))
         focused.append(keys+'：按实际记录核对完整条件、目标、全部赋值（含仅变量/常数）。互补条件的同一条原文编译为一个条件合同；旧formula单值只是兼容投影，不能仅据此认定遗漏或要求拆分双计。condition_relationship=not_proven不得推定互补。确有实体差异指出具体分支和原文，后续仍须实际绑定及复算。')
@@ -926,6 +935,22 @@ def preflight_source_candidate(units,proposal,recognizers):
         witness['verified_formula_notations']=notations
     _project_recipient_collection_review(units,working,canonical,witness)
     _project_verified_report_formula_review(units,working,canonical,report_contexts,witness)
+    # Keep source-review wording and the actual consumer distinct, so a
+    # legitimate metadata classification is not overwritten repeatedly.
+    # The final canonical executor reconstructs the verified unit effect;
+    # this review projection never changes any rate or source relation.
+    for uid,source_contract in witness['units'].items():
+        for effect in source_contract['effects']:
+            if effect['effect']!='role_table_unit_descriptor':continue
+            for clause in canonical[uid]['clauses']:
+                if normalized(clause['quote'])==normalized(effect['quote']) and not clause.get('formula'):
+                    route=effect['detail']['review_route']
+                    execution=effect['detail']['execution_route']
+                    if any(normalized(o.get('quote',''))==normalized(clause['quote']) and not o.get('formula')
+                            and o.get('kind')=='table' and o.get('level')=='person' and o.get('operation')=='parameter'
+                            for o in working[uid].get('clauses',[])):
+                        route=execution
+                    clause.update(route)
     proposal['units']=canonical
     if rejected:witness['rejected_model_quotes']=rejected
     if source_echoes:witness['verified_source_echoes']=source_echoes
@@ -942,6 +967,7 @@ def apply_source_effects(obligations,witness):
                     details={'failure_code':'source_semantic_coverage','actual_effect':e,'matches':[r['id'] for r in actual]})
             r=actual[0]
             r.update(phase=e['phase'],level=e['level'],operation=e['operation'],source_effect=e['effect'])
+            if e['effect']=='role_table_unit_descriptor':r['role_table_unit_descriptor']=deepcopy(e['detail'])
 
 
 def grouping_fields(quote):

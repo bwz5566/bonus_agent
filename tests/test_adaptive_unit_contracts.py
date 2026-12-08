@@ -194,6 +194,88 @@ def test_unit_semantics_do_not_consume_non_role_numbers_or_additional_source_obl
     assert recognize_role_matrix(cat,units,rr) is None
 
 
+def descriptor_fixture(unit='%',values=('25','75')):
+    cat,_,_=matrix_sources(title='甲区 协作奖金分配比例',heading='任务类别*',values=values)
+    cat.blocks.update({
+        'R1':{'file':'新制度.md','where':'第7行','text':'| 制度表标题 | 适用行 | 适用列 | 裸数默认单位 |'},
+        'R2':{'file':'新制度.md','where':'第8行','text':'| --- | --- | --- | --- |'},
+        'R3':{'file':'新制度.md','where':'第9行','text':f'| 甲区 协作奖金分配比例 | 支持岗、实施岗 | 任务类别、任务类别* | {unit} |'}})
+    return cat
+
+
+@settings(max_examples=18,deadline=None)
+@given(points=st.integers(0,100),scale=st.sampled_from([(100,'%'),(1000,'‰'),(1,'小数')]))
+def test_actual_descriptor_review_is_source_binding_but_role_unit_is_consumed_exactly(points,scale):
+    from bonus_agent.adaptive_compiler import prepared_rule_units,preflight_rule_candidate,source_semantic_recognizers
+    from bonus_agent.adaptive_source_semantics import source_unit_effects,source_rule_review_instructions
+    from bonus_agent.adaptive_role_units import verify_role_unit_consumers
+    amount=D(points)/100;cat=descriptor_fixture(scale[1],(str(amount*scale[0]),str((1-amount)*scale[0])))
+    units,_=prepared_rule_units(cat,{'sheets':{},'unreadable':{}},'2028-04')
+    chosen={k:units[k] for k in ('R3','T1R2','T1R3')};u=chosen['R3']
+    raw={'units':{'R3':{'disposition':'operative','reason':'实际制度表结构','clauses':[{'quote':u['text'],'meaning':'表标题与范围、默认单位','kind':'table','level':'source','operation':'binding'}]}}}
+    preflight_rule_candidate({'R3':u},raw)
+    review=raw['units']['R3']['clauses'][0]
+    assert (review['level'],review['operation'],review['kind'])==('source','binding','table')
+    effects=source_unit_effects(u,source_semantic_recognizers())
+    assert len(effects)==1 and effects[0]['effect']=='role_table_unit_descriptor'
+    assert effects[0]['detail']['table']=='T1' and effects[0]['detail']['actual_rate_values_not_in_descriptor']
+    assert '制度表描述' in source_rule_review_instructions({'units':{'R3':u},'program_verified_source_effects':{'version':'current','units':{'R3':effects}}})
+    proposals={**raw['units'],**{k:proposal([chosen[k]['text']],'person','parameter') for k in ('T1R2','T1R3')}}
+    saved,rules,_=canonicalize_reviewed_rule_proposals(cat,chosen,proposals)
+    # Both accurate descriptions share the same physical evidence, so a
+    # reviewer may choose either without triggering a normalization loop.
+    alternate=deepcopy(raw);alternate['units']['R3']['clauses'][0].update(level='person',operation='parameter',phase='roster')
+    preflight_rule_candidate({'R3':u},alternate)
+    assert alternate['units']['R3']['clauses'][0]['level']=='person' and alternate['units']['R3']['clauses'][0]['operation']=='parameter'
+    alt_saved,alt_rules,_=canonicalize_reviewed_rule_proposals(cat,chosen,{**proposals,**alternate['units']})
+    assert alt_saved==saved and alt_rules==rules
+    descriptor=rules['R3:1'];assert (descriptor['phase'],descriptor['level'],descriptor['operation'])==('roster','person','parameter')
+    assert descriptor['source_effect']=='role_table_unit_descriptor' and descriptor['role_table_unit_descriptor']['source_digest']
+    matrix=recognize_role_matrix(cat,chosen,rules);assert matrix
+    values,_=read_parameters(cat,matrix['parameters'],owner='roster')
+    assert sorted(values.values())==sorted([amount,1-amount]) and sum(values.values())==1
+    used=verify_role_unit_consumers(cat,rules,{},matrix)
+    assert used and all('R3:1' in p['policy_rules'] for p in used.values())
+    assert not any(e['effect']=='role_table_unit_descriptor' for e in source_unit_effects(u,source_semantic_recognizers('actual_source_effects_v12')))
+    _,old_rules,_=canonicalize_reviewed_rule_proposals(cat,chosen,proposals,semantic_version='actual_source_effects_v12')
+    assert not old_rules['R3:1'].get('role_table_unit_descriptor')
+
+
+@pytest.mark.parametrize('change',['wrong_header','wrong_title','wrong_role','wrong_category','numeric_unit','duplicate_table','unrelated_numbers'])
+def test_descriptor_scope_proof_does_not_infer_units_from_unrelated_tables(change):
+    from bonus_agent.adaptive_compiler import prepared_rule_units,source_semantic_recognizers
+    from bonus_agent.adaptive_source_semantics import source_unit_effects
+    cat=descriptor_fixture()
+    if change=='wrong_header':cat.blocks['R1']['text']=cat.blocks['R1']['text'].replace('裸数默认单位','本期金额')
+    if change=='wrong_title':cat.blocks['R3']['text']=cat.blocks['R3']['text'].replace('甲区','乙区')
+    if change=='wrong_role':cat.blocks['R3']['text']=cat.blocks['R3']['text'].replace('实施岗','另一人')
+    if change=='wrong_category':cat.blocks['R3']['text']=cat.blocks['R3']['text'].replace('任务类别、任务类别*','另一种类别')
+    if change=='numeric_unit':cat.blocks['R3']['text']=cat.blocks['R3']['text'].replace('%','25%')
+    if change=='duplicate_table':cat.tables['T2']=ParameterTable('T2','other.pptx',1,1,cat.tables['T1'].title,deepcopy(cat.tables['T1'].rows))
+    if change=='unrelated_numbers':cat.tables['T1'].title='年度预算比例';cat.tables['T1'].rows[0][0]='产品';cat.blocks['R3']['text']='| 年度预算比例 | 支持岗、实施岗 | 任务类别* | % |'
+    units,_=prepared_rule_units(cat,{'sheets':{},'unreadable':{}},'2028-04')
+    assert not units['R3'].get('role_table_unit_descriptor')
+    assert not any(e['effect']=='role_table_unit_descriptor' for e in source_unit_effects(units['R3'],source_semantic_recognizers()))
+    for kind in ('money','number','ratio'):assert convert_value(25,{'kind':kind,'unit':'raw'})==D(25)
+
+
+def test_descriptor_default_does_not_override_explicit_cells_or_guess_conflicting_defaults():
+    from bonus_agent.adaptive_compiler import prepared_rule_units
+    cat=descriptor_fixture('‰',('25%','750'))
+    def compile_actual(ids):
+        units,_=prepared_rule_units(cat,{'sheets':{},'unreadable':{}},'2028-04')
+        chosen={k:units[k] for k in ids}
+        _,rules,_=canonicalize_reviewed_rule_proposals(cat,chosen,{k:proposal([u['text']],'person','parameter') for k,u in chosen.items()})
+        return recognize_role_matrix(cat,chosen,rules)
+    matrix=compile_actual(('R3','T1R2','T1R3'));assert matrix
+    actual,_=read_parameters(cat,matrix['parameters'],owner='roster')
+    assert sorted(actual.values())==[D('0.25'),D('0.75')]
+    assert {v['unit_source'] for v in matrix['unit_evidence'].values()}=={'cell','policy'}
+    cat.blocks['R4']={'file':'新制度.md','where':'第10行','text':cat.blocks['R3']['text'].replace('‰','%')}
+    with pytest.raises(ProgramError) as err:compile_actual(('R3','R4','T1R2','T1R3'))
+    assert err.value.details['failure_code']=='role_unit_conflict' and err.value.details['actual_material_conflict']
+
+
 @pytest.mark.parametrize('header,values',[
     ('调节系数（%）',('80','120')),('调节系数',('0.8','1.2')),
 ])

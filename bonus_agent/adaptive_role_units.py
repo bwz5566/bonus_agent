@@ -14,6 +14,7 @@ import unicodedata
 
 from bonus_core.engine.adaptive import ProgramError
 from bonus_core.data.numeric import scale_decimal,UNIT_SUFFIX
+from bonus_agent.recovery import fingerprint
 
 
 def _norm(value):
@@ -116,12 +117,104 @@ def _named_table_matches(title,target):
     return False
 
 
+def _descriptor_cells(raw):
+    """Only a complete physical Markdown row, never prose mentioning a table."""
+    q=str(raw).strip()
+    if '\n' in q or not q.startswith('|') or not q.endswith('|') or '\\|' in q:return None
+    cells=[c.strip() for c in q[1:-1].split('|')]
+    return cells if len(cells)==4 and all(cells) else None
+
+
+def _descriptor_table_digest(table):
+    return fingerprint({'table':table.id,'file':table.file,'title':table.title,'rows':table.rows})
+
+
+def annotate_role_table_unit_descriptors(catalog,units):
+    """Bind actual schema/default-unit metadata to one actual role table.
+
+    A Markdown descriptor identifies the institutional table, row labels,
+    category labels and default scale. The actual rates are in a different
+    physical table. Require the original adjacent header and separator, an
+    exact unique title, and the complete actual label domains. Never interpret
+    a value row, budget ratio, or arbitrary percent as recipient-unit metadata.
+    """
+    from bonus_agent.adaptive_role_matrix import semantic_label
+    from collections import defaultdict
+    headers={'title':{'制度表标题','制度表標題','参数表标题','參數表標題','表标题','表標題','tabletitle','tablename'},
+             'rows':{'适用行','適用行','适用角色','適用角色','角色行','applicablerows','roles'},
+             'columns':{'适用列','適用列','适用类别','適用類別','applicablecolumns','categories'},
+             'unit':{'裸数默认单位','裸數默認單位','裸数默認單位','默认单位','默認單位','barevaluedefaultunit','defaultunit'}}
+    by_file=defaultdict(dict);duplicates=set()
+    for uid,u in units.items():
+        u.pop('role_table_unit_descriptor',None)
+        if any(u.get(k) for k in ('authority','superseded_entirely','active_text','report_declaration','report_field_list','table')):continue
+        loc=re.fullmatch(r'第(\d+)行',str(u.get('where','')))
+        if not loc or not u.get('file'):continue
+        key=(u['file'],int(loc[1]))
+        if key[1] in by_file[key[0]]:duplicates.add(key)
+        by_file[key[0]][key[1]]=(uid,u)
+    result={}
+    for file,lines in by_file.items():
+        for n,(header_id,h) in sorted(lines.items()):
+            if (file,n) in duplicates or (file,n+1) in duplicates:continue
+            cells=_descriptor_cells(h['text']);separator=lines.get(n+1)
+            if not cells or not separator:continue
+            names={}
+            for i,cell in enumerate(cells):
+                fields=[field for field,options in headers.items() if _norm(cell).casefold() in options]
+                if len(fields)==1:names[fields[0]]=i
+            separators=_descriptor_cells(separator[1]['text'])
+            if set(names)!=set(headers) or not separators or not all(re.fullmatch(r':?-{3,}:?',x) for x in separators):continue
+            j=n+2
+            while j in lines and (file,j) not in duplicates:
+                uid,u=lines[j];j+=1;row=_descriptor_cells(u['text'])
+                if not row:break
+                if any(u.get(k) for k in ('structural_header','administrative_preamble')):continue
+                title,role_scope,column_scope,unit=(row[names[k]] for k in ('title','rows','columns','unit'))
+                if not re.fullmatch(_UNIT,_norm(unit)):continue
+                matches=[t for t in catalog.tables.values() if t.rows and len(t.rows)>=3 and role_table_context(t)
+                         and _named_table_matches(t.title,_norm(title).removesuffix('表'))]
+                if len(matches)!=1:continue
+                table=matches[0]
+                raw_roles=[x.strip() for x in re.split(r'[,，、;；]',role_scope) if x.strip()]
+                raw_categories=[x.strip() for x in re.split(r'[,，、;；]',column_scope) if x.strip()]
+                roles=[semantic_label(heading_label(r[0])) for r in table.rows[1:] if len(r)==len(table.rows[0])]
+                categories=[semantic_label(heading_label(x)) for x in table.rows[0][1:]]
+                stated_roles=[semantic_label(x) for x in raw_roles];stated_categories=[semantic_label(heading_label(x)) for x in raw_categories]
+                if (not roles or len(roles)!=len(table.rows)-1 or len(set(roles))!=len(roles) or not all(roles+categories)
+                        or len(set(stated_roles))!=len(stated_roles) or set(stated_roles)!=set(roles)
+                        or set(stated_categories)!=set(categories)):continue
+                proof={'kind':'role_table_default_unit_descriptor','source_digest':fingerprint(u['text']),'quote_digest':fingerprint(u['text'].strip()),
+                       'file':file,'where':u['where'],'header_source':{'unit':header_id,'file':file,'where':h['where'],'quote':h['text']},
+                       'separator_source':{'unit':separator[0],'where':separator[1]['where'],'quote':separator[1]['text']},
+                       'table':table.id,'table_title':table.title,'table_file':table.file,'table_digest':_descriptor_table_digest(table),
+                       'target':title,'declared_role_names':raw_roles,'declared_category_names':raw_categories,
+                       'physical_role_headers':[str(r[0]) for r in table.rows[1:]],'physical_category_headers':[str(x) for x in table.rows[0][1:]],
+                       'unit':_unit(_norm(unit)),'mode':'default','actual_rate_values_not_in_descriptor':True,
+                       'review_route':{'phase':'reference_mapping','level':'source','operation':'binding','kind':'table'},
+                       'execution_route':{'phase':'roster','level':'person','operation':'parameter','kind':'table'}}
+                u['role_table_unit_descriptor']=proof;result[uid]=proof
+    return result
+
+
+def _descriptor_policy(table,rule):
+    proof=rule.get('role_table_unit_descriptor')
+    if not isinstance(proof,dict) or rule.get('source_effect')!='role_table_unit_descriptor' or proof.get('table')!=table.id:return None
+    if (proof.get('quote_digest')!=fingerprint(rule.get('quote','')) or proof.get('table_digest')!=_descriptor_table_digest(table)
+            or proof.get('unit') not in ('raw','percent','permille') or proof.get('mode')!='default'):
+        raise ProgramError('实际制度表标题、行列或裸数单位证明与当前原件不一致，需重新绑定实际表',owner='roster',kind='coverage',location=table.location(1,1),
+                           rules=[rule.get('id')] if rule.get('id') else (),details={'failure_code':'role_table_unit_descriptor_changed','actual_descriptor':proof})
+    return {'target':proof['target'],'unit':proof['unit'],'mode':'default','descriptor_proof':proof}
+
+
 def table_policies(table, rules):
     """Resolve only applicable active declarations. Do not borrow an unrelated
     rate, a budget-achievement rule, or a numeric example from another table.
     """
     selected={}
     for rid,r in rules.items():
+        if not r.get('formula') and (p:=_descriptor_policy(table,r)):
+            selected[rid]={**p,'quote':r['quote'],'source':r.get('source',{})};continue
         p=role_unit_policy(r.get('quote','')) if not r.get('formula') else None
         if not p:continue
         if p['target']:
@@ -210,7 +303,7 @@ def verify_role_unit_consumers(catalog,rules,roster,matrix=None):
     normalized value and must not apply a second implicit scale factor.
     Unknown layouts remain explicit missing proofs, not guessed numbers.
     """
-    needed={rid:r for rid,r in rules.items() if r.get('phase')=='roster' and not r.get('formula') and role_unit_policy(r['quote'])}
+    needed={rid:r for rid,r in rules.items() if r.get('phase')=='roster' and not r.get('formula') and (role_unit_policy(r['quote']) or r.get('source_effect')=='role_table_unit_descriptor')}
     if not needed:return {}
     evidence={};used=set()
     if matrix is not None:
