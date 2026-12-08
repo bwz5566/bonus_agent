@@ -50,6 +50,10 @@ def test_membership_never_removes_unknown_real_eligibility_or_repairs_unproven_o
     cat,scope,rules,period,a,b,partitions=fixture(2027,3,12)
     original=deepcopy(scope);real=deepcopy(rules);real['other']={'quote':'只核算4月的订单。','phase':'scope_mapping','operation':'population'}
     p=compile_scope(cat,scope,period);assert verify_primary_population_membership(cat,scope,real,period,p,partitions,allow_repair=True) is None and scope==original
+    real=deepcopy(rules);real['period']['quote']+='；只计算已经验收的订单。'
+    assert verify_primary_population_membership(cat,scope,real,period,p,partitions,allow_repair=True) is None and scope==original
+    uncertain=deepcopy(partitions);uncertain['partition']['quote']=uncertain['partition']['quote'].replace('原始表头和全部物理行保留；','')
+    assert verify_primary_population_membership(cat,scope,rules,period,p,uncertain,allow_repair=True) is None and scope==original
     # Removing a month-only predicate cannot repair an earlier erroneous
     # physical skip. Do not claim success or guess away that actual skip.
     scope['datasets']['detail']['sources'][0]['skip'].append({'column':'B','values':['A'],'reason':'错误的模型附加筛选','rules':['marker']})

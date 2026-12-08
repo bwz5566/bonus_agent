@@ -27,10 +27,14 @@ def _clean(quote):return re.sub(r'^(?:[-*]|\d+[.、)])','',normalized(quote)).st
 
 
 def _declared_period(quote):
+    result=[]
     for part in re.split(r'[。；;]',_clean(quote)):
         if m:=re.fullmatch(r'(?:本次|本批|本)?(?:核算|计奖|计提|统计)(?:期间|周期|范围)(?:为|是|:)(.+)',part):
-            if period:=parse_declared_period(m[1]):return period
-    return None
+            if period:=parse_declared_period(m[1]):result.append(period);continue
+        # The actual inventory preface is descriptive, not a second
+        # eligibility restriction. Never absorb arbitrary companion rules.
+        if not re.fullmatch(r'(?:本|该)(?:目录|文件夹|材料包)(?:仅|只)?包含[^。；;]{1,100}',part) or re.search(r'(?:仅|只)(?:核算|计算|计入|参与|纳入)|排除|剔除|资格|方可|才(?:计算|参与|核算)|不参与',part):return None
+    return result[0] if len(result)==1 else None
 
 
 def _marker(quote):
@@ -62,12 +66,12 @@ def _grouping(quote):
     q=_clean(quote)
     # A grouping instruction does not remove any original transaction.
     return bool(re.search(r'(?:字段|列|键|条件)(?:条件)?相同.{0,20}(?:归为|归并为|合并为|归集为)(?:一个|同一)(?:项目|订单|合同|交易|业务对象)',q)
-        and not re.search(r'不参与|排除|剔除|不计算|不计入|筛选|仅保留|只保留|资格|未回款',q))
+        and not re.search(r'不参与|排除|剔除|不计算|不计入|筛选|仅保留|只保留|资格|未回款|(?:才|方可)(?:参与|核算|计算|计入|纳入)',q))
 
 
 def _source_expected(catalog,scope,rules,period,partitions):
     """Exact supported source-only grammar; otherwise do not claim closure."""
-    if not partitions:return None
+    if not partitions or any(not re.search(r'(?:全部物理行(?:均|都)?保留|保留[^。；;]{0,18}全部物理行)',normalized(p.get('quote',''))) for p in partitions.values()):return None
     selected=Period.parse(str(period));pop=scope['population'];ds=scope['datasets'][pop['dataset']]
     if selected is None or selected.start.year!=selected.end.year:return None
     actual_scope={rid:r for rid,r in rules.items() if r.get('phase')=='scope_mapping'}
@@ -88,7 +92,7 @@ def _source_expected(catalog,scope,rules,period,partitions):
     for rid,r in actual_scope.items():
         if rid in claimed:continue
         q=_clean(r['quote'])
-        if _grouping(r['quote']) or r.get('operation') in ('binding','validation','parameter') and not re.search(r'不参与|排除|剔除|不计算|不计入|仅保留|只保留|仅核算|只核算|参与条件',q):claimed.add(rid)
+        if _grouping(r['quote']) or r.get('operation') in ('binding','validation','parameter') and re.search(r'匹配|关联|获取|来源|字段|主键|外键|读取|取值|保留.*空',q) and not re.search(r'不参与|排除|剔除|不计算|不计入|仅保留|只保留|仅核算|只核算|参与条件|资格|(?:才|方可)(?:参与|核算|计算|计入|纳入)',q):claimed.add(rid)
         else:return None
     expected={};raw_counts=Counter();eligible_counts=Counter();excluded=Counter();seen_marks=set();seen_zeros=set()
     for src in srcs:
