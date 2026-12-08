@@ -206,6 +206,44 @@ def test_group_budget_wide_month_axis_is_not_project_grain_or_fixed_month():
     with pytest.raises(ProgramError,match='单个核算对象'):verify_explicit_group_scope(c,scope,rules,wrong,{'m'})
 
 
+def test_actual_monthly_budget_authority_survives_an_already_unpivoted_auxiliary_source():
+    from bonus_agent.commission_sources import Catalog,Sheet,ParameterTable
+    from bonus_agent.adaptive_compiler import source_group_budget_coefficients,source_attributes,_compile_prefix,_empty_fragment
+    c=Catalog([])
+    c.sheets['S1']=Sheet('S1','activity.xlsx','Activity',[('月份','任务编号','组别','实绩金额'),('202701','a','北',60),('202701','b','北',40),('202702','c','北',90),('202702','d','北',60)])
+    c.sheets['S2']=Sheet('S2','经营预算.xlsx','Sheet1',[('计划组','求和项:1月收入','求和项:2月收入'),('北',200,100)])
+    c.tables['T1']=ParameterTable('T1','policy.pptx',1,1,'预算达成任务系数',[['','100%以下','100%以上'],['组别任务','0.5','1.2']])
+    fields=lambda **kinds:{k:{'kind':v,'nullable':False} for k,v in kinds.items()}
+    sale={'label':'real facts','fields':fields(month='month',task='id',team='text',amount='money'),'sources':[{'sheet':'S1','header_row':1,'columns':{'month':'A','task':'B','team':'C','amount':'D'}}],'grain':{'kind':'detail','keys':[],'duplicates':'error','rules':[]},'rules':[]}
+    # Bound early because of another genuine material requirement; no
+    # redundant ratio-rule citation is present on this already-normalized
+    # input. Its original physical file and independent month columns are.
+    budget={'label':'辅助数据（先前已核验）','fields':fields(team_plan='text',plan_month='month',plan_amount='money'),
+        'sources':[{'sheet':'S2','header_row':1,'columns':{'team_plan':'A'},'unpivot':{'columns':['B','C'],'label':'plan_month','value':'plan_amount'}}],
+        'grain':{'kind':'unique','keys':['team_plan','plan_month'],'duplicates':'error','rules':[]},'rules':[]}
+    pop={'dataset':'facts','keys':['month','task'],'where':True,'rules':[]};ds={'facts':sale,'aux_plan':budget};scope={'datasets':ds,'population':pop}
+    quote='对应月份，组别与计划组，求和实绩金额/预算数，查不到预算时，匹配系数指定1'
+    units={'U':{'text':'组别达成比例 | '+quote}};rules={'R':{'unit':'U','phase':'coefficient_policy','quote':quote}}
+    schedule={'s':{'layout':{'table':'T1','orientation':'columns','columns':[2,3],'band_row':1,'rate_row':2},'method':'whole','negative':'signed','below':'first','bound_unit':'percent','rate_unit':'raw','includes':[True,True],'rules':['R']}}
+    probe=_compile_prefix(c,scope['datasets'],pop,_empty_fragment(),'2027-01~2027-02',calculate=False,allow_unbound=True);attrs=source_attributes(scope,probe)
+    metrics,covered,proof=source_group_budget_coefficients(c,scope,ds,units,rules,attrs,schedule,'2027-01~2027-02',probe,wide=True)
+    assert covered=={'R'}
+    source_proof=proof['R']['derived_reference_relation']['actual_normalized_month_budget_source']
+    assert source_proof[0]['file']=='经营预算.xlsx' and source_proof[0]['month_columns']==['B','C']
+    f=_empty_fragment();f['metrics']={**attrs,**metrics};f['schedules']=schedule
+    result=_compile_prefix(c,ds,pop,f,'2027-01~2027-02').basis();total,denom,ratio,factor=proof['R']['metrics']
+    actual={v['key_values']['task']:tuple(v['metrics'][x] for x in (total,denom,ratio,factor)) for v in result['projects'].values()}
+    assert actual=={'a':(D(100),D(200),D('.5'),D('.5')),'b':(D(100),D(200),D('.5'),D('.5')),'c':(D(150),D(100),D('1.5'),D('1.2')),'d':(D(150),D(100),D('1.5'),D('1.2'))}
+    # A historical contract can still be replayed under its original
+    # evidence version, and actual income must not masquerade as budget.
+    assert source_group_budget_coefficients(c,scope,ds,units,rules,attrs,schedule,'2027-01~2027-02',probe,wide=True,normalized_month_axis=False)==({},set(),{})
+    for file,headers in [('实际收入.xlsx',('计划组','求和项:1月收入','求和项:2月收入')),
+                         ('经营预算.xlsx',('计划组','1月实际收入','2月实际收入')),
+                         ('经营预算.xlsx',('计划组','1月收入','1月收入'))]:
+        c.sheets['S2']=Sheet('S2',file,'Sheet1',[headers,('北',200,100)])
+        assert source_group_budget_coefficients(c,scope,ds,units,rules,attrs,schedule,'2027-01~2027-02',probe,wide=True)==({},set(),{})
+
+
 def test_new_actual_failures_are_explained_without_blaming_materials_or_conflating_observations():
     from bonus_agent.adaptive_diagnostics import describe_adaptive_failure,semantic_failure_identity
     p=ProgramError('实际片段错误',owner='scope_mapping',kind='coverage',rules=['R1'],location='policy.md/3',details={'failure_code':'primary_grain_evidence','unit':'R1','span':9,'actual_spans':[1,2]}).diagnostic()

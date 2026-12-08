@@ -1981,7 +1981,45 @@ def _group_budget_definition(quote):
     return None
 
 
-def _explicit_group_budget_relation(catalog,scope,data,dimensions,rid,*,wide_months=None):
+def _normalized_monthly_budget_source(catalog,data,amounts):
+    """Prove the same physical budget month axis after an approved unpivot.
+
+    The source may have been bound at an earlier stage for a separate
+    material requirement. Do not require a redundant ratio rule citation,
+    and do not trust the model's logical dataset name or result amount.
+    """
+    from bonus_agent.adaptive_sources import source_unpivot_columns
+    from bonus_agent.source_months import month_heading
+    if len(amounts)!=1:return None
+    amount=amounts[0];keys=data.get('grain',{}).get('keys',[])
+    months=[f for f in keys if data['fields'][f].get('kind')=='month']
+    if len(months)!=1:return None
+    month=months[0];proof=[]
+    unrelated=r'实际|實際|实绩|實績|成交|实收|實收|回款|对比|對比|比较|比較|差额|差額|达成|達成|完成率|actual|variance|comparison'
+    def budget_only(name):return bool(re.search(r'预算|預算|budget',name,re.I) and not re.search(unrelated,name,re.I))
+    for src in data.get('sources',[]):
+        u=src.get('unpivot')
+        if not isinstance(u,dict) or u.get('label')!=month or u.get('value')!=amount:return None
+        sheet=catalog.sheet(src)
+        # The actual file/sheet identifies this budget view, not a label
+        # invented for a table containing actual income or comparisons.
+        if not (budget_only(sheet.name) or budget_only(sheet.file) and not re.search(unrelated,sheet.name,re.I)):return None
+        columns=source_unpivot_columns(src);headers=sheet.header_values(src);seen=set();axis=[]
+        if not columns:return None
+        for col in columns:
+            i=column_index_from_string(col)-1
+            if i>=len(headers):return None
+            label=headers[i];heading=month_heading(label)
+            if not heading or heading.ambiguous or heading.month is None or re.search(unrelated,str(label),re.I):return None
+            identity=(heading.year,heading.month)
+            if identity in seen:return None
+            seen.add(identity);axis.append({'column':col,'actual_header':str(label),'year':heading.year,'month':heading.month})
+        proof.append({'file':sheet.file,'sheet':sheet.name,'physical_sheet_id':src['sheet'],'header_row':src.get('header_row',1),
+                      'month_field':month,'amount_field':amount,'month_columns':columns,'actual_axis':axis})
+    return proof or None
+
+
+def _explicit_group_budget_relation(catalog,scope,data,dimensions,rid,*,wide_months=None,normalized_month_axis=False):
     """Derive a witnessed optional budget lookup from actual column pairs.
 
     A model may cite only a general reference rule, or attach the legal
@@ -1999,6 +2037,10 @@ def _explicit_group_budget_relation(catalog,scope,data,dimensions,rid,*,wide_mon
     physical_budget=any('预算' in x or 'budget' in x.casefold() for f in amounts for x in ref_names[f])
     if wide_months:
         physical_budget=physical_budget or any(re.search(r'预算|budget',catalog.sheet(src).file+' '+catalog.sheet(src).name,re.I) for src in data.get('sources',[]))
+    normalized_budget=None
+    if not cited and not physical_budget and normalized_month_axis:
+        normalized_budget=_normalized_monthly_budget_source(catalog,data,amounts)
+        physical_budget=bool(normalized_budget)
     # Purpose and logical label are LLM annotations. The actual unique
     # budget field, literal source dimensions and real physical headings
     # are sufficient even if the LLM incorrectly labeled it "business".
@@ -2033,7 +2075,8 @@ def _explicit_group_budget_relation(catalog,scope,data,dimensions,rid,*,wide_mon
     mapping=dict(pairs)
     if len(mapping)!=len(pairs) or set(mapping)!=set(keys) or len(set(mapping.values()))!=len(pairs):return None
     return {'fields':list(keys),'target':pop['dataset'],'target_fields':[mapping[k] for k in keys],
-            'cardinality':'optional_many','rules':[rid],'derived_from_explicit_dimensions':True}
+            'cardinality':'optional_many','rules':[rid],'derived_from_explicit_dimensions':True,
+            **({'actual_normalized_month_budget_source':normalized_budget} if normalized_budget else {})}
 
 
 def _wide_budget_month_fields(catalog,data,period):
@@ -2060,7 +2103,7 @@ def _wide_budget_month_fields(catalog,data,period):
     return {m:by_month[m] for m in sorted(required)} if required and required<=set(by_month) else {}
 
 
-def source_group_budget_coefficients(catalog,scope,datasets,units,obligations,attributes,schedules,period,program=None,*,wide=False):
+def source_group_budget_coefficients(catalog,scope,datasets,units,obligations,attributes,schedules,period,program=None,*,wide=False,normalized_month_axis=True):
     """Compile an explicit grouped-actual / uniquely bound budget definition.
 
     This recognises a source grammar, not a business dataset or set of
@@ -2163,7 +2206,7 @@ def source_group_budget_coefficients(catalog,scope,datasets,units,obligations,at
             month_fields=_wide_budget_month_fields(catalog,data,period) if wide else {}
             if len(values)!=1 and not month_fields:continue
             relationships=[rel for rel in data.get('relationships',[]) if rel['target']==pop['dataset']]
-            if derived:=_explicit_group_budget_relation(catalog,scope,data,m[1],rid,wide_months=month_fields):
+            if derived:=_explicit_group_budget_relation(catalog,scope,data,m[1],rid,wide_months=month_fields,normalized_month_axis=normalized_month_axis):
                 actual_map=dict(zip(derived['fields'],derived['target_fields']))
                 exact=[rel for rel in relationships if dict(zip(rel['fields'],rel['target_fields']))==actual_map and rid in rel.get('rules',[])]
                 relationships=exact if len(exact)==1 else [derived]
@@ -3219,6 +3262,16 @@ def single_literal_definition(group,obligations):
         lhs,rhs=q.split(sep,1)
         if not lhs or rhs!=literal or re.search(r'[,，;；:：]|至少|至多|超过|不足|为零',lhs):return None
     return rid
+
+
+def metric_group_formula_domain(group,obligations):
+    """Exact lexical formula-binding eligibility, not business completeness."""
+    literal={rid:{'quote':obligations[rid]['quote'],'formula':obligations[rid]['formula']} for rid in group['rules'] if obligations[rid].get('formula')}
+    prose={rid:obligations[rid]['quote'] for rid in group['rules'] if not obligations[rid].get('formula')}
+    proof={'actual_literal_rules':literal,'actual_prose_rules':prose,
+           'meaning':'仅actual_literal_rules的独立原文字面算式可登记formula_bindings；自然语言说明（含说明性除号、分组口径、例外）仍须实现和审核真实指标图、来源、粒度与条件，不能用虚构字面符号覆盖。'}
+    fields=[] if literal else [{'path':['formula_bindings'],'value':{},'source':{'kind':'actual_group_literal_formula_domain','actual_formula_domain':proof}}]
+    return proof,fields
 
 
 def materialize_literal_group(fragment,group,obligations,units):
@@ -4761,7 +4814,10 @@ def replay_basis(catalog,saved,period):
     expected_history,_=source_period_averages(catalog,scope,obligations,period,scope_probe,history_period=saved.get('partition_parent_period'),history_binding=reference.get('history_contract'))
     if any(parts['coefficient_policy']['metrics'].get(k)!=v for k,v in expected_history.items()):
         raise ProgramError('已保存客户/主对象历史平均指标与实际原文明示窗口、金额及活动月份定义不一致',owner='coefficient_policy',kind='coverage')
-    grouped,_,grouped_proof=source_group_budget_coefficients(catalog,scope,datasets,units,obligations,attrs,parts['coefficient_policy']['schedules'],period,scope_probe,wide=saved.get('source_semantic_version') in ('actual_source_effects_v10','actual_source_effects_v11','actual_source_effects_v12','actual_source_effects_v13','actual_source_effects_v14'))
+    budget_source_version=saved.get('group_budget_source_version')
+    if budget_source_version not in (None,'actual_normalized_month_budget_v1'):
+        raise ProgramError('已保存月度预算来源证据版本不可识别',owner='coefficient_policy',kind='coverage')
+    grouped,_,grouped_proof=source_group_budget_coefficients(catalog,scope,datasets,units,obligations,attrs,parts['coefficient_policy']['schedules'],period,scope_probe,wide=saved.get('source_semantic_version') in ('actual_source_effects_v10','actual_source_effects_v11','actual_source_effects_v12','actual_source_effects_v13','actual_source_effects_v14'),normalized_month_axis=budget_source_version=='actual_normalized_month_budget_v1')
     if any(parts['coefficient_policy']['metrics'].get(k)!=v for k,v in grouped.items()):
         raise ProgramError('已保存分组销售及预算系数未使用实际原文分组和唯一参考关系',owner='coefficient_policy',kind='coverage')
     adjustments,_,_=source_reference_adjustments(catalog,scope,datasets,units,obligations,expected_history,parts['coefficient_policy']['schedules'],period=period)
@@ -5861,6 +5917,7 @@ class AdaptiveCompiler:
         finalize_scope(cat,rules)
         semantic_meta={'source_semantic_version':semantic_witness['version'],'source_semantic_digest':semantic_witness['digest'],
                        'paired_source_authority_version':'physical_member_metric_link_v1',
+                       'group_budget_source_version':'actual_normalized_month_budget_v1',
                        'source_reader_version':cat.reader_version,'material_source_proof':material_proof,
                        **({'primary_grain_contract':primary_decision} if primary_decision is not None else {}),**({'award_scope_contract':award_scope} if award_scope else {})}
         if self.state.get('partition_parent_period'):semantic_meta['partition_parent_period']=self.state['partition_parent_period']
@@ -6366,6 +6423,8 @@ class AdaptiveCompiler:
             if not required<=set(v['metrics']):raise ProgramError(f'指标组缺少规划指标：{sorted(required-set(v["metrics"]))}',owner=phase)
             if parameter_repairs:=bind_formula_atoms(v,available['metrics'],scope,all_rules,phase,self.period,catalog=self.catalog):
                 self.event(f'adaptive/{phase}/parameter_source_normalization',True,{'repairs':parameter_repairs,'action':'原值不变，按实际文件、原文条款及精确数值重新绑定参数来源；仍核对原文完整公式与实际表达式'})
+            if not any(all_rules[rid].get('formula') for rid in group['rules']) and v['formula_bindings']:
+                raise ProgramError('本组没有独立字面算式，不能重复编制其他责任组的formula_bindings；原文计算说明仍须在本组实际指标图中完整实现',owner=phase,kind='coverage',rules=list(v['formula_bindings']))
             if scoped_parameters:=namespace_local_parameter_collisions(v,available):
                 self.event(f'adaptive/{phase}/local_parameter_namespace',True,{'changes':scoped_parameters,'action':'局部参数重名仅属技术标识冲突；保留各自原件参数，给当前声明唯一ID，不按金额相等合并业务口径'})
             if membership:=inherit_explicit_same_record_membership(v,available,all_rules,datasets):
@@ -6630,6 +6689,10 @@ class AdaptiveCompiler:
             paired_review=enrich_paired_context(data,group,available)
             reserved=[{'subject':f['subject'],'rules':f['rules']} for f in reserved_families if not set(f['rules'])<=set(group['rules'])]
             if reserved:data['reserved_native_bindings']=reserved
+            formula_domain,formula_review_fields=metric_group_formula_domain(group,all_rules)
+            data['actual_formula_binding_domain']=formula_domain
+            formula_review_options=({'review_readonly_fields':formula_review_fields,
+                'review_instructions':'本组实际原文没有独立字面算式，程序按同一原文解析器将完整执行合同的formula_bindings固定为空；审核每项真实原文说明在指标图中的实际算式、取数集合、粒度、查表、条件及缺值是否正确。任何确有表达式错误指出对应metrics真实路径和原文，不要求为prose额外创建虚构字面公式符号。'} if formula_review_fields else {})
             literal_rid=single_literal_definition(group,all_rules)
             if literal_rid:
                 data['literal_definition_contract']={'rule':literal_rid,'formula':all_rules[literal_rid]['formula'],'policy':'程序根据实际符号声明编译完整原文算式；不增加未出现的分支、舍入、正负或校验约束'}
@@ -6706,12 +6769,13 @@ class AdaptiveCompiler:
                 '若rules中的named_intermediate表明原文明确把该量定义为后续公式的独立符号，必须输出原文完整中间公式，不能在它外面增加封顶、归零、舍入或最终资格分支；原文明示该中间量自身条件时除外。重复的同一原文公式绑定同一目标。defined_formula_symbols必须指向verified_formula_outputs的真实既有定义目标。原文明确有资格者按公式、无资格者为0时，该实际金额必须有独立真实资格if及零分支，不能依赖上游偶然为0。'
                 '若group.record_scope有真实子记录证明：只输出required_primary_outputs和真正需要的辅助量；已移除的逐条因子不是主对象标量。可在同一组定义真实行内helper，直接引用实际field与来源param；所有对该helper的ref必须只出现在同一实际明细数据集query.value或where内，程序内联其真实表达式并重验公式，不需手工重复长嵌套。保留原文明示同一有效集合的已验证计数查询完整match与where。文本类别参数表用实际单元格参数加if/eq匹配，if严格三个参数；含本行变量的比较边界用实际参数和le/lt等表达式，不得伪造静态数值阶梯或把文本类别当数值tier。'
                 '已预编译的available_schedule_sources给出了真实制度表、轴和费率类别；按实际项目属性选择对应schedule ID，禁止重新抄写这些阶梯表或把累进金额改成整档费率乘基数。所有available_metrics是只读依赖，使用ref或key引用，禁止重复声明。'
+                'actual_formula_binding_domain列明本组真正独立的字面算式与实际计算说明；formula_bindings只提交actual_literal_rules中的ID。actual_prose_rules必须通过实际指标表达式及原值、分组和条件完成，不能因说明中有除号就编造字面符号或跳过计算。'
                 'source_project_ratio是实际完整项目键、保留空值的参考比率值；相应系数必须直接使用此值，查不到与真实0/负值区别处理，勿重新查表。'
                 'reserved_native_bindings中的金额或系数由独立实际绑定组生成，本组不得提前复制相同阶梯金额/系数或重新声明制度表。'
                 +('本组未预设指标ID；直接定义实现剩余全部原文所需的新指标、参数及公式。' if open_metrics else '必须保留所有本组规划的新指标。')+
                 ('本组是单一原文无条件算式：只绑定其真实完整符号与目标；程序按原文重建算式，checks留空。不得把下游暂扣、发放、舍入提前到本指标；负值照原文算。' if literal_rid else '')+
                 '可以增加被实际公式引用的、带本组证据的具名源查询辅助指标，并用ref绑定原文符号。不要额外创造未使用的指标。无法实现的业务语义给具体反例，不能改用旧公式。')
-            try:reply=self.ask(f'adaptive/{phase}/group/{gid}',phase,data,instructions(open_metrics),validate)
+            try:reply=self.ask(f'adaptive/{phase}/group/{gid}',phase,data,instructions(open_metrics),validate,**formula_review_options)
             except ProgramError as exc:
                 if defer_actual_dependency(exc,group):continue
                 if exc.details.get('blocked_without_request'):raise
@@ -6732,7 +6796,7 @@ class AdaptiveCompiler:
                 def valid_replan(v):validate_group(v,available,revised,open_metrics=True,all_group_rules=phase!='hold_policy')
                 try:
                     reply=self.ask(f'adaptive/{phase}/group/{revised["id"]}',phase,{**data,'group':revised,'replan_evidence':evidence},
-                        instructions(True),valid_replan)
+                        instructions(True),valid_replan,**formula_review_options)
                 except ProgramError as failed:
                     if defer_actual_dependency(failed,group):continue
                     raise routing_counterexample(failed,revised)

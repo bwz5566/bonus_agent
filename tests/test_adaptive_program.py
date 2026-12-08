@@ -2866,6 +2866,23 @@ def test_explicit_group_budget_uses_full_month_category_and_bound_reference_not_
         source_group_budget_coefficients(c,scope,ds,units,rules,attrs,schedules,'2027-01',probe)
 
 
+def test_metric_group_literal_domain_keeps_prose_calculation_under_real_graph_review():
+    from bonus_agent.adaptive_compiler import metric_group_formula_domain
+    from bonus_agent.adaptive_review_packets import project_program_owned_review
+    from bonus_agent.recovery import fingerprint
+    rules={'R':{'quote':'对应月份、门店，求和销售额/预算数，查不到预算时系数指定1','formula':None},
+           'F':{'quote':'本期奖励额 | 实际净额*费率','formula':'实际净额*费率'}}
+    proof,fields=metric_group_formula_domain({'rules':['R']},rules)
+    assert not proof['actual_literal_rules'] and proof['actual_prose_rules']=={'R':rules['R']['quote']}
+    # Not a permission to omit the actual metric calculation: only a
+    # technically inapplicable binding collection is removed from edits.
+    candidate={'metrics':{'ratio':{'expr':{'op':'div','args':[{'ref':'actual_group'},{'ref':'actual_budget'}]}}},'formula_bindings':{}}
+    visible,projection=project_program_owned_review(candidate,fields)
+    assert visible=={'metrics':candidate['metrics']} and projection['full_candidate_digest']==fingerprint(candidate)
+    mixed,editable=metric_group_formula_domain({'rules':['R','F']},rules)
+    assert not editable and 'F' in mixed['actual_literal_rules']
+
+
 def test_query_cache_preserves_exact_arithmetic_and_actual_trace_per_context():
     from bonus_core.engine.adaptive import Context
     c,ds,parameters,plan,_=fixture()
