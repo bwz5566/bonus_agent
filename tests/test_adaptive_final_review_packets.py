@@ -24,21 +24,32 @@ def test_supplemental_roster_projection_never_loses_full_role_and_missing_share_
            'b':{'label':'支持','recipients':{'kind':'columns','dataset':'original','pairs':[{'name':'person','share':'share'}],
                           'missing_share':'single','default_share':1,'missing':'pending','rules':['assign','blank']},
                 'sources':[{'sheet':'S1','header_row':1,'names':[{'column':5}],'share':{'column':6}}]}}
-    settlement={'native_role_proof':{'recipient_sources':roles},'source_pair_projection_proof':{'new':{'actual_role_pairs':[{'role':'a','rules':['blank'],'explicit_nonempty_share_cells':0}]}},
-                'rows':[{'project':k,'role_id':rid,'destination':'person'} for k in keys for rid in roles], 'checks':{'projects':n,'role_rows':2*n}}
+    contributions=[{'project':k,'role_id':rid,'destination':'person','share':'0.4' if k==keys[0] and rid=='a' else '1'} for k in keys for rid in roles]
+    contributions.append({'project':keys[0],'role_id':'a','destination':'pending','share':'0.6'})
+    settlement={'native_role_proof':{'recipient_sources':roles},'source_pair_projection_proof':{'new':{'actual_role_pairs':[{'role':'a','rules':['blank'],'explicit_nonempty_share_cells':1}],
+                    'matched_exactly_once':n,'actual_source_rows':n,'actual_key_columns':{'id':'A'},'physical_file':'名单.xlsx','physical_sheet':'Sheet1'}},
+                'rows':contributions, 'checks':{'projects':n,'role_rows':2*n+1}}
     bundle=recipient_pair_projection_review_bundle(basis,settlement,rules)
     complete=bundle['complete_context'];assert set(complete['actual_complete_roles'])=={'a','b'}
     assert all(v['actual_projects_with_role']==n for v in complete['actual_complete_roles'].values())
+    actual_a=complete['actual_complete_roles']['a'];grain=actual_a['actual_contribution_grain_proof']
+    assert actual_a['actual_unique_input_source_proof']['matched_source_row_once_for_projects']==n
+    assert grain['actual_contribution_record_count']==n+1 and grain['projects_with_named_and_pending_contributions']==1 and grain['projects_with_multiple_named_recipients']==0
+    assert grain['project_groups_with_displayed_shares_exactly_one']==n
     assert complete['actual_recipient_rule_sources']['blank']['clause']['quote']=='人员比例为空时按100%'
     data={'coverage':rules,'source_files':{'D1':'实际制度.md'},'actual_recipient_source_pair_projections':bundle,
           'native_role_source_proof':{'recipient_sources':roles},'business_scope':{'organization':'测试部门'}}
     facets=final_review_facets(data,target_tokens=target);assert verify_final_partition(data,facets)==fingerprint(data)
     views=[f for f in facets if any(p[0]=='actual_recipient_source_pair_projections' for p in f['owned_paths'])]
-    assert views and all(f['input']['final_review_facet']['scope']=='recipient_attribution' and f['input']['complete_recipient_projection_context']==complete for f in views)
+    def context_of(f):return f['input'].get('complete_recipient_projection_context',f['input'].get('actual_recipient_source_pair_projections',{}).get('complete_context'))
+    assert views and all(f['input']['final_review_facet']['scope']=='recipient_attribution' and context_of(f)==complete for f in views)
     linked=[f for f in facets if any(p[0]=='native_role_source_proof' or p[0]=='coverage' and len(p)>1 and p[1] in rules for p in f['owned_paths'])]
-    assert linked and all(f['input']['complete_recipient_projection_context']==complete for f in linked)
-    views[0]['input']['complete_recipient_projection_context']['actual_complete_roles'].pop('b')
-    views[0]['input_digest']=fingerprint(views[0]['input'])
+    assert linked and all(context_of(f)==complete for f in linked)
+    # A rule-owned facet needs the mandatory read-only relation even though
+    # its primary ownership is a single original rule, not the roster bundle.
+    broken=next(f for f in linked if 'complete_recipient_projection_context' in f['input'])
+    broken['input']['complete_recipient_projection_context']['actual_complete_roles'].pop('b')
+    broken['input_digest']=fingerprint(broken['input'])
     with pytest.raises(ProgramError,match='完整角色来源'):verify_final_partition(data,facets)
 
 

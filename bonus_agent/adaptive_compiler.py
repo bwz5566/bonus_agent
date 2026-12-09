@@ -1335,18 +1335,47 @@ def recipient_pair_projection_review_bundle(basis,settlement,coverage):
     if not projections:return None
     native=(settlement.get('native_role_proof') or {}).get('recipient_sources') or {}
     if not native:raise ProgramError('独立人员列投影缺少完整实际角色来源证明',owner='roster',kind='coverage')
+    from decimal import Decimal
     rows=defaultdict(list)
     for r in settlement['rows']:rows[r['role_id']].append(r)
+    physical_by_role={p['role']:{'dataset':name,'matched_source_row_once_for_projects':witness['matched_exactly_once'],
+                         'actual_input_source_rows':witness['actual_source_rows'],'actual_complete_physical_key_columns':witness['actual_key_columns'],
+                         'physical_file':witness['physical_file'],'physical_sheet':witness['physical_sheet'],'input_row_uniqueness_proved':True}
+                      for name,witness in projections.items() for p in witness['actual_role_pairs']}
     all_rules=set();complete={}
     for rid,role in native.items():
         rec=role['recipients'];refs=rec.get('rules',[]);all_rules.update(refs);actual=rows[rid]
+        per_project=defaultdict(list)
+        for row in actual:per_project[row['project']].append(row)
+        patterns=Counter();examples={};display_complete=0;multiple_named=0;named_with_remainders=0;pending_only=0
+        for key,contributions in per_project.items():
+            named=[r for r in contributions if r['destination']=='person'];pending=[r for r in contributions if r['destination']=='pending']
+            multiple_named+=len(named)>1;named_with_remainders+=bool(named and pending);pending_only+=bool(pending and not named)
+            total_share=sum((Decimal(str(r['share'])) for r in contributions),Decimal(0))
+            display_complete+=total_share==1
+            shape=(len(named),len(pending));patterns[shape]+=1
+            if shape not in examples:
+                examples[shape]={'project':key,'actual_project_key':basis['projects'][key].get('key_values',{}),'displayed_share_sum':total_share,
+                    'actual_contribution_rows':[{'destination':r['destination'],'person_id':r.get('person_id'),'share':r['share'],
+                        'role_rate':r.get('role_rate'),'raw_amount':r.get('raw'),'source':r.get('source')} for r in contributions[:8]],
+                    'all_contribution_rows_in_example':len(contributions)<=8}
+        # Source-lookup row and generated contribution row have different
+        # grains. An input matching exactly once can legitimately yield a
+        # real named contribution and a separate unallocated remainder.
+        contribution_proof={'actual_contribution_record_count':len(actual),'actual_project_role_groups':len(per_project),
+            'projects_with_multiple_contribution_records':sum(len(v)>1 for v in per_project.values()),
+            'projects_with_multiple_named_recipients':multiple_named,'projects_with_named_and_pending_contributions':named_with_remainders,
+            'projects_with_pending_only':pending_only,'project_groups_with_displayed_shares_exactly_one':display_complete,
+            'actual_record_shapes':[{'named_records':k[0],'pending_records':k[1],'projects':v} for k,v in sorted(patterns.items())],
+            'representative_actual_project_role_examples':[examples[k] for k in sorted(examples,key=lambda x:(-(x[0]>0 and x[1]>0),-sum(x),x))[:4]],
+            'meaning':'这些是引擎分给实际人和未分配去向的贡献记录，不是Excel输入记录数。一个唯一匹配名单行可以生成多条独立份额；按项目+角色的全部实际贡献份额闭合100%，不得去重生成的待分配余量。duplicates是原始名单匹配/人员身份的重复政策，不是禁止一个项目角色包含多条真实贡献。'}
         complete[rid]={'label':role['label'],'kind':rec['kind'],'dataset':rec.get('dataset'),
                        'exact_project_match':rec.get('match'),'name_share_pairs':rec.get('pairs',[]),
                        'text_share_field':rec.get('text_share'),'missing_share_policy':rec.get('missing_share'),'explicit_default_share':rec.get('default_share'),
-                       'missing_recipient_destination':rec.get('missing'),'rule_ids':refs,
+                       'missing_recipient_destination':rec.get('missing'),'input_recipient_duplicates_policy':rec.get('duplicates'),'rule_ids':refs,
                        'physical_sources':[{k:s[k] for k in ('sheet','header_row','names','share') if k in s} for s in role.get('sources',[])],
-                       'actual_projects_with_role':len({r['project'] for r in actual}),'actual_role_rows':len(actual),
-                       'actual_named_rows':sum(r['destination']=='person' for r in actual),'actual_pending_rows':sum(r['destination']=='pending' for r in actual)}
+                       'actual_projects_with_role':len(per_project),'actual_contribution_grain_proof':contribution_proof,
+                       **({'actual_unique_input_source_proof':physical_by_role[rid]} if rid in physical_by_role else {})}
     for source in projections.values():
         for pair in source['actual_role_pairs']:all_rules.update(pair['rules'])
     original_rules={rid:coverage[rid] for rid in sorted(all_rules) if rid in coverage}
@@ -1354,9 +1383,9 @@ def recipient_pair_projection_review_bundle(basis,settlement,coverage):
     if set(rows)!=set(complete) or any(v['actual_projects_with_role']!=len(basis['projects']) for v in complete.values()):
         raise ProgramError('实际人员来源和已执行全部项目角色覆盖不一致',owner='roster',kind='coverage')
     context={'kind':'complete_actual_roster_context_for_supplemental_sources','actual_project_count':len(basis['projects']),
-             'actual_total_role_rows':len(settlement['rows']),'actual_complete_roles':complete,'actual_recipient_rule_sources':original_rules,
+             'actual_total_generated_contribution_records':len(settlement['rows']),'actual_complete_roles':complete,'actual_recipient_rule_sources':original_rules,
              'actual_program_checks':settlement['checks'],
-             'meaning':'完整角色来源含既有绑定和补齐的独立读取。supplemental_projections只列上游原名单中缺少绑定的相邻姓名/份额列；它不是完整名单、不是全部角色，也不声称空比例为缺失人员。已有其他角色必须在actual_complete_roles核对；真实空比例按该角色实际明确缺值规则执行，实际非空比例照读。程序对全部项目完成角色费率、人员份额及资金守恒的双路径校验。只有指出具体实际项目、角色、原文或源值违反当前合同才构成财务反例。'}
+             'meaning':'完整角色来源含既有绑定和补齐的独立读取。supplemental_projections只列上游原名单中缺少绑定的相邻姓名/份额列；它不是完整名单、不是全部角色，也不声称空比例为缺失人员。已有其他角色必须在actual_complete_roles核对；真实空比例按该角色实际明确缺值规则执行，实际非空比例照读。每个真实项目角色可由一个唯一匹配输入行生成实名和未分配余量等不同贡献记录，不能把生成记录数当成来源行数或按项目键去重真实贡献。按实际项目角色例子核对份额及去向；程序对全部项目完成角色费率、人员份额及资金守恒的双路径校验。只有指出具体实际项目、角色、原文或源值违反当前合同才构成财务反例。'}
     return {'kind':'supplemental_missing_roster_columns_not_full_roster','supplemental_projections':deepcopy(projections),'complete_context':context}
 
 
@@ -7690,7 +7719,7 @@ class AdaptiveCompiler:
                 personal_parameter_evidence={k:v for k,v in personal.get('parameter_evidence',{}).items() if k in used_parameters})
             payload['review_scope'].update(full_person_population_in_payload=len(personal_rows)==len(named),total_people=len(named),included_people=len(personal_rows))
             if not complete_formula_evidence:payload['review_scope']['person_formula_evidence_complete']=False
-        pair_note=('当前如有actual_recipient_source_pair_projections，它是仅补充以前遗漏相邻份额列的实际读取，绝不是全部角色名单。核对complete_recipient_projection_context（或完整bundle.complete_context）内既有与补齐的全部真实角色、逐项目覆盖、实际姓名与份额字段及明确缺值规则；不能把补充列数量或非空份额单元格数误当作角色数量/成功匹配项目数。若原文明确空值100%或待分配，需按该实际原文核对，不能要求全部比例单元格非空。只有发现具体真实项目/角色的实际源值、归属或金额违反真实规则才提出反例，不使用局部材料摘要推断完整名册缺失。' if 'actual_recipient_source_pair_projections' in payload else '')
+        pair_note=('当前如有actual_recipient_source_pair_projections，它是仅补充以前遗漏相邻份额列的实际读取，绝不是全部角色名单。核对complete_recipient_projection_context（或完整bundle.complete_context）内既有与补齐的全部真实角色、逐项目覆盖、实际姓名与份额字段及明确缺值规则；不能把补充列数量或非空份额单元格数误当作角色数量/成功匹配项目数。若原文明确空值100%或待分配，需按该实际原文核对，不能要求全部比例单元格非空。明确区分actual_unique_input_source_proof的真实输入行及完整项目键唯一匹配，与actual_contribution_grain_proof的引擎生成贡献记录：真实一个项目角色的一条名单输入可生成实名份额和未分配余量两条不同记录，或多人实名记录；这不是输入重复。核对实际项目分组例子的各去向、person_id与share、每组份额完整闭合；不要以贡献记录数大于项目数就要求去重、合并或重算已核验金额。只有发现具体真实项目/角色的实际源值、归属或金额违反真实规则才提出反例，不使用局部材料摘要推断完整名册缺失。' if 'actual_recipient_source_pair_projections' in payload else '')
         return payload,(
             '独立核对实际角色比例、名单唯一身份、所有分配去向及舍入。complete_projects.rows的每行是role_id、person_id、role_rate、share、raw等显式具名字段的真实映射；role_row_fields仅列实际字段名，绝不是数组下标。source_files还原真实文件名。先看review_scope，若全体标志为false，complete_projects是有明确采样范围的完整项目例子，不可把样本之和与全体总额比较；程序已逐对象精确复核。若全体标志为true，逐项核对全部项目。'
             '必须按identity_source_rules实际原文和identity_checks的人员身份字段核对；若原文允许姓名重名，则同名但不同唯一编号的人员不是冲突，不能合并。每项目只归一人是按该项目的实际身份数判断，不是要求不同员工的姓名不同。若有actual_primary_identity_handoff，按实际物理姓名和唯一人员编号证明核算对象的已确认最终实发直接归本人，不再添加个人份额列或第二次人员计奖。'

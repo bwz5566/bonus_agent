@@ -34,6 +34,12 @@ def _recipient_projection_context(data,paths):
     return complete
 
 
+def _packet_has_recipient_context(packet,required):
+    if 'complete_recipient_projection_context' in packet:return packet['complete_recipient_projection_context']==required
+    bundle=packet.get('actual_recipient_source_pair_projections')
+    return isinstance(bundle,dict) and bundle.get('complete_context')==required
+
+
 def _get(data,path):
     for k in path:data=data[k]
     return data
@@ -149,7 +155,7 @@ def verify_final_partition(data,facets,*,owner='basis_review'):
         if meta['full_input_digest']!=full or meta['primary_digest']!=fingerprint(primary) or meta['id']!=f['id'] or meta['owned_paths']!=f['owned_paths'] or meta['facet_count']!=len(facets) or fingerprint(f['input'])!=f['input_digest'] or any(f['input'].get(k)!=v for k,v in primary.items()):
             raise ProgramError('最终审核片段与实际输入指纹或原文值不一致',owner=owner,kind='coverage')
         required_context=_recipient_projection_context(data,[tuple(p) for p in f['owned_paths']])
-        if required_context is not None and f['input'].get('complete_recipient_projection_context')!=required_context:
+        if required_context is not None and not _packet_has_recipient_context(f['input'],required_context):
             raise ProgramError('人员补充列分片缺少本版真实完整角色来源及缺值规则；不得据部分投影否定全量归属',owner=owner,kind='coverage')
         feedback_ids,ticket_ids=_resolution_ids(primary)
         directory=data.get('source_files') or {}
@@ -216,6 +222,11 @@ def final_review_facets(data,*,target_tokens=14000):
     full=fingerprint(data);facets=[]
     for group,paths in raw:
         primary=_select(data,paths);packet={**deepcopy(shared),**primary}
+        # Reserve indispensable actual dependencies BEFORE adding optional
+        # examples or the wider native proof. If the complete owned bundle
+        # already contains them, don't transmit them a second time.
+        if (required_context:=_recipient_projection_context(data,paths)) is not None and not _packet_has_recipient_context(packet,required_context):
+            packet['complete_recipient_projection_context']=deepcopy(required_context)
         def context(extra):
             addable={k:deepcopy(v) for k,v in extra.items() if k not in primary}
             proposed={**packet,**addable}
@@ -241,11 +252,6 @@ def final_review_facets(data,*,target_tokens=14000):
             context(_rule_context(data,rule_ids))
             for name in ('rule_coverage','coverage','identity_source_rules'):
                 if name in data:context({name:data[name]})
-        # Mandatory dependency closure for supplemental evidence, its actual
-        # role-source proof, and the literal recipient rules that govern it.
-        # A single raw rule slice must not lose the rest of that relationship.
-        if (required_context:=_recipient_projection_context(data,paths)) is not None:
-            packet['complete_recipient_projection_context']=deepcopy(required_context)
         # Large source directories are themselves partitioned. A rule slice
         # still needs the exact local IDs it contains, never a partial
         # directory that makes a real source look as if it were missing.
