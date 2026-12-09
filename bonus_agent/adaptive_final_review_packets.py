@@ -14,7 +14,24 @@ from bonus_core.engine.adaptive import ProgramError
 RULE_FIELDS={'rule_coverage','coverage','actual_source_assertions','actual_acceptance_checklist','identity_source_rules'}
 SHARED={'funding','totals','funding_sums','global_settlement_totals','rounding','review_scope','source_files','metric_directory','example_metric_ids','role_row_fields','identity_checks'}
 GLOBAL={'funding_expressions','project_examples','approved_project_amounts','checks','actual_funding_reconciliation_proofs','actual_shared_rounding_proof','actual_report_record_count_proof'}
-PERSON={'complete_projects','recipient_amount_examples','native_role_source_proof','actual_supporting_source_dispositions','actual_direct_attribution_proof','actual_primary_identity_handoff','actual_recipient_worked_examples'}
+PERSON={'complete_projects','recipient_amount_examples','native_role_source_proof','actual_supporting_source_dispositions','actual_direct_attribution_proof','actual_primary_identity_handoff','actual_recipient_worked_examples','actual_recipient_source_pair_projections'}
+
+
+def _recipient_projection_context(data,paths):
+    """The complete actual roster is indispensable context for a partial view.
+
+    This compact relation is derived from executed all-object coverage, not
+    the representative amount examples. Never silently discard it merely
+    because other optional context consumes a token budget.
+    """
+    bundle=data.get('actual_recipient_source_pair_projections')
+    if bundle is None:return None
+    if not isinstance(bundle,dict) or bundle.get('kind')!='supplemental_missing_roster_columns_not_full_roster' or not isinstance(bundle.get('complete_context'),dict):
+        raise ProgramError('人员补充列审核证据缺少全部实际角色、原文及资金覆盖的依赖上下文',owner='settlement_review',kind='coverage')
+    complete=bundle['complete_context'];related=set(complete.get('actual_recipient_rule_sources',{}))
+    if not any(p[0] in ('actual_recipient_source_pair_projections','native_role_source_proof') or
+               p[0] in ('coverage','rule_coverage') and len(p)>1 and p[1] in related for p in paths):return None
+    return complete
 
 
 def _get(data,path):
@@ -131,6 +148,9 @@ def verify_final_partition(data,facets,*,owner='basis_review'):
         primary=_select(data,[tuple(p) for p in f['owned_paths']]);meta=f['input']['final_review_facet']
         if meta['full_input_digest']!=full or meta['primary_digest']!=fingerprint(primary) or meta['id']!=f['id'] or meta['owned_paths']!=f['owned_paths'] or meta['facet_count']!=len(facets) or fingerprint(f['input'])!=f['input_digest'] or any(f['input'].get(k)!=v for k,v in primary.items()):
             raise ProgramError('最终审核片段与实际输入指纹或原文值不一致',owner=owner,kind='coverage')
+        required_context=_recipient_projection_context(data,[tuple(p) for p in f['owned_paths']])
+        if required_context is not None and f['input'].get('complete_recipient_projection_context')!=required_context:
+            raise ProgramError('人员补充列分片缺少本版真实完整角色来源及缺值规则；不得据部分投影否定全量归属',owner=owner,kind='coverage')
         feedback_ids,ticket_ids=_resolution_ids(primary)
         directory=data.get('source_files') or {}
         sources=f['input'].get('source_files') or {};local=f['input'].get('facet_source_files') or {}
@@ -221,6 +241,11 @@ def final_review_facets(data,*,target_tokens=14000):
             context(_rule_context(data,rule_ids))
             for name in ('rule_coverage','coverage','identity_source_rules'):
                 if name in data:context({name:data[name]})
+        # Mandatory dependency closure for supplemental evidence, its actual
+        # role-source proof, and the literal recipient rules that govern it.
+        # A single raw rule slice must not lose the rest of that relationship.
+        if (required_context:=_recipient_projection_context(data,paths)) is not None:
+            packet['complete_recipient_projection_context']=deepcopy(required_context)
         # Large source directories are themselves partitioned. A rule slice
         # still needs the exact local IDs it contains, never a partial
         # directory that makes a real source look as if it were missing.

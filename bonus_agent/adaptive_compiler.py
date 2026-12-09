@@ -1322,6 +1322,44 @@ def compact_review_role_proof(proof):
     return result
 
 
+def recipient_pair_projection_review_bundle(basis,settlement,coverage):
+    """An additive physical-source projection is NOT the whole roster.
+
+    Preserve the original proof as owned review evidence, and include the
+    complete actual role-source identities, executed project coverage and
+    their literal missing-share/person rules. A reviewer must never infer
+    an omitted role or an unpaid share merely from a supplemental column's
+    null count or from partitioning the actual evidence into smaller packets.
+    """
+    projections=settlement.get('source_pair_projection_proof')
+    if not projections:return None
+    native=(settlement.get('native_role_proof') or {}).get('recipient_sources') or {}
+    if not native:raise ProgramError('独立人员列投影缺少完整实际角色来源证明',owner='roster',kind='coverage')
+    rows=defaultdict(list)
+    for r in settlement['rows']:rows[r['role_id']].append(r)
+    all_rules=set();complete={}
+    for rid,role in native.items():
+        rec=role['recipients'];refs=rec.get('rules',[]);all_rules.update(refs);actual=rows[rid]
+        complete[rid]={'label':role['label'],'kind':rec['kind'],'dataset':rec.get('dataset'),
+                       'exact_project_match':rec.get('match'),'name_share_pairs':rec.get('pairs',[]),
+                       'text_share_field':rec.get('text_share'),'missing_share_policy':rec.get('missing_share'),'explicit_default_share':rec.get('default_share'),
+                       'missing_recipient_destination':rec.get('missing'),'rule_ids':refs,
+                       'physical_sources':[{k:s[k] for k in ('sheet','header_row','names','share') if k in s} for s in role.get('sources',[])],
+                       'actual_projects_with_role':len({r['project'] for r in actual}),'actual_role_rows':len(actual),
+                       'actual_named_rows':sum(r['destination']=='person' for r in actual),'actual_pending_rows':sum(r['destination']=='pending' for r in actual)}
+    for source in projections.values():
+        for pair in source['actual_role_pairs']:all_rules.update(pair['rules'])
+    original_rules={rid:coverage[rid] for rid in sorted(all_rules) if rid in coverage}
+    if set(original_rules)!=all_rules:raise ProgramError('补齐人员份额列的实际原文未完整进入人员审核材料',owner='roster',kind='coverage',rules=sorted(all_rules-set(original_rules)))
+    if set(rows)!=set(complete) or any(v['actual_projects_with_role']!=len(basis['projects']) for v in complete.values()):
+        raise ProgramError('实际人员来源和已执行全部项目角色覆盖不一致',owner='roster',kind='coverage')
+    context={'kind':'complete_actual_roster_context_for_supplemental_sources','actual_project_count':len(basis['projects']),
+             'actual_total_role_rows':len(settlement['rows']),'actual_complete_roles':complete,'actual_recipient_rule_sources':original_rules,
+             'actual_program_checks':settlement['checks'],
+             'meaning':'完整角色来源含既有绑定和补齐的独立读取。supplemental_projections只列上游原名单中缺少绑定的相邻姓名/份额列；它不是完整名单、不是全部角色，也不声称空比例为缺失人员。已有其他角色必须在actual_complete_roles核对；真实空比例按该角色实际明确缺值规则执行，实际非空比例照读。程序对全部项目完成角色费率、人员份额及资金守恒的双路径校验。只有指出具体实际项目、角色、原文或源值违反当前合同才构成财务反例。'}
+    return {'kind':'supplemental_missing_roster_columns_not_full_roster','supplemental_projections':deepcopy(projections),'complete_context':context}
+
+
 def source_attributes(scope,program=None):
     """Expose scalar raw attributes backed by true per-object uniqueness.
 
@@ -7595,7 +7633,7 @@ class AdaptiveCompiler:
             payload['actual_shared_rounding_proof']={'approved_primary':basis['shared_rounding_proof'],'person':settlement['shared_rounding_proof']}
         if settlement.get('source_direct_attribution'):payload['actual_direct_attribution_proof']=settlement['source_direct_attribution']
         if settlement.get('source_primary_attribution'):payload['actual_primary_identity_handoff']=settlement['source_primary_attribution']
-        if settlement.get('source_pair_projection_proof'):payload['actual_recipient_source_pair_projections']=settlement['source_pair_projection_proof']
+        if pair_review:=recipient_pair_projection_review_bundle(basis,settlement,payload['coverage']):payload['actual_recipient_source_pair_projections']=pair_review
         if settlement.get('recipient_worked_examples'):payload['actual_recipient_worked_examples']=settlement['recipient_worked_examples']
         payload['approved_project_amounts']=[{'key':k,**{f:basis['projects'][k][f] for f in ('total','payable','alloc','destinations') if f in basis['projects'][k]}} for k in selected]
         if personal:=settlement.get('person_basis'):
@@ -7652,13 +7690,14 @@ class AdaptiveCompiler:
                 personal_parameter_evidence={k:v for k,v in personal.get('parameter_evidence',{}).items() if k in used_parameters})
             payload['review_scope'].update(full_person_population_in_payload=len(personal_rows)==len(named),total_people=len(named),included_people=len(personal_rows))
             if not complete_formula_evidence:payload['review_scope']['person_formula_evidence_complete']=False
+        pair_note=('当前如有actual_recipient_source_pair_projections，它是仅补充以前遗漏相邻份额列的实际读取，绝不是全部角色名单。核对complete_recipient_projection_context（或完整bundle.complete_context）内既有与补齐的全部真实角色、逐项目覆盖、实际姓名与份额字段及明确缺值规则；不能把补充列数量或非空份额单元格数误当作角色数量/成功匹配项目数。若原文明确空值100%或待分配，需按该实际原文核对，不能要求全部比例单元格非空。只有发现具体真实项目/角色的实际源值、归属或金额违反真实规则才提出反例，不使用局部材料摘要推断完整名册缺失。' if 'actual_recipient_source_pair_projections' in payload else '')
         return payload,(
             '独立核对实际角色比例、名单唯一身份、所有分配去向及舍入。complete_projects.rows的每行是role_id、person_id、role_rate、share、raw等显式具名字段的真实映射；role_row_fields仅列实际字段名，绝不是数组下标。source_files还原真实文件名。先看review_scope，若全体标志为false，complete_projects是有明确采样范围的完整项目例子，不可把样本之和与全体总额比较；程序已逐对象精确复核。若全体标志为true，逐项核对全部项目。'
             '必须按identity_source_rules实际原文和identity_checks的人员身份字段核对；若原文允许姓名重名，则同名但不同唯一编号的人员不是冲突，不能合并。每项目只归一人是按该项目的实际身份数判断，不是要求不同员工的姓名不同。若有actual_primary_identity_handoff，按实际物理姓名和唯一人员编号证明核算对象的已确认最终实发直接归本人，不再添加个人份额列或第二次人员计奖。'
             '若审核涉及已确认上游部门、地区或项目类别的制度索引，actual_dispatch是声明路线，current_execution才是全体本期项目的真实命中。仅当all_project_traces_available=true且observed_projects=0才证明本批未触发；不因可能的未来老项目等条件撤销本批已确认金额，也不把未触发分支当未来授权。实际命中且有原文冲突时，引用entries.related_original_rules中的真实条款ID、连续原文、实际命中的对象和责任节点核对或提出具体业务问题，不用索引条款代替页面备注。'
             '若有独立人员核算层，基础归属不是应得或最终实发；personal_metric_directory还原人员实际指标短ID，每个人的metric_values按具名ID读取实际值；personal_metric_ids仅列实际ID。actual_query_evidence给出本人的实际源值、坐标及查询结果。按该员工真实计奖系数及原文公式核验，绝不能用其他人的系数或假设系数为1。若要否定已双路径核对的字面公式结果，须说明哪个实际输入、关联、独立口径或原文绑定有错误，并指向那个真实字段/合同，而非将上游归属金额当最终应得。核对人员全集、汇总、计奖调整、实际抵扣及全过程资金去向。若有native_role_source_proof，重点独立核查物理制度表的类别列/条件分支、实际项目类别路由及同角色姓名与相邻份额字段；制度角色率和个人份额绝不可互换。核对separate_event_rules的实际条件证据；另期释放、赔付或单独决策政策不因存在文字就创造本期份额。若当前材料明确触发则给出实际来源反例。'
             '若有actual_acceptance_checklist或actual_shared_rounding_proof，必须核对当前人员相关验收事项及两层实际舍入，任何其他扣款均须有真实原文授权；不得将单纯展示或检查说明当新的计算规则。若有actual_recipient_worked_examples，核查写明的示例只证明共用金额乘积算子，真实本期金额仍来自实际已审批项目、真实角色表及名单份额，不能把示例数值原样用于本期。'
-            '输出{"status":"PASS","reason":"具体来源、核验依据及为什么成立"}或{"status":"REVISE","owner":"roster（或以实际前置原文/合同反例证明的责任节点）","reason":"实际错误","counterexample":{"rule_id":"实际提供的条款ID","quote":"实际连续原文","object":"有错的实际项目或人员编号","target":"确有错误的指标/字段","actual":"当前事实","expected":"按原文正确事实"},"repair_advice":{"cause":"根因","change":"具体修改方案","checks":["实际复验条件"]}}或questions。')
+            +pair_note+'输出{"status":"PASS","reason":"具体来源、核验依据及为什么成立"}或{"status":"REVISE","owner":"roster（或以实际前置原文/合同反例证明的责任节点）","reason":"实际错误","counterexample":{"rule_id":"实际提供的条款ID","quote":"实际连续原文","object":"有错的实际项目或人员编号","target":"确有错误的指标/字段","actual":"当前事实","expected":"按原文正确事实"},"repair_advice":{"cause":"根因","change":"具体修改方案","checks":["实际复验条件"]}}或questions。')
 
     def build_report(self,basis,settlement,obligations,*,program=None):
         from bonus_agent.adaptive_export import default_layout,validate_layout,verify_explicit_output_fields

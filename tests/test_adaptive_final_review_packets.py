@@ -11,6 +11,37 @@ from bonus_agent.recovery import fingerprint
 from bonus_core.engine.adaptive import ProgramError
 
 
+@settings(max_examples=12,deadline=None)
+@given(n=st.integers(1,18),target=st.integers(250,1400))
+def test_supplemental_roster_projection_never_loses_full_role_and_missing_share_context(n,target):
+    from bonus_agent.adaptive_compiler import recipient_pair_projection_review_bundle
+    keys=[f'actual{i}' for i in range(n)];basis={'projects':{k:{} for k in keys}}
+    rules={'assign':{'clause':{'quote':'按项目匹配完整角色名单','phase':'roster','source':{'file':'D1','where':'第2行'}}},
+           'blank':{'clause':{'quote':'人员比例为空时按100%','phase':'roster','source':{'file':'D1','where':'第3行'}}}}
+    roles={'a':{'label':'设计','recipients':{'kind':'columns','dataset':'new','pairs':[{'name':'name','share':'ratio'}],
+                          'missing_share':'single','default_share':1,'missing':'pending','rules':['assign','blank']},
+                'sources':[{'sheet':'S1','header_row':1,'names':[{'column':3}],'share':{'column':4}}]},
+           'b':{'label':'支持','recipients':{'kind':'columns','dataset':'original','pairs':[{'name':'person','share':'share'}],
+                          'missing_share':'single','default_share':1,'missing':'pending','rules':['assign','blank']},
+                'sources':[{'sheet':'S1','header_row':1,'names':[{'column':5}],'share':{'column':6}}]}}
+    settlement={'native_role_proof':{'recipient_sources':roles},'source_pair_projection_proof':{'new':{'actual_role_pairs':[{'role':'a','rules':['blank'],'explicit_nonempty_share_cells':0}]}},
+                'rows':[{'project':k,'role_id':rid,'destination':'person'} for k in keys for rid in roles], 'checks':{'projects':n,'role_rows':2*n}}
+    bundle=recipient_pair_projection_review_bundle(basis,settlement,rules)
+    complete=bundle['complete_context'];assert set(complete['actual_complete_roles'])=={'a','b'}
+    assert all(v['actual_projects_with_role']==n for v in complete['actual_complete_roles'].values())
+    assert complete['actual_recipient_rule_sources']['blank']['clause']['quote']=='人员比例为空时按100%'
+    data={'coverage':rules,'source_files':{'D1':'实际制度.md'},'actual_recipient_source_pair_projections':bundle,
+          'native_role_source_proof':{'recipient_sources':roles},'business_scope':{'organization':'测试部门'}}
+    facets=final_review_facets(data,target_tokens=target);assert verify_final_partition(data,facets)==fingerprint(data)
+    views=[f for f in facets if any(p[0]=='actual_recipient_source_pair_projections' for p in f['owned_paths'])]
+    assert views and all(f['input']['final_review_facet']['scope']=='recipient_attribution' and f['input']['complete_recipient_projection_context']==complete for f in views)
+    linked=[f for f in facets if any(p[0]=='native_role_source_proof' or p[0]=='coverage' and len(p)>1 and p[1] in rules for p in f['owned_paths'])]
+    assert linked and all(f['input']['complete_recipient_projection_context']==complete for f in linked)
+    views[0]['input']['complete_recipient_projection_context']['actual_complete_roles'].pop('b')
+    views[0]['input_digest']=fingerprint(views[0]['input'])
+    with pytest.raises(ProgramError,match='完整角色来源'):verify_final_partition(data,facets)
+
+
 def test_settlement_source_directory_includes_every_presented_upstream_and_roster_rule():
     from bonus_agent.adaptive_compiler import compact_settlement_review_sources
     def record(name,phase):return {'clause':{'quote':'实际原文','phase':phase,'source':{'file':name,'where':name+'/第3行'}},'components':[]}
