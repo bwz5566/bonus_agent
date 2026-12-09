@@ -138,3 +138,38 @@ def test_business_question_preserves_visible_choice_label_not_internal_value():
     assert response['questions'][0]['options']==result['options']
     for invalid in ({'value':'not_a_choice'},{'label':'','value':'a'},{'label':'选择甲','value':{'unexpected':True}}):
         with pytest.raises(ValueError):canonical_business_question({**q,'options':[invalid]})
+
+
+def test_transport_interruption_recovers_only_same_actual_pending_review_even_with_older_feedback():
+    from copy import deepcopy
+    from bonus_agent.commission_chain import provider_interrupted_review_resume_allowed,validated_pending_mapping_candidate
+    from bonus_agent.recovery import fingerprint
+    from bonus_core.engine.adaptive import ProgramError
+    node='reference_mapping';identity='actual_case_version';inputs='exact_current_inputs'
+    candidate={'datasets':{'actual':{'column':'B','grain':'detail'}},'checks':[]}
+    digest=fingerprint(candidate)
+    pending={'inputs':inputs,'identity':identity,'reviewer':'actual_pro','candidate':candidate,'digest':digest}
+    witness={'node':node+'/分片待审核合同','status':'PASS','result':{'inputs':inputs,'candidate_digest':digest}}
+    stop={'node':'stop','status':'FAIL','result':{'category':'provider','failure_code':'provider_outcome_unknown','item':node+'/review_facets/global_0'}}
+    previous={'status':'FAILED','identity':identity,'task_inputs':{node:inputs},'events':[witness,stop],
+              'feedback':{node:'更早候选有缺项，但随后完整候选已经实际本地验证'},'adaptive_mapping_pending':{node:pending}}
+    assert provider_interrupted_review_resume_allowed(previous,node,inputs,identity)
+    assert not provider_interrupted_review_resume_allowed(previous,node,'new_inputs',identity)
+    assert not provider_interrupted_review_resume_allowed(previous,node,inputs,'new_identity')
+    assert not provider_interrupted_review_resume_allowed(previous,'scope_mapping',inputs,identity)
+    for wrong in ({'category':'program','failure_code':'coverage','item':node},{'category':'provider','failure_code':'provider_outcome_unknown','item':'roster'}):
+        assert not provider_interrupted_review_resume_allowed({**previous,'events':[witness,{**stop,'result':wrong}]},node,inputs,identity)
+    assert not provider_interrupted_review_resume_allowed({**previous,'status':'NEEDS_CONFIRMATION'},node,inputs,identity)
+    calls=[]
+    def validate(v):calls.append(deepcopy(v))
+    def recover(p=pending,events=previous['events'],validator=validate):
+        return validated_pending_mapping_candidate(p,events,name=node,inputs=inputs,identity=identity,reviewer='actual_pro',validator=validator)
+    assert recover()==candidate and calls==[candidate]
+    assert recover({**pending,'digest':'forged'}) is None
+    assert recover(events=[stop]) is None
+    assert recover({**pending,'reviewer':'other_model'}) is None
+    assert recover({**pending,'candidate':{'datasets':{},'checks':[]}}) is None
+    assert recover(validator=lambda v:v['datasets']['actual'].update(column='C')) is None
+    def invalid(_):raise ProgramError('实际新证明与旧待审合同不一致',owner=node,kind='binding')
+    assert recover(validator=invalid) is None
+    assert fingerprint(candidate)==digest

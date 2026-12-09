@@ -666,6 +666,37 @@ SOURCE_BINDING_NODES={'adaptive/source_inventory','scope_mapping','reference_map
                       'adaptive/roster/native_scope','adaptive/roster/native_selectors','adaptive/roster/native_matrix_binding'}
 
 
+def provider_interrupted_review_resume_allowed(previous,name,inputs,identity):
+    """A real transport stop is not a rejection of the locally valid draft.
+
+    Only a new, explicitly invoked round of the exact same input/case can
+    resume this pending review. The unknown request remains accounted by the
+    budget ledger; this function authorizes no request or financial result.
+    """
+    if (previous.get('status')!='FAILED' or previous.get('identity')!=identity
+            or previous.get('task_inputs',{}).get(name)!=inputs):return False
+    terminal=next((e for e in reversed(previous.get('events',[])) if e.get('node')=='stop'),None)
+    if not terminal or terminal.get('status')!='FAIL':return False
+    facts=terminal.get('result',{})
+    if not isinstance(facts,dict) or facts.get('category')!='provider' or facts.get('failure_code')!='provider_outcome_unknown':return False
+    task=facts.get('item')
+    return isinstance(task,str) and (task==name or task==name+'/独立复核' or task.startswith(name+'/review_facets/'))
+
+
+def validated_pending_mapping_candidate(saved,events,*,name,inputs,identity,reviewer,validator):
+    """Recover exact saved local-validation witness, never an approval."""
+    if (saved.get('inputs')!=inputs or saved.get('identity')!=identity or saved.get('reviewer')!=reviewer
+            or not isinstance(saved.get('candidate'),dict) or saved.get('digest')!=fingerprint(saved['candidate'])):return None
+    witness=next((e for e in reversed(events) if e.get('node')==name+'/分片待审核合同' and e.get('status')=='PASS'
+        and isinstance(e.get('result'),dict) and e['result'].get('inputs')==inputs and e['result'].get('candidate_digest')==saved['digest']),None)
+    if witness is None:return None
+    try:
+        recovered=copy.deepcopy(saved['candidate']);validator(recovered)
+        if fingerprint(recovered)==saved['digest']:return recovered
+    except (ProgramError,ChainError,KeyError,TypeError,ValueError,IndexError):pass
+    return None
+
+
 def source_binding_task(name):
     return name in SOURCE_BINDING_NODES or name.startswith('adaptive/roster/recipient/')
 
@@ -2285,7 +2316,23 @@ def run_chain(llm,paths,out,*,scenario,period=None,answers=None,resume=True,max_
             exhausted=state.get('adaptive_review_pending',{}).get(name,{})
             if exhausted.get('inputs')==inputs and exhausted.get('epoch')==source_binding_epoch(state) and exhausted.get('effective_repair_exhausted'):
                 raise repairs.effective_repair_error(name,owner,exhausted['effective_repair_reconciliation'],exhausted['plan'],data.get('units'))
-        if adaptive and draft is None and not feedback:
+        transport_resume=adaptive and provider_interrupted_review_resume_allowed(previous,name,inputs,identity)
+        # A validated mapping-facet draft is the latest complete candidate
+        # after any earlier local repair. Prefer it before consulting an old
+        # failure/handoff if the last actual stop was this task's transport.
+        def recover_mapping_pending():
+            nonlocal draft,feedback
+            saved=state.get('adaptive_mapping_pending',{}).get(name,{})
+            recovered=validated_pending_mapping_candidate(saved,state.get('events',[]),name=name,inputs=inputs,identity=identity,
+                    reviewer=checker.name,validator=validator)
+            if recovered is None:return
+            draft=recovered;prior_feedback=feedback
+            if transport_resume:feedback='';state.get('feedback',{}).pop(name,None)
+            event(name+'/分片接续',True,{'candidate_digest':saved['digest'],
+                **({'actual_provider_interruption':True,'older_feedback_digest':fingerprint(prior_feedback)} if transport_resume else {}),
+                'action':'真实相同来源、财务版本及未完成候选；只续跑尚未审核通过的片段'})
+        if is_mapping and draft is None and transport_resume:recover_mapping_pending()
+        if adaptive and draft is None and (not feedback or transport_resume) and not (transport_resume and is_mapping and state.get('adaptive_mapping_pending',{}).get(name)):
             pending=state.get('adaptive_review_pending',{}).get(name,{})
             if pending.get('inputs')==inputs and pending.get('epoch')==source_binding_epoch(state) and isinstance(pending.get('candidate'),dict) and pending.get('digest')==fingerprint(pending['candidate']):
                 try:
@@ -2293,7 +2340,11 @@ def run_chain(llm,paths,out,*,scenario,period=None,answers=None,resume=True,max_
                     if fingerprint(recovered)==pending['digest']:
                         draft=recovered;pending_deep_review=pending;semantic_revisions=int(pending.get('revision_count',1))
                         revised_versions.update(pending.get('progress_digests',[]));revised_versions.add(repairs.candidate_progress(recovered))
-                        event(name+'/修复后审核接续',True,{'plan':pending['plan'],'candidate_digest':pending['digest'],'action':'同源实际修改已通过程序校验，只续跑独立深度复核，不重复编制'})
+                        prior_feedback=feedback
+                        if transport_resume:feedback='';state.get('feedback',{}).pop(name,None)
+                        event(name+'/修复后审核接续',True,{'plan':pending['plan'],'candidate_digest':pending['digest'],
+                            **({'actual_provider_interruption':True,'older_feedback_digest':fingerprint(prior_feedback)} if transport_resume else {}),
+                            'action':'同源实际修改已通过程序校验，只续跑独立深度复核，不重复编制'})
                 except (ProgramError,ChainError,ValueError,TypeError,KeyError,IndexError):pass
                 if pending_deep_review and pending_deep_review.get('route_reconciliation_exhausted'):
                     raise verified_recipient_route_conflict_error(name,pending_deep_review['route_reconciliation'],pending_deep_review['plan'])
@@ -2312,17 +2363,8 @@ def run_chain(llm,paths,out,*,scenario,period=None,answers=None,resume=True,max_
                     feedback=dump(old_error)
                     event(name+'/恢复实际反例',True,{'prior_round':handoff.get('round'),'failure_code':handoff.get('failure_code'),
                         'action':'同一输入的下一轮直接携带上轮真实反例和局部修复步骤；不从无反馈候选重开'})
-        if is_mapping and draft is None and not feedback:
-            saved=state.get('adaptive_mapping_pending',{}).get(name,{})
-            if saved.get('inputs')==inputs and saved.get('identity')==identity and saved.get('reviewer')==checker.name and isinstance(saved.get('candidate'),dict) and saved.get('digest')==fingerprint(saved['candidate']):
-                witness=next((e for e in reversed(state.get('events',[])) if e.get('node')==name+'/分片待审核合同' and e.get('status')=='PASS'
-                    and isinstance(e.get('result'),dict) and e['result'].get('inputs')==inputs and e['result'].get('candidate_digest')==saved['digest']),None)
-                if witness is not None:
-                    try:
-                        recovered=copy.deepcopy(saved['candidate']);validator(recovered)
-                        if fingerprint(recovered)==saved['digest']:
-                            draft=recovered;event(name+'/分片接续',True,{'candidate_digest':saved['digest'],'action':'真实相同来源、财务版本及未完成候选；只续跑尚未审核通过的片段'})
-                    except (ChainError,KeyError,TypeError,ValueError,IndexError):pass
+        if is_mapping and draft is None and (not feedback or transport_resume):
+            if not transport_resume:recover_mapping_pending()
         # A precise human amendment changes only its declared field in the
         # previously accepted contract. Rebinding the entire node would let
         # a model alter unrelated values. It still gets independent review.

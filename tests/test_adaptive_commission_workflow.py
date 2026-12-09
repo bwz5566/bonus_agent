@@ -803,7 +803,8 @@ def test_contradictory_review_changes_protocol_and_obtains_real_independent_verd
     assert real['result']['actual_observation']=={'complete':True,'findings':[],'assessment':'已核对本期原始字段和实际业务键，当前合同没有缺项'} and D(state['basis_view']['pool'])==D('108.8')
 
 
-def test_interrupted_mapping_facets_resume_latest_verified_candidate_without_recompiling(tmp_path):
+@pytest.mark.parametrize('with_old_feedback',[False,True])
+def test_interrupted_mapping_facets_resume_latest_verified_candidate_without_recompiling(tmp_path,with_old_feedback):
     from bonus_agent.llm import LLMError
     class Interrupted(Contracts):
         def __init__(self):super().__init__();self.bad_gross=False;self.changed=False;self.interrupted=False;self.allow_retry=False
@@ -817,7 +818,7 @@ def test_interrupted_mapping_facets_resume_latest_verified_candidate_without_rec
                         self.changed=True
                         return json.dumps({'status':'REVISE','reason':'核对实际列标签','patches':[{'op':'set','path':['datasets',ds,'fields',field,'label'],'value':'已核对的字段'}]},ensure_ascii=False)
                     if not self.allow_retry:
-                        self.interrupted=True;raise LLMError('模拟实际连接中断')
+                        self.interrupted=True;self.interrupted_task=node;raise LLMError('模拟实际连接中断')
                 return json.dumps({'status':'PASS','reason':'实际片段核验通过'},ensure_ascii=False)
             return super().reviewer(msg)
     paths=_write_sources(tmp_path/'materials');out=tmp_path/'case';c=Interrupted()
@@ -825,14 +826,26 @@ def test_interrupted_mapping_facets_resume_latest_verified_candidate_without_rec
     scenario=SimpleNamespace(execution=ADAPTIVE_MODE,files=[],rule_store=None)
     def run():return run_agent(primary,paths,out,scenario=scenario,period='2027-01',max_steps=250)
     ar=run();assert ar.status=='FAILED' and c.interrupted,ar.error
-    before=rv.state_of(cs.load_case(out));pending=before['adaptive_mapping_pending']['scope_mapping']
+    before_case=cs.load_case(out);before=rv.state_of(before_case);pending=before['adaptive_mapping_pending']['scope_mapping']
     assert pending['revisions']==1 and 'scope_mapping' not in before['receipts']
     assert pending['digest']==fingerprint(pending['candidate'])
+    if with_old_feedback:
+        # Reproduce the real observed persisted state of a provider-outcome
+        # interruption after earlier candidate feedback was superseded.
+        old={'identified':'先前候选漏绑字段','owner':'scope_mapping','kind':'binding','details':{'task':'scope_mapping'}}
+        before.setdefault('feedback',{})['scope_mapping']=json.dumps(old,ensure_ascii=False)
+        stop=next(e for e in reversed(before['events']) if e['node']=='stop')
+        stop['result']={'category':'provider','failure_code':'provider_outcome_unknown','item':c.interrupted_task,
+                        'identified':'模拟接口连接中断，保留已预留预算'}
+        before_case['rounds'][-1]['failure_context']=deepcopy(stop['result'])
+        cs.save_case(out,before_case)
     c.allow_retry=True
     ar=run();assert ar.status=='AWAITING_TOTAL_CONFIRMATION',ar.error
     after=rv.state_of(cs.load_case(out));assert after['receipts']['scope_mapping']['output']==pending['digest']
     assert 'scope_mapping' not in after['adaptive_mapping_pending']
     assert any(e['round']==2 and e['node']=='scope_mapping/分片接续' for e in after['events'])
+    if with_old_feedback:
+        assert any(e['round']==2 and e['node']=='scope_mapping/分片接续' and e['result'].get('actual_provider_interruption') is True for e in after['events'])
     assert not any(e['round']==2 and e['node'] in ('scope_mapping/解析','scope_mapping/独立复核') for e in after['events'])
     assert any(e['round']==2 and e['node'].startswith('scope_mapping/review_facets/') and e['node'].endswith('/重验') for e in after['events'])
     assert D(after['basis_view']['pool'])==D('108.8')
