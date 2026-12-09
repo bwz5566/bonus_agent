@@ -182,3 +182,16 @@ def test_more_than_three_distinct_valid_report_revisions_complete_formal_run(tmp
     assert c.reports==5 and deep_receipt(s['receipts'][node])
     assert sum(e['node']==node+'/修复待深度复核' for e in s['events'])==5
     assert len([c for c in s['specs'][node]['columns'] if '独立核验列' in c['label']])==5
+def test_review_advice_accepts_only_harmless_redundant_metadata():
+    from copy import deepcopy
+    import pytest
+    from bonus_agent.adaptive_audit import review_advice
+    from bonus_core.engine.adaptive import ProgramError
+    plain={'cause':'实际源列的聚合范围不同','change':'同一对象使用已确认的键重算','checks':['全部对象复核','与原始范围核对']}
+    for extra in ({'另外':None},{'checks_len':2},{'checks_count':2,'note':None},{'check_count':2}):
+        actual={'repair_advice':{**plain,**extra}};unchanged=deepcopy(actual)
+        assert review_advice(actual,required=True)==plain
+        assert actual==unchanged  # retain the actual response for audit
+    for extra in ({'checks_len':3},{'checks_len':True},{'checks_len':'2'},{'other':'未经确认的金额'},{'alternate_patch':{'value':0}}):
+        with pytest.raises(ProgramError):review_advice({'repair_advice':{**plain,**extra}},required=True)
+    with pytest.raises(ProgramError):review_advice({'repair_advice':{'cause':'实际原因','checks_len':0,'checks':[]}},required=True)

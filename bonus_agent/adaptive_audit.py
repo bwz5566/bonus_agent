@@ -41,7 +41,18 @@ def review_advice(reply,*,required=False,owner='project_policy',task='review'):
     value=reply.get('repair_advice') if isinstance(reply,dict) else None
     if value is None and not required:return None
     def text(v,limit):return isinstance(v,str) and 0<len(v.strip())<=limit
-    if (not isinstance(value,dict) or set(value)!={'cause','change','checks'} or not text(value['cause'],500)
+    keys={'cause','change','checks'}
+    # The advice is explanatory evidence, never an executable patch. Models
+    # occasionally add null presentation placeholders or a redundant count
+    # of actual checks even when all three required fields are valid. Do
+    # not pay for another semantic review solely for those no-op fields.
+    # Keep the original response in the audit log; use only the validated
+    # canonical fields for planning. Unknown substantive fields or a wrong
+    # count are still a protocol error, not silently discarded evidence.
+    def harmless_extra(k,v):
+        return v is None or (k in ('checks_len','checks_count','check_count') and type(v) is int
+            and isinstance(value.get('checks'),list) and v==len(value['checks']))
+    if (not isinstance(value,dict) or not keys<=set(value) or any(not harmless_extra(k,v) for k,v in value.items() if k not in keys) or not text(value['cause'],500)
             or not text(value['change'],600) or not isinstance(value['checks'],list) or not 1<=len(value['checks'])<=4
             or any(not text(v,300) for v in value['checks'])):
         raise ProgramError('独立深度审核缺少可执行修改建议或具体复验条件：须提供repair_advice中的cause、change、checks',
