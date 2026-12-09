@@ -20,6 +20,61 @@ def unused_data_sheets(inventory,datasets):
     return {sid for sid,d in inventory['sheets'].items() if d['kind'] in ('data','mixed')}-used
 
 
+def routed_rule_sheet_evidence(cat,inventory,units,proposals,rules):
+    """Prove that a rule-only worksheet is already in the actual rule graph.
+
+    A reviewed inventory label alone is not proof: every nonempty physical
+    row must have the current original unit and its reviewed disposition.
+    Operative clauses stay routed to their actual calculation/roster owners.
+    Mixed/partial/ambiguous data sheets have no such shortcut.
+    """
+    from bonus_agent.commission_sources import string
+    by_location={}
+    for uid,unit in units.items():
+        if not unit.get('authority') and isinstance(unit.get('where'),str):
+            by_location.setdefault((unit.get('file'),unit['where'],normalized(unit.get('text',''))),[]).append(uid)
+    by_unit={}
+    for rid,r in rules.items():by_unit.setdefault(r.get('unit'),{})[rid]=r.get('phase')
+    result={}
+    for sid,meta in inventory['sheets'].items():
+        if meta.get('kind')!='rule' or sid not in cat.sheets:continue
+        sh=cat.sheets[sid];rows=[];valid=True
+        for n,line in enumerate(sh.rows,1):
+            raw=' | '.join(string(sh.literal(n,col,display=True)) for col,v in enumerate(line,1) if v is not None).strip()
+            if not raw:continue
+            where=f'{sh.name}!{n}';matches=by_location.get((sh.file,where,normalized(raw)),[])
+            if len(matches)!=1:valid=False;break
+            uid=matches[0];p=proposals.get(uid);actual=by_unit.get(uid,{})
+            if not isinstance(p,dict):valid=False;break
+            disposition=p.get('disposition')
+            if disposition in ('operative','output'):
+                if not p.get('clauses') or not actual:valid=False;break
+            elif disposition=='context':
+                if p.get('clauses') or not p.get('reason'):valid=False;break
+            else:valid=False;break
+            rows.append({'physical_row':n,'unit':uid,'disposition':disposition,'actual_rule_owners':actual})
+        if valid and rows and any(r['actual_rule_owners'] for r in rows):
+            result[sid]={'file':sh.file,'sheet':sh.name,'inventory_kind':'rule','actual_nonempty_rows':len(rows),'actual_rule_rows':rows,
+                         'rule_processing_retained':True,'eligible_for_context_sources':False,
+                         'meaning':'原件逐非空行已进入本版规则识别与执行责任图；不是缺失业务数据表，不重新登记辅助用途。人员阶段的原文仍须由实际人员公式和独立审核完整覆盖。若原文需要实际制度表参数关联，照常建立lookup，不省略。'}
+    return result
+
+
+def normalize_routed_rule_sheet_context_proposals(proposed,proof):
+    """Remove only a non-executable duplicate rule-sheet classification.
+
+    No dataset, sheet, rule, result or approval is changed. Unknown, mixed,
+    still-unverified and actual missing-data entries remain for validation.
+    """
+    if not isinstance(proposed,dict):return []
+    changes=[]
+    for sid in sorted(set(proposed)&set(proof)):
+        if not proof[sid].get('rule_processing_retained') or proof[sid].get('eligible_for_context_sources') is not False:continue
+        changes.append({'sheet':sid,'rejected_duplicate_context_declaration':proposed.pop(sid),'actual_rule_source_proof':proof[sid],
+                        'datasets_and_rules_unchanged':True})
+    return changes
+
+
 def _cited(d):
     refs=set(d.get('rules',[]))|set(d.get('grain',{}).get('rules',[]))
     for f in d.get('fields',{}).values():refs.update(f.get('rules',[]))

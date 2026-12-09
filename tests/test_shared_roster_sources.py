@@ -7,6 +7,52 @@ from hypothesis import given, strategies as st
 
 from bonus_agent.adaptive_primary import DIRECT, apply_primary_contract, direct_primary_recipient_contract
 from bonus_agent.adaptive_role_matrix import recognize_native_recipients, recipient_worked_examples,proven_existing_native_roster
+
+
+def test_missing_physical_share_projection_preserves_real_nonempty_zero_and_blank_and_approved_basis():
+    from copy import deepcopy
+    from decimal import Decimal
+    from bonus_agent.adaptive_role_matrix import complete_physical_single_role_pairs
+    from bonus_agent.adaptive_sources import read_datasets
+    from bonus_agent.commission_sources import Catalog,Sheet
+    c=Catalog([]);c.sheets={'S1':Sheet('S1','本期名单.xlsx','名单',[('月份','订单号','工程负责人','个人份额','审核员','个人份额'),
+            ('202701','a','甲','35%','丁','100%'),('202701','b','乙','0%','丁','100%'),('202701','c','丙',None,'丁','100%')])}
+    keys={'m':{'kind':'month','nullable':False},'order':{'kind':'id','nullable':False}}
+    ds={'official':{'label':'已经审核的名单键与姓名视图','purpose':'lookup','fields':{**keys,'design':{'kind':'text','nullable':True},
+        'reviewer':{'kind':'text','nullable':True},'review_share':{'kind':'ratio','nullable':True,'unit':'raw'}},
+        'sources':[{'sheet':'S1','header_row':1,'columns':{'m':'A','order':'B','design':'C','reviewer':'E','review_share':'F'}}],
+        'grain':{'kind':'unique','keys':['m','order'],'duplicates':'error'},'rules':['R1']}}
+    matrix={'rows':{'design':{'source_label':'工程负责人'},'review':{'source_label':'审核员'}}}
+    rules={'R1':{'phase':'roster','quote':'按项目匹配工程负责人和审核员名单，按《本期名单.xlsx》C列姓名与D列比例实际分配。'},
+           'R2':{'phase':'roster','quote':'分配比例为空值时，指定100%。'},'R3':{'phase':'roster','quote':'角色为空时归为未分配。'}}
+    basis={'key_fields':['m','order'],'projects':{k:{'key_values':{'m':'202701','order':k}} for k in ('a','b','c')}}
+    before=deepcopy(ds);new,proof=complete_physical_single_role_pairs(c,matrix,rules,ds,basis,period='202701');assert ds==before and len(new)==1
+    name,spec=next(iter(new.items()));p=proof[name];assert p['matched_exactly_once']==3 and len(p['actual_role_pairs'])==1
+    pair=p['actual_role_pairs'][0];assert pair['name_column']=='C' and pair['share_column']=='D' and pair['explicit_nonempty_share_cells']==2
+    assert spec['sources'][0]['columns']=={'m':'A','order':'B','design':'C','actual_share_D':'D'}
+    values=read_datasets(c,new,period='202701',owner='roster')[0][name].rows
+    assert [r.values['actual_share_D'] for r in values]==[Decimal('.35'),Decimal(0),None]
+    actual=recognize_native_recipients(c,matrix,rules,{**ds,**new},basis,period='202701')
+    assert actual['design']['recipients']['dataset']==name and actual['design']['recipients']['pairs']==[{'name':'design','share':'actual_share_D'}]
+    assert actual['review']['recipients']['dataset']=='official'
+    assert complete_physical_single_role_pairs(c,matrix,rules,{**ds,**new},basis,period='202701')==({},{})
+    # Never infer bare numeric unit/role identity, resolve duplicate rows,
+    # or choose between competing roster views using a desired total.
+    assert complete_physical_single_role_pairs(c,matrix,{k:v for k,v in rules.items() if k!='R1'},ds,basis,period='202701')==({},{})
+    assert complete_physical_single_role_pairs(c,matrix,rules,{**ds,'another':deepcopy(ds['official'])},basis,period='202701')==({},{})
+    original=c.sheets['S1'];rows=original.rows
+    for variant in ([rows[0],('202701','a','甲',35,'丁','100%'),*rows[2:]], [*rows,rows[1]], rows[:-1]):
+        c.sheets['S1']=Sheet('S1','本期名单.xlsx','名单',variant)
+        assert complete_physical_single_role_pairs(c,matrix,rules,ds,basis,period='202701')==({},{})
+    c.sheets['S1']=original
+    # The current original may designate the roster by its unique literal
+    # title rather than spelling out the file extension/column letters.
+    c.sheets['S1']=Sheet('S1','本月-工程人员分配名单与比例.xlsx','名单',rows)
+    title_rules={**rules,'R1':{**rules['R1'],'quote':'工程人员分配名单与比例：按项目匹配工程负责人和审核员名单，按实际比例分配。'}}
+    named,proven=complete_physical_single_role_pairs(c,matrix,title_rules,ds,basis,period='202701')
+    assert named and next(iter(proven.values()))['actual_role_pairs'][0]['actual_source_authority']['unique_literal_source_title']
+    c.sheets['S2']=Sheet('S2','另一版本-工程人员分配名单与比例.xlsx','名单',rows)
+    assert complete_physical_single_role_pairs(c,matrix,title_rules,ds,basis,period='202701')==({},{})
 from bonus_agent.adaptive_sources import compile_inputs,read_datasets
 from bonus_agent.commission_sources import Catalog, Sheet
 from bonus_core.engine.adaptive import CalculationProgram, ProgramError

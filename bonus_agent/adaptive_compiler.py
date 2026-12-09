@@ -5162,6 +5162,17 @@ def replay_settlement(catalog,saved,roster,period,*,basis=None,overrides=(),attr
         p,current,obligations,base_datasets,fragment=prepared;datasets=deepcopy(base_datasets)
         if getattr(p,'_basis',None) is not current:raise ProgramError('人员续算上下文不是当前完整核验的项目快照',owner='roster')
     if basis is not None and basis is not current and fingerprint(basis)!=fingerprint(current):raise ProgramError('分配前项目金额、规则及来源回执发生变化',owner='roster')
+    if projection_proof:=roster.get('source_pair_projection_proof'):
+        from bonus_agent.adaptive_role_matrix import complete_physical_single_role_pairs
+        native_rules=_clauses_for(obligations,'roster');native_matrix=recognize_role_matrix(catalog,rule_units(catalog,saved['inventory']),native_rules)
+        expected,actual=complete_physical_single_role_pairs(catalog,native_matrix,native_rules,datasets,current,period=period)
+        if actual!=projection_proof or any(roster['datasets'].get(k)!=v for k,v in expected.items()):
+            raise ProgramError('已保存人员独立投影不能按本批实际名单的完整键、相邻姓名/比例列和实际单位重现；须重新绑定人员来源，不重算已确认项目。',owner='roster',kind='binding',details={'failure_code':'native_roster_pair_projection'})
+        for name,witness in actual.items():
+            for pair in witness['actual_role_pairs']:
+                rec=roster['roles'].get(pair['role'],{}).get('recipients',{})
+                if rec.get('dataset')!=name or not any(p.get('name')==pair['name_field'] and p.get('share')==pair['share_field'] for p in rec.get('pairs',[])):
+                    raise ProgramError('真实名单中的角色比例列已补齐，但人员公式没有使用这对实际姓名/份额字段；例如非空50%不能被空白默认100%代替。',owner='roster',kind='coverage',rules=pair['rules'],details={'failure_code':'native_roster_pair_unused','actual_pair':pair,'actual_recipient':rec})
     _merge_map(datasets,roster['datasets'],'名单数据集','roster')
     from bonus_agent.adaptive_material_disposition import validate_context_sources
     context_proof=validate_context_sources(catalog,saved['inventory'],datasets,obligations,roster.get('context_sources',{}))
@@ -5302,6 +5313,7 @@ def replay_settlement(catalog,saved,roster,period,*,basis=None,overrides=(),attr
                 **({'existing_mapping_proof':native['existing_mapping_proof']} if native.get('existing_mapping_proof') else {})}
     settlement['input_parameter_evidence']={k:v for k,v in p.inputs.parameter_evidence.items() if k not in current['parameter_evidence']}
     if context_proof:settlement['source_dispositions']=context_proof
+    if projection_proof:settlement['source_pair_projection_proof']=deepcopy(projection_proof)
     return p,current,settlement,obligations
 
 
@@ -7061,13 +7073,35 @@ class AdaptiveCompiler:
         source_direct=source_direct if separate else None
         attribution_rules=assignment_rules if separate else rules
         profile=_binding_context(self.catalog,saved['inventory'],'roster')
+        from bonus_agent.adaptive_material_disposition import (routed_rule_sheet_evidence,normalize_routed_rule_sheet_context_proposals,
+            unused_data_sheets)
+        rule_sheet_proof=routed_rule_sheet_evidence(self.catalog,saved['inventory'],units,saved['clause_proposals'],obligations)
+        # The data-disposition domain and the rule-source domain are disjoint.
+        # A real rule worksheet can still supply an explicitly required lookup,
+        # but is not a missing data sheet just because it has no row dataset.
+        data_profiles=[p for p in profile if p['material_kind'] in ('data','mixed')]
+        rule_profiles=[p for p in profile if p['material_kind']=='rule']
+        unbound_data=unused_data_sheets(saved['inventory'],datasets)
+        context_domain=sorted(sid for sid in unbound_data if saved['inventory']['sheets'][sid]['kind']=='data')
+        empty_context_fields=[{'path':['context_sources'],'value':{},'source':{'kind':'actual_empty_context_sheet_domain',
+            'eligible_context_sheet_ids':context_domain,'actual_unbound_data_sheets':sorted(unbound_data),
+            'already_routed_rule_sheet_ids':sorted(rule_sheet_proof),'meaning':'现有原件分类及数据绑定证明无合法辅助数据待登记；不能另建规则说明的辅助用途。'}}] if not context_domain else []
         matrix=recognize_role_matrix(self.catalog,units,attribution_rules) if not separate else None
+        from bonus_agent.adaptive_role_matrix import complete_physical_single_role_pairs
+        pair_projection,pair_proof=complete_physical_single_role_pairs(self.catalog,matrix,attribution_rules,datasets,basis,period=self.period) if not overrides and not direct_grain else ({},{})
+        pair_readonly_fields=[{'path':['datasets',k],'value':deepcopy(v),'source':pair_proof[k]} for k,v in pair_projection.items()]
         mapping_proofs={}
         def valid_map(v,*,propose_context=False):
             # Non-executable explanatory text is not a new dataset field.
             if isinstance(v,dict) and isinstance(v.get('notes'),str):v.pop('notes')
             contract(v,required=('datasets',),optional=('context_sources',),label='人员源绑定',owner='roster')
             try:
+                if not isinstance(v['datasets'],dict) or not isinstance(v.get('context_sources',{}),dict):
+                    raise ProgramError('人员绑定的datasets和context_sources必须分别是对象：datasets登记实际人员数据集合同，context_sources仅允许尚未绑定的纯数据工作表ID；规则说明不是待补数据。',owner='roster',kind='contract',details={'failure_code':'roster_mapping_shape','eligible_context_sheet_ids':context_domain})
+                for name,spec in pair_projection.items():
+                    if name in v['datasets'] and v['datasets'][name]!=spec:
+                        raise ProgramError('程序已从实际名单完整键与相邻比例列证明此独立人员投影；不能改写其物理字段或份额单位',owner='roster',kind='binding',dataset=name,details={'actual_projection':pair_proof[name]})
+                    v['datasets'][name]=deepcopy(spec)
                 if identities:=normalize_dataset_source_identities(self.catalog,v['datasets'],owner='roster'):
                     self.event('adaptive/roster/physical_sheet_identities',True,{'resolved_sources':identities,'reason':'仅恢复实际唯一来源ID，不修改人员、比例或金额。'})
                 from bonus_agent.adaptive_material_disposition import (validate_context_sources,normalize_redundant_context_producers,
@@ -7076,8 +7110,16 @@ class AdaptiveCompiler:
                 changes={k:p for k,p in grain_proofs.items() if p['before_grain']!=p['effective_grain']}
                 if changes:self.event('adaptive/roster/actual_wide_grain_verified',True,{'actual_changes':changes,
                     'action':'按真实当前完整项目键严格读原件，所有项目恰好匹配一行后才将宽名单登记为unique/error；不猜测未来重复或改变人员份额。此候选仍须真实独立审核。'})
+                # Parse the proposed datasets before any material-closure or
+                # physical-producer traversal; malformed JSON must generate a
+                # typed mapping diagnostic, never a low-level index error.
+                read_datasets(self.catalog,v['datasets'],period=self.period,owner='roster')
                 data=deepcopy(datasets);_merge_map(data,v['datasets'],'人员数据集','roster')
                 context=v.get('context_sources',{})
+                if changes:=normalize_routed_rule_sheet_context_proposals(context,rule_sheet_proof):
+                    self.event('adaptive/roster/already_routed_rule_sheet',True,{'actual_changes':changes,
+                        'action':'按实际原件非空行和本版规则合同证明该工作表已纳入规则；只撤销错误的辅助数据登记，不改规则、数据集、财务金额或审批。'})
+                    if not context:v.pop('context_sources',None)
                 if changes:=normalize_redundant_context_producers(self.catalog,saved['inventory'],data,obligations,context):
                     self.event('adaptive/roster/context_source_evidence_normalized',True,{'actual_changes':changes,
                         'action':'只移除已有真实权威生产来源完全覆盖的无独立原文依据或同原件纯键投影重复证据引用；所有实际数据集、原件、规则和金额保留，辅助用途仍须独立审核。'})
@@ -7089,10 +7131,11 @@ class AdaptiveCompiler:
                 _validate_data_use(saved['inventory'],data,complete=True,context_sources=context_proof)
                 from bonus_agent.adaptive_sources import validate_row_scope_authority
                 validate_row_scope_authority(data,obligations,owner='roster')
-                read_datasets(self.catalog,v['datasets'],period=self.period,owner='roster')
                 if propose_context:
+                    if empty_context_fields:v['context_sources']={}
                     proof=material_disposition_review_evidence(self.catalog,saved['inventory'],data,obligations,context)
                     mapping_proofs.clear();mapping_proofs[fingerprint(v)]={'candidate_digest':fingerprint(v),'complete_actual_material_disposition':proof,
+                        'actual_rule_sources_already_routed':rule_sheet_proof,'eligible_context_sheet_ids':context_domain,'actual_missing_roster_pair_projections':pair_proof,
                         'actual_current_wide_roster_grains':grain_proofs,'actual_source_validation_only':True,'independent_review_still_required':True}
             except ProgramError as exc:
                 exc.owner='roster';raise
@@ -7126,8 +7169,9 @@ class AdaptiveCompiler:
         from bonus_agent.adaptive_reference_evidence import explicit_recipient_sources
         reuse=proven_existing_native_roster(self.catalog,matrix,attribution_rules,datasets,basis,saved['inventory'],period=self.period,
             actual_data=prepared[0].inputs.datasets if prepared else None) if not overrides and not direct_grain else None
+        if pair_projection:reuse=None  # a real new recipient-only projection is not an unchanged existing mapping
         self.state.pop('adaptive_existing_roster_mapping_proof',None)
-        context_options=context_source_options(self.catalog,saved['inventory'],datasets,obligations)
+        context_options={sid:p for sid,p in context_source_options(self.catalog,saved['inventory'],datasets,obligations).items() if sid in context_domain}
         named_recipients=explicit_recipient_sources(self.catalog,obligations)
         if reuse:
             mapping={'datasets':{}};valid_map(mapping)
@@ -7136,13 +7180,18 @@ class AdaptiveCompiler:
             self.state['specs'][task]=deepcopy(mapping);self.state['receipts'][task]=receipt;self.state.setdefault('task_owners',{})[task]='roster'
             self.state['adaptive_existing_roster_mapping_proof']=deepcopy(reuse)
             self.event(task+'/existing_physical_roster',True,{'receipt':receipt,'actual_proof':reuse,'action':'复用实际已审核原件字段，不改变已确认基数或人员业务规则；继续原生角色绑定及独立审核。'})
-        else:mapping=self.ask('adaptive/roster/mapping','roster',{'period':self.period,'rules':_compact(rules),'physical_sheets':profile,'already_bound':_schema_summary(datasets),'project_keys':basis['key_fields'],
+        else:mapping=self.ask('adaptive/roster/mapping','roster',{'period':self.period,'rules':_compact(rules),'physical_sheets':data_profiles,'physical_rule_lookup_sheets':rule_profiles,
+            'actual_rule_sources_already_routed':rule_sheet_proof,'eligible_context_sheet_ids':context_domain,'unbound_actual_data_sheets':sorted(unbound_data),
+            'program_verified_missing_pair_projections':{k:{'dataset_contract':v,'physical_proof':pair_proof[k]} for k,v in pair_projection.items()},
+            'already_bound':_schema_summary(datasets),'project_keys':basis['key_fields'],
             **({'actual_recipient_source_authorities':named_recipients} if named_recipients else {}),**({'unbound_material_purpose_options':context_options} if context_options else {})},
             '只绑定尚未登记的人员及份额真实来源。总额已经确认，不修改项目规则或人员金额。已有数据集中实际人员主表、参数和身份字段应直接复用，不重复绑定。原先只有项目键视图时可建立同一实际原件的独立完整姓名/份额投影视图，不能使用历史底稿金额，也不要读取未使用的公式列。可按人员唯一ID或明确的姓名口径，支持长表、宽表、多个名单源和各角色不同粒度。'
-            '对于还有未绑定的工作表，先核对其真实用途；若是本期原文未要求直接读取、且已有实际数据集完成对应取数的辅助表，可以提交context_sources:{实际S编号:{"reason":"核对实际原件和规则，具体解释为何只是辅助资料，不声明金额相等","covered_by":[真实已绑定数据集ID],"rule_ids":[对应真实取数条款ID]}}。covered_by仅列具有实际共同字段及直接原文依据的生产者；同原件纯键视图或只共享月收入等字段但没有对应授权的其他数据集不是额外辅助证据。程序归并这种证据引用不删除上游数据集、金额、原文或辅助原件；不能因相同表头推定单元格、份额或金额相同。程序检查所有真实表、原文、实际共同字段和数据集；独立审核须明确核对每个辅助用途，存在真正来源冲突时交财务或回责任节点修复，绝不能排除原文指定的表、全表质量义务或借此删减必要数据。'
+            '若program_verified_missing_pair_projections非空，程序已证明同一原名单的实际完整键、缺失角色姓名与紧邻比例列，且实际非空比例都有明确单位；这些真实独立读取会自动加入本节点datasets，不需要重新声明或复制一套相同角色。既有基数合同不变。请只补其余真正缺少的来源。'
+            '材料职责已经过本期审核。physical_rule_lookup_sheets是规则原件，不是待绑定数据；actual_rule_sources_already_routed中已逐行证明原文进入实际责任节点，不能另放context_sources，也不需将规则文字改造成无用数据集；其中真实人员规则继续执行，原文明示实际行级制度取值时才建立lookup。context_sources的键只能取eligible_context_sheet_ids（尚未绑定的纯数据工作表）；这个列表为空就省略context_sources。混合表、已使用的表、规则表、其他ID均不可登记辅助用途。'
+            '对于该列表中尚未绑定且本期原文未要求直接读取、已有实际数据集完成对应取数的辅助数据表，可以提交context_sources:{实际S编号:{"reason":"核对实际原件和规则，具体解释为何只是辅助资料，不声明金额相等","covered_by":[真实已绑定数据集ID],"rule_ids":[对应真实取数条款ID]}}。covered_by仅列具有实际共同字段及直接原文依据的生产者；同原件纯键视图或只共享月收入等字段但没有对应授权的其他数据集不是额外辅助证据。程序归并这种证据引用不删除上游数据集、金额、原文或辅助原件；不能因相同表头推定单元格、份额或金额相同。程序检查所有真实表、原文、实际共同字段和数据集；独立审核须明确核对每个辅助用途，存在真正来源冲突时交财务或回责任节点修复，绝不能排除原文指定的表、全表质量义务或借此删减必要数据。'
             +DATASET_HELP+'\n输出{"datasets":{...},"context_sources":{...}}；没有辅助判定可省context_sources，已有全部所需数据或制度明确待分配，可返回空 datasets。',lambda v:valid_map(v,propose_context=True),
-            candidate_evidence=lambda v:mapping_proofs.get(fingerprint(v)),
-            review_instructions='独立审核当前人员数据集、实际源身份、完整项目键、名单与比例字段、期间和辅助材料用途。program_verified_candidate_evidence是当前候选实际程序校验后的证据，不是旧金额或通过结论。actual_current_wide_roster_grains证明当前真实原件每项目恰好一行，不推断未来数据粒度。complete_actual_material_disposition列出所有必须登记的实际物理数据表及当前实际生产者、共同字段和直接原文授权；辅助表没有直接取数义务才可作为辅助，授权应指向实际生产者而非要求其直接指定辅助表。不能仅删除辅助用途而留下未登记真实数据表，不能用泛化项目匹配文字替代实际指定来源的原文；若发现辅助材料实际为必读、存在冲突或有未绑定必要字段，请指出具体原件、原文、实际字段并给出可验证替代绑定。程序的证明不替代独立业务判断，实际真实反例请继续修订。只核对本节点人员来源，不修改已确认项目金额。')
+            candidate_evidence=lambda v:mapping_proofs.get(fingerprint(v)),review_readonly_fields=empty_context_fields+pair_readonly_fields,
+            review_instructions='独立审核当前人员数据集、实际源身份、完整项目键、名单与比例字段、期间和辅助材料用途。program_verified_candidate_evidence是当前候选实际程序校验后的证据，不是旧金额或通过结论。eligible_context_sheet_ids是辅助数据登记唯一合法范围；actual_rule_sources_already_routed逐行证明这些规则已进入本版规则合同，不能要求加入context_sources或将文字规则重新建成业务数据集；人员规则仍须后续执行。只有原文明确实际制度行关联才绑定lookup。若规则原件确有未处理的实质条件，指出对应原文及责任节点，不要求伪造辅助表。actual_current_wide_roster_grains证明当前真实原件每项目恰好一行，不推断未来数据粒度。complete_actual_material_disposition列出所有必须登记的实际物理数据表及当前实际生产者、共同字段和直接原文授权；辅助表没有直接取数义务才可作为辅助，授权应指向实际生产者而非要求其直接指定辅助表。不能仅删除辅助用途而留下未登记真实数据表，不能用泛化项目匹配文字替代实际指定来源的原文；若发现辅助材料实际为必读、存在冲突或有未绑定必要字段，请指出具体原件、原文、实际字段并给出可验证替代绑定。程序的证明不替代独立业务判断，实际真实反例请继续修订。只核对本节点人员来源，不修改已确认项目金额。')
         data=deepcopy(datasets);_merge_map(data,mapping['datasets'],'人员数据集','roster')
         validated={}
         # A role list is dynamic. The policy phase needs its own complete
@@ -7173,7 +7222,7 @@ class AdaptiveCompiler:
                     if len(pairs)==1 and not pairs[0].get('share') and rec.get('missing')=='error' and role.get('rate')==1:
                         rec['missing_share']='single';rec['default_share']=1
                 coverage(obligations,{'roster':v},phases=['roster'],required_ids=set(attribution_rules),formula_bindings=v['formula_bindings'],roles=v['roles'],metrics=fragment['metrics'],parameters=fragment['parameters'],keys=basis['key_fields'])
-            candidate={**v,'datasets':mapping['datasets'],**({'context_sources':mapping['context_sources']} if mapping.get('context_sources') else {}),**({'source_direct_attribution':source_direct} if source_direct else {})}
+            candidate={**v,'datasets':mapping['datasets'],**({'context_sources':mapping['context_sources']} if mapping.get('context_sources') else {}),**({'source_direct_attribution':source_direct} if source_direct else {}),**({'source_pair_projection_proof':pair_proof} if pair_proof else {})}
             result=replay_settlement(self.catalog,saved,candidate,self.period,basis=basis,overrides=overrides,attribution_only=v.get('person_program_required',False),prepared=prepared)
             if not v.get('person_program_required',False):validated.clear();validated[fingerprint(candidate)]=result
         role_context=_source_context(self.catalog,units,attribution_rules)
@@ -7190,7 +7239,7 @@ class AdaptiveCompiler:
             '\n输出{"roles":{"角色ID":{"label":"角色名称","rate":真实角色系数表达式,"rules":[条款ID],"recipients":{"kind":"rows/columns","dataset":"实际名单数据集","match":{"名单字段":{"key":"项目键"}},"where":可选行条件,"pairs":[{"name":"姓名字段","id":"可选员工唯一ID字段","share":"可选个人比例字段"}],"text_share":"可选姓名加百分比优先文字字段","missing_share":"single/equal/remaining_equal/error","default_share":仅single必填的比例表达式,"missing":"pending/error","duplicates":"error/identical/sum","pending_label":"仅missing=pending时必填，实际待分配名称","rules":[条款ID]}}},"rounding":{"when":"after_sum/per_record/none","digits":整数,"rules":[条款ID]},"rules":[全局分配规则ID],"parameters":{...},"schedules":{...},"formula_bindings":{...}}。'
             '额外字段：distribution_kind="roles/direct"、person_program_required=true/false。归属阶段无独立舍入规则时rounding.when="none"。确无实名名单的角色可用 recipients={"kind":"pending","label":"实际待分配类别","rules":[条款ID]}。每个角色都要明确缺值和剩余份额，不能默认按旧名单。明示项目金额×角色率×个人比例的公式可绑定target="settlement_contribution"，symbols分别引用@alloc/@role_rate/@share。'
             '若stage_contract.separate_direct_person_calculation=true，只编制当前实际单一归属，distribution_kind=direct、person_program_required=true，禁止把后续人员公式或全员汇总写进本节点。若有program_proved_direct_attribution，程序已按真实原文及唯一物理对象证明直接归属合同；审查实际物理键和身份即可，不新增分配权重、人员公式或参数。若归属源只有员工唯一编号，可将真实编号字段同时用作当前贡献记录的name/id，后续人员主表提供真实姓名。每个主对象须按实际键精准匹配其本人，不把全表当名单。无明示归属算式时formula_bindings={}；不要把已确定的后续步骤当业务问题。',valid_roster,**({'archive_epoch':'direct-attribution-stage-v3' if source_direct else 'direct-attribution-stage-v2'} if separate else {}))
-        full={**roster,'datasets':mapping['datasets'],**({'context_sources':mapping['context_sources']} if mapping.get('context_sources') else {}),**({'source_direct_attribution':source_direct} if source_direct else {})}
+        full={**roster,'datasets':mapping['datasets'],**({'context_sources':mapping['context_sources']} if mapping.get('context_sources') else {}),**({'source_direct_attribution':source_direct} if source_direct else {}),**({'source_pair_projection_proof':pair_proof} if pair_proof else {})}
         if full.get('person_program_required'):
             _,_,attribution,_=replay_settlement(self.catalog,saved,full,self.period,basis=basis,overrides=overrides,attribution_only=True,prepared=prepared)
             def person_contract(v):
@@ -7534,6 +7583,7 @@ class AdaptiveCompiler:
             payload['actual_shared_rounding_proof']={'approved_primary':basis['shared_rounding_proof'],'person':settlement['shared_rounding_proof']}
         if settlement.get('source_direct_attribution'):payload['actual_direct_attribution_proof']=settlement['source_direct_attribution']
         if settlement.get('source_primary_attribution'):payload['actual_primary_identity_handoff']=settlement['source_primary_attribution']
+        if settlement.get('source_pair_projection_proof'):payload['actual_recipient_source_pair_projections']=settlement['source_pair_projection_proof']
         if settlement.get('recipient_worked_examples'):payload['actual_recipient_worked_examples']=settlement['recipient_worked_examples']
         payload['approved_project_amounts']=[{'key':k,**{f:basis['projects'][k][f] for f in ('total','payable','alloc','destinations') if f in basis['projects'][k]}} for k in selected]
         if personal:=settlement.get('person_basis'):

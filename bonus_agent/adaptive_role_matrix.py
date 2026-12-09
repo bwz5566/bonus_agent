@@ -700,6 +700,113 @@ def proven_existing_native_roster(catalog,matrix,rules,datasets,basis,inventory,
             'all_actual_data_sheets_bound':True,'source_mapping_only':True,'requires_actual_recipient_policy_and_all_amount_review':True}
 
 
+def complete_physical_single_role_pairs(catalog,matrix,rules,datasets,basis,*,period):
+    """Add only missing adjacent scalar share columns on an actual roster.
+
+    The approved basis view is immutable. A separate recipient-only projection
+    includes the same complete physical key and just the previously incomplete
+    name/share pairs. It does NOT duplicate already complete roles. The source
+    must be explicitly named by current recipient rules and each role must be
+    named in the actual matching rule. Nonempty shares need an explicit
+    percentage/per-mille representation; no magnitude-based unit inference.
+    All current keys must be covered by exactly one real original row.
+    """
+    from pathlib import Path
+    from openpyxl.utils import column_index_from_string,get_column_letter
+    from bonus_agent.adaptive_reference_evidence import explicit_recipient_sources
+    from bonus_agent.adaptive_sources import read_datasets
+    from bonus_core.data.numeric import normalize_number
+    if not matrix or not basis.get('projects'):return {},{}
+    keys=list(basis['key_fields']);wanted={tuple(p['key_values'][k] for k in keys) for p in basis['projects'].values()}
+    authorities=explicit_recipient_sources(catalog,rules)
+    physical_files={s.file for s in catalog.sheets.values()}
+    default=[rid for rid,r in rules.items() if re.search(r'(?:比例|份额).*(?:空值|为空|缺失).*(?:100%|百分之百)',semantic_label(r['quote'])) and not r.get('formula')]
+    if not default:return {},{}
+    grouped=defaultdict(list)
+    for role,row in matrix['rows'].items():
+        stem=semantic_label(row['source_label'])
+        matching=[rid for rid,r in rules.items() if stem in semantic_label(r['quote']) and re.search(r'名单|按项目|匹配',semantic_label(r['quote'])) and re.search(r'比例|份额|分配',semantic_label(r['quote'])) and not r.get('formula')]
+        if not stem or not matching:continue
+        named_titles={}
+        for rid in matching:
+            quote=semantic_label(rules[rid]['quote']);matches={}
+            for file in physical_files:
+                pieces=[semantic_label(p) for p in re.split(r'[-—_（）()：:·、\s]+',Path(file).stem)]
+                labels=[p for p in pieces if len(p)>=6 and '名单' in p and re.search(r'比例|份额|分配',p) and p in quote]
+                if labels:matches[file]=max(labels,key=len)
+            if len(matches)==1:
+                file,label=next(iter(matches.items()));named_titles.setdefault(file,[]).append({'rule':rid,'actual_title':label,'actual_quote':rules[rid]['quote']})
+        candidates=[];already_complete=False
+        for name,ds in datasets.items():
+            if ds.get('grain',{}).get('kind')!='unique' or ds['grain'].get('duplicates')!='error' or set(ds['grain']['keys'])!=set(keys) or len(ds.get('sources',[]))!=1:continue
+            src=ds['sources'][0];sheet=catalog.sheet(src)
+            explicit=[a for a in authorities if a['source_present'] and a['file']==sheet.file and stem in semantic_label(a['quote'])]
+            authority={'exact_role_source':explicit,'unique_literal_source_title':named_titles.get(sheet.file,[])}
+            if src.get('unpivot') or (src.get('row_scope') or {}).get('field') not in (None,*keys) or not any(authority.values()):continue
+            if any(not isinstance(src['columns'].get(k),str) for k in keys):continue
+            by_col={}
+            for field,c in src['columns'].items():
+                if isinstance(c,str):by_col[column_index_from_string(c)]=field
+            header=src['header_row'];named=[]
+            try:
+                for col in range(1,len(sheet.rows[header-1])+1):
+                    heading=sheet.header_label(src,col,verify=True)
+                    if re.fullmatch(re.escape(stem)+r'(?:\d+|姓名|人员|名称)?',semantic_label(heading)):named.append(col)
+            except (ProgramError,ValueError,TypeError,IndexError):continue
+            if len(named)!=1:continue  # multi-name priority remains its own explicit rule binding
+            col=named[0];share=col+1
+            if share>len(sheet.rows[header-1]) or col not in by_col or ds['fields'][by_col[col]]['kind'] not in ('text','id'):continue
+            try:label=sheet.header_label(src,share,verify=True)
+            except (ProgramError,ValueError,TypeError,IndexError):continue
+            if not re.search(r'比例|份额|占比|权重|百分数',semantic_label(label)):continue
+            if share in by_col:
+                already_complete=True;continue
+            count=0;valid=True
+            start=src.get('start_row',header+1);end=src.get('end_row',len(sheet.rows))
+            for n in range(start,end+1):
+                if n>len(sheet.rows) or share>len(sheet.rows[n-1]):continue
+                try:value=sheet.literal(n,share,display=True)
+                except (ProgramError,ValueError,TypeError,IndexError):valid=False;break
+                if value in (None,''):continue
+                text=_text(value)
+                if not re.fullmatch(r'[+-]?(?:\d+(?:\.\d+)?|\.\d+)\s*[%‰]',text):valid=False;break
+                try:num=normalize_number(text,kind='ratio',unit='raw').value
+                except (ValueError,TypeError,ArithmeticError):valid=False;break
+                if not 0<=num<=1:valid=False;break
+                count+=1
+            if valid:candidates.append((name,by_col[col],col,share,label,count,sorted(set(default+matching)),authority))
+        if not already_complete and len(candidates)==1:
+            name,nfield,col,share,label,count,rr,authority=candidates[0]
+            grouped[name].append({'role':role,'role_label':row['source_label'],'name_field':nfield,'name_column':get_column_letter(col),
+                'share_column':get_column_letter(share),'share_heading':label,'explicit_nonempty_share_cells':count,'rules':rr,'actual_source_authority':authority})
+    projected={};proof={}
+    for name,pairs in grouped.items():
+        source=datasets[name];src=source['sources'][0];sheet=catalog.sheet(src)
+        new_id='source_roster_pairs:'+fingerprint({'actual_dataset':name,'source_sheet':src['sheet'],'roles':sorted(p['role'] for p in pairs)})[:16]
+        if new_id in datasets:return {},{}
+        fields={k:deepcopy(source['fields'][k]) for k in keys};columns={k:deepcopy(src['columns'][k]) for k in keys};rules_ids=set()
+        for pair in pairs:
+            f=pair['name_field'];fields[f]=deepcopy(source['fields'][f]);columns[f]=pair['name_column'];rules_ids.update(pair['rules'])
+            share_id='actual_share_'+pair['share_column'];pair['share_field']=share_id
+            if share_id in fields:return {},{}
+            fields[share_id]={'kind':'ratio','nullable':True,'unit':'raw','rules':pair['rules']};columns[share_id]=pair['share_column']
+        new_source={k:deepcopy(v) for k,v in src.items() if k not in ('columns','constants','absent_fields')};new_source['columns']=columns
+        candidate={'label':source['label']+'（原件人员姓名及缺失相邻份额列的独立读取）','purpose':'lookup','fields':fields,
+            'sources':[new_source],'grain':deepcopy(source['grain']),'rules':sorted(set(source['rules'])|rules_ids)}
+        try:
+            data=read_datasets(catalog,{new_id:candidate},period=period,owner='roster')[0][new_id]
+            counts=Counter(tuple(r.values[k] for k in keys) for r in data.rows)
+        except (ProgramError,KeyError,ValueError,TypeError):continue
+        if any(counts[k]!=1 for k in wanted):continue
+        projected[new_id]=candidate
+        proof[new_id]={'kind':'physical_missing_single_role_pair_projection','original_dataset':name,'physical_file':sheet.file,'physical_sheet':sheet.name,
+            'source_sheet_id':sheet.id,'actual_key_columns':{k:columns[k] for k in keys},'actual_role_pairs':pairs,
+            'actual_project_count':len(wanted),'matched_exactly_once':len(wanted),'actual_source_rows':len(data.rows),
+            'actual_key_digest':fingerprint(sorted(wanted,key=str)),'approved_basis_dataset_unchanged':True,'source_binding_only':True,
+            'requires_independent_recipient_and_amount_review':True}
+    return projected,proof
+
+
 def prove_current_native_roster_grains(catalog,matrix,rules,existing,candidates,basis,*,period):
     """Prove a new wide roster's actual grain before independent review.
 

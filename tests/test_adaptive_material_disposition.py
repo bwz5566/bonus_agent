@@ -8,6 +8,38 @@ from bonus_agent.commission_sources import Catalog,Sheet
 from bonus_core.engine.adaptive import ProgramError
 
 
+def test_only_already_routed_rule_sheet_duplicate_data_disposition_is_removed():
+    from bonus_agent.adaptive_material_disposition import routed_rule_sheet_evidence,normalize_routed_rule_sheet_context_proposals
+    cat=Catalog([]);cat.sheets={
+        'S1':Sheet('S1','制度.xlsx','计奖规则',[('项目','条件'),('有效订单','订单金额非零'),('客服','按名单份额分配'),('输出','人员金额表')]),
+        'S2':Sheet('S2','名单.xlsx','本月名单',[('编号','姓名'),('1','甲')]),
+        'S3':Sheet('S3','混合.xlsx','混合',[('编号','金额'),('A',100)]),
+        'S4':Sheet('S4','新制度.xlsx','另一部门',[('备注','未曾识别的额外规则')])}
+    inventory={'sheets':{'S1':{'kind':'rule'},'S2':{'kind':'data'},'S3':{'kind':'mixed'},'S4':{'kind':'rule'}}}
+    units={uid:{'file':'制度.xlsx','where':f'计奖规则!{n}','text':text} for uid,n,text in
+           [('U1',1,'项目 | 条件'),('U2',2,'有效订单 | 订单金额非零'),('U3',3,'客服 | 按名单份额分配'),('U4',4,'输出 | 人员金额表')]}
+    proposals={'U1':{'disposition':'context','reason':'结构表头','clauses':[]},'U2':{'disposition':'operative','clauses':[{'quote':'订单金额非零'}]},
+               'U3':{'disposition':'operative','clauses':[{'quote':'按名单份额分配'}]},'U4':{'disposition':'output','clauses':[{'quote':'人员金额表'}]}}
+    rules={'U2:1':{'unit':'U2','phase':'scope_mapping','quote':'订单金额非零'},'U3:1':{'unit':'U3','phase':'roster','quote':'按名单份额分配'},
+           'U4:1':{'unit':'U4','phase':'export','quote':'人员金额表'}}
+    before=deepcopy((inventory,units,proposals,rules));proof=routed_rule_sheet_evidence(cat,inventory,units,proposals,rules)
+    assert set(proof)=={'S1'} and proof['S1']['actual_nonempty_rows']==4
+    assert proof['S1']['actual_rule_rows'][2]['actual_rule_owners']=={'U3:1':'roster'} and proof['S1']['actual_rule_rows'][-1]['actual_rule_owners']=={'U4:1':'export'}
+    wrong={sid:{'reason':'模型误登记','covered_by':['source'],'rule_ids':['U2:1']} for sid in ('S1','S2','S3','S4','S999')}
+    expected={k:v for k,v in wrong.items() if k!='S1'};changes=normalize_routed_rule_sheet_context_proposals(wrong,proof)
+    assert wrong==expected and len(changes)==1 and changes[0]['datasets_and_rules_unchanged']
+    assert (inventory,units,proposals,rules)==before
+    assert not normalize_routed_rule_sheet_context_proposals(wrong,proof)
+    # Partial, stale or misclassified material must never disappear through
+    # this normalization. An actual additional rule row prevents the proof.
+    for broken_units,broken_proposals,broken_rules in [(dict(units,U3={**units['U3'],'text':'旧份额规则'}),proposals,rules),
+            (units,{k:v for k,v in proposals.items() if k!='U3'},rules),
+            (units,proposals,{'U2:1':rules['U2:1']})]:
+        assert not routed_rule_sheet_evidence(cat,inventory,broken_units,broken_proposals,broken_rules)
+    cat.sheets['S1']=Sheet('S1','制度.xlsx','计奖规则',[*cat.sheets['S1'].rows,('新条款','另有金额例外')])
+    assert not routed_rule_sheet_evidence(cat,inventory,units,proposals,rules)
+
+
 def test_supporting_source_needs_actual_field_overlap_and_direct_source_authority():
     cat=Catalog.__new__(Catalog);cat.sheets={
         'S1':Sheet('S1','经确认的预算.xlsx','预算',[('期间','部门','预算金额'),('202701','D1',100)]),
