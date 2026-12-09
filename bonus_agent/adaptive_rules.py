@@ -1830,10 +1830,14 @@ def verified_rule_route_review_fields(units,candidate,*,source_effects=None):
     """Protect every current, independently reproducible route label.
 
     These are internal execution responsibilities, not approved financial
-    values. A reviewer still sees the original clause and its editable
-    substantive interpretation, and the later engine has to execute and
-    independently review the obligation. Any ambiguous proof stays editable.
+    values. A reviewer still sees the original clause and any real editable
+    substantive interpretation. A canonical source excerpt ('meaning')
+    independently regenerated from that exact clause is not a second
+    executable source or an editable paraphrase. The later engine has to
+    execute and independently review the obligation. Ambiguous proof stays
+    editable.
     """
+    from bonus_agent.recovery import fingerprint
     routes={}
     canonical_effects={}
     for uid,effects in (source_effects or {}).items():
@@ -1887,6 +1891,23 @@ def verified_rule_route_review_fields(units,candidate,*,source_effects=None):
             if len(typed)==1:
                 result.append({'path':['units',uid,'clauses',i,'kind'],'value':clause['kind'],
                     'source':{'kind':'actual_proved_rule_route','source_unit':uid,'actual_clause_index':i,**typed[0]}})
+                # Canonical source effects always reconstruct meaning from
+                # the exact original quote. A patch that only paraphrases
+                # this program-owned display text is normalized away and
+                # cannot change a formula, binding, table or rate. Keep it
+                # in the complete contract as a witnessed literal excerpt,
+                # not as a false editable target for independent review.
+                actual=typed[0]
+                if actual.get('route_kind')=='canonical_source_effect' and isinstance(clause.get('meaning'),str) and normalized(clause['meaning']).rstrip('。.;；')==normalized(quote).rstrip('。.;；'):
+                    native=source.get('native_interval_row_contract')
+                    physical=({'actual_table':native['table'],'physical_row':native['physical_row'],
+                               'actual_layouts':deepcopy(native['layouts']),'actual_header':deepcopy(source.get('table_header')),
+                               'actual_table_title':source.get('title','')}
+                              if isinstance(native,dict) and native.get('source_digest')==fingerprint(source['text']) else {})
+                    result.append({'path':['units',uid,'clauses',i,'meaning'],'value':clause['meaning'],
+                        'source':{'kind':'actual_proved_rule_route','source_unit':uid,'actual_clause_index':i,**actual,
+                                  'meaning_is_canonical_literal_excerpt':True,'actual_physical_source':physical,
+                                  'meaning_does_not_replace_actual_binding':True}})
     return result
 
 

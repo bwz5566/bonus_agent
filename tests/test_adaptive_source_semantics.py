@@ -401,6 +401,20 @@ def test_actual_native_interval_rate_rows_use_the_proved_axis_not_model_phase():
     w=preflight_rule_candidate({'T':units['T']},p)
     assert p['units']['T']['clauses'][0]['quote']==units['T']['text'] and p['units']['T']['clauses'][0]['phase']=='coefficient_policy'
     assert w['rejected_model_quotes'][0]['unit']=='T'
+    from bonus_agent.adaptive_compiler import source_semantic_recognizers
+    from bonus_agent.adaptive_rules import verified_rule_route_review_fields
+    from bonus_agent.adaptive_source_semantics import actual_source_effect_witness
+    from bonus_agent.adaptive_review_packets import project_program_owned_review,validate_projected_review_patch
+    selected={'T':units['T']}
+    fields=verified_rule_route_review_fields(selected,p,source_effects=actual_source_effect_witness(selected,source_semantic_recognizers()))
+    meaning=next(f for f in fields if f['path'][-1]=='meaning')
+    assert meaning['source']['actual_physical_source']['actual_header']==header
+    assert meaning['source']['actual_physical_source']['actual_layouts']==units['T']['native_interval_row_contract']['layouts']
+    editable,projection=project_program_owned_review(p,fields)
+    assert 'meaning' not in editable['units']['T']['clauses'][0] and editable['units']['T']['clauses'][0]['quote']==units['T']['text']
+    with pytest.raises(ProgramError):
+        validate_projected_review_patch({'status':'REVISE','patches':[{'op':'set','path':meaning['path'],'value':'重复描述物理区间'}]},
+            projection,owner='scope_mapping',task='adaptive/rules/actual',candidate=p)
 
 
 @settings(max_examples=45,deadline=None)

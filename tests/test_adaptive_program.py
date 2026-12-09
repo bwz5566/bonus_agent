@@ -1850,9 +1850,12 @@ def test_all_program_proved_source_effect_routes_use_same_readonly_review_protoc
     draft={'units':{'S':{'disposition':'operative','reason':'实际原文','clauses':[{'quote':raw,'meaning':raw,'kind':'policy','level':'source','operation':'binding'}]}}}
     preflight_rule_candidate(units,draft);witness=actual_source_effect_witness(units,source_semantic_recognizers());assert witness['S']
     fields=verified_rule_route_review_fields(units,draft,source_effects=witness)
-    assert fields and {p['path'][-1] for p in fields}=={'phase','level','operation','kind'}
+    assert fields and {p['path'][-1] for p in fields}=={'phase','level','operation','kind','meaning'}
     assert all(p['source']['route_kind']=='canonical_source_effect' for p in fields)
     view,_=project_program_owned_review(draft,fields);assert view['units']['S']['clauses'][0]['quote']==draft['units']['S']['clauses'][0]['quote']
+    assert 'meaning' not in view['units']['S']['clauses'][0]
+    editable=deepcopy(draft);editable['units']['S']['clauses'][0]['meaning']='尚未被原文独立证明的另一个说明'
+    assert not any(p['path'][-1]=='meaning' for p in verified_rule_route_review_fields(units,editable,source_effects=witness))
 
 
 @pytest.mark.parametrize('name,limit',[('分配名单','只取核算月的行'),('发放人员名单','仅取本期行'),('归属名册','筛选当期对应行')])

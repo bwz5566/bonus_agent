@@ -1584,7 +1584,7 @@ def run_chain(llm,paths,out,*,scenario,period=None,answers=None,resume=True,max_
                 if any(f.get('mode')=='required_prefix' for f in review_projection['fields']):
                     system+='其中mode=required_prefix的规则列表仍在candidate中保持完整原索引：其value是程序按实际原文必需保留的列表前缀，不是额外重复规则。只允许调整前缀之后的可选补充项，整表替换也必须原样保留此前缀。'
                 if adaptive and node.startswith('adaptive/rules/'):
-                    system+='规则候选中缺少的内部路由字段已由program_owned_candidate_fields完整列明，数组序号保持不变。独立核对真实原文是否完整、条件及例外，不重写已证明的内部phase/level/operation标签。actual_normalized_route_equivalence给出程序用同一实际原文反复重放的等价输入路由；不同词最终运行完全相同的责任节点，不是业务差异或缺失字段。程序路由证据不代表原文含义正确；确有实质执行职责或金额错误，指出实际原文及不同的业务义务、补充或修订其可编辑条款，并说明真正错误的作用范围。仅用patches修改可编辑字段，不返回replacement。'
+                    system+='规则候选中缺少的内部路由字段已由program_owned_candidate_fields完整列明，数组序号保持不变。独立核对真实原文是否完整、条件及例外，不重写已证明的内部phase/level/operation标签。actual_normalized_route_equivalence给出程序用同一实际原文反复重放的等价输入路由；不同词最终运行完全相同的责任节点，不是业务差异或缺失字段。meaning_is_canonical_literal_excerpt标明程序从同一实际引文重新生成的说明文字，绝非另一个可执行规则、费率或绑定字段；原生表的实际标题、表头、物理区间和系数由对应真实表布局/端点证明绑定，不能仅要求将这段原文复述为自然语言。程序路由证据不代表全部业务正确；确有原文含义、实际表格绑定或金额错误，指出具体实际原文/单元格、不同业务义务和真实可执行反例，而不是改写已固定说明。仅用patches修改可编辑字段，不返回replacement。'
             if adaptive and node=='adaptive/source_inventory':
                 system+='\n材料预览all_rows、header_candidates等属于input而非候选字段。完整规则表的候选用kind=rule、rule_ranges=[]、rule_cells=[]；不要向候选新增all_rows，也不要删除不存在的输入字段。'
             if review_facet is not None:
