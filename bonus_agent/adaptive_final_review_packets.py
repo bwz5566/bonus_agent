@@ -157,6 +157,8 @@ def verify_final_partition(data,facets,*,owner='basis_review'):
         required_context=_recipient_projection_context(data,[tuple(p) for p in f['owned_paths']])
         if required_context is not None and not _packet_has_recipient_context(f['input'],required_context):
             raise ProgramError('人员补充列分片缺少本版真实完整角色来源及缺值规则；不得据部分投影否定全量归属',owner=owner,kind='coverage')
+        if 'source_counts' not in primary and 'source_counts' in f['input'] and f['input']['source_counts']!=data.get('source_counts'):
+            raise ProgramError('参考数据计数上下文缺少实际源记录及完整键消费证据，或与本版实际来源不一致',owner=owner,kind='coverage')
         feedback_ids,ticket_ids=_resolution_ids(primary)
         directory=data.get('source_files') or {}
         sources=f['input'].get('source_files') or {};local=f['input'].get('facet_source_files') or {}

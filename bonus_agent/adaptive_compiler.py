@@ -7593,8 +7593,9 @@ class AdaptiveCompiler:
                 else:take(p)
         handoff=[{'quote':c['quote'],'meaning':c['meaning']} for u in saved['clause_proposals'].values() for c in u.get('clauses',[]) if c.get('phase')=='roster' and c.get('operation')=='assignment']
         file_index={};review_rules=compact_review_coverage(basis['rule_coverage'],source_files=file_index)
-        from bonus_agent.adaptive_reference_evidence import current_policy_index_review
+        from bonus_agent.adaptive_reference_evidence import current_policy_index_review,current_full_key_reference_consumption
         source_assertions=current_policy_index_review(basis.get('source_assertion_proofs',{}),basis['projects'],basis['rule_coverage'])
+        consumption=current_full_key_reference_consumption(basis)
         for rid,proof in source_assertions.items():
             if proof.get('dispatch_semantics') and rid in review_rules:
                 review_rules[rid]['actual_source_evidence']={k:proof[k] for k in ('entries','usage_pending','actual_dispatch','dispatch_semantics') if k in proof}
@@ -7602,7 +7603,8 @@ class AdaptiveCompiler:
                 'checks':compact_review_checks(basis['checks']),'rule_coverage':review_rules,'source_files':{v:k for k,v in file_index.items()},
                 'metric_directory':{short:mid for mid,short in aliases.items()},
                 'funding_expressions':{aliases[k]:{a:(short_refs(metrics[k][a]) if a=='expr' else metrics[k][a]) for a in ('label','expr','rules','owner','type') if a in metrics[k]} for k in example_ids},'actual_handoff_rules':handoff,
-                'source_counts':{k:{'included':v['included'],'grain':v['grain'],'relationships':v.get('relationships',[])} for k,v in basis['data_bindings'].items()},
+                'source_counts':{k:{'included':v['included'],'grain':v['grain'],'relationships':v.get('relationships',[]),
+                    **({'actual_complete_key_consumption':consumption[k]} if k in consumption else {})} for k,v in basis['data_bindings'].items()},
                 **({'actual_source_assertions':source_assertions} if source_assertions else {}),
                 **({'actual_funding_reconciliation_proofs':basis['actual_funding_reconciliation_proofs']} if basis.get('actual_funding_reconciliation_proofs') else {}),
                 **({'actual_shared_rounding_proof':basis['shared_rounding_proof']} if basis.get('shared_rounding_proof') else {}),
@@ -7616,7 +7618,7 @@ class AdaptiveCompiler:
                     'round_delta':p['round_delta'],'source_rows':len(p.get('sources',[])),'source_examples':p.get('sources',[])[:2]} for p in examples]},(
             '独立核对当前资金图、实际规则和全量程序校验。metric_directory把资金图短ID还原为真实指标ID；source_files还原真实文件名。每个project_examples.metric_values是实际指标短ID到该项目值的具名字典，直接按键读取，严禁数位置或假定相邻值。example_metric_ids只列实际存在的指标ID。'
             'review_scope若不是全体，代表项目涵盖金额极值、暂扣及低可信度证据；不能把样本之和当全体。totals及funding_sums是所有实际对象的程序双路径复算。规则组件只列代表路径与真实总数，未省略任何实际规则ID或原文。不要按期望答案重选规则。'
-            '若有actual_source_assertions，核查已验证的原件结构、计数与全局输入质量约束及验收重点；仅审核当前基础金额相关事项，人员相关验收重点留下一阶段。若有actual_shared_rounding_proof，按其实际指标和原文核查舍入及其他扣款是否有原文授权。若有actual_report_record_count_proof，核查真实同一记录集合的原文及新生成COUNT查询，而非使用原SUM金额作为数量。'
+            '若有actual_source_assertions，核查已验证的原件结构、计数与全局输入质量约束及验收重点；仅审核当前基础金额相关事项，人员相关验收重点留下一阶段。source_counts.included是实际加载的源记录数，不是实际参与核算的项目数；actual_complete_key_consumption由本期全部实际对象查询轨迹重建，区分真实完整键选中的参考记录和未选记录。不要仅以全期参考表的加载行数大于本期项目数或relationships为空，误判参考表额外行参与核算；真实范围反例须指出当前实际错误的查询键、实际选入的记录或金额。若无完整查询证据，仍需独立核对真实查询。若有actual_shared_rounding_proof，按其实际指标和原文核查舍入及其他扣款是否有原文授权。若有actual_report_record_count_proof，核查真实同一记录集合的原文及新生成COUNT查询，而非使用原SUM金额作为数量。'
             '制度索引actual_dispatch是合同声明的费率/参数路线，不是已执行对象。current_execution是全部当前对象的真实执行轨迹统计。只有all_project_traces_available为true时，observed_projects为0才证明该具体分类路线本批未执行；不以样本缺失推断未命中。不把仅未来可能发生且本批无任何计算影响的未决分支当作本批金额反例，可在reason记录未来需确认的真实条款；这不授权未来的新材料。当前实际命中的规则冲突仍必须核实或提问。若页面备注是争议来源，使用entries.related_original_rules所列真实原文ID及连续原文，不用索引条款ID替代页面备注，也不要猜测原生表格单元格。'
             'actual_funding_reconciliation_proofs是同一真实资金的不同原文表达，程序在全部符号分支证明相等并对全部主对象执行真实检查，不另增加支付或暂扣。'
             '优先核查confidence_priority中的低证据分指标、实际缺失或同值记录；低分本身不是算错，必须用实际规则证据裁决。'

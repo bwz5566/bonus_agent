@@ -285,3 +285,74 @@ def test_workflow_overview_receipt_is_not_a_missing_financial_rule_or_new_source
     with pytest.raises(ProgramError) as exc:coverage(rules,{},phases=['reference_mapping','project_policy'],program_evidence=proof)
     assert exc.value.details['missing']==['F:1']
     with pytest.raises(ProgramError):source_assertion_receipts(cat,{},rules,data,None,{}, {},workflow_overview=True)
+def _actual_lookup_basis(count,extra):
+    from bonus_agent.recovery import fingerprint
+    projects={};pool={}
+    for i in range(count):
+        key={'month':f'2027{(i%12)+1:02d}','item_id':f'item-{i}'}
+        # Two logical keys may use one real physical row after a reshape.
+        physical=f'values.xlsx/Sheet1!{i//2+2}'
+        event={'kind':'query','dataset':'values','aggregate':'unique',
+            'query':{'dataset':'values','match':{'period':{'key':'month'},'identifier':{'key':'item_id'}}},
+            'rows':[physical],'selected':1,'items':[{'source':physical,'fields':{'period':key['month'],'identifier':key['item_id']}}]}
+        ref=fingerprint(event);pool[ref]=event
+        projects[str(i)]={'key_values':key,'traces':{'margin':[{'kind':'query_ref','id':ref}],'amount':[]}}
+    return {'projects':projects,'key_fields':['month','item_id'],'metric_fields':{'margin':{},'amount':{}},'trace_pool':pool,
+            'data_bindings':{'values':{'included':count+extra,'grain':{'kind':'unique','keys':['period','identifier']},'relationships':[]}}}
+
+
+def test_complete_key_usage_proves_selected_logical_rows_not_loaded_row_count():
+    from hypothesis import given,strategies as st
+    from bonus_agent.adaptive_reference_evidence import current_full_key_reference_consumption
+    @given(st.integers(min_value=1,max_value=20),st.integers(min_value=0,max_value=200))
+    def check(n,extra):
+        b=_actual_lookup_basis(n,extra);proof=current_full_key_reference_consumption(b)['values']
+        assert proof['loaded_reference_rows']==n+extra and proof['actual_primary_objects']==n
+        assert proof['distinct_selected_logical_reference_keys']==n
+        assert proof['distinct_selected_physical_rows']==(n+1)//2
+        assert proof['loaded_reference_rows_not_selected_by_current_metric_queries']==extra
+        assert proof['all_actual_metric_queries_are_complete_primary_key_matches']
+        assert proof['selected_calls_with_matching_item_key_values']==n
+    check()
+
+
+def test_scope_consumption_is_not_proved_from_partial_keys_or_incomplete_traces():
+    from copy import deepcopy
+    from bonus_agent.adaptive_reference_evidence import current_full_key_reference_consumption
+    for kind in ('missing_trace','missing_query_ref','partial_key','wrong_selected_key','nonunique_source','more_used_than_loaded'):
+        b=deepcopy(_actual_lookup_basis(2,2));e=next(iter(b['trace_pool'].values()))
+        if kind=='missing_trace':b['projects']['0']['traces'].pop('margin')
+        elif kind=='missing_query_ref':b['trace_pool'].pop(next(iter(b['trace_pool'])))
+        elif kind=='partial_key':e['query']['match'].pop('period')
+        elif kind=='wrong_selected_key':e['items'][0]['fields']['identifier']='outside-primary'
+        elif kind=='nonunique_source':b['data_bindings']['values']['grain']['kind']='detail'
+        elif kind=='more_used_than_loaded':b['data_bindings']['values']['included']=1
+        assert current_full_key_reference_consumption(b)=={},kind
+
+
+def test_missing_or_count_value_query_keeps_actual_scope_but_not_unobserved_item_proof():
+    from bonus_agent.adaptive_reference_evidence import current_full_key_reference_consumption
+    b=_actual_lookup_basis(2,3);a,z=b['trace_pool'].values()
+    a.update(rows=[],selected=0,items=[]);z['items']=[];z['aggregate']='exists'
+    p=current_full_key_reference_consumption(b)['values']
+    assert p['objects_with_actual_lookup']==2 and p['objects_with_selected_reference_row']==1
+    assert p['distinct_selected_logical_reference_keys']==1 and p['selected_calls_with_matching_item_key_values']==0
+    assert p['loaded_reference_rows_not_selected_by_current_metric_queries']==4
+
+
+def test_final_scope_review_cannot_show_loaded_count_without_its_actual_consumption_context():
+    import pytest
+    from copy import deepcopy
+    from bonus_agent.adaptive_final_review_packets import final_review_facets,verify_final_partition
+    from bonus_agent.adaptive_reference_evidence import current_full_key_reference_consumption
+    from bonus_agent.recovery import fingerprint
+    from bonus_core.engine.adaptive import ProgramError
+    b=_actual_lookup_basis(3,9)
+    count={**b['data_bindings']['values'],'actual_complete_key_consumption':current_full_key_reference_consumption(b)['values']}
+    data={'totals':{'total':'100.00'},'rule_coverage':{'R1':{'phase':'scope_mapping','clause':{'quote':'仅主对象参与核算'}}},
+          'source_counts':{'values':count}}
+    facets=final_review_facets(data);scope=next(f for f in facets if f['input']['final_review_facet']['scope']=='rules:scope_mapping')
+    assert scope['input']['source_counts']['values']==count
+    bad=deepcopy(facets);victim=next(f for f in bad if f['id']==scope['id'])
+    victim['input']['source_counts']['values'].pop('actual_complete_key_consumption');victim['input_digest']=fingerprint(victim['input'])
+    with pytest.raises(ProgramError,match='参考数据计数上下文'):verify_final_partition(data,bad)

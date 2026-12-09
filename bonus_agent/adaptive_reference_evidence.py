@@ -425,3 +425,76 @@ def current_policy_index_review(proofs,projects,rules):
             if example is not None:observation['example_project']=example
             route['current_execution']=observation
     return result
+
+
+def current_full_key_reference_consumption(basis):
+    """Distinguish a loaded reference population from actual object lookups.
+
+    A reference table may legitimately contain other periods or objects. Do
+    not demand physical filtering just because its loaded row count exceeds
+    the current financial object count. Prove the actually executed complete
+    key lookups from *every* object's real traces. Do not generalize this
+    proof to grouped/history queries, incomplete trace sets, or partial keys.
+    """
+    projects=basis.get('projects');metric_fields=basis.get('metric_fields');pool=basis.get('trace_pool');keys=basis.get('key_fields');bindings=basis.get('data_bindings')
+    if not isinstance(projects,dict) or not projects or not isinstance(metric_fields,dict) or not metric_fields or not isinstance(pool,dict) or not isinstance(keys,list) or not keys or len(set(keys))!=len(keys) or not isinstance(bindings,dict):return {}
+    observations=defaultdict(list)
+    for pid,p in projects.items():
+        if not isinstance(p,dict):return {}
+        traces=p.get('traces');values=p.get('key_values')
+        if not isinstance(traces,dict) or set(traces)!=set(metric_fields) or not isinstance(values,dict) or not set(keys)<=set(values):return {}
+        for mid,events in traces.items():
+            if not isinstance(events,list):return {}
+            for e in events:
+                if not isinstance(e,dict):return {}
+                if e.get('kind')=='query_ref':
+                    e=pool.get(e.get('id'))
+                    if not isinstance(e,dict) or e.get('kind')!='query':return {}
+                if e.get('kind')=='query' and e.get('dataset') in bindings:observations[e['dataset']].append((pid,mid,values,e))
+    result={}
+    for name,actual in observations.items():
+        binding=bindings[name];grain=binding.get('grain',{});unique=grain.get('keys');loaded=binding.get('included')
+        if grain.get('kind')!='unique' or not isinstance(unique,list) or len(unique)!=len(keys) or len(set(unique))!=len(keys) or type(loaded) is not int or loaded<0:continue
+        shapes={};used_keys=set();row_origins=set();queried=set();matched=set();metrics=set();verified_items=0;selected_calls=0;example=None
+        for pid,mid,values,e in actual:
+            q=e.get('query');rows=e.get('rows');items=e.get('items')
+            if not isinstance(q,dict) or q.get('dataset')!=name or not isinstance(q.get('match'),dict) or not isinstance(rows,list) or any(not isinstance(r,str) for r in rows) or e.get('selected')!=len(rows) or len(rows)>1 or not isinstance(items,list):break
+            pairs={}
+            for f in unique:
+                expr=q['match'].get(f)
+                if not isinstance(expr,dict) or set(expr)!={'key'} or expr['key'] not in keys:break
+                pairs[f]=expr['key']
+            if len(pairs)!=len(unique) or set(pairs.values())!=set(keys):break
+            # All executed queries for this dataset must be complete primary
+            # key matches. An extra where/match predicate may only restrict
+            # that selection, never make an outside key eligible.
+            signature=fingerprint(pairs);shapes[signature]=pairs
+            queried.add(pid);metrics.add(mid)
+            if not rows:continue
+            selected_calls+=1;matched.add(pid);row_origins.update(rows)
+            actual_key={f:values[k] for f,k in pairs.items()}
+            used_keys.add(fingerprint(actual_key))
+            # For value-returning lookups, retain an independent comparison
+            # against the real selected row's item fields when available.
+            # count/exists and ignored-null rows need not expose such items;
+            # their actual complete-key trace still proves scope.
+            available=[item for item in items if isinstance(item,dict) and item.get('source') in rows and isinstance(item.get('fields'),dict) and set(unique)<=set(item['fields'])]
+            if available:
+                if any(any(item['fields'][f]!=actual_key[f] for f in unique) for item in available):break
+                verified_items+=1
+            if example is None:example={'project':pid,'actual_primary_key_values':{k:values[k] for k in keys},'actual_reference_key_values':actual_key,'physical_selected_rows':rows}
+        else:
+            # Unique logical bound keys, not physical worksheet rows (which
+            # may repeat across a legitimate wide-to-long transformation).
+            if len(used_keys)>loaded:continue
+            result[name]={'kind':'all_current_complete_primary_key_lookup_consumption','loaded_reference_rows':loaded,
+                'actual_primary_objects':len(projects),'objects_with_actual_lookup':len(queried),'objects_with_selected_reference_row':len(matched),
+                'all_object_metric_traces_available':True,'all_actual_metric_queries_are_complete_primary_key_matches':True,
+                'actual_reference_key_mappings':list(shapes.values()),'actual_lookup_metrics':sorted(metrics),'actual_query_calls':len(actual),
+                'actual_selected_query_calls':selected_calls,'selected_calls_with_matching_item_key_values':verified_items,
+                'distinct_selected_logical_reference_keys':len(used_keys),'distinct_selected_physical_rows':len(row_origins),
+                'loaded_reference_rows_not_selected_by_current_metric_queries':loaded-len(used_keys),
+                'selected_reference_keys_digest':fingerprint(sorted(used_keys)),
+                **({'actual_selected_example':example} if example else {}),
+                'note':'加载全部参考记录不等于将它们纳入本期核算；实际每个指标查询按完整主对象键选取，才是消费范围。未选记录未进入这些实际指标查询的金额/参数，原始数据质量检查仍单独执行。没有物理relationships声明不代表没有逻辑查表关联；依据实际查询合同、键值和全量轨迹判断。仅本期实际执行证据，不授权其他期间或非完整键匹配。'}
+    return result
