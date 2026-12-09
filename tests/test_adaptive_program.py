@@ -2705,6 +2705,53 @@ def test_explicit_reference_amounts_use_known_group_scope_signed_ratio_missing_a
                    'bound_unit':'percent','rate_unit':'raw','method':'whole','negative':'signed','below':'first','includes':[True,True],'rules':['R1']}}
     metrics,covered,proof=source_reference_adjustments(c,scope,ds,units,rules,hist,schedules)
     assert covered=={'R1','R2'} and len(metrics)==5 and 'project_ratio:R4' in proof
+    # A reference amount, its ratio and its evaluated coefficient are three
+    # different obligations. Only the actual latter producer closes this rule.
+    from bonus_agent.adaptive_compiler import reference_amount_factor_requirements,reference_amount_factor_outputs
+    required=reference_amount_factor_requirements(c,rules,schedules,scope,ds,hist)
+    assert set(required)=={'R1'}
+    amt,rat,fac=proof['R1']['metrics']
+    graph={**hist,**metrics}
+    assert set(reference_amount_factor_outputs(required['R1'],graph))=={fac}
+    assert reference_amount_factor_outputs(required['R1'],{k:v for k,v in graph.items() if k!=fac})=={}
+    for change in ('table','fallback','guard','source','denominator','null'):
+        wrong=deepcopy(graph)
+        if change=='table':wrong[fac]['expr']['args'][2]['tier']['schedule']='different_table'
+        if change=='fallback':wrong[fac]['expr']['args'][1]={'num':'0'}
+        if change=='guard':wrong[fac]['expr']['args'][0]=op('is_missing',{'ref':hm})
+        if change=='source':wrong[amt]['expr']['query']['dataset']='freeze'
+        if change=='denominator':wrong[rat]['expr']['args'][2]['args'][1]={'num':'100'}
+        if change=='null':wrong[amt]['expr']['query']['empty']='zero'
+        assert reference_amount_factor_outputs(required['R1'],wrong)=={},change
+    # An independently reviewed detail view with two different accounts for
+    # one customer is NOT a malformed unique-customer table. Sum its actual
+    # physical records without changing the view or inferring a key.
+    details=deepcopy(ds);details['snapshot']['grain']={'kind':'detail','keys':[],'duplicates':'identical','rules':[]}
+    assert 'R1' not in source_reference_adjustments(c,scope,details,units,rules,hist,schedules,period='2027-01')[1]
+    original_details=deepcopy(details)
+    dmetrics,dcovered,dproof=source_reference_adjustments(c,scope,details,units,rules,hist,schedules,period='2027-01',distinct_detail_snapshots=True)
+    assert details==original_details and 'R1' in dcovered and dmetrics==metrics
+    witness=dproof['R1']['distinct_detail_snapshot']
+    assert witness['actual_rows']==3 and witness['actual_groups']==2 and witness['actual_groups_with_multiple_distinct_records']==1
+    assert witness['physical_identity_fields']==['client','account']
+    dfrag=_empty_fragment();dfrag['metrics']={**hist,**dmetrics};dfrag['schedules']=schedules
+    evaluated=_compile_prefix(c,details,scope['population'],dfrag,'2027-01').basis()['projects']
+    assert {r['key_values']['customer']:r['metrics'][fac] for r in evaluated.values()}=={'X':D('.8'),'Y':D('.5'),'Z':D(1)}
+    def not_proved(data):
+        assert 'R1' not in source_reference_adjustments(c,scope,data,units,rules,hist,schedules,period='2027-01',distinct_detail_snapshots=True)[1]
+    original_sheet=c.sheets['S2']
+    for rows in ([('客户','账户','库存金额'),('X','x1',100),('X','x1',100)],
+                 [('客户','账户','库存金额'),('X','x1',100),('X','x1',50)],
+                 [('客户','并非账户的备注','库存金额'),('X','x1',100),('X','x2',50)],
+                 [('客户','账户','库存金额','快照月份'),('X','x1',100,'202701'),('X','x2',50,'202702')]):
+        c.sheets['S2']=Sheet('S2','滞销库存金额.xlsx','snapshot',rows)
+        # An id-typed but physically nonidentifying field must not act as a key.
+        if rows[0][1]=='并非账户的备注':
+            c.sheets['S2']=Sheet('S2','滞销库存金额.xlsx','snapshot',[('客户','备注','库存金额'),*rows[1:]])
+        not_proved(deepcopy(details))
+    c.sheets['S2']=original_sheet
+    without_identity=deepcopy(details);without_identity['snapshot']['fields'].pop('account');without_identity['snapshot']['sources'][0]['columns'].pop('account')
+    not_proved(without_identity)
     # A real native coefficient-table caption is not a second project-level
     # check. Its exact physical page and uniquely matching amount definition
     # prove that it is the same ratio axis and actual downstream computation.

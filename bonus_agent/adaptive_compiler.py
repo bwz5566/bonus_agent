@@ -2492,7 +2492,42 @@ def _reference_snapshot_subjects(quote,known,*,period=None,require_period=False)
     return subjects
 
 
-def _reference_amount_binding(catalog,scope,datasets,definition):
+def _distinct_detail_snapshot_proof(catalog,name,data,group,value,subject,period):
+    """A current monetary detail snapshot can contain several real accounts
+    for one lookup group. Prove distinct physical rows before summing them.
+
+    Existing actual detail mappings are not changed to artificial unique
+    customer tables. An absent identifier, repeated account identity,
+    unrelated file/worksheet, transformed period, or duplicate source view
+    cannot establish this shortcut.
+    """
+    from bonus_agent.adaptive_sources import read_datasets
+    if not period or data.get('grain',{}).get('kind')!='detail' or len(data.get('sources',[]))!=1:return None
+    if any(v['kind'] in ('month','date') for v in data['fields'].values()):return None
+    physical_source=data['sources'][0];sheet=catalog.sheet(physical_source)
+    if subject not in _source_term(sheet.file+' '+sheet.name) or any(physical_source.get(k) for k in ('unpivot','row_scope','skip','excluded_ranges')):return None
+    headings=[normalized(v) for v in sheet.header_values(physical_source) if v is not None]
+    if any(re.search(r'^(?:快照日期|快照月份|统计日期|统计月份|月份|年月|核算月|核算月份|snapshotdate|snapshotmonth|month)$',h,re.I) for h in headings):return None
+    heads=_physical_field_names(catalog,data)
+    if not heads[group] or not heads[value]:return None
+    dimensions=[group,*[k for k,v in data['fields'].items() if k!=group and heads[k] and
+        v['kind'] in ('id','text') and any(re.search(r'编号|编码|单号|账号|账户|事业部|部门|区域|组织|分公司|(?:id|code|account|number|department|region|unit)$',h,re.I) for h in heads[k])]]
+    try:actual,diagnostic=read_datasets(catalog,{name:deepcopy(data)},period=period,owner='coefficient_policy');rows=actual[name].rows
+    except ProgramError:return None
+    if diagnostic[name]['excluded']:return None
+    if not rows or len({r.source for r in rows})!=len(rows):return None
+    keys=[tuple(r.values[k] for k in dimensions) for r in rows]
+    if any(any(v is None or isinstance(v,str) and not v.strip() for v in row) for row in keys) or len(set(keys))!=len(rows):return None
+    groups=Counter(r.values[group] for r in rows)
+    return {'kind':'actual_distinct_detail_snapshot','physical_file':sheet.file,'physical_sheet':sheet.name,'group_field':group,'amount_field':value,
+        'physical_identity_fields':dimensions,'physical_identity_headers':{f:sorted(heads[f]) for f in dimensions},
+        'actual_rows':len(rows),'actual_distinct_identities':len(set(keys)),'actual_groups':len(groups),
+        'actual_groups_with_multiple_distinct_records':sum(n>1 for n in groups.values()),
+        'actual_identity_digest':fingerprint(sorted(keys,key=str)),
+        'meaning':'原文按真实分组取本期无期间金额；实际已审核明细物理行及独立身份唯一，完整客户/对象分组金额取这些不同记录之和，不去重或假设其他快照。'}
+
+
+def _reference_amount_binding(catalog,scope,datasets,definition,*,detail_proof=None,period=None):
     pop=scope['population'];main=scope['datasets'][pop['dataset']];main_names=_physical_field_names(catalog,main)
     group_title,numerator,denominator,_,_=definition.groups()
     groups=[k for k in pop['keys'] if normalized(group_title) in main_names[k]]
@@ -2506,14 +2541,23 @@ def _reference_amount_binding(catalog,scope,datasets,definition):
         # The requested group need not be a reference-row unique key. A
         # complete current snapshot may have multiple distinct account keys
         # for one group; the literal amount is their monetary aggregate.
-        if grain.get('kind')!='unique' or any(data['fields'][k]['kind'] in ('month','date') for k in keynames):continue
+        if grain.get('kind')!='unique' and not (detail_proof is not None and grain.get('kind')=='detail'):continue
+        if any(data['fields'][k]['kind'] in ('month','date') for k in keynames):continue
         names_=_physical_field_names(catalog,data)
         fields=[f for f,v in data['fields'].items() if v['kind'] in ('text','id') and
                 (normalized(group_title) in names_[f] or re.sub(r'\d+$','',normalized(group_title)) in names_[f])]
         vals=[f for f,v in data['fields'].items() if v['kind']=='money']
         if len(vals)>1:vals=[f for f in vals if any(_source_term(numerator) in _source_term(x) for x in names_[f])]
-        if len(fields)==len(vals)==1:matched.append((name,fields[0],vals[0]))
-    return (groups[0],subject,*matched[0]) if len(matched)==1 else None
+        if len(fields)!=1 or len(vals)!=1:continue
+        actual=None
+        if grain.get('kind')=='detail':
+            actual=_distinct_detail_snapshot_proof(catalog,name,data,fields[0],vals[0],subject,period)
+            if actual is None:continue
+        matched.append(((name,fields[0],vals[0]),actual))
+    if len(matched)!=1:return None
+    match,actual=matched[0]
+    if actual is not None:detail_proof.update(actual)
+    return groups[0],subject,*match
 
 
 def apply_actual_source_rule_links(catalog,scope,target_datasets,obligations):
@@ -2736,7 +2780,125 @@ def bind_actual_parameter_provenance(catalog,fragment,requirements):
     return proof
 
 
-def source_reference_adjustments(catalog,scope,datasets,units,obligations,history,schedules,*,period=None,registered_list_membership=False):
+def _reference_amount_schedule(subject,schedules,tables):
+    # A policy table may use the shorter original noun. Only a unique,
+    # longest physical amount-name suffix with the same unit is accepted.
+    for i in range(len(subject)-1):
+        fragment=subject[i:]
+        found=[sid for sid,s in schedules.items() if s.get('method')=='whole' and
+               (table:=tables.get(s.get('layout',{}).get('table'))) and table['percent_axis'] and
+               fragment+'金额' in _source_term(table['title'])]
+        if found:return found[0] if len(found)==1 else None
+    return None
+
+
+def reference_amount_factor_requirements(catalog,obligations,schedules,scope,datasets,history):
+    """An actual complete amount/average rule must produce a RATE consumer,
+    not merely the ratio or a parameter table that is never used."""
+    tables=native_interval_layouts(catalog);result={}
+    for rid,r in obligations.items():
+        if r.get('phase')!='coefficient_policy' or r.get('formula') or not (definition:=_reference_amount_definition(r['quote'])):continue
+        group,numerator,denominator,_,fallback=definition.groups();subject=_source_term(numerator).removesuffix('金额')
+        if not (sid:=_reference_amount_schedule(subject,schedules,tables)):continue
+        table=tables[schedules[sid]['layout']['table']];pop=scope['population']
+        main_names=_physical_field_names(catalog,scope['datasets'][pop['dataset']]);group_label=normalized(group)
+        group_keys=[k for k in pop['keys'] if group_label in main_names[k]]
+        if len(group_keys)!=1:continue
+        main_key=group_keys[0];sources={}
+        for name,data in datasets.items():
+            if name==pop['dataset']:continue
+            headers=_physical_field_names(catalog,data)
+            if not (any(subject in _source_term(catalog.sheet(src).file+' '+catalog.sheet(src).name) for src in data['sources']) or
+                    any(_source_term(numerator) in _source_term(h) for field,hs in headers.items() if data['fields'][field]['kind']=='money' for h in hs)):continue
+            group_fields=[f for f,v in data['fields'].items() if v['kind'] in ('text','id') and
+                (group_label in headers[f] or re.sub(r'\d+$','',group_label) in headers[f])]
+            amount_fields=[f for f,v in data['fields'].items() if v['kind']=='money']
+            if len(amount_fields)>1:amount_fields=[f for f in amount_fields if any(_source_term(numerator) in _source_term(x) for x in headers[f])]
+            if group_fields and amount_fields:sources[name]={'group_fields':group_fields,'amount_fields':amount_fields}
+        if not sources:continue
+        denom=[mid for mid,v in history.items() if mid.startswith('source_period_average:') and
+               any(q.get('query',{}).get('match')=={main_key:{'key':main_key}} for q in v['expr'].get('args',[]) if isinstance(q,dict))]
+        result[rid]={'rule':rid,'quote':r['quote'],'group':group,'numerator':numerator,'denominator':denominator,'fallback':fallback,
+             'schedule':sid,'table':table,'actual_schedule':schedules[sid],'subject':subject,'main_key':main_key,
+             'reference_sources':sources,'actual_history_metrics':denom}
+    return result
+
+
+def reference_amount_factor_outputs(requirement,metrics):
+    """Prove a real numeric tier-rate output and the written missing branch.
+
+    Only actual aliases, a rate lookup on the required physical schedule,
+    and a real missing-value guard are accepted. A ratio numerator itself,
+    an unconsumed table, or a similarly named multiplier is not the output.
+    """
+    rid=requirement['rule'];sid=requirement['schedule']
+    from bonus_core.dsl.models import to_decimal
+    try:fallback=to_decimal(requirement['fallback'])
+    except (TypeError,ValueError,ArithmeticError):return {}
+    def numeric(e):
+        if isinstance(e,dict) and set(e)=={'num'}:e=e['num']
+        if isinstance(e,bool) or isinstance(e,dict):return None
+        try:return to_decimal(e)
+        except (TypeError,ValueError,ArithmeticError):return None
+    def resolve(e,seen=frozenset()):
+        if isinstance(e,dict) and set(e)=={'ref'} and isinstance(mid:=e['ref'],str) and mid in metrics and mid not in seen:
+            return resolve(metrics[mid]['expr'],seen|{mid})
+        return e
+    def rate(e):
+        x=resolve(e)
+        if isinstance(x,dict) and set(x)=={'tier'} and isinstance(x['tier'],dict) and x['tier'].get('schedule')==sid and x['tier'].get('output')=='rate':return x['tier']
+        return None
+    def missing_guard(x):
+        x=resolve(x)
+        if isinstance(x,dict) and x.get('op')=='is_missing' and len(x.get('args',[]))==1:return x['args'][0]
+        return None
+    def actual_rule_and_queries(mid,seen):
+        if mid not in metrics or mid in seen:return set(),set()
+        m=metrics[mid];rules=set(m.get('rules',[]));queries=set()
+        def visit(e):
+            if isinstance(e,dict):
+                if isinstance(q:=e.get('query'),dict) and isinstance(q.get('dataset'),str):queries.add(q['dataset'])
+                if set(e)=={'ref'} and isinstance(e['ref'],str):
+                    rr,qq=actual_rule_and_queries(e['ref'],seen|{mid});rules.update(rr);queries.update(qq)
+                else:
+                    for v in e.values():visit(v)
+            elif isinstance(e,list):
+                for v in e:visit(v)
+        visit(m['expr']);return rules,queries
+    result={}
+    for mid,m in metrics.items():
+        if m.get('owner')!='coefficient_policy' or m.get('type')!='number':continue
+        e=resolve(m.get('expr'));guard=None;lookup=None
+        if isinstance(e,dict) and e.get('op')=='if' and len(e.get('args',[]))==3:
+            pred,a,b=e['args']
+            if numeric(a)==fallback and (lookup:=rate(b)):guard=missing_guard(pred)
+            elif numeric(b)==fallback and (lookup:=rate(a)) and isinstance(pred,dict) and pred.get('op')=='not' and len(pred.get('args',[]))==1:guard=missing_guard(pred['args'][0])
+        if guard is None:continue
+        # Require the missing branch and the rate's input to be the SAME
+        # real numerator/ratio, not an unrelated query with a shared citation.
+        ratio=resolve(lookup.get('value'));ratio_guard=None
+        if isinstance(ratio,dict) and ratio.get('op')=='if' and len(ratio.get('args',[]))==3 and ratio['args'][1] is None:
+            ratio_guard=missing_guard(ratio['args'][0]);ratio=resolve(ratio['args'][2])
+            if ratio_guard is None:continue
+        if not isinstance(ratio,dict) or ratio.get('op')!='div' or len(ratio.get('args',[]))!=2:continue
+        numerator,denominator=ratio['args'];amount=resolve(numerator)
+        if resolve(guard) not in (amount,resolve(lookup.get('value'))):continue
+        if ratio_guard is not None and resolve(ratio_guard)!=amount:continue
+        if not isinstance(amount,dict) or not isinstance(q:=amount.get('query'),dict):continue
+        if not isinstance(q.get('dataset'),str) or not isinstance(q.get('match'),dict):continue
+        actual_source=requirement['reference_sources'].get(q['dataset'])
+        if not actual_source or q.get('aggregate') not in ('sum','unique') or q.get('empty')!='null':continue
+        if not any(q.get('match',{}).get(f)=={'key':requirement['main_key']} for f in actual_source['group_fields']):continue
+        if not any(q.get('value')=={'field':f} for f in actual_source['amount_fields']):continue
+        histories=requirement['actual_history_metrics']
+        if len(histories)==1 and resolve(denominator)!=resolve({'ref':histories[0]}):continue
+        rr,qq=actual_rule_and_queries(mid,set())
+        if rid not in rr or not (qq-{'$project','$population'}):continue
+        result[mid]={'actual_rule':rid,'actual_schedule':sid,'actual_expression':e,'actual_missing_source':guard,'actual_query_datasets':sorted(qq)}
+    return result
+
+
+def source_reference_adjustments(catalog,scope,datasets,units,obligations,history,schedules,*,period=None,registered_list_membership=False,distinct_detail_snapshots=False):
     """Compile only complete literal source-ratio and list-membership rules.
 
     The current snapshot's additive monetary rows, original group column,
@@ -2755,24 +2917,14 @@ def source_reference_adjustments(catalog,scope,datasets,units,obligations,histor
         if m:=_reference_amount_definition(r['quote']):defs[rid]=m
     for rid,m in defs.items():
         group_title,numerator,denominator,_,fallback=m.groups()
-        if not (bound:=_reference_amount_binding(catalog,scope,datasets,m)):continue
+        detail={} if distinct_detail_snapshots else None
+        if not (bound:=_reference_amount_binding(catalog,scope,datasets,m,detail_proof=detail,period=period)):continue
         group,subject,name,field,value=bound
         denom=[mid for mid,v in history.items() if mid.startswith('source_period_average:') and
                any(q.get('query',{}).get('match')=={group:{'key':group}} for q in v['expr'].get('args',[]) if isinstance(q,dict))]
         if len(denom)!=1:continue
-        applicable=[]
-        # A policy table may use the shorter original noun (e.g. a named
-        # subtype's amount in the worksheet versus its parent amount in a
-        # slide title). Only a unique, longest physical amount-name suffix
-        # with the same amount unit is acceptable.
-        for i in range(len(subject)-1):
-            fragment=subject[i:]
-            found=[sid for sid,s in schedules.items() if s.get('method')=='whole' and
-                   (table:=tables.get(s.get('layout',{}).get('table'))) and table['percent_axis'] and
-                   fragment+'金额' in _source_term(table['title'])]
-            if found:applicable=found;break
-        if len(applicable)!=1:continue
-        sid=applicable[0];suffix=f'{pop["dataset"]}:{name}:{group}'
+        if not (sid:=_reference_amount_schedule(subject,schedules,tables)):continue
+        suffix=f'{pop["dataset"]}:{name}:{group}'
         amount,ratio,factor=[f'source_reference_{kind}:{suffix}' for kind in ('amount','ratio','factor')]
         result[amount]=metric(numerator+'（实际当前参考金额合计，缺失为空）',{'query':{'dataset':name,'aggregate':'sum','match':{field:{'key':group}},
             'value':{'field':value},'empty':'null','nulls':'ignore'}},'number',[rid])
@@ -2781,6 +2933,7 @@ def source_reference_adjustments(catalog,scope,datasets,units,obligations,histor
         result[factor]=metric(numerator.removesuffix('金额')+'系数',op('if',op('is_missing',ref(amount)),{'num':fallback},
             {'tier':{'schedule':sid,'value':ref(ratio),'output':'rate'}}),'number',[rid,*schedules[sid].get('rules',[])])
         covered.add(rid);proof[rid]={'subject':subject,'metrics':[amount,ratio,factor],'source':name,'group':group,'denominator':denom[0],'schedule':sid,'fallback':fallback}
+        if detail:proof[rid]['distinct_detail_snapshot']=detail
         linked={title:record for title,record in axis_titles.items() if record['definition']==rid and
                 record['table']==schedules[sid].get('layout',{}).get('table') and obligations[title]['phase']=='coefficient_policy'}
         if linked:
@@ -4755,6 +4908,10 @@ def replay_basis(catalog,saved,period):
     if registered_list_version not in (None,debt_list_version):
         raise ProgramError('已保存的登记名单成员证据版本不可识别',owner='coefficient_policy',kind='coverage')
     registered_list_enabled=registered_list_version==debt_list_version
+    amount_source_version=saved.get('reference_amount_source_version')
+    if amount_source_version not in (None,'actual_distinct_detail_snapshot_v1'):
+        raise ProgramError('已保存参考金额明细及系数闭环版本不可识别',owner='coefficient_policy',kind='coverage')
+    amount_closure_enabled=amount_source_version=='actual_distinct_detail_snapshot_v1'
     units,obligations,decisions=_restore_obligations(catalog,saved,period)
     parts=saved['parts'];scope=parts['scope_mapping'];reference=parts['reference_mapping']
     for phase in ('project_policy','coefficient_policy','hold_policy'):
@@ -4841,12 +4998,12 @@ def replay_basis(catalog,saved,period):
     grouped,_,grouped_proof=source_group_budget_coefficients(catalog,scope,datasets,units,obligations,attrs,parts['coefficient_policy']['schedules'],period,scope_probe,wide=saved.get('source_semantic_version') in ('actual_source_effects_v10','actual_source_effects_v11','actual_source_effects_v12','actual_source_effects_v13','actual_source_effects_v14','actual_source_effects_v15'),normalized_month_axis=budget_source_version=='actual_normalized_month_budget_v1')
     if any(parts['coefficient_policy']['metrics'].get(k)!=v for k,v in grouped.items()):
         raise ProgramError('已保存分组销售及预算系数未使用实际原文分组和唯一参考关系',owner='coefficient_policy',kind='coverage')
-    adjustments,_,_=source_reference_adjustments(catalog,scope,datasets,units,obligations,expected_history,parts['coefficient_policy']['schedules'],period=period,registered_list_membership=registered_list_enabled)
+    adjustments,_,_=source_reference_adjustments(catalog,scope,datasets,units,obligations,expected_history,parts['coefficient_policy']['schedules'],period=period,registered_list_membership=registered_list_enabled,distinct_detail_snapshots=amount_closure_enabled)
     if any(parts['coefficient_policy']['metrics'].get(k)!=v for k,v in adjustments.items()):
         raise ProgramError('已保存参考系数或冻结标记未执行真实原文匹配、当前快照金额及明确缺值口径，需要重新编译',owner='coefficient_policy',kind='coverage')
     if 'source_attributes' in parts and parts['source_attributes'].get('metrics')!=attrs:
         raise ProgramError('底层原始属性与实际唯一粒度合同不一致',owner='scope_mapping',kind='binding')
-    fragment['metrics'].update(attrs);source_plan=None
+    fragment['metrics'].update(attrs);source_plan=None;required_reference_factors={}
     if 'source_condition_projections' in parts and (saved.get('residual_condition_evidence_version')!='actual_paired_source_v1' or not str(parts['hold_policy']['funding']['total']).startswith('source_funding:')):
         raise ProgramError('已保存名单分类条件没有对应的原文资金分支，必须重新核验',owner='hold_policy',kind='coverage')
     for phase in METRIC_PHASES:
@@ -4876,6 +5033,11 @@ def replay_basis(catalog,saved,period):
         discarded,_=normalize_unbacked_sign_checks(candidate,obligations,available_metrics=fragment['metrics'])
         if discarded:raise ProgramError('已保存的额外正负值检查没有原文依据，需要重新审核该责任节点',owner=phase,kind='coverage',details={'unbacked_checks':discarded})
         _merge_fragment(fragment,candidate,phase)
+        if phase=='coefficient_policy' and amount_closure_enabled:
+            for rid,requirement in reference_amount_factor_requirements(catalog,obligations,candidate['schedules'],scope,datasets,expected_history).items():
+                actual=reference_amount_factor_outputs(requirement,fragment['metrics'])
+                if not actual:raise ProgramError('原文要求从参考金额比例取得扣减系数，而已保存合同只有金额/比例或没有正确的系数及缺值分支；需回到系数生产节点。',owner=phase,kind='coverage',rules=[rid],details={'failure_code':'reference_factor_missing','actual_requirement':requirement})
+                required_reference_factors[rid]=actual
     if 'report_query_contract' in saved or 'report_metrics' in parts:
         from bonus_agent.adaptive_report_counts import compile_report_record_counts,literal_shared_record_count_bindings
         if 'report_query_literal_proof' in saved:
@@ -4911,6 +5073,9 @@ def replay_basis(catalog,saved,period):
     for m in p.metrics.values():validate_numeric_literals(m['expr'],m['rules'],obligations,owner=m.get('owner','project_policy'))
     verify_parameter_usage(fragment['parameters'],fragment['schedules'],{'metrics':p.metrics,'population':p.population,'checks':p.checks},obligations,owner='hold_policy')
     financial_ids=_financial_metrics(p)
+    missing_factors={rid:sorted(ids) for rid,ids in required_reference_factors.items() if not set(ids)&financial_ids}
+    if missing_factors:
+        raise ProgramError('参考比例已产生正确系数，但没有进入最终资金公式，不能用原始比例代替扣减系数。',owner='hold_policy',kind='coverage',rules=sorted(missing_factors),details={'failure_code':'reference_factor_unused','actual_factor_ids':missing_factors})
     if saved.get('source_semantic_version') in ('actual_source_effects_v10','actual_source_effects_v11','actual_source_effects_v12','actual_source_effects_v13','actual_source_effects_v14','actual_source_effects_v15'):
         verify_explicit_group_scope(catalog,scope,obligations,p.metrics,financial_ids)
     verify_progressive_amounts(p.metrics,fragment['schedules'],obligations,financial_ids=financial_ids,catalog=catalog)
@@ -5947,6 +6112,7 @@ class AdaptiveCompiler:
                        'paired_source_authority_version':'physical_member_metric_link_v1',
                        'group_budget_source_version':'actual_normalized_month_budget_v1',
                        'registered_list_membership_version':debt_list_version,
+                       'reference_amount_source_version':'actual_distinct_detail_snapshot_v1',
                        'source_reader_version':cat.reader_version,'material_source_proof':material_proof,
                        **({'primary_grain_contract':primary_decision} if primary_decision is not None else {}),**({'award_scope_contract':award_scope} if award_scope else {})}
         if self.state.get('partition_parent_period'):semantic_meta['partition_parent_period']=self.state['partition_parent_period']
@@ -6351,7 +6517,7 @@ class AdaptiveCompiler:
                 receipt={'status':'PASS','inputs':fingerprint({'scope':scope,'datasets':datasets,'rules':{r:all_rules[r] for r in grouped_covered},'schedules':prepared['schedules']}),'output':fingerprint(proof),'reviewer':'程序','review':'按实际物理字段、已审核唯一预算关联、原文分组/缺值口径和真实系数轴编译','confidence':'deterministic_group_budget'}
                 self.state.setdefault('specs',{})[task]=deepcopy(proof);self.state.setdefault('receipts',{})[task]=receipt;self.state.setdefault('task_owners',{})[task]=phase
                 self.event(task,True,{'receipt':receipt,'proof':proof})
-            adjustments,adjusted_covered,adjustment_proof=source_reference_adjustments(self.catalog,scope,datasets,units,all_rules,history,prepared['schedules'],period=self.period,registered_list_membership=True)
+            adjustments,adjusted_covered,adjustment_proof=source_reference_adjustments(self.catalog,scope,datasets,units,all_rules,history,prepared['schedules'],period=self.period,registered_list_membership=True,distinct_detail_snapshots=True)
             if adjustments:
                 _merge_map(prepared['metrics'],adjustments,'真实参考金额及冻结标记',phase);table_covered.update(adjusted_covered)
                 task='adaptive/coefficient_policy/source_reference_adjustments'
@@ -6377,6 +6543,42 @@ class AdaptiveCompiler:
                 _compile_prefix(self.catalog,datasets,scope['population'],combined,self.period,owner=phase)
                 coverage(all_rules,{phase:fragment},phases=[phase],required_ids=provenance_requirements,validate_literals=False)
                 self.event(f'adaptive/{phase}/actual_parameter_provenance',True,{'proof':proof,'action':'实际原件参数及阶梯被真实表达式使用，已按本期材料重新读取；不以无关检查代替参数来源'})
+            if phase=='coefficient_policy':
+                combined=deepcopy(previous);_merge_fragment(combined,fragment,phase)
+                requirements=reference_amount_factor_requirements(self.catalog,all_rules,fragment['schedules'],scope,datasets,history)
+                completed={}
+                for rid,requirement in requirements.items():
+                    if not (actual:=reference_amount_factor_outputs(requirement,combined['metrics'])):
+                        # Repair at the producer, rather than allowing a downstream
+                        # funding task to guess a metric name or invent a multiplier.
+                        available=combined['metrics'];relevant={k for k,m in available.items() if rid in m['rules']}|set(requirement['actual_history_metrics'])
+                        pending=list(relevant)
+                        while pending:
+                            for dep in _metric_refs(available[pending.pop()]['expr'])&set(available)-relevant:
+                                relevant.add(dep);pending.append(dep)
+                        data={'period':self.period,'actual_missing_factor':requirement,
+                              'actual_existing_metrics':{k:available[k] for k in sorted(relevant)},'reserved_metric_ids':sorted(available),
+                              'data_contracts':_schema_summary({k:datasets[k] for k in requirement['reference_sources']},physical=True),
+                              'project_keys':scope['population']['keys'],**_source_context(self.catalog,units,{rid:all_rules[rid]})}
+                        task='adaptive/coefficient_policy/reference_factor_closure/'+fingerprint(data)[:14]
+                        def valid_factor(v):
+                            contract(v,required=('metrics',),label='缺失参考系数局部修复',owner=phase)
+                            candidate=_empty_fragment();candidate['metrics']=deepcopy(v['metrics']);_validate_fragment(candidate,phase,period=self.period)
+                            graph=deepcopy(combined);_merge_fragment(graph,candidate,phase)
+                            _compile_prefix(self.catalog,datasets,scope['population'],graph,self.period,owner=phase)
+                            for m in candidate['metrics'].values():validate_numeric_literals(m['expr'],m['rules'],all_rules,owner=phase)
+                            if not reference_amount_factor_outputs(requirement,graph['metrics']):
+                                raise ProgramError('这次仍未生成正确的参考系数：必须连接真实分组金额、明确的月平均分母、实际费率表、以及原文缺值分支。只输出比例、另一张表的系数或常量不足以修复。',owner=phase,kind='coverage',rules=[rid],details={'failure_code':'reference_factor_missing','actual_requirement':requirement})
+                            v['metrics']=candidate['metrics']
+                        reply=self.ask(task,phase,data,
+                            '只修复这一个已定位的系数生产缺口，不能改动已核验指标、制度表、其他规则或期望总金额。按原文真实客户/对象分组取金额，除以已核验月平均金额，再按actual_schedule查整档费率。没有匹配金额时按原文回退，不能把真实0元当成缺失。'
+                            '优先复用actual_existing_metrics实际ID；需要的新金额/比例辅助指标也可在本次声明。表达式使用现有DSL，例如{"ref":"实际ID"}、{"op":"div","args":[金额表达式,平均值表达式]}、{"op":"is_missing","args":[金额表达式]}、{"op":"if","args":[条件,缺值回退,实际费率]}、{"tier":{"schedule":"actual_schedule对应ID","value":比例表达式,"output":"rate"}}。真实缺失查询返回null；新指标不得重复reserved_metric_ids。'
+                            '仅输出{"metrics":{"新指标ID":{"label":"人能看懂的名称","type":"number","expr":实际表达式,"rules":[真实条款ID],"owner":"coefficient_policy"}}}。没有新的业务口径需要决策时不要提问；若实际原件确实冲突，逐项指出来源与金额影响。',valid_factor)
+                        candidate=_empty_fragment();candidate['metrics']=reply['metrics'];_validate_fragment(candidate,phase,period=self.period)
+                        _merge_fragment(fragment,candidate,phase);_merge_fragment(combined,candidate,phase)
+                        actual=reference_amount_factor_outputs(requirement,combined['metrics'])
+                    completed[rid]=actual
+                if completed:self.event('adaptive/coefficient_policy/reference_factor_closure',True,{'actual_producers':completed,'action':'实际参考金额、比例及下游需要的系数均有可执行生产者；资金节点仍须验证其进入实际公式，不以比例或规则编号代替系数。'})
             if not reference_declarations:return fragment
             combined=deepcopy(previous);_merge_fragment(combined,fragment,phase)
             checks,proof=source_reference_selection_checks(scope,datasets,reference_declarations,combined['metrics'])
