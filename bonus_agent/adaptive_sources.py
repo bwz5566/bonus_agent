@@ -415,6 +415,34 @@ def preserve_explicit_source_columns(catalog,before,after,*,owner):
                                    details={'field':field,'physical_header':heading,'source_evidence':evidence,'actual_values':samples,'rejected_absence':proof})
 
 
+def validate_dataset_container_shapes(specs,*,owner='scope_mapping'):
+    """Check container/type contracts BEFORE cross-dataset optional proofs.
+
+    A rejected archived model patch is untrusted input too. Optional source
+    recognition must never traverse its malformed grain/field/source shapes
+    and turn a recoverable candidate error into a Python exception.
+    Physical values and key/grain correctness are still verified by the full
+    reader after any actual current grain normalization.
+    """
+    if not isinstance(specs,dict):raise ProgramError('数据集合同须为对象，不能使用数组或说明文字',owner=owner,kind='contract')
+    for name,ds in specs.items():
+        contract(ds,required=('label','fields','sources','grain','rules'),optional=('relationships','purpose'),label=f'数据集 {name}',owner=owner)
+        if not isinstance(ds['fields'],dict) or not ds['fields'] or any(not isinstance(k,str) or not isinstance(v,dict) for k,v in ds['fields'].items()):
+            raise ProgramError(f'{name} fields必须是字段ID到字段合同对象的非空映射',owner=owner,kind='contract',dataset=name)
+        grain=contract(ds['grain'],required=('kind','keys','duplicates'),optional=('rules',),label=f'{name} 数据粒度',owner=owner)
+        if grain['kind'] not in ('detail','unique') or grain['duplicates'] not in ('error','identical') or not isinstance(grain['keys'],list) or any(not isinstance(k,str) for k in grain['keys']):
+            raise ProgramError(f'{name} grain必须是包含kind、keys字符串列表及duplicates的合法粒度对象',owner=owner,kind='contract',dataset=name)
+        if not isinstance(ds['sources'],list) or not ds['sources']:
+            raise ProgramError(f'{name} sources必须是实际物理来源对象列表',owner=owner,kind='contract',dataset=name)
+        for index,src in enumerate(ds['sources']):
+            contract(src,required=('sheet','header_row','columns'),optional=('start_row','end_row','skip','constants','excluded_ranges','absent_fields','header_rows','unpivot','row_scope'),label=f'{name}/来源{index+1}',owner=owner)
+            if type(src['header_row']) is not int or not isinstance(src['columns'],dict):
+                raise ProgramError(f'{name}/来源{index+1}的header_row须为整数且columns须为实际字段到列的对象',owner=owner,kind='contract',dataset=name)
+            if any(not isinstance(src.get(k,{}),dict) for k in ('constants','absent_fields')) or any(not isinstance(src.get(k,[]),list) for k in ('skip','excluded_ranges')):
+                raise ProgramError(f'{name}/来源{index+1}的常量、缺列、排除范围或筛选容器类型无效',owner=owner,kind='contract',dataset=name)
+    return specs
+
+
 def read_datasets(catalog: Catalog, specs: dict, *, period, owner='scope_mapping'):
     """Build source-backed logical views, retaining actual physical evidence.
 
@@ -423,7 +451,7 @@ def read_datasets(catalog: Catalog, specs: dict, *, period, owner='scope_mapping
     value conversion. A real merged group label may be inherited, whereas
     a merged monetary value is never multiplied across rows.
     """
-    if not isinstance(specs,dict):raise ProgramError('数据集合同须为对象',owner=owner)
+    validate_dataset_container_shapes(specs,owner=owner)
     normalize_dataset_source_identities(catalog,specs,owner=owner)
     result={};diagnostics={}
     for name,ds in specs.items():

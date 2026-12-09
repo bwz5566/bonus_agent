@@ -5352,7 +5352,8 @@ def validate_scope_contract(cat,inventory,rules,period,v,*,parent_period=None,ev
     """The real primary binding gate, shared by compilation and replay tests."""
     event=event or (lambda *args,**kwargs:None);scope_rules=_clauses_for(rules,'scope_mapping')
     contract(v,required=('datasets','population'),label='项目范围绑定',owner='scope_mapping')
-    from bonus_agent.adaptive_sources import validate_unpivot_shapes
+    from bonus_agent.adaptive_sources import validate_unpivot_shapes,validate_dataset_container_shapes
+    validate_dataset_container_shapes(v['datasets'],owner='scope_mapping')
     validate_unpivot_shapes(v['datasets'],owner='scope_mapping')
     scope_proofs=[]
     # A legacy draft may cite a document's own applicability note as a
@@ -5438,7 +5439,8 @@ def validate_reference_contract(cat,inventory,rules,period,scope,v,*,authority_p
     """Real reference binding gate, including executable source authority evidence."""
     event=event or (lambda *args,**kwargs:None);datasets=deepcopy(scope['datasets'])
     contract(v,required=('datasets','checks'),optional=('structural_checks','authority_proofs','history_contract','source_checks','source_check_proofs','workflow_overview_proofs'),label='参考源绑定',owner='reference_mapping')
-    from bonus_agent.adaptive_sources import validate_unpivot_shapes
+    from bonus_agent.adaptive_sources import validate_unpivot_shapes,validate_dataset_container_shapes
+    validate_dataset_container_shapes(v['datasets'],owner='reference_mapping')
     validate_unpivot_shapes(v['datasets'],owner='reference_mapping')
     if identities:=normalize_dataset_source_identities(cat,v['datasets'],owner='reference_mapping'):
         event('reference_mapping/physical_sheet_identities',True,{'resolved_sources':identities,'reason':'由实际原件的唯一来源身份恢复合同S编号，不改变列映射或规则。'})
@@ -7102,6 +7104,8 @@ class AdaptiveCompiler:
                     if name in v['datasets'] and v['datasets'][name]!=spec:
                         raise ProgramError('程序已从实际名单完整键与相邻比例列证明此独立人员投影；不能改写其物理字段或份额单位',owner='roster',kind='binding',dataset=name,details={'actual_projection':pair_proof[name]})
                     v['datasets'][name]=deepcopy(spec)
+                from bonus_agent.adaptive_sources import validate_dataset_container_shapes
+                validate_dataset_container_shapes(v['datasets'],owner='roster')
                 if identities:=normalize_dataset_source_identities(self.catalog,v['datasets'],owner='roster'):
                     self.event('adaptive/roster/physical_sheet_identities',True,{'resolved_sources':identities,'reason':'仅恢复实际唯一来源ID，不修改人员、比例或金额。'})
                 from bonus_agent.adaptive_material_disposition import (validate_context_sources,normalize_redundant_context_producers,

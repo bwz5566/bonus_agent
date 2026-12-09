@@ -35,6 +35,14 @@ def test_missing_physical_share_projection_preserves_real_nonempty_zero_and_blan
     actual=recognize_native_recipients(c,matrix,rules,{**ds,**new},basis,period='202701')
     assert actual['design']['recipients']['dataset']==name and actual['design']['recipients']['pairs']==[{'name':'design','share':'actual_share_D'}]
     assert actual['review']['recipients']['dataset']=='official'
+    # An old invalid model patch must not crash optional cross-dataset
+    # recognition when a newly proven projection is also present.
+    from bonus_agent.adaptive_sources import validate_dataset_container_shapes
+    from bonus_core.engine.adaptive import ProgramError
+    malformed={**deepcopy(ds['official']),'grain':['not a grain object']}
+    import pytest
+    with pytest.raises(ProgramError,match='数据粒度'):validate_dataset_container_shapes({**new,'bad':malformed},owner='roster')
+    assert recognize_native_recipients(c,matrix,rules,{**ds,**new,'bad':malformed},basis,period='202701')==actual
     assert complete_physical_single_role_pairs(c,matrix,rules,{**ds,**new},basis,period='202701')==({},{})
     # Never infer bare numeric unit/role identity, resolve duplicate rows,
     # or choose between competing roster views using a desired total.

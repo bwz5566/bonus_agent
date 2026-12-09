@@ -582,15 +582,20 @@ def recognize_native_recipients(catalog,matrix,rules,datasets,basis,*,period=Non
         stem=semantic_label(row['source_label'])
         candidates=[];conflicting=[]
         for name,ds in datasets.items():
-            if ds.get('grain',{}).get('kind') not in ('unique','detail') or set(ds['grain']['keys'])!=actual_keys or not ds.get('sources'):continue
+            if not isinstance(ds,dict) or not isinstance(ds.get('grain'),dict) or not isinstance(ds.get('fields'),dict) or not isinstance(ds.get('sources'),list):continue
+            declared=ds['grain'].get('keys')
+            if not isinstance(declared,list) or any(not isinstance(k,str) for k in declared):continue
+            if ds['grain'].get('kind') not in ('unique','detail') or set(declared)!=actual_keys or not ds['sources']:continue
             uniqueness=observed_wide_grain(name,ds)
             if uniqueness is None:continue
             definitions=[];source_proofs=[]
             for source in ds['sources']:
-                sheet=catalog.sheets.get(source.get('sheet'));header=source.get('header_row')
+                if not isinstance(source,dict) or not isinstance(source.get('columns'),dict):definitions=[];break
+                sid=source.get('sheet');sheet=catalog.sheets.get(sid) if isinstance(sid,str) else None;header=source.get('header_row')
                 if sheet is None or type(header) is not int:definitions=[];break
                 fields=[]
                 for field,cell in source['columns'].items():
+                    if not isinstance(ds['fields'].get(field),dict) or not isinstance(ds['fields'][field].get('kind'),str):continue
                     col=cell.get('column') if isinstance(cell,dict) else cell
                     try:
                         index=column_index_from_string(col) if isinstance(col,str) else col

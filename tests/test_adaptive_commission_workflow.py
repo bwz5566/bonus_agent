@@ -141,7 +141,17 @@ class Contracts:
         payload=json.loads(msg[-1]['content']);node=payload['current_node']
         if node=='adaptive/roster/mapping' and payload.get('candidate_validation',{}).get('status')=='PASS':
             evidence=payload['input']['program_verified_candidate_evidence']
-            assert evidence['candidate_digest']==fingerprint(payload['candidate'])
+            full=deepcopy(payload['candidate'])
+            if projection:=payload.get('program_owned_candidate_fields'):
+                assert fingerprint(full)==projection['editable_candidate_digest']
+                for field in projection['fields']:
+                    if field.get('mode')=='required_prefix':continue
+                    parent=full
+                    for part in field['path'][:-1]:parent=parent[part]
+                    assert field['path'][-1] not in parent
+                    parent[field['path'][-1]]=deepcopy(field['value'])
+                assert fingerprint(full)==projection['full_candidate_digest']
+            assert evidence['candidate_digest']==fingerprint(full)
             assert evidence['complete_actual_material_disposition']['complete_material_disposition']
             assert evidence['independent_review_still_required']
         if node.startswith('adaptive/source_obligation_audit/'):
@@ -1155,25 +1165,35 @@ def test_adaptive_revision_new_formula_and_dynamic_identity_roundtrip(tmp_path):
     assert cs.sha256(out/'case.json')==before
 
 
-def test_rule_reviewer_can_correct_one_unit_without_replacing_the_batch(tmp_path):
+def test_rule_reviewer_local_metadata_patch_keeps_all_units_and_executable_contract(tmp_path):
+    from bonus_agent.adaptive_recovery import candidate_progress
     class ScopedReview(Contracts):
         def __init__(self):super().__init__();self.corrected=None
         def reviewer(self,msg):
             data=json.loads(msg[-1]['content'])
             if data['current_node'].startswith('adaptive/rules/') and not self.corrected:
-                original=data['candidate']['units'];uid=next(k for k,v in original.items() if v['clauses'])
+                full=deepcopy(data['candidate'])
+                for field in data.get('program_owned_candidate_fields',{}).get('fields',[]):
+                    if field.get('mode')=='required_prefix':continue
+                    parent=full
+                    for part in field['path'][:-1]:parent=parent[part]
+                    parent[field['path'][-1]]=deepcopy(field['value'])
+                original=full['units'];uid=next(k for k,v in original.items() if v['clauses'])
                 assert len(original)>1
-                local=deepcopy(original[uid]);local['reason']='独立逐条核对该原文'
-                self.corrected=(data['current_node'],uid,len(original))
-                return json.dumps({'status':'REVISE','reason':'仅修改这个单元的覆盖说明','replacement':{'units':{uid:local}}},ensure_ascii=False)
+                self.corrected=(data['current_node'],uid,deepcopy(original))
+                # The current review protocol is local patches on editable
+                # paths, while exact source-derived fields stay read-only.
+                # A reason-only edit is not a change to the calculation.
+                return json.dumps({'status':'REVISE','reason':'仅修改这个单元的非执行说明','patches':[{'op':'set','path':['units',uid,'reason'],'value':'独立逐条核对该原文'}]},ensure_ascii=False)
             return super().reviewer(msg)
     paths=_write_sources(tmp_path/'materials');out=tmp_path/'case';c=ScopedReview()
     primary=FakeLLM(c.primary,name='fixture-flash');primary.checker_llm=FakeLLM(c.reviewer,name='fixture-pro')
     scenario=SimpleNamespace(execution=ADAPTIVE_MODE,files=[],rule_store=None)
     ar=run_agent(primary,paths,out,scenario=scenario,period='2027-01',max_steps=250)
     assert ar.status=='AWAITING_TOTAL_CONFIRMATION',ar.error
-    task,uid,count=c.corrected;state=rv.state_of(cs.load_case(out));accepted=state['specs'][task]['units']
-    assert len(accepted)==count and accepted[uid]['reason']=='独立逐条核对该原文'
+    task,uid,original=c.corrected;state=rv.state_of(cs.load_case(out));accepted=state['specs'][task]['units']
+    assert set(accepted)==set(original) and candidate_progress(accepted)==candidate_progress(original)
+    assert state['receipts'][task]['status']=='PASS'
 
 
 def test_corrected_business_material_reuses_only_unchanged_reviewed_rule_units(tmp_path):
