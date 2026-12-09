@@ -336,6 +336,29 @@ def validate_matrix_scope(matrix,rules,datasets,scope):
             raise ProgramError("本期没有额外人员计奖/扣抵公式；累计角色金额与人的舍入不是独立人员计奖层",owner="roster",kind="coverage")
     return records
 
+def matrix_scope_review_fields(matrix,rules,datasets,scope):
+    """The current rule-coverage index is bookkeeping, not applicability.
+
+    Keep native row labels, actual deferred decisions, their evidence and the
+    employee-program choice editable. The materialized ID list is rebuilt
+    when those real decisions change. This avoids an endless review loop
+    deleting technical fields inserted by the validator.
+    """
+    validate_matrix_scope(matrix,rules,datasets,scope)
+    expected=sorted(set(rules)-set(matrix['rule_ids'])-set(scope['deferred']))
+    if scope['global_rules']!=expected:
+        raise ProgramError('角色原文覆盖索引与当前实际矩阵、规则或另期条件不一致',owner='roster',kind='coverage')
+    proof=[{'path':['global_rules'],'value':expected,'source':{'kind':'actual_native_roster_coverage_index',
+        'actual_rule_ids':sorted(rules),'actual_matrix_rule_ids':sorted(matrix['rule_ids']),'actual_deferred_rule_ids':sorted(scope['deferred']),
+        'coverage_only_not_period_or_rate_applicability':True,
+        'meaning':'所有非矩阵、非另期角色原文的覆盖索引，不表示每条原文适用于所有时期/部门或需要另外计算。真实适用范围、原件、名单、份额及舍入规则分别验证；只能通过实际另期事件判断或负责的公式纠正，不通过删除覆盖ID改变规则。'}}]
+    for rid,row in scope['roles'].items():
+        if row['rules']==[]:
+            proof.append({'path':['roles',rid,'rules'],'value':[],'source':{'kind':'actual_native_roster_empty_extra_rule_links',
+                'actual_role':matrix['rows'][rid],'meaning':'当前角色的表格原文和共享规则由程序分别装配，无附加手工条款ID；不代表角色无规则。'}})
+    return proof
+
+
 # Text equivalence is lexical only. These common Traditional/Simplified
 # financial-document variants do not identify any specific business or rate.
 _TRADITIONAL = str.maketrans("負責執務區業項員經銷類組國門發東廣灣臺體權額總計應歸屬", "负责执务区业项员经销类组国门发东广湾台体权额总计应归属")

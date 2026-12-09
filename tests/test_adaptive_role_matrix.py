@@ -95,3 +95,28 @@ def test_person_and_pending_rounding_share_confirmed_after_sum_precision():
     rules={'p':{'unit':'U','quote':'按实际人员身份汇总全部角色原值后四舍五入到两位。'},
            'pending':{'unit':'U','quote':'各待分配项按各自汇总值到分，舍入差额单列。'}}
     assert infer_person_rounding(rules)=={'when':'after_sum','digits':2,'rules':['p','pending']}
+
+
+def test_dynamic_native_scope_review_hides_only_derived_bookkeeping_and_allows_real_event_decisions():
+    from bonus_agent.adaptive_role_matrix import matrix_scope_review_fields
+    from bonus_agent.adaptive_review_packets import project_program_owned_review,validate_projected_review_patch
+    from bonus_agent.commission_chain import apply_review_patches
+    cat,units,rules=source(100,200);matrix=recognize_role_matrix(cat,units,rules)
+    rules['current']={'unit':'C','quote':'本批按人员累计后四舍五入到两位。'}
+    rules['future']={'unit':'F','quote':'若以后实际追回账款，按另行确认金额补发'}
+    data={'roster':{'sources':[{'sheet':'S1'}]}}
+    scope={'roles':{k:{'label':v['source_label']} for k,v in matrix['rows'].items()},'deferred':{'future':{'missing_fact':'缺实际追回记录和决定','reason':'当前未触发'}},'person_program_required':False}
+    normalize_matrix_scope(matrix,rules,data,scope)
+    fields=matrix_scope_review_fields(matrix,rules,data,scope)
+    view,projection=project_program_owned_review(scope,fields,owner='roster')
+    assert set(view)=={'roles','deferred','person_program_required'} and all(set(x)=={'label'} for x in view['roles'].values())
+    assert scope['global_rules']==['current'] and fields[0]['source']['coverage_only_not_period_or_rate_applicability']
+    attempted={'status':'REVISE','patches':[{'op':'remove','path':['global_rules']}]}
+    with pytest.raises(ProgramError,match='只读证据'):validate_projected_review_patch(attempted,projection,owner='roster',task='scope',candidate=scope)
+    # A genuine changed event decision remains editable. Its actual current
+    # consequence is recalculated, not blocked by a frozen old index value.
+    changed={'status':'REVISE','patches':[{'op':'remove','path':['deferred','future']},{'op':'set','path':['person_program_required'],'value':True}]}
+    validate_projected_review_patch(changed,projection,owner='roster',task='scope',candidate=scope)
+    effective=apply_review_patches(scope,changed['patches'],owner='roster');normalize_matrix_scope(matrix,rules,data,effective)
+    new=matrix_scope_review_fields(matrix,rules,data,effective)
+    assert new[0]['value']==['current','future'] and fields[0]['value']==['current']

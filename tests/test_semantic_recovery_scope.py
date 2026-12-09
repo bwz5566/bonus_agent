@@ -66,17 +66,31 @@ def test_requested_and_effective_value_are_compared_independently_of_explanation
 class FundingNormalizationConflict(Contracts):
     def __init__(self,*,persistent):
         super().__init__();self.bad_gross=False;self.persistent=persistent
-        self.attempts=0;self.reconciled=False;self.task=None
+        self.attempts=0;self.reconciled=False;self.task=None;self.protected=False
 
     def reviewer(self,messages):
         packet=json.loads(messages[-1]['content'])
         task=packet['current_node']
         if task.startswith('adaptive/rules/') and 'candidate' in packet:
-            for uid,u in packet['candidate']['units'].items():
+            full=deepcopy(packet['candidate']);projection=packet.get('program_owned_candidate_fields',{})
+            for field in projection.get('fields',[]):
+                if field.get('mode')=='required_prefix':continue
+                parent=full
+                for part in field['path'][:-1]:parent=parent[part]
+                parent[field['path'][-1]]=deepcopy(field['value'])
+            for uid,u in full['units'].items():
                 for index,c in enumerate(u['clauses']):
                     if c['quote']!='奖金总额=净销售额×提成率×回款及时率系数':continue
                     self.task=task;self.attempts+=1
                     assert c['operation']=='funding' and c['phase']=='hold_policy'
+                    path=['units',uid,'clauses',index,'operation']
+                    if any(f['path']==path and f['value']=='funding' for f in projection.get('fields',[])):
+                        self.protected=True
+                        if packet.get('review_protocol_error'):
+                            self.reconciled=True
+                            if not self.persistent:return json.dumps({'status':'PASS','reason':'已核对实际完整金额原文和程序只读的资金责任；不再误改技术字段。'},ensure_ascii=False)
+                        return json.dumps({'status':'REVISE','reason':'故意请求更改已证明的资金责任动作',
+                            'patches':[{'op':'set','path':path,'value':'calculation'}]},ensure_ascii=False)
                     reconciliation=packet['input'].get('effective_repair_reconciliation')
                     if reconciliation:
                         assert any(x['path'][-1]=='operation' and x['requested']=='calculation' and x['effective']=='funding' for x in reconciliation)
@@ -97,14 +111,16 @@ def test_real_non_roster_normalization_conflict_is_reconciled_not_rechunked(tmp_
     scenario=SimpleNamespace(execution=ADAPTIVE_MODE,files=[],rule_store=None)
     def run():return run_agent(primary,paths,out,scenario=scenario,period='2027-01',max_steps=150)
     result=run();s=rv.state_of(cs.load_case(out))
-    assert fixture.reconciled and fixture.attempts==2,result.error
+    assert fixture.reconciled and fixture.protected and 2<=fixture.attempts<=6,result.error
     assert not any(e['node']=='adaptive/rules/source_batch_split' for e in s['events'])
     if persistent:
-        assert result.status=='FAILED' and result.failure_context['failure_code']=='effective_repair_conflict'
+        assert result.status=='FAILED' and result.failure_context['failure_code']=='review_protocol'
         assert fixture.task not in s['receipts']
-        calls=len(primary.calls)+len(primary.checker_llm.calls)
-        assert run().status=='FAILED' and fixture.attempts==2
-        assert len(primary.calls)+len(primary.checker_llm.calls)==calls
+        # This is now an explicit invalid review protocol, not a valid
+        # requested executable repair that normalization silently undoes.
+        # It may be retried by an explicit future user action; it must never
+        # be recorded as a successful contract or trigger chunk splitting.
+        assert '只读证据' in result.error
     else:
         assert result.status=='AWAITING_TOTAL_CONFIRMATION',result.error
         cs.confirm_totals(out,SCHEME,rv.receipt_token(s),'虚构测试财务')

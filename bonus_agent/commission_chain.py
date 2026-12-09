@@ -1953,7 +1953,7 @@ def run_chain(llm,paths,out,*,scenario,period=None,answers=None,resume=True,max_
         old_error['details']={**old_details,'prior_failed_round':handoff.get('round'),'repeat_count':count}
         return handoff,old_error
 
-    def node(name,data,instructions,validator,*,owner=None,archive_epoch=None,structure_only=False,initial_candidate=None,memory_proof=None,case_archive_draft=None,answer_ids=None,review_instructions=None,review_readonly_fields=None,candidate_evidence=None):
+    def node(name,data,instructions,validator,*,owner=None,archive_epoch=None,structure_only=False,initial_candidate=None,memory_proof=None,case_archive_draft=None,answer_ids=None,review_instructions=None,review_readonly_fields=None,candidate_evidence=None,candidate_readonly_fields=None):
         # Reuse only exact current node execution+sources, not mere successful
         # status from a previous amount or unverified candidate.
         owner=owner or name
@@ -1985,6 +1985,7 @@ def run_chain(llm,paths,out,*,scenario,period=None,answers=None,resume=True,max_
         if review_instructions is not None:inputs_payload['review_instructions']=review_instructions
         if review_readonly_fields:inputs_payload['review_readonly_fields']=review_readonly_fields
         if candidate_evidence is not None:inputs_payload['candidate_evidence_protocol']='current_validated_candidate_evidence_v1'
+        if candidate_readonly_fields is not None:inputs_payload['candidate_readonly_protocol']='validated_dynamic_program_owned_fields_v1'
         if structure_only:inputs_payload['validation_mode']='structural_outline_only'
         if (initial:=state.get('initial_instruction')) and initial['owner']==owner:inputs_payload['initial_note']=initial['text']
         if adaptive and name=='adaptive/source_inventory' and not scoped:
@@ -2640,6 +2641,13 @@ def run_chain(llm,paths,out,*,scenario,period=None,answers=None,resume=True,max_
                     event(name,True,{'receipt':state['receipts'][name]});return draft
                 review_data={**data,'independently_identified_source_obligations':source_audit} if source_audit else data
                 actual_review_readonly_fields=list(review_readonly_fields or [])
+                if adaptive and not invalid and candidate_readonly_fields is not None:
+                    # Derive the read-only projection from THIS successfully
+                    # validated draft. A different real editable decision
+                    # may produce different bookkeeping on the next pass.
+                    fields=candidate_readonly_fields(draft)
+                    if not isinstance(fields,list):raise ProgramError('动态只读审核证据必须是当前已验证合同字段列表',owner=owner,kind='contract')
+                    actual_review_readonly_fields.extend(fields)
                 if adaptive and not invalid and candidate_evidence is not None:
                     # Evidence is reconstructed by the actual local validator
                     # for this exact current candidate, not copied from a

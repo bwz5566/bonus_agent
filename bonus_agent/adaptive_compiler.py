@@ -7281,17 +7281,25 @@ class AdaptiveCompiler:
         cat=self.catalog;saved=self.state['adaptive_basis_contract'];schema=_schema_summary(datasets,physical=True)
         scope_rules={rid:{'quote':v['clause']['quote'],'source':v['clause']['source']} for rid,v in basis.get('rule_coverage',{}).items()
                      if re.search(r'本批|本期|本次|累计回顾|累計回顧|仅按|只按',v['clause']['quote'])}
+        from bonus_agent.adaptive_role_matrix import matrix_scope_review_fields
+        actual_rounding=infer_person_rounding(rules)
+        rounding_scope={rid:{'quote':r['quote'],'source':r.get('source',{})} for rid,r in rules.items()
+                        if re.search(r'ROUND|舍入|四舍五入|保留.{0,8}分|汇总.{0,20}位',r['quote'],re.I)}
         scope=self.ask('adaptive/roster/native_scope','roster',{'period':self.period,'actual_role_rows':matrix['rows'],'matrix_rule_ids':matrix['rule_ids'],
                     'conditional_event_candidates':[rid for rid,r in rules.items() if contingent_candidate(r)],'data_contracts':schema,
                     **({'actual_existing_roster_mapping':self.state['adaptive_existing_roster_mapping_proof']} if self.state.get('adaptive_existing_roster_mapping_proof') else {}),
+                     'actual_rounding_scope_evidence':rounding_scope,'explicit_person_rounding':actual_rounding,
                     'approved_current_scope':scope_rules,'rules':{rid:{'quote':r['quote'],'meaning':r['meaning'],'operation':r['operation'],'level':r['level']} for rid,r in rules.items()}},
             '制度真实矩阵每个向量已恰好覆盖100%，本期只能使用这些真实角色行，不得为后续补发、新人奖励、历史扣抵等另行造角色。'
             '若存在actual_existing_roster_mapping，它仅证明已审核的完整宽表物理字段与本期全部主对象对应，无需重复创建长表或常量；实际文字比例、姓名关系和金额仍在后续核验。'
             '只给出每一实际角色的原文名称；程序会自动构造当前全部角色、共享规则ID及来源，不要重抄规则ID列表。'
             'conditional_event_candidates 是明确另期条件/事件的候选，核对当前核算范围和实际材料：若属于以往暂扣的后续释放、人员更换、另行决策等、当前池没有独立触发事实，记录deferred，保留原文和缺少的实际事件凭证，不虚构本期金额。若当前业务明确要求该额外结算且缺证据，返回有例子的业务问题。'
             '人员累计后舍入属于正常分配，不是需要另编的人员计奖层；只有当前确有额外个人计奖/扣抵规则才person_program_required=true。'
+             '程序校验后自动生成的global_rules只是本版原文覆盖索引，并不是把所有条款无条件应用到全部月份、部门或项目。已核验的角色空附加规则列表也是技术字段。真正的原文适用范围及当前舍入依照approved_current_scope和actual_rounding_scope_evidence：旧期间的示例/公式描述不能自动扩大，若本批有独立明确确认，应执行本批确认。确实缺少本批口径时提出具体业务问题，不能通过删除原文索引解决。'
             '输出{"roles":{"实际角色行ID":{"label":"真实制度角色名称"}},"deferred":{"实际条件规则ID":{"missing_fact":"未提供的独立触发事实","reason":"为何不属于本期已确认资金池"}},"person_program_required":false}。程序将按ID装入原文和实际材料范围；禁止添加新的角色ID。',
-            lambda v:normalize_matrix_scope(matrix,rules,datasets,v,basis.get('rule_coverage',{})),archive_epoch='native-scope-reviewed-source-v1')
+             lambda v:normalize_matrix_scope(matrix,rules,datasets,v,basis.get('rule_coverage',{})),archive_epoch='native-scope-reviewed-source-v1',
+             candidate_readonly_fields=lambda v:matrix_scope_review_fields(matrix,rules,datasets,v),
+             review_instructions='独立复核实际角色名称、各另期事件的真实触发事实及本期是否确有独立人员计奖/扣抵。program_owned_candidate_fields中的global_rules及空角色附加规则列表由程序按当前完整原文和deferred决定，已从可编辑候选分离；并非期间适用或资金计算，不能删除或要求再写。deferred、缺失触发事实和person_program_required等实际业务决定仍必须纠正真实反例，并由程序即时重建覆盖索引。结合本批真实期间授权和实际舍入原文，旧期间说明不能单独作为跨期规则；明确本批确认另有依据时按本批，确无依据且影响金额时指出原文和影响提出业务疑问。')
         deferred=validate_matrix_scope(matrix,rules,datasets,scope)
         domains=category_domains(basis)
         vectors={vid:{k:v[k] for k in ('table','title','column','category','branch','values')} for vid,v in matrix['vectors'].items()}
