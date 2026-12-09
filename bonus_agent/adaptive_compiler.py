@@ -5833,12 +5833,16 @@ class AdaptiveCompiler:
                     proposals[uid]=actual['units'][uid];proofs[uid]={'digest':fingerprint(pending.pop(uid)),'answer_key':answer_key,'task':task,'proposal':deepcopy(proposals[uid]),'receipt':proof}
             if recovered:= [k for k in proposals if k in proofs and proofs[k].get('receipt',{}).get('recovered')]:
                 self.event('adaptive/rules/历史原文逐条重验',True,{'reused_units':recovered,'note':'仅复用同源、实际候选指纹及深度PASS均可证明的条款；REVISE和未核验替换稿只可重新编制及审核'})
-        from bonus_agent.endpoint_policy import verified_endpoint_source_policies,verified_progressive_amount_endpoints
+        from bonus_agent.endpoint_policy import verified_endpoint_source_policies,verified_progressive_amount_endpoints,verified_explicit_native_endpoints
         actual_calculation_units=calculation_units(cat,units)
         endpoint_source_policies=verified_endpoint_source_policies(cat,period,units=actual_calculation_units)
         continuous_amount_policies=verified_progressive_amount_endpoints(cat,period,units=actual_calculation_units)
+        actual_endpoint_tables={u['table'] for u in actual_calculation_units.values() if u.get('table')}
+        changed_native_tables={u['table'] for u in units.values() if u.get('table') and (u.get('superseded_entirely') or normalized(u.get('active_text',u['text']))!=normalized(u['text']))}
+        explicit_native_endpoints=verified_explicit_native_endpoints(cat,table_ids=actual_endpoint_tables-changed_native_tables)
         self.state['adaptive_endpoint_source_policies']=deepcopy(endpoint_source_policies)
         self.state['adaptive_continuous_amount_policies']=deepcopy(continuous_amount_policies)
+        self.state['adaptive_explicit_endpoint_source_policies']=deepcopy(explicit_native_endpoints)
         def compile_rule_chunk(chunk):
             task='adaptive/rules/'+fingerprint(chunk)[:16]
             from bonus_agent.adaptive_source_semantics import source_rule_review_projection,native_source_context_links,native_table_row_scope
@@ -5885,6 +5889,8 @@ class AdaptiveCompiler:
                 data['program_verified_endpoint_policies']=policies
             if continuous:={t:continuous_amount_policies[t] for t in sorted(table_ids) if t in continuous_amount_policies}:
                 data['program_verified_continuous_amount_endpoints']=continuous
+            if explicit:={t:explicit_native_endpoints[t] for t in sorted(table_ids) if t in explicit_native_endpoints}:
+                data['program_verified_explicit_native_endpoints']=explicit
             if recipient_routes:=verified_recipient_destination_routes(chunk):
                 data['program_verified_recipient_destinations']=recipient_routes
             if classification_routes:=verified_derived_classification_routes(chunk):

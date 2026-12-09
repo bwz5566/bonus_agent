@@ -13,6 +13,50 @@ from bonus_core.engine.intervals import Interval,resolve_inclusions
 from bonus_core.engine.commission import bracket,tier_amount
 
 
+@settings(max_examples=30,deadline=None)
+@given(st.integers(1,30),st.integers(1,30),st.integers(1,30))
+def test_native_explicit_mixed_endpoint_authority_does_not_invent_one_default(a,delta,beyond):
+    from bonus_agent.endpoint_policy import verified_explicit_native_endpoints
+    from bonus_agent.adaptive_questions import already_explicit_endpoint_question,verified_question_evidence
+    b=a+delta;c=b+beyond
+    rows=[['达成率',f'<{a}% (含)',f'{a}–{b}% (含)',f'{b}-{c}% ',f'{c}% (含)+'],['等级系数','0.7','0.8','0.9','1.1']]
+    cat=Catalog([]);cat.tables['T9']=ParameterTable('T9','actual.pptx',6,1,'分档系数',rows)
+    proof=verified_explicit_native_endpoints(cat)
+    assert set(proof)=={'T9'}
+    actual=proof['T9']['forms'][0]['actual_shared_boundaries']
+    assert [D(x['bound']) for x in actual]==[D(a)/100,D(b)/100,D(c)/100]
+    assert [x['belongs_to'] for x in actual]==['lower_band','lower_band','upper_band']
+    assert not proof['T9']['new_default_inferred']
+    q={'decision_type':'policy','text':'第6页表T9的相邻端点，统一按什么规则取档？'}
+    claim={'id':'T9R1','quote':' | '.join(rows[0])}
+    e=verified_question_evidence(cat,claim)
+    assert e and e[0]['kind']=='physical_row' and already_explicit_endpoint_question(cat,q,e,'202703',verified_policies=proof)
+    assert not already_explicit_endpoint_question(cat,q,e,'202703',verified_policies={})
+    assert not already_explicit_endpoint_question(cat,q,e+[{'file':'another.md / 第1行','quote':'另一条边界规则','ok':True}],'202703')
+    assert not already_explicit_endpoint_question(cat,{**q,'text':q['text']+' 是否封顶？'},e,'202703')
+    assert not verified_question_evidence(cat,{**claim,'quote':claim['quote']+'不存在的原文'})
+    assert not verified_question_evidence(cat,{**claim,'id':'T9R99'})
+    # Missing actual marks or contradictory marks/gaps cannot be resolved
+    # through a convenient label or uniformly selecting one side.
+    for col,newlabel in ((2,f'{a}-{b}%'),(2,f'{a}%(含)-{b}%(含)'),(3,f'{b+1}-{c}%'),(4,f'{c}%以上')):
+        original=cat.tables['T9'].rows[0][col];cat.tables['T9'].rows[0][col]=newlabel
+        assert not verified_explicit_native_endpoints(cat)
+        assert not already_explicit_endpoint_question(cat,q,e,'202703')
+        cat.tables['T9'].rows[0][col]=original
+
+
+def test_native_explicit_boundary_can_verify_actual_quoted_row_in_vertical_table():
+    from bonus_agent.endpoint_policy import verified_explicit_native_endpoints
+    from bonus_agent.adaptive_questions import already_explicit_endpoint_question,verified_question_evidence
+    cat=Catalog([]);cat.tables['T2']=ParameterTable('T2','actual.pptx',2,1,'实际计奖金额',[['金额（元）','费率'],
+        ['<=320元','5%'],['320-900元(不含)','8%'],['>=900元','10%']])
+    proof=verified_explicit_native_endpoints(cat)
+    assert [x['belongs_to'] for x in proof['T2']['forms'][0]['actual_shared_boundaries']]==['lower_band','upper_band']
+    q={'decision_type':'policy','text':'第2页表T2端点恰好等于320时，应归入哪一档？'}
+    e=verified_question_evidence(cat,{'id':'T2R2','quote':'<=320元 | 5%'})
+    assert already_explicit_endpoint_question(cat,q,e,'202704')
+
+
 @settings(max_examples=70,deadline=None)
 @given(st.integers(1,100000),st.integers(1,30),st.integers(1,30),st.booleans())
 def test_shared_endpoint_default_is_rate_semantics_not_a_change_to_progressive_amount(bound,r1,r2,left_closed):

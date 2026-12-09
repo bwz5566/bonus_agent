@@ -95,6 +95,59 @@ def verified_endpoint_source_policies(catalog,period,*,units=None,table_ids=None
     return result
 
 
+def verified_explicit_native_endpoints(catalog,*,table_ids=None,layouts=None):
+    """Prove uniquely stated shared boundaries from the complete physical axis.
+
+    Ask no user to choose a uniform open/closed convention for a table that
+    already explicitly assigns each boundary, possibly to different sides.
+    Resolve two opposite proposals using the SAME executor parser, including
+    adjacency/gap/overlap checks. Mixed or missing authority is never guessed.
+    The first computational origin is not a shared boundary.
+    """
+    from bonus_agent.adaptive_interval_evidence import determined_native_bound_unit
+    from bonus_core.engine.intervals import ordered_intervals
+    if catalog is None:return {}
+    if layouts is None:
+        from bonus_agent.adaptive_compiler import native_interval_layouts
+        layouts=native_interval_layouts(catalog)
+    result={}
+    for tid,layout in layouts.items():
+        if table_ids is not None and tid not in table_ids:continue
+        table=catalog.tables[tid];forms=[];sources={}
+        for f in layout.get('forms',[]):
+            try:
+                bound=determined_native_bound_unit(f,layout.get('percent_axis',False))
+                if bound is None:break
+                iv=intervals_for_schedule(f['labels'],bound)
+                a=resolve_inclusions(iv,[True]*len(iv));b=resolve_inclusions(iv,[True]+[False]*(len(iv)-1))
+                if a!=b:break  # at least one shared endpoint has no literal authority
+                order,low=ordered_intervals(iv,a);other,other_low=ordered_intervals(iv,b)
+                if order!=other or low!=other_low:break
+                checks=[];physical=f['layout']
+                def location(i):
+                    row,col=(physical['rows'][i],physical['band_column']) if physical['orientation']=='rows' else (physical['band_row'],physical['columns'][i])
+                    val=str(table.cell(row,col))
+                    assert normalized(val)==normalized(str(f['labels'][i]))
+                    loc={'unit':f'{tid}R{row}','file':table.file,'where':table.location(row,col),'quote':val,'row':row,'column':col}
+                    sources[fingerprint(loc)]=loc
+                    return loc
+                for i in range(1,len(order)):
+                    prev,cur=iv[order[i-1]],iv[order[i]]
+                    if prev.include_upper is None and cur.include_lower is None:raise ValueError('shared endpoint not explicit')
+                    checks.append({'bound':str(low[i]),'lower_band':location(order[i-1]),'upper_band':location(order[i]),
+                        'literal_lower_band_includes_upper':prev.include_upper,'literal_upper_band_includes_lower':cur.include_lower,
+                        'belongs_to':'upper_band' if a[i] else 'lower_band'})
+                if not checks:break
+                forms.append({'id':f['id'],'axis':f['axis'],'source_layout':physical,'bound_unit':bound,'actual_labels':list(f['labels']),
+                              'actual_shared_boundaries':checks})
+            except (ValueError,TypeError,KeyError,IndexError,AssertionError,ArithmeticError,ProgramError):break
+        if forms and len(forms)==len(layout.get('forms',[])):
+            result[tid]={'table':tid,'file':table.file,'page':table.page,'title':table.title,'forms':forms,
+                'actual_authority':list(sources.values()),'actual_table_digest':fingerprint({'rows':table.rows,'title':table.title}),
+                'all_shared_boundaries_explicit':True,'new_default_inferred':False}
+    return result
+
+
 def verified_progressive_amount_endpoints(catalog,period,*,units=None,table_ids=None,layouts=None):
     """Prove a *non-decision* for actual continuous progressive amounts.
 

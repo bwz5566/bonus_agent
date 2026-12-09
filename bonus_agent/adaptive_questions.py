@@ -264,7 +264,7 @@ def _questioned_native_endpoint_tables(catalog,question,evidence):
     q=normalized(question.get('text',''))
     if not possible_endpoint_obligation(q):return None
     if not re.search(r'端点|端點|边界|邊界|上下界|上界|下界|等于|等於|左开|左開|左闭|左閉',q):return None
-    if not re.search(r'归入|归属|归哪|哪一档|哪档|含上限|含下限|包含|是否含|口径|按哪|如何判定|如何处理',q):return None
+    if not re.search(r'归入|归属|归哪|哪一档|哪档|含上限|含下限|包含|是否含|口径|按哪|如何判定|如何处理|取档|取檔|选档|選檔|套用.{0,8}档',q):return None
     # A compound question may concern a second unresolved monetary decision;
     # endpoint authority must not silently decide that other issue.
     if re.search(r'超额累进还是|整档还是|是否累进|计算方法.{0,12}选择|基数取哪|是否(?:封顶|保底|扣减|冻结|归零)',q):return None
@@ -312,6 +312,23 @@ def already_confirmed_endpoint_question(catalog,question,evidence,period,*,verif
     return {'tables':proofs,'actual_authority':list(sources.values()),'direction':next(
         f['direction'] for p in proofs.values() for f in p['forms']),
         'applied_to_current_period':str(period),'source_evidence':list(evidence),'source_only_not_user_answer':True}
+
+
+def already_explicit_endpoint_question(catalog,question,evidence,period,*,verified_policies=None):
+    """Each questioned native axis itself proves its actual shared ends."""
+    from bonus_agent.endpoint_policy import verified_explicit_native_endpoints
+    tables=_questioned_native_endpoint_tables(catalog,question,evidence)
+    if not tables:return None
+    actual=verified_explicit_native_endpoints(catalog,table_ids=tables)
+    if set(actual)!=tables:return None
+    if verified_policies is not None and any(verified_policies.get(t)!=p for t,p in actual.items()):return None
+    locations={loc for t in tables for rn,row in enumerate(catalog.tables[t].rows,1) for cn in range(1,len(row)+1)
+               for loc in (catalog.tables[t].location(rn,cn),catalog.tables[t].file+' / '+catalog.tables[t].location(rn,cn))}
+    if any(e.get('ok') and e.get('file') not in locations for e in evidence):
+        return None  # do not suppress a real dispute with another source
+    sources={fingerprint(d):d for p in actual.values() for d in p['actual_authority']}
+    return {'tables':actual,'actual_authority':list(sources.values()),'applied_to_current_period':str(period),
+            'source_evidence':list(evidence),'source_only_not_user_answer':True,'new_default_inferred':False}
 
 
 def deferred_progressive_endpoint_question(catalog,question,evidence,period,*,verified_policies=None):
@@ -414,6 +431,15 @@ def verified_question_evidence(catalog,claims):
             if len(matches)==1:raw=matches[0]
         if raw is not None and isinstance(quote,str) and normalized(quote) and normalized(quote) in normalized(raw['text']):
             result.append({'file':raw['file']+' / '+raw['where'],'quote':quote,'ok':True,'kind':'original_quote'});continue
+        # Native table headings can be structural context (not a prose
+        # block), but remain real citable raw cells/rows. Interpret only an
+        # actual table/row ID with a continuous quote of that very row.
+        if isinstance(sid,str) and isinstance(quote,str) and (native:=re.fullmatch(r'(T\d+)R(\d+)(?::\d+)?',sid)) and native[1] in catalog.tables:
+            t=catalog.tables[native[1]];rn=int(native[2])
+            if 1<=rn<=len(t.rows):
+                actual=' | '.join(str(v) if v is not None else '' for v in t.rows[rn-1]);q=normalized(quote)
+                if q and any(ch.isalnum() for ch in q) and q in normalized(actual):
+                    result.append({'file':t.location(rn,1),'quote':quote,'ok':True,'kind':'physical_row'});continue
         # Native PPT/DOCX/Excel parameter tables are physical evidence too.
         # Verify the exact coordinate and value; a model cannot cite a
         # different rate/heading from the same page to justify a decision.

@@ -125,3 +125,16 @@ def test_adaptive_feedback_is_never_inherited_by_unrelated_child_or_valid_review
     assert scoped_node_feedback(state,'legacy_child','scope_mapping',{},adaptive=False)==old
     state['feedback'][ownership]='当前具体失败'
     assert scoped_node_feedback(state,ownership,'scope_mapping',{},adaptive=True)=='当前具体失败'
+
+
+def test_business_question_preserves_visible_choice_label_not_internal_value():
+    from bonus_agent.commission_chain import canonical_business_question,validate_review_protocol
+    q={'text':'是否按实际A口径或B口径？','identified':'当前实际制度有两个相邻口径','missing':'需确认实际采用的口径',
+       'impact':'会改变某项目提成系数','decision_type':'policy',
+       'options':[{'label':'按已确认的A口径','value':'internal_a'},{'label':'按已确认的B口径','value':'internal_b'}]}
+    result=canonical_business_question(q)
+    assert result['options']==['按已确认的A口径','按已确认的B口径'] and 'internal_a' not in result['options']
+    response={'questions':[q]};validate_review_protocol('adaptive/rules/actual',{},response,{},owner='scope_mapping')
+    assert response['questions'][0]['options']==result['options']
+    for invalid in ({'value':'not_a_choice'},{'label':'','value':'a'},{'label':'选择甲','value':{'unexpected':True}}):
+        with pytest.raises(ValueError):canonical_business_question({**q,'options':[invalid]})

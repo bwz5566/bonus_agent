@@ -493,6 +493,13 @@ def canonical_business_question(value,data=None,*,strict=True):
     if strict and any(not isinstance(result.get(k),str) or not result[k].strip() for k in ('identified','missing','impact')):
         raise ValueError('业务疑义缺少具体已识别内容、实际缺项或影响；须说明会影响什么金额/人员/去向。不能只给问题一句话')
     if isinstance(result.get('options'),str):result['options']=[result['options']]
+    # Some independent reviewers return the standard UI choice envelope.
+    # Preserve the exact human label, never the internal identifier as an
+    # answer or financial parameter. Invalid/ambiguous labels remain errors.
+    if isinstance(result.get('options'),list):
+        result['options']=[x['label'] if isinstance(x,dict) and set(x) in ({'label'},{'label','value'})
+            and isinstance(x.get('label'),str) and x['label'].strip() and ('value' not in x or isinstance(x['value'],str))
+            else x for x in result['options']]
     if strict and 'options' in result and (not isinstance(result['options'],list) or any(not isinstance(x,str) or not x.strip() for x in result['options'])):
         raise ValueError('业务口径选项必须是财务可以直接回答的具体文字')
     if strict:
@@ -1449,7 +1456,8 @@ def run_chain(llm,paths,out,*,scenario,period=None,answers=None,resume=True,max_
         business_owner=node
         if adaptive:
             from bonus_agent.adaptive_questions import (verified_question_evidence,question_scope,decision_identity,same_business_decision,
-                decision_owner,contradicted_missing_parameter_table,already_confirmed_marker_question,already_confirmed_endpoint_question,deferred_progressive_endpoint_question,internal_review_packet_question,deferred_untriggered_recipient_share_question)
+                decision_owner,contradicted_missing_parameter_table,already_confirmed_marker_question,already_confirmed_endpoint_question,
+                already_explicit_endpoint_question,deferred_progressive_endpoint_question,internal_review_packet_question,deferred_untriggered_recipient_share_question)
             if packet_issue:=internal_review_packet_question(q,node):
                 raise ChainError(f'{node} {packet_issue["reason"]}：{packet_issue["internal_fields"]}；不需要财务提供程序字段。')
             evidence=verified_question_evidence(catalog,q.get('evidence') or q.get('source') or [])
@@ -1465,6 +1473,13 @@ def run_chain(llm,paths,out,*,scenario,period=None,answers=None,resume=True,max_
             if not evidence:raise ChainError(f'{node} 财务问题没有可核对的实际规则引文、单元格或程序确认的材料缺项；先补齐证据，不把程序疑问交给财务')
             decision_scope=question_scope(hashes,label,current_rules,state.get('revision_id',''))
             business_owner=decision_owner(node,q,state) or node
+            explicit_policies=state.get('adaptive_explicit_endpoint_source_policies',{})
+            if explicit:=already_explicit_endpoint_question(catalog,q,evidence,label,verified_policies=explicit_policies):
+                actual=explicit['actual_authority']
+                raise ProgramError('实际阶梯表的每个共享端点都有原表的明确含/不含标记，按真实相邻档逐项归属，不需要财务统一选择左闭或右闭。保留原表及本次实际证明，重新独立审核，不填写业务答复。',
+                    owner=business_owner,kind='coverage',rules=list(dict.fromkeys(a['unit'] for a in actual)),location=actual[0]['file']+' / '+actual[0]['where'],
+                    details={'failure_code':'already_authorized_source_decision','actual_confirmed_rules':actual,
+                             'actual_explicit_endpoint_authority':explicit,'original_question':text})
             scoped_endpoint_policies=state.get('adaptive_endpoint_source_policies',{} if state.get('award_target') else None)
             if endpoint:=already_confirmed_endpoint_question(catalog,q,evidence,label,verified_policies=scoped_endpoint_policies):
                 actual=endpoint['actual_authority']
@@ -3564,7 +3579,7 @@ def run_chain(llm,paths,out,*,scenario,period=None,answers=None,resume=True,max_
         event('inventory',True,{'files':len(files),'sheets':len(catalog.sheets),'parameter_tables':len(catalog.tables),'source_blocks':len(catalog.blocks),'period':label,
             **({'source_formulas':formula_count,'verification':'实际取数时核验；未使用的公式不阻断盘点'} if formula_count else {})})
         if adaptive:
-            from bonus_agent.adaptive_questions import contradicted_missing_parameter_table,already_confirmed_endpoint_question,deferred_progressive_endpoint_question,internal_review_packet_question,deferred_untriggered_recipient_share_question
+            from bonus_agent.adaptive_questions import contradicted_missing_parameter_table,already_confirmed_endpoint_question,already_explicit_endpoint_question,deferred_progressive_endpoint_question,internal_review_packet_question,deferred_untriggered_recipient_share_question
             for q in ws.questions:
                 if q.answer or q.withdrawn or not q.blocking:continue
                 if packet_issue:=internal_review_packet_question(q.model_dump(),q.related):
@@ -3583,6 +3598,11 @@ def run_chain(llm,paths,out,*,scenario,period=None,answers=None,resume=True,max_
                     if source_binding_epoch(previous)==source_binding_epoch(state) and (view:=verified_wide_view_question(catalog,previous,q.related,q.model_dump(),q.evidence,label)):
                         q.withdrawn='程序核对：实际宽表已按原件各物理表头形成对应月份及金额字段；选择数据库内部宽表/长表形式不需要财务决定。原合同仍需独立审核，未填写或推定用户答复。'
                         event('adaptive/questions/wide_view_technical_withdrawn',True,{'question_id':q.id,'actual_source_proof':view,'action':q.withdrawn})
+                        continue
+                    explicit_policies=state.get('adaptive_explicit_endpoint_source_policies',{})
+                    if explicit:=already_explicit_endpoint_question(catalog,q.model_dump(),q.evidence,label,verified_policies=explicit_policies):
+                        q.withdrawn='程序核对：当前真实制度表相邻每个共享端点都有明确含/不含标记，已用同一实际解析器逐档核验。无需人为指定统一左闭/右闭；撤回错误重复提问，不填写或推定新的财务答复。'
+                        event('adaptive/questions/explicit_native_endpoints_withdrawn',True,{'question_id':q.id,'actual_source_proof':explicit,'action':q.withdrawn})
                         continue
                     scoped_endpoint_policies=state.get('adaptive_endpoint_source_policies',{} if state.get('award_target') else None)
                     if endpoint:=already_confirmed_endpoint_question(catalog,q.model_dump(),q.evidence,label,verified_policies=scoped_endpoint_policies):
