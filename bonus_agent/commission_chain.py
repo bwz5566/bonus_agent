@@ -1589,7 +1589,7 @@ def run_chain(llm,paths,out,*,scenario,period=None,answers=None,resume=True,max_
                 if local_plan:=model_repair_plan(feedback):payload['repair_plan']=local_plan
                 if memory is not None and (hints:=memory.repair_hints(feedback)):
                     payload['verified_repair_memory']={'lessons':hints,'note':'仅同类已验证技术修复经验；必须核对本期真实材料和实际合同，不套用历史数值或财务口径'}
-        review_projection=None;editable_candidate=candidate
+        review_projection=None;editable_candidate=candidate;projection_instructions=''
         if candidate is not None:
             if adaptive and review and review_readonly_fields:
                 from bonus_agent.adaptive_review_packets import project_program_owned_review
@@ -1611,11 +1611,12 @@ def run_chain(llm,paths,out,*,scenario,period=None,answers=None,resume=True,max_
             if adaptive:
                 system+='\n只审查candidate中的当前合同。candidate_validation表示当前合同的程序校验状态（PASS仅说明程序检查通过，不替代独立业务复核）；specific_counterexample若存在才是当前待处理证据。rejected_previous_review只记录此前被拒绝、未应用的另一版本，不能把该历史字段或公式当成现候选错误；先确认实际路径和当前值。若当前候选已正确，请明确PASS。'
             if review_projection:
-                system+='\n【只读程序来源与可编辑候选分离】candidate是实际完整合同的可编辑视图。program_owned_candidate_fields列出程序从当前实际原件独立重建的必需字段、实际来源、真实值与完整合同指纹；两部分合起来才是本轮被复核的完整执行合同。检查其真实证据，但不要把这些只读字段当成编制格式错误、删除、重复编制或补丁目标。只修改candidate中真实可编辑业务口径；同一原件布局不需再次声明。'
+                projection_instructions='\n【只读程序来源与可编辑候选分离】candidate是实际完整合同的可编辑视图。program_owned_candidate_fields列出程序从当前实际原件独立重建的必需字段、实际来源、真实值与完整合同指纹；两部分合起来才是本轮被复核的完整执行合同。检查其真实证据，但不要把这些只读字段当成编制格式错误、删除、重复编制或补丁目标。只修改candidate中真实可编辑业务口径；同一原件布局不需再次声明。'
                 if any(f.get('mode')=='required_prefix' for f in review_projection['fields']):
-                    system+='其中mode=required_prefix的规则列表仍在candidate中保持完整原索引：其value是程序按实际原文必需保留的列表前缀，不是额外重复规则。只允许调整前缀之后的可选补充项，整表替换也必须原样保留此前缀。'
+                    projection_instructions+='其中mode=required_prefix的规则列表仍在candidate中保持完整原索引：其value是程序按实际原文必需保留的列表前缀，不是额外重复规则。只允许调整前缀之后的可选补充项，整表替换也必须原样保留此前缀。'
                 if adaptive and node.startswith('adaptive/rules/'):
-                    system+='规则候选中缺少的内部路由字段已由program_owned_candidate_fields完整列明，数组序号保持不变。独立核对真实原文是否完整、条件及例外，不重写已证明的内部phase/level/operation标签。actual_normalized_route_equivalence给出程序用同一实际原文反复重放的等价输入路由；不同词最终运行完全相同的责任节点，不是业务差异或缺失字段。meaning_is_canonical_literal_excerpt标明程序从同一实际引文重新生成的说明文字，绝非另一个可执行规则、费率或绑定字段；原生表的实际标题、表头、物理区间和系数由对应真实表布局/端点证明绑定，不能仅要求将这段原文复述为自然语言。程序路由证据不代表全部业务正确；确有原文含义、实际表格绑定或金额错误，指出具体实际原文/单元格、不同业务义务和真实可执行反例，而不是改写已固定说明。仅用patches修改可编辑字段，不返回replacement。'
+                    projection_instructions+='规则候选中缺少的内部路由字段已由program_owned_candidate_fields完整列明，数组序号保持不变。独立核对真实原文是否完整、条件及例外，不重写已证明的内部phase/level/operation标签。actual_normalized_route_equivalence给出程序用同一实际原文反复重放的等价输入路由；不同词最终运行完全相同的责任节点，不是业务差异或缺失字段。meaning_is_canonical_literal_excerpt标明程序从同一实际引文重新生成的说明文字，绝非另一个可执行规则、费率或绑定字段；原生表的实际标题、表头、物理区间和系数由对应真实表布局/端点证明绑定，不能仅要求将这段原文复述为自然语言。程序路由证据不代表全部业务正确；确有原文含义、实际表格绑定或金额错误，指出具体实际原文/单元格、不同业务义务和真实可执行反例，而不是改写已固定说明。仅用patches修改可编辑字段，不返回replacement。'
+                system+=projection_instructions
             if adaptive and node=='adaptive/source_inventory':
                 system+='\n材料预览all_rows、header_candidates等属于input而非候选字段。完整规则表的候选用kind=rule、rule_ranges=[]、rule_cells=[]；不要向候选新增all_rows，也不要删除不存在的输入字段。'
             if review_facet is not None:
@@ -1747,8 +1748,15 @@ def run_chain(llm,paths,out,*,scenario,period=None,answers=None,resume=True,max_
                     raise
                 protocol_retries.add('review');verdict_retries+=1;verdict_failure_signatures.add(signature)
                 think=semantic_check or bool(adaptive and review and candidate is not None)
+                path_evidence=exc.details.get('cause')
+                if (protected:=exc.details.get('actual_program_owned_field')) and review_projection:
+                    # The exact rejected path and its existing source proof
+                    # are the reason, not a generic malformed-JSON error.
+                    # Preserve them when moving to the short retry protocol.
+                    path_evidence={'blocked_patch_path':exc.details.get('path'),'actual_program_owned_field':protected,
+                        'full_candidate_digest':review_projection['full_candidate_digest'],'previous_patch_applied':False}
                 payload['review_protocol_error']={'identified':str(exc),'received_status':raw.get('status') if isinstance(raw,dict) else None,
-                    'candidate_digest':fingerprint(candidate),'actual_path_evidence':exc.details.get('cause')}
+                    'candidate_digest':fingerprint(candidate),'actual_path_evidence':path_evidence}
                 if adaptive and review and candidate is not None:
                     # A contradictory legacy verdict is a protocol defect,
                     # not evidence of a wrong financial contract. Change the
@@ -1756,6 +1764,13 @@ def run_chain(llm,paths,out,*,scenario,period=None,answers=None,resume=True,max_
                     # incompatible PASS/REVISE instructions.
                     observation_mode=True
                     system=observation_review_prompt(instructions,facet=review_facet)+'\n'+audit_instructions(node,candidate=True,observation=True)+common_suffix
+                    # Switching the response envelope cannot drop the actual
+                    # immutable-evidence boundary of the very same draft.
+                    # Otherwise the reviewer repeatedly targets fields whose
+                    # ownership is no longer explained in the system prompt.
+                    system+=projection_instructions
+                    if review_projection and isinstance(path_evidence,dict) and path_evidence.get('actual_program_owned_field'):
+                        system+='\n上次补丁未应用。review_protocol_error.actual_path_evidence给出实际被拒路径、真实只读字段及完整候选指纹。按该真实原文证据重新判断，不再向同一只读字段或其父对象提交相同修改。若实际业务责任并无差异，明确完成核验；真实差异须指出可编辑的实际取数、条件或遗漏义务。'
                     system+='\n上次回复的结论和内容不一致，原候选未变。根据当前真实原件与程序反例重新独立核验；只返回complete与真实findings，或单独真实questions。不要复述之前的结论，也不要生成空补丁。'
                 elif node.startswith('adaptive/repair_root/'):system+='\n上次根因审核未取得完整方案。使用ROOT/UNRESOLVED及reason，附repair_advice对象（cause、change、checks），不虚构真实路径。'
                 else:system+='\n上次独立复核判定和修改/提问协议冲突。原候选未变；未发现错误请明确PASS，有错误请返回REVISE及实际非空补丁或本节点允许的修订结构。'

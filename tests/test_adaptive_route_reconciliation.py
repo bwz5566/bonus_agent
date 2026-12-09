@@ -112,22 +112,36 @@ class DestinationConflict(Contracts):
                         continue
                     self.task = task
                     self.attempts += 1
-                    assert (c['phase'], c['level'], c['operation']) == ('roster', 'person', 'assignment')
-                    if reconciliation := p['input'].get('verified_route_reconciliation'):
-                        assert reconciliation[0]['quote'] == DESTINATION
-                        assert reconciliation[0]['requested']['operation'] == 'funding'
-                        assert reconciliation[0]['effective']['operation'] == 'assignment'
-                        assert uid in p['input']['program_verified_recipient_destinations']
+                    # The actual executable route is independently proved
+                    # and transmitted as read-only fields, not duplicated in
+                    # the editable candidate. Test the present protocol and
+                    # the complete route, not an old replacement envelope.
+                    base=['units',uid,'clauses',index]
+                    projection=p['program_owned_candidate_fields']
+                    fields={f['path'][-1]:f for f in projection['fields'] if f['path'][:-1]==base}
+                    assert tuple(fields[k]['value'] for k in ('phase','level','operation'))==('roster','person','assignment')
+                    assert all(fields[k]['source']['quote']==DESTINATION for k in ('phase','level','operation'))
+                    assert fields['operation']['source']['amount_scope']=='existing_role_share'
+                    assert uid in p['input']['program_verified_recipient_destinations']
+                    patch={'op':'set','path':base+['operation'],'value':'funding'}
+                    cause='把分配阶段理解为实名人员层'
+                    change='错误地要求改写保护的资金动作标签'
+                    advice={'cause':cause,'change':change,'checks':['修改后必须保留原角色的真实资金去向']}
+                    reason='资金池不是具体员工，请改为primary/funding'
+                    if protocol := p.get('review_protocol_error'):
+                        evidence=protocol['actual_path_evidence']
+                        assert evidence['blocked_patch_path']==patch['path']
+                        assert evidence['actual_program_owned_field']==fields['operation']
+                        assert evidence['full_candidate_digest']==projection['full_candidate_digest']
+                        assert evidence['previous_patch_applied'] is False
+                        assert '只读程序来源与可编辑候选分离' in messages[0]['content']
                         self.reconciled = True
                         if not self.persistent:
-                            return json.dumps({'status': 'PASS', 'reason': '原角色的既有份额留在批准后分配账，资金池不是实名员工；不改变主对象可分配金额。'}, ensure_ascii=False)
-                    replacement = deepcopy(unit)
-                    replacement['clauses'][index].update(level='primary', operation='funding', phase='hold_policy',
-                        meaning=f'资金归集的不同文字说明 {self.attempts}')
-                    return json.dumps({'status': 'REVISE', 'reason': '资金池不是具体员工，请改为primary/funding',
-                        'replacement': {'units': {uid: replacement}},
-                        'repair_advice': {'cause': '把分配阶段理解为实名人员层', 'change': '修改层级和资金动作标签',
-                            'checks': ['修改后必须保留原角色的资金去向']}}, ensure_ascii=False)
+                            return json.dumps({'complete':True,'findings':[],
+                                'assessment':'原角色的既有份额留在批准后分配账，资金池不是实名员工；不改变主对象可分配金额。'},ensure_ascii=False)
+                        return json.dumps({'complete':True,'assessment':'坚持错误的资金路由判断',
+                            'findings':[{'reason':reason,'patches':[patch],'repair_advice':advice}]},ensure_ascii=False)
+                    return json.dumps({'status':'REVISE','reason':reason,'patches':[patch],'repair_advice':advice},ensure_ascii=False)
         return super().reviewer(messages)
 
 
@@ -153,7 +167,11 @@ def test_real_rule_review_reconciles_normalized_route_and_preserves_confirmed_fu
     state = rv.state_of(cs.load_case(out))
     assert state['receipts'][c.task]['status'] == 'PASS'
     assert not any(e['node'] == 'adaptive/rules/source_batch_split' for e in state['events'])
-    assert state['adaptive_review_plans'][c.task]['status'] == 'VERIFIED'
+    # The illegal patch was never applied and no synthetic repair approval
+    # was produced. Only the real next independent verdict is accepted.
+    rejected=[e for e in state['events'] if e['node']==c.task+'/协议恢复']
+    assert len(rejected)==1 and rejected[0]['status']=='FAIL'
+    assert state['receipts'][c.task]['semantic_review']['decision']=='PASS'
     cs.confirm_totals(out, SCHEME, rv.receipt_token(state), '测试财务')
     final = run()
     assert final.status == 'OK', final.error
@@ -170,17 +188,28 @@ def test_real_rule_review_reconciles_normalized_route_and_preserves_confirmed_fu
         book.close()
 
 
-def test_persistent_verified_route_conflict_is_not_split_or_reopened_on_retry(tmp_path):
+def test_persistent_verified_route_conflict_is_not_split_and_retry_is_bounded(tmp_path):
     c, out, run = _run_conflict_case(tmp_path, persistent=True)
     result = run()
     assert result.status == 'FAILED'
-    assert c.reconciled and c.attempts == 2
-    assert result.failure_context['failure_code'] == 'verified_rule_route_conflict'
+    assert c.reconciled and 2<=c.attempts<=3
+    assert result.failure_context['failure_code'] == 'review_protocol'
     state = rv.state_of(cs.load_case(out))
     assert c.task not in state['receipts']
     assert not any(e['node'] == 'adaptive/rules/source_batch_split' or e['node'].startswith('adaptive/repair_root/') for e in state['events'])
+    attempts=c.attempts
+    compiles=sum(e['node']==c.task+'/解析' for e in state['events'])
+    # Protocol failure receives one fresh independent review on the same
+    # source-valid candidate, not a new compile. If the actual counterexample
+    # repeats, the same source repair ticket blocks further paid requests.
     assert run().status == 'FAILED'
-    assert c.attempts == 2
+    assert c.attempts == attempts*2
+    state = rv.state_of(cs.load_case(out))
+    assert sum(e['node']==c.task+'/解析' for e in state['events'])==compiles
+    assert any(t['task']==c.task and t['status']=='BLOCKED' for t in state['repair_tickets'].values())
+    assert c.task not in state['receipts']
+    attempts=c.attempts
+    assert run().status=='FAILED' and c.attempts==attempts
 
 
 def test_interrupted_rule_revision_requires_real_independent_pass_on_resume(tmp_path):

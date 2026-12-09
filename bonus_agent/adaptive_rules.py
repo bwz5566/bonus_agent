@@ -2088,19 +2088,87 @@ def independent_source_units(units):
             and not u.get('table') and re.search(domain,str(u.get('active_text',u['text'])),re.I)}
 
 
+def independently_split_policy_spans(source,selected,independent):
+    """Identify a compiled clause that conflates already audited duties.
+
+    Text coverage alone cannot prove responsibility coverage: a quotation of
+    a complete paragraph can hide two separately executable obligations under
+    one label. Only use the *actual independent source reading* to recover its
+    granularity. The spans must be unique, disjoint, explicitly separated in
+    the original, collectively cover the compiled clause, and not overlap
+    other compiled clauses. Uncertain segmentation or literal arithmetic
+    continues through normal independent review instead of being guessed.
+    """
+    if any(source.get(k) for k in ('authority','table','superseded_entirely')):return []
+    if not isinstance(selected,dict) or not isinstance(independent,dict):return []
+    compiled=selected.get('clauses');audited=independent.get('clauses')
+    if not isinstance(compiled,list) or not isinstance(audited,list) or len(audited)<2:return []
+    raw=normalized(source.get('active_text',source['text']))
+    def span(clause):
+        if not isinstance(clause,dict) or not isinstance(clause.get('quote'),str):return None
+        q=normalized(clause['quote']);start=raw.find(q) if q else -1
+        return (start,start+len(q)) if start>=0 and raw.find(q,start+1)<0 else None
+    def intersects(a,b):return a[0]<b[1] and b[0]<a[1]
+    def arithmetic(c):return c.get('formula') or c.get('kind')=='formula' or explicit_formulas(c['quote']) or literal_branch_pair(c['quote'])
+    actual_audit=[]
+    for i,c in enumerate(audited):
+        if (loc:=span(c)) is None:return []
+        if any(intersects(loc,other) for _,other in actual_audit):return []
+        actual_audit.append((i,loc))
+    actual_compiled=[span(c) for c in compiled];groups=[]
+    for i,(c,loc) in enumerate(zip(compiled,actual_compiled)):
+        if loc is None or arithmetic(c):continue
+        parts=sorted(((j,p) for j,p in actual_audit if loc[0]<=p[0] and p[1]<=loc[1]),key=lambda v:v[1])
+        if len(parts)<2 or any(arithmetic(audited[j]) for j,_ in parts):continue
+        # An independently represented actual obligation elsewhere in the
+        # compiled unit must not become a duplicate merely to split this one.
+        if any(other is None or any(intersects(other,p) for _,p in parts) for k,other in enumerate(actual_compiled) if k!=i):continue
+        # Every meaningful character of the replaced quote must remain under
+        # the independent spans. In particular, no additional condition,
+        # quantity, exception, or genuine compiler-selected source can drop.
+        if source_spans_missing(source,[audited[j] for j,_ in parts],[c['quote']]):continue
+        leading=raw[loc[0]:parts[0][1][0]];trailing=raw[parts[-1][1][1]:loc[1]]
+        between=[raw[a[1]:b[0]] for (_,a),(_,b) in zip(parts,parts[1:])]
+        # source_spans_missing deliberately ignores punctuation for citation
+        # coverage. A rewrite must be stronger: signs, percentage units,
+        # inequalities, operators, and other semantic punctuation cannot
+        # disappear. Only explicit prose separators and a real list bullet
+        # are dispensable. The full original remains in the source record.
+        if leading in ('-','*') and re.match(r'^\s*[-*]\s+',c['quote']):leading=''
+        if any(not re.fullmatch(r'[。;；.!?！？]*',gap) for gap in [leading,*between,trailing]):continue
+        # The source's own sentence/semicolon boundary must support the
+        # separation. Do not sever a single condition/action at a comma, a
+        # range delimiter, or an arbitrary internal phrase boundary.
+        # The separator may itself be part of either verbatim citation.
+        if any(not re.search(r'[。;；.!?！？]',raw[a[1]-1:b[0]+1]) for (_,a),(_,b) in zip(parts,parts[1:])):continue
+        # A dependent alternative is not a second unconditional action.
+        # Leave such condition/else groups for the ordinary semantic review.
+        if any(re.match(r'^(?:否则|反之|不然|否则的话|or\s+else\b|otherwise\b|else\b)',audited[j]['quote'].strip(),re.I) for j,_ in parts[1:]):continue
+        groups.append({'compiled_clause_index':i,'actual_compiled_quote':c['quote'],
+                       'independent_clause_indices':[j for j,_ in parts],
+                       'actual_independent_clauses':[deepcopy(audited[j]) for j,_ in parts]})
+    return groups
+
+
 def validate_independent_obligations(units,proposal,independent):
-    """Every independently identified actual operative quote stays covered."""
-    actual=proposal.get('units',{});missing={}
+    """Retain both verbatim coverage and independently established duties."""
+    actual=proposal.get('units',{});missing={};merged={}
     for uid,proof in independent.get('units',{}).items():
         if uid not in units or proof.get('disposition')=='context':continue
         required=[c['quote'] for c in proof.get('clauses',[]) if c.get('quote')]
         gaps=source_spans_missing(units[uid],actual.get(uid,{}).get('clauses',[]),required)
         if gaps:missing[uid]=gaps
+        elif groups:=independently_split_policy_spans(units[uid],actual.get(uid),proof):merged[uid]=groups
     if missing:
         uid=next(iter(missing));u=units[uid]
         raise ProgramError('独立按原文识别出的实际核算义务没有进入当前规则合同；不能以背景分类或仅引用相邻句子跳过',
             owner='scope_mapping',kind='coverage',location=f'{u["file"]} / {u["where"]}',rules=list(missing),
             details={'failure_code':'semantic_rule_omission','missing_independent_obligations':missing,'actual_source':u.get('active_text',u['text'])})
+    if merged:
+        uid=next(iter(merged));u=units[uid]
+        raise ProgramError('实际原文已被独立审核为多项不同义务，但当前候选把它们合并在同一个责任条款。原文文字都在，不代表每项义务都已登记；须保留实际独立条款，再按各自责任节点核验。',
+            owner='scope_mapping',kind='coverage',location=f'{u["file"]} / {u["where"]}',rules=list(merged),
+            details={'failure_code':'independent_obligation_grain','merged_independent_obligations':merged,'actual_source':u.get('active_text',u['text'])})
 
 
 def reconcile_independent_source_candidate(units,proposal,independent,preflight):
@@ -2123,7 +2191,28 @@ def reconcile_independent_source_candidate(units,proposal,independent,preflight)
             trial={'units':{uid:deepcopy(prior)}};preflight(one,trial)
             validate_independent_obligations(one,trial,{'units':{uid:authoritative}})
             continue
-        except (ProgramError,ValueError,TypeError,KeyError,IndexError):pass
+        except (ProgramError,ValueError,TypeError,KeyError,IndexError) as error:
+            # A fully cited paragraph may still merge several independently
+            # audited obligations. Repair only the conflated clause in this
+            # exact locally validated unit, keeping every unrelated clause
+            # and the original compiler's remaining decisions intact.
+            if isinstance(error,ProgramError) and error.details.get('failure_code')=='independent_obligation_grain':
+                audit_trial={'units':{uid:deepcopy(authoritative)}}
+                try:
+                    preflight(one,audit_trial)
+                    selected=deepcopy(trial['units'][uid]);authoritative_unit=audit_trial['units'][uid]
+                    groups=independently_split_policy_spans(units[uid],selected,authoritative_unit)
+                    if not groups:return None
+                    for group in reversed(groups):
+                        i=group['compiled_clause_index'];selected['clauses'][i:i+1]=group['actual_independent_clauses']
+                    candidate={'units':{uid:selected}}
+                    preflight(one,candidate)
+                    validate_independent_obligations(one,candidate,audit_trial)
+                except (ProgramError,ValueError,TypeError,KeyError,IndexError):return None
+                selected=candidate['units'][uid];repaired['units'][uid]=selected
+                changes.append({'unit':uid,'rejected_candidate':fingerprint(prior),'actual_independent_audit':fingerprint(authoritative),
+                    'repaired_unit':fingerprint(selected),'repair_kind':'independent_obligation_grain','actual_compound_repair':groups})
+                continue
         audit={'units':{uid:deepcopy(authoritative)}}
         try:preflight(one,audit)
         except (ProgramError,ValueError,TypeError,KeyError,IndexError):return None
