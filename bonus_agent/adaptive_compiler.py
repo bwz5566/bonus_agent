@@ -6100,6 +6100,9 @@ class AdaptiveCompiler:
             visible={uid:{**value,**({'source_lines':source_lines(chunk[uid])} if len(source_lines(chunk[uid]))>1 else {})} for uid,value in visible.items()}
             ids=set().union(*(unit_answer_ids[uid] for uid in chunk));options={'answer_ids':ids};data={'period':period,'units':visible}
             if report_context_links:data['program_verified_report_field_contexts']=report_context_links
+            from bonus_agent.adaptive_rules import verified_report_field_requirements
+            if requirements:=verified_report_field_requirements(chunk,all_units=units):
+                data['program_verified_report_field_requirements']=requirements
             table_titles={tid:t.title_sources for tid,t in cat.tables.items() if t.title_sources}
             if native_context:=native_source_context_links(units,chunk,accepted_proofs,title_sources=table_titles):
                 data['program_verified_native_source_contexts']=native_context

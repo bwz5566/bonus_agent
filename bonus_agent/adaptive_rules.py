@@ -616,6 +616,71 @@ def mark_contiguous_report_fields(units):
         active.pop(file,None)
 
 
+def verified_report_field_requirements(units,*,all_units=None):
+    """Actual, unambiguous column declarations and formula-format commands.
+
+    The parser already links contiguous physical report fields to their
+    original header. A header can itself contain a real output obligation
+    (e.g. use formulas rather than values); it is not a pure section title.
+    Only protect complete, display-only source text. A mixed instruction,
+    executable calculation, or unsupported layout remains reviewable.
+    """
+    from bonus_agent.adaptive_report_layout import split_fields
+    from bonus_agent.recovery import fingerprint
+    result={};all_units=units if all_units is None else all_units
+    head=re.compile(r'^\s*(?:\d+[.、]\s*)?(?:原始列|计算列|计算字段|备注列|项目列|输出列|项目字段|订单字段|合同字段)(?:\s*[（(](?P<format>[^）)\n]*)[）)])?\s*[：:](?P<fields>.*)$')
+    def display_fields(text):
+        labels=split_fields(text.rstrip('。'))
+        if len(labels)<2 or any(len(x)>62 or re.search(r'需要|应当|按照|根据|如果|必须|每个项目|一行|不能|不可以|否则|扣除|扣减|减去|加上|乘以|除以|四舍五入|舍入|归零|仅计|[。；;]',x) for x in labels):return None
+        # A field caption may mention an existing amount or a displayed
+        # calculation. Literal arithmetic/assignments need their separate
+        # report-formula proof rather than blanket immutable classification.
+        if explicit_formulas(text) or re.search(r'[=<>*/÷×]|\d\s*[%％]',text):return None
+        return labels
+    def formula_format(text):
+        parts=[p.strip() for p in re.split(r'[,，；;]',text) if p.strip()]
+        formula=False
+        for p in parts:
+            q=normalized(p)
+            if re.fullmatch(r'(?:(?:每|各|所有|全部)(?:个|项)?(?:计算)?(?:列|字段|单元格))?(?:都|均|一律)?(?:必须|须|应当|应|需要|需|要)?(?:写成|写为|填写|填入|使用|采用|用|保留|生成|输出|显示为|列示为)(?:Excel|电子表格)?(?:计算)?公式',q,re.I):
+                formula=True;continue
+            if re.fullmatch(r'(?:公式)?(?:必须|须|应当|应|需要|需)?(?:引用|关联|参照|链接)(?:本行|当前行|同一行|对应行|实际|原始)?[\w、和及与（）()「」“”·]{1,120}',q) and not re.search(r'扣除|扣减|增加|减少|冻结|归零|乘以|除以|按比例|四舍五入|舍入|加上|减去',q):continue
+            if re.fullmatch(r'(?:能|能够|可|便于|方便)?(?:看出|查看|追溯|核对|复核|保留|展示)(?:实际)?(?:计算|核算)(?:过程|公式|路径|依据|明细)',q):continue
+            if re.fullmatch(r'(?:不要|不得|不能|不应|禁止|避免|不可)(?:只|仅)(?:写|填写|填入|填|显示|输出|给出|保留)(?:最终|静态|固定)?(?:结果值|结果|数值|值)',q):continue
+            return None
+        return parts if formula else None
+    for uid,u in units.items():
+        if any(u.get(k) for k in ('authority','superseded_entirely','structural_header','administrative_preamble')):continue
+        context=u.get('report_field_list');raw=u.get('active_text',u['text'])
+        if not isinstance(context,dict) or context.get('file')!=u.get('file') or not isinstance(context.get('text'),str):continue
+        parents=[k for k,v in all_units.items() if v.get('file')==context['file'] and v.get('where')==context.get('where')
+                 and normalized(v.get('active_text',v['text']))==normalized(context['text']) and not v.get('superseded_entirely')]
+        if len(parents)!=1:continue
+        # These are actual physical source contracts, not a model claim
+        # that a calculation is a heading or some unrelated output field.
+        same=parents[0]==uid and context.get('where')==u.get('where') and normalized(context['text'])==normalized(raw)
+        fields=None;formats=None
+        if same:
+            if not (m:=head.fullmatch(raw.strip())):continue
+            if m['format']:
+                if not (formats:=formula_format(m['format'])):continue
+            if m['fields'].strip() and not (fields:=display_fields(m['fields'])):continue
+            if not formats and not fields:continue
+        else:
+            if not head.fullmatch(context['text'].strip()) or not (fields:=display_fields(raw)):continue
+        linked=[]
+        if same:
+            linked=[k for k,v in all_units.items() if k!=uid and v.get('report_field_list')==context]
+        result[uid]={'kind':'actual_report_field_requirement','source_unit':uid,'file':u['file'],'where':u['where'],
+            'actual_quote':raw,'actual_source_digest':fingerprint(raw),'actual_report_heading':deepcopy(context),'actual_report_heading_unit':parents[0],
+            'requirement_type':'formula_column_format' if formats else 'report_field_names','actual_format_directives':formats or [],
+            'actual_field_names':fields or [],'linked_physical_field_units':linked,'phase':'export','level':'report','operation':'report',
+            'does_not_add_money_or_new_formula':True,
+            'explanation':('原文虽是计算列父标题，但明确要求实际列使用可追溯公式而不是只写结果值，必须登记为独立输出义务。其子行分别登记各自真实字段。' if formats else '实际输出字段的物理列声明，不是纯标题，也不是新增奖金金额。')+
+                '程序保留完整原文；后续报表仍须核对每列真实数据、实际公式及Excel回读。'}
+    return result
+
+
 def rule_units(catalog,inventory):
     """Enumerate actual rule units, including spreadsheet and parameter rows.
 
@@ -1826,7 +1891,7 @@ def actual_normalized_rule_route(source,clause):
         'explanation':note}
 
 
-def verified_rule_route_review_fields(units,candidate,*,source_effects=None):
+def verified_rule_route_review_fields(units,candidate,*,source_effects=None,report_requirements=None):
     """Protect every current, independently reproducible route label.
 
     These are internal execution responsibilities, not approved financial
@@ -1856,9 +1921,24 @@ def verified_rule_route_review_fields(units,candidate,*,source_effects=None):
             for item in items:
                 if item not in routes.setdefault(uid,[]):routes[uid].append(item)
     result=[];fields=('phase','level','operation')
+    report_requirements=verified_report_field_requirements(units) if report_requirements is None else report_requirements
     for uid,source in units.items():
         proofs=routes.get(uid,[])
-        clauses=candidate.get('units',{}).get(uid,{}).get('clauses',[])
+        selected=candidate.get('units',{}).get(uid,{})
+        clauses=selected.get('clauses',[])
+        if (report:=report_requirements.get(uid)) and not source.get('authority') and not source.get('superseded_entirely'):
+            raw=source.get('active_text',source['text'])
+            actual={'quote':raw,'meaning':raw,'kind':'output','level':'report','operation':'report','phase':'export'}
+            # Only lock the whole obligation where the current normalizer
+            # demonstrably generated this exact source-only output contract.
+            # A real model-selected formula or mixed rule remains editable.
+            if (report.get('source_unit')==uid and report.get('file')==source.get('file') and report.get('where')==source.get('where')
+                    and report.get('actual_source_digest')==fingerprint(raw) and report.get('actual_quote')==raw
+                    and selected.get('disposition')=='output' and clauses==[actual]
+                    and selected.get('reason','').startswith('实际原件的连续报表字段/公式说明，所属输出段落：')):
+                for k in ('disposition','reason','clauses'):
+                    result.append({'path':['units',uid,k],'value':deepcopy(selected[k]),'source':deepcopy(report)})
+                continue
         for i,clause in enumerate(clauses):
             quote=clause.get('quote','')
             if not isinstance(quote,str):continue

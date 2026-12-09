@@ -1616,6 +1616,8 @@ def run_chain(llm,paths,out,*,scenario,period=None,answers=None,resume=True,max_
                     projection_instructions+='其中mode=required_prefix的规则列表仍在candidate中保持完整原索引：其value是程序按实际原文必需保留的列表前缀，不是额外重复规则。只允许调整前缀之后的可选补充项，整表替换也必须原样保留此前缀。'
                 if adaptive and node.startswith('adaptive/rules/'):
                     projection_instructions+='规则候选中缺少的内部路由字段已由program_owned_candidate_fields完整列明，数组序号保持不变。独立核对真实原文是否完整、条件及例外，不重写已证明的内部phase/level/operation标签。actual_normalized_route_equivalence给出程序用同一实际原文反复重放的等价输入路由；不同词最终运行完全相同的责任节点，不是业务差异或缺失字段。meaning_is_canonical_literal_excerpt标明程序从同一实际引文重新生成的说明文字，绝非另一个可执行规则、费率或绑定字段；原生表的实际标题、表头、物理区间和系数由对应真实表布局/端点证明绑定，不能仅要求将这段原文复述为自然语言。程序路由证据不代表全部业务正确；确有原文含义、实际表格绑定或金额错误，指出具体实际原文/单元格、不同业务义务和真实可执行反例，而不是改写已固定说明。仅用patches修改可编辑字段，不返回replacement。'
+                    if any(f['source'].get('kind')=='actual_report_field_requirement' for f in review_projection['fields']):
+                        projection_instructions+='其中actual_report_field_requirement是程序核对实际原件后的完整输出责任，单元可能没有可编辑字段但其完整clauses、disposition和原文在只读证据中。含明确公式/格式要求的父标题不是纯背景，不得删除；子行仍各自核验，报表实际金额和公式尚须后续执行回读。'
                 system+=projection_instructions
             if adaptive and node=='adaptive/source_inventory':
                 system+='\n材料预览all_rows、header_candidates等属于input而非候选字段。完整规则表的候选用kind=rule、rule_ranges=[]、rule_cells=[]；不要向候选新增all_rows，也不要删除不存在的输入字段。'
@@ -2677,7 +2679,8 @@ def run_chain(llm,paths,out,*,scenario,period=None,answers=None,resume=True,max_
                     fixed={tuple(f['path']) for f in precision_fields}
                     actual_review_readonly_fields.extend(precision_fields)
                     actual_review_readonly_fields.extend(f for f in verified_rule_route_review_fields(data.get('units',{}),draft,
-                        source_effects=actual_source_effect_witness(data.get('units',{}),source_semantic_recognizers())) if tuple(f['path']) not in fixed)
+                        source_effects=actual_source_effect_witness(data.get('units',{}),source_semantic_recognizers()),
+                        report_requirements=data.get('program_verified_report_field_requirements')) if tuple(f['path']) not in fixed)
                     if composition:=verified_recipient_composition_routes(data.get('units',{}),draft):
                         review_data={**review_data,'program_verified_recipient_compositions':{**data.get('program_verified_recipient_compositions',{}),**composition}}
                     if source_semantics:=effective_source_review_semantics(data.get('units',{}),draft):
