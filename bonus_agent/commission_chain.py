@@ -2129,6 +2129,24 @@ def run_chain(llm,paths,out,*,scenario,period=None,answers=None,resume=True,max_
         if structure_only and (not adaptive or not name.startswith('adaptive/') or not name.endswith('/outline')):
             raise ProgramError('仅非金额分组结构可由程序直接复核',owner=owner)
         state.setdefault('task_owners',{})[name]=owner
+        # Original source units can contain distinct obligations at several
+        # phases. Keep the full original quotation, but distinguish the
+        # exact current clause from later, not-yet-executed responsibilities.
+        phase_scope={}
+        if adaptive and not structure_only:
+            from bonus_agent.adaptive_phase_scope import clause_review_scope,REVIEW_GUIDANCE
+            phase_scope=clause_review_scope(catalog,state.get('adaptive_rule_obligation_index',{}),data.get('rules',{}),owner)
+            if phase_scope:
+                data={**data,'actual_clause_review_scope':phase_scope}
+                instructions+='\n'+REVIEW_GUIDANCE
+                if review_instructions is not None:review_instructions+='\n'+REVIEW_GUIDANCE
+                rechecks=[]
+                for proof in state.get('adaptive_cross_phase_rechecks',{}).values():
+                    unit=phase_scope['units'].get(proof.get('unit'),{})
+                    if (unit.get('original_digest')==proof.get('original_digest')
+                            and proof.get('current_rule') in unit.get('current',{})):
+                        rechecks.append(proof)
+                if rechecks:data['previous_cross_phase_question_rechecks']=rechecks
         if adaptive:
             requests=rv.requests_for_node(revision,owner,diagnosed=bool(state.get('feedback',{}).get(owner)))
             scoped={'revision':revision['id'],'requests':requests,'constraint':'仅按已授权的新原文或实际证据修订当前任务'} if requests else {}
@@ -2881,7 +2899,7 @@ def run_chain(llm,paths,out,*,scenario,period=None,answers=None,resume=True,max_
                         'source_audit_reconciliation_instruction':'本单元之前的独立审核已按实际原文重新核对；检查当前生效解释及全部真实条款。旧审核只作历史证据，不能再次当成必须执行的旧口径。'}
                 if resolved_source_question:
                     review_data={**review_data,'resolved_source_question':resolved_source_question,
-                        'source_question_resolution_instruction':('上次假设的共享边界不改变原文规定的连续累进金额，已按真实表逐端点证明；这不是端点业务答复。仅核对当前实际原文候选，保留离散档位真正有影响时的确认权限。' if resolved_source_question.get('details',{}).get('failure_code')=='progressive_amount_endpoint_not_decisive' else '上次提问已经由程序逐字核对当前真实原件及适用范围而消解；不是财务新答复。核对同一实际候选，不重复询问已明确的事项。')}
+                        'source_question_resolution_instruction':('上次假设的共享边界不改变原文规定的连续累进金额，已按真实表逐端点证明；这不是端点业务答复。仅核对当前实际原文候选，保留离散档位真正有影响时的确认权限。' if resolved_source_question.get('details',{}).get('failure_code')=='progressive_amount_endpoint_not_decisive' else '上次提问的引文包含同一原件的后续义务，不能将后续合同尚未编制本身认作当前缺项。依据actual_phase_boundary独立重验当前真实候选；如确有改变当前金额或范围的疑义，引用准确当前条款、实际证据及影响重新提出。后续义务仍必须执行、核验，不存在任何新财务答复。' if resolved_source_question.get('details',{}).get('failure_code')=='cross_phase_question_scope' else '上次提问已经由程序逐字核对当前真实原件及适用范围而消解；不是财务新答复。核对同一实际候选，不重复询问已明确的事项。')}
                 if pending_deep_review and fingerprint(draft)==pending_deep_review['digest']:
                     review_data={**review_data,'applied_repair_plan':pending_deep_review['plan'],'repair_verification_instruction':'实际修订合同已通过程序校验；独立复查原反例及本版实际字段/公式，不能仅因补丁已执行就判定正确。'}
                     if pending_deep_review.get('route_reconciliation'):
@@ -2952,9 +2970,17 @@ def run_chain(llm,paths,out,*,scenario,period=None,answers=None,resume=True,max_
                         if cross:raise ProgramError('实际规则需要人员汇总后的金额，当前总额确认前节点不能满足；这是责任路由，不是缺少业务材料',
                             owner=owner,kind='coverage',rules=cross,details={'ownership_candidates':cross,'local_attempts_exhausted':True,
                             'review_questions':unresolved_questions(review),'group':data.get('group',{})})
-                    try:question(owner,unresolved_questions(review)[0])
+                    try:
+                        pending_questions=unresolved_questions(review)
+                        if adaptive and not invalid and phase_scope and len(pending_questions)==1:
+                            from bonus_agent.adaptive_phase_scope import overbroad_phase_question
+                            if boundary:=overbroad_phase_question(catalog,phase_scope,pending_questions[0]):
+                                raise ProgramError('独立审核引用了包含后续义务的整段原文，却将后续义务当作当前候选的缺项。重新核对当前准确条款；保留后续独立执行及核验，不填写任何财务答复。',
+                                    owner=owner,kind='coverage',rules=[boundary['current_rule']],location=boundary['source']['file']+' / '+boundary['source']['where'],
+                                    details={'failure_code':'cross_phase_question_scope','actual_phase_boundary':boundary,'original_question':pending_questions[0]['text']})
+                        question(owner,pending_questions[0])
                     except ProgramError as exc:
-                        if not adaptive or invalid or exc.owner!=owner or exc.details.get('failure_code') not in ('already_authorized_source_decision','progressive_amount_endpoint_not_decisive'):raise
+                        if not adaptive or invalid or exc.owner!=owner or exc.details.get('failure_code') not in ('already_authorized_source_decision','progressive_amount_endpoint_not_decisive','cross_phase_question_scope'):raise
                         # This is an independently verifiable source fact,
                         # not a need for a new financial answer. Preserve the
                         # currently valid candidate and redo only its review.
@@ -3840,6 +3866,12 @@ def run_chain(llm,paths,out,*,scenario,period=None,answers=None,resume=True,max_
                     event('adaptive/questions/internal_review_packet_withdrawn',True,{'question_id':q.id,'actual_protocol_issue':packet_issue,'action':q.withdrawn})
                     continue
                 if q.scope_fingerprint==state.get('question_scope'):
+                    from bonus_agent.adaptive_phase_scope import previous_phase_question
+                    if source_binding_epoch(previous)==source_binding_epoch(state) and (boundary:=previous_phase_question(catalog,previous,q.model_dump(mode='json'))):
+                        q.withdrawn='程序核对：同一原文已拆为当前与后续实际义务，原审核提问引用了跨阶段整段文字。撤回这次过宽引用，当前合同重新独立审核；后续义务保留，未填写或推定财务答复。'
+                        state.setdefault('adaptive_cross_phase_rechecks',{})[q.id]=boundary
+                        event('adaptive/questions/cross_phase_question_reopened',True,{'question_id':q.id,'actual_phase_boundary':boundary,'action':q.withdrawn})
+                        continue
                     from bonus_agent.adaptive_debt_list import verified_registered_debt_question
                     if source_binding_epoch(previous)==source_binding_epoch(state) and (debt:=verified_registered_debt_question(catalog,previous,q.model_dump())):
                         count=debt['actual_list_rows'];target=debt['actual_target'];matched=target['matching_list_rows']
