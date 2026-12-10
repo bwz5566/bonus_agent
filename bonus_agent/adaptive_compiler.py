@@ -4832,14 +4832,17 @@ def prepared_rule_units(catalog,inventory,period,*,registration_proofs=None,sema
         confirmed=attach_confirmed_marker_notes(catalog,units,period)
     annotate_native_reference_axis_contracts(catalog,units)
     from bonus_agent.adaptive_role_units import annotate_role_table_unit_descriptors
-    annotate_role_table_unit_descriptors(catalog,units,confirm_category_aliases=semantic_version in (None,'actual_source_effects_v16','actual_source_effects_v17'))
+    annotate_role_table_unit_descriptors(catalog,units,confirm_category_aliases=semantic_version in (None,'actual_source_effects_v16','actual_source_effects_v17','actual_source_effects_v18'))
     for u in units.values():
-        u.pop('question_execution_route_version',None);u.pop('reference_coefficient_answer_consumer',None)
-    if semantic_version in (None,'actual_source_effects_v17'):
+        u.pop('question_execution_route_version',None);u.pop('reference_coefficient_answer_consumer',None);u.pop('readonly_report_answer',None)
+    if semantic_version in (None,'actual_source_effects_v17','actual_source_effects_v18'):
         from bonus_agent.adaptive_questions import annotate_reference_coefficient_answers
         annotate_reference_coefficient_answers(catalog,units,native_interval_layouts(catalog))
         for u in units.values():
             if u.get('authority',{}).get('kind')=='question_answer':u['question_execution_route_version']='reviewed_answer_clause_v1'
+    if semantic_version in (None,'actual_source_effects_v18'):
+        from bonus_agent.adaptive_questions import annotate_readonly_report_answers
+        annotate_readonly_report_answers(units)
     from bonus_agent.adaptive_rules import annotate_role_remainder_routes,annotate_explicit_recipient_report_routes
     annotate_role_remainder_routes(units)
     annotate_explicit_recipient_report_routes(units)
@@ -4908,12 +4911,12 @@ def source_semantic_recognizers(version=None):
             **({} if version in ('actual_source_effects_v3','actual_source_effects_v4') else {'shared_rounding':shared_rounding_spans}),
              **({} if version in ('actual_source_effects_v3','actual_source_effects_v4','actual_source_effects_v5') else {'source_assertions':lambda raw,unit=None:assertion_spans(raw,unit=unit,include_schema_lookup=version!='actual_source_effects_v6',include_reference_evidence=version not in LEGACY_SEMANTIC_VERSIONS)}),
              **({} if version in LEGACY_ROLE_UNIT_VERSIONS else {'role_units':role_unit_policy_spans}),
-             **({'self_document_scope':True} if version in (None,'actual_source_effects_v11','actual_source_effects_v12','actual_source_effects_v13','actual_source_effects_v14','actual_source_effects_v15','actual_source_effects_v16','actual_source_effects_v17') else {}),
-             **({'self_document_nonreplacement':True} if version in (None,'actual_source_effects_v12','actual_source_effects_v13','actual_source_effects_v14','actual_source_effects_v15','actual_source_effects_v16','actual_source_effects_v17') else {}),
-             **({'role_table_unit_descriptor':True} if version in (None,'actual_source_effects_v13','actual_source_effects_v14','actual_source_effects_v15','actual_source_effects_v16','actual_source_effects_v17') else {}),
-             **({'self_document_registered_scope':True} if version in (None,'actual_source_effects_v14','actual_source_effects_v15','actual_source_effects_v16','actual_source_effects_v17') else {}),
-             **({'role_category_alias_answer':True} if version in (None,'actual_source_effects_v16','actual_source_effects_v17') else {}),
-             **({'role_product':role_product_policy} if version in (None,'actual_source_effects_v15','actual_source_effects_v16','actual_source_effects_v17') else {}),
+             **({'self_document_scope':True} if version in (None,'actual_source_effects_v11','actual_source_effects_v12','actual_source_effects_v13','actual_source_effects_v14','actual_source_effects_v15','actual_source_effects_v16','actual_source_effects_v17','actual_source_effects_v18') else {}),
+             **({'self_document_nonreplacement':True} if version in (None,'actual_source_effects_v12','actual_source_effects_v13','actual_source_effects_v14','actual_source_effects_v15','actual_source_effects_v16','actual_source_effects_v17','actual_source_effects_v18') else {}),
+             **({'role_table_unit_descriptor':True} if version in (None,'actual_source_effects_v13','actual_source_effects_v14','actual_source_effects_v15','actual_source_effects_v16','actual_source_effects_v17','actual_source_effects_v18') else {}),
+             **({'self_document_registered_scope':True} if version in (None,'actual_source_effects_v14','actual_source_effects_v15','actual_source_effects_v16','actual_source_effects_v17','actual_source_effects_v18') else {}),
+             **({'role_category_alias_answer':True} if version in (None,'actual_source_effects_v16','actual_source_effects_v17','actual_source_effects_v18') else {}),
+             **({'role_product':role_product_policy} if version in (None,'actual_source_effects_v15','actual_source_effects_v16','actual_source_effects_v17','actual_source_effects_v18') else {}),
              'group_budget':_group_budget_definition,'reference_ratio':_reference_amount_definition,
             'history_average':_standalone_year_to_object_average,'history_constraint':_history_window_prohibition,
             'literal_category':_literal_category_clause,'elapsed_category':_elapsed_category_clause}
@@ -4939,12 +4942,18 @@ def canonicalize_reviewed_rule_proposals(catalog,units,proposals,*,semantic_witn
     version=semantic_version or SOURCE_SEMANTIC_VERSION
     recognizers=source_semantic_recognizers(version)
     canonical,witness=canonicalize_source_units(units,reviewed,recognizers,version=version)
-    if version=='actual_source_effects_v17':
+    if version in ('actual_source_effects_v17','actual_source_effects_v18'):
         from bonus_agent.adaptive_questions import proven_reference_coefficient_answer
         answer_proofs={uid:p for uid,u in units.items() if (p:=proven_reference_coefficient_answer(u))}
         if answer_proofs:
             witness['answer_consumer_proofs']=answer_proofs
             witness['digest']=fingerprint({'units':witness['units'],'answer_consumers':answer_proofs})
+    if version=='actual_source_effects_v18':
+        from bonus_agent.adaptive_questions import proven_readonly_report_answer
+        report_answers={uid:p for uid,u in units.items() if (p:=proven_readonly_report_answer(u))}
+        if report_answers:
+            witness['readonly_report_answer_proofs']=report_answers
+            witness['digest']=fingerprint({'units':witness['units'],'answer_consumers':witness.get('answer_consumer_proofs',{}),'readonly_report_answers':report_answers})
     obligations,decisions=validate_clause_chunk(units,{'units':canonical})
     validate_scope_obligations(catalog,obligations)
     # The actual scoped default unit is needed when proving the native role
@@ -4960,7 +4969,7 @@ def canonicalize_reviewed_rule_proposals(catalog,units,proposals,*,semantic_witn
     # dependency routing AFTER those table effects too. Otherwise a factor
     # table can be moved behind the formula that needs it.
     if any('primary_grain_roles' in u for u in units.values()):normalize_direct_primary_phases(units,obligations)
-    if version in ('actual_source_effects_v10','actual_source_effects_v11','actual_source_effects_v12','actual_source_effects_v13','actual_source_effects_v14','actual_source_effects_v15','actual_source_effects_v16','actual_source_effects_v17'):
+    if version in ('actual_source_effects_v10','actual_source_effects_v11','actual_source_effects_v12','actual_source_effects_v13','actual_source_effects_v14','actual_source_effects_v15','actual_source_effects_v16','actual_source_effects_v17','actual_source_effects_v18'):
         from bonus_agent.adaptive_rules import literal_branch_pair
         for r in obligations.values():
             if r.get('formula') and (pair:=literal_branch_pair(r['quote'])):r['paired_formula']=pair
@@ -5052,7 +5061,7 @@ def replay_basis(catalog,saved,period):
     ref_rechecked=deepcopy(reference)
     from bonus_agent.adaptive_reference_evidence import prepare_authoritative_key_views,verify_policy_index_usage
     prepare_authoritative_key_views(catalog,scope,ref_rechecked,obligations)
-    if saved.get('source_semantic_version') in ('actual_source_effects_v9','actual_source_effects_v10','actual_source_effects_v11','actual_source_effects_v12','actual_source_effects_v13','actual_source_effects_v14','actual_source_effects_v15','actual_source_effects_v16','actual_source_effects_v17'):
+    if saved.get('source_semantic_version') in ('actual_source_effects_v9','actual_source_effects_v10','actual_source_effects_v11','actual_source_effects_v12','actual_source_effects_v13','actual_source_effects_v14','actual_source_effects_v15','actual_source_effects_v16','actual_source_effects_v17','actual_source_effects_v18'):
         from bonus_agent.adaptive_history import prepare_history_contract
         prepare_history_contract(catalog,saved['inventory'],obligations,period,scope,ref_rechecked,parent_period=saved.get('partition_parent_period'))
     reference_links=apply_actual_source_rule_links(catalog,scope,ref_rechecked['datasets'],obligations)
@@ -5113,7 +5122,7 @@ def replay_basis(catalog,saved,period):
     budget_source_version=saved.get('group_budget_source_version')
     if budget_source_version not in (None,'actual_normalized_month_budget_v1'):
         raise ProgramError('已保存月度预算来源证据版本不可识别',owner='coefficient_policy',kind='coverage')
-    grouped,_,grouped_proof=source_group_budget_coefficients(catalog,scope,datasets,units,obligations,attrs,parts['coefficient_policy']['schedules'],period,scope_probe,wide=saved.get('source_semantic_version') in ('actual_source_effects_v10','actual_source_effects_v11','actual_source_effects_v12','actual_source_effects_v13','actual_source_effects_v14','actual_source_effects_v15','actual_source_effects_v16','actual_source_effects_v17'),normalized_month_axis=budget_source_version=='actual_normalized_month_budget_v1')
+    grouped,_,grouped_proof=source_group_budget_coefficients(catalog,scope,datasets,units,obligations,attrs,parts['coefficient_policy']['schedules'],period,scope_probe,wide=saved.get('source_semantic_version') in ('actual_source_effects_v10','actual_source_effects_v11','actual_source_effects_v12','actual_source_effects_v13','actual_source_effects_v14','actual_source_effects_v15','actual_source_effects_v16','actual_source_effects_v17','actual_source_effects_v18'),normalized_month_axis=budget_source_version=='actual_normalized_month_budget_v1')
     if any(parts['coefficient_policy']['metrics'].get(k)!=v for k,v in grouped.items()):
         raise ProgramError('已保存分组销售及预算系数未使用实际原文分组和唯一参考关系',owner='coefficient_policy',kind='coverage')
     adjustments,_,_=source_reference_adjustments(catalog,scope,datasets,units,obligations,expected_history,parts['coefficient_policy']['schedules'],period=period,registered_list_membership=registered_list_enabled,distinct_detail_snapshots=amount_closure_enabled)
@@ -5127,7 +5136,7 @@ def replay_basis(catalog,saved,period):
     for phase in METRIC_PHASES:
         if phase=='hold_policy' and str(parts[phase]['funding']['total']).startswith('source_funding:'):
             source_plan=recognize_residual_funding(_clauses_for(obligations,phase))
-            if source_plan is None and saved.get('source_semantic_version') in ('actual_source_effects_v10','actual_source_effects_v11','actual_source_effects_v12','actual_source_effects_v13','actual_source_effects_v14','actual_source_effects_v15','actual_source_effects_v16','actual_source_effects_v17'):
+            if source_plan is None and saved.get('source_semantic_version') in ('actual_source_effects_v10','actual_source_effects_v11','actual_source_effects_v12','actual_source_effects_v13','actual_source_effects_v14','actual_source_effects_v15','actual_source_effects_v16','actual_source_effects_v17','actual_source_effects_v18'):
                 from bonus_agent.adaptive_funding import complete_residual_companions
                 source_plan=recognize_residual_funding(_clauses_for(obligations,phase),extended=True,allow_partial=True)
                 if source_plan and source_plan.get('unclassified_rules'):
@@ -5179,7 +5188,7 @@ def replay_basis(catalog,saved,period):
         'parameters':{k:ph for ph in METRIC_PHASES for k in parts[ph]['parameters']},'schedules':{k:ph for ph in METRIC_PHASES for k in parts[ph]['schedules']}}
     inputs=compile_inputs(catalog,datasets,fragment['parameters'],fragment['schedules'],period=period,owners=owners)
     p=CalculationProgram(inputs,plan,period)
-    if saved.get('source_semantic_version') in ('actual_source_effects_v10','actual_source_effects_v11','actual_source_effects_v12','actual_source_effects_v13','actual_source_effects_v14','actual_source_effects_v15','actual_source_effects_v16','actual_source_effects_v17'):
+    if saved.get('source_semantic_version') in ('actual_source_effects_v10','actual_source_effects_v11','actual_source_effects_v12','actual_source_effects_v13','actual_source_effects_v14','actual_source_effects_v15','actual_source_effects_v16','actual_source_effects_v17','actual_source_effects_v18'):
         from bonus_agent.endpoint_policy import verify_endpoint_usage
         layouts=native_interval_layouts(catalog)
         for phase in ('project_policy','coefficient_policy'):
@@ -5194,7 +5203,7 @@ def replay_basis(catalog,saved,period):
     missing_factors={rid:sorted(ids) for rid,ids in required_reference_factors.items() if not set(ids)&financial_ids}
     if missing_factors:
         raise ProgramError('参考比例已产生正确系数，但没有进入最终资金公式，不能用原始比例代替扣减系数。',owner='hold_policy',kind='coverage',rules=sorted(missing_factors),details={'failure_code':'reference_factor_unused','actual_factor_ids':missing_factors})
-    if saved.get('source_semantic_version') in ('actual_source_effects_v10','actual_source_effects_v11','actual_source_effects_v12','actual_source_effects_v13','actual_source_effects_v14','actual_source_effects_v15','actual_source_effects_v16','actual_source_effects_v17'):
+    if saved.get('source_semantic_version') in ('actual_source_effects_v10','actual_source_effects_v11','actual_source_effects_v12','actual_source_effects_v13','actual_source_effects_v14','actual_source_effects_v15','actual_source_effects_v16','actual_source_effects_v17','actual_source_effects_v18'):
         verify_explicit_group_scope(catalog,scope,obligations,p.metrics,financial_ids)
     verify_progressive_amounts(p.metrics,fragment['schedules'],obligations,financial_ids=financial_ids,catalog=catalog)
     unused=[v['metrics'][3] for v in grouped_proof.values() if v['metrics'][3] not in financial_ids]
@@ -5340,7 +5349,7 @@ def replay_settlement(catalog,saved,roster,period,*,basis=None,overrides=(),attr
         from bonus_agent.adaptive_role_units import verify_role_unit_consumers
         unit_proofs=verify_role_unit_consumers(catalog,obligations,roster,matrix)
     roster_plan=canonical_roster({k:roster[k] for k in ('roles','rounding','rules')},period)
-    if saved.get('source_semantic_version') in ('actual_source_effects_v9','actual_source_effects_v10','actual_source_effects_v11','actual_source_effects_v12','actual_source_effects_v13','actual_source_effects_v14','actual_source_effects_v15','actual_source_effects_v16','actual_source_effects_v17'):
+    if saved.get('source_semantic_version') in ('actual_source_effects_v9','actual_source_effects_v10','actual_source_effects_v11','actual_source_effects_v12','actual_source_effects_v13','actual_source_effects_v14','actual_source_effects_v15','actual_source_effects_v16','actual_source_effects_v17','actual_source_effects_v18'):
         from bonus_agent.adaptive_reference_evidence import validate_named_recipient_contract
         validate_named_recipient_contract(catalog,obligations,datasets,roster_plan['roles'])
     if stated:=roster.get('source_direct_attribution'):

@@ -1934,6 +1934,13 @@ def verified_rule_route_review_fields(units,candidate,*,source_effects=None,repo
         proofs=routes.get(uid,[])
         selected=candidate.get('units',{}).get(uid,{})
         clauses=selected.get('clauses',[])
+        from bonus_agent.adaptive_questions import proven_readonly_report_answer
+        if report_answer:=proven_readonly_report_answer(source):
+            raw=source['text'];actual={'quote':raw,'meaning':raw,'kind':'output','level':'report','operation':'report','phase':'export'}
+            if selected.get('disposition')=='operative' and clauses==[actual] and selected.get('reason','').startswith('本批真实答复明确仅限原始报表展示；'):
+                for k in ('disposition','reason','clauses'):
+                    result.append({'path':['units',uid,k],'value':deepcopy(selected[k]),'source':deepcopy(report_answer)})
+                continue
         if (report:=report_requirements.get(uid)) and not source.get('authority') and not source.get('superseded_entirely'):
             raw=source.get('active_text',source['text'])
             actual={'quote':raw,'meaning':raw,'kind':'output','level':'report','operation':'report','phase':'export'}
@@ -2361,6 +2368,11 @@ def _validate_unit(uid,source,selected):
     if source.get('report_declaration') and not source.get('authority') and not source.get('superseded_entirely'):
         actual=source['report_declaration']
         selected.update(disposition='output',reason='原文明确声明金额基本币种和税务展示口径；保留原文，不推断原始数据缩放、汇率或额外税费计算',
+            clauses=[{'quote':actual,'meaning':actual,'kind':'output','level':'report','operation':'report'}])
+    from bonus_agent.adaptive_questions import proven_readonly_report_answer
+    if proof:=proven_readonly_report_answer(source):
+        actual=source['text']
+        selected.update(disposition='operative',reason='本批真实答复明确仅限原始报表展示；原件字段和只读范围已定位，下游独立核对实际来源单元格。',
             clauses=[{'quote':actual,'meaning':actual,'kind':'output','level':'report','operation':'report'}])
     normalize_compound_source_clauses(source,selected)
     disposition=selected['disposition'];clauses=selected['clauses']

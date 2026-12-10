@@ -629,7 +629,65 @@ def proven_reference_coefficient_answer(unit):
     return None
 
 
+def annotate_readonly_report_answers(units):
+    """Prove an actual scoped, explicit raw-report-only answer from its evidence.
+
+    A question raised while exporting can still reveal a real financial error.
+    Do NOT lock all export answers. This narrow proof needs an exact original
+    raw-column declaration, exact requested names, and an explicit answer
+    limiting the decision to display and preserving the verified calculation.
+    The later actual-source projection must separately prove physical cells.
+    """
+    from bonus_agent.adaptive_report_layout import split_fields
+    from bonus_agent.adaptive_rules import explicit_formulas,explicit_binding_assertions
+    raw_heading=re.compile(r'^\s*(?:\d+[.、]\s*)?原始(?:列|字段)\s*[：:](?P<fields>.+)$')
+    for unit in units.values():
+        unit.pop('readonly_report_answer',None)
+        a=unit.get('authority') or {};text=unit.get('text','');n=normalized(text)
+        if a.get('kind')!='question_answer' or a.get('owner')!='export' or a.get('value')!=text or not a.get('scope'):continue
+        boundary=re.match(r'^(?:仅|只)(?:用于|供|作(?:为)?)(?:最终|本次|本批|当前)?(?:报表|结果表|输出)(?:的)?原始(?:列|字段)(?:的)?(?:展示|显示|列示)(?:[，,。；;]|$)',n)
+        if not boundary or not re.search(r'不(?:会)?(?:改变|修改|影响|调整)[^。；;]{0,35}(?:金额|核算|计奖|舍入|选行)',n):continue
+        if explicit_formulas(text) or explicit_binding_assertions(text):continue
+        # Reject affirmative new arithmetic/payment actions, even when the
+        # answer happens to mention a report. These must stay with semantic
+        # review and the responsible financial node.
+        if re.search(r'重新(?:计算|核算|分配)|改按|改为|新增|额外(?:扣|计|加)|上调|下调|提高|降低|免扣|免冻|不再(?:扣|冻)|补发|冻结|扣减|暂扣|发放|扣除|(?:四舍五入|舍入)(?:到|至)|(?:按|乘以)\d+(?:\.\d+)?%',n):continue
+        evidence=[]
+        for e in a.get('evidence',[]):
+            if not e.get('ok') or e.get('kind')!='original_quote' or not e.get('quote'):evidence=[];break
+            loc=e.get('file','');quote=normalized(e['quote'])
+            actual=[]
+            for uid,other in units.items():
+                if other.get('authority') or other.get('superseded_entirely') or not other.get('report_field_list'):continue
+                actual_text=other.get('active_text',other.get('text',''));m=raw_heading.fullmatch(actual_text.strip())
+                if not m or loc not in (other['file']+' / '+other['where'],other['file']+'/'+other['where']):continue
+                if quote not in normalized(actual_text):continue
+                qheading=raw_heading.fullmatch(e['quote'].strip())
+                labels=split_fields(qheading['fields'] if qheading else e['quote'])
+                source_labels={normalized(x) for x in split_fields(m['fields'])}
+                if not labels or not all(normalized(x) in source_labels and normalized(x) in n and normalized(x) in normalized(a.get('question','')) for x in labels):continue
+                actual.append({'unit':uid,'file':other['file'],'where':other['where'],'actual_quote':actual_text,'question_quote':e['quote'],'fields':labels})
+            if len(actual)!=1:evidence=[];break
+            evidence.append(actual[0])
+        if not evidence:continue
+        unit['readonly_report_answer']={'kind':'actual_readonly_report_answer','question_id':a['id'],'scope':a['scope'],
+            'answer_digest':fingerprint(text),'evidence_digest':fingerprint(a['evidence']),'source_evidence':evidence,
+            'execution_owner':'export','explicit_scope':boundary[0],
+            'meaning':'当前原件明确原始报表列，用户明确只展示且不改变已核算金额；整条答复的字段指向、读行范围、唯一值及不猜值均是报表义务，不是重新筛选/计算业务。实际物理字段仍须在报表节点独立证明。'}
+
+
+def proven_readonly_report_answer(unit):
+    a=unit.get('authority') or {};p=unit.get('readonly_report_answer')
+    if (not isinstance(p,dict) or p.get('kind')!='actual_readonly_report_answer' or a.get('kind')!='question_answer'
+            or a.get('owner')!='export' or p.get('question_id')!=a.get('id') or p.get('scope')!=a.get('scope')
+            or p.get('answer_digest')!=fingerprint(unit.get('text','')) or a.get('value')!=unit.get('text')
+            or p.get('evidence_digest')!=fingerprint(a.get('evidence',[])) or p.get('execution_owner')!='export'
+            or not p.get('source_evidence')):return None
+    return p
+
+
 def answer_route_flexible(unit):
+
     """A substantive answer may be independently routed clause by clause.
 
     Bare values/identity choices retain their recorded context. Formal rule
@@ -640,7 +698,7 @@ def answer_route_flexible(unit):
     a=unit.get('authority') or {}
     return bool(unit.get('question_execution_route_version')=='reviewed_answer_clause_v1'
         and a.get('kind')=='question_answer' and not proven_category_answer(unit)
-        and not proven_reference_coefficient_answer(unit)
+        and not proven_reference_coefficient_answer(unit) and not proven_readonly_report_answer(unit)
         and re.search(r'计算|核算|读取|匹配|取值|分配|归属|冻结|扣减|舍入|输出|汇总|排除|计入|使用|采用',normalized(unit.get('text',''))))
 
 
@@ -648,5 +706,6 @@ def execution_authority_owner(unit):
     from bonus_agent.adaptive_role_units import proven_category_answer
     if p:=proven_category_answer(unit):return p['execution_owner']
     if p:=proven_reference_coefficient_answer(unit):return p['execution_owner']
+    if p:=proven_readonly_report_answer(unit):return p['execution_owner']
     if answer_route_flexible(unit):return None
     return (unit.get('authority') or {}).get('owner')
