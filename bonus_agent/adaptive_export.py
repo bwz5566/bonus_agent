@@ -45,7 +45,7 @@ def _shareable_query_value(expr):
     return True
 
 
-def validate_layout(layout,basis,settlement=None,record_details=None,outcome_details=None):
+def validate_layout(layout,basis,settlement=None,record_details=None,outcome_details=None,*,source_projections=()):
     if isinstance(layout,dict) and basis.get('primary_grain_proof') and not (settlement or {}).get('person_basis'):
         # The actual primary rows are already people. A requested employee
         # column is an alias on that verified row, not evidence of a missing
@@ -69,6 +69,7 @@ def validate_layout(layout,basis,settlement=None,record_details=None,outcome_det
         verify_record_details(record_details,layout.get('record_views',[]))
     keys=set(basis['key_fields']);metrics=set(basis['metric_fields']);labels=set();pb=(settlement or {}).get('person_basis') or {}
     person_keys=set(pb.get('key_fields',[]));person_metrics=set(pb.get('metric_fields',{}))
+    projections={v['source']['projection']:v for v in source_projections}
     displays=layout.get('display_metrics',{})
     if not isinstance(displays,dict):raise ProgramError('展示指标合同必须为对象',owner='export')
     for mid,item in displays.items():
@@ -96,7 +97,7 @@ def validate_layout(layout,basis,settlement=None,record_details=None,outcome_det
         src=col['source']
         if not isinstance(src,dict) or len(src)!=1:raise ProgramError('报表列必须指向实际指标或项目键',owner='export')
         k,v=next(iter(src.items()))
-        if not ((k=='key' and v in keys) or (k=='ref' and v in metrics) or (k=='display' and v in displays) or (k=='identity' and v=='project') or (k=='explanation' and v=='primary_outcome' and outcome_details is not None)):raise ProgramError(f'输出列 {col["label"]} 引用了未计算字段 {src}',owner='export')
+        if not ((k=='key' and v in keys) or (k=='ref' and v in metrics) or (k=='display' and v in displays) or (k=='projection' and v in projections and report_norm(col['label'])==report_norm(projections[v]['label'])) or (k=='identity' and v=='project') or (k=='explanation' and v=='primary_outcome' and outcome_details is not None)):raise ProgramError(f'输出列 {col["label"]} 引用了未计算字段 {src}',owner='export')
         if col['label'] in labels:raise ProgramError(f'报表列名称重复：{col["label"]}',owner='export')
         labels.add(col['label'])
     for name,section in layout['sections'].items():
@@ -398,7 +399,7 @@ def _verify_scalar_formula(expression,expected,leaves,sheet,requirement,location
             'actual':actual,'expected':wanted,'formula':expression[:600],'blocked_without_request':True})
 
 
-def write_adaptive_workbook(path,basis,settlement,state,*,layout=None,record_details=None,outcome_details=None):
+def write_adaptive_workbook(path,basis,settlement,state,*,layout=None,record_details=None,outcome_details=None,program=None,catalog=None):
     final=settlement is not None or layout is not None
     contract_state=state['adaptive_basis_contract'];metrics,scope=report_context(state)
     scope_rows=[]
@@ -408,14 +409,21 @@ def write_adaptive_workbook(path,basis,settlement,state,*,layout=None,record_det
             scope_rows.append((award_scope['target'],gid,loc['file'],loc['where'],
                 {'target':'本奖项','shared':'共同适用','context':'保留背景','other':'其他奖项（不计入）'}[decision['relation']],
                 decision['award'][:32760],decision['quote'][:32760],decision['reason'][:32760]))
-    layout=layout or default_layout();requirements=None;report_changes=[]
+    layout=layout or default_layout();requirements=None;report_changes=[];projection_values={}
     if final:
         actual_rules=report_rules_from_state(state)
-        requirements=derive_report_requirements(actual_rules,basis,settlement,metrics,scope,state['period'])
+        requirements=derive_report_requirements(actual_rules,basis,settlement,metrics,scope,state['period'],
+            program=program,catalog=catalog,projection_values=projection_values)
         # Legacy layout/re-export can have provable misbindings. An active
         # compiler receipt must already include the exact current contract.
         report_changes=enforce_report_requirements(layout,basis,settlement,requirements,metrics,repair='report_requirements' not in layout)
-    layout=validate_layout(layout,basis,settlement,record_details,outcome_details)
+    source_projections=(requirements or {}).get('source_projections',[])
+    layout=validate_layout(layout,basis,settlement,record_details,outcome_details,source_projections=source_projections)
+    projection_trace=[(proof['label'],key,cell['cell'],cell['value'])
+        for proof in source_projections for key,record in projection_values[proof['source']['projection']].items() for cell in record['cells']]
+    projection_pages=[('原始字段追溯'+(str(i//(EXCEL_MAX_ROWS-1)+1) if i else ''),projection_trace[i:i+EXCEL_MAX_ROWS-1])
+                      for i in range(0,len(projection_trace),EXCEL_MAX_ROWS-1)]
+    projection_headers=['原始报表字段','实际核算对象键','真实原始单元格','实际值']
     monthly=monthly_summary(basis,settlement,(requirements or {}).get('monthly'),state['period'])
     required_columns={report_norm(x['label']):x for x in (requirements or {}).get('formula_columns',[])}
     path=Path(path);path.parent.mkdir(parents=True,exist_ok=True)
@@ -470,6 +478,10 @@ def write_adaptive_workbook(path,basis,settlement,state,*,layout=None,record_det
                 elif isinstance(v,(int,float,D)):ws.write_number(r,c,float(v),fmt or prec)
                 elif isinstance(v,date):ws.write_datetime(r,c,v,datefmt)
                 else:ws.write_string(r,c,str(v)[:32760],fmt)
+            for name,rows in projection_pages:
+                sheet=book.add_worksheet(name);head(sheet,projection_headers);sheet.set_column(2,2,65)
+                for ri,row in enumerate(rows,1):
+                    for ci,item in enumerate(row):value(sheet,ri,ci,item)
             if scope_rows:
                 award_sheet=book.add_worksheet('奖项范围');head(award_sheet,['本次奖项','原件组ID','来源文件','真实位置','适用判断','所属奖项或范围','原文证据','审核判断依据'])
                 for ri,row in enumerate(scope_rows,1):
@@ -634,6 +646,10 @@ def write_adaptive_workbook(path,basis,settlement,state,*,layout=None,record_det
                         if requirement:raise ProgramError('计算列被错误绑定为纯文字说明',owner='export',kind='binding',
                             rules=requirement['rules'],details={'failure_code':'report_semantic_binding','column':label})
                         value(work,ri,ci,outcome_details['rows'][key]['reason']);continue
+                    if kind=='projection':
+                        if requirement:raise ProgramError(f'计算列「{label}」不能被绑定为原始字段展示',owner='export',kind='binding',
+                            rules=requirement['rules'],details={'failure_code':'report_semantic_binding','column':label})
+                        value(work,ri,ci,projection_values[name][key]['value']);continue
                     if kind=='display':
                         display=layout['display_metrics'][name];raw=display_value(display['expr'],p)
                         metric_value(work,ri,ci,lambda:excel_expr(display['expr'],refs,p_refs,s_refs,qs,state['period']),raw,f'{key}/{label}',prec,requirement=requirement,leaves=leaves);continue
@@ -871,6 +887,15 @@ def write_adaptive_workbook(path,basis,settlement,state,*,layout=None,record_det
             if business_fields:
                 version_values=dict(list(cached['版本与审批'].values)[1:])
                 if any(version_values.get(k)!=v for k,v in business_fields.items()):raise ProgramError('Excel版次的实际组织/奖项范围回读不一致',owner='export',kind='check')
+            for name,rows in projection_pages:
+                from itertools import zip_longest
+                actual=iter(cached[name].values)
+                if tuple(next(actual,()))!=tuple(projection_headers):
+                    raise ProgramError('Excel原始字段追溯列回读不一致',owner='export',kind='check')
+                for got,want in zip_longest(actual,rows):
+                    if got is None or want is None or len(got)!=len(want) or not all(_equal(a,b) for a,b in zip(got,want)):
+                        raise ProgramError('Excel原始字段追溯的物理源单元格或实际值回读不一致',owner='export',kind='check',
+                            details={'failure_code':'report_projection_readback','actual':got,'expected':want})
             if scope_rows and list(cached['奖项范围'].values)[1:]!=scope_rows:raise ProgramError('Excel奖项范围及排除依据回读不一致',owner='export',kind='check')
             actual_modes=[(row[0],row[4]) for row in list(cached['节点验收'].values)[1:]]
             if actual_modes!=review_mode_rows:raise ProgramError('Excel真实审核方式回读不一致',owner='export',kind='check')
@@ -897,6 +922,7 @@ def write_adaptive_workbook(path,basis,settlement,state,*,layout=None,record_det
                     if kind=='identity':expected=key
                     elif kind=='explanation':expected=outcome_details['rows'][key]['reason']
                     elif kind=='display':expected=display_value(layout['display_metrics'][name]['expr'],projects[key])
+                    elif kind=='projection':expected=projection_values[name][key]['value']
                     elif kind=='key':expected=projects[key]['key_values'][name]
                     else:expected=projects[key]['metrics'][name]
                     valid=_money_equal(row[i],expected,digits) if kind=='ref' and name in money_ids else _equal(row[i],expected)
@@ -964,7 +990,10 @@ def write_adaptive_workbook(path,basis,settlement,state,*,layout=None,record_det
         return {'format':FORMAT,'formula_count':len(formula_expected),'program_value_count':len(fallbacks),'projects':len(order),'people':len(person_rows),
                 'audit_receipt_rows':len(review_mode_rows),'repair_plan_rows':len(audit_rows),
                 **({'report_contract_version':REPORT_CONTRACT_VERSION,'report_contract_digest':fingerprint(requirements),
-                    'semantic_bindings_checked':len(requirements['bindings']),'mandatory_formula_checks':mandatory_scalar_checks,
+                    'semantic_bindings_checked':len(requirements['bindings'])+len(source_projections),
+                    **({'raw_source_projection_columns':len(source_projections),'raw_source_projection_cells':len(source_projections)*len(order),
+                        'raw_source_projection_traces':len(projection_trace),'raw_source_projection_readback':'PASS'} if source_projections else {}),
+                    'mandatory_formula_checks':mandatory_scalar_checks,
                     'mandatory_formula_readback':len(required_formula_cells),'monthly_blocks':len(monthly),
                     'monthly_project_rows':len(month_project_rows),'monthly_role_rows':len(month_role_rows),
                     'report_corrections':report_changes} if requirements is not None else {})}

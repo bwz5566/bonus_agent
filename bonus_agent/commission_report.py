@@ -167,7 +167,7 @@ def reexport_fixed_case(out: Path,by: str):
             # not automatically correct just because their numbers existed.
             state=copy.deepcopy(state);old_layout=copy.deepcopy(state.get('adaptive_output_contract') or default_layout());layout=copy.deepcopy(old_layout)
             metrics,scope=report_context(state)
-            requirements=derive_report_requirements(obligations,basis,settlement,metrics,scope,state['period'])
+            requirements=derive_report_requirements(obligations,basis,settlement,metrics,scope,state['period'],program=program,catalog=catalog)
             corrections=enforce_report_requirements(layout,basis,settlement,requirements,metrics,repair=True)
             evidence,evidence_revisions=_rebuild_historical_report_evidence(catalog,program,basis,settlement,obligations,state,frozen,old_layout,layout)
             verify_explicit_output_fields(layout,basis,settlement,obligations)
@@ -185,7 +185,7 @@ def reexport_fixed_case(out: Path,by: str):
         workbook=dest/'result.xlsx'
         if dynamic:
             proof=write_adaptive_workbook(workbook,basis,settlement,state,layout=layout,
-                record_details=evidence.get('record_details'),outcome_details=evidence.get('outcome_explanations'))
+                record_details=evidence.get('record_details'),outcome_details=evidence.get('outcome_explanations'),program=program,catalog=catalog)
             meta['report_corrections']=corrections
             meta['report_evidence_revisions']=evidence_revisions
             evidence_path=dest/'report_evidence.json'

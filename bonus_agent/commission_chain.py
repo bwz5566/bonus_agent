@@ -3933,6 +3933,7 @@ def run_chain(llm,paths,out,*,scenario,period=None,answers=None,resume=True,max_
                 layout=compiler.build_report(basis,settlement,obligations,program=program) if adaptive else None
                 record_details=compiler.record_details if adaptive else None
                 outcome_details=compiler.outcome_details if adaptive else None
+                source_projections=compiler.source_projections if adaptive else None
                 if adaptive:
                     # Check the promised rule evidence before any publication.
                     unresolved=repairs.unresolved_coverage(state,epoch=source_binding_epoch(state),profile=ph,owners=('export',))
@@ -3949,14 +3950,14 @@ def run_chain(llm,paths,out,*,scenario,period=None,answers=None,resume=True,max_
                                    'results':staged/'results.json','details':staged/'commission_details.json'}
                         if adaptive:
                             event('export/local_start',True,{'status':'RUNNING','message':'人员及资金已通过审核，正在本地生成最终候选底稿及完整追溯、逐项回读；此处不调用模型。','provider_calls':0})
-                            began=time.monotonic();proof=write_adaptive_workbook(candidate['excel'],basis,settlement,state,layout=layout,record_details=record_details,outcome_details=outcome_details)
+                            began=time.monotonic();proof=write_adaptive_workbook(candidate['excel'],basis,settlement,state,layout=layout,record_details=record_details,outcome_details=outcome_details,program=program,catalog=catalog)
                             state['adaptive_report_validation']={'status':'PASS','basis_digest':state['basis_digest'],
                                 'settlement_digest':fingerprint(settlement),'readback':proof}
                             event('export/readback',True,{'message':'最终候选工作簿实际生成并完整回读通过，尚待发布版本检查','local_seconds':round(time.monotonic()-began,2),'proof':proof})
                         else:write_workbook(candidate['excel'],basis,settlement,state['specs'],state,catalog=catalog)
                         save_json(candidate['engine_results'],{scheme_name(state):{'R0':final.to_dict()}})
                         save_json(candidate['results'],cs.digest({scheme_name(state):{'R0':final}}))
-                        save_json(candidate['details'],{'basis':basis,'settlement':settlement,**({'record_details':record_details} if record_details is not None else {}),**({'outcome_explanations':outcome_details} if outcome_details is not None else {})})
+                        save_json(candidate['details'],{'basis':basis,'settlement':settlement,**({'record_details':record_details} if record_details is not None else {}),**({'outcome_explanations':outcome_details} if outcome_details is not None else {}),**({'source_projections':source_projections} if source_projections else {})})
                         if revision:candidate.update(rv.write_diff(staged,rv.diff_report(rv.baseline(out,revision),basis,settlement,state,revision)))
                         publication_gate('最终报表候选回读')
                         if adaptive:

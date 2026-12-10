@@ -384,7 +384,140 @@ def _monthly_contract(rules,basis,settlement,scope,metrics,period):
             'independent_person_layer':bool((settlement or {}).get('person_basis'))}
 
 
-def derive_report_requirements(obligations,basis,settlement,metrics,scope,period):
+def _same_row_source_projections(fields,bindings,rules,basis,scope,program,catalog):
+    """Expose explicitly requested *raw* fields from already bound sibling views.
+
+    The verified population owns the selection, not a report model or a new
+    query/grouping. Join only identical physical row identities in an actual
+    scope dataset; require one actual value for each entire approved object.
+    No source money aggregation, sampling, first/last, fill, conversion or
+    default is invented. Proven source coordinates and values are replayed
+    separately from the approved calculation and settlement.
+    """
+    from openpyxl.utils.cell import column_index_from_string
+    from bonus_agent.adaptive_sources import physical_field_columns
+
+    if program is None or catalog is None or not basis.get('projects'):return [],{}
+    raw_rules={rid for rid,r in rules.items() if re.match(r'^\s*(?:\d+[.、]\s*)?原始(?:列|字段)\s*[：:]',r['quote'])}
+    if not raw_rules:return [],{}
+    # A formula operand is not an independent raw-display obligation; leave
+    # it to the existing actual calculation/derived expression contract.
+    operands=set()
+    for f in fields:
+        if f['label']!=f['display_label']:
+            m=re.fullmatch(r'.+?[（(](.+)[）)]',f['label'])
+            if m:operands.update(norm(x) for x in re.split(r'[÷×*/+−-]',m[1]))
+    wanted={f['display_label']:f['rule'] for f in fields if f['rule'] in raw_rules
+            and f['label']==f['display_label'] and f['display_label'] not in bindings
+            and norm(f['display_label']) not in operands
+            and not any(_metric_subject(v)==norm(f['display_label']) for v in basis['metric_fields'].values())}
+    if not wanted:return [],{}
+    main=program.population['dataset'];datasets=scope.get('datasets',{})
+    if main not in datasets:return [],{}
+    eligible={key:tuple(p['sources']) for key,p in basis['projects'].items()}
+    # Check complete selected-row identity against the actually executed
+    # program contexts; frozen or model-supplied source IDs are not enough.
+    contexts=getattr(program,'_contexts',{})
+    if set(contexts)!=set(eligible) or any(tuple(r.source for r in contexts[k][0].project_rows)!=v for k,v in eligible.items()):
+        raise ProgramError('实际报表原始字段无法重放已核算对象的完整物理记录集合',owner='export',kind='check',details={'failure_code':'report_population_projection'})
+    locations=[loc for rows in eligible.values() for loc in rows]
+    if len(set(locations))!=len(locations):return [],{}  # not an ordinary row-grain projection
+
+    def header_key(label,kind):
+        label=norm(label)
+        # Same narrow currency-heading equivalence as the actual conditional
+        # source formula binder: retain the full currency qualifier.
+        if kind in ('text','id'):label=re.sub(r'(币)(?:别|种)$',r'\1',label)
+        return label
+
+    def physical_bindings(name,spec):
+        result=defaultdict(list)
+        for src in spec.get('sources',[]):
+            if src.get('unpivot'):continue
+            sheet=catalog.sheet(src);head=list(sheet.header_values(src))
+            prefix=f'{sheet.file}/{sheet.name}!'
+            for field,info in spec.get('fields',{}).items():
+                kind=info.get('kind')
+                if kind not in ('text','id','number','ratio','date','month','bool'):continue
+                if info.get('unit','raw')!='raw':continue
+                bound=src.get('columns',{}).get(field)
+                if isinstance(bound,dict) and bound.get('unit','raw')!='raw':continue
+                for col in physical_field_columns(src,field):
+                    i=column_index_from_string(col)-1
+                    if i>=len(head) or head[i] in (None,''):continue
+                    actual=str(head[i]);symbol=header_key(actual,kind)
+                    # Two physically different columns with an equivalent
+                    # name are not proved by selecting one of their IDs.
+                    if sum(header_key(h,kind)==symbol for h in head if h not in (None,''))!=1:continue
+                    witness={'dataset':name,'field':field,'sheet':sheet.id,'file':sheet.file,'name':sheet.name,
+                             'header_row':src['header_row'],'column':col,'header':actual,'kind':kind}
+                    for label in wanted:
+                        if header_key(label,kind)==symbol:result[label].append((prefix,witness))
+        return result
+
+    # Already mapped primary attributes retain their existing key/ref route.
+    # Only fields missing from the primary view are eligible for this
+    # projection, not a replacement of reviewed primary scalar arithmetic.
+    primary=physical_bindings(main,datasets[main])
+    candidates=defaultdict(list);wanted={k:v for k,v in wanted.items() if k not in primary}
+    if not wanted:return [],{}
+    for name,spec in datasets.items():
+        if name==main or name not in program.inputs.datasets:continue
+        matches=physical_bindings(name,spec)
+        if not matches:continue
+        index=defaultdict(list)
+        for row in program.inputs.datasets[name].rows:
+            index[row.source].append(row)
+        if any(len(index[loc])!=1 for loc in locations):continue
+        for label,matched in matches.items():
+            by_field=defaultdict(list)
+            for prefix,w in matched:by_field[w['field']].append((prefix,w))
+            for field,headers in by_field.items():
+                evidence={};physical={};valid=True;conflicts=[]
+                for key,project_locs in eligible.items():
+                    cells=[];values={}
+                    for loc in project_locs:
+                        row=index[loc][0];cell=row.cells.get(field)
+                        hit=[w for prefix,w in headers if loc.startswith(prefix) and
+                             re.fullmatch(r'\d+',loc[len(prefix):]) and cell==prefix+w['column']+loc[len(prefix):]]
+                        if len(hit)!=1 or field not in row.values:
+                            valid=False;break
+                        w=hit[0];physical[(w['sheet'],w['header_row'],w['column'])]=w
+                        v=row.values[field]
+                        values[fingerprint(v)]=v;cells.append({'cell':cell,'value':v})
+                    if not valid:break
+                    if len(values)!=1:
+                        conflicts.append({'project':key,'values':list(values.values())[:5],'cells':cells[:8]})
+                    else:evidence[key]={'value':next(iter(values.values())),'cells':cells}
+                if not valid:continue
+                if conflicts:
+                    # No scalar value is invented. A distinct source may
+                    # still be proved, but an equally named competing source
+                    # needs a real reporting decision rather than guessing.
+                    candidates[label].append({'conflicts':conflicts[:3],'headers':list(physical.values())});continue
+                coordinates=sorted(physical)
+                row_digest=fingerprint(evidence)
+                proof={'kind':'verified_primary_row_source_projection','label':label,'rules':[wanted[label]],
+                       'physical_headers':[physical[k] for k in coordinates],
+                       'project_count':len(evidence),'physical_rows':len(locations),'row_digest':row_digest,
+                       'definition':'仅展示当前已核算对象的真实入选物理行中该原始列的唯一值；未改变任何计奖、资金分配或舍入口径'}
+                # Dedup only literally identical physical source evidence.
+                identity=fingerprint({'coordinates':coordinates,'rows':evidence,'kinds':[physical[k]['kind'] for k in coordinates]})
+                candidates[label].append({'identity':identity,'proof':proof,'evidence':evidence})
+
+    proofs=[];data={}
+    for label,items in candidates.items():
+        distinct={item['identity']:item for item in items if 'identity' in item}
+        if len(distinct)!=1 or any('conflicts' in item for item in items):
+            continue  # real ambiguity remains with the ordinary report reviewer
+        item=next(iter(distinct.values()));proof=item['proof']
+        ident='source_report:'+fingerprint(proof)[:20]
+        proofs.append({**proof,'source':{'projection':ident}});data[ident]=item['evidence']
+    return sorted(proofs,key=lambda v:(v['rules'],v['label'])),data
+
+
+def derive_report_requirements(obligations,basis,settlement,metrics,scope,period,*,program=None,catalog=None,projection_values=None):
+
     from bonus_agent.adaptive_record_detail import record_output_rules,ordinary_output_rules
     rules=_source_order({k:v for k,v in obligations.items() if v.get('phase')=='export'})
     rules=ordinary_output_rules(rules,record_output_rules(rules))
@@ -397,13 +530,16 @@ def derive_report_requirements(obligations,basis,settlement,metrics,scope,period
             bindings[label]={'label':label,'source':{'key':label},'rules':[field['rule']],'kind':'actual_key_label'}
     displays=[v for v in bindings.values() if 'display' in v['source']]+_reviewed_division_display(fields,bindings,basis,metrics,obligations)
     bindings={k:v for k,v in bindings.items() if 'display' not in v['source']}
+    source_projections,values=_same_row_source_projections(fields,bindings,rules,basis,scope,program,catalog)
+    if projection_values is not None:projection_values.update(values)
     # Bind the physical quote and position. Canonical clause annotations can
     # be richer in a live compiler than in a frozen historical index.
     return {'version':VERSION,'source_digest':fingerprint({rid:{'quote':r['quote'],'source':{k:(r.get('source') or {})[k] for k in ('file','where') if k in (r.get('source') or {})}} for rid,r in rules.items()}),
             'bindings':list(bindings.values()),'requested_columns':[{'label':x['display_label'],'rules':[x['rule']]} for x in fields],
             'formula_columns':_formula_requirements(rules,fields),
             'monthly':_monthly_contract(rules,basis,settlement,scope,metrics,period),
-            **({'display_subexpressions':displays} if displays else {})}
+            **({'display_subexpressions':displays} if displays else {}),
+            **({'source_projections':source_projections} if source_projections else {})}
 
 
 def normalize_report_aliases(aliases,requirements):
@@ -420,7 +556,7 @@ def normalize_report_aliases(aliases,requirements):
 def enforce_report_requirements(layout,basis,settlement,requirements,metrics,*,repair=True):
     """Validate/normalize report-only fields.  Never mutate basis or settlement."""
     changes=[];columns=layout['columns'];by={norm(c['label']):c for c in columns}
-    for binding in requirements['bindings']+requirements.get('display_subexpressions',[]):
+    for binding in requirements['bindings']+requirements.get('display_subexpressions',[])+requirements.get('source_projections',[]):
         label=binding['label'];source=binding['source'];column=by.get(norm(label))
         display=source.get('display')
         metric_ok=not display or layout.get('display_metrics',{}).get(display)==binding['metric']

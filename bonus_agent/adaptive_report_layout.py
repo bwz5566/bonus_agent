@@ -251,7 +251,8 @@ def build_report_layout(plan,rules,aliases,basis,settlement):
     for col in plan["columns"]:
         label=col["label"];rid=col["rule"]
         if label in projections:
-            proof=projections[label];mid=proof['source']['display'];result['display_metrics'][mid]=deepcopy(proof['metric'])
+            proof=projections[label]
+            if 'display' in proof['source']:result['display_metrics'][proof['source']['display']]=deepcopy(proof['metric'])
             result['columns'].append({'label':label,'source':deepcopy(proof['source']),'rules':[rid]});continue
         if label in automatic:
             result['columns'].append({'label':label,'source':{'explanation':'primary_outcome'},'rules':[rid]});continue
