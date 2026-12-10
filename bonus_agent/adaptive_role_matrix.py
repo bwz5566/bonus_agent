@@ -90,10 +90,10 @@ def recognize_role_matrix(catalog, units, rules, *, legacy=False):
             table_rules[unit["table"]][unit["row"]].append(rid)
     if not table_rules:
         return None
-    from bonus_agent.adaptive_role_units import table_policies,role_table_context,heading_label
+    from bonus_agent.adaptive_role_units import table_policies,role_table_context,heading_label,role_category_alias_proofs
     legacy_defaults = sorted(rid for rid, rule in rules.items() if _default_percentage(rule)) if legacy else []
     rows, vectors, parameters, matrix_rules = {}, {}, {}, set(legacy_defaults)
-    unit_evidence={}
+    unit_evidence={};category_alias_proofs={}
     expected = None
     for tid, by_row in sorted(table_rules.items()):
         table = catalog.tables.get(tid)
@@ -103,6 +103,9 @@ def recognize_role_matrix(catalog, units, rules, *, legacy=False):
         if not legacy and not (policies or role_table_context(table)):return None
         default_rules=legacy_defaults if legacy else sorted(policies)
         matrix_rules.update(default_rules)
+        alias_rules={} if legacy else role_category_alias_proofs(table,rules)
+        category_alias_proofs.update(alias_rules)
+        matrix_rules.update(alias_rules)
         header = list(table.rows[0])
         if len(header)<2 or not all(_text(x) for x in header[1:]) or len(set(_label(x) for x in header[1:]))!=len(header)-1:
             return None
@@ -122,10 +125,11 @@ def recognize_role_matrix(catalog, units, rules, *, legacy=False):
         for r, raw_label in enumerate(labels, 2):
             rid = "role_"+fingerprint(raw_label)[:12]
             role = rows.setdefault(rid, {"source_label": role_label(table.rows[r-1][0]), "rules": [], "sources": []})
-            role["rules"] = sorted(set(role["rules"])|set(by_row[r])|set(default_rules))
+            role["rules"] = sorted(set(role["rules"])|set(by_row[r])|set(default_rules)|set(alias_rules))
             role["sources"].append({"table":tid,"row":r,"label":_text(table.rows[r-1][0])})
             matrix_rules.update(by_row[r]);row_ids.append(rid)
         for c, heading in enumerate(header[1:], 2):
+            column_rules={rid for rid,p in alias_rules.items() if p['column']==c}
             parsed = [_cell_parts(table.rows[r-1][c-1], bool(default_rules) or "%" in _text(heading)) if legacy else
                       _cell_parts(table.rows[r-1][c-1],table=table,row=r,column=c,policies=policies) for r in range(2,len(table.rows)+1)]
             if any(p is None for p in parsed):
@@ -144,7 +148,7 @@ def recognize_role_matrix(catalog, units, rules, *, legacy=False):
                     if part["line"] is not None:
                         source["line"]=part["line"]
                     parameter_id="source_role_rate:"+fingerprint(source)[:16]
-                    parameters[parameter_id]={"source":source,"kind":"ratio","unit":part['unit'],"rules":sorted(set(by_row[r])|set(default_rules))}
+                    parameters[parameter_id]={"source":source,"kind":"ratio","unit":part['unit'],"rules":sorted(set(by_row[r])|set(default_rules)|column_rules)}
                     if not legacy:
                         unit_evidence[parameter_id]={'source':table.location(r,c),'raw':part['raw'],'unit':part['unit'],
                             'unit_source':part['unit_source'],'row_header':str(table.rows[r-1][0]),'column_header':str(heading),
@@ -154,7 +158,10 @@ def recognize_role_matrix(catalog, units, rules, *, legacy=False):
                     return None
                 vid="vector_"+fingerprint([tid,c,branch])[:16]
                 vectors[vid]={"table":tid,"title":table.title,"column":c,"category":_text(heading) if legacy else heading_label(heading),"branch":branch,"rates":rates,"values":values}
-    return {"rows":rows,"vectors":vectors,"parameters":parameters,"rule_ids":sorted(matrix_rules),**({} if legacy else {'unit_evidence':unit_evidence})}
+    required={rid for rid,r in rules.items() if r.get('source_effect')=='role_category_alias_answer'}
+    if required-set(category_alias_proofs):return None
+    return {"rows":rows,"vectors":vectors,"parameters":parameters,"rule_ids":sorted(matrix_rules),**({} if legacy else {'unit_evidence':unit_evidence}),
+            **({'category_alias_proofs':category_alias_proofs} if category_alias_proofs else {})}
 
 
 def category_domains(basis, limit=24):
@@ -408,7 +415,22 @@ def infer_matrix_binding(matrix,basis):
         selected=_choose_domain(domains,projects,map_tables)
         if selected is None:return None
         axis,table_map=selected;selectors.append(axis)
-    headers={tid:{semantic_label(v['category']) for _,v in rows} for tid,rows in tables.items()}
+    from bonus_agent.adaptive_role_units import category_column_label
+    aliases=defaultdict(dict)
+    for p in matrix.get('category_alias_proofs',{}).values():
+        aliases[p['table']][category_column_label(p['alias'])]=category_column_label(p['target'])
+    # An explicitly confirmed table alias is narrower than lexical
+    # equivalence. Preserve real columns that differ only by a marker.
+    def header_label(tid,value,*,observed=False):
+        if tid not in aliases:return semantic_label(value)
+        strict=category_column_label(value)
+        if not observed:return strict
+        if strict in aliases[tid]:return aliases[tid][strict]
+        physical={category_column_label(v['category']) for _,v in tables[tid]}
+        if strict in physical:return strict
+        candidates={category_column_label(v['category']) for _,v in tables[tid] if semantic_label(v['category'])==semantic_label(value)}
+        return next(iter(candidates)) if len(candidates)==1 else None
+    headers={tid:{header_label(tid,v['category']) for _,v in rows} for tid,rows in tables.items()}
     if all(len(v)==1 for v in headers.values()):
         header_map={k:next(iter(headers[t])) for k,t in table_map.items()}
     else:
@@ -416,7 +438,7 @@ def infer_matrix_binding(matrix,basis):
             result={}
             for k,raw in values.items():
                 if not isinstance(raw,str):return None
-                label=semantic_label(raw)
+                label=header_label(table_map[k],raw,observed=True)
                 if label not in headers[table_map[k]]:return None
                 result[k]=label
             return result
@@ -424,7 +446,7 @@ def infer_matrix_binding(matrix,basis):
         if selected is None:return None
         axis,header_map=selected
         if axis not in selectors:selectors.append(axis)
-    choices={k:[(vid,v) for vid,v in tables[table_map[k]] if semantic_label(v['category'])==header_map[k]] for k in projects}
+    choices={k:[(vid,v) for vid,v in tables[table_map[k]] if header_label(table_map[k],v['category'])==header_map[k]] for k in projects}
     if any(not v for v in choices.values()):return None
     if all(len(v)==1 for v in choices.values()):
         vector_map={k:v[0][0] for k,v in choices.items()}

@@ -3937,7 +3937,8 @@ def run_chain(llm,paths,out,*,scenario,period=None,answers=None,resume=True,max_
         event('export',True,{'objects':len(basis['projects']),'people':len(settlement['people']),'workbook_readback':'PASS',**({'record_detail_proof':state['adaptive_record_detail_proof']} if record_details is not None else {}),**({'outcome_proof':state['adaptive_outcome_proof']} if outcome_details is not None else {})})
         if adaptive and memory is not None:
             from bonus_agent.adaptive_compiler import prepared_rule_units
-            current_units,_=prepared_rule_units(catalog,state['adaptive_basis_contract']['inventory'],label)
+            current_units,_=prepared_rule_units(catalog,state['adaptive_basis_contract']['inventory'],label,
+                semantic_version=state['adaptive_basis_contract'].get('source_semantic_version'))
             state['adaptive_memory']['saved']=memory.remember_case(state,current_units)
     except _Waiting:pass
     except ProgramError as exc:

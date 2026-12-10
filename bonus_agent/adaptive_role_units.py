@@ -173,7 +173,81 @@ def _descriptor_table_digest(table):
     return fingerprint({'table':table.id,'file':table.file,'title':table.title,'rows':table.rows})
 
 
-def annotate_role_table_unit_descriptors(catalog,units):
+def category_column_label(value):
+    """A physical/declared column identity. In particular, retain footnotes."""
+    return _norm(heading_label(value)).casefold()
+
+
+def _explicit_column_alias(answer):
+    """A completed same-column decision, not a suggested or conditional one.
+
+    Require a full affirmative directive and exact quoted labels. Never
+    infer equality from similar labels, percentages, or equal money.
+    """
+    q=_norm(answer).translate(str.maketrans('“”「」『』','""""""')).rstrip('。.')
+    label=r'"([^"]+)"'
+    m=re.fullmatch(r'(?:以(?:原生表|实际表)(?:实际)?列头为准,)?将'+label+r'(?:视为|等同于|作为)'+label+r'同一列(?:读取|取值|使用)',q)
+    if m:return m[1],m[2],None
+    m=re.fullmatch(label+r'(?:就是|等同于)'+label+r',按'+label+r'列(?:读取|取值|使用)(?:,候选适用范围合并为'+label+r')?',q)
+    if m and category_column_label(m[2])==category_column_label(m[3]):
+        return m[1],m[2],m[4]
+    return None
+
+
+def _confirmed_descriptor_aliases(units,source,table,declared,physical):
+    """Bind answers only to the exact cited native descriptor and column.
+
+    A decision about one table cannot supply the alias of another table.
+    All unmatched or contradictory columns must remain unresolved.
+    """
+    declared_keys=[category_column_label(x) for x in declared]
+    physical_keys=[category_column_label(x) for x in physical]
+    if len(set(declared_keys))!=len(declared_keys) or len(set(physical_keys))!=len(physical_keys):return {}
+    results={};aliases={}
+    for aid,u in units.items():
+        auth=u.get('authority') or {}
+        if auth.get('kind')!='question_answer' or not auth.get('decision_key') or auth.get('value')!=u.get('text'):continue
+        evidence=auth.get('evidence') or []
+        exact=[e for e in evidence if e.get('ok') and e.get('kind')=='original_quote'
+             and e.get('file')==source['file']+' / '+source['where'] and _norm(e.get('quote',''))==_norm(source['text'])]
+        if not exact:continue
+        # Do not partially complete a multi-source decision using a single
+        # physical row, or ignore a separate operative instruction.
+        if len(evidence)!=1 or not (decision:=_explicit_column_alias(u['text'])):return {}
+        alias,target,scope=decision
+        a,t=category_column_label(alias),category_column_label(target)
+        if a not in declared_keys or a in physical_keys or t not in physical_keys:return {}
+        if scope is not None:
+            effective=[category_column_label(x) for x in re.split(r'[,、;]',scope) if x]
+            if len(set(effective))!=len(effective) or set(effective)!=set(physical_keys):return {}
+        if a in aliases and aliases[a]!=t:return {}
+        aliases[a]=t
+        column=physical_keys.index(t)+2
+        results[aid]={'kind':'verified_native_role_category_alias','question_id':auth['id'],
+             'decision_key':auth['decision_key'],'answer_digest':fingerprint(u['text']),
+             'quote_digest':fingerprint(u['text'].strip().rstrip('。；;，,').rstrip()),
+             'descriptor':{'unit':source['id'],'file':source['file'],'where':source['where'],'quote':source['text']},
+             'table':table.id,'table_title':table.title,'table_file':table.file,'table_digest':_descriptor_table_digest(table),
+             'alias':declared[declared_keys.index(a)],'target':physical[column-2],'column':column,
+             'declared_categories':declared,'physical_categories':physical,
+             'execution_owner':'roster','asking_owner':auth.get('owner')}
+    if not results or {aliases.get(k,k) for k in declared_keys}!=set(physical_keys):return {}
+    return results
+
+
+def proven_category_answer(unit):
+    proof=unit.get('role_category_alias_authority')
+    auth=unit.get('authority') or {}
+    if (isinstance(proof,dict) and proof.get('kind')=='verified_native_role_category_alias'
+            and proof.get('execution_owner')=='roster' and auth.get('kind')=='question_answer'
+            and proof.get('question_id')==auth.get('id') and proof.get('decision_key')==auth.get('decision_key')
+            and proof.get('asking_owner')==auth.get('owner')
+            and auth.get('value')==unit.get('text') and proof.get('answer_digest')==fingerprint(unit.get('text'))):
+        return proof
+    return None
+
+
+def annotate_role_table_unit_descriptors(catalog,units,*,confirm_category_aliases=True):
     """Bind actual schema/default-unit metadata to one actual role table.
 
     A Markdown descriptor identifies the institutional table, row labels,
@@ -191,6 +265,7 @@ def annotate_role_table_unit_descriptors(catalog,units):
     by_file=defaultdict(dict);duplicates=set()
     for uid,u in units.items():
         u.pop('role_table_unit_descriptor',None)
+        u.pop('role_category_alias_authority',None)
         if any(u.get(k) for k in ('authority','superseded_entirely','active_text','report_declaration','report_field_list','table')):continue
         loc=re.fullmatch(r'第(\d+)行',str(u.get('where','')))
         if not loc or not u.get('file'):continue
@@ -226,8 +301,10 @@ def annotate_role_table_unit_descriptors(catalog,units):
                 categories=[semantic_label(heading_label(x)) for x in table.rows[0][1:]]
                 stated_roles=[semantic_label(x) for x in raw_roles];stated_categories=[semantic_label(heading_label(x)) for x in raw_categories]
                 if (not roles or len(roles)!=len(table.rows)-1 or len(set(roles))!=len(roles) or not all(roles+categories)
-                        or len(set(stated_roles))!=len(stated_roles) or set(stated_roles)!=set(roles)
-                        or set(stated_categories)!=set(categories)):continue
+                        or len(set(stated_roles))!=len(stated_roles) or set(stated_roles)!=set(roles)):continue
+                alias_proofs=_confirmed_descriptor_aliases(units,{**u,'id':uid},table,raw_categories,
+                    [str(x) for x in table.rows[0][1:]]) if confirm_category_aliases else {}
+                if not alias_proofs and set(stated_categories)!=set(categories):continue
                 proof={'kind':'role_table_default_unit_descriptor','source_digest':fingerprint(u['text']),'quote_digest':fingerprint(u['text'].strip()),
                        'file':file,'where':u['where'],'header_source':{'unit':header_id,'file':file,'where':h['where'],'quote':h['text']},
                        'separator_source':{'unit':separator[0],'where':separator[1]['where'],'quote':separator[1]['text']},
@@ -237,8 +314,28 @@ def annotate_role_table_unit_descriptors(catalog,units):
                        'unit':_unit(_norm(unit)),'mode':'default','actual_rate_values_not_in_descriptor':True,
                        'review_route':{'phase':'reference_mapping','level':'source','operation':'binding','kind':'table'},
                        'execution_route':{'phase':'roster','level':'person','operation':'parameter','kind':'table'}}
+                if alias_proofs:
+                    proof['confirmed_category_aliases']={aid:v for aid,v in alias_proofs.items()}
+                    for aid,v in alias_proofs.items():units[aid]['role_category_alias_authority']=v
                 u['role_table_unit_descriptor']=proof;result[uid]=proof
     return result
+
+
+def role_category_alias_proofs(table,rules):
+    """Revalidate the actual column before linking a scoped answer to rates."""
+    proofs={}
+    actual=[str(x) for x in table.rows[0][1:]]
+    for rid,r in rules.items():
+        p=r.get('role_category_alias_authority')
+        if r.get('source_effect')!='role_category_alias_answer' or not p or p.get('table')!=table.id:continue
+        column=p.get('column')
+        if (p.get('quote_digest')!=fingerprint(r['quote']) or p.get('table_digest')!=_descriptor_table_digest(table)
+                or p.get('physical_categories')!=actual or type(column) is not int or not 2<=column<=len(actual)+1
+                or p.get('target')!=actual[column-2] or category_column_label(p.get('alias')) in {category_column_label(x) for x in actual}):
+            raise ProgramError('角色类别列答复与当前制度原件不一致，必须重新绑定实际列',owner='roster',kind='coverage',
+                rules=[rid],details={'failure_code':'role_category_alias_changed','actual_proof':p,'actual_columns':actual})
+        proofs[rid]=p
+    return proofs
 
 
 def _descriptor_policy(table,rule):

@@ -1505,7 +1505,9 @@ def route_clause(clause,source,formula):
     effect=clause.pop('effect',None)
     if effect is not None or isinstance(level,str) and level not in LEVELS and level in RULE_EFFECT_BOUNDARIES:
         level,operation=canonical_rule_route(level,operation,effect=effect)
-    authority_owner=(source.get('authority') or {}).get('owner')
+    from bonus_agent.adaptive_role_units import proven_category_answer
+    category_answer=proven_category_answer(source)
+    authority_owner=category_answer['execution_owner'] if category_answer else (source.get('authority') or {}).get('owner')
     if authority_owner in PHASES:
         # A real financial revision already has an explicit responsible node.
         # The model extracts the actual obligation, it must not be asked to
@@ -1513,7 +1515,8 @@ def route_clause(clause,source,formula):
         phase=authority_owner
         level='person' if phase=='roster' else 'report' if phase=='export' else 'source' if phase in PHASES[:2] else 'primary'
         if operation is not None and operation not in OPERATIONS:raise ProgramError(f'财务确认条款实际动作枚举无效：{operation!r}；责任节点已确定为 {phase}',owner='scope_mapping',kind='contract')
-        if operation is None:operation={'scope_mapping':'population','reference_mapping':'binding','project_policy':'calculation','coefficient_policy':'adjustment','hold_policy':'funding','roster':'calculation','export':'report'}[phase]
+        if category_answer:operation='parameter'
+        elif operation is None:operation={'scope_mapping':'population','reference_mapping':'binding','project_policy':'calculation','coefficient_policy':'adjustment','hold_policy':'funding','roster':'calculation','export':'report'}[phase]
     elif level is not None or operation is not None:
         level,operation=canonical_rule_route(level,operation)
         if level=='report' or operation=='report':phase='export'
@@ -2403,7 +2406,10 @@ def _validate_unit(uid,source,selected):
             c.pop('formula',None)
             if c['kind']=='formula':c['kind']='policy'
         phase=route_clause(c,source,formula)
-        if source.get('authority',{}).get('owner') in PHASES and phase!=source['authority']['owner']:
+        from bonus_agent.adaptive_role_units import proven_category_answer
+        category_answer=proven_category_answer(source)
+        authority_owner=category_answer['execution_owner'] if category_answer else source.get('authority',{}).get('owner')
+        if authority_owner in PHASES and phase!=authority_owner:
             raise ProgramError(f'{uid} 真实财务修订的责任节点不能被模型变更',owner='scope_mapping',kind='coverage')
         if disposition=='output' and phase!='export':raise ProgramError(f'{uid} 输出材料不应当成为计算参数',owner='scope_mapping',kind='coverage')
         rid=f'{uid}:{i}'
