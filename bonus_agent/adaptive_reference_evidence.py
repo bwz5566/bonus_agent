@@ -195,7 +195,76 @@ def _physical_key_projection(cat,main,pop,fields,target_sheet,*,demand=None):
     return candidates[0] if len(candidates)==1 else None
 
 
+def attach_confirmed_existing_relationships(cat,scope,reference,rules):
+    """A real answer confirming an already-correct relationship needs coverage.
+
+    Bind the new rule ID only when its actual authoritative answer names the
+    same two affirmative physical columns, quotes an original rule already
+    consumed by the relation, and its verified question evidence locates
+    both actual sources. This never changes a key, value, aggregation, or
+    reference table. The full edited contract still requires fresh review.
+    """
+    from bonus_agent.adaptive_review_packets import _rule_ids
+    datasets={**scope.get('datasets',{}),**reference.get('datasets',{})}
+    covered=_rule_ids(reference);proofs={}
+    def direct(ds,field):
+        result=[]
+        for source in ds.get('sources',[]):
+            col=source.get('columns',{}).get(field)
+            if isinstance(col,dict):col=col.get('column')
+            if not isinstance(col,str) or not isinstance(source.get('header_row'),int):continue
+            sheet=cat.sheet(source);h=source['header_row'];ci=column_index_from_string(col)
+            result.append({'file':sheet.file,'sheet':sheet.name,'col':col,'header':h,'heading':str(sheet.literal(h,ci,display=True)),
+                           'location':f'{sheet.file}/{sheet.name}!{col}{h}'})
+        return result
+    def original_evidence(e):
+        if not e.get('ok') or e.get('kind')!='original_quote' or not e.get('quote'):return False
+        return any(not u.get('authority') and e.get('file') in (u.get('file','')+' / '+u.get('where',''),u.get('file','')+'/'+u.get('where',''))
+                   and normalized(e['quote']) in normalized(u.get('text','')) for u in cat.blocks.values())
+    for rid,rule in rules.items():
+        if rule.get('phase')!='reference_mapping' or rid in covered:continue
+        unit=cat.blocks.get(rule.get('unit'),{});a=unit.get('authority') or {}
+        text=a.get('value')
+        if a.get('kind')!='question_answer' or a.get('owner')!='reference_mapping' or not isinstance(text,str) or not text.strip():continue
+        if rule.get('source',{}).get('where')!=a.get('id') or normalized(rule.get('quote','')) not in normalized(text):continue
+        raw=normalized(text)
+        # Confirmation is an affirmative relationship declaration. A quoted
+        # negative alternative alone can never prove its selected columns.
+        first=re.split(r'不改用|不使用|不按|不得|不要|不能|不取|而非|不是',raw,maxsplit=1)[0]
+        if re.search(r'改为|改用|替换|重新计算|汇总金额|扣减|调整比例',first):continue
+        cited=[normalized(q) for q in re.findall(r'[“「"]([^”」"]+)[”」"]',text) if len(normalized(q))>=6]
+        if not cited:continue
+        evidence=a.get('evidence',[]);actual_original=[e for e in evidence if original_evidence(e)]
+        actual_physical=[e for e in evidence if e.get('ok') and e.get('kind')=='physical_cell' and e.get('quote')]
+        if not actual_original or not actual_physical:continue
+        matches=[]
+        for dsid,ds in reference.get('datasets',{}).items():
+            for rel in ds.get('relationships',[]):
+                target=rel.get('target')
+                if target not in datasets:continue
+                existing=[r for r in rel.get('rules',[]) if r in rules and r!=rid and rules[r].get('source',{}).get('file')!='本批实际财务答复'
+                          and any(q in normalized(rules[r].get('quote','')) for q in cited)]
+                if len(existing)!=1:continue
+                for f,tf in zip(rel.get('fields',[]),rel.get('target_fields',[])):
+                    local=direct(ds,f);other=direct(datasets[target],tf)
+                    if len(local)!=1 or len(other)!=1:continue
+                    l,t=local[0],other[0]
+                    if not any(e['file']==l['location'] and normalized(e['quote'])==normalized(l['heading']) for e in actual_physical):continue
+                    if not any(t['file'] in re.findall(r'《([^》]+)》',e['quote']) and
+                           re.search(r'(?<![A-Z])'+re.escape(t['col'])+r'列',normalized(e['quote'])) for e in actual_original):continue
+                    pattern=r'(?<![A-Z])'+re.escape(l['col'])+r'列[^。；;]{0,80}(?:对应|匹配|关联)[^。；;]{0,80}(?<![A-Z])'+re.escape(t['col'])+r'列'
+                    if not re.search(pattern,first):continue
+                    matches.append((rel,{'kind':'confirmed_existing_physical_relationship','question':a['id'],'answer_digest':fingerprint(text),
+                         'rule':rid,'original_relationship_rule':existing[0],'original_quote':rules[existing[0]]['quote'],
+                         'dataset':dsid,'field':f,'target':target,'target_field':tf,'local_source':l,'target_source':t,
+                         'meaning':'真实答复仅确认候选已存在的真实关联；补齐该答复的执行规则引用，不修改任何关联字段、来源、值或金额。'}))
+        if len(matches)==1:
+            rel,proof=matches[0];rel['rules']=list(dict.fromkeys(rel.get('rules',[])+[rid]));proofs[rid]=proof;covered.add(rid)
+    return proofs
+
+
 def prepare_authoritative_key_views(cat,scope,reference,rules):
+
     """A source audit needs keys, not stale person/workpaper amounts.
 
     When an actual source-comparison rule requires a named roster that is

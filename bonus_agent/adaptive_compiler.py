@@ -5585,12 +5585,15 @@ def validate_reference_contract(cat,inventory,rules,period,scope,v,*,authority_p
     validate_unpivot_shapes(v['datasets'],owner='reference_mapping')
     if identities:=normalize_dataset_source_identities(cat,v['datasets'],owner='reference_mapping'):
         event('reference_mapping/physical_sheet_identities',True,{'resolved_sources':identities,'reason':'由实际原件的唯一来源身份恢复合同S编号，不改变列映射或规则。'})
-    from bonus_agent.adaptive_reference_evidence import prepare_authoritative_key_views,explicit_recipient_sources
+    from bonus_agent.adaptive_reference_evidence import prepare_authoritative_key_views,explicit_recipient_sources,attach_confirmed_existing_relationships
     absent=[a for a in explicit_recipient_sources(cat,rules) if not a['source_present']]
     if absent:
         raise ProgramError('本批实际人员规则指定的名单原件没有出现在当前材料中，不能改用旧底稿的金额或名单',owner='reference_mapping',kind='material',rules=[a['rule'] for a in absent],details={'failure_code':'recipient_source_authority','actual_material_conflict':True,'required_file':absent[0]['file'],'missing_sources':absent})
     if projected:=prepare_authoritative_key_views(cat,scope,v,rules):
         event('reference_mapping/authoritative_key_projection',True,{'proofs':projected,'action':'根据实际人员来源原文修正参考键视图；未编制个人份额或金额，完整当前合同仍需独立复核'})
+    if confirmations:=attach_confirmed_existing_relationships(cat,scope,v,rules):
+        event('reference_mapping/confirmed_existing_relationship_authority',True,{'proofs':confirmations,
+            'action':'真实答复确认了当前候选已经存在的原件物理关联，补齐新答复的执行引用；完整合同仍需当前程序校验及新的独立审核。'})
     from bonus_agent.adaptive_history import prepare_history_contract
     history_normalization={}
     if history:=prepare_history_contract(cat,inventory,rules,period,scope,v,parent_period=parent_period,normalized_projection=history_normalization):
