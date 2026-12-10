@@ -250,6 +250,82 @@ def _actual_primary_key_bindings(population,datasets,external,catalogue):
             'note':'这是当前完整候选真正的主对象键及物理来源；其他字段只是实际取数/比较/属性，不能因同名或引用同一规则就当作主键。仍须逐项核查实际原文。'}
 
 
+def actual_primary_relation_coverage(catalog, local_data, local_specs, primary_specs, population, basis, period):
+    """Report actual key comparisons, not a guessed relationship authority.
+
+    Only compare a real declared complete key against the already admitted
+    primary-object domain. The engine's normalized source rows are used as
+    read; extra reference rows never become primary objects. This also works
+    when a reference header differs from the canonical field name.
+    """
+    from collections import defaultdict
+    from openpyxl.utils import column_index_from_string
+    from bonus_core.data.period import Period
+    if not isinstance(population,dict) or not isinstance(basis,dict):return {}
+    target=population.get('dataset');primary=primary_specs.get(target,{})
+    keys=population.get('keys',[]);objects=basis.get('projects',{})
+    if not isinstance(keys,list) or not keys or any(not isinstance(k,str) for k in keys) or basis.get('key_fields')!=keys or not isinstance(objects,dict) or not objects:return {}
+    if any(not isinstance(o,dict) or not isinstance(o.get('key_values'),dict) or not set(keys)<=set(o['key_values']) for o in objects.values()):return {}
+    window=Period.parse(period)
+    def physical_columns(spec,fields):
+        result=[]
+        for src in spec.get('sources',[]):
+            sheet=catalog.sheets.get(src.get('sheet'));h=src.get('header_row')
+            if sheet is None or type(h) is not int:continue
+            cols={}
+            for field in fields:
+                col=src.get('columns',{}).get(field)
+                if isinstance(col,dict):col=col.get('column')
+                if not isinstance(col,str):continue
+                try:heading=sheet.header_label(src,column_index_from_string(col),verify=True)
+                except (ValueError,TypeError,KeyError,IndexError,ProgramError):continue
+                cols[field]={'cell':f'{sheet.file}/{sheet.name}!{col}{h}','heading':str(heading)}
+            if cols:result.append({'sheet':sheet.id,'columns':cols})
+        return result
+    def present(value):return value is not None and value!=''
+    proofs={}
+    for name,spec in sorted(local_specs.items()):
+        actual=local_data.get(name)
+        if actual is None:continue
+        for i,rel in enumerate(spec.get('relationships',[])):
+            if not isinstance(rel,dict):continue
+            fields=rel.get('fields',[]);target_fields=rel.get('target_fields',[])
+            if not isinstance(fields,list) or not isinstance(target_fields,list) or any(not isinstance(f,str) for f in fields+target_fields):continue
+            if (rel.get('target')!=target or len(fields)!=len(keys) or len(set(fields))!=len(keys)
+                    or len(target_fields)!=len(keys) or set(target_fields)!=set(keys) or not set(fields)<=set(actual.fields)):
+                continue
+            domain={tuple(o['key_values'][f] for f in target_fields):o for o in objects.values()}
+            if len(domain)!=len(objects) or any(not all(map(present,k)) for k in domain):continue
+            temporal=[f for f,t in zip(fields,target_fields) if spec.get('fields',{}).get(f,{}).get('kind') in ('month','date')
+                      and primary.get('fields',{}).get(t,{}).get('kind') in ('month','date')]
+            scope_field=temporal[0] if len(temporal)==1 and window is not None else None
+            index=defaultdict(list);outside=unknown=missing=0
+            for row in actual.rows:
+                if scope_field:
+                    within=window.contains(row.values[scope_field])
+                    if within is None:unknown+=1;continue
+                    if not within:outside+=1;continue
+                key=tuple(row.values.get(f) for f in fields)
+                if not all(map(present,key)):missing+=1;continue
+                index[key].append(row.source)
+            shared=set(domain)&set(index)
+            examples=[{'key':list(k),'reference_record':index[k][0],
+                'primary_record':(domain[k].get('sources') or [None])[0]} for k in sorted(shared,key=repr)[:3]]
+            local_columns=physical_columns(spec,fields);primary_columns=physical_columns(primary,target_fields)
+            proofs[f'{name}:{i}']={'dataset':name,'relationship_index':i,'target':target,
+                'fields':list(fields),'target_fields':list(target_fields),'actual_rule_ids':list(rel.get('rules',[])),
+                'actual_reference_columns':local_columns,'actual_primary_columns':primary_columns,
+                'current_primary_objects':len(domain),'primary_objects_matched':len(shared),'primary_objects_unmatched':len(domain)-len(shared),
+                'distinct_reference_keys':len(index),'reference_keys_not_in_primary_domain':len(set(index)-set(domain)),
+                'primary_objects_with_multiple_reference_rows':sum(len(index[k])>1 for k in shared),
+                'reference_rows_in_comparison':sum(map(len,index.values())),'reference_rows_outside_period':outside,
+                'reference_rows_unknown_period':unknown,'reference_rows_missing_key':missing,'actual_period_field':scope_field,
+                'actual_period':window.label if scope_field else None,'actual_same_key_examples':examples,
+                'key_evidence_digest':fingerprint({'primary':sorted(domain,key=repr),'reference':sorted(index,key=repr)}),
+                'read_only':'按引擎真实原值和当前已参加核算的主对象完整键逐项比较；不是批准新关联、未来保证或金额。额外辅助记录不得新增主对象，当前适用原文及真正冲突仍须独立核验。'}
+    return proofs
+
+
 def _actual_same_header_field_roles(ident,ds,population,profiles,catalogue):
     """Show read-only sibling columns even if their fields are in other facets."""
     from bonus_agent.adaptive_rules import normalized
@@ -461,6 +537,10 @@ def mapping_review_facets(data,candidate,*,field_chunk=DEFAULT_FIELD_CHUNK,rule_
         return {k:{f:v[f] for f in ('label','purpose','grain','grain_contract','relationships','fields','sources','physical_bindings','rules') if f in v} if isinstance(v,dict) else v for k,v in value.items() if ids is None or k in ids}
     base={'period':data.get('period'),'actual_population':population}
     if primary:=_actual_primary_key_bindings(population,datasets,external,catalogue):base['actual_primary_key_bindings']=primary
+    verified=data.get('program_verified_candidate_evidence') or {}
+    if verified and verified.get('candidate_digest')!=fingerprint(candidate):
+        data={k:v for k,v in data.items() if k!='program_verified_candidate_evidence'};verified={}
+    relation_proofs=verified.get('actual_primary_key_relationships',{})
     for ident,ds in sorted(datasets.items()):
         root=('datasets',ident);related_sheets=_physical_ids(ds)
         for rel in ds.get('relationships') or []:
@@ -475,6 +555,8 @@ def mapping_review_facets(data,candidate,*,field_chunk=DEFAULT_FIELD_CHUNK,rule_
         structure_summary['bound_source_fields']=[{'source':s.get('sheet'),'fields':sorted(s.get('columns',{})),'constants':sorted(s.get('constants',{})),'absent_fields':sorted(s.get('absent_fields',{}))} for s in ds['sources']]
         context={**base,'already_bound':prior_sources,'dataset_id':ident,'physical_sheets':source_profiles,'actual_dataset_schema':structure_summary,
             'rules':subset(actual_rules),'other_dataset_keys':{k:{'grain':v['grain'],'fields':sorted(v['fields']),'sources':[s.get('sheet') for s in v['sources']]} for k,v in summary.items() if k!=ident}}
+        if relevant:={k:v for k,v in relation_proofs.items() if v.get('dataset')==ident}:
+            context['actual_primary_key_relationships']=deepcopy(relevant)
         if expanded:=_actual_unpivot_labels(actual_catalog,ds,actual_period or data.get('period')):context['actual_unpivot_label_values']=expanded
         structure={k:deepcopy(v) for k,v in ds.items() if k not in ('fields','sources')}
         source_structures=[{k:deepcopy(v) for k,v in s.items() if k not in ('columns','constants','absent_fields')} for s in ds['sources']]

@@ -1934,7 +1934,7 @@ def run_chain(llm,paths,out,*,scenario,period=None,answers=None,resume=True,max_
             data['program_verified_scope_equivalences']=source['proofs']
         return data
 
-    def review_binding_facets(name,data,draft,validator,*,owner):
+    def review_binding_facets(name,data,draft,validator,*,owner,candidate_evidence=None):
         """Review the actual complete mapping in bounded, addressable parts.
 
         Never convert a partial/REVISE reply to a PASS. All facets of the
@@ -1963,6 +1963,14 @@ def run_chain(llm,paths,out,*,scenario,period=None,answers=None,resume=True,max_
         while True:
             if name=='reference_mapping':data=reference_review_evidence(data,work)
             if name=='scope_mapping':data=scope_review_evidence(data,work)
+            # Every accepted patch runs the full validator again. Carry its
+            # *current* material/relationship proof into all affected facets,
+            # not the initial draft's proof after that draft was modified.
+            if candidate_evidence is not None:
+                data={k:v for k,v in data.items() if k!='program_verified_candidate_evidence'}
+                proof=candidate_evidence(work)
+                if proof and proof.get('candidate_digest')==fingerprint(work):
+                    data['program_verified_candidate_evidence']=proof
             facets=mapping_review_facets(data,work,field_chunk=chunk_size,rule_chunk=rule_chunk,actual_rule_catalogue=state.get('adaptive_rule_obligation_index',{}),actual_catalog=catalog,actual_period=label)
             if facets is None:return None
             final_proofs=[];changed=False;resplit=False
@@ -1992,6 +2000,8 @@ def run_chain(llm,paths,out,*,scenario,period=None,answers=None,resume=True,max_
                     elif name=='adaptive/roster/mapping':criteria+=' 只绑定实际人员和份额来源，不重新计算已确认项目金额、不预设人员分配公式。'
                     if facet['input'].get('actual_relationship_evidence'):
                         criteria+=' actual_relationship_evidence是当前全候选各实际关联的原文和两侧真实物理列样例。先核对该关联自身actual_rule_ids，与实际列标题不同并不矛盾；不可只看字段英文ID或标题就要求改关联键、重复增加主表字段。same_text_examples仅为原件列值示例，不代替真实类型/期间/完整键匹配。'
+                    if facet['input'].get('actual_primary_key_relationships') or (facet['input'].get('program_verified_candidate_evidence') or {}).get('actual_primary_key_relationships'):
+                        criteria+=' actual_primary_key_relationships是当前候选由引擎读取实际原件、对已参加核算的全部主对象完整键逐项比对的证据。核对实际两侧物理列、真实命中/未命中、重复行与所属期间；字段名/表头不同本身不等于没有比对证据。额外辅助表键不是新增主对象，已批准区域及金额来源不能被辅助列替换。若原文或实际未匹配对象确有不同含义仍须指出具体反例；此证据不是独立审核通过或新的授权。'
                     if facet['input'].get('actual_linked_rule_references') or facet['input'].get('actual_candidate_rule_index'):
                         criteria+=' 当前片段rules不是全案规则表。actual_linked_rule_references是本片段候选已真实引用的其他原文及其负责阶段；actual_candidate_rule_index是全候选实际引用ID的存在性与责任索引。不得仅因其他阶段的真实规则未出现在本片段rules而删除、判不存在或要求重复执行。只核对当前绑定是否确实符合实际引文和物理位置；若真实错误，指出对应原文及实际字段反例。'
                     if any(p.get('kind')=='actual_source_population_membership' for p in facet['input'].get('program_verified_scope_equivalences',[])):
@@ -2937,7 +2947,7 @@ def run_chain(llm,paths,out,*,scenario,period=None,answers=None,resume=True,max_
                         review_data={**review_data,'actual_linked_rule_references':linked}
                     saved=state.get('adaptive_mapping_pending',{}).get(name,{})
                     if mapping_review_needed(name,draft) or saved.get('inputs')==inputs and saved.get('digest')==fingerprint(draft):
-                        segmented=review_binding_facets(name,review_data,draft,validator,owner=owner)
+                        segmented=review_binding_facets(name,review_data,draft,validator,owner=owner,candidate_evidence=candidate_evidence)
                 if segmented is not None:draft,review,facet_proof=segmented
                 else:
                     try:
@@ -2957,7 +2967,7 @@ def run_chain(llm,paths,out,*,scenario,period=None,answers=None,resume=True,max_
                     except (LLMError,ProgramError) as exc:
                         split_reason=(isinstance(exc,LLMError) and 'finish_reason=length' in str(exc) or isinstance(exc,ProgramError) and exc.details.get('failure_code')=='context_budget')
                         if not (adaptive and name in MAPPING_NODES and not invalid and split_reason):raise
-                        segmented=review_binding_facets(name,review_data,draft,validator,owner=owner)
+                        segmented=review_binding_facets(name,review_data,draft,validator,owner=owner,candidate_evidence=candidate_evidence)
                         if segmented is None:raise
                         draft,review,facet_proof=segmented
                 if unresolved_questions(review):

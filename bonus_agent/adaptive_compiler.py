@@ -7269,7 +7269,7 @@ class AdaptiveCompiler:
                 # Parse the proposed datasets before any material-closure or
                 # physical-producer traversal; malformed JSON must generate a
                 # typed mapping diagnostic, never a low-level index error.
-                read_datasets(self.catalog,v['datasets'],period=self.period,owner='roster')
+                actual_local_data,_=read_datasets(self.catalog,v['datasets'],period=self.period,owner='roster')
                 data=deepcopy(datasets);_merge_map(data,v['datasets'],'人员数据集','roster')
                 context=v.get('context_sources',{})
                 if changes:=normalize_routed_rule_sheet_context_proposals(context,rule_sheet_proof):
@@ -7290,9 +7290,13 @@ class AdaptiveCompiler:
                 if propose_context:
                     if empty_context_fields:v['context_sources']={}
                     proof=material_disposition_review_evidence(self.catalog,saved['inventory'],data,obligations,context)
+                    from bonus_agent.adaptive_review_packets import actual_primary_relation_coverage
+                    relation_proofs=actual_primary_relation_coverage(self.catalog,actual_local_data,v['datasets'],datasets,
+                        saved['parts']['scope_mapping']['population'],basis,self.period)
                     mapping_proofs.clear();mapping_proofs[fingerprint(v)]={'candidate_digest':fingerprint(v),'complete_actual_material_disposition':proof,
                         'actual_rule_sources_already_routed':rule_sheet_proof,'eligible_context_sheet_ids':context_domain,'actual_missing_roster_pair_projections':pair_proof,
-                        'actual_current_wide_roster_grains':grain_proofs,'actual_source_validation_only':True,'independent_review_still_required':True}
+                        'actual_current_wide_roster_grains':grain_proofs,'actual_primary_key_relationships':relation_proofs,
+                        'actual_source_validation_only':True,'independent_review_still_required':True}
             except ProgramError as exc:
                 exc.owner='roster';raise
         # A reviewed person-primary graph has already computed the terminal
