@@ -2955,7 +2955,25 @@ def coverage(obligations,components,*,phases,formula_bindings=None,metrics=None,
                 if paired:
                     symbols=b['symbols'];actual=full_actual
                 elif conditional:
-                    if path not in ([],['args',1]):raise ProgramError('条件公式必须对应整个原文条件及两个分支')
+                    # A primary object can have different currencies,
+                    # coefficients or categories on its constituent records.
+                    # Its real complete IF can therefore execute as the
+                    # entire value of a record aggregation. Preserve the
+                    # outer query and verify the *whole* row conditional,
+                    # never just its favorable branch or an unused check.
+                    if path==['query','value']:
+                        query=full_actual.get('query') if isinstance(full_actual,dict) and set(full_actual)=={'query'} else None
+                        if (isinstance(query,dict) and query.get('aggregate') in ('sum','avg','min','max','unique')
+                                and isinstance(query.get('value'),dict)):
+                            actual=query['value'];row_value_scope=True
+                        else:
+                            raise ProgramError('行级条件公式必须是实际消费明细值的完整聚合query.value，而非只计记录数或任意子树',
+                                kind='coverage',details={'failure_code':'conditional_formula_target_path','actual_target_path':path,
+                                    'actual_complete_source_condition':conditional,'actual_target_expression':full_actual})
+                    elif path not in ([],['args',1]):
+                        raise ProgramError('条件公式必须对应整个原文条件及两个分支',
+                            kind='coverage',details={'failure_code':'conditional_formula_target_path','actual_target_path':path,
+                                'actual_complete_source_condition':conditional,'actual_target_expression':full_actual})
                     symbols=conditional_binding_symbols(conditional,b,actual)
                 elif zero_denominator or eligibility_zero:
                     # The original source explicitly specifies the whole
@@ -3015,7 +3033,7 @@ def coverage(obligations,components,*,phases,formula_bindings=None,metrics=None,
                     if not isinstance(expr,dict) or len(expr)!=1:raise ProgramError(f'{sym} 未绑定单一指标')
                     k,v=next(iter(expr.items()))
                     if k=='path':
-                        if paired or conditional or not row_value_scope or not isinstance(v,list) or not v or any(type(part) not in (str,int) for part in v):
+                        if paired or not row_value_scope or not isinstance(v,list) or not v or any(type(part) not in (str,int) for part in v):
                             raise ProgramError(f'{sym} 行级公式因子必须绑定真实聚合query.value内的非空相对子树路径')
                         leaf=actual
                         try:
@@ -3044,7 +3062,7 @@ def coverage(obligations,components,*,phases,formula_bindings=None,metrics=None,
                     binding=formula_bindings.get(definition);bound={normalized(k):v for k,v in b['symbols'].items()}.get(sym)
                     if binding is None or bound!={'ref':binding.get('target')}:
                         raise ProgramError(f'原文已将「{sym}」定义为一个完整金额指标，必须引用 {definition} 的定义目标，不可拆成其他加减项')
-                expected=verify_paired_literal(paired,b,actual,symbol_metrics,obligations,parameters,rule_id=rid,physical_condition=(paired_category_evidence or {}).get(rid)) if paired else compile_conditional_literal(conditional,symbols) if conditional else parse_literal_formula(literal,parser_symbols)
+                expected=verify_paired_literal(paired,b,actual,symbol_metrics,obligations,parameters,rule_id=rid,physical_condition=(paired_category_evidence or {}).get(rid)) if paired else compile_conditional_literal(conditional,parser_symbols) if conditional else parse_literal_formula(literal,parser_symbols)
                 if row_symbols:
                     def substitute(value):
                         if isinstance(value,dict):
@@ -3079,7 +3097,7 @@ def coverage(obligations,components,*,phases,formula_bindings=None,metrics=None,
                     actual=full_actual;b['path']=[]
                 if not _same_literal_tree(actual,expected,parameters):raise ProgramError(f'原文完整算式与实际计算树不同：原文 {literal!r} -> {expected!r}，执行 {actual!r}')
             except (ProgramError,KeyError,TypeError,IndexError,ValueError) as exc:
-                if isinstance(exc,ProgramError) and exc.details.get('failure_code') in ('paired_category_uncovered','paired_condition_source','paired_membership_conflict','paired_membership_authority'):
+                if isinstance(exc,ProgramError) and exc.details.get('failure_code') in ('paired_category_uncovered','paired_condition_source','paired_membership_conflict','paired_membership_authority','conditional_formula_target_path'):
                     raise ProgramError(f'{rid} 公式覆盖失败：{exc}',owner=clause['phase'],kind=exc.kind,metric=exc.metric,rules=[rid],details=exc.details) from exc
                 raise ProgramError(f'{rid} 公式覆盖失败：{exc}',owner=clause['phase'],kind='coverage',rules=[rid]) from exc
     return {rid:{'clause':obligations[rid],'components':links[rid],**({'execution_evidence':program_evidence[rid]['execution_evidence']} if rid in program_evidence else {})} for rid in sorted(wanted)}
