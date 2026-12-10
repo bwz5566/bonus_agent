@@ -18,10 +18,10 @@ from bonus_agent.recovery import fingerprint
 from bonus_core.engine.adaptive import ProgramError,contract
 
 
-SOURCE_SEMANTIC_VERSION='actual_source_effects_v16'
+SOURCE_SEMANTIC_VERSION='actual_source_effects_v17'
 LEGACY_ROLE_UNIT_VERSIONS=frozenset(('actual_source_effects_v3','actual_source_effects_v4','actual_source_effects_v5','actual_source_effects_v6','actual_source_effects_v7'))
 LEGACY_SEMANTIC_VERSIONS=LEGACY_ROLE_UNIT_VERSIONS|{'actual_source_effects_v8'}
-SUPPORTED_SEMANTIC_VERSIONS=LEGACY_SEMANTIC_VERSIONS|{'actual_source_effects_v9','actual_source_effects_v10','actual_source_effects_v11','actual_source_effects_v12','actual_source_effects_v13','actual_source_effects_v14','actual_source_effects_v15',SOURCE_SEMANTIC_VERSION}
+SUPPORTED_SEMANTIC_VERSIONS=LEGACY_SEMANTIC_VERSIONS|{'actual_source_effects_v9','actual_source_effects_v10','actual_source_effects_v11','actual_source_effects_v12','actual_source_effects_v13','actual_source_effects_v14','actual_source_effects_v15','actual_source_effects_v16',SOURCE_SEMANTIC_VERSION}
 PRIMARY_ENTITIES=r'项目|合同|订单|对象|主对象|交易'
 _STAGES={
     'authority':('reference_mapping','source','validation','validation'),
@@ -692,6 +692,8 @@ def source_rule_review_instructions(packet):
         from bonus_agent.scenarios.scope import scope_note
         focused.append(scope_note(packet['business_scope']))
     units=packet.get('units') or {}
+    if isinstance(units,dict) and any(u.get('question_execution_route_version') for u in units.values() if isinstance(u,dict)):
+        focused.append('真实财务答复的权威文本、范围、答复者和原始提问位置不可改写；提问所在节点不等于所有语句的执行责任。对各实际业务义务按其真正执行层分别登记level/operation，不得遗漏或把有效答复变成背景。纯数值或没有独立动作的选择保留已有业务上下文。reference_coefficient_answer_consumer为程序按当前物理来源、实际列名、原制度分档表及原规则交叉核对的同一参考系数消费关系，归coefficient_policy而非项目基础值层；该证明不决定具体部门、档位或计算结果。核对完整答复，依据实际原件补充独立义务；不将原始比率直接当系数。')
     if isinstance(units,dict) and any(isinstance(u,dict) and u.get('current_recipient_share_branch_proof') for u in units.values()):
         focused.append('current_recipient_share_branch_proof给出本期真实名单全量检查：原文所说空比例且多个不同姓名条件的实际命中为0。保留原文中的真实条件、单名与空名口径和后续财务确认义务；当前不选择多人均分或首人，不就未发生的情况重复问财务。若后续实际项目数据触发该条件，才提供真实行、影响金额及可回答选项。')
     for key,content in guidance.items():

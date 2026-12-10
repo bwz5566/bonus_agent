@@ -532,3 +532,121 @@ def attach_question_authority(catalog,questions,scope):
                 'evidence':q.get('evidence',[])},'phase':owner}
         attached.append(ident)
     return attached
+
+
+def _answer_physical_cells(catalog,units,unit,seen=()):
+    """Resolve exact recorded evidence through earlier answers to raw cells."""
+    auth=unit.get('authority') or {};qid=auth.get('id')
+    if auth.get('kind')!='question_answer' or not qid or qid in seen:return []
+    result=[]
+    for e in auth.get('evidence',[]):
+        if not e.get('ok') or not e.get('quote') or e.get('kind') not in ('original_quote','physical_cell'):return []
+        loc=e.get('file','');quote=normalized(e['quote'])
+        parents=[u for u in units.values() if u.get('authority',{}).get('kind')=='question_answer'
+            and u['authority'].get('scope')==auth.get('scope') and loc==u['file']+' / '+u['where']
+            and quote in normalized(u['text'])]
+        if len(parents)==1:
+            cells=_answer_physical_cells(catalog,units,parents[0],(*seen,qid))
+            if not cells:return []
+            result.extend(cells);continue
+        matches=[]
+        for sid,sheet in catalog.sheets.items():
+            prefixes=(sheet.file+' / '+sheet.name+'!',sheet.file+'/'+sheet.name+'!')
+            for prefix in prefixes:
+                if not loc.startswith(prefix):continue
+                coordinate=loc[len(prefix):];m=re.fullmatch(r'([A-Z]+)(\d+)',coordinate)
+                if not m:continue
+                row=int(m[2]);col=column_index_from_string(m[1])
+                if not 1<=row<=len(sheet.rows) or col>len(sheet.rows[row-1]):continue
+                raw=sheet.literal(row,col,display=True)
+                if normalized(raw)==quote:matches.append({'sheet':sid,'file':sheet.file,'worksheet':sheet.name,'cell':coordinate,'quote':e['quote']})
+        if len(matches)!=1:return []
+        result.extend(matches)
+    return result
+
+
+def annotate_reference_coefficient_answers(catalog,units,layouts):
+    """Prove a clarification belongs to an existing reference-factor family.
+
+    Require the current answer's exact physical evidence (or a scoped earlier
+    answer leading to it), an actual named measurement column, the same
+    measurement axis in real native interval tables, and an existing original
+    rule about the coefficient. This routes responsibility, not rates or
+    formulas. Distinct additional decisions remain independently routed.
+    """
+    term=lambda x:normalized(x).translate(str.maketrans('係數達發項務','系数达发项务'))
+    for unit in units.values():
+        unit.pop('reference_coefficient_answer_consumer',None)
+    for uid,unit in units.items():
+        auth=unit.get('authority') or {}
+        if auth.get('kind')!='question_answer' or unit.get('role_category_alias_authority'):continue
+        if not auth.get('scope') or not auth.get('decision_key') or auth.get('value')!=unit.get('text'):continue
+        q=term(auth.get('question',''));answer=term(unit['text'])
+        if not re.search(r'系数',answer):continue
+        if re.search(r'(?:同时|另外|额外|另行|再另)[^。；;]{0,40}(?:发放|支付|奖励|扣减|扣除|增加|翻倍|分配|调整)(?:[^。；;]{0,30})(?:奖金|提成|金额|元|比例)',answer):continue
+        cells=_answer_physical_cells(catalog,units,unit)
+        if not cells or len({e['sheet'] for e in cells})!=1:continue
+        sid=cells[0]['sheet'];sheet=catalog.sheets[sid]
+        if not sheet.rows:continue
+        fields=[]
+        for i,header in enumerate(sheet.rows[0],1):
+            f=term(header)
+            if not f or len(f)<2 or f in {'金额','比例','比率','系数','费率','分数','数值','指标','数量','单位'} or f not in q or f not in answer:continue
+            native=[{'table':tid,'file':catalog.tables[tid].file,'title':catalog.tables[tid].title,
+                     'table_digest':fingerprint(catalog.tables[tid].rows),'forms':[{'id':form['id'],'axis':form['axis'],'rate_label':form['rate_label']} for form in t['forms']]}
+                for tid,t in layouts.items() if t['percent_axis'] and t['forms']
+                and all(f in term(form['axis']) and '系数' in term(form['rate_label']) for form in t['forms'])]
+            if not native:continue
+            originals=[{'unit':k,'file':u['file'],'where':u['where'],'quote':u.get('active_text',u['text'])}
+                for k,u in units.items() if not u.get('authority') and not u.get('table') and not u.get('superseded_entirely')
+                and f in term(u.get('active_text',u['text'])) and '系数' in term(u.get('active_text',u['text']))
+                and re.search(r'查不到|未匹配|缺失|为空|空值|匹配|最低档|区间|档位',term(u.get('active_text',u['text'])))]
+            if not originals:continue
+            # This answer must discuss only this family. A source-local
+            # identity assertion may contain a cited cell rather than the
+            # measurement name; an unrelated separate duty is not moved.
+            if any(f not in segment and '系数' not in segment and not any(e['cell'] in segment for e in cells)
+                   for segment in re.split(r'[。\n]+',answer) if segment):continue
+            fields.append((i,str(header),native,originals))
+        if len(fields)!=1:continue
+        i,header,native,originals=fields[0]
+        unit['reference_coefficient_answer_consumer']={
+            'kind':'actual_reference_measurement_coefficient_consumer','question_id':auth['id'],
+            'decision_key':auth['decision_key'],'scope':auth['scope'],'answer_digest':fingerprint(unit['text']),
+            'asking_owner':auth['owner'],'execution_owner':'coefficient_policy','physical_field':header,
+            'physical_header':{'sheet':sid,'file':sheet.file,'worksheet':sheet.name,'cell':get_column_letter(i)+'1'},
+            'physical_evidence':cells,'actual_native_intervals':native,'actual_original_policy_sources':originals}
+
+
+def proven_reference_coefficient_answer(unit):
+    p=unit.get('reference_coefficient_answer_consumer');a=unit.get('authority') or {}
+    if (isinstance(p,dict) and p.get('kind')=='actual_reference_measurement_coefficient_consumer'
+            and p.get('execution_owner')=='coefficient_policy' and a.get('kind')=='question_answer'
+            and p.get('question_id')==a.get('id') and p.get('decision_key')==a.get('decision_key')
+            and p.get('scope')==a.get('scope') and p.get('asking_owner')==a.get('owner')
+            and a.get('value')==unit.get('text') and p.get('answer_digest')==fingerprint(unit.get('text'))):
+        return p
+    return None
+
+
+def answer_route_flexible(unit):
+    """A substantive answer may be independently routed clause by clause.
+
+    Bare values/identity choices retain their recorded context. Formal rule
+    revisions still have a fixed responsible owner. A proven exact native
+    consumer is stronger than a model's phase label.
+    """
+    from bonus_agent.adaptive_role_units import proven_category_answer
+    a=unit.get('authority') or {}
+    return bool(unit.get('question_execution_route_version')=='reviewed_answer_clause_v1'
+        and a.get('kind')=='question_answer' and not proven_category_answer(unit)
+        and not proven_reference_coefficient_answer(unit)
+        and re.search(r'计算|核算|读取|匹配|取值|分配|归属|冻结|扣减|舍入|输出|汇总|排除|计入|使用|采用',normalized(unit.get('text',''))))
+
+
+def execution_authority_owner(unit):
+    from bonus_agent.adaptive_role_units import proven_category_answer
+    if p:=proven_category_answer(unit):return p['execution_owner']
+    if p:=proven_reference_coefficient_answer(unit):return p['execution_owner']
+    if answer_route_flexible(unit):return None
+    return (unit.get('authority') or {}).get('owner')

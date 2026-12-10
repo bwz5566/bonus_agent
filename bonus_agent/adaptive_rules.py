@@ -1506,8 +1506,10 @@ def route_clause(clause,source,formula):
     if effect is not None or isinstance(level,str) and level not in LEVELS and level in RULE_EFFECT_BOUNDARIES:
         level,operation=canonical_rule_route(level,operation,effect=effect)
     from bonus_agent.adaptive_role_units import proven_category_answer
+    from bonus_agent.adaptive_questions import execution_authority_owner,proven_reference_coefficient_answer
     category_answer=proven_category_answer(source)
-    authority_owner=category_answer['execution_owner'] if category_answer else (source.get('authority') or {}).get('owner')
+    coefficient_answer=proven_reference_coefficient_answer(source)
+    authority_owner=execution_authority_owner(source)
     if authority_owner in PHASES:
         # A real financial revision already has an explicit responsible node.
         # The model extracts the actual obligation, it must not be asked to
@@ -1516,6 +1518,7 @@ def route_clause(clause,source,formula):
         level='person' if phase=='roster' else 'report' if phase=='export' else 'source' if phase in PHASES[:2] else 'primary'
         if operation is not None and operation not in OPERATIONS:raise ProgramError(f'财务确认条款实际动作枚举无效：{operation!r}；责任节点已确定为 {phase}',owner='scope_mapping',kind='contract')
         if category_answer:operation='parameter'
+        elif coefficient_answer:operation='adjustment'
         elif operation is None:operation={'scope_mapping':'population','reference_mapping':'binding','project_policy':'calculation','coefficient_policy':'adjustment','hold_policy':'funding','roster':'calculation','export':'report'}[phase]
     elif level is not None or operation is not None:
         level,operation=canonical_rule_route(level,operation)
@@ -1526,6 +1529,8 @@ def route_clause(clause,source,formula):
     else:
         # Harmless old spelling is not a financial policy change.
         if phase=='validation' and clause['kind']=='validation':phase='reference_mapping'
+        if phase not in PHASES and source.get('authority',{}).get('kind')=='question_answer':
+            phase=source['authority']['owner']
         if phase not in PHASES:raise ProgramError(f'条款缺少有效责任阶段 {phase!r}',owner='scope_mapping',kind='coverage')
         level='person' if phase=='roster' else 'report' if phase=='export' else 'source' if phase in PHASES[:2] else 'primary'
         operation={'scope_mapping':'population','reference_mapping':'binding','project_policy':'calculation','coefficient_policy':'adjustment','hold_policy':'funding','roster':'calculation','export':'report'}[phase]
@@ -2406,14 +2411,15 @@ def _validate_unit(uid,source,selected):
             c.pop('formula',None)
             if c['kind']=='formula':c['kind']='policy'
         phase=route_clause(c,source,formula)
-        from bonus_agent.adaptive_role_units import proven_category_answer
-        category_answer=proven_category_answer(source)
-        authority_owner=category_answer['execution_owner'] if category_answer else source.get('authority',{}).get('owner')
+        from bonus_agent.adaptive_questions import execution_authority_owner,proven_reference_coefficient_answer
+        authority_owner=execution_authority_owner(source)
         if authority_owner in PHASES and phase!=authority_owner:
             raise ProgramError(f'{uid} 真实财务修订的责任节点不能被模型变更',owner='scope_mapping',kind='coverage')
         if disposition=='output' and phase!='export':raise ProgramError(f'{uid} 输出材料不应当成为计算参数',owner='scope_mapping',kind='coverage')
         rid=f'{uid}:{i}'
         obligations[rid]={**c,'id':rid,'unit':uid,'source':{'file':source['file'],'where':source['where']},'formula':formula}
+        if answer_consumer:=proven_reference_coefficient_answer(source):
+            obligations[rid]['actual_answer_consumer']=answer_consumer
         if not formula and source.get('primary_grain')=='direct_recipient_primary' and explicit_parameter_authority(c['quote']):
             obligations[rid]['parameter_provenance']=True
         bound=[(j,a) for j,a in enumerate(assertions) if a['source'] in normalized(c['quote'])]

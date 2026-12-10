@@ -750,6 +750,26 @@ def source_binding_epoch(state):
         'answers':[(q.get('id'),q.get('answer'),q.get('withdrawn')) for q in state.get('questions',[]) if q.get('answer')]})
 
 
+def physical_binding_epoch(state):
+    """Physical inputs/financial revision identity, excluding new Q&A only."""
+    return source_binding_epoch({**state,'questions':[]})
+
+
+def prior_mapping_input_matches(record,inputs_payload,prior_identity,reviewer):
+    """Exact task-local input equality after replacing only case identity.
+
+    The caller still checks the current original documents, current validator,
+    and unchanged candidate digest. A changed actual task input needs a new
+    independent review, never an inherited PASS.
+    """
+    from bonus_agent.adaptive_audit import deep_receipt
+    receipt=record.get('receipt',{});spec=record.get('spec')
+    if (not prior_identity or not isinstance(spec,dict) or not deep_receipt(receipt)
+            or receipt.get('reviewer')!=reviewer or receipt.get('output')!=fingerprint(spec)):
+        return False
+    return receipt.get('inputs')==fingerprint({**inputs_payload,'identity':prior_identity})
+
+
 def ownership_route_epoch(state):
     return fingerprint({'source':source_binding_epoch(state),'scheme':scheme_name(state),'award_target':state.get('award_target','')})
 
@@ -1328,6 +1348,8 @@ def run_chain(llm,paths,out,*,scenario,period=None,answers=None,resume=True,max_
                     for k in ('revision_id','revision_owners','revision_affected'):
                         if k in stored:state[k]=copy.deepcopy(stored[k])
                     epoch=source_binding_epoch(stored);state['prior_binding_epoch']=epoch
+                    state['prior_binding_material_epoch']=physical_binding_epoch(stored)
+                    state['prior_binding_input_identity']=stored.get('identity')
                     if routes:=retained_ownership_routes(stored,getattr(getattr(llm,'checker_llm',None),'name','')):
                         state['prior_rule_route_overrides']=routes
                     inherited_audits=stored.get('prior_source_audits',{}) if stored.get('prior_binding_epoch')==epoch else {}
@@ -2402,6 +2424,30 @@ def run_chain(llm,paths,out,*,scenario,period=None,answers=None,resume=True,max_
         # its actual intervals instead of asking Pro again after an unrelated
         # arithmetic compiler change.
         same_source_binding=adaptive and (source_binding_task(name) or re.fullmatch(r'adaptive/(?:project_policy|coefficient_policy)/schedule/[^/]+',name)) and state.get('prior_binding_epoch')==source_binding_epoch(state)
+        # An actual new decision about a later factor/recipient may alter the
+        # full case epoch without changing the already audited upstream
+        # source binding. Compare the exact owned task packet, not just a
+        # broad case-level hash. Changed task inputs only preserve a candidate.
+        if (adaptive and name in ('scope_mapping','reference_mapping') and draft is None and not feedback and not scoped
+                and state.get('prior_binding_material_epoch')==physical_binding_epoch(state)):
+            accepted=state.get('prior_accepted_specs',{}).get(name,{});prior_receipt=accepted.get('receipt',{});prior_spec=accepted.get('spec')
+            if (isinstance(prior_spec,dict) and deep_receipt(prior_receipt) and prior_receipt.get('reviewer')==checker.name
+                    and prior_receipt.get('output')==fingerprint(prior_spec)
+                    and prior_receipt.get('archive_epoch')==archive_epoch):
+                try:
+                    recovered=copy.deepcopy(prior_spec);validator(recovered)
+                    if (fingerprint(recovered)==prior_receipt['output'] and
+                            prior_mapping_input_matches(accepted,inputs_payload,state.get('prior_binding_input_identity'),checker.name)):
+                        state['specs'][name]=jsonable(recovered)
+                        state['receipts'][name]={**prior_receipt,**source_receipt,'inputs':inputs,'semantic_inputs':semantic_inputs,
+                            'output':fingerprint(recovered),'recovered':True,'revalidated_task_local_inputs':True}
+                        event(name,True,{'receipt':state['receipts'][name],'recovered':'本任务实际输入和已审核合同完全相同；重新验证当前全部物理数据和规则覆盖后保留独立审核，不因无关后续答复重新编制'})
+                        return recovered
+                    draft=recovered
+                    event(name+'/下游答复后原绑定重验',True,{'candidate_digest':fingerprint(recovered),
+                        'original_approved_digest':prior_receipt['output'],'action':'相同原件、组织、期间及正式规则版本；保留已真实独立审核的绑定候选并以当前规则完整重验，实际审核输入变更则必须重新独立复核，不重新猜测字段'})
+                except (ProgramError,ChainError,ValueError,TypeError,KeyError,IndexError):
+                    pass
         # The reference compiler's physical evidence can change the very
         # premise of an old rejection (notably the authoritative population
         # and reverse reference cardinality). A raw draft that now validates
