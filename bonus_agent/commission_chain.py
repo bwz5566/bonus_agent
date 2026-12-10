@@ -806,7 +806,7 @@ def revalidate_committed_producer(record,*,task,owner,reviewer,state,inputs_payl
     return actual,exact
 
 
-def previous_case_producer_drafts(out,case,reviewer,*,scope):
+def previous_case_producer_drafts(out,case,reviewer,*,scope,route_records=None):
     """Recover the latest reviewed producer even across several paused rounds.
 
     Read only actual previous round archives of this exact persisted case.
@@ -818,8 +818,27 @@ def previous_case_producer_drafts(out,case,reviewer,*,scope):
     bank={}
     def add(state,*,history_only=False,round_number=None):
         if not checkpoint_matches_source(state,**scope):return
+        if route_records is not None:
+            if actual:=retained_ownership_routes(state,reviewer):
+                if not route_records:route_records.update(epoch=actual['epoch'],material_epoch=actual['material_epoch'],records={})
+                if route_records.get('material_epoch')==actual['material_epoch']:
+                    for rid,record in actual['records'].items():route_records['records'].setdefault(rid,record)
+        from bonus_agent.adaptive_audit import deep_receipt
+        complete=bool(state.get('adaptive_basis_contract') and state.get('node_receipts',{}).get('basis',{}).get('status')=='PASS'
+                      and deep_receipt(state.get('receipts',{}).get('basis_review',{})))
         for task,record in verified_committed_producer_drafts(state,reviewer).items():
             if history_only:record.update(history_only=True,history_round=round_number)
+            if task=='adaptive/source_inventory' and complete:
+                # This exact material actually produced an independently
+                # verified complete financial graph. Keep the source-role
+                # evidence, not the historic monetary values or approvals.
+                record['complete_basis_verified']=True
+                history=state['adaptive_basis_contract'].get('parts',{}).get('reference_mapping',{}).get('history_contract') or {}
+                if history.get('sources') and history.get('current_groups_verified'):
+                    record['verified_history_source_context']={k:copy.deepcopy(history[k]) for k in ('dataset','axes','sources','generated','actual_months','required_months','current_groups_verified') if k in history}
+                    record['verified_history_source_context']['meaning']='同一实际原件曾作为真实累计出货源进入已通过的完整核算，并按本期销售分组核验；这是原始数据使用证据，不是参考答案或旧金额。当前仍须重新核对完整数据及规则。不能仅凭Excel工作表名称含底稿而把这些原始销售行当成规则或期望结果。'
+                if not bank.get(task,{}).get('complete_basis_verified'):
+                    bank[task]=record;continue
             bank.setdefault(task,record)
     add(rv.state_of(case) or {})
     if out is None or not case.get('created'):return bank
@@ -843,6 +862,11 @@ def ownership_route_epoch(state):
     return fingerprint({'source':source_binding_epoch(state),'scheme':scheme_name(state),'award_target':state.get('award_target','')})
 
 
+def ownership_route_material_epoch(state):
+    # Same source/organization/award/revision; a later unrelated Q&A is not a new original clause.
+    return fingerprint({'source':physical_binding_epoch(state),'scheme':scheme_name(state),'award_target':state.get('award_target','')})
+
+
 def retained_ownership_routes(stored,reviewer):
     """Retain real independently corrected routing, not amount contracts.
 
@@ -852,21 +876,21 @@ def retained_ownership_routes(stored,reviewer):
     Current canonicalization and coverage still apply to every reused route.
     """
     from bonus_agent.adaptive_audit import deep_receipt
-    epoch=ownership_route_epoch(stored);result={};prior=stored.get('prior_rule_route_overrides',{})
-    if prior.get('epoch')==epoch:
+    epoch=ownership_route_epoch(stored);material=ownership_route_material_epoch(stored);result={};prior=stored.get('prior_rule_route_overrides',{})
+    if prior.get('epoch')==epoch or prior.get('material_epoch')==material:
         for rid,item in prior.get('records',{}).items():
             receipt=item.get('receipt',{});spec=item.get('spec');record=item.get('record',{})
             if (deep_receipt(receipt) and receipt.get('reviewer')==reviewer and isinstance(spec,dict)
                     and receipt.get('output')==fingerprint(spec) and spec.get('assignments',{}).get(rid)==record.get('assignment')):
-                result[rid]=copy.deepcopy(item)
+                result[rid]=copy.deepcopy(item);result[rid].setdefault('origin_epoch',prior.get('epoch'))
     for rid,record in stored.get('adaptive_rule_route_overrides',{}).items():
         task=record.get('task');spec=stored.get('specs',{}).get(task);receipt=stored.get('receipts',{}).get(task,{})
         if not isinstance(spec,dict) or not deep_receipt(receipt) or receipt.get('reviewer')!=reviewer or receipt.get('output')!=fingerprint(spec):continue
         if record.get('identity')!=stored.get('identity') or spec.get('assignments',{}).get(rid)!=record.get('assignment'):continue
         outcome=next((e for e in reversed(stored.get('events',[])) if e.get('node')==task+'/outcome' and e.get('status')=='PASS'
             and e.get('result',{}).get('moved',{}).get(rid)=={k:record.get(k) for k in ('old_phase','new_phase')}),None)
-        if outcome:result[rid]={'record':copy.deepcopy(record),'spec':copy.deepcopy(spec),'receipt':copy.deepcopy(receipt),'outcome_digest':fingerprint(outcome)}
-    return {'epoch':epoch,'records':result} if result else {}
+        if outcome:result[rid]={'record':copy.deepcopy(record),'spec':copy.deepcopy(spec),'receipt':copy.deepcopy(receipt),'outcome_digest':fingerprint(outcome),'origin_epoch':epoch}
+    return {'epoch':epoch,'material_epoch':material,'records':result} if result else {}
 
 
 def retained_pending_source_drafts(stored,reviewer):
@@ -1461,10 +1485,16 @@ def run_chain(llm,paths,out,*,scenario,period=None,answers=None,resume=True,max_
     # an approval; compare the exact current task's evidence before reuse.
     committed_drafts={}
     if adaptive and resume:
-        committed_drafts=previous_case_producer_drafts(out,old,getattr(getattr(llm,'checker_llm',None),'name',''),
-            scope={'mode':mode,'files':hashes,'source_order':source_order,'period':label,'parent_period':parent_period,
+        committed_scope={'mode':mode,'files':hashes,'source_order':source_order,'period':label,'parent_period':parent_period,
                 'scheme':scheme,'route':route_profile,'revision_id':rv.active_id(ledger),'active_rules':current_rules,
-                'business_scope':business_scope,'award_target':award_target})
+                'business_scope':business_scope,'award_target':award_target}
+        reviewer=getattr(getattr(llm,'checker_llm',None),'name','')
+        routes={}
+        committed_drafts=previous_case_producer_drafts(out,old,reviewer,scope=committed_scope,route_records=routes)
+        if routes:
+            current=state.get('prior_rule_route_overrides',{})
+            records={**routes['records'],**(current.get('records',{}) if current.get('material_epoch')==routes['material_epoch'] else {})}
+            state['prior_rule_route_overrides']={**routes,'records':records}
     # Capture the source/answer epoch before applying any newly submitted
     # answer or revision. A new decision must never reuse a prior contract.
     retained_at_start=(state.pop('retained_complete_basis',None) or retained_complete_basis(state,getattr(getattr(llm,'checker_llm',None),'name',''))) if adaptive else None
@@ -2075,6 +2105,11 @@ def run_chain(llm,paths,out,*,scenario,period=None,answers=None,resume=True,max_
         return handoff,old_error
 
     def node(name,data,instructions,validator,*,owner=None,archive_epoch=None,structure_only=False,initial_candidate=None,memory_proof=None,case_archive_draft=None,answer_ids=None,review_instructions=None,review_readonly_fields=None,candidate_evidence=None,candidate_readonly_fields=None):
+        if adaptive and name=='adaptive/source_inventory':
+            history_context=(committed_drafts.get(name) or {}).get('verified_history_source_context')
+            if history_context:
+                data={**data,'actual_same_material_history_source_evidence':history_context}
+                instructions+=' actual_same_material_history_source_evidence为同一真实原件曾经实际验证使用的累计销售历史物理字段与期间证据，不是旧金额或答案。独立核查当前真实表的物理字段与用途；不能仅以表名含底稿而把证明所指原始数据列认作规则或参考结果。'
         # Reuse only exact current node execution+sources, not mere successful
         # status from a previous amount or unverified candidate.
         owner=owner or name
@@ -2530,7 +2565,8 @@ def run_chain(llm,paths,out,*,scenario,period=None,answers=None,resume=True,max_
                         'original_approved_digest':prior_receipt['output'],'action':'相同原件、组织、期间及正式规则版本；保留已真实独立审核的绑定候选并以当前规则完整重验，实际审核输入变更则必须重新独立复核，不重新猜测字段'})
                 except (ProgramError,ChainError,ValueError,TypeError,KeyError,IndexError):
                     pass
-        if (adaptive and draft is None and not feedback and not scoped and name not in state.get('prior_accepted_specs',{})
+        if (adaptive and draft is None and not feedback and not scoped
+                and (name not in state.get('prior_accepted_specs',{}) or name=='adaptive/source_inventory')
                 and name in committed_drafts):
             record=committed_drafts[name]
             try:

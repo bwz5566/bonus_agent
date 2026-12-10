@@ -5706,18 +5706,21 @@ class AdaptiveCompiler:
 
     def _apply_rule_ownership_overrides(self,units,proposals,answer_key):
         result=deepcopy(proposals)
-        from bonus_agent.commission_chain import ownership_route_epoch
+        from bonus_agent.commission_chain import ownership_route_epoch,ownership_route_material_epoch
         from bonus_agent.adaptive_audit import deep_receipt
-        inherited=self.state.get('prior_rule_route_overrides',{});prior=inherited.get('records',{}) if inherited.get('epoch')==ownership_route_epoch(self.state) else {}
-        routes={rid:(p.get('record',{}),p.get('spec',{}),p.get('receipt',{}),True) for rid,p in prior.items()}
-        routes.update({rid:(record,self.state.get('specs',{}).get(record.get('task'),{}),self.state.get('receipts',{}).get(record.get('task'),{}),False)
+        inherited=self.state.get('prior_rule_route_overrides',{});epoch=ownership_route_epoch(self.state)
+        same_material=inherited.get('material_epoch')==ownership_route_material_epoch(self.state)
+        prior=inherited.get('records',{}) if inherited.get('epoch')==epoch or same_material else {}
+        routes={rid:(p.get('record',{}),p.get('spec',{}),p.get('receipt',{}),True,
+                    same_material and p.get('origin_epoch',inherited.get('epoch'))!=epoch) for rid,p in prior.items()}
+        routes.update({rid:(record,self.state.get('specs',{}).get(record.get('task'),{}),self.state.get('receipts',{}).get(record.get('task'),{}),False,False)
                        for rid,record in self.state.get('adaptive_rule_route_overrides',{}).items()})
-        for rid,(record,actual,receipt,archived) in routes.items():
+        for rid,(record,actual,receipt,archived,later_answer) in routes.items():
             uid,_,ordinal=rid.rpartition(':')
             unit=units.get(uid);selected=result.get(uid)
             from bonus_agent.adaptive_questions import answer_route_flexible
             if not unit or unit.get('authority') and not answer_route_flexible(unit) or not selected or not ordinal.isdigit():continue
-            if (not archived and record.get('identity')!=self.state.get('identity')) or record.get('answer_key')!=answer_key or record.get('source_digest')!=fingerprint(unit):continue
+            if (not archived and record.get('identity')!=self.state.get('identity')) or (record.get('answer_key')!=answer_key and not later_answer) or record.get('source_digest')!=fingerprint(unit):continue
             if archived and not deep_receipt(receipt):continue
             assignment=actual.get('assignments',{}).get(rid) if isinstance(actual,dict) else None
             if receipt.get('status')!='PASS' or receipt.get('reviewer') in (None,'程序') or receipt.get('output')!=fingerprint(actual) or assignment!=record.get('assignment'):continue
@@ -5728,7 +5731,7 @@ class AdaptiveCompiler:
             clauses[index].pop('phase',None)
             if archived and rid not in self.state.setdefault('adaptive_revalidated_routes',{}):
                 proof={'original_task':record.get('task'),'actual_source_digest':record['source_digest'],'actual_review_digest':fingerprint(receipt),
-                    'old_phase':record['old_phase'],'new_phase':record['new_phase'],'action':'相同组织、原件、财务答复及原文义务；仅复用已真实独立审核的责任分配，当前编译及完整覆盖仍须验证'}
+                    'old_phase':record['old_phase'],'new_phase':record['new_phase'],'same_original_clause':True,'new_answer_epoch':later_answer,'action':'同组织、材料、实际规则版本及逐条原文义务；仅重验原真实独立责任分配，不继承金额、审批或跳过当前完整覆盖和复核'}
                 self.state['adaptive_revalidated_routes'][rid]=proof
                 self.event('adaptive/rules/previous_route_revalidated',True,{'rule':rid,**proof})
         return result

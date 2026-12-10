@@ -642,6 +642,11 @@ def test_missing_coverage_reassigns_actual_rule_and_recompiles_dependents_withou
     assert ownership_route_epoch(other)!=retained['epoch']
     assert AdaptiveCompiler(Catalog([]),'2027-01',None,lambda *a:None,other)._apply_rule_ownership_overrides({uid:unit},{uid:previous},override['answer_key'])=={uid:previous}
     assert AdaptiveCompiler(Catalog([]),'2027-01',None,lambda *a:None,reused)._apply_rule_ownership_overrides({uid:unit},{uid:previous},'different-answer')=={uid:previous}
+    later=deepcopy(reused);later['questions']=[*later.get('questions',[]),{'id':'q-later','answer':'仅确认另一个实际输出字段'}]
+    updated=AdaptiveCompiler(Catalog([]),'2027-01',None,lambda *a:None,later)._apply_rule_ownership_overrides({uid:unit},{uid:previous},'different-answer')
+    assert updated[uid]['clauses'][0]['operation']=='calculation'
+    changed=deepcopy(unit);changed['text']+='更改原文'
+    assert AdaptiveCompiler(Catalog([]),'2027-01',None,lambda *a:None,later)._apply_rule_ownership_overrides({uid:changed},{uid:previous},'different-answer')=={uid:previous}
     assert not retained_ownership_routes(state,'different-reviewer')
     assert D(state['basis_view']['pool'])==D('108.8')
     cs.confirm_totals(out,SCHEME,rv.receipt_token(state),'测试财务')
