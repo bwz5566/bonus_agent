@@ -78,3 +78,27 @@ def test_rejected_simulated_or_unreviewed_committed_contract_is_not_a_candidate(
     old=prior();old['receipts']['scope_mapping']['output']='nonmatching'
     old['receipts']['reference_mapping']['status']='REVISE'
     assert not verified_committed_producer_drafts(old,'checker')
+
+
+def test_older_actual_round_bank_recovers_only_same_case_validated_candidate(tmp_path):
+    import json
+    from bonus_agent.commission_chain import previous_case_producer_drafts
+    from bonus_agent.scenarios.identity import scheme_name
+    s=prior();s.update(mode='sales_commission_v2',model_route_fingerprint='model-route',award_target='B')
+    recent=deepcopy(s);recent['identity']='later';recent['specs'].pop('reference_mapping');recent['receipts'].pop('reference_mapping')
+    rnd1={'n':1,'status':'NEEDS_CONFIRMATION','source_inputs':[{'name':'new_department.xlsx','hash':'bytes'}]}
+    rnd2={**rnd1,'n':2}
+    def envelope(state,rounds,created='same-case'):
+        return {'created':created,'rounds':rounds,'workspace':{'workflow':{'fixed_commission':state}}}
+    current=envelope(recent,[rnd1,rnd2]);d=tmp_path/'history'/'第1轮';d.mkdir(parents=True)
+    archive=d/'case.json';archive.write_text(json.dumps(envelope(s,[rnd1])),encoding='utf8')
+    scope={'mode':s['mode'],'files':s['files'],'source_order':s['source_order'],'period':s['period'],'parent_period':None,'scheme':scheme_name(s),
+           'route':s['model_route_fingerprint'],'revision_id':'','active_rules':[],'business_scope':s['business_scope'],'award_target':'B'}
+    bank=previous_case_producer_drafts(tmp_path,current,'checker',scope=scope)
+    assert set(bank)=={'scope_mapping','reference_mapping'}
+    record=bank['reference_mapping'];assert record['history_only'] and record['history_round']==1
+    v,exact=revalidate_committed_producer(record,task='reference_mapping',owner='reference_mapping',reviewer='checker',state=recent,
+        inputs_payload={'identity':'later','node':'reference_mapping','data':{'actual':'same'}},profile_epoch='v1',validator=lambda v:None)
+    assert v=={'binding':'real-B'} and not exact
+    archive.write_text(json.dumps(envelope(s,[rnd1],created='different-case')),encoding='utf8')
+    assert 'reference_mapping' not in previous_case_producer_drafts(tmp_path,current,'checker',scope=scope)

@@ -336,7 +336,79 @@ def verified_wide_view_question(catalog,state,node,question,evidence,period):
     return actual[0] if len(actual)==1 else None
 
 
+def mapping_relationship_context(datasets,external,catalogue,catalog=None):
+    """Every globally reviewed relationship retains its own exact rule evidence.
+
+    Cross-source names need not be identical. The original rule can explicitly
+    pair differently named physical columns. Give the global reviewer those
+    actual citations and bounded original value examples from the two columns,
+    not the full unrelated rule register or an invented value match.
+    """
+    from openpyxl.utils.cell import column_index_from_string
+    all_specs={**(external if isinstance(external,dict) else {}),**datasets}
+    evidence=[];rule_ids=set();value_cache={}
+    def column_values(dataset,field):
+        key=(dataset,field)
+        if key in value_cache:return value_cache[key]
+        ds=all_specs.get(dataset) or {};rows={};headers=[]
+        sources=ds.get('physical_bindings') or ds.get('sources') or []
+        if catalog is not None:
+            for src in sources:
+                if not isinstance(src,dict) or src.get('sheet') not in catalog.sheets:continue
+                col=src.get('columns',{}).get(field)
+                if isinstance(col,dict):col=col.get('column')
+                if not isinstance(col,str):continue
+                sheet=catalog.sheets[src['sheet']];ci=column_index_from_string(col);h=src.get('header_row')
+                if type(h)is not int or not 1<=h<=len(sheet.rows):continue
+                header=sheet.header_label(src,ci,verify=True)
+                loc=f'{sheet.file}/{sheet.name}!{col}'
+                headers.append({'column':loc+str(h),'heading':str(header)})
+                start=src.get('start_row',h+1);end=min(src.get('end_row',len(sheet.rows)),len(sheet.rows))
+                # Values are physical examples, not a new full join/selection
+                # or cardinality calculation. Ignore any declared excluded row.
+                skip=[]
+                for item in src.get('skip',[]):
+                    if isinstance(item,dict) and isinstance(item.get('column'),str):
+                        skip.append((column_index_from_string(item['column']),{str(v).strip() for v in item.get('values',[])}))
+                for ri in range(start,end+1):
+                    raw=sheet.rows[ri-1]
+                    if any(a<=len(raw) and str(raw[a-1]).strip() in vals for a,vals in skip):continue
+                    if ci>len(raw) or raw[ci-1] in (None,''):continue
+                    val=raw[ci-1];normalized=str(val).strip().casefold()
+                    if normalized and normalized not in rows:rows[normalized]={'cell':loc+str(ri),'raw':str(val)}
+        result={'headers':headers,'raw_values':rows};value_cache[key]=result;return result
+
+    for ident,ds in datasets.items():
+        for rel in ds.get('relationships') or []:
+            target=rel.get('target') if isinstance(rel,dict) else None
+            if target not in all_specs:continue
+            fields=rel.get('fields',[]);targets=rel.get('target_fields',[])
+            if len(fields)!=len(targets) or not fields:continue
+            refs=set(rel.get('rules',[]));rule_ids.update(refs)
+            samples=[]
+            for field,other in zip(fields,targets):
+                # Same-ID columns already have structural review. The actual
+                # discrepancy needs the physical values of differently named
+                # fields; no numeric aggregate or financial parameter is made.
+                if field==other:continue
+                a=column_values(ident,field);b=column_values(target,other)
+                if not a['headers'] or not b['headers']:continue
+                common=sorted(set(a['raw_values'])&set(b['raw_values']))
+                samples.append({'local_field':field,'target_field':other,
+                    'local_headers':a['headers'],'target_headers':b['headers'],
+                    'same_text_examples':[{'local':a['raw_values'][k],'target':b['raw_values'][k]} for k in common[:4]],
+                    'local_distinct_raw_example_count':len(a['raw_values']),'target_distinct_raw_example_count':len(b['raw_values']),
+                    'sample_meaning':'实际物理列的原始文本示例；示例按去首尾空格和大小写整理寻找同值，不是核算匹配率、项目全集或规则授权；真实关系依当前类型、期间和规则独立核验。'})
+            evidence.append({'dataset':ident,'fields':fields,'target':target,'target_fields':targets,'cardinality':rel.get('cardinality'),
+                             'actual_rule_ids':sorted(refs),**({'actual_physical_key_examples':samples} if samples else {})})
+    if not evidence:return None
+    actual=mapping_linked_rule_evidence({'rules':sorted(rule_ids)},catalogue)
+    return {'relationships':evidence,'actual_relationship_rules':actual,
+            'read_only':'原文引用与物理值均来自当前候选涉及的实际原件；表头不同不等于关联错。按每条关系自身的实际引文和物理值检查，不因该引文分到其他审核片段而提出不存在的材料疑义。'}
+
+
 def mapping_review_facets(data,candidate,*,field_chunk=DEFAULT_FIELD_CHUNK,rule_chunk=12,actual_rule_catalogue=None,actual_catalog=None,actual_period=None):
+
     """Return a complete plan, or None when the supplied shape is unsupported.
 
     Structural/field packets preserve real array indexes and field paths.
@@ -449,6 +521,8 @@ def mapping_review_facets(data,candidate,*,field_chunk=DEFAULT_FIELD_CHUNK,rule_
     # binding. Otherwise no independent reviewer can detect an omitted table.
     inventory=[{k:deepcopy(v) for k,v in p.items() if k in ('id','sheet','sheet_id','file','name','physical_sheet_name','contract_sheet_value','rows','row_count','material_kind','header_candidates')} for p in profiles]
     global_context={**base,'already_bound':compact_external(external),'all_actual_dataset_bindings':summary,'physical_inventory':inventory}
+    if relationships:=mapping_relationship_context(datasets,external,catalogue,actual_catalog):
+        global_context['actual_relationship_evidence']=relationships
     for key,val in data.items():
         if key not in {'period','physical_sheets','already_bound','population',*evidence}:global_context[key]=deepcopy(val)
     # The complete population/checks and cross-object associations are not

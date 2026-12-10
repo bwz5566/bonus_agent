@@ -801,12 +801,44 @@ def revalidate_committed_producer(record,*,task,owner,reviewer,state,inputs_payl
     receipt=record.get('receipt',{});spec=record.get('spec')
     if not isinstance(spec,dict) or not deep_receipt(receipt) or receipt.get('reviewer')!=reviewer or receipt.get('semantic_review',{}).get('simulated') or receipt.get('output')!=fingerprint(spec):return None,False
     actual=copy.deepcopy(spec);validator(actual)
-    exact=(receipt.get('archive_epoch')==profile_epoch and fingerprint(actual)==receipt['output']
+    exact=(not record.get('history_only') and receipt.get('archive_epoch')==profile_epoch and fingerprint(actual)==receipt['output']
            and prior_mapping_input_matches(record,inputs_payload,record.get('input_identity'),reviewer))
     return actual,exact
 
 
+def previous_case_producer_drafts(out,case,reviewer,*,scope):
+    """Recover the latest reviewed producer even across several paused rounds.
+
+    Read only actual previous round archives of this exact persisted case.
+    Older candidates always require a fresh independent review; a later
+    reviewer may have found a counterexample after the earlier PASS.
+    """
+    from bonus_agent import commission_revision as rv
+    if not isinstance(case,dict):return {}
+    bank={}
+    def add(state,*,history_only=False,round_number=None):
+        if not checkpoint_matches_source(state,**scope):return
+        for task,record in verified_committed_producer_drafts(state,reviewer).items():
+            if history_only:record.update(history_only=True,history_round=round_number)
+            bank.setdefault(task,record)
+    add(rv.state_of(case) or {})
+    if out is None or not case.get('created'):return bank
+    for rnd in reversed(case.get('rounds',[])[:-1]):
+        n=rnd.get('n')
+        if type(n)is not int or n<1:continue
+        directory=out/'history'/f'第{n}轮'
+        try:
+            past=json.loads((directory/'case.json').read_text(encoding='utf-8'))
+        except (OSError,ValueError,TypeError):continue
+        if not isinstance(past,dict) or past.get('created')!=case['created'] or not past.get('rounds'):continue
+        terminal=past['rounds'][-1]
+        if terminal.get('n')!=n or terminal.get('source_inputs')!=rnd.get('source_inputs') or terminal.get('status')!=rnd.get('status'):continue
+        add(rv.state_of(past) or {},history_only=True,round_number=n)
+    return bank
+
+
 def ownership_route_epoch(state):
+
 
     return fingerprint({'source':source_binding_epoch(state),'scheme':scheme_name(state),'award_target':state.get('award_target','')})
 
@@ -1428,10 +1460,11 @@ def run_chain(llm,paths,out,*,scenario,period=None,answers=None,resume=True,max_
     # separately from that checkpoint. Do not recover evaluated amounts or
     # an approval; compare the exact current task's evidence before reuse.
     committed_drafts={}
-    committed=rv.state_of(old) or {}
-    if adaptive and resume and checkpoint_matches_source(committed,mode=mode,files=hashes,source_order=source_order,period=label,parent_period=parent_period,
-            scheme=scheme,route=route_profile,revision_id=rv.active_id(ledger),active_rules=current_rules,business_scope=business_scope,award_target=award_target):
-        committed_drafts=verified_committed_producer_drafts(committed,getattr(getattr(llm,'checker_llm',None),'name',''))
+    if adaptive and resume:
+        committed_drafts=previous_case_producer_drafts(out,old,getattr(getattr(llm,'checker_llm',None),'name',''),
+            scope={'mode':mode,'files':hashes,'source_order':source_order,'period':label,'parent_period':parent_period,
+                'scheme':scheme,'route':route_profile,'revision_id':rv.active_id(ledger),'active_rules':current_rules,
+                'business_scope':business_scope,'award_target':award_target})
     # Capture the source/answer epoch before applying any newly submitted
     # answer or revision. A new decision must never reuse a prior contract.
     retained_at_start=(state.pop('retained_complete_basis',None) or retained_complete_basis(state,getattr(getattr(llm,'checker_llm',None),'name',''))) if adaptive else None
@@ -1927,6 +1960,8 @@ def run_chain(llm,paths,out,*,scenario,period=None,answers=None,resume=True,max_
                     if name=='scope_mapping':criteria+=' source_binding_requirements仅提示需要保留的下游原始字段；本节点不编制参考表、系数、暂扣或人员分配。'
                     elif name=='reference_mapping':criteria+=' required_basis_metrics仅表示未来计算需要的实际物理来源及字段，不在这里算指标；program_verified_authority_requirements是程序独立核对的实际原文适用范围证明，不能修改或编造恒真检查。program_verified_reference_source_receipts是当前完整合同实际核验的只读证据；对同一ID核对其原文、实际键匹配/制度位置和涉及的真实源，不再要求重复source_checks；如有真实反例，修改有问题的实际数据源/字段、反馈具体证据。自动生成的history_contract与source_history:专用投影只负责历史月、分组、金额明细，不需要项目唯一键或非累计字段。真实额外规则另行绑定。'
                     elif name=='adaptive/roster/mapping':criteria+=' 只绑定实际人员和份额来源，不重新计算已确认项目金额、不预设人员分配公式。'
+                    if facet['input'].get('actual_relationship_evidence'):
+                        criteria+=' actual_relationship_evidence是当前全候选各实际关联的原文和两侧真实物理列样例。先核对该关联自身actual_rule_ids，与实际列标题不同并不矛盾；不可只看字段英文ID或标题就要求改关联键、重复增加主表字段。same_text_examples仅为原件列值示例，不代替真实类型/期间/完整键匹配。'
                     if facet['input'].get('actual_linked_rule_references') or facet['input'].get('actual_candidate_rule_index'):
                         criteria+=' 当前片段rules不是全案规则表。actual_linked_rule_references是本片段候选已真实引用的其他原文及其负责阶段；actual_candidate_rule_index是全候选实际引用ID的存在性与责任索引。不得仅因其他阶段的真实规则未出现在本片段rules而删除、判不存在或要求重复执行。只核对当前绑定是否确实符合实际引文和物理位置；若真实错误，指出对应原文及实际字段反例。'
                     if any(p.get('kind')=='actual_source_population_membership' for p in facet['input'].get('program_verified_scope_equivalences',[])):
