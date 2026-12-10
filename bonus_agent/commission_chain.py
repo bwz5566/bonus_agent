@@ -770,7 +770,44 @@ def prior_mapping_input_matches(record,inputs_payload,prior_identity,reviewer):
     return receipt.get('inputs')==fingerprint({**inputs_payload,'identity':prior_identity})
 
 
+def verified_committed_producer_drafts(committed,reviewer):
+    """Keep accepted producer candidates from the last persisted case round.
+
+    A newer, incomplete checkpoint can contain no upstream accepted mapping
+    after re-entering a node. It must not erase genuinely reviewed producers
+    from the same case's last persisted round. These are drafts for current
+    validation/review, never previously evaluated money, approval or final
+    review. The caller verifies the exact source/revision/model scope first.
+    """
+    from bonus_agent.adaptive_audit import deep_receipt
+    if not isinstance(committed,dict) or not committed.get('identity') or not reviewer:return {}
+    specs=committed.get('specs',{});receipts=committed.get('receipts',{});owners=committed.get('task_owners',{})
+    feedback=committed.get('feedback',{}) or {};result={}
+    for task,spec in specs.items():
+        owner=owners.get(task,task);receipt=receipts.get(task,{})
+        if owner not in (*NODE_ORDER[:5],'roster') or task in feedback or owner in feedback:continue
+        if not isinstance(spec,dict) or not deep_receipt(receipt) or receipt.get('reviewer')!=reviewer or receipt.get('semantic_review',{}).get('simulated'):continue
+        if receipt.get('output')!=fingerprint(spec) or not receipt.get('inputs'):continue
+        result[task]={'task':task,'owner':owner,'spec':copy.deepcopy(spec),'receipt':copy.deepcopy(receipt),
+                      'input_identity':committed['identity'],'physical_epoch':physical_binding_epoch(committed)}
+    return result
+
+
+def revalidate_committed_producer(record,*,task,owner,reviewer,state,inputs_payload,profile_epoch,validator):
+    """Return a currently validated draft and whether its EXACT review inputs match."""
+    from bonus_agent.adaptive_audit import deep_receipt
+    if not isinstance(record,dict) or record.get('task')!=task or record.get('owner')!=owner or record.get('physical_epoch')!=physical_binding_epoch(state):return None,False
+    if owner in state.get('revision_owners',[]) or owner not in (*NODE_ORDER[:5],'roster'):return None,False
+    receipt=record.get('receipt',{});spec=record.get('spec')
+    if not isinstance(spec,dict) or not deep_receipt(receipt) or receipt.get('reviewer')!=reviewer or receipt.get('semantic_review',{}).get('simulated') or receipt.get('output')!=fingerprint(spec):return None,False
+    actual=copy.deepcopy(spec);validator(actual)
+    exact=(receipt.get('archive_epoch')==profile_epoch and fingerprint(actual)==receipt['output']
+           and prior_mapping_input_matches(record,inputs_payload,record.get('input_identity'),reviewer))
+    return actual,exact
+
+
 def ownership_route_epoch(state):
+
     return fingerprint({'source':source_binding_epoch(state),'scheme':scheme_name(state),'award_target':state.get('award_target','')})
 
 
@@ -1385,6 +1422,16 @@ def run_chain(llm,paths,out,*,scenario,period=None,answers=None,resume=True,max_
             elif cp.get('mode',MODE)==mode and cp.get('files')==hashes and cp.get('period')==label and not archive and last.get('model')==llm.name and cp.get('model_route_fingerprint') in (None,route_profile) and (cp.get('source_order') or [x['name'] for x in last.get('source_inputs',[])])==source_order:
                 archive=copy.deepcopy(cp.get('candidate_archive',[])+cp.get('events',[]))
     if archive:state['candidate_archive']=archive
+    # The most recent interrupted checkpoint is the right active state, but
+    # it can have lost a previously accepted producer after an unrelated
+    # question or later failed draft. Recover actual last-committed candidates
+    # separately from that checkpoint. Do not recover evaluated amounts or
+    # an approval; compare the exact current task's evidence before reuse.
+    committed_drafts={}
+    committed=rv.state_of(old) or {}
+    if adaptive and resume and checkpoint_matches_source(committed,mode=mode,files=hashes,source_order=source_order,period=label,parent_period=parent_period,
+            scheme=scheme,route=route_profile,revision_id=rv.active_id(ledger),active_rules=current_rules,business_scope=business_scope,award_target=award_target):
+        committed_drafts=verified_committed_producer_drafts(committed,getattr(getattr(llm,'checker_llm',None),'name',''))
     # Capture the source/answer epoch before applying any newly submitted
     # answer or revision. A new decision must never reuse a prior contract.
     retained_at_start=(state.pop('retained_complete_basis',None) or retained_complete_basis(state,getattr(getattr(llm,'checker_llm',None),'name',''))) if adaptive else None
@@ -2448,6 +2495,27 @@ def run_chain(llm,paths,out,*,scenario,period=None,answers=None,resume=True,max_
                         'original_approved_digest':prior_receipt['output'],'action':'相同原件、组织、期间及正式规则版本；保留已真实独立审核的绑定候选并以当前规则完整重验，实际审核输入变更则必须重新独立复核，不重新猜测字段'})
                 except (ProgramError,ChainError,ValueError,TypeError,KeyError,IndexError):
                     pass
+        if (adaptive and draft is None and not feedback and not scoped and name not in state.get('prior_accepted_specs',{})
+                and name in committed_drafts):
+            record=committed_drafts[name]
+            try:
+                recovered,exact=revalidate_committed_producer(record,task=name,owner=owner,reviewer=checker.name,
+                    state=state,inputs_payload=inputs_payload,profile_epoch=archive_epoch,validator=validator)
+                if recovered is not None:
+                    if exact:
+                        state['specs'][name]=jsonable(recovered)
+                        state['receipts'][name]={**record['receipt'],**source_receipt,'inputs':inputs,'semantic_inputs':semantic_inputs,
+                            'output':fingerprint(recovered),'recovered':True,'revalidated_committed_task_inputs':True}
+                        event(name,True,{'receipt':state['receipts'][name],'recovered':'最新未完成检查点缺少此前真实通过的本任务合同；按当前原件、规则和同一任务完整审核输入重新核对，保留原真实独立审核。'})
+                        return recovered
+                    draft=recovered
+                    event(name+'/previous_committed_producer_revalidated',True,{'original_accepted_digest':record['receipt']['output'],
+                        'current_candidate_digest':fingerprint(recovered),'previous_identity':record['input_identity'],
+                        'action':'上次正式保存的同源真实已审合同经当前验证，作为本次独立复核候选；输入或版本变化时不继承旧审核，不重新让模型猜绑定。'})
+            except (ProgramError,ChainError,ValueError,TypeError,KeyError,IndexError) as exc:
+                event(name+'/previous_committed_producer_rejected',False,{'original_accepted_digest':record['receipt']['output'],
+                    'actual_current_failure':exc.diagnostic() if isinstance(exc,ProgramError) else str(exc),
+                    'action':'原已审合同不满足当前实际验证，继续正常本任务纠错；不继承旧批准。'})
         # The reference compiler's physical evidence can change the very
         # premise of an old rejection (notably the authoritative population
         # and reverse reference cardinality). A raw draft that now validates

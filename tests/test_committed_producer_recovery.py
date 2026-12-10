@@ -1,0 +1,80 @@
+﻿"""The last accepted producer must not disappear behind a later hot checkpoint."""
+from copy import deepcopy
+import pytest
+
+from bonus_agent.commission_chain import (verified_committed_producer_drafts,revalidate_committed_producer,
+                                          physical_binding_epoch,checkpoint_matches_source)
+from bonus_agent.adaptive_audit import VERSION
+from bonus_agent.recovery import fingerprint
+from bonus_core.engine.adaptive import ProgramError
+
+
+def prior():
+    state={'identity':'prior-case-identity','files':{'new_department.xlsx':'bytes'},
+           'source_order':['new_department.xlsx'],'period':'202701','business_scope':{'organization':'new'},
+           'active_rules':[],'revision_id':'','questions':[],
+           'specs':{'scope_mapping':{'binding':'real-A'},'reference_mapping':{'binding':'real-B'},
+                    'basis_review':{'bad':'not-a-producer'}},'task_owners':{'scope_mapping':'scope_mapping',
+                    'reference_mapping':'reference_mapping','basis_review':'basis_review'},'receipts':{}}
+    for task,spec in state['specs'].items():
+        state['receipts'][task]={'status':'PASS','reviewer':'checker','output':fingerprint(spec),
+            'inputs':fingerprint({'identity':state['identity'],'node':task,'data':{'actual':'same'}}),
+            'archive_epoch':'v1','semantic_review':{'semantic_review_policy':VERSION,'thinking':True,
+                'decision':'PASS','response_digest':'real-fixture-response','reasoning_effort':'high'}}
+    return state
+
+
+def test_revalidated_previous_accepted_producer_is_available_even_when_new_checkpoint_has_none():
+    old=prior();new={**old,'identity':'new-code-identity','specs':{},'receipts':{},
+                   'questions':[{'id':'report-q','answer':'展示原始文本'}]}
+    candidates=verified_committed_producer_drafts(old,'checker')
+    assert set(candidates)=={'scope_mapping','reference_mapping'}
+    assert physical_binding_epoch(old)==physical_binding_epoch(new)
+    old_digest=fingerprint(old)
+    visited=[]
+    def valid(v):visited.append(deepcopy(v))
+    v,exact=revalidate_committed_producer(candidates['scope_mapping'],task='scope_mapping',owner='scope_mapping',
+        reviewer='checker',state=new,inputs_payload={'identity':new['identity'],'node':'scope_mapping','data':{'actual':'same'}},
+        profile_epoch='v1',validator=valid)
+    assert exact and v=={'binding':'real-A'} and visited==[v]
+    # Changed actual task inputs or archive protocol never inherit the old independent PASS.
+    v,exact=revalidate_committed_producer(candidates['scope_mapping'],task='scope_mapping',owner='scope_mapping',
+        reviewer='checker',state=new,inputs_payload={'identity':new['identity'],'node':'scope_mapping','data':{'actual':'changed'}},
+        profile_epoch='v1',validator=valid)
+    assert v=={'binding':'real-A'} and not exact
+    assert fingerprint(old)==old_digest
+
+
+@pytest.mark.parametrize('mode',['different_material','different_revision','affected_owner','different_reviewer','tampered','validator_fails','changed_candidate','different_epoch','different_owner'])
+def test_old_review_cannot_authorize_new_or_invalid_producer(mode):
+    old=prior();new=deepcopy(old);new['identity']='new';record=verified_committed_producer_drafts(old,'checker')['scope_mapping']
+    reviewer='checker';epoch='v1';owner='scope_mapping';validator=lambda v:None
+    if mode=='different_material':new['files']['new_department.xlsx']='changed'
+    elif mode=='different_revision':new['revision_id']='new-revision'
+    elif mode=='affected_owner':new['revision_owners']=['scope_mapping']
+    elif mode=='different_reviewer':reviewer='other'
+    elif mode=='tampered':record['spec']['binding']='invented'
+    elif mode=='validator_fails':
+        def validator(v):raise ProgramError('实际新字段不满足当前校验',owner='scope_mapping')
+    elif mode=='changed_candidate':
+        def validator(v):v['binding']='actual-normalized'
+    elif mode=='different_epoch':epoch='v2'
+    elif mode=='different_owner':owner='reference_mapping'
+    args=dict(task='scope_mapping',owner=owner,reviewer=reviewer,state=new,
+        inputs_payload={'identity':'new','node':'scope_mapping','data':{'actual':'same'}},profile_epoch=epoch,validator=validator)
+    if mode=='validator_fails':
+        with pytest.raises(ProgramError):revalidate_committed_producer(record,**args)
+    else:
+        v,exact=revalidate_committed_producer(record,**args)
+        assert not exact
+        if mode not in ('changed_candidate','different_epoch'):assert v is None
+        else:assert v is not None
+
+
+def test_rejected_simulated_or_unreviewed_committed_contract_is_not_a_candidate():
+    old=prior();old['feedback']={'scope_mapping':'actual rejected contract'}
+    old['receipts']['reference_mapping']['semantic_review']['simulated']=True
+    assert not verified_committed_producer_drafts(old,'checker')
+    old=prior();old['receipts']['scope_mapping']['output']='nonmatching'
+    old['receipts']['reference_mapping']['status']='REVISE'
+    assert not verified_committed_producer_drafts(old,'checker')
