@@ -269,17 +269,17 @@ def _actual_same_header_field_roles(ident,ds,population,profiles,catalogue):
             try:column_index_from_string(col)
             except ValueError:continue
             occurrences.setdefault(normalized(label),[]).append(col)
-        for heading,actual_columns in occurrences.items():
+        for heading,actual_columns in sorted(occurrences.items(),key=lambda x:min(map(column_index_from_string,x[1]))):
             if len(actual_columns)<2:continue
             actual_columns.sort(key=column_index_from_string);bindings=[]
-            for field,binding in src.get('columns',{}).items():
+            for field,binding in sorted(src.get('columns',{}).items()):
                 col=binding.get('column') if isinstance(binding,dict) else binding
                 if col not in actual_columns:continue
                 bindings.append({'field':field,'column':col,'occurrence':actual_columns.index(col)+1,
                                  'is_population_key':field in primary,'is_dataset_key':field in grain})
             if len({b['column'] for b in bindings})<2:continue
             comparison=[]
-            for rid,obs in observations.items():
+            for rid,obs in sorted(observations.items()):
                 if obs['heading']==heading and set(obs['columns'])<=set(actual_columns):
                     comparison.append({'rule':rid,'quote':catalogue[rid]['quote'],'selected_column':obs['selected'],
                                        'alternate_columns':[c for c in obs['columns'] if c!=obs['selected']],'counts_are_targets':False})
@@ -378,7 +378,7 @@ def mapping_relationship_context(datasets,external,catalogue,catalog=None):
                     if normalized and normalized not in rows:rows[normalized]={'cell':loc+str(ri),'raw':str(val)}
         result={'headers':headers,'raw_values':rows};value_cache[key]=result;return result
 
-    for ident,ds in datasets.items():
+    for ident,ds in sorted(datasets.items()):
         for rel in ds.get('relationships') or []:
             target=rel.get('target') if isinstance(rel,dict) else None
             if target not in all_specs:continue
@@ -436,7 +436,14 @@ def mapping_review_facets(data,candidate,*,field_chunk=DEFAULT_FIELD_CHUNK,rule_
     facets=[];covered=[];reviewed_rules=set()
     def subset(ids):return {rid:deepcopy(rule) for rid,rule in rules.items() if rid in ids}
     def add(ident,kind,fragment,context,prefixes,*,global_scope=False,rule_ids=()):
-        rid=list(rule_ids);reviewed_rules.update(rid);covered.extend(tuple(x) for x in prefixes)
+        # These are sets of responsibilities/allowed paths, not business
+        # sequences. Hash-randomised set order used to change the actual
+        # request fingerprint after a process restart, charging for already
+        # reviewed identical fragments. Canonicalise only derivative indexes;
+        # keep the candidate's original source rows, lists and key order.
+        rid=sorted(set(rule_ids));reviewed_rules.update(rid)
+        prefixes=sorted(prefixes,key=lambda p:tuple((type(k).__name__,str(k)) for k in p))
+        covered.extend(tuple(x) for x in prefixes)
         # Exact field/source citations from the actual current rule register,
         # not a second full set of all business rules. Keep global summary
         # IDs visible as an index without duplicating their full quotations.
@@ -454,7 +461,7 @@ def mapping_review_facets(data,candidate,*,field_chunk=DEFAULT_FIELD_CHUNK,rule_
         return {k:{f:v[f] for f in ('label','purpose','grain','grain_contract','relationships','fields','sources','physical_bindings','rules') if f in v} if isinstance(v,dict) else v for k,v in value.items() if ids is None or k in ids}
     base={'period':data.get('period'),'actual_population':population}
     if primary:=_actual_primary_key_bindings(population,datasets,external,catalogue):base['actual_primary_key_bindings']=primary
-    for ident,ds in datasets.items():
+    for ident,ds in sorted(datasets.items()):
         root=('datasets',ident);related_sheets=_physical_ids(ds)
         for rel in ds.get('relationships') or []:
             if isinstance(rel,dict) and rel.get('target') in summary:related_sheets.update(s.get('sheet') for s in summary[rel['target']]['sources'])
@@ -465,9 +472,9 @@ def mapping_review_facets(data,candidate,*,field_chunk=DEFAULT_FIELD_CHUNK,rule_
         source_profiles=[deepcopy(s) for s in profiles if _profile_id(s) in related_sheets]
         actual_rules=_rule_ids(ds);structure_summary={k:deepcopy(summary[ident][k]) for k in ('label','purpose','grain','relationships','rules')}
         structure_summary['field_catalogue']={k:{f:v[f] for f in ('label','kind','nullable','unit') if f in v} for k,v in ds['fields'].items()}
-        structure_summary['bound_source_fields']=[{'source':s.get('sheet'),'fields':list(s.get('columns',{})),'constants':list(s.get('constants',{})),'absent_fields':list(s.get('absent_fields',{}))} for s in ds['sources']]
+        structure_summary['bound_source_fields']=[{'source':s.get('sheet'),'fields':sorted(s.get('columns',{})),'constants':sorted(s.get('constants',{})),'absent_fields':sorted(s.get('absent_fields',{}))} for s in ds['sources']]
         context={**base,'already_bound':prior_sources,'dataset_id':ident,'physical_sheets':source_profiles,'actual_dataset_schema':structure_summary,
-            'rules':subset(actual_rules),'other_dataset_keys':{k:{'grain':v['grain'],'fields':list(v['fields']),'sources':[s.get('sheet') for s in v['sources']]} for k,v in summary.items() if k!=ident}}
+            'rules':subset(actual_rules),'other_dataset_keys':{k:{'grain':v['grain'],'fields':sorted(v['fields']),'sources':[s.get('sheet') for s in v['sources']]} for k,v in summary.items() if k!=ident}}
         if expanded:=_actual_unpivot_labels(actual_catalog,ds,actual_period or data.get('period')):context['actual_unpivot_label_values']=expanded
         structure={k:deepcopy(v) for k,v in ds.items() if k not in ('fields','sources')}
         source_structures=[{k:deepcopy(v) for k,v in s.items() if k not in ('columns','constants','absent_fields')} for s in ds['sources']]
@@ -491,7 +498,7 @@ def mapping_review_facets(data,candidate,*,field_chunk=DEFAULT_FIELD_CHUNK,rule_
             prefixes.extend((*root,'sources',i,k) for i,s in enumerate(source_structures) for k in s)
             if not ds['sources']:prefixes.append((*root,'sources'))
             add('structure_'+fingerprint(ident)[:14],'structure',{'datasets':{ident:structure}},context,prefixes,rule_ids=actual_rules&set(rules))
-        fields=list(ds['fields'])
+        fields=sorted(ds['fields'])
         header_roles=_actual_same_header_field_roles(ident,ds,population,source_profiles,catalogue)
         # A physically bound unknown field is not silently omitted; the
         # complete validator must catch it before segmented review.
@@ -527,7 +534,7 @@ def mapping_review_facets(data,candidate,*,field_chunk=DEFAULT_FIELD_CHUNK,rule_
         if key not in {'period','physical_sheets','already_bound','population',*evidence}:global_context[key]=deepcopy(val)
     # The complete population/checks and cross-object associations are not
     # inferred by unioning isolated field verdicts.
-    rule_list=list(dict.fromkeys(rid for v in evidence.values() for rid in v))
+    rule_list=sorted(all_rule_ids)
     batches=[rule_list[i:i+rule_chunk] for i in range(0,len(rule_list),rule_chunk)] or [[]]
     for i,ids in enumerate(batches):
         add('global_'+str(i),'global',deepcopy(root_part),{**global_context,**{k:{rid:deepcopy(v[rid]) for rid in ids if rid in v} for k,v in evidence.items()}},
