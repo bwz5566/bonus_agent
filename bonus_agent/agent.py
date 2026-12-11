@@ -5209,7 +5209,7 @@ def _shrink(history: list[dict], max_chars: int, keep: int = KEEP_FULL_RESULTS) 
     if _size(history) <= max_chars:
         return False
     results = [i for i, m in enumerate(history) if _is_result(m)]
-    signed_turns = [m for m in history if m.get('extra_content') or any(c.get('extra_content') for c in m.get('tool_calls') or [])]
+    signed_turns = [m for m in history if m.get('_responses_items') or m.get('extra_content') or any(c.get('extra_content') for c in m.get('tool_calls') or [])]
     signed_ids = {c['id'] for m in signed_turns for c in m.get('tool_calls') or []}
     cut = results[-keep] if len(results) >= keep else 0
     for i in results[:-keep] if len(results) > keep else []:

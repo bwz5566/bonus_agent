@@ -48,6 +48,7 @@ EXPRESSION_HELP='''表达式是JSON数据，禁止生成Python。形式：数字
 EXPRESSION_HELP+='\n支持的op及实参数量：'+', '.join(f'{name}({lo}{"+" if hi is None else "" if hi==lo else "–"+str(hi)})' for name,(lo,hi) in OPERATORS.items())
 EXPRESSION_HELP+='\nin_period严格只接收一个日期或年月表达式，例如 {"op":"in_period","args":[{"field":"实际日期字段"}]}；程序自动使用所选核算期，绝不追加"month"、起止日期或period参数。$project只包含主集合自身的真实行，不含关联明细；例如主集合为员工档案时，工单、质检等必须按已绑定实际明细数据集及人员键match查询。明细行中计算的系数、积分、扣减应在query.value内使用真实field、param、if或tier组合后聚合，不能虚构原始列、把每条记录的不同系数定义成一个员工标量。'
 EXPRESSION_HELP+='\n成员资格写 {"op":"in","args":[待判断值,"类别A","类别B"]}，等价于第二项为成员列表的写法。months_between参数严格为[起始实际日期/年月,结束实际日期/年月]，返回结束减起始的月数，例如202411到202601为14个月。month()只返回1–12；需完整年月用year_month()或指标type="month"（YYYYMM），日期可直接进入months_between。'
+EXPRESSION_HELP+='\n显式日期常量：{"op":"date","args":["YYYY-MM-DD"]}仅接受一个真实原文的完整合法日期字符串，返回date类型，用于ge/le等日期比较；不能直接拿普通字符串、concat、数字或YYYYMM与date字段比较。若原文期间就是当前完整核算期，可用in_period或{"period":"start"}/{"period":"end"}，不得改变真实日期端点。'
 EXPRESSION_HELP+='\n同一物理阶梯表可用紧凑 layout 替代 bands：纵向 {"orientation":"rows","table":"T编号","rows":[实际行号],"band_column":实际区间列整数,"rate_column":实际费率列整数}；横向 {"orientation":"columns","table":"T编号","columns":[实际列号],"band_row":实际行号,"rate_row":实际行号}。也可用sheet与实际列字母。不能省略真实档位。'
 
 EXPRESSION_HELP+='\n按类别选择不同制度阶梯：{"tier":{"selectors":[{"ref":"已编译实际类别指标"},{"ref":"另一类别指标"}],"cases":[{"values":["实际源类别值","实际另一类别值"],"schedule":"实际阶梯ID"}],"value":{"ref":"计算基数"},"output":"amount/rate"}}。每个实际取值组合必须精确命中一项；禁止默认阶梯。制度标题与实际源类别不是同一字段，须用actual_categories的实际值和原文适用范围逐项对应；不可用标题猜源表值。使用原文归类时须直接复用已经从物理字段及原字面值编译的source_category指标，不能用近似文字重新归类；按原类别计算的其他指标仍遵守其原文适用范围。actual_categories是当前对象的观测域而非全制度定义：本期没有对象不等于有原文依据的政策分支无效；不得仅为消除观测域外的分支而重复取值或遗漏原文要求的阶梯表。'
@@ -5055,6 +5056,8 @@ def replay_basis(catalog,saved,period):
     scope_links=apply_actual_source_rule_links(catalog,rechecked,rechecked['datasets'],obligations)
     from bonus_agent.adaptive_source_assertions import apply_quality_contracts,source_assertion_receipts,validate_reference_lookup_usage
     apply_quality_contracts(catalog,rechecked['datasets'],obligations,owner='scope_mapping')
+    from bonus_agent.adaptive_object_plan import verify_source_plan
+    verify_source_plan(catalog,saved['inventory'],obligations,rechecked)
     partition_proof=validate_primary_source_month_partitions(catalog,rechecked,obligations)
     rechecked['population']['rules']=list(dict.fromkeys(rechecked['population']['rules']+primary_population_invariants(scope_rules)+list(partition_proof)))
     if rechecked!=scope:raise ProgramError('已保存主集合的物理筛选或真实来源字段/参考关联未满足当前明示原文，需要重新绑定',owner='scope_mapping',kind='coverage')
@@ -5522,6 +5525,11 @@ def validate_scope_contract(cat,inventory,rules,period,v,*,parent_period=None,ev
     from bonus_agent.adaptive_source_assertions import apply_quality_contracts
     if quality:=apply_quality_contracts(cat,v['datasets'],rules,owner='scope_mapping'):
         event('scope_mapping/global_input_quality',True,{'proofs':quality,'reason':'实际原文全局数据校验作用于全部匹配物理列，不依赖模型在每列手写相同规则'})
+    from bonus_agent.adaptive_object_plan import verify_source_plan
+    if plan:=verify_source_plan(cat,inventory,rules,v):
+        if plan.get('exact_primary_object') or plan.get('declared_physical_schemas') or plan.get('primary_reference_lookups'):
+            scope_proofs.append({'kind':'cross_phase_source_plan','proof':plan})
+            event('scope_mapping/actual_object_plan_verified',True,{'actual_population':v['population'],'proof':plan})
     main=v['datasets'].get(v['population'].get('dataset'),{})
     if main.get('purpose')=='lookup' or any(inventory['sheets'][s['sheet']]['kind']=='rule' for s in main.get('sources',[])):
         raise ProgramError('实际项目主集合不能由制度/费率参数表生成',owner='scope_mapping',kind='coverage')
@@ -6321,14 +6329,22 @@ class AdaptiveCompiler:
                     'actual_source':{'unit':r['unit'],'file':origin['file'],'where':origin['where'],'quote':r['quote']}})
         profiles=_binding_context(cat,inventory,'basis');parts={}
         scope_rules=_clauses_for(rules,'scope_mapping')
+        from bonus_agent.adaptive_object_plan import source_plan
+        object_plan=source_plan(cat,inventory,rules)
+        if object_plan:
+            self.state['adaptive_object_plan']=object_plan
+            self.event('adaptive/object_plan',True,{'proof':object_plan,'reason':'跨阶段顺序、实际主对象、物理唯一键及辅助查询约束供范围和独立审核使用；原有执行责任不变。'})
+        else:self.state.pop('adaptive_object_plan',None)
         def validate_scope(v):
             _,scope_proofs=validate_scope_contract(cat,inventory,rules,period,v,parent_period=self.state.get('partition_parent_period'),event=self.event,direct_proof=direct_grain)
             if scope_proofs:self.state['adaptive_scope_normalization_proofs']={'candidate_digest':fingerprint(v),'proofs':scope_proofs}
         scope=self.ask('scope_mapping','scope_mapping',{'period':period,'physical_sheets':profiles,'rules':scope_rules,
                 **({'actual_primary_grain':direct_grain} if direct_grain else {}),
+                **({'actual_object_plan':object_plan} if object_plan else {}),
                 'source_binding_requirements':{k:{'quote':v['quote'],'meaning':v['meaning']} for k,v in rules.items()
                     if k not in authority_proofs and v['phase']=='reference_mapping' and (v['level']=='source' or re.search(r'物理|列取|匹配|关联|对应',v['quote']))}},
             '只建立真实项目主集合和项目级原始数据绑定，不预制派生数据表。项目键由本次制度指定，不预设月份/客户/产品。项目主集合来自真实业务明细；参考表不擅自新增项目。暂扣、欠款清单冻结和不发放属于后续实际资金去向，绝不等同于删除业务项目；除非原文明示该记录不参与核算或应排除。主集合where为逐明细布尔筛选：例如原文明确仅排除零值，应使用字段!=0，不能使用字段!=abs(字段)或只保留正数。'
+            '【跨节点的实际业务方向】actual_object_plan为本批原文顺序及物理来源证据，不是当前额外执行规则。先核对哪个对象独立计算，然后才建立population；最终输出粒度或辅助明细的过滤条件不能替代基础计算对象。exact_primary_object若存在须使用所证实物理表和原文唯一键。辅助明细上的审批、期间等条件若属于按对象求和，应留于该对象内部查询，不能用辅助明细作为population从而排除无匹配对象。独立审核也必须先核对本版完整对象方向。'
             +DATASET_HELP+'\n'+EXPRESSION_HELP+'\n输出{"datasets":{...},"population":{"dataset":"主数据集ID","keys":[由原文决定的任意组合键字段],"where":真实明细筛选表达式（无则true）, "rules":[条款ID]}}。'
             '程序会将主对象唯一的真实月份键限制在案卷所选核算期间；不要把历史月份纳入本期主集合，原始历史数据仍保留供累计/平均等指标按原文查询。'
             '先覆盖范围、主对象属性和后续计算所需的真实主字段。真实原始记录可以有相同项目键，由引擎分组；不从同一原始明细另造只含项目键的project_master并声明原件唯一。where的所有字段来自实际population.dataset同一行。分类、档次、项目新老等不等于原始行排除。若actual_primary_grain明确本期人员全员（含0金额）均需保留，where不能用资格/是否有奖励记录筛掉在册员工，资格属于后续金额条件。参考/历史及其他粒度源可留给下一绑定节点；人员主表若是主对象外键目标、参数来源或全表校验对象，也必须在总额确认前绑定并核查实际数据。',validate_scope)
@@ -6348,6 +6364,7 @@ class AdaptiveCompiler:
             receipts=validate_reference_contract(cat,inventory,rules,period,scope,v,authority_proofs=authority_proofs,event=self.event,parent_period=self.state.get('partition_parent_period'))
             self.state['adaptive_reference_source_receipts']={'candidate_digest':fingerprint(v),'receipts':deepcopy({rid:receipts[rid] for rid in owned_assertions if rid in receipts})}
         reference=self.ask('reference_mapping','reference_mapping',{'period':period,'physical_sheets':profiles,'rules':ref_rules,
+                **({'actual_object_plan':object_plan} if object_plan else {}),
                 'global_binding_assertions':{k:v['binding_assertions'] for k,v in rules.items() if v.get('binding_assertions')},
                 'required_basis_metrics':_compact({k:v for k,v in rules.items() if v['phase'] in METRIC_PHASES and re.search(r'表|明细|清单|资料|数据|匹配|关联|查询|取值',v['quote'])}), 'already_bound':_schema_summary(datasets,physical=True),'population':scope['population'],
                 'actual_population_boundary':{rid:rules[rid]['quote'] for rid in primary_population_invariants(rules)},

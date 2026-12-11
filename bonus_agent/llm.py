@@ -52,7 +52,14 @@ class ScopedRequestDeadline(TimeoutError):
     """A dispatched request exceeded a scoped wall-clock deadline."""
 
 
-def _completion_with_deadline(client,kwargs,seconds):
+def _dispatch_completion(client,kwargs,api_style='chat'):
+    if api_style=='responses':
+        from bonus_agent.responses_transport import request_from_chat
+        return client.responses.create(**request_from_chat(kwargs))
+    return client.chat.completions.create(**kwargs)
+
+
+def _completion_with_deadline(client,kwargs,seconds,api_style='chat'):
     """Bound elapsed time, not just socket inactivity.
 
     Some gateways keep a connection alive or eventually return an empty
@@ -64,7 +71,7 @@ def _completion_with_deadline(client,kwargs,seconds):
     """
     done=Event();result=[]
     def receive():
-        try:result.append((True,client.chat.completions.create(**kwargs)))
+        try:result.append((True,_dispatch_completion(client,kwargs,api_style)))
         except BaseException as exc:result.append((False,exc))
         finally:done.set()
     Thread(target=receive,name='scoped-model-request',daemon=True).start()
@@ -631,6 +638,7 @@ class LLM:
     fixed_temperature: float | None = None
     json_with_thinking: bool = False
     fallback_api_key: str = field(default='', repr=False, compare=False)
+    api_style: str = 'chat'
 
     @classmethod
     def from_config(cls, name: str | None = None, config: dict | None = None, checker: str | None = None,
@@ -652,6 +660,9 @@ class LLM:
         llm = cls(name, m["model"], prov["base_url"], key, m.get("json_mode", "json_object"),
                   m.get("extra_body"), m.get("tool_mode", "native"), cache=m.get("cache"),
                   tools_extra_body=m.get("tools_extra_body"), timeout=float(m.get("timeout", 300)))
+        llm.api_style = m.get('api_style', prov.get('api_style', 'chat'))
+        if llm.api_style not in ('chat', 'responses'):
+            raise LLMError(f'模型 {name} 不支持的 api_style：{llm.api_style}')
         if m['provider'] == 'moonshot' and llm.base_url.rstrip('/') == 'https://api.moonshot.cn/v1':
             spare = os.environ.get(prov.get('fallback_api_key_env', ''), '') or prov.get('fallback_api_key')
             if isinstance(spare, str) and spare.strip() and spare != llm.api_key:
@@ -747,6 +758,11 @@ class LLM:
         estimate=self.__dict__.pop('_pending_context_estimate',None)
         if reported:
             u.prompt_tokens, u.completion_tokens = counts
+            # Some compatible gateways omit thinking tokens from completion_tokens
+            # but include them in total_tokens. Account for those tokens too.
+            total = getattr(usage, 'total_tokens', None)
+            if isinstance(total, int) and not isinstance(total, bool) and total > sum(counts):
+                u.completion_tokens = total - u.prompt_tokens
             if estimate and u.prompt_tokens:
                 self._context_token_ratio=max(getattr(self,'_context_token_ratio',0),u.prompt_tokens/estimate)
                 self.last_call.update(estimated_input_tokens=estimate,actual_input_tokens=u.prompt_tokens)
@@ -769,6 +785,8 @@ class LLM:
         思考内容（reasoning_content）只在要求带回的服务上保留，别的服务不认这个字段。"""
         out = []
         for m in messages:
+            if self.api_style != 'responses' and '_responses_items' in m:
+                m = {k: v for k, v in m.items() if k not in ('_responses_model', '_responses_items')}
             if "reasoning_content" in m and not (self.think_echo and m["reasoning_content"]):
                 m = {k: v for k, v in m.items() if k != "reasoning_content"}
             if "_cache" not in m:
@@ -877,7 +895,14 @@ class LLM:
             limits=NODE_REQUEST_LIMITS.get()
             deadline=budget.request_timeout(limits[0]) if limits and budget is not None else limits[0] if limits else None
             sent = True
-            resp = _completion_with_deadline(client,kwargs,deadline) if deadline is not None else client.chat.completions.create(**kwargs)
+            if self.api_style == 'responses':
+                from bonus_agent.responses_transport import as_chat_response
+                raw = (_completion_with_deadline(client,kwargs,deadline,self.api_style) if deadline is not None
+                       else _dispatch_completion(client,kwargs,self.api_style))
+                response_received = True
+                resp = as_chat_response(raw)
+            else:
+                resp = _completion_with_deadline(client,kwargs,deadline) if deadline is not None else client.chat.completions.create(**kwargs)
             response_received = True
             reported = self._usage(resp, t0)
             if budget is not None and reported:
@@ -1021,7 +1046,7 @@ class LLM:
         self.last_call = {**self.last_call, 'model': getattr(resp, 'model', self.model), 'thinking': think,
                           'response_id': getattr(resp, 'id', ''), 'request_id': getattr(resp, '_request_id', ''),
                           'finish_reason': reason, 'status': 'completed'}
-        if reason in {'length', 'content_filter'}:
+        if reason in {'length', 'content_filter'} or str(reason).startswith('provider_'):
             raise LLMError(f'{self.name} 输出未完成（finish_reason={reason}），未执行工具或应用结果')
 
     def chat_tools(self, messages: list[dict], tools: list[dict], *, temperature: float = 0.1,
@@ -1052,6 +1077,12 @@ class LLM:
         calls = [{"id": c.id, "name": c.function.name, "arguments": c.function.arguments or "{}"}
                  for c in (msg.tool_calls or [])]
         reply = {"content": msg.content or "", "tool_calls": calls, "reasoning": _reasoning(msg) if think else ""}
+        if self.api_style == 'responses':
+            reply['signed_message'] = {'role': 'assistant', 'content': reply['content'],
+                'tool_calls': [{'id': c['id'], 'type': 'function',
+                                'function': {'name': c['name'], 'arguments': c['arguments']}} for c in calls],
+                '_responses_model': self.model, '_responses_items': msg.responses_items}
+            return reply
         # Gemini signs the original assistant turn, including the location of the signature on parallel calls.
         if any(isinstance(extra := getattr(part, 'extra_content', None), dict) and extra.get('google')
                for part in [msg, *(msg.tool_calls or [])]):

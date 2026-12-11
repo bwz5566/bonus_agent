@@ -22,6 +22,22 @@ def proposal(quotes, level='primary', operation='calculation'):
         {'quote':q,'meaning':q,'kind':'policy','level':level,'operation':operation} for q in quotes]}
 
 
+def test_rule_review_accepts_list_detail_from_real_declared_counts_and_schema():
+    from bonus_agent.adaptive_compiler import source_semantic_recognizers
+    from bonus_agent.adaptive_source_semantics import actual_source_effect_witness, source_rule_review_instructions
+    units={'A':{'file':'policy.md','where':'2','text':'数据包含 4 名员工、6 笔订单、12 条回款、3 个品类和 3 条预发记录。'},
+           'B':{'file':'policy.md','where':'5','text':'| 表名 | 字段 | 唯一键 |\n| --- | --- | --- |\n| 人员 | 员工编号、姓名、计奖系数 | 员工编号 |'}}
+    witness=actual_source_effect_witness(units,source_semantic_recognizers())
+    assert any(isinstance(e.get('detail'),list) for effects in witness.values() for e in effects)
+    packet={'units':units,'program_verified_source_effects':{'units':witness}}
+    prompt=source_rule_review_instructions(packet)
+    assert '已确认的实际角色类别列别名' not in prompt
+    witness['C']=[{'effect':'role_category_alias_answer','detail':{'confirmed_category_aliases':{'A':'B'}}}]
+    assert '已确认的实际角色类别列别名' in source_rule_review_instructions(packet)
+    witness['C']=[{'effect':'role_table_unit_descriptor','detail':{'confirmed_category_aliases':{'A':'B'}}}]
+    assert '已确认的实际角色类别列别名' in source_rule_review_instructions(packet)
+
+
 @settings(max_examples=24,deadline=None)
 @given(document=st.sampled_from(['本说明','本补充文件','该文件','本通知','本约定']),
        verb=st.sampled_from(['仅补充','只说明','仅明确','只澄清']),

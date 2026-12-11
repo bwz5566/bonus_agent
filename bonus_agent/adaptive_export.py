@@ -284,6 +284,9 @@ def excel_expr(expr,refs,params,schedules,queries,period,fields=None):
         def calendar(x):return f'IF(AND(ISTEXT({x}),LEN({x})=6),DATE(VALUE(LEFT({x},4)),VALUE(RIGHT({x},2)),1),{x})'
         binary={'add':'+','sub':'-','mul':'*','div':'/','eq':'=','ne':'<>','lt':'<','le':'<=','gt':'>','ge':'>='}
         if op in binary:return '('+binary[op].join(a)+')'
+        if op=='date':
+            from bonus_core.engine.adaptive import iso_date_literal
+            return literal(iso_date_literal(expr['args'][0]))
         if op=='neg':return '(-'+a[0]+')'
         if op in ('abs','min','max','round','if','and','or','not'):return op.upper()+'('+','.join(a)+')'
         if op in ('year','month'):return op.upper()+'('+calendar(a[0])+')'

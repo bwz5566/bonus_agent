@@ -17,6 +17,7 @@ from decimal import Decimal as D, ROUND_HALF_UP, localcontext
 from fractions import Fraction as F
 import json
 import hashlib
+import re
 from typing import Any
 
 from bonus_core.data.table import to_date
@@ -171,8 +172,16 @@ OPERATORS={
     'eq':(2,2),'ne':(2,2),'lt':(2,2),'le':(2,2),'gt':(2,2),'ge':(2,2),
     'and':(2,None),'or':(2,None),'not':(1,1),'if':(3,3),'coalesce':(2,None),
     'is_missing':(1,1),'in':(1,None),'months_between':(2,2),'days_between':(2,2),
-    'month':(1,1),'year_month':(1,1),'year':(1,1),'quarter':(1,1),'concat':(1,None),'casefold':(1,1),'in_period':(1,1),
+    'month':(1,1),'year_month':(1,1),'year':(1,1),'quarter':(1,1),'concat':(1,None),'casefold':(1,1),'in_period':(1,1),'date':(1,1),
 }
+
+
+def iso_date_literal(value,*,owner='project_policy'):
+    """An explicit, unambiguous day constant; never coerce IDs or ratios."""
+    if isinstance(value,str) and re.fullmatch(r'[0-9]{4}-[0-9]{2}-[0-9]{2}',value):
+        try:return date.fromisoformat(value)
+        except ValueError:pass
+    raise ProgramError(f'日期常量须为真实合法的 YYYY-MM-DD 字符串，收到 {value!r}；不要猜测年月、编号或数值的日期含义',owner=owner,kind='contract')
 AGGREGATES={'sum','avg','count','count_distinct','unique','min','max','exists'}
 PERIOD_VALUES={'month','start','end','year_start','month_number','year'}
 QUERY_KEYS={'dataset','aggregate','match','where','value','empty','nulls','duplicates'}
@@ -422,6 +431,9 @@ class CalculationProgram:
                 hint='；in_period仅接受一个实际日期或年月表达式，自动使用当前核算期' if op=='in_period' else ''
                 raise ProgramError(f'运算 {op} 参数数量不符：需要{expected}个，收到{len(args)}个{hint}',owner=owner,kind='contract',
                     details={'operator':op,'minimum_arguments':low,'maximum_arguments':high,'received_arguments':len(args),'actual_expression':expr})
+            if op=='date':
+                iso_date_literal(args[0],owner=owner)
+                return set()
             # A typed YYYYMM field compared with a full-month-aligned
             # period date is a month-grain comparison, not an arbitrary
             # text/date comparison. Normalize the actual static anchor.
@@ -526,6 +538,7 @@ class CalculationProgram:
                 return None
             a=[val(x) for x in args]
             if op=='is_missing':return a[0] is None
+            if op=='date':return iso_date_literal(a[0])
             if op=='not':return not self._bool(a[0])
             if op in ('eq','ne','in'):
                 same=lambda x,y:(type(x)==type(y) or _number(x) and _number(y)) and x==y

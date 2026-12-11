@@ -5,6 +5,11 @@
 # 注意：调用云端 API 时，只使用脱敏后的规则文档和数据。
 
 providers:
+  openai:
+    base_url: https://api.openai.com/v1
+    api_key_env: OPENAI_API_KEY
+    require_api_key: true
+    api_style: responses
   gemini:
     base_url: https://generativelanguage.googleapis.com/v1beta/openai/
     api_key_env: GEMINI_API_KEY
@@ -57,6 +62,50 @@ default: deepseek-flash
 # 千问 3.5 及以后的模型默认可能开启思考模式，抽取时统一关闭（enable_thinking: false），
 # 否则耗时和 tokens 会明显增加，且部分模型思考模式下不支持 JSON 输出。
 models:
+  gpt-6.1-terra:
+    provider: openai
+    model: gpt-6.1-terra
+    json_mode: json_object
+    extra_body: {reasoning_effort: low}
+    think: {reasoning_effort: high}
+    json_with_thinking: true
+    checker: gpt-6.1-terra-review
+    checker_required: true
+    recovery_mode: inline
+    workflow_mode: staged
+    max_input_tokens: 160000
+    max_history_chars: 80000
+  gpt-6.1-terra-review:
+    provider: openai
+    model: gpt-6.1-terra
+    json_mode: json_object
+    extra_body: {reasoning_effort: high}
+    think: {reasoning_effort: high}
+    json_with_thinking: true
+    basis_review_split: true
+    basis_review_reasoning_effort: high
+  gpt-6.2-sol:
+    provider: openai
+    model: gpt-6.2-sol
+    json_mode: json_object
+    extra_body: {reasoning_effort: low}
+    think: {reasoning_effort: high}
+    json_with_thinking: true
+    checker: gpt-6.2-sol-review
+    checker_required: true
+    recovery_mode: inline
+    workflow_mode: staged
+    max_input_tokens: 160000
+    max_history_chars: 80000
+  gpt-6.2-sol-review:
+    provider: openai
+    model: gpt-6.2-sol
+    json_mode: json_object
+    extra_body: {reasoning_effort: high}
+    think: {reasoning_effort: high}
+    json_with_thinking: true
+    basis_review_split: true
+    basis_review_reasoning_effort: high
   gemini-4-hydrogen:
     provider: gemini
     model: gemini-4-hydrogen
@@ -259,6 +308,7 @@ models:
 # 3.6 和 3.5 同尺寸各一个，用来看新一代是否明显更好；稠密 27B 和 MoE 35B-A3B 部署成本不同。
 candidates: [qwen3.6-35b-a3b, qwen3.6-27b, qwen3.5-35b-a3b, qwen3.5-27b]
 groups:
+  model_comparison: [gpt-6.1-terra, gpt-6.2-sol, gemini-4-hydrogen]
   open: [qwen3.6-35b-a3b, qwen3.6-27b, qwen3.5-35b-a3b, qwen3.5-27b, qwen3.5-122b-a10b]
   reference: [qwen3-vl-plus, qwen3.6-flash]
   deepseek: [deepseek-flash, deepseek-v4-pro]

@@ -103,3 +103,44 @@ def validated_resolution(record,uid,source,preflight):
     selected=current['units'][uid]
     if fingerprint(selected)!=record.get('selected_digest') or fingerprint(selected)!=fingerprint(record.get('selected')):return None
     return selected
+def accepted_source_audit_units(units, response, preflight):
+    """Retain only independently returned, individually validated units.
+
+    A whole packet failure does not invalidate unrelated units, but a unit
+    that has not been returned or cannot pass the current production gate
+    must stay pending. The caller still validates the complete assembled
+    packet before accepting a source audit.
+    """
+    from copy import deepcopy
+    from bonus_core.engine.adaptive import ProgramError
+    values=response.get('units') if isinstance(response,dict) else None
+    if not isinstance(values,dict) or set(values)-set(units):return {},{}
+    accepted={};failed={}
+    for uid,unit in units.items():
+        if uid not in values:continue
+        candidate={'units':{uid:deepcopy(values[uid])}}
+        try:preflight({uid:unit},candidate)
+        except ProgramError as exc:failed[uid]=exc.diagnostic();continue
+        except (ValueError,TypeError,KeyError,IndexError):continue
+        accepted[uid]=candidate['units'][uid]
+    # Do not hide a cross-unit conflict if every individual unit passes.
+    if set(accepted)==set(units):return {},failed
+    return accepted,failed
+
+
+def narrow_source_audit_packet(packet, pending):
+    """Keep exact per-unit evidence and native context for the reduced scope."""
+    from copy import deepcopy
+    from bonus_agent.adaptive_source_semantics import select_native_context_links,select_native_table_row_scope
+    result=deepcopy(packet);selected=set(pending);result['units']=deepcopy(pending)
+    for k,v in list(result.items()):
+        if k=='units' or not isinstance(v,dict):continue
+        if k=='program_verified_native_source_contexts':
+            result[k]=select_native_context_links(v,selected)
+        elif k=='program_verified_native_table_row_scope':
+            result[k]=select_native_table_row_scope(v,selected)
+        elif isinstance(v.get('units'),dict):
+            result[k]={**v,'units':{u:e for u,e in v['units'].items() if u in selected}}
+        elif k.startswith(('program_verified_','program_observed_','actual_source_rechecks')):
+            result[k]={u:e for u,e in v.items() if u in selected}
+    return result

@@ -57,3 +57,25 @@ def test_repeated_malformed_compile_response_switches_only_current_node_to_reaso
     state=rv.state_of(cs.load_case(out));events=[e for e in state['events'] if e['node']==target+'/协议恢复']
     assert len(events)==2 and events[-1]['result']['actual_protocol']['alternate_model']=='fixture-reasoning'
     assert state['receipts'][target]['reviewer']=='fixture-independent' and state['receipts'][target]['status']=='PASS'
+
+
+def test_real_source_audit_retry_keeps_valid_siblings_in_formal_runner(tmp_path):
+    contracts=Contracts();contracts.bad_gross=False;seen=[];target=[None];failed=[None]
+    def reviewer(messages):
+        payload=json.loads(messages[-1]['content']);node=payload['current_node'];reply=contracts.reviewer(messages)
+        value=json.loads(reply) if isinstance(reply,str) else reply
+        if node.startswith('adaptive/source_obligation_audit/') and len(payload['input'].get('units',{}))>1 and target[0] is None:
+            uid=next((u for u,p in value['units'].items() if p.get('clauses')),None)
+            if uid:
+                target[0]=node;failed[0]=uid;seen.append(set(payload['input']['units']))
+                value['units'][uid]['clauses'][0]['quote']='不存在的原文';return json.dumps(value,ensure_ascii=False)
+        elif node==target[0]:seen.append(set(payload['input']['units']))
+        return reply
+    primary=FakeLLM(contracts.primary,name='fixture-flash');primary.checker_llm=FakeLLM(reviewer,name='fixture-independent')
+    files=_write_sources(tmp_path/'materials');out=tmp_path/'case'
+    result=run_agent(primary,files,out,scenario=SimpleNamespace(execution=ADAPTIVE_MODE,files=[],rule_store=None),period='2027-01',max_steps=300)
+    assert result.status=='AWAITING_TOTAL_CONFIRMATION',result.error
+    assert len(seen)==2 and len(seen[0])>1 and seen[1]=={failed[0]}
+    state=rv.state_of(cs.load_case(out));events=[e for e in state['events'] if e['node']==target[0]+'/actual_unit_progress']
+    assert len(events)==1 and set(events[0]['result']['retained_units'])==seen[0]-seen[1]
+    assert any(v.get('partial_source_response') for v in state['source_obligation_audits'].values())

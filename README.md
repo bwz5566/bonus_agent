@@ -184,6 +184,18 @@ Set-Location D:\hy_project\bonus_agent
 
 可选 Gemini：在 `config/secrets.yaml` 填写 `providers.gemini.api_key` 或设置 `GEMINI_API_KEY`（[Google AI Studio](https://aistudio.google.com/apikey)），运行 `.\tools\restart-local.ps1 -Model gemini-4-hydrogen`。切回 DeepSeek 使用 `-Model deepseek-flash`。
 
+可选 OpenAI：在本机 `config/secrets.yaml` 填写 `providers.openai.api_key` 或设置 `OPENAI_API_KEY`，使用官方 Responses API（非 Chat Completions），可运行：
+
+```powershell
+.\tools\restart-local.ps1 -Model gpt-6.1-terra
+# 或
+.\tools\restart-local.ps1 -Model gpt-6.2-sol
+```
+
+两种 OpenAI 配置均由所选模型编制、同模型的新独立会话深度复核，原有确定性计算及预算保护不变。默认仍为 DeepSeek，切换模型时建议新建隔离案卷做对照，避免把旧合同或旧模型审批作为新模型能力证据。真实接口可用并不意味着全流程核算通过。
+
+不使用业务文件的工具/纠错能力对照（须先设置相应环境变量）：`python -m tools.compare_model_autonomy --out analysis/model_probe_new`。结果记录为本地 JSON，不是完整财务验收。
+
 ### 其他模型
 
 Kimi 的可选恢复接口保留，但 `deepseek-flash`、`deepseek-flash-pro` 和 Gemini 的默认路由均不装载该模型，即使本机已有 Moonshot 密钥也不会自动调用。后续若出现独立确认的真实卡点，再明确启用相应恢复配置。原有独立金额复核和财务确认仍走各自阶段。

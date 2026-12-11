@@ -708,7 +708,9 @@ def source_rule_review_instructions(packet):
         focused.append('实际补充说明的非替代边界：本句的主语是文档、动作是仅补充某一口径且不替代其他制度；protected_topics中的冻结、计算基数等只是被保留的原制度主题，不是本句发出的扣款或新公式。登记为source/validation，后续按实际原件分别核验、执行其他规则；若同段另有真实金额动作须保留，不得把其他真实条款省略或授权缺失口径。')
     if any(e.get('effect')=='role_table_unit_descriptor' for effects in packet.get('program_verified_source_effects',{}).get('units',{}).values() for e in effects):
         focused.append('实际制度表描述：程序已核对本行的连续实际描述表头、唯一原生制度表标题、角色行、类别列及明确默认单位。此行没有实际费率数值。审查用source/binding/table描述来源，或用person/parameter/table描述同一单位的消费，均可；唯一执行消费为roster/person/parameter（仅该实际表的裸数单位元数据）。程序保留合法审查表述，不因这两个内部标签互相覆盖或重复修订。核对实际范围和单位是否一致；具体费率只从原生制度表的实际单元格读取并验证完整角色份额，明示单位优先；真正冲突仍须解决，其他数值和规则不受影响。')
-    if any(e.get('effect')=='role_category_alias_answer' or e.get('detail',{}).get('confirmed_category_aliases')
+    # Evidence detail is effect-specific: declared source counts and physical
+    # schema manifests are lists, while a proven role alias is an object.
+    if any(e.get('effect')=='role_category_alias_answer' or (isinstance(e.get('detail'),dict) and e['detail'].get('confirmed_category_aliases'))
            for effects in packet.get('program_verified_source_effects',{}).get('units',{}).values() for e in effects):
         focused.append('已确认的实际角色类别列别名：程序核对了本批真实答复、精确原文位置、唯一原生制度表、完整实际类别域和实际物理列号。答复只影响证明所列制度表的类别比例列选择，实际执行责任为roster/person/parameter，不是提出问题时所在的销售主集合节点。保留答复原文，不生成新的费率列或复制到其他部门；同一已证实的列名差异不需再次提问。真实不同列、费率或适用范围冲突仍须指出实际原件。')
     if any(e.get('effect')=='recipient_role_product_policy' for effects in packet.get('program_verified_source_effects',{}).get('units',{}).values() for e in effects):

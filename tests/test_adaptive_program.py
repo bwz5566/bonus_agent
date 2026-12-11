@@ -76,6 +76,25 @@ def test_different_keys_sources_indicator_roles_and_same_name_identities():
     assert s['residual']==0 and s['allocated']+s['pending']==b['pool']
 
 
+def test_explicit_iso_date_literal_query_includes_boundaries_refunds_and_zero_without_text_coercion():
+    from bonus_agent.adaptive_export import excel_expr
+    c,ds,params,plan,_=fixture()
+    c.sheets['S6']=Sheet('S6','payments.xlsx','payments',[('Contract','Date','Amount'),
+        ('0007','2027-01-01',100),('0007','2027-01-31',-20),('0007','2026-12-31',300),('0007','2027-02-01',400)])
+    ds['payments']={'label':'付款','fields':{k:{'kind':v,'nullable':False} for k,v in {'agreement':'id','date':'date','amount':'money'}.items()},
+        'sources':[{'sheet':'S6','header_row':1,'columns':{'agreement':'A','date':'B','amount':'C'}}],
+        'grain':{'kind':'detail','keys':[],'duplicates':'error','rules':[]},'rules':[]}
+    start=op('date','2027-01-01');end=op('date','2027-01-31')
+    plan['metrics']['window']={'label':'时间区间付款净额','expr':query('payments','sum',fld('amount'),match={'agreement':key('agreement')},
+        where=op('and',op('ge',fld('date'),start),op('le',fld('date'),end)),empty='zero'),'type':'number','owner':'project_policy','rules':[]}
+    p=CalculationProgram(compile_inputs(c,ds,params,{},period='202701'),plan,'2027-01');b=p.basis()
+    assert {r['key_values']['agreement']:r['metrics']['window'] for r in b['projects'].values()}=={'0007':D(80),'0008':D(0)}
+    assert excel_expr(start,{},{},{},{},'2027-01')=='DATE(2027,1,1)'
+    for bad in ('2027-01','2027-02-30',202701,'001',{'field':'date'}):
+        invalid=deepcopy(plan);invalid['metrics']['window']['expr']['query']['where']['args'][0]['args'][1]=op('date',bad)
+        with pytest.raises(ProgramError,match='日期常量'):CalculationProgram(compile_inputs(c,ds,params,{},period='202701'),invalid,'2027-01')
+
+
 def test_direct_roster_without_pending_needs_no_label_and_no_extra_rounding():
     from bonus_core.engine.adaptive import personal_program_inputs
     c,ds,params,plan,_=fixture();p=CalculationProgram(compile_inputs(c,ds,params,{},period='202701'),plan,'2027-01');b=p.basis()

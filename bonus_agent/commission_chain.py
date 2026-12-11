@@ -89,7 +89,7 @@ def model_route_profile(llm,seen=()):
     """Only fingerprints of actual model/behavior settings, never credentials."""
     if llm is None or id(llm) in seen:return None
     fields=('base_url','think_body','extra_body','json_mode','think_max_tokens','think_timeout','timeout','think_echo','cache',
-            'max_input_tokens','min_request_seconds','fixed_temperature','json_with_thinking','vision','vision_declared','basis_review_reasoning_effort')
+            'max_input_tokens','min_request_seconds','fixed_temperature','json_with_thinking','vision','vision_declared','basis_review_reasoning_effort','api_style')
     return {'name':llm.name,'model':llm.model,'settings':fingerprint({k:getattr(llm,k,None) for k in fields}),
             'routes':{role:model_route_profile(getattr(llm,role,None),(*seen,id(llm))) for role in ('checker_llm','think_llm','vision_llm','repair_llm')}}
 
@@ -2293,8 +2293,13 @@ def run_chain(llm,paths,out,*,scenario,period=None,answers=None,resume=True,max_
                         if nrows:=select_native_table_row_scope(native_rows,pending):audit_input['program_verified_native_table_row_scope']=nrows
                     _,old_failure=prior_local_repair(audit_task,owner,audit_key)
                     audit_feedback=dump(old_failure) if old_failure else ''
-                    audit_failures=set()
-                    for audit_attempt in range(SOURCE_REVIEW_ATTEMPTS) if pending else ():
+                    audit_failures=set();stalled_attempts=0
+                    # An independently reviewed and locally valid sibling must
+                    # not be recompiled just because a different unit failed.
+                    # Each progress-making shrink gets its own bounded retry
+                    # window; no-progress and the shared job budget still stop.
+                    from bonus_agent.adaptive_source_recovery import accepted_source_audit_units,narrow_source_audit_packet
+                    for audit_attempt in range(SOURCE_REVIEW_ATTEMPTS*len(pending)) if pending else ():
                         # Not supplied with `candidate` or a previous answer.
                         # The independent reviewer derives its own duties from
                         # the actual source quotes before seeing Flash's work.
@@ -2310,7 +2315,7 @@ def run_chain(llm,paths,out,*,scenario,period=None,answers=None,resume=True,max_
                             except ProgramError as exc:
                                 if exc.details.get('failure_code') not in ('already_authorized_source_decision','false_parameter_table_absence','progressive_amount_endpoint_not_decisive'):raise
                                 audit_feedback=dump(exc.diagnostic());event(audit_task,False,{'diagnostic':exc.diagnostic(),'attempt':audit_attempt+1,'action':'当前实际原件已提供问题所称缺项，只重编本规则片段，不需要财务答复'})
-                                check_source_retry(audit_failures,exc,raw,audit_attempt,audit_task)
+                                check_source_retry(audit_failures,exc,raw,stalled_attempts,audit_task);stalled_attempts+=1
                                 continue
                         raw.pop('questions',None)
                         try:
@@ -2319,7 +2324,28 @@ def run_chain(llm,paths,out,*,scenario,period=None,answers=None,resume=True,max_
                         except ProgramError as exc:
                             audit_feedback=dump(exc.diagnostic())
                             event(audit_task,False,{'diagnostic':exc.diagnostic(),'attempt':audit_attempt+1})
-                            check_source_retry(audit_failures,exc,raw,audit_attempt,audit_task)
+                            accepted,failed_units=accepted_source_audit_units(pending,raw,preflight_rule_candidate)
+                            if accepted:
+                                # Persist genuine independent response subsets,
+                                # not an invented whole-packet PASS. The full
+                                # assembled audit still receives normal preflight.
+                                for uid,selected in accepted.items():
+                                    partial={'units':{uid:copy.deepcopy(selected)}}
+                                    partial_key=fingerprint({'parent':audit_key,'unit':unit_keys[uid],
+                                        'response':source_review_proof['response_digest'],'proposal':partial})
+                                    audits[partial_key]={'proposal':jsonable(partial),'digest':fingerprint(partial),'reviewer':checker.name,
+                                        'unit_keys':{uid:unit_keys[uid]},'audit_policy':AUDIT_VERSION,'semantic_review':source_review_proof,
+                                        'partial_source_response':{'parent_audit':audit_key,'actual_unit':uid,'selected_digest':fingerprint(selected)}}
+                                    recovered[uid]=selected;recovered_evidence[uid]={'audit':partial_key,'actual_prior_digest':fingerprint(partial),'historical':False}
+                                pending={uid:unit for uid,unit in pending.items() if uid not in accepted}
+                                audit_input=narrow_source_audit_packet(audit_input,pending)
+                                audit_feedback=dump({'actual_remaining_unit_failures':failed_units,'actual_pending_units':list(pending),
+                                    'instruction':'只修复仍未通过的实际原文单元，不再编制已验证的其他单元；仍须完整保留本单元的全部义务。'})
+                                event(audit_task+'/actual_unit_progress',True,{'retained_units':list(accepted),'pending_units':list(pending),
+                                    'actual_response_digest':source_review_proof['response_digest'],'local_failures':failed_units})
+                                audit_failures.clear();stalled_attempts=0
+                                continue
+                            check_source_retry(audit_failures,exc,raw,stalled_attempts,audit_task);stalled_attempts+=1
                             continue
                         audits[audit_key]={'proposal':jsonable(source_audit),'digest':fingerprint(source_audit),'reviewer':checker.name,'unit_keys':unit_keys,'recovered_unit_receipts':recovered_evidence,
                             'actual_source_effect_digest':source_proof.get('digest') if isinstance(source_proof,dict) else None,'audit_policy':AUDIT_VERSION,'semantic_review':source_review_proof}
