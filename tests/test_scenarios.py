@@ -427,6 +427,8 @@ def test_cli_scenarios_publish_compute(tmp_path, reg, capsys):
 
 # ---------------- 网页 ----------------
 def test_web_scenario_author_publish_and_compute(tmp_path, monkeypatch):
+    # Exercise the release lifecycle with an explicitly enabled synthetic pack.
+    monkeypatch.setattr("bonus_agent.web.WEB_CASE_SCENARIOS", ("demo_quarter",))
     pytest.importorskip("fastapi")
     from fastapi.testclient import TestClient
     from bonus_agent.llm import FakeLLM

@@ -115,7 +115,7 @@ def test_review_fix_is_recorded_once_in_chat(tmp_path, monkeypatch):
     from fastapi.testclient import TestClient
     c = TestClient(app)
     c.sids = {}
-    cid = post(c, store, "/cases", {"name": "口径单"}).headers["location"].split("/")[-1].split("?")[0]
+    cid = post(c, store, "/cases", {"name": "口径单", "scenario": "other_bonus", "award_target": "季度奖"}).headers["location"].split("/")[-1].split("?")[0]
     (store.dir(cid) / "materials" / "a.md").write_text("规则", encoding="utf8")
     monkeypatch.setattr(web.rv, "instruction", lambda out: "改正：甲组费率应为 3%")
     monkeypatch.setattr(web.rv, "mark_sent", lambda out: None)

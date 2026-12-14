@@ -44,7 +44,7 @@ def test_staged_total_confirmation_requires_role_csrf_and_current_digest(env, mo
     from bonus_agent.recovery import fingerprint
     from bonus_agent import case
     app,store,scripts,c,_=env
-    response=post(c,store,'/cases',{'name':'分阶段核算'})
+    response=post(c,store,'/cases',{'name':'分阶段核算','scenario':'other_bonus','award_target':'季度奖'})
     cid=response.headers['location'].split('/')[-1].split('?')[0]
     ws=reviewed(make_workspace(store.dir(cid)/'materials'));out=store.dir(cid)/'out'
     save_staged_case(ws,out)
@@ -123,6 +123,59 @@ def post(c, store, url, data=None, files=None, user="alice"):
 def wait(app, cid):
     app.state.runner.jobs[cid].thread.join(30)
     return app.state.runner.jobs[cid]
+
+
+def test_new_case_menu_and_creation_use_only_supported_scenarios(env):
+    import re
+    _, store, _, client, _ = env
+    # Unverified packs must not even be parsed when building the menu.
+    unused = store.root / "scenarios" / "untested"
+    unused.mkdir(parents=True)
+    (unused / "scenario.yaml").write_text("bad: [", encoding="utf8")
+    home = as_(client, "alice").get("/").text
+    choices = re.search(r"<select name='scenario'>(.*?)</select>", home, re.S).group(1)
+    allowed = ["sales_commission", "other_bonus"]
+    assert re.findall(r"<option value='([^']*)'", choices) == allowed
+    assert re.findall(r"href='/scenarios/([^']+)'", home) == allowed
+    assert "第三事业群提成奖" in choices and "其他奖金计算（自适应）" in choices
+    for sid in ("annual_bonus", "department_commission", "eng_dev_bonus", "untested", "", None):
+        data = {"name": "旧页面"}
+        if sid is not None:
+            data["scenario"] = sid
+        response = post(client, store, "/cases", data)
+        assert response.status_code == 400 and "重新选择" in response.text
+    assert not list((store.root / "cases").iterdir())
+    for sid in allowed:
+        data = {"scenario": sid, "name": "新建", "mode": "author", "period": "2026Q3", "memory": "1"}
+        if sid == "other_bonus":
+            data.update(award_target="业绩贡献奖", organization_scope="独立部门")
+        response = post(client, store, "/cases", data)
+        assert response.status_code == 303
+        meta = store.meta(response.headers["location"].rsplit("/", 1)[1])
+        assert meta["scenario"] == sid and meta["memory"] == (sid == "sales_commission")
+        assert meta["organization_scope"] == ("第三事业群" if sid == "sales_commission" else "独立部门")
+
+
+def test_retired_scenarios_keep_existing_cases_readable(env):
+    _, store, _, client, _ = env
+    for sid in ("annual_bonus", "department_commission", "eng_dev_bonus", None):
+        cid = store.create("历史案卷", "张会计", sid)
+        before = store.meta(cid)
+        assert as_(client, "alice").get(f"/cases/{cid}").status_code == 200
+        assert store.meta(cid) == before
+        assert f"/cases/{cid}" in client.get("/").text
+
+
+def test_award_in_wrong_scene_shows_the_fix_in_the_browser(env):
+    _, store, _, client, _ = env
+    as_(client, "alice")
+    fields = {"csrf": store.csrf(client.sids["alice"]), "name": "业绩奖励",
+              "scenario": "sales_commission", "award_target": "销售额业绩贡献奖"}
+    response = client.post("/cases", data=fields, headers={"Accept": "text/html"})
+    assert response.status_code == 400 and "text/html" in response.headers["content-type"]
+    assert "案卷尚未创建" in response.text and "其他奖金计算（自适应）" in response.text
+    assert "编制" in response.text and "清空“本次奖项”" in response.text
+    assert not list((store.root / "cases").iterdir())
 
 
 def test_historical_experience_can_be_searched_and_withdrawn_without_rewriting_financial_history(env):
@@ -301,7 +354,7 @@ def test_web_rounds_confirm_and_template(env):
     assert post(c, store, "/cases", {"name": "Q3"}, user="carol").status_code == 403
     as_(c, "alice")
     assert c.post("/cases", data={"name": "Q3", "csrf": "x"}).status_code == 403   # 防伪码不对
-    r = post(c, store, "/cases", {"name": "2026 Q3 季度奖"})
+    r = post(c, store, "/cases", {"name": "2026 Q3 季度奖", "scenario": "other_bonus", "award_target": "季度奖"})
     fresh = r.headers["location"].split("/")[-1].split("?")[0]
     assert store.meta(fresh)['execution']=='adaptive'
     # The rest is the legacy-author/confirmed-template compatibility

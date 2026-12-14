@@ -51,6 +51,9 @@ from bonus_agent.adaptive_limits import DEFAULT_MODEL_STEPS, MAX_STEP_CONTINUATI
 
 ROLES = {"editor": "传材料、答复问题、运行、按模板计算", "approver": "确认结果、发布规则版本"}
 MODES = {"author": "编制", "compute": "计算"}
+# Restrict new Web cases only. Existing cases still resolve their own packs,
+# versions and memory through the complete registry.
+WEB_CASE_SCENARIOS = ("sales_commission", "other_bonus")
 PH = "如 2026-09；季度 2026Q3；年 2026；起止 2026-07~2026-09"     # 核算期间的写法提示
 COOKIE = "bonus_session"
 SESSION_SECONDS = 8 * 3600       # 登录 8 小时后要重新登录
@@ -1258,10 +1261,13 @@ def create_app(root: str | Path, llm_factory: Callable[[], object], *, max_paral
         return RedirectResponse(f"/cases/{cid}" + (f"?msg={msg}" if msg else ""), status_code=303)
 
     def scenarios() -> tuple[list, str]:
-        try:
-            return registry.list(), ""
-        except ScenarioError as err:          # 某个场景包写错了：照样能打开案卷，页面上说明
-            return [], str(err)
+        available, errors = [], []
+        for sid in WEB_CASE_SCENARIOS:
+            try:
+                available.append(registry.get(sid))
+            except ScenarioError as err:
+                errors.append(str(err))
+        return available, "；".join(errors)
 
     def scenario_label(m: dict) -> str:
         sid = m.get("scenario")
@@ -1294,23 +1300,23 @@ def create_app(root: str | Path, llm_factory: Callable[[], object], *, max_paral
                         f"<td class='mut'>{e(sc.description)}</td></tr>" for sc in scs)
         options = "".join(f"<option value='{e(sc.id)}'>{e(sc.display_name)}</option>" for sc in scs)
         new = form("/cases", "<p><input type='text' name='name' placeholder='如 2026 年 9 月提成' required></p>"
-                             "<p>场景 <select name='scenario'>" + options + "<option value=''>通用（不分场景，自适应）</option></select> "
+                             "<p>场景 <select name='scenario'>" + options + "</select> "
                              "<label><input type='radio' name='mode' value='author' checked> 编制：智能体读材料起草规则</label> "
                              "<label><input type='radio' name='mode' value='compute'> 计算：按已发布的规则版本直接算</label></p>"
                              "<p>本次奖项 <input type='text' name='award_target' maxlength='100' placeholder='其他奖时填写一个具体奖项名称'> "
-                             "<span class='mut'>选择其他奖编制时必填。只核算该奖项，独立审核完整制度中的适用和不适用规则；不沿用其他奖的记忆。</span></p>"
+                             "<span class='mut'>第三事业群提成奖请留空。编制其他奖金时请填写一个具体奖项，例如“销售额业绩贡献奖”。</span></p>"
                              "<p>所属事业群/部门 <input type='text' name='organization_scope' maxlength='100' placeholder='如 第二事业群/工程部'> "
-                             "<span class='mut'>第三事业群提成奖仅使用该事业群的规则。其他部门请选择独立核算并填写实际组织；不继承其他部门的费率、历史答复和审批。</span></p>"
+                             "<span class='mut'>其他部门请选择“其他奖金计算（自适应）”和“编制”，并填写实际部门。本次只用本案的材料和答复。</span></p>"
                              f"<p>核算期间 <input type='text' name='period' placeholder='{PH}' style='max-width:22em'> "
                              "<span class='mut'>所有新编制奖金使用同一自适应流程，必须明确本次核算期间。可先填写，也可在上传后采用材料中明确写出的期间。</span></p>"
                              "<p><label class='mut'><input type='checkbox' name='memory' value='1' checked> 编制时参考场景记忆"
                              "（以前确认过的口径；评测时可取消）</label></p>"
-                             "<p><button>新建案卷</button></p>", u["csrf"]) if "editor" in u["roles"] else ""
+                             "<p><button>新建案卷</button></p>", u["csrf"]) if "editor" in u["roles"] and scs else ""
         body = (f"<h1>案卷</h1><section><div class='wrap'><table><tr><th>名称</th><th>场景</th><th>状态</th><th>创建</th></tr>{rows}</table></div>"
                 + ("" if rows else "<p class='mut'>还没有案卷</p>") + "</section>"
                 + f"<section><h2>场景</h2>" + (f"<p class='bad'>{e(bad)}</p>" if bad else "")
                 + f"<div class='wrap'><table><tr><th>场景</th><th>最新规则版本</th><th>说明</th></tr>{srows}</table></div>"
-                  f"<p class='mut'>场景包放在 {e(store.root / 'scenarios')}（每个场景一个文件夹：scenario.yaml、guide.md 场景说明）</p></section>"
+                  "<p class='mut'>这里列出可新建的场景。历史案卷仍可从上方列表打开。</p></section>"
                 + (f"<section><h2>新建</h2>{new}</section>" if new else ""))
         return page("案卷", body, u)
 
@@ -1323,6 +1329,8 @@ def create_app(root: str | Path, llm_factory: Callable[[], object], *, max_paral
             raise HTTPException(400, "请填写名称")
         sid, mode = str(f.get("scenario", "")).strip() or None, str(f.get("mode", "author"))
         try:
+            if sid not in WEB_CASE_SCENARIOS:
+                raise ValueError("该场景已停止新建或尚未选择。请返回首页刷新后重新选择场景。已有案卷可从列表打开。")
             from bonus_agent.award_scope import normalize_target
             from bonus_agent.scenarios.scope import normalize_organization
             target=normalize_target(f.get('award_target'))
@@ -1330,13 +1338,13 @@ def create_app(root: str | Path, llm_factory: Callable[[], object], *, max_paral
             if mode=='author' and sid=='other_bonus' and not target:
                 raise ValueError('其他奖请填写本次要核算的一个具体奖项名称，避免把整份制度中的多个奖金重复计算。')
             if target and (sid!='other_bonus' or mode!='author'):
-                raise ValueError('独立奖项名称只用于其他奖金编制；提成奖仍按原场景核算。')
+                raise ValueError('已填写“本次奖项”。请选“其他奖金计算（自适应）”和“编制”。若要核算第三事业群提成奖，请清空“本次奖项”。')
             period = norm_period(f.get("period"))
             scene=None
             if sid:
                 scene=registry.get(sid)
                 if scene.business_scope and organization and organization!=scene.organization_scope:
-                    raise ValueError(f'所选场景仅适用「{scene.organization_scope}」，请更正组织或选择其他事业群/部门独立核算。')
+                    raise ValueError(f'所选场景仅适用「{scene.organization_scope}」。其他部门请选择“其他奖金计算（自适应）”和“编制”，并填写本次奖项。')
                 if scene.business_scope:organization=scene.organization_scope
                 if organization and not scene.business_scope and not scene.independent_scope and sid!='other_bonus':
                     raise ValueError('所选共享场景未配置实际组织范围，请选择独立部门核算或正确的专用场景。')
@@ -1347,6 +1355,11 @@ def create_app(root: str | Path, llm_factory: Callable[[], object], *, max_paral
             cid = store.create(name, u["display"], sid, mode, memory=f.get("memory") == "1" and not target and not (scene and scene.independent_scope),
                                period=period,execution='adaptive' if mode=='author' else None,award_target=target,organization_scope=organization)
         except (ScenarioError, ValueError) as err:
+            if "text/html" in request.headers.get("accept", ""):
+                return HTMLResponse(page("请核对新建信息",
+                    f"<section><h1>案卷尚未创建</h1><p class='warn'>{e(err)}</p>"
+                    "<p>可以用浏览器的后退按钮修改，或<a href='/'>返回首页</a>重新填写。</p></section>", u),
+                    status_code=400)
             raise HTTPException(400, str(err)) from None
         return back(cid)
 
