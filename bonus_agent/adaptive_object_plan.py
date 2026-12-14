@@ -14,7 +14,8 @@ from bonus_agent.adaptive_source_assertions import physical_schema_manifest, ref
 from bonus_core.engine.adaptive import ProgramError
 
 
-_OBJECT_FIRST = re.compile(r'(?:先|首先)(?:在|按|以)([\u3400-\u9fffA-Za-z0-9_\-]{1,30}?)(?:层|粒度|维度)(?:独立|分别)?(?:计算|核算|计奖)')
+_OBJECT_FIRST = re.compile(r'(?:先|首先)(?:在|按|以)([\u3400-\u9fffA-Za-z0-9_\-]{1,30}?)(?:层|粒度|维度|逐笔|逐项)(?:独立|分别)?(?:计算|核算|计奖)')
+_OBJECT_EACH = re.compile(r'^(?:每份|每笔|每个|每项)([\u3400-\u9fffA-Za-z0-9_\-]{1,30}?)(?:独立|分别)(?:核算|计算|计奖)(?:后|再|然后)')
 
 
 def source_plan(catalog, inventory, rules):
@@ -28,7 +29,7 @@ def source_plan(catalog, inventory, rules):
         # Use actual executable rule quotations, not headings, examples or
         # amounts from a reference workbook. Do not infer from a people field.
         if not re.match(r'^(?:例如|举例|假设|示例)',q):
-            if m:=_OBJECT_FIRST.search(q):
+            if m:=_OBJECT_FIRST.search(q) or _OBJECT_EACH.search(q):
                 labels.setdefault(m[1],[]).append(origin);ordering.append(origin)
             elif re.search(r'(?:先|再|然后|之后).{0,40}(?:计算|核算|计奖|汇总|归属|发放|分配)',q) and re.search(r'层|粒度|维度|逐|按|每',q):
                 ordering.append(origin)
@@ -59,7 +60,11 @@ def source_plan(catalog, inventory, rules):
     if ordering:result['calculation_order']=ordering[:20]
     if related:result['related_scope_and_zero_cases']=related[:20]
     if physical:result['declared_physical_schemas']=physical
-    if lookups:result['primary_reference_lookups']=lookups
+    for rid,spec in lookups.items():
+        # A query by an order key can belong to a detail table even if the
+        # payout population is contracts. Its binding is due at reference_mapping.
+        primary=proof and spec['entity']==proof['entity']
+        result.setdefault('primary_reference_lookups' if primary else 'reference_lookups',{})[rid]=spec
     if proof:result['exact_primary_object']=proof
     return result
 

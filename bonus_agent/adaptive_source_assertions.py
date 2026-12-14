@@ -280,11 +280,30 @@ def source_assertion_receipts(cat,inventory,rules,datasets,inputs,layout_receipt
             evidence['verified_schema_rows']=observed
         elif kind=='reference_lookup':
             spec=reference_lookup_statement(r['quote']);assert spec and population
-            primary=population['dataset'];main=datasets[primary];key=bound_field(main,spec['key'])
-            if key is None:fail('原文指定的主对象查找键未匹配到真实物理列',dataset=primary,expected=spec)
+            root=population['dataset']
+            named=[did for did,ds in datasets.items() if ds['sources'] and
+                   all(normalized(cat.sheets[s['sheet']].name)==spec['entity'] for s in ds['sources'])]
+            if len(named)>1:fail('原文指定的查找对象未能唯一绑定到实际表',expected=spec,candidate_datasets=named)
+            primary=named[0] if named else root
+            main=datasets[primary];key=bound_field(main,spec['key'])
+            if key is None:fail('原文指定的查找对象缺少真实物理查询键',dataset=primary,expected=spec)
+            if primary!=root:
+                # For a secondary key source, prove the entire link back to
+                # the current object. A matching column name alone never
+                # authorizes a cartesian join or an arbitrary first detail.
+                join={}
+                for pk in population['keys']:
+                    headers={h for h,_ in _headers(cat,datasets[root],pk)}
+                    fk=bound_field(main,next(iter(headers))) if len(headers)==1 else None
+                    if not fk or fk in join:
+                        fail('明细查找键缺少到主对象的完整唯一关联，请核对两表的实际列',dataset=primary,
+                             expected=spec,primary_key=pk,actual_headers=sorted(headers))
+                    join[fk]={'key':pk}
+                if not join:fail('缺少明细到主对象的关联键',expected=spec)
+                evidence.update(population_dataset=root,required_source_match=join)
             choices=[]
             for did,ds in datasets.items():
-                if did==primary or ds['grain']['kind']!='unique' or ds['grain']['duplicates']!='error':continue
+                if did in (primary,root) or ds['grain']['kind']!='unique' or ds['grain']['duplicates']!='error':continue
                 ref_key=bound_field(ds,spec['key']);ref_value=bound_field(ds,spec['value'])
                 if ref_key and ref_value and ds['grain']['keys']==[ref_key]:choices.append((did,ref_key,ref_value))
             if len(choices)!=1:fail('原文要求按真实键查找指定值，尚未找到唯一的真实参考字段和唯一键',dataset=primary,expected=spec,candidate_datasets=choices)
@@ -293,6 +312,8 @@ def source_assertion_receipts(cat,inventory,rules,datasets,inputs,layout_receipt
             # that excluded/history rows must also match. The executing
             # calculation query and any explicit global FK validate scope.
             paths=[['datasets',primary,'fields',key],['datasets',did,'fields',ref_key],['datasets',did,'fields',ref_value],['datasets',did,'grain']]
+            for fk,pk in evidence.get('required_source_match',{}).items():
+                paths.extend([['datasets',primary,'fields',fk],['datasets',root,'fields',pk['key']]])
             evidence.update(source_lookup=spec,primary_dataset=primary,primary_field=key,reference_dataset=did,reference_key=ref_key,reference_value=ref_value,actual_key_population=len(target_values),formula_usage_pending=True)
         elif kind=='declared_source_counts':
             observations=[]
@@ -388,9 +409,14 @@ def validate_reference_lookup_usage(program,rules,formula_bindings,receipts):
             if not isinstance(q,dict) or q.get('dataset')!=evidence['reference_dataset'] or q.get('value')!={'field':evidence['reference_value']} or q.get('aggregate') not in ('unique','max','min','sum','first','last') or q.get('where') not in (None,True) or set(q.get('match',{}))!={ref_key}:
                 fail('实际公式的查找值没有从已核验的真实参考表及唯一键读取，必须修复实际取数指标')
             m=q['match'][ref_key];origin=program.resolve_metric_alias(m)
-            primary_match=m=={'key':primary_field} and primary_field in program.keys
+            link=evidence.get('required_source_match')
+            primary_match=not link and m=={'key':primary_field} and primary_field in program.keys
             if isinstance(origin,dict) and set(origin)=={'query'}:
-                pq=origin['query'];primary_match=bool(pq.get('dataset')=='$project' and pq.get('value')=={'field':primary_field} and pq.get('aggregate')=='unique' and not pq.get('match') and pq.get('where') in (None,True))
+                pq=origin['query']
+                primary_match=bool(pq.get('dataset')==(evidence['primary_dataset'] if link else '$project')
+                    and pq.get('value')=={'field':primary_field} and pq.get('aggregate')=='unique'
+                    and pq.get('match',{})==(link or {}) and pq.get('where') in (None,True)
+                    and (not link or (pq.get('empty')=='error' and pq.get('nulls')=='error')))
             if not primary_match:fail('实际取数使用的主对象匹配字段与原文指定的真实物理键不一致')
             proofs.append({'formula_rule':fid,'actual_metric':mid,'actual_query':q,'actual_primary_binding':m,'actual_primary_source':origin,'producer':owner})
         evidence['formula_usage_pending']=False;evidence['verified_formula_use']=proofs

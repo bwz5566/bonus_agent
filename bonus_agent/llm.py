@@ -835,29 +835,40 @@ class LLM:
     def _send_current(self, kwargs, think, attempts):
         if attempts is None:
             return self._send_once(kwargs, think)
-        def dispatch():
-            for attempt in range(3):  # initial request plus at most two proven pre-send retries
+        def pause(seconds):
+            try:
+                delay=self.run_budget.request_timeout(seconds)
+                self.last_call.setdefault('reconnect_delays_seconds',[]).append(delay)
+                time.sleep(delay)
+            except RunBudgetError:
+                self.last_call.update(status='budget_blocked', budget=self.run_budget.snapshot())
+                raise
+
+        def dispatch(*, reconnect=False):
+            # Only extend the proven pre-send window after a budget-authorized
+            # remote disconnect. No extra POSTs or refund of unknown charges.
+            delays=(3, 8, 16) if reconnect else (0.2, 0.5)
+            for attempt in range(len(delays)+1):
                 for field in ('error_type', 'error_message', 'request_error'):
                     self.last_call.pop(field, None)
                 try:
                     return self._send_once(kwargs, think, probe=_PresendProbe(), attempts=attempts)
                 except LLMError as exc:
-                    if not getattr(exc, '_presend_retry_safe', False) or attempt == 2:raise
+                    if not getattr(exc, '_presend_retry_safe', False) or attempt == len(delays):raise
                     self.last_call['presend_retries'] = attempt + 1
-                    try:time.sleep(self.run_budget.request_timeout((0.2, 0.5)[attempt]))
-                    except RunBudgetError:
-                        self.last_call.update(status='budget_blocked', budget=self.run_budget.snapshot())
-                        raise
+                    pause(delays[attempt])
         try:return dispatch()
         except LLMError:
             limits=NODE_REQUEST_LIMITS.get()
             recovery=self.run_budget.recover_scoped_timeout(self.last_call.get('request_error'),model=self.model,packet=kwargs,deadline=limits[0]) if limits else None
             if not recovery:raise
             self.last_call['timeout_recovery']=recovery
-            if recovery.get('interruption_kind')=='remote_disconnect':
+            reconnect=recovery.get('interruption_kind')=='remote_disconnect'
+            if reconnect:
                 self.last_call['transport_recovery']=recovery
+                pause(1)
             token=NODE_REQUEST_LIMITS.set((recovery['new_deadline_seconds'],limits[1],'authorized_timeout_recovery'))
-            try:return dispatch()
+            try:return dispatch(reconnect=reconnect)
             finally:NODE_REQUEST_LIMITS.reset(token)
 
     def _send_once(self, kwargs, think, *, probe=None, attempts=None):

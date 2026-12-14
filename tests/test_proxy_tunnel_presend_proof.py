@@ -45,6 +45,28 @@ def test_complete_proof_cannot_exceed_existing_three_attempt_limit(monkeypatch):
     assert budget.snapshot()['unconfirmed_reserved_tokens'] == 0
 
 
+def test_scoped_disconnect_then_proxy_eof_uses_spaced_reconnects(monkeypatch):
+    from bonus_agent.llm import NODE_REQUEST_LIMITS
+    sleeps=[]
+    monkeypatch.setattr('bonus_agent.llm.time.sleep',sleeps.append)
+    truncated=b'HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nTransfer-Encoding: chunked\r\n\r\n2\r\n{}\r\n'
+    created=install(monkeypatch,[[{'responses':[CONNECT,truncated]}],*[ [failed_plan()] for _ in range(3)],
+                                 [{'responses':[CONNECT,payload()]}]],proxy=PROXY)
+    llm,budget=bound()
+    budget.auto_timeout_recovery=True
+    token=NODE_REQUEST_LIMITS.set((300,100))
+    try:
+        assert llm.chat([],max_tokens=100)=='{}'
+    finally:
+        NODE_REQUEST_LIMITS.reset(token)
+    assert len(created)==5 and len(sleeps)==4 and sleeps==sorted(sleeps)
+    assert sum(sleeps)>=15
+    assert [attempt['dispatch_status'] for attempt in llm.last_call['request_attempts']]==[
+        'unknown','not_sent','not_sent','not_sent','response']
+    assert budget.snapshot()['unconfirmed_reserved_tokens']>0
+    assert budget.snapshot()['actual_used_tokens']==150
+
+
 @pytest.mark.parametrize('damage', [
     'missing_event', 'extra_event', 'reordered_event', 'wrong_method', 'wrong_authority',
     'nonempty_body', 'request_identity', 'non_success_response', 'failure_identity', 'sdk_replay', 'http2_init',

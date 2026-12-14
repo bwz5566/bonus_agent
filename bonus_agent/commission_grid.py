@@ -381,6 +381,23 @@ def require_routes(routes, assigned, field, label):
             f'多出 {sorted(actual-expected)}。请逐个返回 {sorted(expected)}。')
 
 
+def role_variants(table):
+    """Use row labels from multiline rate cells, never project age headings."""
+    labels=None
+    for row in table.rows[1:]:
+        for cell in row[1:]:
+            lines=[s.strip() for s in string(cell).splitlines() if s.strip()]
+            if len(lines)<2:
+                continue
+            entries=[re.fullmatch(r'[\d.]+\s*%?\s*([^\d.%\s].*)',line) for line in lines]
+            require(all(entries),'分配表多行比例缺少明确的分区标签')
+            current=[match[1].strip() for match in entries]
+            require(len(set(current))==len(current),'分配表存在重复分区')
+            require(labels is None or set(labels)==set(current),'分配表各行的分区不一致')
+            if labels is None:labels=current
+    return labels or ['']
+
+
 def roster_policy(catalog,index,routes,decisions):
     require_routes(routes,decisions['routes'],'routes','分成表号及分区')
     roles={}
@@ -409,6 +426,9 @@ def roster_policy(catalog,index,routes,decisions):
         t=catalog.table(d['table'])
         rows={string(t.cell(r,1)).translate(translation):r for r in range(2,len(t.rows)+1)}
         variant=d.get('variant','') or ''
+        labels=role_variants(t)
+        require(variant in labels,
+                f'{route} 对应表 {t.id} 的分区应从 {labels} 选择，收到 {variant!r}。新老项目由程序按项目月龄选列。')
         if '南方' in variant:
             require(('非南方' in variant)==('南方' not in catalog.table(route).title),'需区分南方和非南方的分成方式')
         mapping[route]={'table':t.id,'rows':rows,'variant':variant,**age_columns(t)}

@@ -10,6 +10,77 @@ from bonus_agent.commission_sources import ChainError
 from bonus_agent.recovery import fingerprint
 
 
+SOURCE_TOPICS={
+    'project_policy':'销售金额为|剔除|汇率|结算币|新老项目|首发|负数|负提成|区域指定|区域按|BIU|超额累进|阶梯提成|美洲|欧洲|南方区域|奖励点数|首次发货|等于上界|等于下界|项目编号|每个项目一行',
+    'coefficient_policy':'库存|逾期|区域达成|客户达成|预算|达成率|毛利|BIU|月平均|年初',
+    'hold_policy':'提成总金额|冻结|欠款|暂扣|应发提成|提成总额|舍入|取整|四舍五入|保留到分|负值|可分配提成|回款状态',
+    'roster':'名单|分配比例|人员|分成比例|角色|经理|NPD|份额|舍入|四舍五入|奖金包|每个人',
+}
+SCOPE_NOTES='归类项目|考核系数都|销售明细文件|同名|参考数据里|项目粒度|汇总口径|新增|封顶|保底|额外|不适用|按季度|跨年|另行|单独计奖'
+# These operations do not exist in the monthly calculator. A matching
+# coefficient or roster keyword elsewhere in the block cannot hide them.
+LIMIT=re.compile(r'封顶|保底|上限|限额|最高(?:可)?(?:发放|计提|支付|不超)|'
+                 r'(?:不得|不能|不可|至多|最多|不)超(?:过|出)|不高于|不多于|'
+                 r'(?:奖金|提成|分配金额|实发).{0,15}(?:至多|最多|最高|最低|≤|>=|<=|≥)')
+
+
+def source_coverage(catalog):
+    """Account for all parsed text, including blocks outside keyword filters."""
+    routed,remaining={},{}
+    for uid,b in catalog.blocks.items():
+        text=b['text']
+        compact=re.sub(r'\s+','',text)
+        if hit:=LIMIT.search(compact):
+            excerpt=compact[max(0,hit.start()-60):hit.end()+100]
+            raise grid.Unsupported(f"{b['file']} {b['where']} 存在可能改变金额的限额条件，按月流程不能直接套用：{excerpt}")
+        owners=[owner for owner,pattern in SOURCE_TOPICS.items() if re.search(pattern,text)]
+        if re.search(SCOPE_NOTES,text) and 'project_policy' not in owners:
+            owners.append('project_policy')
+        if owners:
+            routed[uid]=owners
+        else:
+            remaining[uid]={k:b[k] for k in ('file','where','text')}
+    return routed,remaining
+
+
+def coverage_batches(remaining):
+    packet={}
+    size=0
+    for uid,item in remaining.items():
+        cost=sum(len(v) for v in item.values())
+        if cost>4800:
+            raise grid.Unsupported(f"{item['file']} {item['where']} 需要分段核对完整原文")
+        if packet and (len(packet)>=24 or size+cost>4800):
+            yield packet
+            packet={};size=0
+        packet[uid]=item;size+=cost
+    if packet:yield packet
+
+
+def validate_coverage_response(packet,reply):
+    decisions=reply.get('decisions')
+    if not isinstance(decisions,dict):decisions={}
+    missing=sorted(set(packet)-set(decisions))
+    grid.require(not missing and not set(decisions)-set(packet),
+                 f'补充审核必须逐条覆盖本片原文，缺少 {missing}，多出 {sorted(set(decisions)-set(packet))}')
+    for uid,d in decisions.items():
+        item=packet[uid]
+        grid.require(isinstance(d,str) and d in (*SOURCE_TOPICS,'context'),
+                     f"{uid} {item['file']} {item['where']} 存在按月流程无法落实的内容：{item['text'][:150]}")
+    grid.require(reply.get('status')=='PASS' and isinstance(reply.get('reason'),str) and reply['reason'].strip(),
+                 '补充原文需要重新核验，未取得明确审核依据')
+    return decisions
+
+
+SCOPE_PROMPT=(
+    '只审查未被常规节点直接选中的原文，逐个编号决定去向。标题、文档说明、无新计算义务的展示要求用 context。'
+    '已有报表提供逐项目公式底稿、未回款标记、分月及全期资金与人员汇总。只评估所给原文本身，不因未提供其他节点的原件而推测缺项。'
+    '项目范围、汇率、新老、超额累进阶梯用 project_policy，预算、历史出货和毛利等系数用 coefficient_policy，'
+    '清单冻结、分别暂扣和逐项目到分用 hold_policy，按制度和名单分配、人员累计到分用 roster。'
+    '任何不能完整表达的计算、排除、例外、新输出要求或不确定条件用 unsupported，不能归为背景。'
+    '只输出 {"status":"PASS","decisions":{"原文编号":"去向"},"reason":"实际判断依据"}。每个编号必须恰好出现一次。')
+
+
 def texts(catalog, words):
     return {k:{'file':v['file'],'where':v['where'],'text':v['text']} for k,v in catalog.blocks.items()
             if re.search(words,v['text'])}
@@ -42,7 +113,7 @@ def project_packet(catalog, regions, filters):
         'route_ids':{tid:t['title'].split(' | ')[0:3] for tid,t in available.items()},
     }
     return {'regions':regions,'written_filters':filters,'tables':available,'capabilities':capabilities,
-            'sources':texts(catalog,'销售金额为|剔除|汇率|结算币|新老项目|首发|负数|负提成|区域指定|区域按|BIU|超额累进|阶梯提成|美洲|欧洲|南方区域')}, (
+            'sources':texts(catalog,SOURCE_TOPICS['project_policy'])}, (
         '只编制项目计算基数、新老判断和阶梯选择，参数取原始制度，不抄写费率。currency.code 是适用汇率扣减的交易币种，按计算基数原文取值。按本期场景与已明确答复区分原始区域和例外后阶梯。'
         'routes 每个原始区域对应一个阶梯表 ID，按区域原名完整输出。overrides 按区域和客户条件逐个项目覆盖路线，按标题选表号，即使例外名称没有出现在原始区域里。客户简称保留全角半角。'
         '只输出 {"currency":{"code":"币种","offset":"正的汇率扣减额"},"age":{"months":整数,"old_if":"gt或ge"},'
@@ -54,7 +125,7 @@ def factor_packet(catalog, project):
     routes={k:catalog.table(k).title for k in project['tier_tables']}
     return {'routes':routes,'tables':tables(catalog,'factor'),
             'gross_template':{k:['选择毛利表号','选择对应系数列号'] for k in routes},
-            'sources':texts(catalog,'库存|逾期|区域达成|客户达成|预算|达成率|毛利|BIU|月平均|年初')}, (
+            'sources':texts(catalog,SOURCE_TOPICS['coefficient_policy'])}, (
         '只处理预算达成、历史平均和风险或毛利系数。表号来自tables，行号和列号从1计，包含表头。factors选择水平表数值行，gross按每个阶梯表号选择毛利表与系数列。'
         '端点由原件中的含或不含标记独立解析，不改原文。只输出 {"achievement_amount":"actual或base","history_months":"nonzero或elapsed",'
         '"factors":{"region":["表号",行号],"customer":["表号",行号],"stock":["表号",行号],"overdue":["表号",行号]},'
@@ -63,7 +134,7 @@ def factor_packet(catalog, project):
 
 
 def hold_packet(catalog):
-    return {'sources':texts(catalog,'提成总金额|冻结|欠款|暂扣|应发提成|提成总额|舍入|取整|四舍五入|保留到分|负值')},(
+    return {'sources':texts(catalog,SOURCE_TOPICS['hold_policy'])},(
         '只编制扣减、清单冻结和正常可分配项目的舍入。先核对场景和财务口径，区分从原提成分别扣减相加(additive)或依次乘剩余系数(multiplicative)。'
         'freeze_source 为 list 表示按清单成员身份冻结，status 表示看状态子集。只输出 {"hold_method":"additive或multiplicative","freeze_source":"list或status","project_round_digits":整数}。')
 
@@ -76,10 +147,12 @@ def people_packet(catalog, routes, index):
             examples.append({'row':i,'values':[str(v or '')[:80] for v in row]})
             if len(examples)==2:break
     return {'routes':{k:catalog.table(k).title for k in sorted(routes)},'tables':tables(catalog,'roster'),
+            'allowed_variants':{tid:grid.role_variants(catalog.table(tid)) for tid in grid.grid_tables(catalog,'roster')},
             'roster':{'sheet':s.file,'columns':s.rows[0],'text_examples_for_format_only':examples},
-            'sources':texts(catalog,'名单|分配比例|人员|分成比例|角色|经理|NPD|份额|舍入|四舍五入|奖金包')}, (
+            'sources':texts(catalog,SOURCE_TOPICS['roster'])}, (
         '只编制人员归属。按本期名单及规则选择销售阶梯所属的制度角色表和分区。routes要且只要输入routes列出的表号。'
-        'variant使用表格多行数值右侧逐字标签，保留繁体区字，单一值时填空字符串。角色比例单位和名单比例分开。'
+        'variant只从所选表号的allowed_variants中逐字选取。单值表只允许空字符串。新老项目是程序按月龄选择的列，不是分区。'
+        '角色比例单位和名单比例分开。同名人员以材料中的完整姓名区分，英文部分不能省略。'
         'manager_text_first表示经理比例格已经列明人名和百分数就按该格分配，空时回到现有姓名和书面默认份额。default_share使用0到1的比值。'
         '只输出 {"routes":{"阶梯表号":{"table":"角色表号","variant":"标签"}}, "role_unit":"percent或ratio","manager_text_first":布尔,'
         '"person_rounding":"after_sum或per_record","person_round_digits":整数,"empty_role":"pending或transfer","default_share":数值}。')
@@ -100,6 +173,7 @@ class GridCompiler:
         self.ask,self.flash,self.checker=ask,flash,checker
         self.event,self.question=event,question
         self.packets={}
+        self.supplemental={}
         self.prefix=fingerprint([state['identity'],state.get('revision_id'),state.get('question_scope'),
                                  state.get('material_source_proof'),state.get('active_rules',[])])
 
@@ -108,12 +182,58 @@ class GridCompiler:
         for q in unresolved_questions(raw):
             self.question(owner, q, observed_sources=list(self.catalog.blocks))
 
+    def cover_sources(self):
+        routed,remaining=source_coverage(self.catalog)
+        self.supplemental={}
+        cache=self.state.setdefault('grid_scope_reviews',{})
+        proofs=[]
+        for i,packet in enumerate(coverage_batches(remaining),1):
+            task=f'monthly_grid/source_coverage/{i}'
+            data={'period':self.period,'business_scope':self.state['business_scope'],'sources':packet}
+            digest=fingerprint([self.prefix,data,SCOPE_PROMPT,self.checker.name])
+            receipt=cache.get(digest,{})
+            reply=receipt.get('response',{})
+            if not (deep_receipt(receipt) and receipt.get('inputs')==digest and receipt.get('source_digest')==fingerprint(packet)
+                    and receipt['semantic_review'].get('response_digest')==fingerprint(reply)):
+                feedback=''
+                for attempt in range(2):
+                    reply=self.ask(self.checker,task,data,SCOPE_PROMPT,owner='scope_mapping',review=True,
+                                   think=True,feedback=feedback)
+                    self._questions(reply,'scope_mapping')
+                    try:validate_coverage_response(packet,reply)
+                    except grid.Unsupported as exc:
+                        decisions=reply.get('decisions')
+                        if (attempt or reply.get('status')!='PASS' or
+                            isinstance(decisions,dict) and 'unsupported' in decisions.values()):
+                            raise
+                        feedback={'problem':str(exc),'required_source_ids':list(packet)}
+                        self.event(task+'/核对缺项',False,feedback)
+                        continue
+                    break
+                receipt=dict(inputs=digest,source_digest=fingerprint(packet),response=deepcopy(reply),status='PASS',
+                             semantic_review=review_evidence(self.state['events'],task,reply))
+                if not deep_receipt(receipt):
+                    raise ChainError('补充原文缺少独立审核回执',owner='scope_mapping')
+                cache[digest]=receipt
+            decisions=validate_coverage_response(packet,reply)
+            for uid,owner in decisions.items():
+                routed[uid]=[owner]
+                if owner!='context':
+                    self.supplemental.setdefault(owner,{})[uid]=packet[uid]
+            proofs.append(deepcopy(receipt))
+            self.event(task,True,{'inputs':digest,'decisions':decisions})
+        grid.require(set(routed)==set(self.catalog.blocks),'尚有未核验原文，不能按现有规则计算')
+        self.event('monthly_grid/原文覆盖',True,{'routes':routed,'reviewed_extra':len(remaining)})
+        return {'routes':routed,'reviews':proofs}
+
     def build(self, owner, packet, validate):
         from bonus_agent.commission_chain import apply_review_patches
         data,prompt=packet
         data={**data,'period':self.period,'business_scope':self.state['business_scope']}
+        if owner in self.supplemental:
+            data['sources']={**data.get('sources',{}),**self.supplemental[owner]}
         self.packets[owner]=data
-        prompt+=' 仅适用于当前原件。遇到超出这些算子表达能力的制度，不得强套，说明具体原文和冲突。'
+        prompt+=' 仅适用于当前原件。逐条检查本节点适用的原文，包括附带例外。发现现有字段不能表达的制度时，返回 {"status":"UNSUPPORTED","reason":"具体原文和冲突"}，不得强套。'
         task='monthly_grid/'+owner
         digest=fingerprint([self.prefix,data,prompt])
         cache=self.state.setdefault('grid_decisions',{})
@@ -161,6 +281,9 @@ class GridCompiler:
                 repair_with_checker=token in tried or attempt>=1
                 tried.add(token)
                 feedback={'invalid':draft,'problem':error,'requirement':'按原件重建本节点，必须修正具体字段。'}
+                if 'allowed_variants' in data:
+                    feedback.update(allowed_variants=data['allowed_variants'],
+                                    requirement='逐条按选定的角色表号核对 variant，只能原样选用对应列表中的一项。项目年龄已由程序确定。')
                 if 'gross_template' in data:
                     feedback.update(required_gross_keys=list(data['gross_template']),
                                     allowed_margin_headers={k:v['rows'][0] for k,v in data['tables'].items()
@@ -197,13 +320,14 @@ class GridCompiler:
 
     def build_basis(self):
         catalog=self.catalog
+        coverage=self.cover_sources()
         for name,columns in [('scope_mapping',self.scopes),('reference_mapping',self.index['references'])]:
             self.event(name,True,{'verified_months':list(self.scopes),'columns':columns})
         data,prompt=project_packet(catalog,self.regions,self.filters)
         data['sales_scope']={m:v['sales'] for m,v in self.scopes.items()}
         data['source_headers']={sid:{'file':s.file,'sheet':s.name,'labels':[str(v or '')[:80] for v in s.rows[0]]}
                                 for sid,s in catalog.sheets.items() if s.rows}
-        data['scope_notes']=texts(catalog,'归类项目|考核系数都|销售明细文件|同名|参考数据里|项目粒度|汇总口径|新增|封顶|保底|额外|不适用|按季度|跨年|另行|单独计奖')
+        data['scope_notes']=texts(catalog,SCOPE_NOTES)
         prompt+=' 核对项目范围和销售字段。若存在未纳入本次计算的额外计奖条件，回复 {"status":"UNSUPPORTED","reason":"具体材料原文"}。'
         project=self.build('project_policy', (data,prompt),
             lambda d:grid.project_policy(catalog,self.regions,self.filters,self.evidence,d))
@@ -214,7 +338,10 @@ class GridCompiler:
         monthly=grid.bind_months(catalog,self.index,self.scopes,policies)
         choices={k:self.state['grid_decisions'][k]['proposal'] for k in policies}
         self.state['adaptive_basis_contract']={
-            'native':grid.VERSION,'parts':{'monthly':monthly,'choices':choices,'operator':grid.VERSION},
+            # Only the decisions define the financial version. Request IDs
+            # and review prose are evidence, not changes to the approved rule.
+            'native':grid.VERSION,'parts':{'monthly':monthly,'choices':choices,'operator':grid.VERSION,'source_routes':coverage['routes']},
+            'source_reviews':coverage['reviews'],
             'source_reader_version':catalog.reader_version,'material_source_proof':self.state['material_source_proof'],
             'registered_confirmation_proofs':getattr(catalog,'registered_confirmation_proofs',{})}
         self.state['specs']={**next(iter(monthly.values())),'monthly':monthly}
@@ -284,6 +411,21 @@ def replay_basis(catalog,saved,period):
     grid.require(saved['source_reader_version']==catalog.reader_version and
                  fingerprint(saved['material_source_proof'])==fingerprint(material_source_proof(catalog)),
                  '原件解析结果已经改变，请重新编制')
+    # Previously published versions retain their original contract shape.
+    # Enforce today's operator boundaries even for a legacy replay.
+    routed,remaining=source_coverage(catalog)
+    if 'source_routes' in saved['parts'] or 'source_reviews' in saved:
+        reviews=saved.get('source_reviews',[])
+        packets=list(coverage_batches(remaining))
+        grid.require(len(packets)==len(reviews),'补充原文复核批次数量与原件不符')
+        for packet,receipt in zip(packets,reviews):
+            reply=receipt['response']
+            grid.require(deep_receipt(receipt) and receipt.get('source_digest')==fingerprint(packet)
+                         and receipt['semantic_review'].get('response_digest')==fingerprint(reply),
+                         '补充原文审核意见或回执已变更')
+            for uid,owner in validate_coverage_response(packet,reply).items():
+                routed[uid]=[owner]
+        grid.require(routed==saved['parts'].get('source_routes'),'原文与责任节点覆盖清单不一致，请重新绑定')
     index=grid.source_index(catalog,period)
     grid.ensure_supported_sources(catalog,index)
     scopes,regions,filters,proof=grid.signals(catalog,index)

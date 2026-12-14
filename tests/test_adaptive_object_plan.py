@@ -52,6 +52,50 @@ def test_conflicting_primary_declarations_and_unproven_physical_names_are_not_gu
     assert 'exact_primary_object' not in source_plan(cat,inv,rules)
 
 
+@pytest.mark.parametrize('phrase', ['每份合同独立核算后按人汇总', '先按合同逐笔计奖，再按人员汇总'])
+def test_explicit_object_wording_with_source_schema(phrase):
+    cat,inv,rules,scope=case('合同')
+    rules['A']['quote']=phrase
+    scope['population'].update(dataset='detail',keys=['row'])
+    with pytest.raises(ProgramError,match='选错基础对象'):
+        verify_source_plan(cat,inv,rules,scope)
+
+
+def test_order_key_belongs_to_associated_orders_not_the_contract_table():
+    from types import SimpleNamespace
+    from bonus_agent.adaptive_source_assertions import source_assertion_receipts,validate_reference_lookup_usage
+    cat,inv,rules,scope=case('合同')
+    cat.sheets['S2'].name='订单'
+    rules['C']['quote']=rules['C']['quote'].replace('明细流水','订单')
+    rules['D']['quote']=rules['D']['quote'].replace('明细流水','订单')
+    lookup=dict(rule('根据订单的流水编码查询费率','reference_mapping','reference_lookup'),unit='U')
+    rules['E']=lookup
+    verify_source_plan(cat,inv,rules,scope)
+    ds=scope['datasets']
+    cat.sheets['S4']=Sheet('S4','lookup.xlsx','费率',[('流水编码','费率'),('01',0.1)])
+    ds['rates']=deepcopy(ds['detail'])
+    ds['rates']['sources'][0]['sheet']='S4'
+    inputs=SimpleNamespace(datasets={'rates':SimpleNamespace(rows=[SimpleNamespace(values={'row':'01'})])})
+    def receipts():
+        return source_assertion_receipts(cat,inv,{'E':lookup},ds,inputs,{},{},population=scope['population'])
+    proof=receipts()
+    assert proof['E']['execution_evidence']['primary_dataset']=='detail'
+    rules['F']={'unit':'U','phase':'project_policy','formula':'金额*费率'}
+    query={'dataset':'detail','value':{'field':'row'},'aggregate':'unique','match':{'key':{'key':'key'}},
+           'empty':'error','nulls':'error','duplicates':'error'}
+    rate={'query':{'dataset':'rates','aggregate':'unique','match':{'row':{'query':query}},'value':{'field':'key'}}}
+    program=SimpleNamespace(metrics={'rate':{'expr':rate}},keys=['key'],resolve_metric_alias=lambda v:v)
+    bindings={'F':{'symbols':{'费率':{'ref':'rate'}}}}
+    validate_reference_lookup_usage(program,rules,bindings,proof)
+    for wrong in [{'dataset':'$project','match':{}},{'match':{}},{'match':{'row':{'key':'key'}}}]:
+        rate['query']['match']['row']={'query':dict(query,**wrong)}
+        with pytest.raises(ProgramError,match='物理键'):
+            validate_reference_lookup_usage(program,rules,bindings,receipts())
+    ds['second_view']=deepcopy(ds['detail'])
+    with pytest.raises(ProgramError,match='唯一'):
+        receipts()
+
+
 def test_only_valid_independent_units_are_retained_and_failed_units_are_reissued():
     units={'A':{'file':'policy.md','where':'1','text':'名单尚未确认时保留角色金额。'},
            'B':{'file':'policy.md','where':'2','text':'报表中单列待分配金额。'}}
