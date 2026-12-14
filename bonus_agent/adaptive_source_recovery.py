@@ -128,6 +128,18 @@ def accepted_source_audit_units(units, response, preflight):
     return accepted,failed
 
 
+def audit_failure_signature(diagnostic, candidate):
+    """An unimplemented expression remains the same failure across rewordings."""
+    from bonus_agent.adaptive_diagnostics import semantic_failure_identity
+    from bonus_agent.adaptive_recovery import candidate_progress
+    from bonus_agent.recovery import fingerprint
+    d=diagnostic.get('details') or {}
+    if d.get('source_unit') and d.get('actual_source') and d.get('unresolved_source_formulas'):
+        return fingerprint({'owner':diagnostic.get('owner'),'source':d['actual_source'],'unit':d['source_unit'],
+                            'missing':sorted(d['unresolved_source_formulas'])})
+    return fingerprint({'issue':semantic_failure_identity(diagnostic),'candidate':candidate_progress(candidate)})
+
+
 def narrow_source_audit_packet(packet, pending):
     """Keep exact per-unit evidence and native context for the reduced scope."""
     from copy import deepcopy

@@ -4864,6 +4864,8 @@ def _restore_obligations(catalog,saved,period=None):
         units,_=prepared_rule_units(catalog,saved['inventory'],period,registration_proofs=registration,semantic_version=saved['source_semantic_version'])
         if scope:=saved.get('award_scope_contract'):
             units=apply_scope(catalog,units,scope)
+        from bonus_agent.source_lists import annotate_acquisitions
+        annotate_acquisitions(calculation_units(catalog,units),period)
         if 'primary_grain_contract' in saved:
             from bonus_agent.adaptive_primary import apply_primary_contract
             apply_primary_contract(calculation_units(catalog,units),saved['primary_grain_contract'])
@@ -6053,6 +6055,8 @@ class AdaptiveCompiler:
         units,confirmed=prepared_rule_units(cat,inventory,period);proposals={};rules={};award_scope=None
         if target:=self.state.get('award_target'):
             units,award_scope=compile_scope(self,units,target)
+        from bonus_agent.source_lists import annotate_acquisitions
+        annotate_acquisitions(calculation_units(cat,units),period)
         # Source locations must be available even if the first semantic
         # grain review itself fails. Do not make early errors anonymous.
         self.state['adaptive_rule_sources']={k:{'file':v['file'],'where':v['where'],'text':v['text']} for k,v in units.items()}

@@ -16,6 +16,8 @@ import unicodedata
 from openpyxl.utils import get_column_letter, column_index_from_string
 
 from bonus_agent.commission_sources import string
+from bonus_agent.source_lists import (acquisition_list, document_literal, input_clause,
+                                      literal_fragment, named_category_axis, named_category_labels)
 from bonus_core.dsl.models import to_decimal
 from bonus_core.engine.adaptive import ProgramError,contract,names
 
@@ -122,7 +124,9 @@ def matrix_header(cells,following):
     Recognize the physical header only from its actual shape and following
     numeric cells, never from a particular product, role, or business title.
     """
-    if len(cells)<3 or string(cells[0]).strip():return False
+    if len(cells)<3:return False
+    if string(cells[0]).strip():
+        return named_category_axis([normalized(string(c)) for c in cells],following)
     labels=[normalized(string(c)) for c in cells[1:] if string(c).strip()]
     if len(labels)<2 or len(set(labels))!=len(labels):return False
     categorical=not any(re.search(r'\d|%|=|[+/]',x) or _has_arithmetic(x) for x in labels)
@@ -827,6 +831,7 @@ def unit_chunks(units,*,max_chars=4800,max_units=8):
 
 def _has_arithmetic(text):
     """A footnote marker or a bare signed literal is not a binary expression."""
+    if document_literal(text):return False
     return bool(re.search(r'[\w%)](?:[*/+\-])(?:[+\-])?[\w(]',text) or re.search(r'(?i)(?:ROUND|MIN|MAX|ABS|IF)\(',text))
 
 
@@ -873,6 +878,7 @@ def explicit_formulas(text):
     Strict formula obligations are compiled below. Ambiguous prose remains an
     operative clause requiring an independent semantic review.
     """
+    if acquisition_list(str(text)):return []
     n=normalized(str(text).replace('\n','；'));result=[]
     ledger_tail=n.split('|')[-1] if _ledger_identifier_tail(n) else None
     # A native worksheet may separate the indicator label and formula by |.
@@ -893,6 +899,16 @@ def explicit_formulas(text):
         elif '|' in segment and not _ledger_identifier_tail(segment) and (ledger_tail is None or segment.split('|')[-1]!=ledger_tail):
             tail=segment.split('|')[-1]
             if _has_arithmetic(tail):rhs=tail
+        # An enclosing prose parenthesis can keep a worked numerical
+        # example attached to the end of a complete symbolic expression.
+        if rhs and (example:=re.search(r',(?:比如|例如|举例)[:：]?',rhs)):
+            expression=rhs[:example.start()]
+            illustration=rhs[example.end():]
+            if (expression.count('(')==expression.count(')') and _has_arithmetic(expression)
+                    and re.search(r'=\d+(?:\.\d+)?[*/+-]\d+(?:\.\d+)?=\d+(?:\.\d+)?',illustration)
+                    and not re.search(r'[^\d.][*/+-]|[*/+-][^\d.]',illustration)
+                    and not re.search(r'=[^\d.]',illustration)):
+                rhs=expression
         arithmetic=rhs and _has_arithmetic(rhs)
         if arithmetic:
             # Numeric band labels are parameter tables, not formulas.
@@ -1670,7 +1686,8 @@ def route_clause(clause,source,formula):
     if personal and source.get('primary_grain')!=DIRECT and not explicit_primary and kind not in ('table','validation','output') and phase!='roster' and (formula or re.search(r'汇总|合计|分配|全部输出|发放|应得|计奖',quote)):
         raise ProgramError(f'原文义务明确在实际人员归属/汇总层，而非项目或数据绑定阶段：{quote[:230]}；请选择 level=person，再按实际动作编制',owner='scope_mapping',kind='coverage')
     if formula and phase in ('scope_mapping','reference_mapping'):
-        raise ProgramError(f'明示公式 {formula!r} 必须进入实际项目或人员计算，不能仅绑定数据源',owner='scope_mapping',kind='coverage')
+        raise ProgramError(f'明示公式 {formula!r} 必须进入实际项目或人员计算，不能仅绑定数据源',owner='scope_mapping',kind='coverage',
+                           details={'unresolved_source_formulas':[formula]})
     # A numeric aggregate of primary objects is a computation, not a mere
     # declaration of the physical source relation. Keep source/relationship
     # policies separate from actual calculated metrics.
@@ -2348,6 +2365,18 @@ def _validate_unit(uid,source,selected):
     disposition=selected['disposition'];clauses=selected['clauses']
     if disposition not in ('operative','context','output') or not isinstance(selected['reason'],str) or not selected['reason'].strip() or not isinstance(clauses,list):
         raise ProgramError(f'{uid} 缺来源性质说明',owner='scope_mapping',kind='coverage')
+    if (not any(source.get(k) for k in ('authority','superseded_entirely','structural_header','administrative_preamble','report_field_list','report_declaration','illustrative_example'))
+            and (listing:=acquisition_list(source.get('active_text',source['text'])))):
+        # Check every offered quotation before canonicalizing a source list.
+        # A cropped quote must not let a proposed arithmetic substring escape
+        # the physical row's type, or silently drop other listed sources.
+        for c in clauses:
+            if not isinstance(c,dict):
+                raise ProgramError(f'{uid} 取数条款格式错误',owner='scope_mapping',kind='contract')
+            _source_quote(uid,source,c)
+        c=input_clause(source,listing)
+        selected.update(disposition='operative',reason=c['meaning'],clauses=[c])
+        disposition='operative';clauses=selected['clauses']
     if handoff:=source.get('direct_handoff_quote'):
         # This exact original sentence proves that a primary person receives
         # their own amount. Keep the separate actual identity handoff even if
@@ -2414,7 +2443,8 @@ def _validate_unit(uid,source,selected):
             actual_normal=normalized(source.get('active_text',source['text']))
             id_tail=any(_ledger_identifier_tail(s) and proposed in s.split('|')[-1]
                         for s in [actual_normal,*re.split(r'[。；;，,]',actual_normal)])
-            if proposed in quote_normal and _has_arithmetic(proposed) and not declaration and not id_tail:
+            if (proposed in quote_normal and _has_arithmetic(proposed) and not declaration and not id_tail
+                    and not literal_fragment(proposed,actual_normal)):
                 extracted=explicit_formulas(proposed);formula=extracted[0] if extracted else proposed.lstrip('=')
         if formula:
             # Literal original expression is parsed by the program, never invented by the model.
@@ -2442,12 +2472,22 @@ def _validate_unit(uid,source,selected):
     missed=[a['source'] for j,a in enumerate(assertions) if j not in covered_assertions]
     if missed:raise ProgramError(f'{uid} 明确物理绑定尚未作为实际规则覆盖：{missed}；不能仅标为材料背景或遗漏部分要求',owner='scope_mapping',kind='coverage')
     # An original equation cannot be avoided by quoting a neighboring sentence.
-    actual_formulas=explicit_formulas(source.get('active_text',source['text']))
+    raw=source.get('active_text',source['text'])
+    actual_formulas=explicit_formulas(raw)
+    # Only the original first row of a verified percentage matrix can
+    # own category aliases. The same slash in an ordinary row is division.
+    if (actual_formulas and source.get('structural_header') and source.get('table')
+            and source.get('row')==1 and not source.get('authority')):
+        header=[normalized(c) for c in source.get('table_header') or []]
+        if named_category_labels(header) and normalized(raw)=='|'.join(header):
+            actual_formulas=[]
     if disposition=='context' and actual_formulas and not source.get('superseded_entirely') and not re.search(r'示例|例如|举例|仅供|废止|原口径|旧规则',source.get('active_text',source['text'])):
-        raise ProgramError(f'{uid} 原件有明确算式 {actual_formulas}，不能仅标记为上下文',owner='scope_mapping',kind='coverage')
+        raise ProgramError(f'{uid} 原件有明确算式 {actual_formulas}，不能仅标记为上下文',owner='scope_mapping',kind='coverage',
+                           details={'unresolved_source_formulas':actual_formulas})
     if disposition in ('operative','output'):
         missing=set(actual_formulas)-set(found_formulas)
-        if missing:raise ProgramError(f'{uid} 未覆盖原件完整算式 {sorted(missing)!r}',owner='scope_mapping',kind='coverage')
+        if missing:raise ProgramError(f'{uid} 未覆盖原件完整算式 {sorted(missing)!r}',owner='scope_mapping',kind='coverage',
+                                      details={'unresolved_source_formulas':sorted(missing)})
     if missing:=source_spans_missing(source,clauses,explicit_operational_spans(source)):
         raise ProgramError(f'{uid} 原文中明确的实际核算义务尚未完整覆盖：{missing}；不能作为背景省略，也不能仅引用相邻语句',
             owner='scope_mapping',kind='coverage',rules=[uid],details={'failure_code':'semantic_rule_omission','missing_source_spans':missing})

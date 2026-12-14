@@ -2133,8 +2133,8 @@ def run_chain(llm,paths,out,*,scenario,period=None,answers=None,resume=True,max_
         from bonus_agent.adaptive_limits import SOURCE_REVIEW_ATTEMPTS
         from bonus_agent.adaptive_audit import VERSION as AUDIT_VERSION,review_evidence
         def check_source_retry(seen,exc,raw,attempt,task):
-            from bonus_agent.adaptive_diagnostics import semantic_failure_identity
-            sig=fingerprint({'issue':semantic_failure_identity(exc.diagnostic()),'candidate':repairs.candidate_progress(raw)})
+            from bonus_agent.adaptive_source_recovery import audit_failure_signature
+            sig=audit_failure_signature(exc.diagnostic(),raw)
             if sig in seen or attempt+1>=SOURCE_REVIEW_ATTEMPTS:
                 exc.details={**exc.details,'task':task,'local_attempts_exhausted':True,'no_progress_signature':sig,
                     'actual_audit_attempts':attempt+1}
@@ -2335,7 +2335,10 @@ def run_chain(llm,paths,out,*,scenario,period=None,answers=None,resume=True,max_
                             preflight_rule_candidate(pending,raw)
                             source_audit={'units':{**recovered,**raw['units']}};source_proof=preflight_rule_candidate(audit_units,source_audit)
                         except ProgramError as exc:
-                            audit_feedback=dump(exc.diagnostic())
+                            diagnostic=exc.diagnostic()
+                            if exc.details.get('unresolved_source_formulas'):
+                                diagnostic['instruction']='重新核对原件标点和实际操作数。对真实计算保留含运算符和两侧字段的连续原文，按计算对象登记，不能仅改变解释或拆短引文。若确属取数而有误识别，指出原文依据，不要虚构计算。'
+                            audit_feedback=dump(diagnostic)
                             event(audit_task,False,{'diagnostic':exc.diagnostic(),'attempt':audit_attempt+1})
                             accepted,failed_units=accepted_source_audit_units(pending,raw,preflight_rule_candidate)
                             if accepted:

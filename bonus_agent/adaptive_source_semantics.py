@@ -692,6 +692,8 @@ def source_rule_review_instructions(packet):
         from bonus_agent.scenarios.scope import scope_note
         focused.append(scope_note(packet['business_scope']))
     units=packet.get('units') or {}
+    if isinstance(units,dict) and any(u.get('input_checklist') for u in units.values() if isinstance(u,dict)):
+        focused.append('仅带input_checklist的行已核实为取数清单。按原文完整保留各资料和字段，使用source/binding，不把名称连接符编成算式。accounting_scope若存在，是所选期间与本批明确范围一致的原文证据，不因取数指令里的相对时间把主核算期再前移。真实历史基数、比较或回溯规则仍需独立落实，材料有冲突时指出原文和影响。')
     if isinstance(units,dict) and any(u.get('readonly_report_answer') for u in units.values() if isinstance(u,dict)):
         focused.append('readonly_report_answer由当前原件明确的原始报表列和实际用户只读答复证明。整条答复均属报表输出义务，包括所指物理列、仅使用已核验入选行、唯一值和冲突不猜；不把其中“读取/原始行/核算”等局部词语拆到上游主集合或资金计算，不据此新增金额或改批准。实际报表字段仍须按原件独立证明。')
     if isinstance(units,dict) and any(u.get('question_execution_route_version') for u in units.values() if isinstance(u,dict)):
