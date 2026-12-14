@@ -52,7 +52,30 @@ def _assert_equal(actual,expected,label):
         raise ValueError(f'{label} 报表参考输入 {actual} 与核验结果 {expected} 不一致')
 
 
-def build_report_sources(catalog,basis,specs,period):
+def build_monthly_report_sources(catalog,basis,monthly):
+    """Budget keys, customer history and both denominators belong to the project month."""
+    from bonus_agent.commission_grid import annual_ledger
+    ledger=annual_ledger(catalog,monthly)
+    result=dict(groups={},history={},debt={},projects={},customers=[],current_sales={})
+    for period,specs in monthly.items():
+        current={'projects':{k:v for k,v in basis['projects'].items() if v['month']==period}}
+        part=build_report_sources(catalog,current,specs,period,annual_sales=ledger)
+        prefix=period+'|'
+        for (kind,key),rows in part['groups'].items():
+            result['groups'][kind,key if kind=='gross' else prefix+key]=rows
+        for field in ('history','current_sales'):
+            result[field].update({prefix+k:v for k,v in part[field].items()})
+        result['customers'].extend(prefix+k for k in part['customers'])
+        result['debt'].update(part['debt'])
+        for key,row in part['projects'].items():
+            result['projects'][key]={**row,'customer_key':prefix+row['customer_key']}
+        result['policies']=part['policies']
+    if set(result['projects'])!=set(basis['projects']):
+        raise ValueError('项目月份与本次报表覆盖范围不一致')
+    return result
+
+
+def build_report_sources(catalog,basis,specs,period,*,annual_sales=None):
     projects=basis['projects'];customers={p['customer'].casefold() for p in projects.values()};regions={p['region'] for p in projects.values()}
     ref=specs['reference_mapping'];scope=specs['scope_mapping'];coef=specs['coefficient_policy'];hold=specs['hold_policy']
     groups=defaultdict(list);history=defaultdict(lambda:defaultdict(list));debt=defaultdict(list)
@@ -74,7 +97,10 @@ def build_report_sources(catalog,basis,specs,period):
     for key,rows in _project_refs(catalog,scope,'unpaid',period,set(projects))[0].items():
         for row,where in rows:
             debt[key].append({'status':string(row.get('status')),'where':where,'period':period})
-    for row,where,_ in catalog.sheet(ref['history']).records(ref['history'],REF_FIELDS['history']):
+    records=(catalog.sheet(ref['history']).records(ref['history'],REF_FIELDS['history']) if annual_sales is None else
+             (({'month':p,'customer':v['customer'],'amount':v['amount']},v['where'],None)
+              for p in sorted(annual_sales) if p<period for v in annual_sales[p]))
+    for row,where,_ in records:
         if pivot_label(row.get('month')):continue
         when=month(row['month'],where)
         if not period[:4]+'01'<=when<period:continue

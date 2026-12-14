@@ -62,7 +62,12 @@ def write_workbook(path,basis,settlement,specs,state,*,catalog,report_metadata=N
     # All financial decisions have already been made by the verified engine.
     # The output adapter reconstructs the actual reference inputs, not a
     # second model-authored calculation or a copy of an expected workbook.
-    report_inputs=build_report_sources(catalog,basis,specs,state['period'])
+    monthly=specs.get('monthly')
+    if monthly:
+        from bonus_agent.commission_report_sources import build_monthly_report_sources
+        report_inputs=build_monthly_report_sources(catalog,basis,monthly)
+    else:
+        report_inputs=build_report_sources(catalog,basis,specs,state['period'])
     slots=inline_role_slots(settlement)
     project_rows={key:i for i,key in enumerate(sorted(basis['projects']),2)}
     row_end=len(project_rows)+1
@@ -189,7 +194,7 @@ def write_workbook(path,basis,settlement,specs,state,*,catalog,report_metadata=N
                     formula(history_months,hist_r,2,f'=SUM({rng})',sum((r['amount'] for r in records),ZERO),fmt_prec)
                     formula(history_months,hist_r,3,f'=--(SUMPRODUCT(--ISNUMBER({rng}),--({rng}<>0))>0)',1)
                     value(history_months,hist_r,4,rng);hist_r+=1
-                n=hist_r+1;history_months.write_row(hist_r,0,[customer,state['period']])
+                n=hist_r+1;history_months.write_row(hist_r,0,[customer,customer[:6] if monthly else state['period']])
                 formula(history_months,hist_r,2,f'=SUMPRODUCT(--EXACT({customer_keys},A{n}),{sales_range})',report_inputs['current_sales'][customer],fmt_prec)
                 formula(history_months,hist_r,3,f'=--(SUMPRODUCT(--EXACT({customer_keys},A{n}))>0)',1)
                 value(history_months,hist_r,4,'当期实际销售：按项目来源客户与主表销售金额重新汇总');hist_r+=1
@@ -222,11 +227,13 @@ def write_workbook(path,basis,settlement,specs,state,*,catalog,report_metadata=N
                     return f'IF(M{n}<0,{negative},{tier})'
                 formula(project,i,13,f'=IF(K{n}="老项目",{tier_for("old")},{tier_for("new")})',row['tier'],fmt_money)
                 formula(project,i,14,f'=IF(M{n}=0,"",N{n}/M{n})',row['tier']/row['base'] if row['base'] else None,fmt_rate)
-                customer=row['customer'].casefold();sales_col='L' if specs['coefficient_policy']['achievement_amount']=='actual' else 'M'
+                customer=report_inputs['projects'][key]['customer_key'];sales_col='L' if specs['coefficient_policy']['achievement_amount']=='actual' else 'M'
                 amount_range=f'${sales_col}$2:${sales_col}${row_end}'
-                formula(project,i,15,f'=SUMPRODUCT(--EXACT({region_keys},I{n}),{amount_range})',row['region_actual'],fmt_money)
+                month_filter=f'--($B$2:$B${row_end}=B{n}),' if monthly else ''
+                formula(project,i,15,f'=SUMPRODUCT(--EXACT({region_keys},I{n}),{month_filter}{amount_range})',row['region_actual'],fmt_money)
                 formula(project,i,19,f"=SUMPRODUCT(--EXACT({customer_keys},'项目来源'!D{n}),{amount_range})",row['customer_actual'],fmt_money)
-                for c,k,entity in [(16,'region_budget',row['region']),(20,'customer_budget',customer),(23,'gross',key),(28,'stock',customer),(31,'overdue',customer)]:
+                region=(row['month']+'|' if monthly else '')+row['region']
+                for c,k,entity in [(16,'region_budget',region),(20,'customer_budget',customer),(23,'gross',key),(28,'stock',customer),(31,'overdue',customer)]:
                     formula(project,i,c,reference_formula(k,entity),row[k],fmt_rate if k=='gross' else fmt_money)
                 hs,he=hist_ranges[customer]
                 formula(project,i,25,f"=SUM('历史出货月汇总'!$C${hs}:$C${he})",row['history_sum'],fmt_money)
@@ -253,7 +260,25 @@ def write_workbook(path,basis,settlement,specs,state,*,catalog,report_metadata=N
                     for loc in locations:
                         sources.write_row(source_r,0,[key,label,loc]);source_r+=1
             project.autofilter(0,0,row_end-1,len(headers)-1)
-            header(summary,['核算类型 / 分配人员','本期金额',f'核算月份：{state["period"][:4]}-{state["period"][4:]}'],[41,23,68])
+            period=state['period']
+            label=period[:4]+'-'+period[4:] if len(period)==6 else period
+            header(summary,['核算类型 / 分配人员','本期金额',f'核算期间：{label}'],[41,23,68])
+            if monthly:
+                recap=book.add_worksheet('分月核对')
+                monies=[('正常核算分配提成奖','AN'),('客户欠款暂扣奖金','AM'),('呆滞+逾期系数暂扣奖金','AJ'),('合计','AI')]
+                header(recap,['月份']+[k for k,_ in monies],[16,24,24,26,22])
+                if len(monthly)>1:
+                    summary.freeze_panes(1,2)
+                    summary.set_column(3,2+len(monthly),18)
+                    summary.write(5,2,'分月金额按角色原值展示。按人累计全部月份后，再四舍五入到分。')
+                for ir,(when,totals) in enumerate(basis['monthly_totals'].items(),1):
+                    recap.write(ir,0,when)
+                    if len(monthly)>1:summary.write(0,ir+2,when,fmt_h)
+                    for ic,(name,col) in enumerate(monies,1):
+                        expr=f"=ROUND(SUMIF('提成奖核算底稿'!B2:B{row_end},A{ir+1},'提成奖核算底稿'!{col}2:{col}{row_end}),2)"
+                        formula(recap,ir,ic,expr,totals[name],fmt_money)
+                        if len(monthly)>1:
+                            formula(summary,ic,ir+2,f"='分月核对'!{get_column_letter(ic+1)}{ir+1}",totals[name],fmt_money)
             for idx,(k,col) in enumerate([('正常核算分配提成奖','AN'),('客户欠款暂扣奖金','AM'),('呆滞+逾期系数暂扣奖金','AJ'),('合计','AI')],1):
                 summary.write(idx,0,k);formula(summary,idx,1,f"=ROUND(SUM('提成奖核算底稿'!{col}2:{col}{row_end}),2)",basis['totals'][k],fmt_money)
             summary.write(5,0,'项目舍入原值差额');formula(summary,5,1,f"=SUM('提成奖核算底稿'!AO2:AO{row_end})",basis['sums']['round_delta'],fmt_prec)
@@ -286,8 +311,20 @@ def write_workbook(path,basis,settlement,specs,state,*,catalog,report_metadata=N
                     formula(project,n-1,total_col,'=SUM('+','.join(amount_cells)+')',role_sum[key],fmt_prec)
                     formula(project,n-1,check_col,f'={get_column_letter(total_col+1)}{n}-AN{n}',role_sum[key]-basis['projects'][key]['alloc'],fmt_prec)
                 idx=8;summary.write_row(idx-1,0,['分配人员/类别','分配金额','资金去向'],fmt_h)
+                raw_monthly=defaultdict(lambda:ZERO)
+                if monthly and len(monthly)>1:
+                    for row in settlement['rows']:
+                        raw_monthly[row['name'],basis['projects'][row['project']]['month']]+=row['raw']
+                    for j,when in enumerate(basis['monthly_totals'],3):
+                        summary.write(idx-1,j,when+' 原值',fmt_h)
                 for item in settlement['people']:
                     n=idx+1;summary.write(idx,0,item['name']);value(summary,idx,2,'实名人员' if item['destination']=='person' else '待分配')
+                    if monthly and len(monthly)>1:
+                        for j,when in enumerate(basis['monthly_totals'],3):
+                            col=get_column_letter(j+1)
+                            expr=(f"=SUMPRODUCT(--EXACT('角色分配'!$C$2:$C${rend},A{n}),"
+                                  f"--(LEFT('角色分配'!$A$2:$A${rend},6)={col}$1),'角色分配'!$H$2:$H${rend})")
+                            formula(summary,idx,j,expr,raw_monthly[item['name'],when],fmt_prec)
                     # EXACT avoids wildcard matching and merging distinct
                     # same-spelling/case-sensitive financial recipient keys.
                     formula(summary,idx,1,f"=ROUND(SUMPRODUCT(--EXACT('角色分配'!$C$2:$C${rend},A{n}),'角色分配'!$I$2:$I${rend}),{param_cells['person_digits']})",item['amount'],fmt_person);idx+=1
@@ -350,6 +387,11 @@ def write_workbook(path,basis,settlement,specs,state,*,catalog,report_metadata=N
             if {r[0]:Decimal(str(r[1])) for r in sum_rows[1:5]}!=basis['totals']:raise ValueError('Excel 核算总额回读不同')
             if settlement:
                 out_people={r[0]:Decimal(str(r[1])) for r in sum_rows[8:8+len(settlement['people'])]}
+                if monthly and len(monthly)>1:
+                    for row in sum_rows[8:8+len(settlement['people'])]:
+                        for j,when in enumerate(basis['monthly_totals'],3):
+                            if not equal(row[j],raw_monthly[row[0],when]):
+                                raise ValueError(f"{row[0]} 在 {when} 的人员月度原值回读不符")
                 if out_people!={x['name']:x['amount'] for x in settlement['people']}:raise ValueError('Excel 人员及待分配回读不同')
                 totals_by_label={r[0]:r[1] for r in sum_rows if r[0]}
                 for label,amount in [('实名人员合计',settlement['allocated']),('待分配合计',settlement['pending']),('舍入尾差（不转加个人）',settlement['residual']),('分配合计（含待分配及尾差）',basis['sums']['alloc']),('可分配金额核对差额',ZERO)]:
@@ -371,6 +413,6 @@ def write_workbook(path,basis,settlement,specs,state,*,catalog,report_metadata=N
                 if formulas['角色分配']['H2'].data_type!='f':raise ValueError('Excel 角色明细缺公式')
         finally:formulas.close()
         target.replace(path)
-        return {'format':REPORT_FORMAT_VERSION,'export_profile':report_profile(),'project_columns':len(headers),'role_slots':len(slots),'reference_records':ref_r-1,'history_month_rows':hist_r-1}
+        return {'format':REPORT_FORMAT_VERSION,'export_profile':report_profile(),'project_columns':len(headers),'role_slots':len(slots),'reference_records':ref_r-1,'history_month_rows':hist_r-1,'people':len(settlement['people']) if settlement else 0}
     finally:
         target.unlink(missing_ok=True)

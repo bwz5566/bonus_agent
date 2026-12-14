@@ -126,7 +126,12 @@ def test_scenario_default_uses_physical_title_row_column_and_keeps_unit_evidence
                 table.cell(i, j).text = value
     path = tmp_path / '政策.pptx'
     book.save(path)
-    scene = prepare(Registry([pack.parent]), 'regional', [path])
+    # This fixture exercises the legacy record_facts / record_parameter_cells
+    # API. A newly created public case uses the adaptive compiler, which
+    # requires a period and does not dispatch these two tool messages.
+    registry = Registry([pack.parent])
+    assert prepare(registry, 'regional', [path]).execution == 'adaptive'
+    scene = prepare(registry, 'regional', [path], execution_override='generic')
     def fact(name, value, quote, row, col, page=1, **extra):
         return {'name': name, 'file': path.name, 'page': page, 'quote': quote, 'value': value,
                 'source_cell': {'table': 1, 'row': row, 'column': col}, **extra}
@@ -142,6 +147,7 @@ def test_scenario_default_uses_physical_title_row_column_and_keeps_unit_evidence
               'cells': [{'row': 2, 'column': 2}], 'applies_to': '北区方案'}}
     result = run_agent(FakeLLM([{'tool': 'record_facts', 'args': {'facts': batch}}, native]), [path],
                        tmp_path / 'out', scenario=scene, max_steps=2)
+    assert {'record_facts','record_parameter_cells'} <= {s.tool for s in result.steps}
     assert all(s.ok for s in result.steps if s.tool in ('record_facts', 'record_parameter_cells'))
     saved = {f.name: f for f in result.ws.facts}
     assert [numeric(saved[n]) for n in ('甲', '乙', '另一行', '另一列', '另一页')] == [

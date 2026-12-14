@@ -222,7 +222,15 @@ def adaptive_rule_fields(state):
     saved=state.get('adaptive_basis_contract') or {};sources=state.get('adaptive_rule_sources',{})
     active_versions={str(v['id']):v for v in state.get('active_rules',[])}
     result={}
-    for uid,decision in saved.get('clause_proposals',{}).items():
+    proposals=saved.get('clause_proposals',{})
+    if saved.get('native'):
+        proposals={}
+        for phase in PHASES:
+            policy=state.get('specs',{}).get(phase) or {}
+            for evidence in policy.get('evidence',{}).values():
+                uid=evidence['id']
+                proposals.setdefault(uid,{'clauses':[]})['clauses'].append({'phase':phase,'quote':evidence['quote']})
+    for uid,decision in proposals.items():
         source=sources.get(uid,{})
         for i,clause in enumerate(decision.get('clauses',[]),1):
             phase=clause['phase'];quote=clause['quote'];raw=source.get('text',quote)

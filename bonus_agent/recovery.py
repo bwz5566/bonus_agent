@@ -534,7 +534,7 @@ class RunBudget:
         This policy is explicitly enabled by jobs with a finite token budget.
         A deliberately unbounded overall job still has scoped request deadlines.
         Only an observed wall deadline or an explicitly observed remote
-        disconnect before a response qualifies; generic connection errors,
+        disconnect before a complete response qualifies; generic connection errors,
         invalid usage, TLS/auth and other unknown outcomes do not.
         A repeated interruption on the same real packet (or the job-wide allowance of
         distinct, separately reserved recoveries) is still a stopping condition.
@@ -547,10 +547,16 @@ class RunBudget:
                     failure.get('transport_invoked') is not True or failure.get('response_received') is not False or
                     not self._halted.startswith('模型请求用量未确认') or self._reserved):return None
             wall_timeout=failure.get('type')=='ScopedRequestDeadline'
+            # Headers do not mean a complete inference response. HTTP/1.1 can
+            # also close mid-body. Never treat partial content as a verdict or
+            # refund an unconfirmed charge. The same one-retry controls apply.
+            closed={
+                'Server disconnected without sending a response.',
+                'peer closed connection without sending complete message body (incomplete chunked read)',
+            }
             disconnect=(failure.get('type')=='APIConnectionError' and any(
                 isinstance(c,dict) and c.get('type')=='RemoteProtocolError'
-                and str(c.get('message','')).strip()=='Server disconnected without sending a response.'
-                for c in failure.get('causes',[])))
+                and str(c.get('message','')).strip() in closed for c in failure.get('causes',[])))
             if not (wall_timeout or disconnect):return None
             actual=self._last_unknown_reservation
             if actual.get('sequence')!=failure.get('budget_request_sequence') or not actual.get('amount'):return None

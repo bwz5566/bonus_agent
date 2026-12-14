@@ -144,10 +144,18 @@ def _basis_report_version(state):
             'contract_digest':basis_contract_digest(state),'confirmation_token':receipt_token(state)}
 
 
+def _basis_format(state):
+    from bonus_agent.commission_grid import VERSION
+    if (state.get('adaptive_basis_contract') or {}).get('native')==VERSION:
+        from bonus_agent.commission_export import REPORT_FORMAT_VERSION
+        return REPORT_FORMAT_VERSION
+    return FORMAT
+
+
 def basis_report_receipt(path,state,proof):
     """Record a successfully read-back preapproval workpaper, not an approval."""
     from bonus_agent import case as cs
-    if proof.get('format')!=FORMAT or proof.get('people')!=0:raise ProgramError('预核算报表回读凭据不完整',owner='export')
+    if proof.get('format')!=_basis_format(state) or proof.get('people')!=0:raise ProgramError('预核算报表回读凭据不完整',owner='export')
     return {'version':1,**_basis_report_version(state),'sha256':cs.sha256(path),'readback':proof}
 
 
@@ -164,7 +172,7 @@ def can_reuse_basis_report(path,state):
         proof=receipt.get('readback') or {}
         return (receipt.get('version')==1 and state.get('receipts',{}).get('basis_review',{}).get('status')=='PASS'
                 and all(receipt.get(k)==v for k,v in _basis_report_version(state).items())
-                and proof.get('format')==FORMAT and proof.get('people')==0
+            and proof.get('format')==_basis_format(state) and proof.get('people')==0
                 and Path(path).is_file() and cs.sha256(path)==receipt.get('sha256'))
     except (KeyError,TypeError,ValueError,OSError):return False
 

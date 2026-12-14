@@ -149,6 +149,11 @@ def reexport_fixed_case(out: Path,by: str):
             attach_reviewed_images(catalog,state)
             attach_question_authority(catalog,state.get('questions',[]),state.get('question_scope'))
             program,basis,settlement,obligations=replay_settlement(catalog,state['adaptive_basis_contract'],state['adaptive_roster_contract'],state['period'],overrides=overrides)
+            if state['adaptive_basis_contract'].get('native'):
+                # Re-export the verified operator ledger with its original formula layout.
+                monthly=state['adaptive_basis_contract']['parts']['monthly']
+                specs={**next(iter(monthly.values())),'monthly':monthly,'roster':state['adaptive_roster_contract']['spec']}
+                dynamic=False
         else:
             for node in (*NODE_ORDER[:5],'roster'):cr.apply_rule_versions(catalog,specs[node],node,rules)
             if fingerprint(specs)!=fingerprint(state['specs']):raise cs.ConfirmError('当前规则合同与已核验合同不同，不能仅修订报表。')

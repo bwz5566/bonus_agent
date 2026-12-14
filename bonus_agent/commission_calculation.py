@@ -298,13 +298,21 @@ def _single(entries,field,key,converter,*,missing=False):
     return next(iter(values),None),[w for _,w in found]
 
 
-def calculate_basis(catalog, specs, period, *, context=None):
+def calculate_basis(catalog, specs, period, *, context=None, annual_sales=None):
     """Compute all project indicators from the current materials only."""
     context=context or {}
     # Calculation and approval use the same independent source-coverage gate;
     # a cached model PASS is not permission to treat one month as a year.
-    validate_reference_mapping(catalog,specs['reference_mapping'],period,scope=specs['scope_mapping'],
-        allow_current_only=context.get('history_single_month_confirmed',False),source_key=context.get('source_key',''))
+    if annual_sales is None:
+        validate_reference_mapping(catalog,specs['reference_mapping'],period,scope=specs['scope_mapping'],
+            allow_current_only=context.get('history_single_month_confirmed',False),source_key=context.get('source_key',''))
+    else:
+        # An annual ledger is rebuilt from all actual, filtered sales files.
+        # A missing month must never turn into a zero-shipment month.
+        expected={period[:4]+f'{i:02d}' for i in range(1,int(period[4:])+1)}
+        if not expected.issubset(annual_sales) or any(not annual_sales[k] for k in expected):
+            raise ChainError('累计出货缺少年初至当前项目月的有效销售明细',owner='reference_mapping')
+        validated_maps(catalog,specs['reference_mapping'],{k:v for k,v in REF_FIELDS.items() if k!='history'})
     m={**specs['scope_mapping'],**specs['reference_mapping']}
     p,c,h=(specs[k] for k in ('project_policy','coefficient_policy','hold_policy'))
     sales,excluded=population(catalog,m,period,p)
@@ -350,7 +358,10 @@ def calculate_basis(catalog, specs, period, *, context=None):
     # Past history is independent of the current project's existence in that
     # historical month, and never filtered by the full current project key.
     history_current=defaultdict(lambda:ZERO)
-    for row,where,_ in catalog.sheet(m['history']).records(m['history'],REF_FIELDS['history']):
+    records=(catalog.sheet(m['history']).records(m['history'],REF_FIELDS['history']) if annual_sales is None else
+             (({'month':p,'customer':v['customer'],'amount':v['amount']},v['where'],None)
+              for p in sorted(expected) for v in annual_sales[p]))
+    for row,where,_ in records:
         if pivot_label(row.get('month')):continue
         when=month(row['month'],where)
         if not (period[:4]+'01'<=when<=period):continue
@@ -364,6 +375,7 @@ def calculate_basis(catalog, specs, period, *, context=None):
         if abs(amt-history[cust][period])>D('0.00001'):
             raise ChainError(f'历史源本期实际销售与当期销售原表不一致：{cust} 历史 {amt} / 当期 {history[cust][period]}；核对期间及数据源',finance=True)
     projects={}; boundaries=0; cross_checks=0
+    future_launches=[]
     for route,age in tier:
         steps=tier[(route,age)]
         for lower,_,_ in steps:
@@ -376,7 +388,13 @@ def calculate_basis(catalog, specs, period, *, context=None):
         s=rows[0]; cust=s['customer'].casefold(); route=classified[key]
         launch,launchsrc=_single(project_refs['launch'][key],'first_date',key,lambda x,w:to_date(x))
         age=(int(period[:4])-launch.year)*12+int(period[4:])-launch.month
-        if age<0:raise ChainError(f'{key} 首发日期在核算月之后：{launch}',finance=True)
+        if age<0:
+            # A signed month comparison with an explicit "otherwise new"
+            # branch still has a defined outcome. Expose every anomaly to the
+            # reviewer instead of silently changing the original date.
+            if not context.get('signed_age_branch') or not re.search('否则.{0,6}新项目',p['evidence']['age']['quote']):
+                raise ChainError(f'{key} 首发日期在核算月之后：{launch}',finance=True)
+            future_launches.append(dict(key=key,first_date=launch.isoformat(),age=age,source=launchsrc))
         old=age>p['age']['months'] if p['age']['old_if']=='gt' else age>=p['age']['months']
         gm,gmsrc=_single(project_refs['gross'].get(key,[]),'margin',key,lambda x,w:number(x,w),missing=True)
         ra=s['region'] if c['achievement_region']=='raw' else route
@@ -425,7 +443,8 @@ def calculate_basis(catalog, specs, period, *, context=None):
                 checks=dict(sales_rows=len(sales),excluded=excluded,projects=len(projects),historical_customers=len(history),
                             unmatched={k:len(v) for k,v in unmatched.items()},reference_ignored=ignored,
                             default_counts={k:sum(v[k] is None for v in projects.values()) for k in ('region_ratio','customer_ratio','gross','stock_ratio','overdue_ratio')},
-                            project_cross_checks=cross_checks,tier_boundary_checks=boundaries),
+                             project_cross_checks=cross_checks,tier_boundary_checks=boundaries,
+                             **({'future_launches':future_launches} if future_launches else {})),
                 parameter_evidence=tierproof+coefproof)
 
 
@@ -526,7 +545,7 @@ def _parse_shares(value,names,policy,spec,where):
     return [(names[0],_rate(raw,percent=policy['share_unit']=='percent',where=where))]
 
 
-def calculate_settlement(catalog,p,basis,period,*,recipient_overrides=()):
+def calculate_settlement(catalog,p,basis,period,*,recipient_overrides=(),months=None):
     from openpyxl.utils import column_index_from_string
     from bonus_agent.commission_revision import recipient_source
     projects=basis['projects'];rates,default,proof,_=compile_roster(catalog,p,{r['route'] for r in projects.values()},set(catalog.blocks))
@@ -548,12 +567,13 @@ def calculate_settlement(catalog,p,basis,period,*,recipient_overrides=()):
     # Rates may include a valid route not exercised this month. Requiring exact
     # current coverage is enough; no prior month recipients are imported.
     roster=defaultdict(list);ignored=[]
-    for row,where,raw in catalog.sheet(p['roster']).records(p['roster'],KEY):
+    sheet=catalog.sheet(p['roster'])
+    for row,where,_ in sheet.records(p['roster'],KEY):
         if pivot_label(row.get('month')):continue
-        if month(row['month'],where)!=period:continue
+        if month(row['month'],where) not in (months or (period,)):continue
         key=project_key(row,where)
         if key not in projects:ignored.append(where);continue
-        roster[key].append((raw,where))
+        roster[key].append((row.row,where))
     all_rows=[];people=defaultdict(lambda:ZERO);pending=defaultdict(lambda:ZERO);per_record=p['person_rounding']=='per_record'
     digits=p['person_round_digits']; checks=0
     for key,project in projects.items():
@@ -566,8 +586,12 @@ def calculate_settlement(catalog,p,basis,period,*,recipient_overrides=()):
                 share_rows.append((role,PENDING_NPD if role=='NPD' else role+'未分配',ONE,'pending','制度：未提供实名名单'));continue
             else:
                 selected=[]
-                for raw,where in roster.get(key,[]):
-                    cell=lambda col:raw[column_index_from_string(col)-1] if col else None
+                for physical_row,where in roster.get(key,[]):
+                    def cell(col):
+                        if not col:return None
+                        index=column_index_from_string(col)
+                        if index>len(sheet.rows[physical_row-1]):return None
+                        return sheet.literal(physical_row,index)
                     names=[string(cell(col)) for col in spec.get('names',[])]
                     entries=_parse_shares(cell(spec.get('share')),names,p,spec,where)
                     selected.extend((name,weight,where) for name,weight in entries)

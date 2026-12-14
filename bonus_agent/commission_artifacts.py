@@ -41,7 +41,10 @@ def _file_digest(path):
 
 
 def _preview(basis):
-    return {'pool':basis['pool'],'totals':basis['totals'],'objects':list(basis['objects']),
+    # The immutable JSON is serialized with sort_keys=True. Project IDs in
+    # a map have no order, while a real list of objects is order-sensitive.
+    objects=basis['objects']
+    return {'pool':basis['pool'],'totals':basis['totals'],'objects':sorted(objects) if isinstance(objects,dict) else list(objects),
             'projects':{key:{'alloc':p['alloc']} for key,p in basis['projects'].items()}}
 
 
@@ -100,7 +103,13 @@ def hydrate_state(out,state,*,lightweight=False):
     if hashlib.sha256(raw).hexdigest()!=ref['digest']:
         raise ArtifactIntegrityError(f'本版项目完整核算证据指纹不一致：{path.name}；不能据此确认金额')
     basis=json.loads(raw)
-    if _preview(basis)!=state[PREVIEW]:raise ArtifactIntegrityError('项目摘要与完整证据不一致')
+    preview=state[PREVIEW]
+    # A legacy preview can still carry the original sheet order. Only
+    # canonicalize it after both original digests have been verified.
+    ids=preview.get('objects')
+    if isinstance(basis['objects'],dict) and isinstance(ids,list) and all(isinstance(k,str) for k in ids):
+        preview={**preview,'objects':sorted(ids)}
+    if _preview(basis)!=preview:raise ArtifactIntegrityError('项目摘要与完整证据不一致')
     return {**{k:v for k,v in state.items() if k not in (REF,PREVIEW)},'basis_view':basis}
 
 

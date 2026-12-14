@@ -5020,6 +5020,9 @@ def answer_owner_overrides(questions,rules):
 
 def replay_basis(catalog,saved,period):
     """Recompile only original, current-version bindings and actual rule units."""
+    if saved.get('native'):
+        from bonus_agent.commission_grid_review import replay_basis as replay_grid
+        return replay_grid(catalog,saved,period)
     paired_authority_version=saved.get('paired_source_authority_version')
     if paired_authority_version not in (None,'physical_member_metric_link_v1'):
         raise ProgramError('已保存的完整键成员条件证据版本不可识别',owner='hold_policy',kind='coverage')
@@ -5277,6 +5280,9 @@ def replay_basis(catalog,saved,period):
 
 
 def replay_settlement(catalog,saved,roster,period,*,basis=None,overrides=(),attribution_only=False,prepared=None,exact_records=False):
+    if saved.get('native'):
+        from bonus_agent.commission_grid_review import replay_settlement as replay_grid_people
+        return replay_grid_people(catalog,saved,roster,period,basis=basis,overrides=overrides)
     # A prepared context exists only inside the same formal run, immediately
     # after complete fresh source/DSL/dual-path basis verification. Do not
     # recompute millions of identical trace rows for every roster candidate.

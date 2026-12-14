@@ -3998,6 +3998,16 @@ def run_chain(llm,paths,out,*,scenario,period=None,answers=None,resume=True,max_
         state['source_reader_version']=catalog.reader_version
         state['material_source_proof']=material_source_proof(catalog)
         compiler=AdaptiveCompiler(catalog,label,node,event,state,memory=memory) if adaptive else None
+        from bonus_agent.commission_grid_review import GridCompiler,select_program
+        from bonus_agent.commission_grid import Unsupported,VERSION as grid_version
+        grid_compiler=None
+        existing=state.get('adaptive_basis_contract') or {}
+        if adaptive and (not existing or existing.get('native')==grid_version):
+            components=select_program(catalog,label,state)
+            if components:
+                grid_compiler=GridCompiler(catalog,label,state,components,ask,llm,checker,event,question)
+                retained_at_start=retained_roster_at_start=None
+                event('monthly_grid/识别',True,{'periods':components[0]['periods'],'regions':components[2]})
         retained=retained_at_start
         run_stage='basis'
         # A single execution generation can repair any earlier producer from
@@ -4013,7 +4023,7 @@ def run_chain(llm,paths,out,*,scenario,period=None,answers=None,resume=True,max_
                             candidate=retained;retained=None
                             try:replayed=replay_retained_basis(catalog,state,candidate,label,checker.name,event)
                             except ProgramError as exc:event('adaptive/complete_basis_replay',False,{'identified':'原合同需要按当前规则重新绑定','diagnostic':exc.diagnostic()})
-                        program,basis,obligations,datasets,fragment=replayed if replayed is not None else compiler.build_basis()
+                        program,basis,obligations,datasets,fragment=replayed if replayed is not None else (grid_compiler or compiler).build_basis()
                         specs=state['specs'];active_node='basis';guard()
                     else:
                         for name,required in [('scope_mapping',SCOPE_FIELDS),('reference_mapping',REF_FIELDS)]:
@@ -4038,16 +4048,18 @@ def run_chain(llm,paths,out,*,scenario,period=None,answers=None,resume=True,max_
                         guard();basis=calculate_basis(catalog,specs,label,context={'history_single_month_confirmed':history_confirmation(ws.questions,label,source_key),'source_key':source_key})
                     version_gate('主对象金额计算')
                     basis_digest=fingerprint(basis)
-                    if adaptive:
+                    if adaptive and not grid_compiler:
                         from bonus_agent.adaptive_risk import record_basis_risk
                         record_basis_risk(state,basis,basis_digest)
                     event('basis',True,{'projects':len(basis['projects']),'totals':basis['totals'],'checks':{k:v for k,v in basis['checks'].items() if k!='reference_ignored'}})
-                    data,prompt=compiler.basis_review(basis) if adaptive else _basis_review_job(catalog,specs,basis)
+                    data,prompt=compiler.basis_review(basis) if adaptive and not grid_compiler else _basis_review_job(catalog,specs,basis)
                     active_node='basis_review'
-                    if independent_review('basis_review',data,prompt):continue
+                    if grid_compiler:
+                        if grid_compiler.review('basis_review',data,prompt,basis):continue
+                    elif independent_review('basis_review',data,prompt):continue
                     version_gate('总额独立复核')
                     if adaptive:
-                        state['indicator_risk']['review_status']='PASS'
+                        state.setdefault('indicator_risk',{})['review_status']='PASS'
                         repairs.resolve_runtime(state,NODE_ORDER[:5],epoch=source_binding_epoch(state),profile=ph,round_number=rnd['n'],proof={'checks':fingerprint(basis['checks']),'actual_amounts':fingerprint(basis['objects']),'verified_rule_ids':sorted(basis.get('rule_coverage',{})),'verified_coverage':basis.get('rule_coverage',{}),'independent_review':fingerprint(state['receipts']['basis_review'])})
                         require_repair_closure(NODE_ORDER[:5])
                     state['basis_view']=jsonable(basis);state['basis_digest']=basis_digest
@@ -4078,7 +4090,8 @@ def run_chain(llm,paths,out,*,scenario,period=None,answers=None,resume=True,max_
                                 began=time.monotonic()
                                 with tempfile.TemporaryDirectory(prefix='.basis_candidate_',dir=out) as directory:
                                     staged=Path(directory);candidate=staged/basis_path.name
-                                    proof=write_adaptive_workbook(candidate,basis,None,state)
+                                    proof=(write_workbook(candidate,basis,None,specs,state,catalog=catalog)
+                                           if grid_compiler else write_adaptive_workbook(candidate,basis,None,state))
                                     publish_staged(staged,out,{'basis':candidate},lambda:publication_gate('总额报表发布'))
                                 state['basis_report_receipt']=basis_report_receipt(basis_path,state,proof)
                                 event('basis_workbook/readback',True,{'message':'预核算工作簿实际生成并完整回读通过','local_seconds':round(time.monotonic()-began,2),'proof':proof})
@@ -4107,7 +4120,10 @@ def run_chain(llm,paths,out,*,scenario,period=None,answers=None,resume=True,max_
                             candidate=retained_roster_at_start;retained_roster_at_start=None
                             try:replayed_roster=replay_retained_roster(catalog,state,candidate,label,checker.name,event,prepared,overrides)
                             except ProgramError as exc:event('adaptive/complete_roster_replay',False,{'identified':'原人员合同需要重新绑定','diagnostic':exc.diagnostic()})
-                        program,checked_basis,settlement=replayed_roster if replayed_roster is not None else compiler.build_roster(basis,obligations,datasets,fragment,overrides=overrides,prepared=prepared)
+                        if grid_compiler:
+                            program,checked_basis,settlement=grid_compiler.build_roster(basis,overrides)
+                        else:
+                            program,checked_basis,settlement=replayed_roster if replayed_roster is not None else compiler.build_roster(basis,obligations,datasets,fragment,overrides=overrides,prepared=prepared)
                     else:
                         data,prompt=_roster_job(catalog,label,basis)
                         node('roster',data,prompt,lambda obj:compile_roster(catalog,obj,{p['route'] for p in basis['projects'].values()},set(data['text'])|rv.authorized_source_ids(obj)))
@@ -4115,9 +4131,11 @@ def run_chain(llm,paths,out,*,scenario,period=None,answers=None,resume=True,max_
                         guard();settlement=calculate_settlement(catalog,state['specs']['roster'],basis,label,recipient_overrides=overrides)
                     version_gate('人员归属计算')
                     event('settlement',True,{'people':settlement['checks']['people'],'role_rows':settlement['checks']['role_rows'],'allocated':settlement['allocated'],'pending':settlement['pending'],'residual':settlement['residual']})
-                    data,prompt=compiler.settlement_review(basis,settlement) if adaptive else _settlement_review_job(catalog,state['specs']['roster'],basis,settlement)
+                    data,prompt=compiler.settlement_review(basis,settlement) if adaptive and not grid_compiler else _settlement_review_job(catalog,state['specs']['roster'],basis,settlement)
                     active_node='settlement_review'
-                    if changed_owner:=independent_review('settlement_review',data,prompt):
+                    changed_owner=(grid_compiler.review('settlement_review',data,prompt,basis,settlement) if grid_compiler
+                                   else independent_review('settlement_review',data,prompt))
+                    if changed_owner:
                         run_stage=repairs.execution_stage(changed_owner) if adaptive else 'roster'
                         retained_roster_at_start=None
                         if run_stage=='basis':
@@ -4140,10 +4158,11 @@ def run_chain(llm,paths,out,*,scenario,period=None,answers=None,resume=True,max_
                     rv.assert_unaffected_recipients(rv.baseline(out,revision),settlement,revision)
                 final=result_object(basis,settlement,state);record_details=None;outcome_details=None
                 active_node='export';guard();check_blocked_repairs(('export',))
-                layout=compiler.build_report(basis,settlement,obligations,program=program) if adaptive else None
-                record_details=compiler.record_details if adaptive else None
-                outcome_details=compiler.outcome_details if adaptive else None
-                source_projections=compiler.source_projections if adaptive else None
+                custom_layout=adaptive and not grid_compiler
+                layout=compiler.build_report(basis,settlement,obligations,program=program) if custom_layout else None
+                record_details=compiler.record_details if custom_layout else None
+                outcome_details=compiler.outcome_details if custom_layout else None
+                source_projections=compiler.source_projections if custom_layout else None
                 if adaptive:
                     # Check the promised rule evidence before any publication.
                     unresolved=repairs.unresolved_coverage(state,epoch=source_binding_epoch(state),profile=ph,owners=('export',))
@@ -4160,7 +4179,9 @@ def run_chain(llm,paths,out,*,scenario,period=None,answers=None,resume=True,max_
                                    'results':staged/'results.json','details':staged/'commission_details.json'}
                         if adaptive:
                             event('export/local_start',True,{'status':'RUNNING','message':'人员及资金已通过审核，正在本地生成最终候选底稿及完整追溯、逐项回读；此处不调用模型。','provider_calls':0})
-                            began=time.monotonic();proof=write_adaptive_workbook(candidate['excel'],basis,settlement,state,layout=layout,record_details=record_details,outcome_details=outcome_details,program=program,catalog=catalog)
+                            began=time.monotonic()
+                            proof=(write_workbook(candidate['excel'],basis,settlement,state['specs'],state,catalog=catalog)
+                                   if grid_compiler else write_adaptive_workbook(candidate['excel'],basis,settlement,state,layout=layout,record_details=record_details,outcome_details=outcome_details,program=program,catalog=catalog))
                             state['adaptive_report_validation']={'status':'PASS','basis_digest':state['basis_digest'],
                                 'settlement_digest':fingerprint(settlement),'readback':proof}
                             event('export/readback',True,{'message':'最终候选工作簿实际生成并完整回读通过，尚待发布版本检查','local_seconds':round(time.monotonic()-began,2),'proof':proof})
@@ -4180,6 +4201,15 @@ def run_chain(llm,paths,out,*,scenario,period=None,answers=None,resume=True,max_
                         repairs.resolve_runtime(state,('export',),epoch=source_binding_epoch(state),profile=ph,round_number=rnd['n'],proof={'layout':fingerprint(layout),'verified_rule_ids':sorted(verified_coverage),'verified_coverage':verified_coverage,'workbook_readback':'PASS','report_validation':state.get('adaptive_report_validation')})
                         require_repair_closure(('export',))
                 break
+            except Unsupported as exc:
+                if not grid_compiler:raise
+                state['monthly_grid_disabled']=str(exc)
+                event('monthly_grid/切换通用编制',False,{'reason':str(exc),'message':'按月算子无法完整覆盖该规则，将由通用编制重新核验。'})
+                for key in ('adaptive_basis_contract','adaptive_roster_contract','approval','prior_approved_basis','basis_view','basis_digest','basis_report_receipt'):
+                    state.pop(key,None)
+                state['specs']={};state['receipts']={}
+                grid_compiler=None;retained=None;retained_roster_at_start=None
+                run_stage='basis';basis=None;settlement=None
             except ProgramError as exc:
                 if not adaptive:raise
                 observed=run_stage;run_stage=adaptive_repair(exc,observed_stage=observed)
@@ -4192,7 +4222,7 @@ def run_chain(llm,paths,out,*,scenario,period=None,answers=None,resume=True,max_
                     retained_roster_at_start=None;settlement=None
         results={scheme_name(state):{'R0':final}};state['status']='OK';ws.done=True
         event('export',True,{'objects':len(basis['projects']),'people':len(settlement['people']),'workbook_readback':'PASS',**({'record_detail_proof':state['adaptive_record_detail_proof']} if record_details is not None else {}),**({'outcome_proof':state['adaptive_outcome_proof']} if outcome_details is not None else {})})
-        if adaptive and memory is not None:
+        if adaptive and memory is not None and not grid_compiler:
             from bonus_agent.adaptive_compiler import prepared_rule_units
             current_units,_=prepared_rule_units(catalog,state['adaptive_basis_contract']['inventory'],label,
                 semantic_version=state['adaptive_basis_contract'].get('source_semantic_version'))

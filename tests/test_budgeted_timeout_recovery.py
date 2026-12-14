@@ -70,8 +70,12 @@ def remote_disconnect(message='Server disconnected without sending a response.')
     return err
 
 
-def test_actual_remote_disconnect_recovers_once_with_unknown_reserve_retained(monkeypatch,tmp_path):
-    client,llm,budget,deadlines,ledger=configured(monkeypatch,tmp_path,[remote_disconnect(),response()])
+TRUNCATED_BODY='peer closed connection without sending complete message body (incomplete chunked read)'
+
+
+@pytest.mark.parametrize('message',['Server disconnected without sending a response.',TRUNCATED_BODY])
+def test_actual_remote_disconnect_recovers_once_with_unknown_reserve_retained(monkeypatch,tmp_path,message):
+    client,llm,budget,deadlines,ledger=configured(monkeypatch,tmp_path,[remote_disconnect(message),response()])
     assert ask(llm)=={}
     assert len(client.requests)==2 and deadlines==[300,300]
     s=budget.snapshot()
@@ -82,13 +86,21 @@ def test_actual_remote_disconnect_recovers_once_with_unknown_reserve_retained(mo
     assert json.loads(ledger.read_text('utf8'))['unconfirmed_reserved_tokens']==s['unconfirmed_reserved_tokens']
 
 
-def test_repeated_remote_disconnect_or_other_unconfirmed_connection_errors_do_not_loop(monkeypatch,tmp_path):
-    client,llm,budget,_,_=configured(monkeypatch,tmp_path,[remote_disconnect(),remote_disconnect(),response()])
+@pytest.mark.parametrize('message',['Server disconnected without sending a response.',TRUNCATED_BODY])
+def test_repeated_remote_disconnect_or_other_unconfirmed_connection_errors_do_not_loop(monkeypatch,tmp_path,message):
+    client,llm,budget,_,_=configured(monkeypatch,tmp_path,[remote_disconnect(message),remote_disconnect(message),response()])
     with pytest.raises(LLMError):ask(llm)
     assert len(client.requests)==2 and budget.error and budget.snapshot()['unconfirmed_reserved_tokens']>0
     client,llm,budget,_,_=configured(monkeypatch,tmp_path/'another',[remote_disconnect('Other protocol failure'),response()])
     with pytest.raises(LLMError):ask(llm)
     assert len(client.requests)==1 and budget.error
+
+
+def test_truncated_response_is_not_retried_without_consent(monkeypatch,tmp_path):
+    client,llm,budget,_,_=configured(monkeypatch,tmp_path,[remote_disconnect(TRUNCATED_BODY),response()],enabled=False)
+    with pytest.raises(LLMError):ask(llm)
+    assert len(client.requests)==1 and budget.error
+    assert budget.snapshot()['unconfirmed_reserved_tokens']>0
 
 
 @pytest.mark.parametrize('interruption,expected',[('wall',[300,600]),('disconnect',[300,300])])
