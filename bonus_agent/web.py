@@ -211,6 +211,9 @@ class Store:
             saved = cs.load_case(d / 'out',lightweight=True)
         except (OSError, ValueError):
             return {'_overview_only': True, 'rounds': []}
+        live = _display_checkpoint(d / 'out', newer_than=path)
+        if live and (progress := _newer_progress(live, saved, cr.active_id(cr.load(d / 'out')))):
+            return {'rounds': [progress]}
         if not saved or not saved.get('rounds'):
             return None
         last = saved['rounds'][-1]
@@ -764,6 +767,13 @@ def inactive_question(q, workflow, last, period):
                 and not q.get('answer') and not q.get('withdrawn'))
 
 
+def _waiting_questions(questions, case, period):
+    workflow = (case or {}).get('workspace', {}).get('workflow', {})
+    last = ((case or {}).get('rounds') or [{}])[-1]
+    return [q for q in questions if q.get('blocking', True) and not q.get('withdrawn') and not q.get('answer')
+            and not inactive_question(q, workflow, last, period)]
+
+
 def _answer_updates(qs, form, user):
     done = []
     for q in qs:
@@ -823,6 +833,7 @@ pre{white-space:pre-wrap;background:var(--bg);padding:8px;border-radius:6px;max-
 .msg.user .bubble{background:var(--acc);color:#fff;border-color:var(--acc)}
 """
 STATUS = {"OK": ("已出结果，待财务核对", "ok"), "NEEDS_CONFIRMATION": ("等财务答复，本轮不出结果", "warn"),
+          "UNFINISHED_RUN": ("有未结束的核算记录", "warn"),
           "AWAITING_TOTAL_CONFIRMATION": ("总额已独立复核，等待财务确认后继续人员分配", "warn"),
           "REVISION_PENDING": ("已登记财务异议，旧版交付停止，等待修订", "warn"),
           "APPROVED": ("本版本总额已确认，等待人员核验", "warn"),
@@ -885,6 +896,40 @@ def material_roles_section(cid,d,roles,csrf,editor):
             'raw_original':'当前新原件作为输入','absent':'本批不再使用该原件和旧视图'}[item['role']]
         rows.append(f'<p class="mut">《{e(item["source_file"])}》：{e(explanation)}。已保存确认记录；系统不删除原件。</p>')
     return '<section id="material-roles"><h2>材料用途与原件核对</h2>'+''.join(rows)+'</section>'
+
+
+def _display_checkpoint(out, *, newer_than=None):
+    """Skip large trace files and completed snapshots when browsing the case list."""
+    try:
+        path = out / 'commission_checkpoint.json'
+        info = path.stat()
+        if info.st_size > MAX_BROWSE_SNAPSHOT_BYTES:
+            return None
+        if newer_than and newer_than.is_file() and info.st_mtime_ns < newer_than.stat().st_mtime_ns:
+            return None
+        live = json.loads(path.read_text(encoding='utf-8'))
+        return live if isinstance(live, dict) else None
+    except (OSError, ValueError):
+        return None
+
+
+def _newer_progress(live, case, revision_id):
+    """Display a newer unfinished round without using it as an approval."""
+    if not live or live.get('status') != 'RUNNING' or live.get('revision_id', '') != revision_id:
+        return None
+    saved = cr.state_of(case) or {}
+    try:
+        last = ((case or {}).get('rounds') or [{}])[-1]
+        events = live.get('events') or []
+        if not events or not isinstance(events[-1], dict):
+            return None
+        number = events[-1].get('round')
+        stamp = live.get('checkpoint_at', 0)
+        if type(number) is not int or number <= last.get('n', 0) or stamp <= saved.get('checkpoint_at', 0):
+            return None
+        return {'n': number, 'status': 'UNFINISHED_RUN', 'saved_at': datetime.fromtimestamp(stamp).strftime('%m-%d %H:%M')}
+    except (OSError, ValueError, TypeError, OverflowError):
+        return None
 
 
 def status_text(case: dict | None) -> str:
@@ -1401,7 +1446,12 @@ def create_app(root: str | Path, llm_factory: Callable[[], object], *, max_paral
                 pending_confirmations=list(pending_basis_confirmations(case))
                 if not pending_confirmations:
                     current_issue='本版总额复核回执或金额凭据不完整，需要重新核验后确认。'
-        info = f"<p>{status_text(case)}</p>"
+        live = _display_checkpoint(out)
+        progress = _newer_progress(live, case, (revision or {}).get('id', ''))
+        info = f"<p>{status_text({'rounds': [progress]} if progress else case)}</p>"
+        if progress:
+            info += (f"<p>最近一次保存进度是 {e(progress['saved_at'])}。当前网页服务没有正在执行的任务。"
+                     "继续时会先核对材料、答复和已保存的步骤。</p>")
         if settings_wait and not busy:
             info += '<p class="warn">当前核算设置需确认；下一次计算不会在确认前发送模型请求。以下保留已有轮次的状态。</p>'
         if role_wait:info+='<p class="warn">当前有实际材料用途或文件待核对；确认前不发送模型请求。</p>'
@@ -1446,8 +1496,7 @@ def create_app(root: str | Path, llm_factory: Callable[[], object], *, max_paral
             for q in qs:
                 if q['id'] in withdrawn:q['withdrawn']=withdrawn[q['id']]
         workflow = (case or {}).get('workspace', {}).get('workflow', {})
-        waiting_questions = [q for q in qs if q.get('blocking', True) and not q.get('withdrawn') and not q.get('answer')
-                             and not inactive_question(q, workflow, last, m.get('period'))]
+        waiting_questions = _waiting_questions(qs, case, m.get('period'))
         action = ''
         if busy:
             action = '<p>智能体正在处理，已完成的部分会保存。</p>'
@@ -1465,12 +1514,14 @@ def create_app(root: str | Path, llm_factory: Callable[[], object], *, max_paral
                     action += form(f'/cases/{cid}/period', f"<input type='hidden' name='period' value='{e(declared[0])}'><input type='hidden' name='adopt_period' value='{e(settings_report['signature'])}'><button>采用材料中的核算期间（{e(declared[0])}）</button>", csrf)
                 if settings_report['selected']:
                     action += form(f'/cases/{cid}/run', f"<input type='hidden' name='confirm_period' value='{e(settings_report['signature'])}'><button>确认按当前期间核算</button>", csrf)
+        elif progress and editor:
+            action = form(f'/cases/{cid}/run', '<button>从已保存的进度继续核算</button>', csrf)
         elif fixed_saved and fixed_saved.get('status')=='AWAITING_TOTAL_CONFIRMATION' and not current_issue:
             action = '<p>本版总额已完成复核。<a href="#basis-confirmation">核对总额并确认</a>，之后计算人员金额；金额有误才登记财务修订。</p>'
         elif fixed_saved and fixed_saved.get('status')=='AWAITING_TOTAL_CONFIRMATION' and current_issue:
             if editor:action=form(f'/cases/{cid}/run','<p><button>重新核验总额（保留已核验节点）</button></p>',csrf)
         elif last.get('status')=='NEEDS_CONFIRMATION' and waiting_questions:
-            action = f'<p>有 {len(waiting_questions)} 个待回答事项。<a href="#questions">查看问题和材料依据</a>，保存明确答复后再运行。</p>'
+            action = f'<p>有 {len(waiting_questions)} 个待回答事项。<a href="#questions">查看问题和材料依据</a>，全部答完后可以直接继续核算。</p>'
         elif editor and failed:
             repeated=bool(failure_view and (failure_view.get('diagnosis') or {}).get('retry_blocked'))
             button='检查修复版本后续跑' if repeated else '重试'
@@ -1489,23 +1540,18 @@ def create_app(root: str | Path, llm_factory: Callable[[], object], *, max_paral
         parts.append(f"<section><h2>状态</h2>{info}</section>")
         # Approval is the primary next action, not buried under revision forms,
         # logs and historical downloads. Viewers can see exactly why it is disabled.
-        if not settings_wait and not role_wait:
+        if not settings_wait and not role_wait and not progress:
             parts.append(basis_confirmation_section(cid,out,case,csrf,approver,busy,current_issue,pending=pending_confirmations))
         # Fixed-chain progress uses actual per-node receipts, not number of
         # generic tool calls. A running CLI acceptance writes the same atomic
         # checkpoint as the web worker, so it can also be inspected here.
         fixed=fixed_saved
         checkpoint=out/'commission_checkpoint.json'
-        if checkpoint.is_file():
-            try:
-                # The large checkpoint contains the same traces as the saved
-                # case. Never decode a second enormous snapshot for progress.
-                if checkpoint.stat().st_size <= MAX_BROWSE_SNAPSHOT_BYTES:
-                    live=json.loads(checkpoint.read_text(encoding='utf-8'))
-                    if (not revision or live.get('revision_id')==revision['id']) and (not fixed or live.get('checkpoint_at',0)>=fixed.get('checkpoint_at',0)):fixed=live
-                else:
-                    parts.append('<p class="mut">完整执行检查点较大；以下展示最近保存的案卷节点，详细过程见运行日志。</p>')
-            except (OSError,ValueError):pass
+        if live and (not revision or live.get('revision_id') == revision['id']):
+            if not fixed or live.get('checkpoint_at', 0) >= fixed.get('checkpoint_at', 0):
+                fixed = live
+        elif checkpoint.is_file() and checkpoint.stat().st_size > MAX_BROWSE_SNAPSHOT_BYTES:
+            parts.append('<p class="mut">完整执行检查点较大；以下展示最近保存的案卷节点，详细过程见运行日志。</p>')
         if fixed:
             names=[('inventory','来源盘点'),('scope_mapping','项目四键/首发/毛利/欠款'),('reference_mapping','历史/预算/库存/逾期数据'),
                    ('project_policy','计算基数/新老/阶梯'),('coefficient_policy','各考核系数'),('hold_policy','提成总额/暂扣/项目舍入'),
@@ -1601,7 +1647,10 @@ def create_app(root: str | Path, llm_factory: Callable[[], object], *, max_paral
                 history_help="<p class='mut'>发现以前答复有误？在下面重新选择正确口径或填写新答复后保存。重新核算时登记更正版本，保留原答复和历史核算结果；已经确认的相关金额需要重新核验。</p>" if (editor or (fixed_saved and approver)) and not busy else ''
                 body+=f"<details><summary>历史答复与撤回记录（{len(history_items)} 项）</summary>{history_help}{''.join(history_items)}</details>"
             if (editor or (fixed_saved and approver)) and not busy:
-                body = form(f"/cases/{cid}/answers", body + "<p><button>保存本次答复</button></p>", csrf)
+                buttons = "<button>保存本次答复</button>"
+                if editor and waiting_questions and last.get('status') == 'NEEDS_CONFIRMATION' and not progress:
+                    buttons += " <button name='resume' value='1'>保存答复并继续核算</button>"
+                body = form(f"/cases/{cid}/answers", body + f"<p>{buttons}</p>", csrf)
             parts.append(f"<section id='questions'><h2>待确认的业务问题与答复记录</h2>{body}</section>")
         parts.append(chat_section)
         # 口径单
@@ -1837,9 +1886,16 @@ def create_app(root: str | Path, llm_factory: Callable[[], object], *, max_paral
         idle(cid)
         f = await posted(request, u)
         out=d/'out'
+        resume = f.get('resume') == '1'
+        if resume:
+            need(u, 'editor')
         try:
             with cs.case_lock(out):
                 obj=cs.load_case(out);fixed=cr.state_of(obj)
+                if resume:
+                    last = ((obj or {}).get('rounds') or [{}])[-1]
+                    if last.get('status') != 'NEEDS_CONFIRMATION' or _newer_progress(_display_checkpoint(out), obj, cr.active_id(cr.load(out))):
+                        return back(cid, '核算进度已更新，请查看当前问题和下一步操作。')
                 if fixed:
                     if not {'editor','approver'}.intersection(u['roles']):raise HTTPException(403,'需要财务经办或审批权限')
                     qs=load_questions(out)
@@ -1856,10 +1912,19 @@ def create_app(root: str | Path, llm_factory: Callable[[], object], *, max_paral
                 else:
                     need(u,'editor')
                     done=save_answers(out,{k:str(v) for k,v in f.items()},u['display'])
+                    qs = load_questions(out)
+                if resume and done:
+                    remaining = _waiting_questions(qs, obj, store.meta(cid).get('period'))
         except cs.CaseBusyError as err:raise HTTPException(409,str(err)) from None
         for qid in done:
-            q = next(q for q in load_questions(d / "out") if q["id"] == qid)
+            q = next(q for q in qs if q["id"] == qid)
             store.audit(cid, u["display"], "答复问题", question=qid, answer=q["answer"])
+        if resume and done:
+            if remaining:
+                return back(cid, f"已保存 {len(done)} 个答复，还有 {len(remaining)} 个问题需要回答。")
+            if not any((d / 'materials').iterdir()):
+                return back(cid, '已保存答复，请先上传核算材料。')
+            return start_next_round(cid, d, u)
         return back(cid, f"已保存 {len(done)} 个答复，点“运行下一轮”继续" if done else "没有新的答复")
 
     @app.post("/cases/{cid}/review")
@@ -1904,13 +1969,16 @@ def create_app(root: str | Path, llm_factory: Callable[[], object], *, max_paral
             store.save_meta(cid, meta)
             store.audit(cid, u['display'], '确认本次核算期间', period=check['selected'], material_periods=check['declared'],
                         signature=check['signature'])
-        fix = rv.instruction(d / "out") if f.get("new") != "1" else ""
+        return start_next_round(cid, d, u, new=f.get("new") == "1")
+
+    def start_next_round(cid, d, u, *, new=False):
+        fix = rv.instruction(d / "out") if not new else ""
         try:
             if fix:                   # 口径单上标了有误：作为修改要求交给智能体，改完重新试算（start 会把它记进对话，这里不再重复记）
                 runner.start(cid, u["display"], message=fix)
                 rv.mark_sent(d / "out")
                 return back(cid)
-            runner.start(cid, u["display"], new=f.get("new") == "1")
+            runner.start(cid, u["display"], new=new)
         except RuntimeError as err:
             raise HTTPException(409, str(err)) from None
         return back(cid)

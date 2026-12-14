@@ -374,16 +374,9 @@ def normalize_calculation_phases(catalog,units,obligations,*,legacy_role_units=F
             rule.update(phase='coefficient_policy',level='primary',operation='adjustment')
     # A quoted composite amount name is a symbol, even when it contains an
     # arithmetic glyph. Its defining expression must precede consumers.
-    definitions=defaultdict(list)
-    for rid,r in obligations.items():
-        if not r.get('formula'):continue
-        for name in re.findall(r'「([^」]+)」\s*[=＝]',r['quote']):
-            canonical=normalized(name)
-            if re.search(r'[+*/-]',canonical):definitions[canonical].append(rid)
-    for rid,r in obligations.items():
-        if not r.get('formula'):continue
-        dependencies={name:ids[0] for name,ids in definitions.items() if len(ids)==1 and rid!=ids[0] and name in normalized(r['formula'])}
-        if dependencies:r['defined_formula_symbols']=dependencies
+    from bonus_agent.adaptive_rules import compound_formula_dependencies
+    for rid, dependencies in compound_formula_dependencies(obligations).items():
+        obligations[rid]['defined_formula_symbols'] = dependencies
     annotate_named_formula_dependencies(obligations)
     return obligations
 
@@ -5805,7 +5798,10 @@ class AdaptiveCompiler:
                 # phase is always derived from actual source/level/action.
                 a.pop('phase',None)
                 if level=='person' and rid in personal:operation=personal[rid]['operation']
-                a.pop('effect',None);a.update(level=level,operation=operation)
+                # The reviewer edits this assignment, while the executable
+                # clause below only consumes level and operation. Retain the
+                # validated effect in the assignment for the next review.
+                a.update(level=level,operation=operation)
                 rule=targets[rid];uid=rule['unit'];index=int(rid.rsplit(':',1)[1])-1
                 clause=revised[uid]['clauses'][index]
                 clause.update(level=a['level'],operation=a['operation']);clause.pop('phase',None)

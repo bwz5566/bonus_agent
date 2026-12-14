@@ -682,7 +682,7 @@ def source_rule_review_instructions(packet):
         'program_verified_continuous_amount_endpoints':'仅这些实际金额阶梯表，原文明确分段超额累进。程序用当前真实费率和端点对两种未标注共享边界归属逐一复算，累进金额完全相同。这里只抽取实际规则和档位，不把假设的整档费率当成累进金额；不需财务决定一个不影响该金额的理论边界，也不得推定财务已确认左闭或右闭。后续真实需要离散档位、整档费率或边界类别且影响计算时仍须核对相应原文或交互确认。',
         'program_verified_explicit_native_endpoints':'这些实际完整制度轴的每一共享端点都被相邻原始单元格的比较符号或含/不含标记唯一决定，程序已用正式执行解析器核验，无重叠、缺口或冲突。不采用统一左闭/右闭覆盖不同实际逐档归属；核对当前真实源码及标记，直接保留原文，不重复询问。真实未标或明确冲突的其他表仍须另行核验。',
         'program_verified_recipient_destinations':'仅此实际缺位角色的已有份额或角色未分配完的算后余额归属组织奖金包/待分配，并按原文保留各角色未分配追踪；person/assignment是确认后归属账，不是减少主对象已批准金额，也不限于实名个人。核对份额范围、条件及实际去向并保持全额闭合，不按接收方名称换内部路由。',
-        'program_observed_literal_formulas':'实际字面算术表达式；不得漏摘或改写，也不代表已涵盖只含变量或常数的赋值。',
+        'program_observed_literal_formulas':'按原件逐字摘录。核对候选算式时，末尾的文档行号引注只保留在原文中，原文明确定义的带运算符的完整指标名可用括号标明。核对运算顺序、条件和完整含义。',
     }
     def present(name):
         value=packet.get(name)
@@ -1116,10 +1116,45 @@ def preflight_source_candidate(units,proposal,recognizers):
                             for o in working[uid].get('clauses',[])):
                         route=execution
                     clause.update(route)
+    _clarify_review_formulas(canonical, obligations)
     proposal['units']=canonical
     if rejected:witness['rejected_model_quotes']=rejected
     if source_echoes:witness['verified_source_echoes']=source_echoes
     return witness
+
+
+def _clarify_review_formulas(canonical, obligations):
+    """Present the parser's operands, leaving literal quotes and bindings intact.
+
+    The full compiler extracts the original RHS again from each quote. Only
+    show grouping proven by a unique, quoted definition in this very packet.
+    """
+    from bonus_agent.adaptive_rules import compound_formula_dependencies, literal_arithmetic_text
+    references = compound_formula_dependencies(obligations)
+    for rid, rule in obligations.items():
+        literal = rule.get('formula')
+        if not literal or rule.get('paired_formula') or explicit_formulas(rule['quote']) != [literal]:
+            continue
+        index = int(rid.rsplit(':', 1)[1]) - 1
+        clauses = canonical[rule['unit']]['clauses']
+        if index >= len(clauses) or clauses[index].get('formula') != literal:
+            continue
+        expression = literal_arithmetic_text(literal)
+        for name, definition in references.get(rid, {}).items():
+            source = obligations[definition]
+            if source['source']['file'] != rule['source']['file']:
+                continue
+            # A substring of a longer name, an already grouped operand, or
+            # overlapping definitions do not prove an extra pair of brackets.
+            if any(name in other for other in references[rid] if name != other):
+                continue
+            token = r'(?<![\w])' + re.escape(name) + r'(?![\w])'
+            def group(match):
+                if expression[:match.start()].endswith('(') and expression[match.end():].startswith(')'):
+                    return match.group()
+                return '(' + match.group() + ')'
+            expression = re.sub(token, group, expression)
+        clauses[index]['formula'] = expression
 
 
 def apply_source_effects(obligations,witness):

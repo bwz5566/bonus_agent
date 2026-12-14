@@ -3133,7 +3133,10 @@ def run_chain(llm,paths,out,*,scenario,period=None,answers=None,resume=True,max_
                                         'effective_repair_reconciliation':effective_conflicts,'effective_repair_exhausted':True}
                                     event(name+'/生效修订冲突未解决',False,{'conflicts':effective_conflicts,'plan':plan,
                                         'action':'同一请求值和实际生效值的冲突仍存在；不把措辞或拆片视为新修复，不签发PASS'})
-                                    raise repairs.effective_repair_error(name,owner,effective_conflicts,plan,data.get('units'))
+                                    sources = data.get('units')
+                                    if name.startswith('adaptive/rule_ownership/'):
+                                        sources = state.get('adaptive_rule_sources')
+                                    raise repairs.effective_repair_error(name,owner,effective_conflicts,plan,sources)
                                 event(name+'/生效修订复验',True,{'conflicts':effective_conflicts,'plan':plan,
                                     'action':'按实际生效合同和原文重新独立复核；未应用的修订保留为反例，不认定已修复'})
                 elif review.get('status')=='PASS' and not invalid:

@@ -15,6 +15,21 @@ from bonus_core.engine.adaptive import ProgramError
 from test_adaptive_commission_workflow import Contracts,_write_sources
 
 
+def test_ownership_conflict_shows_the_actual_source_and_requested_change():
+    from bonus_agent.adaptive_diagnostics import describe_adaptive_failure
+    from bonus_agent.adaptive_recovery import effective_repair_error
+    source = {'file': '范围.md', 'where': '第6行', 'text': '仅排除预算表内的空白行。'}
+    conflict = {'path': ['assignments', 'U:2', 'effect'], 'before': {'missing': True},
+                'requested': 'reference_binding', 'effective': {'missing': True}}
+    error = effective_repair_error('adaptive/rule_ownership/abc', 'scope_mapping', [conflict], {},
+                                   {'U': source})
+    diagnosis = error.diagnostic()
+    assert diagnosis['rules'] == ['U:2'] and diagnosis['location'] == '范围.md/第6行'
+    summary = describe_adaptive_failure(diagnosis)
+    assert '参考来源' in summary['example'] and '未保留' in summary['example']
+    assert '0.3' not in summary['example']
+
+
 def test_actual_semantic_failure_is_not_retried_by_shrinking_rule_batches():
     units={f'U{i}':{'file':'rules.txt','where':str(i),'text':f'独立真实规则{i}'} for i in range(8)}
     calls=[];events=[]

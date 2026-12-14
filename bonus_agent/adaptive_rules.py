@@ -2512,6 +2512,35 @@ def _same_literal_tree(actual,expected,parameters):
     return True
 
 
+def literal_arithmetic_text(formula):
+    """Remove only a trailing document citation, keeping the complete source quote."""
+    return re.sub(r'(?<![+*/\-,(])\([^()]{0,30}(?:规则|说明|制度|表格|原文)[^()]{0,20}第\d+(?:行|页|条|列)\)$',
+                  '', normalized(formula))
+
+
+def compound_formula_dependencies(obligations):
+    """Return the explicitly defined compound symbols used by each consumer."""
+    definitions = defaultdict(list)
+    for rid, rule in obligations.items():
+        if rule.get('formula'):
+            for name in re.findall(r'「([^」]+)」\s*[=＝]', rule['quote']):
+                symbol = normalized(name)
+                if re.search(r'[+*/-]', symbol):
+                    definitions[symbol].append(rid)
+    if not definitions:
+        return {}
+    consumers = {}
+    for rid, rule in obligations.items():
+        if not rule.get('formula'):
+            continue
+        literal = normalized(rule['formula'])
+        dependencies = {name: ids[0] for name, ids in definitions.items()
+                        if len(ids) == 1 and rid != ids[0] and name in literal}
+        if dependencies:
+            consumers[rid] = dependencies
+    return consumers
+
+
 def parse_literal_formula(formula,symbols,*,require_all=True,used_symbols=None):
     """Compile every source symbol in a literal arithmetic/ROUND expression.
 
@@ -2532,11 +2561,7 @@ def parse_literal_formula(formula,symbols,*,require_all=True,used_symbols=None):
         if not isinstance(v,dict) or len(v)!=1 or next(iter(v)) not in ('ref','param','key') or not isinstance(next(iter(v.values())),str):
             raise ProgramError(f'公式原文符号 {k!r} 必须指向真实具名指标/参数',kind='coverage')
         if k not in numeric_aliases:signature_map[k]=_signature(v)
-    text=normalized(formula)
-    # An original trailing cross-reference is not an arithmetic operand.
-    # Strip only a clearly labelled document/line citation appended after
-    # an expression without an intervening operator (retain full quote).
-    text=re.sub(r'(?<![+*/\-,(])\([^()]{0,30}(?:规则|说明|制度|表格|原文)[^()]{0,20}第\d+(?:行|页|条|列)\)$','',text)
+    text=literal_arithmetic_text(formula)
     tokens=[];i=0;used={k for k in numeric_aliases if re.search(r'(?<![\d.])'+re.escape(k)+r'(?![\d.%％万亿元])',text)}
     keys=sorted(set(mapped)-numeric_aliases,key=len,reverse=True)
     while i<len(text):

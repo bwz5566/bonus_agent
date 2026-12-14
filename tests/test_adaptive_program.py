@@ -2249,6 +2249,38 @@ def test_person_rounding_reconciliation_never_requires_unconfirmed_person_inputs
     assert explicit_person_rounding_clause('按实际人员身份累计原值再四舍五入到两位。')
 
 
+def test_review_exposes_the_same_operands_as_compilation_without_editing_source():
+    from bonus_agent.adaptive_compiler import preflight_rule_candidate, canonicalize_reviewed_rule_proposals
+    from bonus_agent.adaptive_recovery import effective_repair_conflicts
+    from bonus_agent.commission_chain import apply_review_patches
+    texts = {'U': '「折让+退款」= 销售额×折让率（补充制度第 5 条）',
+             'V': '可用金额 = 销售额 − 折让+退款。',
+             'W': '其他金额 = 销售额 − 服务费+补贴。'}
+    units = {uid: {'text': text, 'file': 'rules.md', 'where': uid} for uid, text in texts.items()}
+    before = {'units': {uid: {'disposition': 'operative', 'reason': '金额计算', 'clauses': [
+        {'quote': text, 'meaning': text, 'kind': 'formula', 'level': 'primary', 'operation': 'funding'}
+    ]} for uid, text in texts.items()}}
+    patches = []
+    for uid, expected in [('U', '销售额*折让率'), ('V', '销售额-(折让+退款)')]:
+        patches.append({'op': 'set', 'path': ['units', uid, 'clauses', 0, 'formula'], 'value': expected})
+    requested = apply_review_patches(before, patches, owner='scope_mapping')
+    effective = deepcopy(requested)
+    preflight_rule_candidate(units, effective)
+    assert not effective_repair_conflicts(before, requested, effective)
+    first = deepcopy(effective)
+    preflight_rule_candidate(units, effective)
+    assert first == effective
+    assert effective['units']['W']['clauses'][0]['formula'] == '销售额-服务费+补贴'
+    _, rules, _ = canonicalize_reviewed_rule_proposals(Catalog([]), units, effective['units'])
+    assert rules['V:1']['defined_formula_symbols'] == {'折让+退款': 'U:1'}
+    assert all(rules[uid+':1']['quote'] == text for uid, text in texts.items())
+    wrong = deepcopy(effective)
+    wrong['units']['V']['clauses'][0]['formula'] = '销售额+折让+退款'
+    checked = deepcopy(wrong)
+    preflight_rule_candidate(units, checked)
+    assert effective_repair_conflicts(effective, wrong, checked)[0]['requested'] == '销售额+折让+退款'
+
+
 def test_compound_source_amount_name_and_literal_citation_are_not_new_operands():
     from bonus_agent.adaptive_compiler import normalize_calculation_phases
     units={'R1':{'text':'每个项目都先算「减值+返还」=基数×(1−比率)（补充规则说明第13行）'},
@@ -2455,6 +2487,36 @@ def test_actual_failed_metric_plan_reopens_only_local_output_contract_not_busine
         assert calls.count('adaptive/project_policy/group/base')==1
         assert len([x for x in calls if '/group/replan_' in x])==1
         assert any('local_replan' in x[0] and x[1] for x in events)
+
+
+def test_ownership_repair_retains_a_verified_effect_through_revalidation():
+    from bonus_agent.adaptive_compiler import AdaptiveCompiler, canonicalize_reviewed_rule_proposals
+    from bonus_agent.adaptive_recovery import effective_repair_conflicts
+    from bonus_agent.commission_chain import apply_review_patches
+    text = '供应商预算表只排除空白占位，缺失金额保持为空。'
+    units = {'U': {'file': 'policy.md', 'where': '8', 'text': text}}
+    proposals = {'U': {'disposition': 'operative', 'reason': '行范围', 'clauses': [
+        {'quote': text, 'meaning': text, 'kind': 'policy', 'level': 'source', 'operation': 'population'}
+    ]}}
+    catalog = Catalog([])
+    canonical, rules, _ = canonicalize_reviewed_rule_proposals(catalog, units, proposals)
+    def ask(name, data, prompt, validate, **kwargs):
+        before = {'assignments': {'U:1': {'level': 'source', 'operation': 'binding', 'reason': '仅参考表'}}}
+        validate(before)
+        patch = {'op': 'set', 'path': ['assignments', 'U:1', 'effect'], 'value': 'reference_binding'}
+        requested = apply_review_patches(before, [patch], owner='scope_mapping')
+        actual = deepcopy(requested)
+        validate(actual)
+        assert not effective_repair_conflicts(before, requested, actual)
+        with pytest.raises(ProgramError, match='不一致'):
+            validate(apply_review_patches(before, [dict(patch, value='funding')], owner='scope_mapping'))
+        return actual
+    state = {'identity': 'testing'}
+    compiler = AdaptiveCompiler(catalog, '2027-02', ask, lambda *args: None, state)
+    compiler._rule_ownership_context = (units, canonical, rules, 'answers')
+    error = ProgramError('行范围错误', owner='scope_mapping', kind='coverage', details={'missing': ['U:1']})
+    assert compiler.repair_rule_ownership(error)['U:1']['new_phase'] == 'reference_mapping'
+    assert state['adaptive_rule_route_overrides']['U:1']['assignment']['effect'] == 'reference_binding'
 
 
 def test_exhausted_actual_metric_group_can_reassess_rule_responsibility_without_changing_source():

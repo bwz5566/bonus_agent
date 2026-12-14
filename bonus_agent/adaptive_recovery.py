@@ -143,9 +143,12 @@ def effective_conflict_key(item):
 
 def effective_repair_error(task,owner,conflicts,plan,units=None):
     from bonus_core.engine.adaptive import ProgramError
-    ids=list(dict.fromkeys(v['path'][1] for v in conflicts if len(v.get('path',[]))>1 and v['path'][0]=='units'))
+    section = 'assignments' if task.startswith('adaptive/rule_ownership/') else 'units'
+    ids = list(dict.fromkeys(v['path'][1] for v in conflicts if len(v.get('path', [])) > 1
+                            and v['path'][0] == section and isinstance(v['path'][1], str)))
+    source_ids = dict.fromkeys(rid.rsplit(':', 1)[0] if section == 'assignments' else rid for rid in ids)
     sources=[{'unit':uid,'file':u.get('file'),'where':u.get('where'),'text':u.get('active_text',u.get('text',''))}
-             for uid in ids if isinstance(u:=(units or {}).get(uid),dict)]
+             for uid in source_ids if isinstance(u:=(units or {}).get(uid),dict)]
     first=conflicts[0] if conflicts else {}
     location=f'{sources[0]["file"]}/{sources[0]["where"]}' if sources else task
     return ProgramError('独立审核的修改经过本地校验后没有按请求实际生效；同一实际字段冲突再次出现。'

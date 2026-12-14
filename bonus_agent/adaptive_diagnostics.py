@@ -90,14 +90,29 @@ def describe_adaptive_failure(diagnostic):
         cause=text;problem='图像确认属于程序持有的真实来源授权，不是模型需要重新决定的业务规则。'
         steps=['按程序已经核验的原件位置、实际图片指纹和本批真实答复处理。','材料盘点只需登记仍未解决的实际内容；已确认排除的图像保留追溯，不生成新的待确认问题。']
     elif code=='effective_repair_conflict':
-        title='审核提出的修改没有在实际执行合同中生效，同一问题仍未解决。'
-        cause=text;problem='已经定位实际字段的原值、审核要求值和程序校验后的生效值，不是材料缺失或对话太长。'
-        for v in d.get('effective_repair_conflicts',[])[:4]:
+        title='审核要求的修改在程序检查后没有生效。'
+        cause=text
+        problem='同一项修改已经尝试过，程序检查后的内容仍和审核要求不同。'
+        conflicts = d.get('effective_repair_conflicts', [])
+        for v in conflicts[:4]:
             facts.append('实际字段 '+_show(v.get('path'),150)+'：原值 '+_show(v.get('before'),180)+'；要求 '+_show(v.get('requested'),180)+'；实际生效 '+_show(v.get('effective'),180))
+        if conflicts:
+            first = conflicts[0]
+            path = first.get('path') or []
+            requested = _show(first.get('requested'), 160)
+            effective = _show(first.get('effective'), 160)
+            if path[-1:] == ['formula']:
+                example = f'审核要求采用「{requested}」，程序核对原文后得到的是「{effective}」。需要核对两种写法实际参与运算的项目和顺序。'
+            elif path[:1] == ['assignments'] and path[-1:] == ['effect']:
+                from bonus_agent.adaptive_rules import RULE_EFFECT_BOUNDARIES
+                label = RULE_EFFECT_BOUNDARIES.get(requested, {}).get('effect', requested)
+                result = '程序检查后未保留这项分类' if first.get('effective') == {'missing': True} else f'程序检查后的分类是「{effective}」'
+                example = f'审核要求把这条规则归入「{label}」，{result}。'
+            elif path:
+                example = f'审核要求改成「{requested}」，程序检查后得到「{effective}」。'
         if resolved:=(d.get('repair_plan') or {}).get('source_audit_reconciliations'):
             problem='程序已经返回原文审核步骤重新阅读实际证据，并尝试更新该规则；后续独立核验仍没有消除冲突。'
             for v in resolved[:3]:facts.append('已实际重新核对原文 '+_show(v.get('unit'))+'：先前 '+_show(v.get('previous'))+'，要求 '+_show(v.get('requested'))+'，重新核对后 '+_show(v.get('rechecked'))+'；依据 '+_show(v.get('reason'),200))
-        example='例如审核要求把一个费率改为0.3，程序校验后仍是旧值；换一个说法或把同一规则拆成更小组不会改变它。'
         steps=['核对实际原文及规范化证据，确认请求修订和生效值哪一个才正确。','真实合同、材料或权威答复发生有效变化后重新核验责任节点；没有新证据不重复发送同一反例，也不自动确认金额。']
     elif code=='execution_version_changed':
         title='核算开始后程序版本或模型配置发生变化，本轮没有发布新的正式结果。'

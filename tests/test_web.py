@@ -171,6 +171,53 @@ def test_question_display_uses_the_latest_batch_effect(env):
         assert ('等待答复' in page) != inactive
 
 
+def test_answer_and_continue_waits_for_all_decisions_and_dispatches_only_once(env, monkeypatch):
+    from bonus_agent.case import save_case
+    app, store, _, client, _ = env
+    cid = store.create('两项需要确认', 'alice')
+    out = store.dir(cid) / 'out'
+    (store.dir(cid) / 'materials' / 'rules.txt').write_text('本期按名单核算', encoding='utf8')
+    questions = [{'id': k, 'text': k, 'options': ['采用本期口径']} for k in ['qa', 'qb']]
+    (out / 'questions.yaml').write_text(yaml.safe_dump(questions), encoding='utf8')
+    state = {'status': 'NEEDS_CONFIRMATION', 'questions': questions}
+    save_case(out, {'rounds': [{'n': 1, 'status': 'NEEDS_CONFIRMATION', 'pending': ['qa', 'qb']}],
+                    'workspace': {'workflow': {'fixed_commission': state}}})
+    calls = []
+    monkeypatch.setattr(app.state.runner, 'start', lambda cid, user, **kw: calls.append((cid, user)))
+    page = as_(client, 'alice').get(f'/cases/{cid}').text
+    assert '保存答复并继续核算' in page and '保存本次答复' in page
+    url = f'/cases/{cid}/answers'
+    partial = post(client, store, url, {'ans_qa': '0', 'resume': '1'})
+    assert '还有 1 个' in client.get(partial.headers['location']).text
+    assert not calls
+    assert post(client, store, url, {'ans_qb': '0', 'resume': '1'}, user='bob').status_code == 403
+    for _ in range(2):
+        assert post(client, store, url, {'ans_qb': '0', 'resume': '1'}).status_code == 303
+    assert calls == [(cid, '张会计')]
+    assert [q['answer'] for q in yaml.safe_load((out / 'questions.yaml').read_text(encoding='utf8'))] == ['采用本期口径'] * 2
+
+
+def test_newer_unfinished_checkpoint_takes_precedence_over_old_question_status(env):
+    from bonus_agent.case import save_case
+    _, store, _, client, _ = env
+    cid = store.create('恢复核算进度', 'alice')
+    out = store.dir(cid) / 'out'
+    (store.dir(cid) / 'materials' / 'rules.txt').write_text('奖金规则', encoding='utf8')
+    state = {'status': 'NEEDS_CONFIRMATION', 'checkpoint_at': 10, 'period': '202603'}
+    save_case(out, {'rounds': [{'n': 1, 'status': 'NEEDS_CONFIRMATION'}],
+                    'workspace': {'workflow': {'fixed_commission': state}}})
+    cp = dict(state, status='RUNNING', checkpoint_at=20, events=[{'round': 2, 'node': 'reference_mapping'}])
+    checkpoint = out / 'commission_checkpoint.json'
+    checkpoint.write_text(json.dumps(cp), encoding='utf8')
+    page = as_(client, 'alice').get(f'/cases/{cid}').text
+    assert '第 2 轮' in page and '有未结束的核算记录' in page and '继续核算' in page
+    assert '等财务答复' not in page
+    assert '有未结束的核算记录' in client.get('/').text
+    checkpoint.write_text(json.dumps(dict(cp, checkpoint_at=9)), encoding='utf8')
+    assert '有未结束的核算记录' not in client.get(f'/cases/{cid}').text
+    assert '等财务答复' in client.get('/').text
+
+
 def test_exhausted_model_budget_stays_in_place_after_web_restart(tmp_path, monkeypatch):
     from bonus_agent.case import load_case, save_case
     from bonus_agent.llm import LLM
