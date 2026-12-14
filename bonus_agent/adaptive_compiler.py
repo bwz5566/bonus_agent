@@ -6116,7 +6116,7 @@ class AdaptiveCompiler:
             exact=[x for x in prior if x.get('proof') in current.get(x['unit'],[])]
             if exact:raise verified_recipient_route_conflict_error(task,exact,record['plan'])
         pending={};proofs=self.state.setdefault('adaptive_rule_unit_proofs',{})
-        from bonus_agent.source_review import date_bindings,link_review_sources,verify_local_bindings
+        from bonus_agent.source_review import date_bindings,link_review_sources,verify_local_bindings,physical_answer_links
         executable=calculation_units(cat,units)
         link_review_sources(executable,self.state.get('questions',[]),self.state.get('question_scope'),form_units=units)
         cat._review_source_units=executable
@@ -6128,10 +6128,11 @@ class AdaptiveCompiler:
         answer_key=fingerprint([(q.get('id'),q.get('answer')) for q in self.state.get('questions',[]) if q.get('related')=='scope_mapping' and q.get('answer') and not q.get('withdrawn')])
         questions=self.state.get('questions',[]);unit_answer_keys={uid:source_unit_answer_key(unit,questions) for uid,unit in units.items()}
         unit_answer_ids={uid:source_unit_answer_ids(unit,questions) for uid,unit in units.items()};scoped_reused=[]
+        linked_rows=physical_answer_links(executable,rows,unit_answer_ids,questions,self.state.get('question_scope'))
         for uid,unit in units.items():
             if uid in rows and (unit_answer_ids[uid] or uid in source_rechecks):
                 unit['physical_cells']=rows[uid]['clauses'][0]['meaning']
-            if (uid in rows and uid not in source_rechecks and not unit_answer_ids[uid]
+            if (uid in rows and uid not in source_rechecks and (not unit_answer_ids[uid] or uid in linked_rows)
                     and not unit.get('structural_header') and not self.state.get('feedback',{}).get('scope_mapping')):
                 local[uid]=rows[uid]
                 proposals[uid]=deepcopy(rows[uid])

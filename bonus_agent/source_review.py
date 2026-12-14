@@ -116,6 +116,41 @@ def verify_local_bindings(proved, proposals):
                            owner='scope_mapping', kind='coverage', rules=changed)
 
 
+def physical_answer_links(units, rows, answer_ids, questions, scope):
+    """An example row proves table identity. Keep the answer as a separate duty."""
+    if not scope or not rows:
+        return set()
+    answers={q['id']:q for q in questions if q.get('id')}
+    authorities={a['id']:u for u in units.values() if (a:=u.get('authority'))
+                 and a.get('kind')=='question_answer' and a.get('scope')==scope and a.get('id')}
+    linked=set()
+    for uid,proposal in rows.items():
+        ids=answer_ids.get(uid,set())
+        if len(ids)!=1 or uid not in units:
+            continue
+        qid=next(iter(ids))
+        q=answers.get(qid,{})
+        answer=q.get('answer') or ''
+        authority=authorities.get(qid)
+        if (not authority or authority['text']!=answer or q.get('decision_type')!='binding'
+                or q.get('withdrawn') or not q.get('decision_key') or q.get('scope_fingerprint')!=scope
+                or authority['authority'].get('decision_key')!=q['decision_key']
+                or answer not in (q.get('options') or [])
+                or not re.fullmatch(r'(?:适用[:,])?(?:本|该)表(?:是|为|用于)[\w/、]{1,60}(?:数据|资料|依据|清单)[。]?',compact(answer))
+                or re.search('仅|不|除|改|计入|排除|全部|按|筛选|剔除|例外|只取',answer)):
+            continue
+        evidence=q.get('evidence') or []
+        if len(evidence)!=1 or not isinstance(evidence[0],dict):
+            continue
+        e=evidence[0]
+        u=units[uid]
+        if (e.get('ok') and e.get('kind')=='original_quote' and e.get('file')==_loc(u)
+                and compact(e.get('quote') or '')==compact(u['text'])):
+            authority['physical_cells']=_loc(u)+' '+proposal['clauses'][0]['meaning']
+            linked.add(uid)
+    return linked
+
+
 def _mentions(key, raw):
     return bool(re.search(r'(?<![a-zA-Z0-9_])'+re.escape(key)+r'(?![a-zA-Z0-9_])', raw))
 

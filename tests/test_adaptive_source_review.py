@@ -105,6 +105,25 @@ def test_promise_needs_details_not_a_calculation_rule():
         assert not answer_needs_detail(answer)
 
 
+def test_bound_data_row_does_not_become_a_population_after_answer():
+    from bonus_agent.source_review import physical_answer_links
+    row=ref('711 | 某公司 | 2031-10-03 00:00:00','登记!7','单位.xlsx')
+    cells={'r':{'clauses':[{'meaning':'C7 进入时间=空白，D7 复核日期=2031-10-03'}]}}
+    q=dict(id='a',decision_type='binding',decision_key='d1',scope_fingerprint='v',
+           options=['适用，本表为本批参考数据','不适用'],answer='适用，本表为本批参考数据',
+           evidence=[dict(ok=True,file='单位.xlsx / 登记!7',kind='original_quote',quote=row['text'])])
+    auth=ref(q['answer'],'a','本批答复')
+    auth['authority']={'id':'a','kind':'question_answer','decision_key':'d1','scope':'v'}
+    src={'r':row,'ans':auth}
+    assert physical_answer_links(src,cells,{'r':{'a'}},[q],'v')=={'r'}
+    assert 'D7 复核日期' in src['ans']['physical_cells']
+    assert src['ans']['text']==q['answer']
+    assert not physical_answer_links({'r':row},cells,{'r':{'a'}},[q],'v')
+    for change in ({'answer':'不适用'}, {'scope_fingerprint':'old'}, {'decision_type':'policy'},
+                   {'answer':'本表全部按7%计算'}, {'answer':'仅纳入这一行'}, {'withdrawn':'撤回'}):
+        assert not physical_answer_links(src,cells,{'r':{'a'}},[{**q,**change}],'v')
+
+
 @pytest.mark.parametrize('native',[True,False])
 def test_rate_column_move_and_context_only_response(native):
     from bonus_agent.source_review import question_source_note
