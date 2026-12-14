@@ -202,6 +202,48 @@ def test_historical_experience_can_be_searched_and_withdrawn_without_rewriting_f
     assert '此前规则理解错误' in page.text and '已停用' in page.text
 
 
+def test_rate_promise_shows_hint_and_does_not_start_or_save(env, monkeypatch):
+    from bonus_agent.case import save_case
+    app, store, _, client, _ = env
+    cid = store.create('待补充', 'alice')
+    out = store.dir(cid) / 'out'
+    (store.dir(cid) / 'materials' / 'rules.txt').write_text('按名单核算', encoding='utf8')
+    qs = [{'id':'a','text':'请选择销售团队的费率','options':['提供专项销售费率','按现有档']}]
+    (out/'questions.yaml').write_text(yaml.safe_dump(qs,allow_unicode=True), encoding='utf8')
+    save_case(out, {'rounds':[{'n':1,'status':'NEEDS_CONFIRMATION','pending':['a']}],
+                    'workspace':{'workflow':{'fixed_commission':{'status':'NEEDS_CONFIRMATION','questions':qs}}}})
+    calls=[]
+    monkeypatch.setattr(app.state.runner,'start',lambda cid,user,**kw:calls.append(cid))
+    path=f'/cases/{cid}'
+    client=as_(client,'alice')
+    assert '需要补充' in client.get(path).text
+    for text in ('','稍后提供'):
+        res=post(client,store,path+'/answers',{'ans_a':'0','text_a':text,'resume':'1'})
+        assert '请填写' in client.get(res.headers['location']).text
+        assert not calls and not yaml.safe_load((out/'questions.yaml').read_text(encoding='utf8'))[0].get('answer')
+    post(client,store,path+'/answers',{'ans_a':'0','text_a':'按附件《本季分档.xlsx》第二页','resume':'1'})
+    assert calls==[cid]
+
+
+def test_progress_distinguishes_approval_from_revision_and_reuse(tmp_path):
+    from bonus_agent.web import Job, Runner, running_case_body
+    from types import SimpleNamespace
+    import json
+    j=Job('id','u')
+    def step(tool,result,tokens=0):
+        Runner._step(j,tmp_path,len(j.steps)+1,SimpleNamespace(tool=tool,ok=True,result=json.dumps(result),
+            args={'model_request_progress':{'used':1,'limit':10}},tokens_in=tokens,tokens_out=0,at='00:00:01'))
+    step('adaptive/award_scope/1',{'reused':True})
+    step('adaptive/rules/plan',{'batches':9,'local_rows':26,'retained':4})
+    step('adaptive/rules/abcdef/独立复核',{'status':'REVISE','reason':'空列归属待修正'},1234)
+    page=running_case_body('id',j,{'roles':[]})
+    assert '待修正' in page and '1,234' in page and '0 / 9' in page
+    assert '复用 1 组' in page and '26 行' in page
+    step('adaptive/rules/abcdef',{'receipt':{'status':'PASS'}})
+    page=running_case_body('id',j,{'roles':[]})
+    assert '1 / 9' in page
+
+
 def test_question_display_uses_the_latest_batch_effect(env):
     from bonus_agent.case import save_case
 

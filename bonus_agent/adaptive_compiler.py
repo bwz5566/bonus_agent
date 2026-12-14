@@ -4869,6 +4869,13 @@ def _restore_obligations(catalog,saved,period=None):
         if 'primary_grain_contract' in saved:
             from bonus_agent.adaptive_primary import apply_primary_contract
             apply_primary_contract(calculation_units(catalog,units),saved['primary_grain_contract'])
+        if saved.get('local_date_bindings'):
+            from bonus_agent.source_review import date_bindings,verify_local_bindings
+            rebuilt=date_bindings(catalog,saved['inventory'],units,calculation_units(catalog,units))
+            keys=saved['local_date_bindings']
+            if any(uid not in rebuilt or fingerprint(rebuilt[uid])!=digest for uid,digest in keys.items()):
+                raise ProgramError('日期来源或物理列位置已变化，请重新绑定原表。',owner='scope_mapping',kind='coverage')
+            verify_local_bindings({uid:rebuilt[uid] for uid in keys},saved['clause_proposals'])
         witness={}
         if saved['source_semantic_version'] not in SUPPORTED_SEMANTIC_VERSIONS:
             raise ProgramError('原文语义合同版本已更新，须按实际原件重新验证该合同',owner='scope_mapping',kind='coverage')
@@ -6109,11 +6116,27 @@ class AdaptiveCompiler:
             exact=[x for x in prior if x.get('proof') in current.get(x['unit'],[])]
             if exact:raise verified_recipient_route_conflict_error(task,exact,record['plan'])
         pending={};proofs=self.state.setdefault('adaptive_rule_unit_proofs',{})
+        from bonus_agent.source_review import date_bindings,link_review_sources,verify_local_bindings
+        executable=calculation_units(cat,units)
+        link_review_sources(executable,self.state.get('questions',[]),self.state.get('question_scope'),form_units=units)
+        cat._review_source_units=executable
+        # Local binding describes physical fields only. The inventory and
+        # award scope have already been checked. Date policy, population,
+        # joins and amounts still require independent review.
+        rows=date_bindings(cat,inventory,units,executable) if award_scope else {}
+        local={}
         answer_key=fingerprint([(q.get('id'),q.get('answer')) for q in self.state.get('questions',[]) if q.get('related')=='scope_mapping' and q.get('answer') and not q.get('withdrawn')])
         questions=self.state.get('questions',[]);unit_answer_keys={uid:source_unit_answer_key(unit,questions) for uid,unit in units.items()}
         unit_answer_ids={uid:source_unit_answer_ids(unit,questions) for uid,unit in units.items()};scoped_reused=[]
         for uid,unit in units.items():
-            if unit.get('superseded_entirely'):
+            if uid in rows and (unit_answer_ids[uid] or uid in source_rechecks):
+                unit['physical_cells']=rows[uid]['clauses'][0]['meaning']
+            if (uid in rows and uid not in source_rechecks and not unit_answer_ids[uid]
+                    and not unit.get('structural_header') and not self.state.get('feedback',{}).get('scope_mapping')):
+                local[uid]=rows[uid]
+                proposals[uid]=deepcopy(rows[uid])
+                proofs.pop(uid,None)
+            elif unit.get('superseded_entirely'):
                 proposals[uid]={'disposition':'context','reason':'已由真实财务规则版本替代：'+','.join(unit['superseded_by']),'clauses':[]}
             elif unit.get('structural_header'):
                 proposals[uid]={'disposition':'context','reason':'原件文档标题；保留实际来源，不作为单独运算义务' if unit.get('document_title') else '原生表结构标题；保留实际列名和单元格，不作为单独运算义务','clauses':[]}
@@ -6270,6 +6293,8 @@ class AdaptiveCompiler:
         # in a batch must see exactly the same actual answer dependencies.
         scoped_pending=defaultdict(dict)
         for uid,unit in pending.items():scoped_pending[(unit_answer_keys[uid],uid if uid in source_rechecks else None)][uid]=unit
+        self.event('adaptive/rules/plan',True,{'batches':sum(1 for g in scoped_pending.values() for _ in unit_chunks(g)),
+            'local_rows':len(local),'retained':sum(uid in proofs for uid in proposals),'pending_units':len(pending)})
         for _,group in scoped_pending.items():
             for chunk,(task,reply) in reviewed_rule_batches(group,compile_rule_chunk,self.event,state=self.state):
                 proposals.update(reply['units'])
@@ -6288,9 +6313,11 @@ class AdaptiveCompiler:
         # source effects still decide their own phase in the final pass.
         adjusted=self._apply_rule_ownership_overrides(units,proposals,answer_key)
         if adjusted!=proposals:proposals,rules,decisions=canonicalize_reviewed_rule_proposals(cat,units,adjusted,semantic_witness=semantic_witness)
+        verify_local_bindings(local,proposals)
         finalize_scope(cat,rules)
         from bonus_agent.adaptive_debt_list import VERSION as debt_list_version
         semantic_meta={'source_semantic_version':semantic_witness['version'],'source_semantic_digest':semantic_witness['digest'],
+                       **({'local_date_bindings':{k:fingerprint(v) for k,v in local.items()}} if local else {}),
                        'paired_source_authority_version':'physical_member_metric_link_v1',
                        'group_budget_source_version':'actual_normalized_month_budget_v1',
                        'registered_list_membership_version':debt_list_version,

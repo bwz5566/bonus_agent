@@ -48,6 +48,7 @@ from bonus_agent.material_roles import (active_material_paths, material_role_rep
     isolate_reference_material, confirm_changed_input, reference_file_report, role_source_digest)
 from bonus_agent.recovery import fingerprint as evidence_hash
 from bonus_agent.adaptive_limits import DEFAULT_MODEL_STEPS, MAX_STEP_CONTINUATIONS, DEFAULT_JOB_SECONDS
+from bonus_agent.source_review import answer_needs_detail, detail_supplied
 
 ROLES = {"editor": "传材料、答复问题、运行、按模板计算", "approver": "确认结果、发布规则版本"}
 MODES = {"author": "编制", "compute": "计算"}
@@ -293,6 +294,56 @@ class Job:
     cancel: bool = False            # 页面上点了「停止」：下一步开始前停下
     phase: str = "calculation"     # approval / calculation; local work also has visible progress
     updated_at: str = field(default_factory=now)
+    tokens: int = 0
+    review_tokens: int = 0
+    scope_total: int = 0
+    scope_done: set = field(default_factory=set)
+    scope_reused: set = field(default_factory=set)
+    rule_total: int | None = None
+    rule_done: set = field(default_factory=set)
+    local_rows: int = 0
+    retained: int = 0
+    revisions: int = 0
+
+
+def record_review_progress(job, step):
+    """Only completed receipts count. A successful API call may request changes."""
+    amount=(getattr(step,'tokens_in',0) or 0)+(getattr(step,'tokens_out',0) or 0)
+    job.tokens+=amount
+    name=step.tool
+    if '/独立复核' in name:
+        job.review_tokens+=amount
+    if not step.ok or not name.startswith('adaptive/'):
+        return ''
+    try:
+        result=json.loads(step.result)
+    except (ValueError,TypeError):
+        return ''
+    if not isinstance(result,dict):
+        return ''
+    if name=='adaptive/award_scope/plan':
+        job.scope_total=result['batches']
+        job.scope_done.clear()
+        job.scope_reused.clear()
+        job.rule_total=None
+    elif name=='adaptive/rules/plan':
+        job.rule_total=result['batches']
+        job.rule_done.clear()
+        job.local_rows=result['local_rows']
+        job.retained=result['retained']
+    elif name=='adaptive/rules/source_batch_split' and job.rule_total is not None:
+        job.rule_total+=max(0,len(result.get('new_batches',[]))-1)
+    elif name.endswith('/独立复核') and result.get('status')=='REVISE':
+        job.revisions+=1
+        return '复核发现需要修改的内容，正在核对原文。'+str(result.get('reason') or '')[:200]
+    elif (isinstance(result.get('receipt'),dict) and result['receipt'].get('status')=='PASS') or result.get('reused') is True:
+        if re.fullmatch(r'adaptive/award_scope/\d+',name):
+            job.scope_done.add(name)
+            if result.get('reused') or result.get('recovered'):
+                job.scope_reused.add(name)
+        elif re.fullmatch(r'adaptive/rules/[a-f0-9]+',name):
+            job.rule_done.add(name)
+    return ''
 
 
 class Runner:
@@ -431,12 +482,15 @@ class Runner:
         cost = (f" | {getattr(s, 'at', '')} 模型 {getattr(s, 'model_secs', 0):.0f}s 工具 {getattr(s, 'secs', 0):.1f}s "
                 f"tokens {getattr(s, 'tokens_in', 0)}/{getattr(s, 'tokens_out', 0)}" + (" 深度思考" if getattr(s, "deep", False) else "")
                 if getattr(s, "at", "") else "")
-        line = f"[{n:02d}] {s.tool} {'✓' if s.ok else '✗'}{cost} {(s.result.splitlines() or [''])[0][:160]}"
+        revision=record_review_progress(job,s)
+        mark='待修正' if revision else ('✓' if s.ok else '✗')
+        line = f"[{n:02d}] {s.tool} {mark}{cost} {(s.result.splitlines() or [''])[0][:160]}"
         job.steps.append(line)
         progress='正在执行核算节点，最近的已完成步骤见下方'
         if request_progress:=getattr(s,'args',{}).get('model_request_progress'):
             name=s.tool
             phase=('材料清单与真实来源盘点' if name.startswith('adaptive/source_inventory') else
+                   '核对各份材料适用于哪个奖项' if name.startswith('adaptive/award_scope/') else
                    '独立核对原文是否漏读' if name.startswith('adaptive/source_obligation_audit') else
                    '逐批提取并复核本批规则' if name.startswith('adaptive/rules/') else
                    '确定主对象、业务键及实际参与记录' if name.startswith('scope_mapping') else
@@ -463,7 +517,7 @@ class Runner:
             if plan.get('recommendation'):
                 stage='修改后的合同已通过独立深度复核' if s.tool.endswith('/修复已深度核验') else '已完成局部校验，正在重新深度审核' if s.tool.endswith('/修复待深度复核') else '深度审核已给出具体修改建议'
                 progress=stage+'：'+plan['recommendation']
-        Runner._progress(job,progress)
+        Runner._progress(job,revision or progress)
         try:     # 逐步落盘：强制关掉服务时也留下过程，便于排查
             with open(out / "running_steps.txt", "a" if n > 1 else "w", encoding="utf-8") as f:
                 f.write(f"{line}\n    思考：{(getattr(s, 'thought', '') or '（没写）')[:600]}\n"
@@ -751,6 +805,7 @@ def render_business_question_details(q) -> str:
     elif d.get('item'):body+=f"<p><b>涉及位置：</b>{e(d['item'])}</p>"
     if unverified:body+="<p class='warn'>以下引文尚未在原件中核对成功，不作为决定依据。</p><ul>"+''.join(f"<li>{e(x.get('file',''))}：{e(x.get('quote',''))}</li>" for x in unverified)+'</ul>'
     if d.get('identified'):body+=f"<p><b>系统已经识别到：</b>{e(d['identified'])}</p>"
+    if d.get('related_material'):body+=f"<p class='warn'><b>同时找到了相关材料</b><br>{e(d['related_material'])}</p>"
     if d.get('missing') and str(d['missing']).strip()!=str(q.get('text','')).strip():body+=f"<p><b>现在还不能确定：</b>{e(d['missing'])}</p>"
     impact=str(d.get('impact',''));old_example=''
     if '；示例：' in impact:impact,old_example=impact.split('；示例：',1)
@@ -777,6 +832,10 @@ def _waiting_questions(questions, case, period):
             and not inactive_question(q, workflow, last, period)]
 
 
+class IncompleteAnswer(ValueError):
+    pass
+
+
 def _answer_updates(qs, form, user):
     done = []
     for q in qs:
@@ -785,9 +844,14 @@ def _answer_updates(qs, form, user):
         pick = (form.get(f"ans_{q['id']}") or "").strip()
         text = (form.get(f"text_{q['id']}") or "").strip()
         if pick == OTHER or (not pick and text):
+            if not detail_supplied('',text) or answer_needs_detail(text):
+                raise IncompleteAnswer('选择其他时，请填写具体口径或注明对应材料和位置。本次未保存，请补充后再提交。')
             ans = text
         elif pick.isdigit() and int(pick) < len(q.get("options") or []):
-            ans = q["options"][int(pick)] + (f"；补充说明：{text}" if text else "")
+            option=q["options"][int(pick)]
+            if answer_needs_detail(option) and not detail_supplied(option,text):
+                raise IncompleteAnswer(f'选择“{option[:70]}”后，请填写实际取值或注明已有表名和位置。例如“按附件《本季费率表》第二页分档”。本次未保存，也没有启动核算。')
+            ans = option + (f"；补充说明：{text}" if text else "")
         else:
             continue
         if not ans or ans == q.get("answer"):
@@ -957,6 +1021,15 @@ def running_case_body(cid: str, job: Job, u: dict) -> str:
     action = (f"<p><b>{e(title)}</b></p><p>{e(job.message or '已收到请求，等待后台执行')}</p>"
               f"<p class='mut'>开始时间：{e(job.started.replace('T', ' '))}；最近进展：{e(job.updated_at.replace('T', ' '))}</p>"
               "<p class='mut'>本轮尚未结束。可以离开或刷新页面，后台继续执行；不需要重复点击继续。请勿修改本轮材料。当前按轻量进度显示，完整底稿与核验记录在本轮结束后查看。</p>")
+    if job.scope_total or job.scope_done:
+        total=f' / {job.scope_total}' if job.scope_total else ''
+        action+=f"<p>奖项范围已核对 <b>{len(job.scope_done)}{total}</b> 组，其中复用 {len(job.scope_reused)} 组。</p>"
+    if job.rule_total is not None:
+        action+=(f"<p>本次规则复核已通过 <b>{len(job.rule_done)} / {job.rule_total}</b> 组（随拆分更新）。"
+                 f"已保留 {job.retained} 条原有审核，按原表直接核对 {job.local_rows} 行日期数据。</p>")
+    if job.tokens:
+        action+=(f"<p>本次已返回的请求共 <b>{job.tokens:,}</b> tokens，其中独立复核 {job.review_tokens:,}。"
+                 f"收到 {job.revisions} 次修改意见。模型返回修改意见时，该组仍在处理中。</p>")
     if job.cancel:
         action += '<p class="warn">已收到停止请求，将在当前安全步骤结束后停止。</p>'
     elif 'editor' in u['roles']:
@@ -966,7 +1039,7 @@ def running_case_body(cid: str, job: Job, u: dict) -> str:
               f"<pre>{e(chr(10).join(reversed(steps)))}</pre>" if steps else
               '<p class="mut">正在准备或复核本地计算。尚未出现模型步骤不代表运行失败。</p>')
     return (f"<section class='action-panel' id='next-action'><h2>下一步操作</h2>{action}</section>"
-            f"<section><h2>实时进度</h2>{recent}</section>"
+            f"<section><h2>实时进度</h2><details><summary>查看最近的执行记录</summary>{recent}</details></section>"
             f"<p><a href='/cases/{cid}'>刷新进度</a> · <a href='/'>返回案卷列表</a></p>")
 
 
@@ -1642,7 +1715,8 @@ def create_app(root: str | Path, llm_factory: Callable[[], object], *, max_paral
                          "<span class='warn'>等待答复</span>" if q.get("blocking", True) else "<span class='mut'>提示</span>")
                 opts = ""
                 if (editor or (fixed_saved and approver)) and not q.get("withdrawn") and not inactive:
-                    opts = "".join(f"<label class='opt'><input type='radio' name='ans_{e(q['id'])}' value='{i}'> {e(o)}</label>"
+                    opts = "".join(f"<label class='opt'><input type='radio' name='ans_{e(q['id'])}' value='{i}'> {e(o)}"
+                                   + (" <b class='warn'>（需要补充具体取值或表名和位置）</b>" if answer_needs_detail(o) else '') + '</label>'
                                    for i, o in enumerate(q.get("options") or []))
                     opts += (f"<label class='opt'><input type='radio' name='ans_{e(q['id'])}' value='{OTHER}'> 其他（在下面写明）</label>"
                              f"<input type='text' name='text_{e(q['id'])}' placeholder='补充说明或其他答复'>")
@@ -1928,6 +2002,8 @@ def create_app(root: str | Path, llm_factory: Callable[[], object], *, max_paral
                     qs = load_questions(out)
                 if resume and done:
                     remaining = _waiting_questions(qs, obj, store.meta(cid).get('period'))
+        except IncompleteAnswer as err:
+            return back(cid,str(err))
         except cs.CaseBusyError as err:raise HTTPException(409,str(err)) from None
         for qid in done:
             q = next(q for q in qs if q["id"] == qid)

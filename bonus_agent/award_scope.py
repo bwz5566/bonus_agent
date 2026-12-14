@@ -505,7 +505,9 @@ def compile_scope(compiler, units, target):
     compiler.scope_evidence = ScopeEvidence(groups, units, compiler.state.get('questions', ()),
                                              compiler.state.get('question_scope'))
     decisions = {}; reviews = [];large_proofs={}
-    for n, (packet,large) in enumerate(scope_work_packets(groups), 1):
+    packets=list(scope_work_packets(groups))
+    compiler.event('adaptive/award_scope/plan',True,{'batches':len(packets)})
+    for n, (packet,large) in enumerate(packets, 1):
         task = f'adaptive/award_scope/{n}'
         rechecks={gid:v for gid,v in compiler.state.get('award_scope_rechecks',{}).items() if gid in packet}
         if large:

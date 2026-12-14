@@ -1612,6 +1612,7 @@ def run_chain(llm,paths,out,*,scenario,period=None,answers=None,resume=True,max_
     def question_owner(q):
         return state.get('question_owner_overrides',{}).get(q.id,q.decision_owner or q.related) if adaptive else q.related
 
+    rate_lookups=set()
     def question(node,q,*,observed_sources=(),observed_cells=(),wait=True):
         try:q=canonical_business_question(q,strict=adaptive)
         except ValueError as exc:raise ChainError(f'{node} {exc}') from exc
@@ -1665,6 +1666,14 @@ def run_chain(llm,paths,out,*,scenario,period=None,answers=None,resume=True,max_
                 raise ProgramError('当前材料已经明确确认同一剔除标记的处理方式；待确认说明要求以本批财务确认的内容为准。不得要求财务再次决定，也不生成用户答复；按实际已确认原文完成当前规则编制。',
                     owner=business_owner,kind='coverage',rules=[p['unit'] for p in proof],location=proof[0]['file']+' / '+proof[0]['where'],
                     details={'failure_code':'already_authorized_source_decision','actual_confirmed_rules':proof,'original_question':text})
+            from bonus_agent.source_review import missing_rate_evidence
+            if node=='scope_mapping' and (proof:=missing_rate_evidence(getattr(catalog,'_review_source_units',{}),q,evidence)):
+                key=fingerprint((proof['digest'],proof['confirmed_by'],evidence))
+                if key not in rate_lookups:
+                    rate_lookups.add(key)
+                    raise ProgramError('同类别的费率表已经上传并确认用途。请查表核对类别和实际缺档，不能按示例推算其他档。若仍有疑问，指出缺少的档位或两处冲突。',
+                        owner=business_owner,kind='binding',location=proof['file'],
+                        details={'failure_code':'false_parameter_table_absence','actual_parameter_table':proof,'original_claim':text})
             if proof:=contradicted_missing_parameter_table(catalog,q):
                 raise ProgramError('原问题所称整张参数表未提供，与实际材料相矛盾。文件和数值表均已读到；应由计算节点编制真实参数及其前置依赖，不需要财务再提供同一材料。',
                     owner=business_owner,kind='binding',location=proof['file'],details={'failure_code':'false_parameter_table_absence','actual_parameter_table':proof,'original_claim':text})
@@ -1679,6 +1688,8 @@ def run_chain(llm,paths,out,*,scenario,period=None,answers=None,resume=True,max_
             raise ChainError(f'{node} 已有该问题答复但模型仍提同一问题，需按答复修正节点')
         if not existing:
             from bonus_agent.adaptive_questions import question_example
+            from bonus_agent.source_review import question_source_note
+            note=question_source_note(getattr(catalog,'_review_source_units',{}),evidence) if adaptive else ''
             example=question_example(q);impact=str(q.get('impact',''))
             if not adaptive:
                 from bonus_agent.adaptive_questions import verified_question_evidence
@@ -1687,7 +1698,8 @@ def run_chain(llm,paths,out,*,scenario,period=None,answers=None,resume=True,max_
                 decision_key=decision_key,scope_fingerprint=decision_scope,decision_type=q.get('decision_type',''),
                 decision_owner=business_owner if adaptive else '',
                 evidence=evidence,diagnosis={'item': '；'.join(dict.fromkeys(x['file'] for x in evidence)),
-                    'identified':str(q.get('identified','')),'missing':str(q.get('missing','')),'impact':impact,**({'example':example} if example else {})}))
+                    'identified':str(q.get('identified','')),'missing':str(q.get('missing','')),'impact':impact,**({'example':example} if example else {}),
+                    **({'related_material':note} if note else {})}))
         state['pending_node']=node;state['status']='NEEDS_CONFIRMATION';ws.done=True;checkpoint()
         if wait:raise _Waiting()
 
@@ -3057,7 +3069,7 @@ def run_chain(llm,paths,out,*,scenario,period=None,answers=None,resume=True,max_
                                     details={'failure_code':'cross_phase_question_scope','actual_phase_boundary':boundary,'original_question':pending_questions[0]['text']})
                         question(owner,pending_questions[0])
                     except ProgramError as exc:
-                        if not adaptive or invalid or exc.owner!=owner or exc.details.get('failure_code') not in ('already_authorized_source_decision','progressive_amount_endpoint_not_decisive','cross_phase_question_scope'):raise
+                        if not adaptive or invalid or exc.owner!=owner or exc.details.get('failure_code') not in ('already_authorized_source_decision','progressive_amount_endpoint_not_decisive','cross_phase_question_scope','false_parameter_table_absence'):raise
                         # This is an independently verifiable source fact,
                         # not a need for a new financial answer. Preserve the
                         # currently valid candidate and redo only its review.

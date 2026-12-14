@@ -692,6 +692,12 @@ def source_rule_review_instructions(packet):
         from bonus_agent.scenarios.scope import scope_note
         focused.append(scope_note(packet['business_scope']))
     units=packet.get('units') or {}
+    if isinstance(units,dict) and any(u.get('related_rate_sources') for u in units.values() if isinstance(u,dict)):
+        focused.append('related_rate_sources 是按当前类别定位的原表摘录。核对原表表头、分档与适用答复，区分清单中曾要求补充和本批实际已补充。样例不代表全表，不能外推费率。只在仍有具体冲突或缺档时提问，说明相关行和影响。')
+    if isinstance(units,dict) and any(u.get('nearby_form_reply') for u in units.values() if isinstance(u,dict)):
+        focused.append('nearby_form_reply 是同一表单确认栏的邻近原文。核对题号、适用对象和是否明确填写。context_only=true 表示范围复核暂列背景，不得直接拿来计算。若疑似实际决定，须同时指出确认栏原话、位置和疑点，不能只说材料未提供。')
+    if isinstance(units,dict) and any(u.get('physical_cells') for u in units.values() if isinstance(u,dict)):
+        focused.append('physical_cells 为原表逐格定位，含空白列。按列号核对真实值，不能把省略空白的引文当作列顺序。')
     if isinstance(units,dict) and any(u.get('input_checklist') for u in units.values() if isinstance(u,dict)):
         focused.append('仅带input_checklist的行已核实为取数清单。按原文完整保留各资料和字段，使用source/binding，不把名称连接符编成算式。accounting_scope若存在，是所选期间与本批明确范围一致的原文证据，不因取数指令里的相对时间把主核算期再前移。真实历史基数、比较或回溯规则仍需独立落实，材料有冲突时指出原文和影响。')
     if isinstance(units,dict) and any(u.get('readonly_report_answer') for u in units.values() if isinstance(u,dict)):

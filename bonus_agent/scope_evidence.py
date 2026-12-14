@@ -127,6 +127,8 @@ class ScopeEvidence:
                                 and any(units[uid].get('authority', {}).get('id') == q['id']
                                         for uid in group['members']))
                 self.local[q['id']] = selected
+        from bonus_agent.source_review import local_rate_groups
+        self.local.update(local_rate_groups(groups, units, [_question_dict(q) for q in questions], scope))
 
     def packet_groups(self, packet):
         return {group.get('physical_group', gid) for gid, group in packet.items()}
