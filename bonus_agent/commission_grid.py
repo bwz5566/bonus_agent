@@ -29,6 +29,10 @@ class Unsupported(ValueError):
     """Return to the general compiler when the evidence does not fit this scheme."""
 
 
+class SourceOutsideGrid(Unsupported):
+    """A different draft cannot supply missing or conflicting source evidence."""
+
+
 def require(test, detail):
     if not test:
         raise Unsupported(detail)
@@ -146,7 +150,7 @@ def rule(catalog, *patterns):
         for uid,r in catalog.blocks.items():
             if re.search(pattern, r['text']):
                 return {'id':uid, 'quote':r['text']}
-    raise Unsupported('缺少本期原文依据 ' + patterns[0])
+    raise SourceOutsideGrid('按月计算未找到能直接核对的原文，需要按本期材料重新编制。查找条件为 ' + patterns[0])
 
 
 def source_text(catalog):
@@ -267,10 +271,43 @@ def age_columns(t):
                 old_col=one((i for i,v in enumerate(h,1) if re.search(r'老|旧|舊',v)), '老项目列'))
 
 
+def tier_evidence(catalog, decisions):
+    """Match each independent tier option to declarations in the current case."""
+    def pick(label, patterns, *, optional=False):
+        found = {}
+        for uid, block in catalog.blocks.items():
+            text = re.sub(r'\s+', '', block['text'])
+            for variant, pattern in patterns.items():
+                match = re.search(pattern, text)
+                if not match:
+                    continue
+                if re.search(r'(?:不|未|取消|废止|禁止|不得|不用|不再|并非)(?:按|用|采用|适用|执行|属于)?$', text[:match.start()]):
+                    raise SourceOutsideGrid(f'{block["file"]} 第{block["where"]}处涉及否定或变更{label}，需重新核对「{block["text"][:120]}」。')
+                found.setdefault(variant, (uid, block))
+        if not found and optional:
+            return None, None
+        if len(found) != 1:
+            locations = '、'.join(f'{b["file"]} 第{b["where"]}处「{b["text"][:100]}」' for _,b in found.values())
+            raise SourceOutsideGrid(f'{label}没有唯一的原文依据。{locations}请核对本期适用口径。')
+        variant, (uid, block) = next(iter(found.items()))
+        return variant, {'id':uid, 'quote':block['text']}
+
+    method, tier = pick('阶梯算法', {'progressive':'超额累进阶梯', 'whole':'全额阶梯'})
+    negative, sign = pick('负基数处理', {
+        'signed':r'计算基数为负数(?:时)?[，,：:]?(?:按阶梯)?照算',
+        'zero':r'计算基数为负数(?:时)?[，,：:]?(?:阶梯)?(?:提成|提成金额)?(?:记为|按|取|计为|归)(?:0|零)(?:计算|计提)?(?:[。；;，,]|$)'})
+    _, endpoint = pick('阶梯端点', {'upper':'等于上界归本档', 'lower':'等于下界归本档'},
+                       optional=method=='progressive')
+    # Progressive amounts are continuous at a boundary. Whole-amount
+    # schedules instead need an explicit endpoint before using this route.
+    require(decisions['method']==method, f'阶梯算法与原文不符「{tier["quote"]}」')
+    require(decisions['negative']==negative, f'负基数处理与原文不符「{sign["quote"]}」')
+    return {'tier':tier,'negative':sign,'endpoint':endpoint or deepcopy(tier)}
+
+
 def project_policy(catalog, regions, filters, evidence, decisions):
     ev={**evidence,'age':rule(catalog,r'月数大于\s*\d+.*老项目'), 'currency':rule(catalog,'计算基数.*汇率.*汇率'),
-        'tier':rule(catalog,'超额累进阶梯','全额阶梯'), 'negative':rule(catalog,'计算基数为负数'),
-        'endpoint':rule(catalog,'等于上界归本档','等于下界归本档','超额累进阶梯'), 'routing':rule(catalog,'区域指定.*归类区域')}
+        **tier_evidence(catalog,decisions), 'routing':rule(catalog,'区域指定.*归类区域')}
     age=decisions['age']
     currency=decisions['currency']
     rates=decisions['routes']
@@ -278,8 +315,6 @@ def project_policy(catalog, regions, filters, evidence, decisions):
     require(re.fullmatch('[A-Z]{3}',currency['code']) and currency['code'] in ev['currency']['quote'], '币种未匹配原文')
     require(re.search(r'汇率\s*[-−]\s*'+re.escape(str(currency['offset']))+r'(?![\d.])',ev['currency']['quote']), '汇率差额未匹配原文')
     require(type(age['months']) is int and age['old_if'] in ('gt','ge'), '新老月份或比较方式不完整')
-    require(decisions['method']=='progressive' and '超额累进' in ev['tier']['quote'], '不能将分段累进和整笔套用同一费率混用')
-    require(decisions['negative']=='signed' and '照算' in ev['negative']['quote'], '未核实负数处理')
     overrides=[]
     for o in decisions['overrides']:
         require(o['region'] in rates and o['customer_condition'] in ('in','not_in'), '区域例外条件错误')
@@ -298,7 +333,7 @@ def project_policy(catalog, regions, filters, evidence, decisions):
         family=_business_family(region)
         require(not family or family==_business_family(catalog.table(tid).title),'实际区域与制度表所属事业部不符')
     p={'filter':filters,'currency':currency,'age':age,'tier':{'method':decisions['method'],'negative':decisions['negative'],
-        'endpoint':'lower' if '等于下界归本档' in ev['endpoint']['quote'] else 'upper'},
+        'endpoint':'lower' if '等于下界归本档' in re.sub(r'\s+', '',ev['endpoint']['quote']) else 'upper'},
         'routes':rates,'overrides':overrides,'tier_tables':{k:{**age_columns(catalog.table(k)),'band_col':1} for k in sorted(all_routes)},
         'evidence':ev}
     compile_project_policy(catalog,p,regions,set(catalog.blocks))

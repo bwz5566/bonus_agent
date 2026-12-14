@@ -9,6 +9,8 @@ from __future__ import annotations
 
 from copy import deepcopy
 from dataclasses import replace
+from itertools import groupby
+import re
 
 from bonus_agent.adaptive_audit import deep_receipt
 from bonus_agent.parsing.docs import md_table
@@ -18,7 +20,8 @@ from bonus_core.engine.adaptive import ProgramError
 
 LEGACY_VERSION = 'single_award_scope_v1'
 PHYSICAL_VERSION = 'single_award_scope_v2'
-VERSION = 'single_award_scope_v3'
+SHARDED_VERSION = 'single_award_scope_v3'
+VERSION = 'single_award_scope_v4'
 
 
 def normalize_target(value):
@@ -31,6 +34,50 @@ def normalize_target(value):
 def _fail(message, **details):
     raise ProgramError(message, owner='scope_mapping', kind='coverage',
                        details={'failure_code': 'award_scope', **details})
+
+
+def _mark_explicit_choices(entries):
+    """Only single selections under an explicit, immediately preceding prompt.
+
+    Work on physical paragraph coordinates before splitting model packets.
+    Ordinary checklists, empty/multiple answers and mixed tables still need
+    semantic review. Never infer an alternative from its business wording.
+    """
+    paragraphs = {}
+    for gid, group in entries:
+        where = str(group['where'])
+        if (not where.isdecimal() or not group['file'].lower().endswith('.docx')
+                or len(group['members']) != 1 or group.get('table') or group.get('authority')):
+            continue
+        text = next(iter(group['members'].values())).strip()
+        key = (group['file'], int(where))
+        paragraphs[key] = (gid, group, text) if key not in paragraphs else None
+    instructions = {file for (file, _), x in paragraphs.items() if x and
+                    re.search(r'(?:答复|回复|作答|选择)方式\s*[:：].{0,60}(?:复选框|勾选)', x[2])}
+    for (file, line), entry in paragraphs.items():
+        if not entry:
+            continue
+        if re.fullmatch(r'请(?:确认|选择|勾选)\s*[:：]|其他[\u4e00-\u9fff／/]{1,18}[:：]\s*在此填写(?:（如无可留空）)?', entry[2]):
+            entry[1]['form_prompt_only'] = True
+        explicit = re.fullmatch(r'(?:请(?:确认|选择|勾选)|(?:统一)?处理方式|[^。！？：:\n]{1,25}(?:请选择|请确认|选择其一))\s*[:：]',entry[2])
+        labelled = file in instructions and re.fullmatch(r'[^。！？：:\n]{1,30}[:：]',entry[2])
+        if not (explicit or labelled):
+            continue
+        options = []
+        while option := paragraphs.get((file, line+1+len(options))):
+            text = option[2]
+            if not text.startswith(('☑','☐','☒')):
+                break
+            if not re.fullmatch(r'[☑☐]\s*[^☑☐☒\r\n]+', text) or len(text) > 400:
+                options = []
+                break
+            options.append(option)
+        marked = [x for x in options if x[2].startswith('☑')]
+        if len(options) >= 2 and len(marked) == 1:
+            selected = marked[0]
+            for gid, group, _ in options:
+                group['choice'] = {'checked': gid == selected[0], 'prompt': entry[2],
+                                   'selected_where': selected[1]['where'], 'selected_text': selected[2]}
 
 
 def group_manifest(catalog, units, *, version=VERSION):
@@ -64,7 +111,7 @@ def group_manifest(catalog, units, *, version=VERSION):
         groups[tid] = {'file': table.file, 'where': table.location(1, 1),
                        'title': table.title, 'table': tid,
                        'members': {uid: units[uid]['text'] for uid in members}}
-        if version in (PHYSICAL_VERSION,VERSION):
+        if version in (PHYSICAL_VERSION,SHARDED_VERSION,VERSION):
             groups[tid]['title_sources']={uid:text for uid,text in table.title_sources}
         for uid in members:
             if uid in assigned:
@@ -89,6 +136,8 @@ def group_manifest(catalog, units, *, version=VERSION):
     rank = {uid: i for i, uid in enumerate(units)}
     ordered = dict(sorted(groups.items(), key=lambda kv: min(rank[uid] for uid in kv[1]['members'])))
     entries = list(ordered.items())
+    if version == VERSION:
+        _mark_explicit_choices(entries)
     for i, (gid, group) in enumerate(entries):
         adjacent = []
         for j in (i-1, i+1):
@@ -100,17 +149,39 @@ def group_manifest(catalog, units, *, version=VERSION):
     return ordered
 
 
+def _choice_batches(groups, max_chars, max_groups):
+    """Keep alternatives together if the request can hold them."""
+    from bonus_agent.scope_shards import packet_chars
+    def key(item):
+        gid, group = item
+        if choice := group.get('choice'):
+            return ('choice',group['file'],choice['selected_where'])
+        return ('single',gid)
+    for _, items in groupby(groups.items(), key):
+        batch = dict(items)
+        if len(batch) <= min(8, max_groups) and packet_chars(batch) <= max_chars:
+            yield batch
+        else:
+            for gid, group in batch.items():
+                yield {gid:group}
+
+
 def _packet_groups(groups, *, max_chars=12000, max_groups=24):
     from bonus_agent.scope_shards import packet_chars
     packet = {}
-    for gid, group in groups.items():
-        if packet_chars({gid:group})>max_chars:
-            _fail('单个物理组必须先生成完整实际原文分片，不能直接送入超长范围审核请求。',group=gid,
+    for batch in _choice_batches(groups, max_chars, max_groups):
+        if packet_chars(batch)>max_chars:
+            _fail('单个物理组必须先生成完整实际原文分片，不能直接送入超长范围审核请求。',group=next(iter(batch)),
                   failure_code='award_scope_unit_too_large',blocked_without_request=True)
-        if packet and (packet_chars({**packet,gid:group}) > max_chars or len(packet) >= max_groups):
+        candidate = {**packet, **batch}
+        # A short checkbox or table can require more reasoning than a long
+        # heading. Limit decisions, never truncate a source or a response.
+        dense = any(g.get('choice') or (g.get('table') and len(g['members']) > 4) for g in candidate.values())
+        limit = min(8, max_groups) if dense else max_groups
+        if packet and (packet_chars(candidate) > max_chars or len(candidate) > limit):
             yield packet
             packet = {}
-        packet[gid] = group
+        packet.update(batch)
     if packet:
         yield packet
 
@@ -127,9 +198,122 @@ def scope_work_packets(groups):
     for packet in _packet_groups(small):yield packet,False
 
 
+def scope_request_groups(groups):
+    """Show nearby prose without giving the model foreign decision keys."""
+    public = deepcopy(groups)
+    for group in public.values():
+        if choice := group.get('choice'):
+            # Repeating the selected text under an unchecked group led to
+            # confusion about ownership. It has its own mandatory decision.
+            choice.pop('selected_text', None)
+        adjacent = group.pop('adjacent_context', ())
+        outside = [{k:v for k,v in hint.items() if k != 'group'}
+                   for hint in adjacent if hint.get('group') not in groups]
+        if outside:
+            group['adjacent_context'] = outside
+    return public
+
+
+def _bad_quote(gid, group):
+    keys = list(group['members'])
+    file = group.get('file', '')
+    location = str(group['where']).removeprefix(file+'/')
+    _fail(f'《{file}》{location}（{gid}）的引用对不上本组原文。'
+          '请核对这个位置的原文，不能把前后段落合进来或改写数字。',
+          group=gid, where=group['where'], allowed_units=keys, example={'quote_unit':keys[0]})
+
+
+def _bind_quote(gid, group, member):
+    members = group['members']
+    if isinstance(member,str):
+        if member in members:
+            return members[member]
+        member = re.split('[,，]',member)
+    if not isinstance(member,list) or not member or not all(isinstance(x,str) for x in member):
+        _bad_quote(gid, group)
+    ids = [x.strip() for x in member]
+    if ids[0] not in members or (len(ids)>1 and not group.get('table')):
+        _bad_quote(gid, group)
+    ordered = list(members)
+    start = ordered.index(ids[0])
+    if ids != ordered[start:start+len(ids)]:
+        _bad_quote(gid, group)
+    return '\n'.join(members[x] for x in ids)
+
+
+def prepare_decisions(groups, target, proposal):
+    """Bind a draft atomically before independent review. Never edit a receipt."""
+    draft = deepcopy(proposal)
+    if isinstance(draft, dict) and isinstance(draft.get('groups'), dict):
+        # Only an exact echo of a displayed neighbour may be deferred. Its
+        # actual group will have its own mandatory decision and deep receipt.
+        decisions = draft['groups']
+        if set(groups) <= set(decisions):
+            neighbours = {(hint['group'], hint['context_only']) for g in groups.values()
+                          for hint in g.get('adjacent_context', ()) if 'group' in hint}
+            for gid in set(decisions) - set(groups):
+                rec = decisions[gid]
+                if (isinstance(rec, dict) and set(rec) == {'relation','award','reason','quote'}
+                        and all(isinstance(v,str) and v.strip() for v in rec.values())
+                        and (gid, rec['quote']) in neighbours):
+                    del decisions[gid]
+        for gid, rec in draft['groups'].items():
+            if gid not in groups or not isinstance(rec, dict) or 'quote_unit' not in rec:
+                continue
+            raw = _bind_quote(gid, groups[gid], rec.pop('quote_unit'))
+            if 'quote' in rec and rec['quote'] != raw:
+                _bad_quote(gid, groups[gid])
+            rec['quote'] = raw
+        for gid, rec in decisions.items():
+            group = groups.get(gid, {})
+            choice = group.get('choice')
+            if (not isinstance(rec, dict) or rec.get('relation') not in ('target','shared')
+                    or not isinstance(rec.get('reason'), str) or not rec['reason'].strip()
+                    or (rec['relation'] == 'target' and rec.get('award') != target)):
+                continue
+            if group.get('form_prompt_only'):
+                rec.update(relation='context',reason='原件只有提示语或留空填写栏，没有填写任何条件或金额。')
+            elif choice and not choice['checked']:
+                # Preserve the original quote for validation. The selected
+                # rule must still be independently classified and reviewed.
+                rec.update(relation='context', reason=(
+                    f'本项未勾选，只作对照。原件第{choice["selected_where"]}段勾选了'
+                    f'「{choice["selected_text"]}」。请复核是否存在另外填写的更正。'))
+    validate_decisions(groups, target, draft)
+    proposal['groups'] = draft['groups']
+    return proposal
+
+
+def _literal_evidence(group, quote):
+    rows = list(group['members'].values())
+    if any(quote in text for text in rows):
+        return True
+    # A native table is one physical source. Allow a legacy reviewer to
+    # cite consecutive *whole* rows, never partial endpoints or a gap.
+    if not group.get('table') or '\n' not in quote:
+        return False
+    for start, row in enumerate(rows):
+        if not quote.startswith(row + '\n'):
+            continue
+        offset = len(row)
+        for following in rows[start+1:]:
+            if not quote.startswith('\n' + following, offset):
+                break
+            offset += 1 + len(following)
+            if offset == len(quote):
+                return True
+    return False
+
+
 def validate_decisions(groups, target, proposal):
     if not isinstance(proposal, dict) or set(proposal) != {'groups'} or not isinstance(proposal['groups'], dict) or set(proposal['groups']) != set(groups):
-        _fail('奖项适用范围必须覆盖本组每一个真实原文位置，不能漏项或凭空增加。', expected=list(groups))
+        actual = proposal.get('groups') if isinstance(proposal, dict) else None
+        actual = set(actual) if isinstance(actual, dict) else set()
+        missing = [k for k in groups if k not in actual]
+        extra = [str(k) for k in actual if k not in groups]
+        _fail('奖项范围只能返回本批 groups。'
+              f'漏了{"、".join(missing) or "零项"}，多了{"、".join(sorted(extra)) or "零项"}。'
+              '相邻段落只帮助理解，会在各自批次单独核对。', expected=list(groups), missing=missing, extra=sorted(extra))
     for gid, rec in proposal['groups'].items():
         group = groups[gid]
         if not isinstance(rec, dict) or set(rec) != {'relation', 'award', 'quote', 'reason'}:
@@ -139,8 +323,19 @@ def validate_decisions(groups, target, proposal):
             _fail('奖项范围或证据不完整；不确定的实际业务问题应先提出确认。', group=gid)
         # Evidence is exact, not a similar-string search. Semantic meaning is
         # deliberately left to the independent deep review, not this check.
-        if not any(rec['quote'].strip() in text for text in group['members'].values()):
-            _fail('奖项范围引用不在实际原文中。', group=gid, where=group['where'])
+        if not _literal_evidence(group, rec['quote'].strip()):
+            _bad_quote(gid, group)
+        if group.get('form_prompt_only') and relation in ('target','shared'):
+            _fail(f'《{group["file"]}》第{group["where"]}段只有提示或空白填写栏，不能当成实际答复。',group=gid)
+        if choice := group.get('choice'):
+            location = f'《{group["file"]}》第{group["where"]}段'
+            selected = f'第{choice["selected_where"]}段「{choice["selected_text"]}」'
+            if not choice['checked'] and relation in ('target', 'shared'):
+                _fail(f'{location}未勾选，实际勾选的是{selected}。未选项只保留作对照，不能作为计算规则。',
+                      group=gid, choice=choice)
+            if choice['checked'] and relation == 'context':
+                _fail(f'{location}已勾选，不能当成普通背景。请核对{selected}属于本奖、公共条件还是其他奖项。',
+                      group=gid, choice=choice)
         if relation == 'target' and rec['award'] != target:
             _fail('选中目标与真实案卷的奖项目标不同。', group=gid, target=target)
         if relation == 'other':
@@ -213,7 +408,7 @@ def finalize_scope(catalog,obligations):
 
 def apply_scope(catalog, units, scope):
     """Re-prove the exact scope before using it in a frozen calculation."""
-    if not isinstance(scope, dict) or scope.get('version') not in (VERSION,PHYSICAL_VERSION,LEGACY_VERSION):
+    if not isinstance(scope, dict) or scope.get('version') not in (VERSION,SHARDED_VERSION,PHYSICAL_VERSION,LEGACY_VERSION):
         _fail('缺少当前版本的独立奖项范围合同。')
     target = normalize_target(scope.get('target'))
     strict=scope['version']!=LEGACY_VERSION
@@ -225,7 +420,7 @@ def apply_scope(catalog, units, scope):
     if scope.get('locations') != {gid: {'file': g['file'], 'where': g['where'], 'units': list(g['members'])} for gid, g in groups.items()}:
         _fail('奖项范围登记的来源位置与实际原件不一致。')
     large_receipts={}
-    if scope['version']==VERSION:
+    if scope['version'] in (SHARDED_VERSION,VERSION):
         from bonus_agent.scope_shards import oversized,verify_large_group
         expected={gid for gid,g in groups.items() if oversized(gid,g)}
         proofs=scope.get('large_group_proofs',{})
@@ -247,7 +442,9 @@ def apply_scope(catalog, units, scope):
         reviewed.update(ids)
     if reviewed != set(groups) or not any(v['relation'] == 'target' for v in choices.values()):
         _fail('未找到本次奖项的已审核真实规则，或仍有未独立审核的来源。', target=target)
-    excluded = {uid for gid, v in choices.items() if v['relation'] == 'other' for uid in groups[gid]['members']}
+    excluded = {uid for gid, v in choices.items()
+                if v['relation'] == 'other' or groups[gid].get('choice', {}).get('checked') is False
+                for uid in groups[gid]['members']}
     allowed = set(units) - excluded
     # Isolate the actual native parameter sources as well as textual rules.
     # Otherwise a subsequent formula might still select an excluded table.
@@ -319,15 +516,17 @@ def compile_scope(compiler, units, target):
             decisions[gid]=decision;large_proofs[gid]=proof
             reviews.append({'groups':[gid],'source_digest':fingerprint(packet),'receipt':receipt,'task':task})
             continue
-        result = compiler.ask(task, 'scope_mapping', {'target_award': target, 'period': compiler.period, 'groups': packet,
+        result = compiler.ask(task, 'scope_mapping', {'target_award': target, 'period': compiler.period, 'groups': scope_request_groups(packet),
             **({'actual_context_conflicts':rechecks} if rechecks else {})},
             '本次只核算用户明确选择的一个奖项。先依据原文的奖励目的、对象、触发事件、期间、奖金来源、相互引用、发放和归属条件，判断每个完整物理规则组的实际适用范围。'
             'target=直接规定本奖项；shared=真实适用于本奖项的公共规则或资格/分配；context=仅背景/结构，仍保留；other=只适用于另一个独立奖项、不会改变本奖项金额、资格或资金去向。'
             '不得依据奖项关键词相似度、文件名或历史结果判断。尤其注意同一笔已有奖金的内部分配不是新增奖池、共享资格不能排除。'
             'context只能表示不产生执行义务的背景（标题、纯结构）。决定实际参数适用对象的标题也是本奖或共同规则证据，应标target/shared，不能列为context。actual_context_conflicts若存在，是后续编制发现的真实执行义务与本节点旧判断冲突。重新独立核对原文：明确适用则target/shared，确认只属于另一奖则other；不能为避免重算继续忽略实际义务。确有业务歧义要问财务。'
             '完整表格及其所有原文行作为一个组，不能按局部行删减。如果同组混合规则不能明确分离、跨奖项依赖或不确定共同条款，提出有原件位置、具体例子及金额影响的真实业务问题；不能猜测。'
-            '逐组返回{"groups":{"实际组ID":{"relation":"target/shared/context/other","award":"target时必须为用户所选名称，other时写实际其他奖项，shared/context时写实际适用范围","quote":"组内连续原文","reason":"按原文说明为什么适用或不适用"}}}。adjacent_context是相邻原件上下文，不是该组可引用文字。仅本奖项的范围判断，不编公式。',
-            lambda v, p=packet: validate_decisions(p, target, v))
+            '每组只判定自己的 members。choice.checked=true 的答复单独判定适用范围，false 的备选项和 form_prompt_only 空白提示标 context（独属其他奖则 other）。selected_where 仅为已选段落的位置，该段单独审核。若另有书面更正或冲突，请指出两处原文并询问。'
+            '仅返回本批 groups 的全部键，每组只选一个本组 members 的键。返回{"groups":{"实际组ID":{"relation":"target/shared/context/other","award":"target时必须为用户所选名称，other时写实际其他奖项，shared/context时写实际适用范围","quote_unit":"本组成员ID","reason":"按原文说明为什么适用或不适用"}}}。'
+            '程序在复核前将 quote_unit 还原为原文 quote。复核时以完整组判断，引用可以只选一行，保持正确的 quote 不变。adjacent_context 只帮助理解，不得引用或新增为待判定组。仅判断范围，不编公式。',
+            lambda v, p=packet: prepare_decisions(p, target, v))
         decisions.update(result['groups'])
         reviews.append({'groups': list(packet), 'source_digest': fingerprint(packet), 'receipt': deepcopy(compiler.state['receipts'][task]),'task':task})
     if not any(v['relation'] == 'target' for v in decisions.values()):

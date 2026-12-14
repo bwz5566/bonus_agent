@@ -273,6 +273,10 @@ class GridCompiler:
                 self._questions(draft,owner)
             try:
                 compiled=validate(deepcopy(draft))
+            except grid.SourceOutsideGrid:
+                # Repeating a monthly prompt cannot change a source. Let the
+                # general compiler inspect the full material, including additions.
+                raise
             except (ValueError, ArithmeticError, KeyError, TypeError, IndexError, AttributeError) as exc:
                 error=reason(exc)
                 token=fingerprint([error,draft])

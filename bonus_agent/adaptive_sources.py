@@ -878,6 +878,91 @@ def read_schedules(catalog,specs,*,owner='project_policy'):
     return result,proof
 
 
+def _identity_evidence(datasets, name, keys, target, target_keys, index, key):
+    """Explain a failed ID join without ever changing a source ID or cardinality.
+
+    Look for one differing component in the actual compound key. A proposed
+    crosswalk has to work for every distinct input key, including values that
+    already match. Semantics and source authority still require review.
+    """
+    def digits(value):
+        if isinstance(value, str) and re.fullmatch('[0-9]+', value):
+            return value.lstrip('0') or '0'
+        return None
+
+    for i, (local, remote) in enumerate(zip(keys, target_keys)):
+        if (datasets[name].fields[local].get('kind') != 'id'
+                or datasets[target].fields[remote].get('kind') != 'id'
+                or digits(key[i]) is None):
+            continue
+        def substitute(k, value):
+            return (*k[:i], value, *k[i+1:])
+        similar = [k for k in index if digits(k[i]) == digits(key[i])
+                   and k == substitute(key, k[i])]
+        if not similar:
+            continue
+        population = {}
+        for r in datasets[name].rows:
+            population.setdefault(tuple(r.values[field] for field in keys), r.source)
+        evidence = {'possible_format_difference': {
+            'field':local, 'target_field':remote, 'reference_key':list(similar[0]),
+            'reference_source':index[similar[0]][0]}, 'verified_paths':[]}
+        message = (f' 原表字段 {local} 的“{key[i]}”与 {index[similar[0]][0]} '
+                   f'字段 {remote} 的“{similar[0][i]}”仅前导零不同。')
+        variants = {k[i] for k in population if digits(k[i]) == digits(key[i])}
+        targets = {k[i] for k in index if digits(k[i]) == digits(key[i])}
+        if len(variants) > 1 or len(targets) > 1 or len(index[similar[0]]) != 1:
+            evidence['conflict'] = True
+            return evidence, message + '同表存在多种写法或重复记录，合并可能造成身份冲突，请先核对唯一编号和对照依据。'
+        codes = {k[i] for k in population}
+        for dataset, table in datasets.items():
+            if dataset in (name, target):
+                continue
+            # Restrict diagnostics to a two-ID relation. Never search
+            # amounts, ratios, free-form names or arbitrary permutations.
+            fields = [f for f, spec in table.fields.items() if spec.get('kind') == 'id']
+            if len(fields) != 2:
+                continue
+            for a, b in (fields, fields[::-1]):
+                cross = {}
+                for row in table.rows:
+                    value = row.values[a]
+                    if value not in codes:
+                        continue
+                    mapped = row.values[b]
+                    if (value in cross or not mapped or not value
+                            or (mapped != value and (digits(value) is None or digits(value) != digits(mapped)))):
+                        break
+                    cross[value] = (mapped, row.source)
+                else:
+                    if (key[i] not in cross or len({v for v,_ in cross.values()}) != len(cross)
+                            or substitute(key, cross[key[i]][0]) != similar[0]):
+                        continue
+                    missing = [k for k in population if k[i] not in cross or
+                               len(index.get(substitute(k, cross[k[i]][0]), ())) != 1]
+                    if missing:
+                        previous = evidence.get('incomplete_path')
+                        if not previous or len(missing) < previous['unmatched_keys']:
+                            evidence['incomplete_path'] = dict(dataset=dataset,source_field=a,target_field=b,
+                                unmatched_keys=len(missing),example=list(missing[0]),source=population[missing[0]])
+                        continue
+                    mapped, location = cross[key[i]]
+                    evidence['verified_paths'].append(dict(dataset=dataset,source_field=a,target_field=b,
+                        source=location,original=key[i],mapped=mapped,covered_keys=len(population)))
+        paths = evidence['verified_paths']
+        if len(paths) == 1:
+            evidence.pop('incomplete_path', None)
+            path = paths[0]
+            return evidence, message + (f' 已找到对照表候选 {path["dataset"]}（{path["source"]}），'
+                f'按 {path["source_field"]} 查 {path["target_field"]} 可唯一匹配全部 {len(population)} 组键。'
+                '请依据原文核对用途，确认适用后先查对照表，再用返回的编号关联目标表，并保留其余匹配条件。')
+        if not paths and (gap := evidence.get('incomplete_path')):
+            return evidence, message + (f' 对照表候选 {gap["dataset"]} 能对应这一行，但仍有 {gap["unmatched_keys"]} 组键没有唯一匹配。'
+                f'例如 {gap["source"]} 的 {gap["example"]}。请先核对制度中的剔除条件和关联范围，仍参与核算的记录必须补齐对照。')
+        return evidence, message + '未找到唯一且完整的对照依据，请核对材料中的编码对照表或确认两种编号是否代表同一对象。不能直接去零合并。'
+    return None, ''
+
+
 def check_relationships(datasets,specs,*,period=None,allow_unbound=False,owner='reference_mapping'):
     result={}
     for name,ds in specs.items():
@@ -906,7 +991,14 @@ def check_relationships(datasets,specs,*,period=None,allow_unbound=False,owner='
                     if not inside:outside+=1;continue
                 key=tuple(row.values[k] for k in keys);hits=index.get(key,[]) if not any(v is None or v=='' for v in key) else []
                 n=len(hits);mode=rel['cardinality'];ok=n==1 if mode=='exactly_one' else n>=1 if mode=='at_least_one' else n<=1 if mode=='optional_unique' else True
-                if not ok:raise ProgramError(f'{row.source} 关联 {target} 的键 {key} 实际匹配 {n} 行，不符合 {mode}',owner=owner,dataset=name,location=row.source,kind='data',rules=rel['rules'],details={'target':target,'key':list(key),'actual_matches':hits})
+                if not ok:
+                    details = {'target':target,'key':list(key),'actual_matches':hits}
+                    hint = ''
+                    if not n and all(v not in (None,'') for v in key):
+                        proof,hint = _identity_evidence(datasets,name,keys,target,target_keys,index,key)
+                        if proof:details['identity_evidence'] = proof
+                    raise ProgramError(f'{row.source} 关联 {target} 的键 {key} 实际匹配 {n} 行，不符合 {mode}。{hint}',
+                                       owner=owner,dataset=name,location=row.source,kind='data',rules=rel['rules'],details=details)
                 matched+=bool(n);optional_missing+=not n
             result[f'{name}:{i}']={'target':target,'matched':matched,'optional_missing':optional_missing,'cardinality':rel['cardinality'],'rules':rel['rules']}
             if scope:result[f'{name}:{i}']['scope']={**scope,'actual_period':window.label,'outside_scope':outside}
