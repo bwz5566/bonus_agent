@@ -2114,7 +2114,14 @@ def run_chain(llm,paths,out,*,scenario,period=None,answers=None,resume=True,max_
         old_error['details']={**old_details,'prior_failed_round':handoff.get('round'),'repeat_count':count}
         return handoff,old_error
 
-    def node(name,data,instructions,validator,*,owner=None,archive_epoch=None,structure_only=False,initial_candidate=None,memory_proof=None,case_archive_draft=None,answer_ids=None,review_instructions=None,review_readonly_fields=None,candidate_evidence=None,candidate_readonly_fields=None):
+    def node(name,data,instructions,validator,*,owner=None,archive_epoch=None,structure_only=False,initial_candidate=None,memory_proof=None,case_archive_draft=None,answer_ids=None,review_instructions=None,review_readonly_fields=None,candidate_evidence=None,candidate_readonly_fields=None,scope_evidence=None):
+        if scope_evidence is not None:
+            prior_scope=state.get('receipts',{}).get(name) or state.get('prior_accepted_specs',{}).get(name,{}).get('receipt',{})
+            prior_context=prior_scope.get('scope_source_check',{}).get('current_sources',[])
+            answer_ids=scope_evidence.answer_ids(data['groups'],ws.questions,prior_context)
+        elif adaptive and award_target and (name=='adaptive/source_inventory' or name.startswith('adaptive/source_inventory/')):
+            from bonus_agent.scope_evidence import inventory_context
+            data,answer_ids=inventory_context(catalog,data,ws.questions,state.get('question_scope'))
         if adaptive and name=='adaptive/source_inventory':
             history_context=(committed_drafts.get(name) or {}).get('verified_history_source_context')
             if history_context:
@@ -2133,7 +2140,7 @@ def run_chain(llm,paths,out,*,scenario,period=None,answers=None,resume=True,max_
                     'actual_audit_attempts':attempt+1}
                 raise exc
             seen.add(sig)
-        if adaptive and name=='adaptive/source_inventory':
+        if adaptive and name=='adaptive/source_inventory' and not award_target:
             from bonus_agent.adaptive_questions import inventory_answer_ids
             answer_ids=inventory_answer_ids(ws.questions)
         if structure_only and (not adaptive or not name.startswith('adaptive/') or not name.endswith('/outline')):
@@ -2172,6 +2179,12 @@ def run_chain(llm,paths,out,*,scenario,period=None,answers=None,resume=True,max_
         if candidate_readonly_fields is not None:inputs_payload['candidate_readonly_protocol']='validated_dynamic_program_owned_fields_v1'
         if structure_only:inputs_payload['validation_mode']='structural_outline_only'
         if (initial:=state.get('initial_instruction')) and initial['owner']==owner:inputs_payload['initial_note']=initial['text']
+        if scope_evidence is not None and not scoped:
+            from bonus_agent.scope_evidence import previous_scope_input
+            active=[(q.id,q.answer) for q in ws.questions if question_owner(q)==owner and q.answer and not q.withdrawn]
+            prior_identity=identity if name in state['receipts'] else state.get('prior_binding_input_identity')
+            inputs_payload=previous_scope_input(inputs_payload,prior_scope,prior_identity,active)
+            answer_ids={qid for qid,_ in inputs_payload['answers']}
         if adaptive and name=='adaptive/source_inventory' and not scoped:
             semantic_inputs=fingerprint({'policy':'physical_inventory_answer_scope_v2','profile':ph,**{k:v for k,v in inputs_payload.items() if k!='identity'}})
         else:semantic_inputs=fingerprint(inputs_payload)
@@ -2499,7 +2512,7 @@ def run_chain(llm,paths,out,*,scenario,period=None,answers=None,resume=True,max_
         from bonus_agent.adaptive_rules import verified_recipient_route_conflict_error
         seen_invalid=set();seen_review_failures=set();seen_typed_symbols=set()
         prior=state['receipts'].get(name,{})
-        if prior.get('status')=='PASS' and (prior.get('inputs')==inputs or not scoped and prior.get('semantic_inputs',prior.get('inputs'))==semantic_inputs) and name in state['specs'] and prior.get('output')==fingerprint(state['specs'][name]):
+        if prior.get('status')=='PASS' and (scope_evidence is None or prior.get('reviewer')==checker.name) and (prior.get('inputs')==inputs or not scoped and prior.get('semantic_inputs',prior.get('inputs'))==semantic_inputs) and name in state['specs'] and prior.get('output')==fingerprint(state['specs'][name]):
             try:
                 previous_mapping=copy.deepcopy(state['specs'][name]) if is_mapping else None
                 validator(state['specs'][name])
@@ -2599,7 +2612,8 @@ def run_chain(llm,paths,out,*,scenario,period=None,answers=None,resume=True,max_
         # full case epoch without changing the already audited upstream
         # source binding. Compare the exact owned task packet, not just a
         # broad case-level hash. Changed task inputs only preserve a candidate.
-        if (adaptive and name in ('scope_mapping','reference_mapping') and draft is None and not feedback and not scoped
+        if (adaptive and (name in ('scope_mapping','reference_mapping') or scope_evidence is not None) and draft is None and not feedback and not scoped
+                and (scope_evidence is None or owner not in state.get('revision_owners',[]))
                 and state.get('prior_binding_material_epoch')==physical_binding_epoch(state)):
             accepted=state.get('prior_accepted_specs',{}).get(name,{});prior_receipt=accepted.get('receipt',{});prior_spec=accepted.get('spec')
             if (isinstance(prior_spec,dict) and deep_receipt(prior_receipt) and prior_receipt.get('reviewer')==checker.name
@@ -2646,7 +2660,7 @@ def run_chain(llm,paths,out,*,scenario,period=None,answers=None,resume=True,max_
         # and reverse reference cardinality). A raw draft that now validates
         # is useful, but its historical REVISE verdict is not a new review.
         fresh_mapping_review=is_mapping
-        if draft is None and not feedback and (same_source_binding or not scoped and owner not in state.get('revision_owners',[]) and not any(q.answer and not q.withdrawn for q in ws.questions if question_owner(q)==owner)):
+        if scope_evidence is None and draft is None and not feedback and (same_source_binding or not scoped and owner not in state.get('revision_owners',[]) and not any(q.answer and not q.withdrawn for q in ws.questions if question_owner(q)==owner)):
             prior_candidate=state.get('prior_accepted_specs',{}).get(name)
             if prior_candidate and prior_candidate['receipt'].get('archive_epoch')==archive_epoch and (not same_source_binding or prior_candidate['receipt'].get('reviewer')==checker.name):
                 try:
@@ -2802,6 +2816,7 @@ def run_chain(llm,paths,out,*,scenario,period=None,answers=None,resume=True,max_
         # compilation has a separate wider, progress-aware allowance.
         from bonus_agent.adaptive_limits import STRUCTURAL_ATTEMPTS
         local_progress=repairs.LocalFailureProgress(extend_on_executable_progress=not structure_only) if adaptive else None
+        scope_lookup=None
         attempt=-1;initial_semantic_revisions=semantic_revisions
         while True:
             attempt+=1
@@ -2815,7 +2830,8 @@ def run_chain(llm,paths,out,*,scenario,period=None,answers=None,resume=True,max_
                     rejected_previous_review=None
                     rejected=repairs.current_rejected_candidate(state,name) if adaptive and feedback else None
                     repair_base=rejected['candidate'] if rejected and len(dump(rejected['candidate']))<=16000 else None
-                    draft=ask(llm,name,data,instructions+('\n原材料仍需绑定；已授权结构化规则由程序覆盖明确字段，其他字段必须引用原件。' if rules else '')
+                    author_data={**data,'scope_source_check':scope_lookup} if scope_lookup else data
+                    draft=ask(llm,name,author_data,instructions+('\n原材料仍需绑定；已授权结构化规则由程序覆盖明确字段，其他字段必须引用原件。' if rules else '')
                         + ('\n当前candidate是本任务真实未通过的合同，不是批准版本。使用具体反例局部纠正，保留其余实际有效组件，返回本任务完整合同；仍需独立复核。' if repair_base is not None else ''),candidate=repair_base,feedback=feedback,think=False,owner=owner,answer_ids=answer_ids)
                 rejected_raw_digest=fingerprint(draft) if adaptive else None
                 try:
@@ -2896,6 +2912,8 @@ def run_chain(llm,paths,out,*,scenario,period=None,answers=None,resume=True,max_
                     state.get('feedback',{}).pop(name,None)
                     event(name,True,{'receipt':state['receipts'][name]});return draft
                 review_data={**data,'independently_identified_source_obligations':source_audit} if source_audit else data
+                if scope_lookup:
+                    review_data={**review_data,'scope_source_check':scope_lookup}
                 actual_review_readonly_fields=list(review_readonly_fields or [])
                 if adaptive and not invalid and candidate_readonly_fields is not None:
                     # Derive the read-only projection from THIS successfully
@@ -2997,6 +3015,26 @@ def run_chain(llm,paths,out,*,scenario,period=None,answers=None,resume=True,max_
                         if segmented is None:raise
                         draft,review,facet_proof=segmented
                 if unresolved_questions(review):
+                    if scope_evidence is not None and not scope_lookup and local_progress.can_attempt(local_attempt_index+1):
+                        inquiries=unresolved_questions(review)
+                        excerpts=scope_evidence.lookup(data['groups'],inquiries,award_target)
+                        if excerpts:
+                            linked_ids=scope_evidence.answer_ids(data['groups'],ws.questions,excerpts)
+                            if answer_ids is not None and (linked_ids is None or not linked_ids.issubset(answer_ids)):
+                                answer_ids=None if linked_ids is None else answer_ids | linked_ids
+                                inputs_payload['answers']=[(q.id,q.answer) for q in ws.questions if question_owner(q)==owner and q.answer and not q.withdrawn and (answer_ids is None or q.id in answer_ids)]
+                                inputs=semantic_inputs=fingerprint(inputs_payload)
+                                state['task_inputs'][name]=inputs
+                            scope_lookup={'questions':[q['text'] for q in inquiries],
+                                'current_sources':excerpts,
+                                'instruction':'先对照本批其他位置的原文和实际答复，再核对刚才的疑问。检索命中不代表适用，也不代表财务答复。核实奖项、对象和期间。若依据清楚，按原文核验或修正当前组，仍须独立复核通过。仍有冲突或缺证据则说明具体位置、影响并提问。只给当前组分类和引用，不把其他组加入输出。'}
+                            event(name+'/跨材料核对',True,{'questions':scope_lookup['questions'],
+                                'sources':[{'id':x['id'],'file':x['file'],'where':x['where']} for x in excerpts],
+                                'action':'找到可能相关的原文，交回当前组核对。未代填答复，未确认金额。'})
+                            if invalid:
+                                draft=None
+                                feedback=''
+                            continue
                     # A separately sourced reviewer has identified a real
                     # unresolved rule, not a guessed default or technical bug.
                     if adaptive and owner in ('project_policy','coefficient_policy','hold_policy'):
@@ -3168,6 +3206,8 @@ def run_chain(llm,paths,out,*,scenario,period=None,answers=None,resume=True,max_
                 if facet_proof and facet_proof['candidate_digest']!=fingerprint(draft):raise ProgramError('分片复核回执不对应最终完整候选',owner=owner,kind='coverage')
                 receipt={**source_receipt,'status':'PASS','inputs':inputs,'semantic_inputs':semantic_inputs,'output':fingerprint(draft),'reviewer':checker.name,
                     'review':review['reason'] if 'reason' in review else '', 'confidence':'source_verified+independent_model+local_validation'}
+                if scope_lookup:
+                    receipt['scope_source_check']=scope_lookup
                 if facet_proof:
                     receipt.update(confidence='source_verified+independent_model_facets+local_validation',facet_review_digest=facet_proof['digest'])
                     receipt['semantic_review']={'semantic_review_policy':AUDIT_VERSION,'thinking':True,'facet_digest':facet_proof['digest'],'decision':'PASS'}

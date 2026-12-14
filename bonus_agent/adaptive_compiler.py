@@ -5675,6 +5675,8 @@ class AdaptiveCompiler:
         self.memory=memory
 
     def ask(self,name,owner,data,prompt,validate,**options):
+        if name.startswith('adaptive/award_scope/') and getattr(self,'scope_evidence',None):
+            options['scope_evidence']=self.scope_evidence
         if scope:=self.state.get('business_scope'):
             from bonus_agent.scenarios.scope import scope_note
             data={**data,'business_scope':deepcopy(scope)}

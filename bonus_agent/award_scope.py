@@ -500,7 +500,10 @@ def apply_scope(catalog, units, scope):
 
 def compile_scope(compiler, units, target):
     from bonus_agent.scope_shards import compile_large_group
+    from bonus_agent.scope_evidence import ScopeEvidence
     groups = group_manifest(compiler.catalog, units)
+    compiler.scope_evidence = ScopeEvidence(groups, units, compiler.state.get('questions', ()),
+                                             compiler.state.get('question_scope'))
     decisions = {}; reviews = [];large_proofs={}
     for n, (packet,large) in enumerate(scope_work_packets(groups), 1):
         task = f'adaptive/award_scope/{n}'
