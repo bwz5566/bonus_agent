@@ -105,6 +105,24 @@ def test_promise_needs_details_not_a_calculation_rule():
         assert not answer_needs_detail(answer)
 
 
+def test_blank_prompts_require_reviewed_context_and_resolved_alternative():
+    from bonus_agent.source_review import empty_form_prompts
+    u,b,q=rates()
+    u['X']=ref('BRZ补充口径：在此填写或附费率表',14)
+    u['Y']=ref('其他日期口径：在此填写（如无可留空）',15)
+    u['Z']=ref('另定费率／说明：甲档＝……；乙档＝……',16)
+    calc={k:v for k,v in u.items() if k not in ('X','Y','Z')}
+    link_review_sources(calc,[b],'current',form_units=u)
+    assert empty_form_prompts(u,calc)=={'X','Y','Z'}
+    assert not empty_form_prompts(u,u)
+    link_review_sources(calc,[],'current',form_units=u)
+    assert 'X' not in empty_form_prompts(u,calc)
+    for value in ('其他日期口径：在此填写。按实际发货日期','另定费率／说明：甲档＝0%；乙档＝……',
+                  '其他日期口径：必须在此填写','其他日期口径：在此填写或附名单','业务比例：在此填写'):
+        u['Y']['text']=value
+        assert 'Y' not in empty_form_prompts(u,calc)
+
+
 def test_bound_data_row_does_not_become_a_population_after_answer():
     from bonus_agent.source_review import physical_answer_links
     row=ref('711 | 某公司 | 2031-10-03 00:00:00','登记!7','单位.xlsx')

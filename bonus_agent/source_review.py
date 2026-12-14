@@ -245,6 +245,25 @@ def _confirmed(rows, questions, scope):
     return None
 
 
+def empty_form_prompts(units, executable):
+    """Only wholly empty slots already independently reviewed as context."""
+    prompts=set()
+    for uid,u in units.items():
+        if (uid in executable or not _active(u) or u.get('authority') or u.get('table')
+                or 'active_text' in u or not u['file'].lower().endswith('.docx')):
+            continue
+        raw=compact(u['text'])
+        if re.fullmatch(r'其他[\w/]{1,22}:在此填写(?:\(如无可留空\))?',raw):
+            prompts.add(uid)
+        elif re.fullmatch(r'另定(?:费率|比例|金额)(?:/说明)?:\w{1,20}=[._]{3,}(?:;\w{1,20}=[._]{3,})*',raw):
+            prompts.add(uid)
+        elif re.fullmatch(r'\w{1,24}补充(?:口径|说明):在此填写或附(?:比例|费率)表',raw):
+            links=u.get('related_rate_sources',[])
+            if len(links)==1 and links[0].get('confirmed_by') and raw.startswith(links[0]['key']+'补充'):
+                prompts.add(uid)
+    return prompts
+
+
 def link_review_sources(units, questions, scope, *, form_units=None):
     """Expose small related excerpts to the requesting packet, never as new rules."""
     paragraphs = {}
@@ -273,8 +292,9 @@ def link_review_sources(units, questions, scope, *, form_units=None):
             if re.match(r'^\d+[.、]', u['text']):
                 break
 
-    targets=[u for u in units.values() if _active(u) and not u.get('table')
-             and '!' not in str(u['where']) and re.search(r'比例|费率|对应档|费率档', u['text'])]
+    targets=[u for uid,u in (form_units if form_units is not None else units).items()
+             if _active(u) and not u.get('table') and '!' not in str(u['where'])
+             and (uid in units or '在此填写或附' in u['text']) and re.search(r'比例|费率|对应档|费率档', u['text'])]
     for key,file,sheet,head,rows in _tables(units):
         linked=[u for u in targets if _mentions(key,u['text'])]
         if not linked:

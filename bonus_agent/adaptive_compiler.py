@@ -6116,7 +6116,8 @@ class AdaptiveCompiler:
             exact=[x for x in prior if x.get('proof') in current.get(x['unit'],[])]
             if exact:raise verified_recipient_route_conflict_error(task,exact,record['plan'])
         pending={};proofs=self.state.setdefault('adaptive_rule_unit_proofs',{})
-        from bonus_agent.source_review import date_bindings,link_review_sources,verify_local_bindings,physical_answer_links
+        from bonus_agent.source_review import (date_bindings,link_review_sources,verify_local_bindings,
+                                                physical_answer_links,empty_form_prompts)
         executable=calculation_units(cat,units)
         link_review_sources(executable,self.state.get('questions',[]),self.state.get('question_scope'),form_units=units)
         cat._review_source_units=executable
@@ -6124,6 +6125,7 @@ class AdaptiveCompiler:
         # award scope have already been checked. Date policy, population,
         # joins and amounts still require independent review.
         rows=date_bindings(cat,inventory,units,executable) if award_scope else {}
+        empty_prompts=empty_form_prompts(units,executable) if award_scope else set()
         local={}
         answer_key=fingerprint([(q.get('id'),q.get('answer')) for q in self.state.get('questions',[]) if q.get('related')=='scope_mapping' and q.get('answer') and not q.get('withdrawn')])
         questions=self.state.get('questions',[]);unit_answer_keys={uid:source_unit_answer_key(unit,questions) for uid,unit in units.items()}
@@ -6132,7 +6134,11 @@ class AdaptiveCompiler:
         for uid,unit in units.items():
             if uid in rows and (unit_answer_ids[uid] or uid in source_rechecks):
                 unit['physical_cells']=rows[uid]['clauses'][0]['meaning']
-            if (uid in rows and uid not in source_rechecks and (not unit_answer_ids[uid] or uid in linked_rows)
+            if (uid in empty_prompts and uid not in source_rechecks and not unit_answer_ids[uid]
+                    and not self.state.get('feedback',{}).get('scope_mapping')):
+                proposals[uid]={'disposition':'context','reason':'原表空白提示已核对，保留实际填答和附件的独立审核。','clauses':[]}
+                proofs.pop(uid,None)
+            elif (uid in rows and uid not in source_rechecks and (not unit_answer_ids[uid] or uid in linked_rows)
                     and not unit.get('structural_header') and not self.state.get('feedback',{}).get('scope_mapping')):
                 local[uid]=rows[uid]
                 proposals[uid]=deepcopy(rows[uid])
