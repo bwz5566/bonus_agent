@@ -6,7 +6,7 @@ from __future__ import annotations
 
 import argparse
 from collections import Counter, defaultdict
-from decimal import Decimal
+from decimal import Decimal, ROUND_HALF_UP, localcontext
 import json
 from pathlib import Path
 
@@ -25,6 +25,26 @@ from bonus_agent.recovery import fingerprint
 def require(test, message):
     if not test:
         raise ValueError(message)
+
+
+def project_rounding(basis):
+    """Bridge the unrounded net to the project pool, before paying anyone."""
+    with localcontext() as context:
+        context.prec = max(context.prec, 70)
+        net = allocated = Decimal(0)
+        for key, row in basis['projects'].items():
+            raw = row['payable']
+            require(abs(row['total']-row['hold']-row['debt']-raw) < Decimal('1e-12'),
+                    f'{key} 的提成减两项暂扣后与未舍入金额不符')
+            require(abs(row['alloc']-raw-row['round_delta']) < Decimal('1e-12'),
+                    f'{key} 的项目舍入差额与分配前后金额不符')
+            net += raw
+            allocated += row['alloc']
+        cent = Decimal('0.01')
+        require(allocated.quantize(cent, rounding=ROUND_HALF_UP) == basis['pool'],
+                '项目分配合计与可分配总额不一致')
+        before = net.quantize(cent, rounding=ROUND_HALF_UP)
+        return before, basis['pool']-before
 
 
 def check_book(path, basis, settlement):
@@ -54,10 +74,18 @@ def check_book(path, basis, settlement):
                         f'{key} 的{label}与原件重算结果不同')
         require(len(seen)==len(basis['projects']), 'Excel 缺少项目')
         rows = list(wb['核算汇总'].values)
+        def check_delta(label, expected):
+            values = [r[1] for r in rows if r[0] == label]
+            require(len(values)==1 and type(values[0]) in (float,int)
+                    and abs(Decimal(str(values[0]))-expected) < Decimal('1e-7'),
+                    f'Excel 汇总的{label}缺失、重复或与逐项计算不符')
+
+        check_delta('项目舍入原值差额', sum((p['round_delta'] for p in basis['projects'].values()), Decimal(0)))
         for label, value in basis['totals'].items():
             require([Decimal(str(r[1])) for r in rows[1:5] if r[0]==label]==[value],
                     f'Excel 总额中的{label}与分项不符')
         if settlement:
+            check_delta('舍入尾差（不转加个人）', settlement['residual'])
             expected = Counter((p['name'],p['amount'],p['destination']) for p in settlement['people'])
             actual = Counter((r[0],Decimal(str(r[1])),{'实名人员':'person','待分配':'pending'}[r[2]])
                              for r in rows[8:] if r[2] in ('实名人员','待分配'))
@@ -117,10 +145,13 @@ def verify(out):
         path=out/'总额预核算.xlsx'
         require(can_reuse_basis_report(path,state), '预核算文件与复核版本不同')
     require(fingerprint(basis)==state['basis_digest'], '本次复算没有复现整份项目金额证据')
+    before, delta = project_rounding(basis)
     fields=check_book(path,basis,settlement)
     require(cs.fingerprint(paths)==state['files'],'复算期间原件发生变化')
     return {'核验':'通过','阶段':'正式报表' if final else '总额待确认','期间':state['period'],
             '项目数':len(basis['projects']),'项目金额核对项数':fields,'金额':basis['totals'],
+            '扣减后原值合计到分':before,'逐项目舍入对可分配的影响':delta,
+            '人员汇总舍入尾差（未转加个人）':settlement['residual'] if settlement else None,
             '人员及待分配项':len(settlement['people']) if settlement else None,
             '角色明细数':len(settlement['rows']) if settlement else None,'模型调用':0}
 
