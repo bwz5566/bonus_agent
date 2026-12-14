@@ -1718,8 +1718,14 @@ def create_app(root: str | Path, llm_factory: Callable[[], object], *, max_paral
                     opts = "".join(f"<label class='opt'><input type='radio' name='ans_{e(q['id'])}' value='{i}'> {e(o)}"
                                    + (" <b class='warn'>（需要补充具体取值或表名和位置）</b>" if answer_needs_detail(o) else '') + '</label>'
                                    for i, o in enumerate(q.get("options") or []))
+                    reference=(q.get('diagnosis') or {}).get('rate_reference')
+                    source_id='ref_'+e(q['id'])
+                    choices=f" list='{source_id}'" if reference else ''
                     opts += (f"<label class='opt'><input type='radio' name='ans_{e(q['id'])}' value='{OTHER}'> 其他（在下面写明）</label>"
-                             f"<input type='text' name='text_{e(q['id'])}' placeholder='补充说明或其他答复'>")
+                             f"<input type='text' name='text_{e(q['id'])}'{choices} placeholder='补充说明或其他答复'>")
+                    if reference:
+                        opts += (f"<datalist id='{source_id}'><option value='{e(reference)}'></option></datalist>"
+                                 f"<p class='mut'>如需引用原表，可在补充说明中选择或复制这段文字<br><code>{e(reference)}</code></p>")
                 sug = q.get("suggested")
                 hint = (f"<div class='mut'>系统建议（需要你明确确认才生效）：{e(q['options'][sug])}</div>"
                         if isinstance(sug, int) and 0 <= sug < len(q.get("options") or []) else "")

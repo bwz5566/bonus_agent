@@ -1618,6 +1618,7 @@ def run_chain(llm,paths,out,*,scenario,period=None,answers=None,resume=True,max_
         except ValueError as exc:raise ChainError(f'{node} {exc}') from exc
         text=str(q['text']);evidence=[];decision_key='';decision_scope=''
         business_owner=node
+        reference=''
         if adaptive:
             from bonus_agent.adaptive_questions import (verified_question_evidence,question_scope,decision_identity,same_business_decision,
                 decision_owner,contradicted_missing_parameter_table,already_confirmed_marker_question,already_confirmed_endpoint_question,
@@ -1666,7 +1667,7 @@ def run_chain(llm,paths,out,*,scenario,period=None,answers=None,resume=True,max_
                 raise ProgramError('当前材料已经明确确认同一剔除标记的处理方式；待确认说明要求以本批财务确认的内容为准。不得要求财务再次决定，也不生成用户答复；按实际已确认原文完成当前规则编制。',
                     owner=business_owner,kind='coverage',rules=[p['unit'] for p in proof],location=proof[0]['file']+' / '+proof[0]['where'],
                     details={'failure_code':'already_authorized_source_decision','actual_confirmed_rules':proof,'original_question':text})
-            from bonus_agent.source_review import missing_rate_evidence
+            from bonus_agent.source_review import missing_rate_evidence,rate_reference
             if node=='scope_mapping' and (proof:=missing_rate_evidence(getattr(catalog,'_review_source_units',{}),q,evidence)):
                 key=fingerprint((proof['digest'],proof['confirmed_by'],evidence))
                 if key not in rate_lookups:
@@ -1674,6 +1675,7 @@ def run_chain(llm,paths,out,*,scenario,period=None,answers=None,resume=True,max_
                     raise ProgramError('同类别的费率表已经上传并确认用途。请查表核对类别和实际缺档，不能按示例推算其他档。若仍有疑问，指出缺少的档位或两处冲突。',
                         owner=business_owner,kind='binding',location=proof['file'],
                         details={'failure_code':'false_parameter_table_absence','actual_parameter_table':proof,'original_claim':text})
+                reference=rate_reference(proof)
             if proof:=contradicted_missing_parameter_table(catalog,q):
                 raise ProgramError('原问题所称整张参数表未提供，与实际材料相矛盾。文件和数值表均已读到；应由计算节点编制真实参数及其前置依赖，不需要财务再提供同一材料。',
                     owner=business_owner,kind='binding',location=proof['file'],details={'failure_code':'false_parameter_table_absence','actual_parameter_table':proof,'original_claim':text})
@@ -1699,7 +1701,7 @@ def run_chain(llm,paths,out,*,scenario,period=None,answers=None,resume=True,max_
                 decision_owner=business_owner if adaptive else '',
                 evidence=evidence,diagnosis={'item': '；'.join(dict.fromkeys(x['file'] for x in evidence)),
                     'identified':str(q.get('identified','')),'missing':str(q.get('missing','')),'impact':impact,**({'example':example} if example else {}),
-                    **({'related_material':note} if note else {})}))
+                    **({'related_material':note} if note else {}),**({'rate_reference':reference} if reference else {})}))
         state['pending_node']=node;state['status']='NEEDS_CONFIRMATION';ws.done=True;checkpoint()
         if wait:raise _Waiting()
 

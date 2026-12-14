@@ -237,4 +237,31 @@ def test_real_entry_finds_confirmed_rate_and_still_surfaces_unresolved_issue(tmp
     assert seen==[False,True]
     assert plans[-1]['local_rows']==expected_rows
     assert prices.name in second.pending[0]['diagnosis']['related_material']
+    assert second.pending[0]['diagnosis']['rate_reference']=='按《专项.xlsx》的“Sheet”表'
     assert not second.pending[0].get('answer')
+
+
+def test_web_rate_reference_is_local_only_for_exact_file_sheet_and_no_extra_rule():
+    units,binding,choice=rates('S2')
+    groups={i:dict(members={i:u['text']},spreadsheet=i.isdigit()) for i,u in units.items()}
+    def global_scope(text):
+        q=dict(choice,answer=choice['answer']+'；补充说明：'+text)
+        idx=ScopeEvidence(groups,units,[binding,q],'current')
+        return q['id'] in idx.answer_ids({'U':groups['U']},[q])
+    assert not global_scope('按《费率.xlsx》的“分页”表')
+    assert not global_scope('按附件《费率.xlsx》')
+    for extra in ('按《费率.xlsx》的“另一表”表','按《其他.xlsx》的“分页”表','按《费率.xlsx》的“分页”表，所有人都按这个表'):
+        assert global_scope(extra)
+
+
+def test_category_code_and_upload_promises_do_not_count_as_rates():
+    from bonus_agent.source_review import detail_supplied
+    option='提供S2单独销售、技术费率'
+    assert answer_needs_detail(option)
+    assert answer_needs_detail('提供技术费率，稍后上传附件')
+    assert not answer_needs_detail('提供3%的费率')
+    assert not answer_needs_detail('提供金额为100元')
+    for text in ('S2','附件','稍后提供附件','明天再提供费率表','对照工作表','按附件','稍后再上传'):
+        assert not detail_supplied(option,text)
+    for text in ('按《费率.xlsx》的“分页”表','按S2费率表','销售0，技术0.1%','本次为0','0','按A档','参见专项.xlsx'):
+        assert detail_supplied(option,text)

@@ -208,7 +208,8 @@ def test_rate_promise_shows_hint_and_does_not_start_or_save(env, monkeypatch):
     cid = store.create('待补充', 'alice')
     out = store.dir(cid) / 'out'
     (store.dir(cid) / 'materials' / 'rules.txt').write_text('按名单核算', encoding='utf8')
-    qs = [{'id':'a','text':'请选择销售团队的费率','options':['提供专项销售费率','按现有档']}]
+    qs = [{'id':'a','text':'请选择销售团队的费率','options':['提供S2专项销售费率','按现有档'],
+           'diagnosis':{'rate_reference':'按《销售.xlsx》的“费率”表'}}]
     (out/'questions.yaml').write_text(yaml.safe_dump(qs,allow_unicode=True), encoding='utf8')
     save_case(out, {'rounds':[{'n':1,'status':'NEEDS_CONFIRMATION','pending':['a']}],
                     'workspace':{'workflow':{'fixed_commission':{'status':'NEEDS_CONFIRMATION','questions':qs}}}})
@@ -216,13 +217,16 @@ def test_rate_promise_shows_hint_and_does_not_start_or_save(env, monkeypatch):
     monkeypatch.setattr(app.state.runner,'start',lambda cid,user,**kw:calls.append(cid))
     path=f'/cases/{cid}'
     client=as_(client,'alice')
-    assert '需要补充' in client.get(path).text
-    for text in ('','稍后提供'):
+    page=client.get(path).text
+    assert '需要补充' in page and '<datalist' in page and '按《销售.xlsx》的“费率”表' in page
+    for text in ('','稍后提供','S2','稍后提供附件'):
         res=post(client,store,path+'/answers',{'ans_a':'0','text_a':text,'resume':'1'})
         assert '请填写' in client.get(res.headers['location']).text
         assert not calls and not yaml.safe_load((out/'questions.yaml').read_text(encoding='utf8'))[0].get('answer')
-    post(client,store,path+'/answers',{'ans_a':'0','text_a':'按附件《本季分档.xlsx》第二页','resume':'1'})
+    post(client,store,path+'/answers',{'ans_a':'0','text_a':'按《销售.xlsx》的“费率”表','resume':'1'})
     assert calls==[cid]
+    saved=yaml.safe_load((out/'questions.yaml').read_text(encoding='utf8'))[0]
+    assert saved['answer']=='提供S2专项销售费率；补充说明：按《销售.xlsx》的“费率”表'
 
 
 def test_progress_distinguishes_approval_from_revision_and_reuse(tmp_path):

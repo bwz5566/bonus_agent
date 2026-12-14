@@ -20,7 +20,7 @@ def compact(value):
 def answer_needs_detail(option):
     """A promise to supply a parameter has no value or table reference yet."""
     text = compact(option)
-    if re.search(r'\d|%|‰|《|附件|按表|沿用|使用|按现有|不参与|不提供', text):
+    if re.search(r'\d(?:%|‰|元)|《[^》]+》|按表|沿用|使用|按现有|不参与|不提供', text):
         return False
     return bool(re.fullmatch(r'(?:请|需|另行|另外|自行|由财务|由业务)?(?:补充|提供|另定|自定义|另填|填写)'
                              r'.{0,38}(?:比例|费率|数值|系数|金额|日期|档位|单价|分摊方式|口径|规则)'
@@ -28,10 +28,18 @@ def answer_needs_detail(option):
 
 
 def detail_supplied(option, text):
+    text=compact(text)
     if not text or re.fullmatch(r'(?:稍后|待|另行|已|再|后续)?(?:提供|补充|确认|上传|填写)[。!！]?', text):
         return False
     if re.search(r'比例|费率|数值|系数|金额|日期|单价', option):
-        return bool(re.search(r'\d|《[^》]+》|附件|工作表|清单|[一-龥]{2,}表|按.{1,12}档|[零一二三四五六七八九十]成', text))
+        if re.match(r'(?:稍后|以后|待定|明天|日后|后续|另行|届时|等会|待)(?:再)?(?:提供|上传|补充|发|确认|填)',text):
+            return False
+        # Digits embedded in a code such as S2 are not a rate. This only
+        # checks completeness. Actual values and references still need review.
+        if re.fullmatch(r'(?:按|见|详见|参见|对照)?(?:附件|工作表|清单|表格|费率表|比例表)[。.]?',text):
+            return False
+        return bool(re.search(r'(?<![A-Za-z0-9_])\d+(?![A-Za-z0-9_])|《[^》]+》|[\w-]{1,100}\.(?:xlsx?|xlsm|docx|pdf)\b'
+                              r'|[\w-]{2,100}(?:表|清单)|按.{1,12}档|[零一二三四五六七八九十]成', text,re.I))
     return True
 
 
@@ -194,6 +202,12 @@ def _tables(units):
                 yield key, file, sheet, header, rows
 
 
+def rate_reference(proof):
+    if not proof or not proof['file'].lower().endswith(('.xlsx','.xlsm','.xls')):
+        return ''
+    return f"按《{proof['file']}》的“{proof['sheet']}”表"
+
+
 def local_rate_groups(groups, units, questions, scope):
     """Limit a verified, closed category choice only for award applicability."""
     if not scope:
@@ -216,7 +230,8 @@ def local_rate_groups(groups, units, questions, scope):
         if len(tables) != 1:
             continue
         key,file,name = tables[0]
-        if extra and not re.fullmatch(r'(?:按|见|采用|使用)?(?:附件)?《?'+re.escape(file)+r'》?(?:的?《?'+re.escape(name)+r'》?)?[。.]?',extra):
+        reference=rate_reference({'file':file,'sheet':name})
+        if extra and extra!=reference and not re.fullmatch(r'(?:按|见|采用|使用)?(?:附件)?《?'+re.escape(file)+r'》?(?:的?《?'+re.escape(name)+r'》?)?[。.]?',extra):
             continue
         if not re.fullmatch(r'(?:另行|单独)?(?:提供|补充|使用|采用|按|另定)?'+re.escape(key)+r'(?:单独|独立|专用|专项|指定|对应|档|的)*[\u3400-\u9fff、和]{0,18}(?:比例|费率)(?:表)?[。.]?',choice):
             continue
