@@ -761,10 +761,59 @@ def display_chat_text(message, rounds):
     return text
 
 
+def _word_review_failure(fixed):
+    """Explain a recorded pair of conflicting reviews with an actual native row."""
+    from bonus_agent.source_review import compact
+    from bonus_agent.commission_chain import execution_profile, ADAPTIVE_MODE
+    diagnostic=fixed['adaptive_diagnostic']
+    details=diagnostic.get('details') or {}
+    scope=fixed.get('award_scope_contract') or {}
+    target=fixed.get('award_target')
+    if (details.get('failure_code')!='effective_repair_conflict' or not target or scope.get('target')!=target
+            or not str(details.get('task','')).startswith('adaptive/rules/')):
+        return None
+    sources=fixed.get('adaptive_rule_sources',{})
+    for record in fixed.get('source_obligation_reconciliations',{}).values():
+        uid=record.get('unit')
+        if not uid or uid not in diagnostic.get('rules',[]) or uid not in sources:
+            continue
+        original=sources[uid]
+        if not original['file'].lower().endswith('.docx'):
+            continue
+        for tid,loc in scope.get('locations',{}).items():
+            ids=loc.get('units',[])
+            if uid not in ids or original['file']!=loc.get('file') or not re.fullmatch(r'T\d+',tid):
+                continue
+            for clause in (record.get('requested_source_interpretation') or {}).get('clauses',[]):
+                quote=clause.get('quote','')
+                if len(quote)<8 or compact(quote) not in compact(original['text']):
+                    continue
+                rows=[sources[k] for k in ids if k in sources and re.fullmatch(re.escape(tid)+r'R\d+',k)
+                      and sources[k]['file']==original['file'] and compact(quote) in compact(sources[k]['text'])]
+                if len(rows)!=1:
+                    continue
+                location=rows[0]['where'].removeprefix(original['file']+'/')
+                if addr:=re.fullmatch(r'P\d+\.T(\d+)\.R(\d+)\.C\d+',location):
+                    location=f'第{addr[1]}张表第{addr[2]}行'
+                changed=bool(fixed.get('profile') and fixed['profile']!=execution_profile(ADAPTIVE_MODE))
+                advice=('程序已更新。点击下方“检查修复版本后续跑”，程序会先核对原表和已保存的进度。'
+                        if changed else '请保留当前材料与答复，等待程序修复后再续跑。')
+                return dict(title='同一张表的两次审核结论不一致',category='program',guidance_version=1,
+                    failure_code='effective_repair_conflict',retry_blocked=True,version_changed=changed,
+                    item=f"《{original['file']}》的{location}，涉及“{target}”",
+                    identified=f"同一张表的整表文字和逐行记录里都有“{quote[:180]}”。",
+                    cause='审核时，对哪些内容应当用于本奖项，前后判断不一致。程序已停止重复修改。',
+                    missing='需要按本次奖项逐行核对适用条款，避免把同一条规则算两次。当前没有要求你补填金额或费率。',
+                    impact='本轮还没有通过总额核验。', source_evidence=[original,rows[0]],advice=advice)
+    return None
+
+
 def current_failure_context(last, fixed):
     """Restore source locations missing from old low-level diagnostics, without
     changing any recorded calculation, approval, or chat history."""
     if fixed and fixed.get('status')=='FAILED' and last.get('error') and last['error']==fixed.get('error') and fixed.get('adaptive_diagnostic'):
+        if view:=_word_review_failure(fixed):
+            return view
         from bonus_agent.commission_chain import _adaptive_failure_context, workflow_manifest
         return _adaptive_failure_context(fixed['adaptive_diagnostic'],fixed,workflow_manifest(fixed.get('mode','sales_commission_v2')))
     return last.get('failure_context')
@@ -1612,7 +1661,7 @@ def create_app(root: str | Path, llm_factory: Callable[[], object], *, max_paral
             repeated=bool(failure_view and (failure_view.get('diagnosis') or {}).get('retry_blocked'))
             button='检查修复版本后续跑' if repeated else '重试'
             action = (f"<p>{e(failure_view['advice'])}</p>" if failure_view else '')
-            if repeated:action+='<p class="warn">同一问题已经反复核验。请等待程序修复，或在确有实际变化时更正材料、规则或答复；单独重复点击不会解决原问题。</p>'
+            if repeated and not failure_view['diagnosis'].get('version_changed'):action+='<p class="warn">同一问题已经反复核验。请等待程序修复，或在确有实际变化时更正材料、规则或答复；单独重复点击不会解决原问题。</p>'
             action+=form(f'/cases/{cid}/run',f'<button>{button}</button> <span class="mut">保留已完成的检查，从停点继续</span>',csrf)
         elif editor:
             button='运行下一轮' if last else '开始核算'

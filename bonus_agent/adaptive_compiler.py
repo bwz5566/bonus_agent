@@ -4869,6 +4869,12 @@ def _restore_obligations(catalog,saved,period=None):
         if 'primary_grain_contract' in saved:
             from bonus_agent.adaptive_primary import apply_primary_contract
             apply_primary_contract(calculation_units(catalog,units),saved['primary_grain_contract'])
+        if saved.get('native_renderings'):
+            from bonus_agent.source_review import native_renderings
+            actual=native_renderings(catalog,units,saved.get('award_scope_contract'))
+            for uid,proof in saved['native_renderings'].items():
+                if actual.get(uid,{}).get('digest')!=proof or saved['clause_proposals'].get(uid)!=actual[uid]['proposal']:
+                    raise ProgramError('Word 整表文字和原始表格无法逐行对应，请重新核对原表。',owner='scope_mapping',kind='coverage',rules=[uid])
         if saved.get('local_date_bindings'):
             from bonus_agent.source_review import date_bindings,verify_local_bindings
             rebuilt=date_bindings(catalog,saved['inventory'],units,calculation_units(catalog,units))
@@ -6117,7 +6123,7 @@ class AdaptiveCompiler:
             if exact:raise verified_recipient_route_conflict_error(task,exact,record['plan'])
         pending={};proofs=self.state.setdefault('adaptive_rule_unit_proofs',{})
         from bonus_agent.source_review import (date_bindings,link_review_sources,verify_local_bindings,
-                                                physical_answer_links,empty_form_prompts)
+                                                physical_answer_links,empty_form_prompts,native_renderings)
         executable=calculation_units(cat,units)
         link_review_sources(executable,self.state.get('questions',[]),self.state.get('question_scope'),form_units=units)
         cat._review_source_units=executable
@@ -6130,11 +6136,19 @@ class AdaptiveCompiler:
         answer_key=fingerprint([(q.get('id'),q.get('answer')) for q in self.state.get('questions',[]) if q.get('related')=='scope_mapping' and q.get('answer') and not q.get('withdrawn')])
         questions=self.state.get('questions',[]);unit_answer_keys={uid:source_unit_answer_key(unit,questions) for uid,unit in units.items()}
         unit_answer_ids={uid:source_unit_answer_ids(unit,questions) for uid,unit in units.items()};scoped_reused=[]
+        blocked=set(source_rechecks) | {uid for uid,ids in unit_answer_ids.items() if ids}
+        mirrors=native_renderings(cat,units,award_scope,blocked=blocked) if not self.state.get('feedback',{}).get('scope_mapping') else {}
+        if mirrors:
+            self.event('adaptive/rules/native_renderings',True,{'duplicate_views':{k:v['table'] for k,v in mirrors.items()},
+                'action':'已逐行核对同一张表的两种读取结果，原表留作审核，整表文字不再重复计算。'})
         linked_rows=physical_answer_links(executable,rows,unit_answer_ids,questions,self.state.get('question_scope'))
         for uid,unit in units.items():
             if uid in rows and (unit_answer_ids[uid] or uid in source_rechecks):
                 unit['physical_cells']=rows[uid]['clauses'][0]['meaning']
-            if (uid in empty_prompts and uid not in source_rechecks and not unit_answer_ids[uid]
+            if uid in mirrors:
+                proposals[uid]=deepcopy(mirrors[uid]['proposal'])
+                proofs.pop(uid,None)
+            elif (uid in empty_prompts and uid not in source_rechecks and not unit_answer_ids[uid]
                     and not self.state.get('feedback',{}).get('scope_mapping')):
                 proposals[uid]={'disposition':'context','reason':'原表空白提示已核对，保留实际填答和附件的独立审核。','clauses':[]}
                 proofs.pop(uid,None)
@@ -6227,6 +6241,8 @@ class AdaptiveCompiler:
             visible,report_context_links=source_rule_review_projection(units,chunk,accepted_proofs)
             visible={uid:{**value,**({'source_lines':source_lines(chunk[uid])} if len(source_lines(chunk[uid]))>1 else {})} for uid,value in visible.items()}
             ids=set().union(*(unit_answer_ids[uid] for uid in chunk));options={'answer_ids':ids};data={'period':period,'units':visible}
+            if self.state.get('award_target'):
+                data['award_target']=self.state['award_target']
             if report_context_links:data['program_verified_report_field_contexts']=report_context_links
             from bonus_agent.adaptive_rules import verified_report_field_requirements
             if requirements:=verified_report_field_requirements(chunk,all_units=units):
@@ -6321,9 +6337,13 @@ class AdaptiveCompiler:
         adjusted=self._apply_rule_ownership_overrides(units,proposals,answer_key)
         if adjusted!=proposals:proposals,rules,decisions=canonicalize_reviewed_rule_proposals(cat,units,adjusted,semantic_witness=semantic_witness)
         verify_local_bindings(local,proposals)
+        changed=[uid for uid,view in mirrors.items() if proposals.get(uid)!=view['proposal']]
+        if changed:
+            raise ProgramError('整表文本和原表行的审核结论不一致，需要核对是否重复计算。',owner='scope_mapping',kind='coverage',rules=changed)
         finalize_scope(cat,rules)
         from bonus_agent.adaptive_debt_list import VERSION as debt_list_version
         semantic_meta={'source_semantic_version':semantic_witness['version'],'source_semantic_digest':semantic_witness['digest'],
+                       **({'native_renderings':{k:v['digest'] for k,v in mirrors.items()}} if mirrors else {}),
                        **({'local_date_bindings':{k:fingerprint(v) for k,v in local.items()}} if local else {}),
                        'paired_source_authority_version':'physical_member_metric_link_v1',
                        'group_budget_source_version':'actual_normalized_month_budget_v1',

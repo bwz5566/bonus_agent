@@ -688,6 +688,9 @@ def source_rule_review_instructions(packet):
         value=packet.get(name)
         return bool(value.get('units')) if isinstance(value,dict) and 'version' in value and 'units' in value else bool(value)
     focused=[base]
+    if packet.get('award_target'):
+        focused.append('只编制本次“'+packet['award_target']+'”及原文明确适用的共同条款。同一张表可能同时介绍多个奖项，逐句区分。'
+                       '保留本奖适用条件、变更及生效时间。明确只属其他奖项的内容在理由里说明，不登记为本奖参数。无法确定且影响结果时指出原文和疑点。')
     if packet.get('business_scope'):
         from bonus_agent.scenarios.scope import scope_note
         focused.append(scope_note(packet['business_scope']))

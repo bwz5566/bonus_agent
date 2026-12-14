@@ -188,7 +188,8 @@ def test_real_entry_finds_confirmed_rate_and_still_surfaces_unresolved_issue(tmp
         # potential rule prose. Ordinary short names stay in the data sheet.
         wb.active.append([100+i,company+str(i),None,datetime(2030,1,1+i)])
     wb.save(entities)
-    sc=SimpleNamespace(id='other_bonus',execution=ADAPTIVE_MODE,files=[],rule_store=None,award_target='巡检奖')
+    boundary=dict(organization='本地测试部',award='巡检奖',mode='independent')
+    sc=SimpleNamespace(id='other_bonus',execution=ADAPTIVE_MODE,files=[],rule_store=None,award_target='巡检奖',business_scope=boundary)
     seen=[]
     plans=[]
     def model(msg,review):
@@ -210,6 +211,7 @@ def test_real_entry_finds_confirmed_rate_and_still_surfaces_unresolved_issue(tmp
                                 'identified':'表中包含驻点比例','missing':'适用奖项','impact':'基数100元相差3元',
                                 'options':['本表用于本次巡检奖','用于其他奖项'],'source':[{'id':uid,'quote':quote}]}]}
         if node.startswith('adaptive/source_obligation_audit/'):
+            assert data['business_scope']==boundary and data['award_target']=='巡检奖'
             for uid,u in data['units'].items():
                 if '请补充费率' not in u['text']:
                     continue
@@ -265,3 +267,40 @@ def test_category_code_and_upload_promises_do_not_count_as_rates():
         assert not detail_supplied(option,text)
     for text in ('按《费率.xlsx》的“分页”表','按S2费率表','销售0，技术0.1%','本次为0','0','按A档','参见专项.xlsx'):
         assert detail_supplied(option,text)
+
+
+def test_word_rendering_requires_complete_unchanged_native_rows_and_unbroken_segments(tmp_path):
+    from docx import Document
+    from bonus_agent.commission_sources import Catalog
+    from bonus_agent.adaptive_rules import rule_units
+    from bonus_agent.award_scope import group_manifest
+    from bonus_agent.source_review import native_renderings
+    doc=Document()
+    doc.add_paragraph('本次只核算维护奖。')
+    table=doc.add_table(rows=3,cols=3)
+    for i,row in enumerate((('版本','修订内容','生效日期'),('初版','异地拓展奖。','2028-01-01'),
+                           ('新版','维护奖与绩效挂钩。'*650,'2028-03-01'))):
+        for j,value in enumerate(row):table.cell(i,j).text=value
+    path=tmp_path/'合并制度.docx'
+    doc.save(path)
+    cat=Catalog([path])
+    units=rule_units(cat,{'sheets':{},'unreadable':{}})
+    tid=next(iter(cat.tables))
+    group=group_manifest(cat,units)[tid]
+    scope={'groups':{tid:{'relation':'shared'}},'locations':{tid:{'units':list(group['members'])}}}
+    segments={i for i,u in units.items() if u.get('source_segment')}
+    assert len(segments)>=2
+    proof=native_renderings(cat,units,scope)
+    assert set(proof)==segments
+    assert not native_renderings(cat,units,scope,blocked=segments)
+    for key in [next(iter(segments)),tid+'R3']:
+        changed=deepcopy(units)
+        changed[key]['text']+='另附一条真实规则。'
+        assert not native_renderings(cat,changed,scope)
+        changed.pop(key)
+        assert not native_renderings(cat,changed,scope)
+    changed=deepcopy(units)
+    changed[tid+'R3']['active_text']='替换修订内容'
+    assert not native_renderings(cat,changed,scope)
+    scope['groups'][tid]['relation']='context'
+    assert not native_renderings(cat,units,scope)

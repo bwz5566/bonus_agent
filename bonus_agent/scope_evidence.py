@@ -9,7 +9,7 @@ from bonus_agent.adaptive_rules import normalized
 from bonus_agent.recovery import fingerprint
 
 
-def previous_scope_input(payload, receipt, prior_identity, active):
+def previous_scope_input(payload, receipt, prior_identity, active, *, rate_ids=()):
     """Recognize the exact older input, including all answers it originally saw.
 
     Formerly the whole answer list was passed to every packet. An earlier
@@ -20,6 +20,14 @@ def previous_scope_input(payload, receipt, prior_identity, active):
     if not prior_identity or not receipt.get('inputs') or receipt.get('scope_source_check'):
         return payload
     required = set(payload['answers'])
+    # Intermediate versions already localized file bindings, but included
+    # all rate choices. Replay that exact input only when the digest proves
+    # the same ordered, still active answers and every current dependency.
+    if rate_ids:
+        historical=[pair for pair in active if pair in required or pair[0] in rate_ids]
+        if (len(historical)>len(required) and required.issubset(historical) and
+                fingerprint({**payload,'identity':prior_identity,'answers':historical})==receipt['inputs']):
+            return {**payload,'answers':historical}
     for n in range(len(active), len(required), -1):
         prefix = active[:n]
         if required.issubset(prefix) and fingerprint({**payload, 'identity':prior_identity,
@@ -128,7 +136,9 @@ class ScopeEvidence:
                                         for uid in group['members']))
                 self.local[q['id']] = selected
         from bonus_agent.source_review import local_rate_groups
-        self.local.update(local_rate_groups(groups, units, [_question_dict(q) for q in questions], scope))
+        localized=local_rate_groups(groups, units, [_question_dict(q) for q in questions], scope)
+        self.rate_ids=set(localized)
+        self.local.update(localized)
 
     def packet_groups(self, packet):
         return {group.get('physical_group', gid) for gid, group in packet.items()}

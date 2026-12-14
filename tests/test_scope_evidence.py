@@ -142,3 +142,16 @@ def test_official_entry_looks_up_evidence_once_then_reuses_independent_groups(tm
     assert sum(e['node'].endswith('/跨材料核对') for e in state['events']) == 1
     assert len(state['questions']) == int(conflict)
     assert all(r['receipt']['status']=='PASS' for r in state['award_scope_contract']['reviews'])
+
+
+def test_prior_scope_with_local_binding_and_global_rate_needs_exact_active_evidence():
+    active=[('quarter','3月'),('file','仅表二'),('rate','附表')]
+    prior=[active[0],active[2]]
+    payload={'identity':'current','answers':active[:1],'data':{'groups':['A']}}
+    receipt={'inputs':fingerprint({**payload,'identity':'old','answers':prior})}
+    def replay(values):
+        return previous_scope_input(payload,receipt,'old',values,rate_ids={'rate'})
+    assert replay(active)['answers']==prior
+    assert replay(active[:-1]+[('rate','比例有修改')])==payload
+    assert replay(active[:-1])==payload
+    assert previous_scope_input(payload,receipt,'old',active)==payload

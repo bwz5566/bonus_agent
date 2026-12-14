@@ -939,3 +939,26 @@ def test_explain_missing_node_lists_similar_ids():
     assert "参与分配:J02-U007" in msg and "参与分配:J03-U007" in msg
     assert msg.index("J02-U007") < msg.index("J01-U001")
     assert "全部" in _not_found_hint("XYZ", known)
+
+
+def test_failed_word_view_keeps_original_sources_but_explains_the_scope_in_plain_words():
+    from bonus_agent.web import current_failure_context, render_diagnosis
+    from bonus_agent.commission_chain import ADAPTIVE_MODE
+    from bonus_agent.failure import explain
+    q='设备维护奖按有效维护单数量核算'
+    source={'file':'设备管理.docx','where':'1','text':q}
+    fixed={'mode':ADAPTIVE_MODE, 'profile':'prior', 'status':'FAILED','award_target':'设备维护奖','error':'test',
+           'adaptive_diagnostic':{'kind':'contract','owner':'scope_mapping','identified':'内部字段',
+              'rules':['R7P1'],'details':{'blocked_without_request':True,'failure_code':'effective_repair_conflict',
+              'actual_source_units':[dict(unit='R7P1',**source)],'task':'adaptive/rules/abcdef'}},
+           'source_obligation_reconciliations':{'proof':{'unit':'R7P1','requested_source_interpretation':{'clauses':[{'quote':q}]}}},
+           'adaptive_rule_sources':{'R7P1':source,'T3R2':{**source,'where':'设备管理.docx/P1.T1.R2.C1'}},
+           'award_scope_contract':{'target':'设备维护奖','locations':{'T3':{'file':source['file'],'units':['R7P1','T3R2']}}}}
+    ctx=current_failure_context({'error':'test'},fixed)
+    view=explain('test',diagnosis=ctx)
+    html=render_diagnosis(view['diagnosis'])
+    assert '设备维护奖' in html and '设备管理.docx' in html and '同一张表' in html and '第2行' in html
+    assert ctx['version_changed'] and '程序已更新' in view['advice']
+    assert '内部字段' not in html
+    fixed['award_scope_contract']['locations']['T3']['units']=['R7P1']
+    assert not current_failure_context({'error':'test'},fixed).get('version_changed')

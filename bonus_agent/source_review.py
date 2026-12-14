@@ -358,3 +358,69 @@ def missing_rate_evidence(units, q, evidence):
                compact(e['quote']) in compact(u['text']) for e in evidence):
             return links[0]
     return None
+
+def native_renderings(catalog, units, scope, *, blocked=()):
+    """Identify a whole Word table rendered twice at precisely one location.
+
+    Keep all actual native cells and all their reviews. A missing row, an
+    edit, a financial answer tied to the rendering, or a nonidentical span
+    makes the original prose subject to the usual independent checks.
+    """
+    from bonus_agent.parsing.docs import md_table
+    from bonus_agent.commission_sources import string
+    from bonus_agent.adaptive_compiler import preflight_rule_candidate
+    result={}
+    if not scope:
+        return result
+    for tid, table in catalog.tables.items():
+        if table.sheet_name or not table.file.lower().endswith('.docx') or not table.rows:
+            continue
+        if scope['groups'].get(tid,{}).get('relation') not in ('target','shared'):
+            continue
+        ids=scope.get('locations',{}).get(tid,{}).get('units',[])
+        if not ids or set(ids).intersection(blocked) or any(uid not in units for uid in ids):
+            continue
+        if any('active_text' in units[uid] or any(units[uid].get(k) for k in
+               ('authority','superseded_entirely','superseded_by')) for uid in ids):
+            continue
+        native=[uid for uid in ids if units[uid].get('table')==tid]
+        mirrors=[uid for uid in ids if not units[uid].get('table')]
+        if not mirrors or len(native)!=len(table.rows) or len(native)+len(mirrors)!=len(ids):
+            continue
+        rows={units[k].get('row'):units[k] for k in native}
+        if any((row:=rows.get(n)) is None or row['file']!=table.file or row['where']!=table.location(n,1)
+               or row['text']!=' | '.join(map(string,cells)).strip()
+               for n,cells in enumerate(table.rows,1)):
+            continue
+        location=table.source_location or str(table.page)
+        raw=md_table(table.rows).strip()
+        parents={(units[k].get('source_segment') or {}).get('parent',k) for k in mirrors}
+        if len(parents)!=1 or not raw:
+            continue
+        parent=catalog.blocks.get(next(iter(parents)),{})
+        if parent.get('file')!=table.file or parent.get('where')!=location or parent.get('text')!=raw:
+            continue
+        offset=0
+        for n,uid in enumerate(sorted(mirrors,key=lambda k:units[k].get('source_segment',{}).get('start',0)),1):
+            u=units[uid]
+            segment=u.get('source_segment')
+            end=offset+len(u['text'])
+            if u['file']!=table.file or u['where']!=location or raw[offset:end]!=u['text']:
+                break
+            if segment and (segment.get('start'),segment.get('end'),segment.get('ordinal'),segment.get('count'))!=(offset,end,n,len(mirrors)):
+                break
+            offset=end
+        else:
+            if offset!=len(raw):
+                continue
+            proposal={'units':{k:{'disposition':'context','reason':f'同一张表的文本副本，全部 {len(native)} 行保留在原表 {tid} 逐行核对。','clauses':[]} for k in mirrors}}
+            try:
+                preflight_rule_candidate({k:units[k] for k in mirrors},proposal)
+            except ProgramError:
+                continue
+            if any(v.get('disposition')!='context' or v.get('clauses') for v in proposal['units'].values()):
+                continue
+            proof=fingerprint({'file':table.file,'location':location,'table':tid,'rows':table.rows,'source':raw,'units':native})
+            for k in mirrors:
+                result[k]={'table':tid,'digest':proof,'proposal':proposal['units'][k]}
+    return result

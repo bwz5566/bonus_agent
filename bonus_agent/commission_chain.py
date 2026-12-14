@@ -2197,7 +2197,7 @@ def run_chain(llm,paths,out,*,scenario,period=None,answers=None,resume=True,max_
             from bonus_agent.scope_evidence import previous_scope_input
             active=[(q.id,q.answer) for q in ws.questions if question_owner(q)==owner and q.answer and not q.withdrawn]
             prior_identity=identity if name in state['receipts'] else state.get('prior_binding_input_identity')
-            inputs_payload=previous_scope_input(inputs_payload,prior_scope,prior_identity,active)
+            inputs_payload=previous_scope_input(inputs_payload,prior_scope,prior_identity,active,rate_ids=scope_evidence.rate_ids)
             answer_ids={qid for qid,_ in inputs_payload['answers']}
         if adaptive and name=='adaptive/source_inventory' and not scoped:
             semantic_inputs=fingerprint({'policy':'physical_inventory_answer_scope_v2','profile':ph,**{k:v for k,v in inputs_payload.items() if k!='identity'}})
@@ -2231,7 +2231,10 @@ def run_chain(llm,paths,out,*,scenario,period=None,answers=None,resume=True,max_
                 funding_routes={u:v for u,v in data.get('program_verified_funding_conditions',{}).items() if u in audit_units}
                 funding_actions={u:v for u,v in data.get('program_verified_primary_funding_actions',{}).items() if u in audit_units}
                 native_context=data.get('program_verified_native_source_contexts',{});native_rows=data.get('program_verified_native_table_row_scope',{})
-                audit_input={'period':label,'units':audit_units}
+                # The source reader and the conflict resolver must review the
+                # same award as the compiler, without seeing a draft decision.
+                boundary={k:copy.deepcopy(data[k]) for k in ('business_scope','award_target') if data.get(k)}
+                audit_input={'period':label,'units':audit_units,**boundary}
                 if proved:audit_input['program_verified_source_effects']={'version':claimed.get('version'),'units':proved}
                 if proved_links:audit_input['program_verified_nonexecuting_source_links']={'version':claimed_links.get('version'),'units':proved_links}
                 if proved_notations:audit_input['program_verified_formula_notations']={'version':claimed_notations.get('version'),'units':proved_notations}
@@ -2257,7 +2260,7 @@ def run_chain(llm,paths,out,*,scenario,period=None,answers=None,resume=True,max_
                 state.setdefault('task_owners',{})[audit_task]=owner
                 audits=state.setdefault('source_obligation_audits',{})
                 from bonus_agent.adaptive_questions import source_unit_answer_key
-                unit_keys={uid:fingerprint({'unit':u,'audit_policy':AUDIT_VERSION,'program_effects':proved.get(uid),'literal_formulas':literals.get(uid),'semantic_version':claimed.get('version') if uid in proved else None,
+                unit_keys={uid:fingerprint({'unit':u,**boundary,'audit_policy':AUDIT_VERSION,'program_effects':proved.get(uid),'literal_formulas':literals.get(uid),'semantic_version':claimed.get('version') if uid in proved else None,
                     'reviewer':checker.name,'period':label,'answers':source_unit_answer_key(u,ws.questions),
                     **({'recipient_destination_routes':destination_routes[uid]} if uid in destination_routes else {}),
                     **({'funding_condition_routes':funding_routes[uid]} if uid in funding_routes else {}),
@@ -2285,6 +2288,7 @@ def run_chain(llm,paths,out,*,scenario,period=None,answers=None,resume=True,max_
                             p=record.get('proposal');keys=record.get('unit_keys',{})
                             if record.get('audit_policy')!=AUDIT_VERSION or record.get('reviewer')!=checker.name or not isinstance(p,dict) or record.get('digest')!=fingerprint(p) or uid not in p.get('units',{}):continue
                             if keys.get(uid)!=unit_keys[uid]:
+                                if boundary:continue  # text alone cannot prove the original award scope
                                 old_source=prior.get('sources',{}).get(uid,{}) if historical else {}
                                 if not historical or not old_source or any(old_source.get(f)!=unit.get(f) for f in ('file','where','text')):continue
                             candidate={'units':{uid:copy.deepcopy(p['units'][uid])}}
@@ -2430,7 +2434,7 @@ def run_chain(llm,paths,out,*,scenario,period=None,answers=None,resume=True,max_
                         if validated_resolution(source_resolution_records.get(key),uid,unit,preflight_rule_candidate) is not None:continue
                         task=f'adaptive/source_obligation_audit/reconcile/{key[:16]}'
                         assessment=str(review.get('reason',''))+' '+dump(review.get('repair_advice',{}))
-                        packet={'period':label,'units':{uid:unit},'actual_source_disagreement':facts,
+                        packet={'period':label,'units':{uid:unit},**boundary,'actual_source_disagreement':facts,
                             'actual_nearby_sources':source_context(uid,unit,state.get('adaptive_rule_sources',{}),cited_by=assessment),
                             'actual_native_parameter_tables':native_table_context(uid,unit,catalog),
                             'later_review_reason':str(review.get('reason',''))[:1000]}

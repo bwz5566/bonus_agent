@@ -25,6 +25,7 @@ class SourceDisagreement(Contracts):
     def reviewer(self,messages):
         packet=json.loads(messages[-1]['content']);task=packet['current_node'];data=packet['input']
         if task.startswith('adaptive/source_obligation_audit/'):
+            assert data['business_scope']==self.boundary
             result=self.handle_units(data)
             for uid,source in data['units'].items():
                 if source['text']!=LABEL:continue
@@ -58,7 +59,8 @@ def test_source_audit_disagreement_returns_to_the_original_evidence_producer(tmp
     policy.write_text(policy.read_text('utf8')+'\n'+LABEL+'\n对比图说明，完整计算规则以上文为准。',encoding='utf8')
     fixture=SourceDisagreement(persistent);flash=FakeLLM(fixture.primary,name='fixture-flash')
     flash.checker_llm=FakeLLM(fixture.reviewer,name='fixture-pro')
-    out=tmp_path/'case';scenario=SimpleNamespace(execution=ADAPTIVE_MODE,files=[],rule_store=None)
+    fixture.boundary=dict(organization='测试部',award='订单奖',mode='independent')
+    out=tmp_path/'case';scenario=SimpleNamespace(execution=ADAPTIVE_MODE,files=[],rule_store=None,business_scope=fixture.boundary)
     def run():return run_agent(flash,files,out,scenario=scenario,period='2027-01',max_steps=250)
     result=run();state=rv.state_of(cs.load_case(out))
     assert fixture.adjudications==1,(result.status,result.error)
