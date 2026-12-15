@@ -1783,6 +1783,9 @@ def run_chain(llm,paths,out,*,scenario,period=None,answers=None,resume=True,max_
                     system+='资金总额、实际扣抵/其他去向、未舍入余额和最终实发按本批实际定义分开并闭合，不能把其中一个金额当作所有金额。整批合计由引擎逐对象汇总一次。'
                 else:system+='总额是已算的最终人员金额之和。'
                 system+='总额确认后只按同一实际人员唯一ID直接归属和展示，不能再乘系数、扣款、舍入或重分。'
+        if adaptive and node.startswith(('adaptive/rules/','adaptive/source_obligation_audit/')) and isinstance(data.get('units'),dict):
+            from bonus_agent.rule_scope import compact_scope_packet
+            payload['input']=compact_scope_packet(data)
         common_suffix=system[common_context_start:]
         # Program-only validation of exact arithmetic/format is separate.
         # Actual model reviews use high reasoning on bounded current evidence,
@@ -1830,7 +1833,24 @@ def run_chain(llm,paths,out,*,scenario,period=None,answers=None,resume=True,max_
                     if observation_mode:raw=observation_review(raw,owner=owner,task=node,require_assessment=True)
                     if review_projection:
                         from bonus_agent.adaptive_review_packets import validate_projected_review_patch
-                        validate_projected_review_patch(raw,review_projection,owner=owner,task=node,candidate=candidate)
+                        try:
+                            validate_projected_review_patch(raw,review_projection,owner=owner,task=node,candidate=candidate)
+                        except ProgramError:
+                            # Never apply a protected edit. A concrete objection
+                            # to award membership has a different owner than an
+                            # invalid patch path or a change to a route label.
+                            dispute=None
+                            if node.startswith('adaptive/rules/') and state.get('award_scope_contract'):
+                                from bonus_agent.rule_scope import rejected_scope_change
+                                try:
+                                    proposed=reviewed_candidate(node,candidate,raw,data,owner=owner,adaptive=True)
+                                except ProgramError:
+                                    proposed=None
+                                dispute=rejected_scope_change(state['award_scope_contract'],data['units'],candidate,proposed,raw)
+                            if not dispute:raise
+                            event(node+'/范围与公式冲突',False,{'diagnostic':dispute.diagnostic(),'rejected':raw},
+                                  model=model,request=dict(model.last_call),review_base=candidate,usage_delta=delta())
+                            raise dispute
                     validate_review_protocol(node,full_candidate if review_facet is not None else editable_candidate,raw,data,owner=owner,require_reason=True)
                     review_advice(raw,owner=owner,task=node)
                     if review_facet is not None:
@@ -2197,7 +2217,7 @@ def run_chain(llm,paths,out,*,scenario,period=None,answers=None,resume=True,max_
             from bonus_agent.scope_evidence import previous_scope_input
             active=[(q.id,q.answer) for q in ws.questions if question_owner(q)==owner and q.answer and not q.withdrawn]
             prior_identity=identity if name in state['receipts'] else state.get('prior_binding_input_identity')
-            inputs_payload=previous_scope_input(inputs_payload,prior_scope,prior_identity,active,rate_ids=scope_evidence.rate_ids)
+            inputs_payload=previous_scope_input(inputs_payload,prior_scope,prior_identity,active,rate_ids=scope_evidence.rate_ids,band_ids=scope_evidence.band_ids)
             answer_ids={qid for qid,_ in inputs_payload['answers']}
         if adaptive and name=='adaptive/source_inventory' and not scoped:
             semantic_inputs=fingerprint({'policy':'physical_inventory_answer_scope_v2','profile':ph,**{k:v for k,v in inputs_payload.items() if k!='identity'}})
@@ -2305,23 +2325,10 @@ def run_chain(llm,paths,out,*,scenario,period=None,answers=None,resume=True,max_
                             'actual_source_effect_digest':source_proof.get('digest'),'recovered_unit_receipts':recovered_evidence,'audit_policy':AUDIT_VERSION}
                         event(audit_task,True,{'units':list(audit_units),'digest':fingerprint(source_audit),'reviewer':checker.name,'provider_calls':0,'action':'全体已有真实独立审核逐项复放'})
                     else:
-                        audit_input={**audit_input,'units':pending}
-                        if proved:audit_input['program_verified_source_effects']={'version':claimed.get('version'),'units':{u:v for u,v in proved.items() if u in pending}}
-                        if proved_links:audit_input['program_verified_nonexecuting_source_links']={'version':claimed_links.get('version'),'units':{u:v for u,v in proved_links.items() if u in pending}}
-                        if proved_notations:audit_input['program_verified_formula_notations']={'version':claimed_notations.get('version'),'units':{u:v for u,v in proved_notations.items() if u in pending}}
-                        if rounding_notations:audit_input['program_verified_project_rounding_notations']={u:v for u,v in rounding_notations.items() if u in pending}
-                        if proved_collections:audit_input['program_verified_recipient_roster_collections']={'version':claimed_collections.get('version'),'units':{u:v for u,v in proved_collections.items() if u in pending}}
-                        if proved_report_formulas:audit_input['program_verified_report_formula_contexts']={'version':claimed_report_formulas.get('version'),'units':{u:v for u,v in proved_report_formulas.items() if u in pending}}
-                        if literals:audit_input['program_observed_literal_formulas']={u:v for u,v in literals.items() if u in pending}
-                        if complete_assignments:audit_input['program_verified_complete_formula_sources']={u:v for u,v in complete_assignments.items() if u in pending}
-                        if destination_routes:audit_input['program_verified_recipient_destinations']={u:v for u,v in destination_routes.items() if u in pending}
-                        if classification_routes:audit_input['program_verified_classification_routes']={u:v for u,v in classification_routes.items() if u in pending}
-                        if recipient_compositions:audit_input['program_verified_recipient_compositions']={u:v for u,v in recipient_compositions.items() if u in pending}
-                        if funding_routes:audit_input['program_verified_funding_conditions']={u:v for u,v in funding_routes.items() if u in pending}
-                        if funding_actions:audit_input['program_verified_primary_funding_actions']={u:v for u,v in funding_actions.items() if u in pending}
-                        audit_input.pop('program_verified_native_source_contexts',None);audit_input.pop('program_verified_native_table_row_scope',None)
-                        if nctx:=select_native_context_links(native_context,pending):audit_input['program_verified_native_source_contexts']=nctx
-                        if nrows:=select_native_table_row_scope(native_rows,pending):audit_input['program_verified_native_table_row_scope']=nrows
+                        # Cache reuse and failed partial replies must send
+                        # exactly the same per-unit evidence on a reduced audit.
+                        from bonus_agent.adaptive_source_recovery import narrow_source_audit_packet
+                        audit_input=narrow_source_audit_packet(audit_input,pending)
                     _,old_failure=prior_local_repair(audit_task,owner,audit_key)
                     audit_feedback=dump(old_failure) if old_failure else ''
                     audit_failures=set();stalled_attempts=0
@@ -2329,7 +2336,7 @@ def run_chain(llm,paths,out,*,scenario,period=None,answers=None,resume=True,max_
                     # not be recompiled just because a different unit failed.
                     # Each progress-making shrink gets its own bounded retry
                     # window; no-progress and the shared job budget still stop.
-                    from bonus_agent.adaptive_source_recovery import accepted_source_audit_units,narrow_source_audit_packet
+                    from bonus_agent.adaptive_source_recovery import accepted_source_audit_units
                     for audit_attempt in range(SOURCE_REVIEW_ATTEMPTS*len(pending)) if pending else ():
                         # Not supplied with `candidate` or a previous answer.
                         # The independent reviewer derives its own duties from
@@ -3185,6 +3192,12 @@ def run_chain(llm,paths,out,*,scenario,period=None,answers=None,resume=True,max_
                                 plan['effective_repair_reconciliation']=effective_conflicts
                                 state['adaptive_review_plans'][name]['plan']=plan
                                 if repeated:
+                                    if source_audit:
+                                        from bonus_agent.rule_scope import scope_dispute
+                                        dispute=scope_dispute(state.get('award_scope_contract'),data['units'],effective_conflicts,review.get('reason'))
+                                        if dispute:
+                                            event(name+'/范围与公式冲突',False,dispute.diagnostic())
+                                            raise dispute
                                     plan.update(execution_blocked=True,mode='effective_repair_unresolved')
                                     state['adaptive_review_plans'][name]['status']='REJECTED_EFFECTIVE_CONFLICT'
                                     state.setdefault('adaptive_review_pending',{})[name]={'inputs':inputs,'epoch':source_binding_epoch(state),
@@ -3284,6 +3297,8 @@ def run_chain(llm,paths,out,*,scenario,period=None,answers=None,resume=True,max_
                     exc.details={**exc.details,'observed_task':name,'candidate_progress':repairs.candidate_progress(draft),'raw_candidate_digest':rejected_raw_digest}
                     repairs.remember_rejected_candidate(state,name,draft,exc.diagnostic(),inputs=inputs,epoch=source_binding_epoch(state),round_number=rnd['n'],review=review,raw_digest=rejected_raw_digest)
                 if not adaptive or exc.owner!=owner:raise
+                if exc.details.get('failure_code')=='award_scope_rule_dispute':
+                    raise
                 if exc.details.get('uncompiled_plan_dependencies') or exc.details.get('record_scope_replan') or exc.details.get('early_ownership_review'):
                     event(name,False,{'diagnostic':exc.diagnostic(),'action':'实际前置依赖或子记录粒度已有程序证据，交由程序重新调度；不再次请求模型或提问财务'})
                     raise
@@ -3651,30 +3666,41 @@ def run_chain(llm,paths,out,*,scenario,period=None,answers=None,resume=True,max_
                 'example':'例如同表A级奖金50元属于甲奖，B级奖励30元属于乙奖，不能因本案只算甲奖就猜哪些实际行可以删除。',
                 'decision_type':'policy','options':['整组规则均适用本奖项或属于共同规则，按原件重新核对','该组确为多个独立奖项混合，我会提供本奖项独立规则表或明确的可分离实际来源'],
                 'source':[{'id':v['unit'],'quote':v['quote']} for v in facts]})
-        if exc.details.get('failure_code')=='award_scope_context_conflict':
+        if exc.details.get('failure_code') in ('award_scope_context_conflict','award_scope_rule_dispute'):
+            formula_dispute=exc.details['failure_code']=='award_scope_rule_dispute'
             d=exc.details;conflicts=d['scope_conflicts']
             # Same physical source + same actual duty is one counterexample,
             # even if the review wording/packet or clause identity changes.
-            key=fingerprint([d['target'],[(x['file'],x['where'],sorted({r['quote'] for r in x['actual_obligations']})) for x in conflicts],
+            key=fingerprint([d['failure_code'],d['target'],[(x['file'],x['where'],sorted({r['quote'] for r in x['actual_obligations']})) for x in conflicts],
                 [(q.id,q.answer) for q in ws.questions if q.answer and not q.withdrawn and question_owner(q)=='scope_mapping']])
             attempts=state.setdefault('award_scope_recheck_attempts',{})
             if key not in attempts:
                 attempts[key]=True
                 state.setdefault('award_scope_rechecks',{}).update({x['group']:x for x in conflicts})
                 tasks=d['repair_tasks']
+                if formula_dispute and exc.details.get('observed_task'):
+                    tasks=[*tasks,exc.details['observed_task']]
+                prior_feedback=state.get('feedback',{}).get('scope_mapping')
                 repairs.invalidate_for_repair(state,graph,'scope_mapping',tasks,exc.diagnostic())
+                if formula_dispute:
+                    # The exact scope/rule tasks above own this feedback.
+                    # Do not invalidate unrelated date rows and table mirrors.
+                    if prior_feedback:state['feedback']['scope_mapping']=prior_feedback
+                    else:state['feedback'].pop('scope_mapping',None)
                 event('adaptive/award_scope/context_conflict',False,{'actual_conflicts':conflicts,'repair_tasks':tasks,
                     'action':'仅重新核对实际冲突的奖项范围和受影响合同，不跳过原文、不自动改变财务口径'})
                 return 'basis'
             first=conflicts[0];rule=first['actual_obligations'][0]
             location=f'{first["file"]}/{first["where"]}'
             prompt=f'《{location}》写着「{rule["quote"]}」。本案仅核算“{d["target"]}”。范围审核将这段列为背景，而规则审核认为它会影响实际计算。请确认，这条规定是否适用于本奖项？'
+            if formula_dispute:
+                prompt=f'《{location}》写着「{rule["quote"]}」。本次核算“{d["target"]}”。这条公式影响本次总额、仅用于后续分配，还是属于其他奖项？'
             if any(q.text==prompt and q.answer and not q.withdrawn for q in ws.questions):
                 exc.details['blocked_without_request']=True;raise exc
             question('scope_mapping',{'text':prompt,'identified':'已经找到真实原文；两次范围与条款审核结论仍冲突。',
                 'missing':'需要确定这条规定实际属于哪个奖项或仅是非执行背景。','impact':'若它规定费率、资格或计算条件，误计入或漏掉都会改变奖金。',
-                'example':'例如甲奖基数100元，乙奖另乘20%；只有这20%确实也适用甲奖时，才能用于甲奖。','decision_type':'policy',
-                'options':['本奖项适用这条规定（含共同规则）','只适用于其他奖项，不参与本奖项核算','仅为背景/说明或示例，不产生本次核算义务'],
+                'example':('例如团队奖金包有100元，个人按20%分得20元。若该公式仅用于后续分配，团队总额仍是100元。' if formula_dispute else '例如甲奖基数100元，乙奖另乘20%；只有这20%确实也适用甲奖时，才能用于甲奖。'),'decision_type':'policy',
+                'options':(['属于本奖项，用于总额确认后的分配','属于本奖项，影响本次总额','只适用于其他奖项，不参与本奖项核算'] if formula_dispute else ['本奖项适用这条规定（含共同规则）','只适用于其他奖项，不参与本奖项核算','仅为背景/说明或示例，不产生本次核算义务']),
                 'source':[{'id':rule['unit'],'quote':rule['quote']}]})
         if adaptive and exc.details.get('actual_material_conflict') and exc.details.get('failure_code')=='registered_confirmation_scope_missing':
             d=exc.details;source=d['actual_source'];declared=d['declared_scope'];text=(

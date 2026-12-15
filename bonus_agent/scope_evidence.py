@@ -9,7 +9,7 @@ from bonus_agent.adaptive_rules import normalized
 from bonus_agent.recovery import fingerprint
 
 
-def previous_scope_input(payload, receipt, prior_identity, active, *, rate_ids=()):
+def previous_scope_input(payload, receipt, prior_identity, active, *, rate_ids=(), band_ids=()):
     """Recognize the exact older input, including all answers it originally saw.
 
     Formerly the whole answer list was passed to every packet. An earlier
@@ -23,8 +23,10 @@ def previous_scope_input(payload, receipt, prior_identity, active, *, rate_ids=(
     # Intermediate versions already localized file bindings, but included
     # all rate choices. Replay that exact input only when the digest proves
     # the same ordered, still active answers and every current dependency.
-    if rate_ids:
-        historical=[pair for pair in active if pair in required or pair[0] in rate_ids]
+    for prior_choices in (band_ids,rate_ids,set(rate_ids)|set(band_ids)):
+        if not prior_choices:
+            continue
+        historical=[pair for pair in active if pair in required or pair[0] in prior_choices]
         if (len(historical)>len(required) and required.issubset(historical) and
                 fingerprint({**payload,'identity':prior_identity,'answers':historical})==receipt['inputs']):
             return {**payload,'answers':historical}
@@ -139,6 +141,13 @@ class ScopeEvidence:
         localized=local_rate_groups(groups, units, [_question_dict(q) for q in questions], scope)
         self.rate_ids=set(localized)
         self.local.update(localized)
+        from bonus_agent.rule_scope import band_answer_groups
+        self.band_ids=set()
+        for item in questions:
+            q=_question_dict(item)
+            if affected:=band_answer_groups(q,units,self.unit_groups,scope):
+                self.local[q['id']]=affected
+                self.band_ids.add(q['id'])
 
     def packet_groups(self, packet):
         return {group.get('physical_group', gid) for gid, group in packet.items()}

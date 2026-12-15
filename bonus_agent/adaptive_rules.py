@@ -1674,6 +1674,10 @@ def route_clause(clause,source,formula):
                 # the primary recipient. Only correct the route; the rule,
                 # original numbers and actual execution checks remain intact.
                 level='primary';phase={'parameter':'project_policy','calculation':'project_policy','adjustment':'coefficient_policy','funding':'hold_policy'}[operation]
+    if formula and source.get('review_scope',{}).get('recipient_equation') and not native_owner:
+        from bonus_agent.rule_scope import recipient_equation
+        if recipient_equation(source):
+            phase,level,operation='roster','person','calculation'
     phase,level,operation=direct_phase(clause,source,phase,level,operation,formula)
     if authority_owner not in PHASES and level=='source' and phase in PHASES[:2] and operation not in ('population','binding','validation') and not actual_assertions:
         raise ProgramError('source层仅能声明主集合、物理绑定和真实数据校验；当前原文不是可证实的物理单位/布局定义，不应把计算、制度参数或资金归属留在参考源绑定。请按实际适用对象选择primary或person，不能仅通过引用条款假装完成运算。',

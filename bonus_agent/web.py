@@ -313,6 +313,8 @@ def record_review_progress(job, step):
     name=step.tool
     if '/独立复核' in name:
         job.review_tokens+=amount
+    if name.endswith('/范围与公式冲突'):
+        return '同一条公式的适用范围有分歧，正在核对对应制度、原文和已答复内容。'
     if not step.ok or not name.startswith('adaptive/'):
         return ''
     try:
@@ -761,6 +763,38 @@ def display_chat_text(message, rounds):
     return text
 
 
+def _formula_scope_failure(fixed):
+    """Only diagnose an actual rejected deletion of an applicable formula."""
+    from bonus_agent.rule_scope import scope_dispute,recipient_equation
+    from bonus_agent.commission_chain import execution_profile, ADAPTIVE_MODE
+    details=fixed['adaptive_diagnostic'].get('details') or {}
+    if (details.get('failure_code')!='effective_repair_conflict'
+            or not str(details.get('task','')).startswith('adaptive/rules/')):
+        return None
+    sources=fixed.get('adaptive_rule_sources',{})
+    scope=fixed.get('award_scope_contract') or {}
+    if not scope.get('target') or scope['target']!=fixed.get('award_target'):
+        return None
+    dispute=scope_dispute(scope,sources,details.get('effective_repair_conflicts',[]),'')
+    if not dispute:
+        return None
+    first=dispute.details['scope_conflicts'][0]
+    uid=first['actual_obligations'][0]['unit']
+    unit=sources[uid]
+    personal=recipient_equation(unit) and not fixed.get('adaptive_primary_grain')
+    changed=bool(fixed.get('profile') and fixed['profile']!=execution_profile(ADAPTIVE_MODE))
+    return dict(title='同一条公式，两次审核对适用范围的判断不同',category='program',
+        guidance_version=1,failure_code='effective_repair_conflict',retry_blocked=True,version_changed=changed,
+        item=f"《{unit['file']}》{unit['where']}",
+        identified=f"原文写着“{unit['text']}”。范围审核认为它适用于“{scope['target']}”，后续审核又要求删去它。",
+        cause='程序检查出原文确实有算式，不能直接删除。连续两次修改都没解决分歧，因此暂停了。',
+        missing=('要分清团队奖金和个人分配。例如团队有 100 元，个人分得 20 元，团队奖金不会因此变成 120 元。'
+                 if personal else '需要结合本批核算要求和相关答复，重新判断公式属于哪个奖项、在哪一步使用。'),
+        impact='本轮尚未通过总额核验。已提交的答复仍保留。',source_evidence=[unit],
+        advice=('程序已更新。点击“检查修复版本后续跑”，先核对相关规则和已答复内容，无需重新上传材料。'
+                if changed else '已停止重复修改。请保留当前材料和答复，等待程序修复。'))
+
+
 def _word_review_failure(fixed):
     """Explain a recorded pair of conflicting reviews with an actual native row."""
     from bonus_agent.source_review import compact
@@ -812,7 +846,7 @@ def current_failure_context(last, fixed):
     """Restore source locations missing from old low-level diagnostics, without
     changing any recorded calculation, approval, or chat history."""
     if fixed and fixed.get('status')=='FAILED' and last.get('error') and last['error']==fixed.get('error') and fixed.get('adaptive_diagnostic'):
-        if view:=_word_review_failure(fixed):
+        if view:=_formula_scope_failure(fixed) or _word_review_failure(fixed):
             return view
         from bonus_agent.commission_chain import _adaptive_failure_context, workflow_manifest
         return _adaptive_failure_context(fixed['adaptive_diagnostic'],fixed,workflow_manifest(fixed.get('mode','sales_commission_v2')))

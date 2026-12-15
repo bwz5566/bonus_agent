@@ -4869,6 +4869,10 @@ def _restore_obligations(catalog,saved,period=None):
         if 'primary_grain_contract' in saved:
             from bonus_agent.adaptive_primary import apply_primary_contract
             apply_primary_contract(calculation_units(catalog,units),saved['primary_grain_contract'])
+        if 'rule_scope_links' in saved:
+            from bonus_agent.rule_scope import bind_rule_scope
+            if bind_rule_scope(calculation_units(catalog,units),scope)!=saved['rule_scope_links']:
+                raise ProgramError('本批核算范围或关联的原文证据已变更，须重新核对相关条款。',owner='scope_mapping',kind='coverage')
         if saved.get('native_renderings'):
             from bonus_agent.source_review import native_renderings
             actual=native_renderings(catalog,units,saved.get('award_scope_contract'))
@@ -6126,6 +6130,8 @@ class AdaptiveCompiler:
                                                 physical_answer_links,empty_form_prompts,native_renderings)
         executable=calculation_units(cat,units)
         link_review_sources(executable,self.state.get('questions',[]),self.state.get('question_scope'),form_units=units)
+        from bonus_agent.rule_scope import bind_rule_scope
+        rule_links=bind_rule_scope(executable,award_scope)
         cat._review_source_units=executable
         # Local binding describes physical fields only. The inventory and
         # award scope have already been checked. Date policy, population,
@@ -6203,6 +6209,9 @@ class AdaptiveCompiler:
                     task=name.removesuffix('/独立复核');review=ev['result'];selected=deepcopy(drafts.get(task))
                     if review.get('status')!='PASS' or not isinstance(selected,dict) or not isinstance(selected.get('units'),dict) or selected.get('questions') or review.get('questions'):continue
                     if not set(selected['units'])<=set(units):continue
+                    # An old review without these source dependencies cannot
+                    # establish the applicability of this batch's formula.
+                    if any(uid in rule_links for uid in selected['units']):continue
                     try:preflight_rule_candidate({u:units[u] for u in selected['units']},selected)
                     except (ProgramError,KeyError,TypeError,ValueError):continue
                     semantic_proof=review_evidence([ev],task,review,candidate=selected)
@@ -6343,6 +6352,7 @@ class AdaptiveCompiler:
         finalize_scope(cat,rules)
         from bonus_agent.adaptive_debt_list import VERSION as debt_list_version
         semantic_meta={'source_semantic_version':semantic_witness['version'],'source_semantic_digest':semantic_witness['digest'],
+                       **({'rule_scope_links':rule_links} if rule_links else {}),
                        **({'native_renderings':{k:v['digest'] for k,v in mirrors.items()}} if mirrors else {}),
                        **({'local_date_bindings':{k:fingerprint(v) for k,v in local.items()}} if local else {}),
                        'paired_source_authority_version':'physical_member_metric_link_v1',

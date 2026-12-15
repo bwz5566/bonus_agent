@@ -695,6 +695,13 @@ def source_rule_review_instructions(packet):
         from bonus_agent.scenarios.scope import scope_note
         focused.append(scope_note(packet['business_scope']))
     units=packet.get('units') or {}
+    scopes=[u['review_scope'] for u in units.values() if isinstance(u,dict) and u.get('review_scope')] if isinstance(units,dict) else []
+    if scopes:
+        focused.append('review_scope 是本条的奖项适用范围。shared 表示共同适用，部门不同不等于奖项不同。preceding 和 references 是相邻原文、本批范围或已答复内容，引用编号见 linked_scope_sources，只读、不得复制到本条。核对实际适用条件，发现矛盾指出双方依据。')
+    if any(s.get('recipient_equation') for s in scopes):
+        focused.append('recipient_equation 标明个人从既有奖金包分配的完整公式。登记为 operative、person、calculation，保留实际公式和适用人员。只算团队总额时不执行个人分配，不能把个人公式放进总额或删成背景。')
+    if any(s.get('comparison_sources') for s in scopes):
+        focused.append('comparison_sources 是其他原件中有相同档名和端点的比较式。先核对端点与实际答复，若已明确就不再询问。预测量和实绩量的选择是另一问题，不能仅因分档相同就互换。')
     if isinstance(units,dict) and any(u.get('related_rate_sources') for u in units.values() if isinstance(u,dict)):
         focused.append('related_rate_sources 是按当前类别定位的原表摘录。核对原表表头、分档与适用答复，区分清单中曾要求补充和本批实际已补充。样例不代表全表，不能外推费率。只在仍有具体冲突或缺档时提问，说明相关行和影响。')
     if isinstance(units,dict) and any(u.get('nearby_form_reply') for u in units.values() if isinstance(u,dict)):
