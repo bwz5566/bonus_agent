@@ -260,6 +260,41 @@ def _confirmed(rows, questions, scope):
     return None
 
 
+def scoped_review_blocks(feedback, units, *, verified_blanks=False):
+    """Only a well located scope dispute can leave unrelated local checks intact."""
+    import json
+    msg = feedback.get('scope_mapping')
+    if not msg:
+        return set()
+    if isinstance(msg,str):
+        try:
+            msg=json.loads(msg)
+        except ValueError:
+            return set(units)
+    details=msg.get('details') if isinstance(msg,dict) else None
+    if not isinstance(details,dict) or details.get('failure_code') not in (
+            'award_scope_context_conflict','award_scope_rule_dispute'):
+        return set(units)
+    conflicts=details.get('scope_conflicts')
+    if not isinstance(conflicts,list) or not conflicts:
+        return set(units)
+    blocked=set()
+    for conflict in conflicts:
+        rules=conflict.get('actual_obligations') if isinstance(conflict,dict) else None
+        if not isinstance(rules,list) or not rules:
+            return set(units)
+        for rule in rules:
+            if not isinstance(rule,dict) or not isinstance(rule.get('unit'),str) or not rule['unit']:
+                return set(units)
+            blocked.add(rule['unit'])
+    # A reclassification request cannot supply a missing value. The caller
+    # still needs the complete empty syntax, reviewed context, no answer
+    # and no separate rejection of this source.
+    if verified_blanks and details['failure_code']=='award_scope_context_conflict':
+        return set()
+    return blocked
+
+
 def empty_form_prompts(units, executable):
     """Only wholly empty slots already independently reviewed as context."""
     prompts=set()

@@ -129,6 +129,27 @@ def stop_diagnosis(error, workspace=None, focus=None):
             'impact': '该项校验未通过，后续金额计算或复核尚未完成。' if issue else '本轮停在该任务，后续计算尚未完成。'}
 
 
+def incomplete_usage_context(error,details):
+    """Explain an actual invalid usage report without authorizing a second request."""
+    failure=details.get('request_failure') or {}
+    if (not isinstance(failure,dict) or failure.get('type')!='InvalidUsage'
+            or failure.get('response_received') is not True or '模型请求用量未确认' not in error):
+        return None
+    task=details.get('request_task') or '本次模型请求'
+    match=re.match(r'adaptive/award_scope/(\d+)(?:/|$)',task)
+    item=f'奖项适用范围审核第 {match[1]} 批' if match else task
+    model=failure.get('model') or '模型服务'
+    amount=re.search(r'已保留 (\d+) tokens',error)
+    reserved=f'已为这次请求预留 {int(amount[1]):,} tokens，这是估算值。' if amount else '已保留本次请求的估算额度。'
+    return dict(guidance_version=1,category='provider',failure_code='provider_usage_incomplete',
+                title='模型接口没有返回完整用量，本轮已暂停',item=item,
+                identified=f'{model} 返回了响应，输入或输出用量缺失或无效。',
+                cause='无法确认这次请求的实际消耗。为避免重复收费，程序没有自动重发。',
+                missing='本次请求没有生成有效审核凭证。无需为这个问题修改材料或重新回答。',
+                impact=reserved+'已保存之前的核验和实际答复。',
+                advice='核对用量后可在网页点“重试”。程序会先检查已通过的记录，只向模型发送仍需核验的内容，新请求会消耗额度。')
+
+
 def explain(error: str, *, workspace=None, diagnosis=None) -> dict:
     """返回 {title 原因, where 具体卡在哪, advice 建议的操作, ask 想了解的信息, detail 原始信息}。"""
     err = (error or "").strip()

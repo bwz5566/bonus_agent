@@ -6127,7 +6127,7 @@ class AdaptiveCompiler:
             if exact:raise verified_recipient_route_conflict_error(task,exact,record['plan'])
         pending={};proofs=self.state.setdefault('adaptive_rule_unit_proofs',{})
         from bonus_agent.source_review import (date_bindings,link_review_sources,verify_local_bindings,
-                                                physical_answer_links,empty_form_prompts,native_renderings)
+                                                physical_answer_links,empty_form_prompts,native_renderings,scoped_review_blocks)
         executable=calculation_units(cat,units)
         link_review_sources(executable,self.state.get('questions',[]),self.state.get('question_scope'),form_units=units)
         from bonus_agent.rule_scope import bind_rule_scope
@@ -6142,8 +6142,13 @@ class AdaptiveCompiler:
         answer_key=fingerprint([(q.get('id'),q.get('answer')) for q in self.state.get('questions',[]) if q.get('related')=='scope_mapping' and q.get('answer') and not q.get('withdrawn')])
         questions=self.state.get('questions',[]);unit_answer_keys={uid:source_unit_answer_key(unit,questions) for uid,unit in units.items()}
         unit_answer_ids={uid:source_unit_answer_ids(unit,questions) for uid,unit in units.items()};scoped_reused=[]
-        blocked=set(source_rechecks) | {uid for uid,ids in unit_answer_ids.items() if ids}
-        mirrors=native_renderings(cat,units,award_scope,blocked=blocked) if not self.state.get('feedback',{}).get('scope_mapping') else {}
+        feedback=self.state.get('feedback',{})
+        affected=scoped_review_blocks(feedback,units)
+        empty_prompts.difference_update(scoped_review_blocks(feedback,units,verified_blanks=True))
+        confirmed_background={x['unit']:x['id'] for x in self.scope_evidence.decisions.values()
+                              if x['relations']==['context']} if award_scope else {}
+        blocked=set(source_rechecks) | affected | {uid for uid,ids in unit_answer_ids.items() if ids}
+        mirrors=native_renderings(cat,units,award_scope,blocked=blocked)
         if mirrors:
             self.event('adaptive/rules/native_renderings',True,{'duplicate_views':{k:v['table'] for k,v in mirrors.items()},
                 'action':'已逐行核对同一张表的两种读取结果，原表留作审核，整表文字不再重复计算。'})
@@ -6154,12 +6159,15 @@ class AdaptiveCompiler:
             if uid in mirrors:
                 proposals[uid]=deepcopy(mirrors[uid]['proposal'])
                 proofs.pop(uid,None)
-            elif (uid in empty_prompts and uid not in source_rechecks and not unit_answer_ids[uid]
-                    and not self.state.get('feedback',{}).get('scope_mapping')):
+            elif (uid in confirmed_background and uid not in executable and uid not in source_rechecks
+                    and unit_answer_ids[uid]=={confirmed_background[uid]}):
+                proposals[uid]={'disposition':'context','reason':'本批已明确答复该段仅为背景，不作为计算依据。','clauses':[]}
+                proofs.pop(uid,None)
+            elif uid in empty_prompts and uid not in source_rechecks and not unit_answer_ids[uid]:
                 proposals[uid]={'disposition':'context','reason':'原表空白提示已核对，保留实际填答和附件的独立审核。','clauses':[]}
                 proofs.pop(uid,None)
             elif (uid in rows and uid not in source_rechecks and (not unit_answer_ids[uid] or uid in linked_rows)
-                    and not unit.get('structural_header') and not self.state.get('feedback',{}).get('scope_mapping')):
+                    and not unit.get('structural_header') and uid not in affected):
                 local[uid]=rows[uid]
                 proposals[uid]=deepcopy(rows[uid])
                 proofs.pop(uid,None)

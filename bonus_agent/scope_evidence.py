@@ -9,7 +9,7 @@ from bonus_agent.adaptive_rules import normalized
 from bonus_agent.recovery import fingerprint
 
 
-def previous_scope_input(payload, receipt, prior_identity, active, *, rate_ids=(), band_ids=()):
+def previous_scope_input(payload, receipt, prior_identity, active, *, rate_ids=(), band_ids=(), scope_ids=()):
     """Recognize the exact older input, including all answers it originally saw.
 
     Formerly the whole answer list was passed to every packet. An earlier
@@ -23,18 +23,24 @@ def previous_scope_input(payload, receipt, prior_identity, active, *, rate_ids=(
     # Intermediate versions already localized file bindings, but included
     # all rate choices. Replay that exact input only when the digest proves
     # the same ordered, still active answers and every current dependency.
-    for prior_choices in (band_ids,rate_ids,set(rate_ids)|set(band_ids)):
-        if not prior_choices:
+    # A prior version may have included one global choice and already
+    # filtered sheet answers. A later *local* choice must not hide that
+    # original prefix. Never omit a current dependency or restore old text.
+    tested=set()
+    for extra in (scope_ids,band_ids,rate_ids,set(rate_ids)|set(band_ids),
+                  set(scope_ids)|set(band_ids)|set(rate_ids),None):
+        if extra is not None and not extra:
             continue
-        historical=[pair for pair in active if pair in required or pair[0] in prior_choices]
-        if (len(historical)>len(required) and required.issubset(historical) and
-                fingerprint({**payload,'identity':prior_identity,'answers':historical})==receipt['inputs']):
-            return {**payload,'answers':historical}
-    for n in range(len(active), len(required), -1):
-        prefix = active[:n]
-        if required.issubset(prefix) and fingerprint({**payload, 'identity':prior_identity,
-                                                     'answers':prefix}) == receipt['inputs']:
-            return {**payload, 'answers':prefix}
+        candidates=[pair for pair in active if extra is None or pair in required or pair[0] in extra]
+        for n in range(len(candidates), len(required), -1):
+            prefix = candidates[:n]
+            if not required.issubset(prefix):
+                break
+            if tuple(prefix) in tested:
+                continue
+            tested.add(tuple(prefix))
+            if fingerprint({**payload,'identity':prior_identity,'answers':prefix})==receipt['inputs']:
+                return {**payload,'answers':prefix}
     return payload
 
 
@@ -88,7 +94,7 @@ def _terms(text):
 
 
 class ScopeEvidence:
-    def __init__(self, groups, units, questions, scope):
+    def __init__(self, groups, units, questions, scope, *, target=None):
         self.groups = groups
         self.unit_groups = {uid:gid for gid, group in groups.items() for uid in group['members']}
         self.local = {}
@@ -148,6 +154,34 @@ class ScopeEvidence:
             if affected:=band_answer_groups(q,units,self.unit_groups,scope):
                 self.local[q['id']]=affected
                 self.band_ids.add(q['id'])
+
+        # An empty rate/amount alternative is not a zero. Present it as
+        # an empty slot to the very first independent scope review, before
+        # a draft can turn it into an invented parameter. A real reply wins.
+        from bonus_agent.source_review import empty_form_prompts
+        from bonus_agent.adaptive_questions import source_unit_answer_ids
+        self.empty_groups = {self.unit_groups[uid] for uid in empty_form_prompts(units,{})
+                             if uid in self.unit_groups and len(groups[self.unit_groups[uid]]['members']) == 1
+                             and not source_unit_answer_ids(units[uid],questions)}
+        from bonus_agent.scope_decisions import verified_choices, closed_choice
+        self.decisions = {}
+        self.scope_ids = set()
+        current = {q['id']:choice for item in questions if (q:=_question_dict(item))
+                   and (choice:=closed_choice(q,target,scope))}
+        choices = verified_choices(groups,units,target) if current else {}
+        for gid, choice in choices.items():
+            qid = choice['id']
+            if qid not in current or any(choice[k]!=v for k,v in current[qid].items()):
+                continue
+            self.decisions[gid] = choice
+            origins = {gid, choice['authority_group']}
+            selected = set(origins)
+            for key, group in groups.items():
+                if (any(hint.get('group') in origins for hint in group.get('adjacent_context',()))
+                        or choice['unit'] in group.get('title_sources',{})):
+                    selected.add(key)
+            self.local[qid] = selected
+            self.scope_ids.add(qid)
 
     def packet_groups(self, packet):
         return {group.get('physical_group', gid) for gid, group in packet.items()}

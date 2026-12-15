@@ -1076,3 +1076,19 @@ def test_failed_word_view_keeps_original_sources_but_explains_the_scope_in_plain
     assert '内部字段' not in html
     fixed['award_scope_contract']['locations']['T3']['units']=['R7P1']
     assert not current_failure_context({'error':'test'},fixed).get('version_changed')
+
+
+def test_incomplete_usage_reports_the_actual_batch_without_guessing_amount_or_retry():
+    from bonus_agent.web import current_failure_context
+    from bonus_agent.failure import incomplete_usage_context, retryable
+    error='模型请求用量未确认，已保留 12600 tokens 估算额度'
+    data=dict(request_task='adaptive/award_scope/8',unconfirmed_reserved_tokens=31000,
+              request_failure=dict(type='InvalidUsage',response_received=True,model='review-model'))
+    expected=incomplete_usage_context(error,data)
+    assert '第 8 批' in expected['item'] and '12,600' in expected['impact']
+    assert '31,000' not in expected['impact'] and not retryable(error)
+    assert not incomplete_usage_context(error,dict(data,request_failure={'type':'ReadTimeout'}))
+    fixed=dict(error=error,status='FAILED',repair_tickets={'t':dict(kind='execution_stop',diagnostic={'identified':error},
+               attempts=[dict(round=3,evidence=data)])})
+    assert current_failure_context(dict(n=3,error=error),fixed)==expected
+    assert not current_failure_context(dict(n=4,error=error),fixed)

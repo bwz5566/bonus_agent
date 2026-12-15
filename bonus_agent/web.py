@@ -846,6 +846,15 @@ def _word_review_failure(fixed):
 def current_failure_context(last, fixed):
     """Restore source locations missing from old low-level diagnostics, without
     changing any recorded calculation, approval, or chat history."""
+    if (fixed and fixed.get('status')=='FAILED' and last.get('error') and last['error']==fixed.get('error')
+            and not last.get('failure_context') and '模型请求用量未确认' in last['error']):
+        from bonus_agent.failure import incomplete_usage_context
+        for ticket in fixed.get('repair_tickets',{}).values():
+            if ticket.get('kind')!='execution_stop' or ticket.get('diagnostic',{}).get('identified')!=last['error']:
+                continue
+            for attempt in reversed(ticket.get('attempts',[])):
+                if attempt.get('round')==last.get('n') and (view:=incomplete_usage_context(last['error'],attempt.get('evidence',{}))):
+                    return view
     if fixed and fixed.get('status')=='FAILED' and last.get('error') and last['error']==fixed.get('error') and fixed.get('adaptive_diagnostic'):
         if view:=_formula_scope_failure(fixed) or _word_review_failure(fixed):
             return view
@@ -1727,7 +1736,13 @@ def create_app(root: str | Path, llm_factory: Callable[[], object], *, max_paral
         elif fixed_saved and fixed_saved.get('status')=='AWAITING_TOTAL_CONFIRMATION' and current_issue:
             if editor:action=form(f'/cases/{cid}/run','<p><button>重新核验总额（保留已核验节点）</button></p>',csrf)
         elif last.get('status')=='NEEDS_CONFIRMATION' and waiting_questions:
-            action = f'<p>有 {len(waiting_questions)} 个待回答事项。<a href="#questions">查看问题和材料依据</a>，全部答完后可以直接继续核算。</p>'
+            from bonus_agent.scope_decisions import blank_scope_question
+            if (editor and fixed_saved and all(blank_scope_question(q,fixed_saved.get('award_target'),
+                    fixed_saved.get('question_scope')) for q in waiting_questions)):
+                action = form(f'/cases/{cid}/run','<p>上轮询问的内容看起来是空白填写栏。可先复查原件，无需填写费率。实际填有内容或仍有疑问时会保留待办。</p>'
+                              '<button>核对空白栏并继续核算</button>', csrf)
+            else:
+                action = f'<p>有 {len(waiting_questions)} 个待回答事项。<a href="#questions">查看问题和材料依据</a>，全部答完后可以直接继续核算。</p>'
         elif editor and failed:
             repeated=bool(failure_view and (failure_view.get('diagnosis') or {}).get('retry_blocked'))
             button='检查修复版本后续跑' if repeated else '重试'

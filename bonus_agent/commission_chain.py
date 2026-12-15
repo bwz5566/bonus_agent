@@ -1443,6 +1443,10 @@ def run_chain(llm,paths,out,*,scenario,period=None,answers=None,resume=True,max_
                     epoch=source_binding_epoch(stored);state['prior_binding_epoch']=epoch
                     state['prior_binding_material_epoch']=physical_binding_epoch(stored)
                     state['prior_binding_input_identity']=stored.get('identity')
+                    # A local dispute is part of the original review input. Dropping
+                    # it on upgrade both loses evidence and forces unrelated audits.
+                    for key in ('award_scope_rechecks','award_scope_recheck_attempts'):
+                        if key in stored:state[key]=copy.deepcopy(stored[key])
                     if routes:=retained_ownership_routes(stored,getattr(getattr(llm,'checker_llm',None),'name','')):
                         state['prior_rule_route_overrides']=routes
                     inherited_audits=stored.get('prior_source_audits',{}) if stored.get('prior_binding_epoch')==epoch else {}
@@ -2217,7 +2221,7 @@ def run_chain(llm,paths,out,*,scenario,period=None,answers=None,resume=True,max_
             from bonus_agent.scope_evidence import previous_scope_input
             active=[(q.id,q.answer) for q in ws.questions if question_owner(q)==owner and q.answer and not q.withdrawn]
             prior_identity=identity if name in state['receipts'] else state.get('prior_binding_input_identity')
-            inputs_payload=previous_scope_input(inputs_payload,prior_scope,prior_identity,active,rate_ids=scope_evidence.rate_ids,band_ids=scope_evidence.band_ids)
+            inputs_payload=previous_scope_input(inputs_payload,prior_scope,prior_identity,active,rate_ids=scope_evidence.rate_ids,band_ids=scope_evidence.band_ids,scope_ids=scope_evidence.scope_ids)
             answer_ids={qid for qid,_ in inputs_payload['answers']}
         if adaptive and name=='adaptive/source_inventory' and not scoped:
             semantic_inputs=fingerprint({'policy':'physical_inventory_answer_scope_v2','profile':ph,**{k:v for k,v in inputs_payload.items() if k!='identity'}})
@@ -3669,19 +3673,20 @@ def run_chain(llm,paths,out,*,scenario,period=None,answers=None,resume=True,max_
         if exc.details.get('failure_code') in ('award_scope_context_conflict','award_scope_rule_dispute'):
             formula_dispute=exc.details['failure_code']=='award_scope_rule_dispute'
             d=exc.details;conflicts=d['scope_conflicts']
-            # Same physical source + same actual duty is one counterexample,
-            # even if the review wording/packet or clause identity changes.
-            key=fingerprint([d['failure_code'],d['target'],[(x['file'],x['where'],sorted({r['quote'] for r in x['actual_obligations']})) for x in conflicts],
-                [(q.id,q.answer) for q in ws.questions if q.answer and not q.withdrawn and question_owner(q)=='scope_mapping']])
-            attempts=state.setdefault('award_scope_recheck_attempts',{})
-            if key not in attempts:
-                attempts[key]=True
+            from bonus_agent.scope_decisions import untried_conflicts, scope_prompt, OPTIONS, MISSING
+            if new_conflicts:=untried_conflicts(state,d['failure_code'],conflicts):
+                conflicts=new_conflicts
                 state.setdefault('award_scope_rechecks',{}).update({x['group']:x for x in conflicts})
-                tasks=d['repair_tasks']
+                affected={x['group'] for x in conflicts}
+                roots={r['task'] for r in state.get('award_scope_contract',{}).get('reviews',[])
+                       if r.get('task') and affected.intersection(r['groups'])}
+                tasks=[t for t in d['repair_tasks'] if not roots or any(t==k or t.startswith(k+'/') for k in roots)]
                 if formula_dispute and exc.details.get('observed_task'):
                     tasks=[*tasks,exc.details['observed_task']]
                 prior_feedback=state.get('feedback',{}).get('scope_mapping')
-                repairs.invalidate_for_repair(state,graph,'scope_mapping',tasks,exc.diagnostic())
+                diagnostic=exc.diagnostic()
+                diagnostic={**diagnostic,'details':{**diagnostic['details'],'scope_conflicts':conflicts,'repair_tasks':tasks}}
+                repairs.invalidate_for_repair(state,graph,'scope_mapping',tasks,diagnostic)
                 if formula_dispute:
                     # The exact scope/rule tasks above own this feedback.
                     # Do not invalidate unrelated date rows and table mirrors.
@@ -3692,15 +3697,13 @@ def run_chain(llm,paths,out,*,scenario,period=None,answers=None,resume=True,max_
                 return 'basis'
             first=conflicts[0];rule=first['actual_obligations'][0]
             location=f'{first["file"]}/{first["where"]}'
-            prompt=f'《{location}》写着「{rule["quote"]}」。本案仅核算“{d["target"]}”。范围审核将这段列为背景，而规则审核认为它会影响实际计算。请确认，这条规定是否适用于本奖项？'
-            if formula_dispute:
-                prompt=f'《{location}》写着「{rule["quote"]}」。本次核算“{d["target"]}”。这条公式影响本次总额、仅用于后续分配，还是属于其他奖项？'
+            prompt=scope_prompt(d['failure_code'],d['target'],location,rule['quote'])
             if any(q.text==prompt and q.answer and not q.withdrawn for q in ws.questions):
                 exc.details['blocked_without_request']=True;raise exc
             question('scope_mapping',{'text':prompt,'identified':'已经找到真实原文；两次范围与条款审核结论仍冲突。',
-                'missing':'需要确定这条规定实际属于哪个奖项或仅是非执行背景。','impact':'若它规定费率、资格或计算条件，误计入或漏掉都会改变奖金。',
+                'missing':MISSING,'impact':'若它规定费率、资格或计算条件，误计入或漏掉都会改变奖金。',
                 'example':('例如团队奖金包有100元，个人按20%分得20元。若该公式仅用于后续分配，团队总额仍是100元。' if formula_dispute else '例如甲奖基数100元，乙奖另乘20%；只有这20%确实也适用甲奖时，才能用于甲奖。'),'decision_type':'policy',
-                'options':(['属于本奖项，用于总额确认后的分配','属于本奖项，影响本次总额','只适用于其他奖项，不参与本奖项核算'] if formula_dispute else ['本奖项适用这条规定（含共同规则）','只适用于其他奖项，不参与本奖项核算','仅为背景/说明或示例，不产生本次核算义务']),
+                'options':list(OPTIONS[d['failure_code']]),
                 'source':[{'id':rule['unit'],'quote':rule['quote']}]})
         if adaptive and exc.details.get('actual_material_conflict') and exc.details.get('failure_code')=='registered_confirmation_scope_missing':
             d=exc.details;source=d['actual_source'];declared=d['declared_scope'];text=(
@@ -3992,6 +3995,11 @@ def run_chain(llm,paths,out,*,scenario,period=None,answers=None,resume=True,max_
                     event('adaptive/questions/internal_review_packet_withdrawn',True,{'question_id':q.id,'actual_protocol_issue':packet_issue,'action':q.withdrawn})
                     continue
                 if q.scope_fingerprint==state.get('question_scope'):
+                    from bonus_agent.scope_decisions import blank_scope_question
+                    if blank_scope_question(q.model_dump(),award_target,state.get('question_scope'),blocks=catalog.blocks):
+                        q.withdrawn='已核对原件，这一栏只有空白占位符，没有填写任何数值。保留原件和已填写的答复，不代填费率。'
+                        event('adaptive/questions/verified_empty_prompt',True,{'question_id':q.id,'evidence':q.evidence,'action':q.withdrawn})
+                        continue
                     from bonus_agent.adaptive_phase_scope import previous_phase_question
                     if source_binding_epoch(previous)==source_binding_epoch(state) and (boundary:=previous_phase_question(catalog,previous,q.model_dump(mode='json'))):
                         q.withdrawn='程序核对：同一原文已拆为当前与后续实际义务，原审核提问引用了跨阶段整段文字。撤回这次过宽引用，当前合同重新独立审核；后续义务保留，未填写或推定财务答复。'
@@ -4335,6 +4343,8 @@ def run_chain(llm,paths,out,*,scenario,period=None,answers=None,resume=True,max_
             details=budget.snapshot() if isinstance(exc,(LLMError,RunBudgetError)) else {}
             request_task=getattr(exc,'request_task',None) or getattr(exc,'prior_program_task',None) or active_node
             details={**details,'request_task':request_task}
+            from bonus_agent.failure import incomplete_usage_context
+            execution_stop_context=incomplete_usage_context(error,details) or {}
             prior=getattr(exc,'prior_program_diagnostic',None)
             if prior:
                 details={**details,'prior_program_diagnostic':prior,'prior_program_task':getattr(exc,'prior_program_task',active_node)}
