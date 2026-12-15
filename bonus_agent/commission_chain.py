@@ -1723,11 +1723,16 @@ def run_chain(llm,paths,out,*,scenario,period=None,answers=None,resume=True,max_
         if semantic_check:think=True
         # Node-specific answers only. No conversation history, other phases'
         # prompts, reference workbook, old GPT generated draft or answer.
-        program_image_answers=set(catalog.authorized_image_exclusions) if adaptive and catalog else set()
+        program_answers=set(catalog.authorized_image_exclusions) if adaptive and catalog else set()
         if adaptive and catalog:
-            program_image_answers.update(v['image_proof']['confirmed_by'] for v in catalog.blocks.values()
+            # The actual paragraph and the scope reviewer still receive the
+            # answer. It has no second role in selecting data rows or keys.
+            if node=='scope_mapping' or node.startswith('scope_mapping/'):
+                applied=getattr(catalog,'_award_scope_contract',{}).get('applied_scope_choices',{})
+                program_answers.update(d['id'] for d in applied.values())
+            program_answers.update(v['image_proof']['confirmed_by'] for v in catalog.blocks.values()
                                          if v.get('image_proof') and v['image_proof'].get('confirmed_by'))
-        payload={'current_node':node,'responsible_phase':owner,'input':data,'financial_answers':[{'question':q.text,'answer':q.answer} for q in ws.questions if question_owner(q)==owner and q.answer and not q.withdrawn and q.id not in program_image_answers and (answer_ids is None or q.id in answer_ids)]}
+        payload={'current_node':node,'responsible_phase':owner,'input':data,'financial_answers':[{'question':q.text,'answer':q.answer} for q in ws.questions if question_owner(q)==owner and q.answer and not q.withdrawn and q.id not in program_answers and (answer_ids is None or q.id in answer_ids)]}
         if parent_period:
             payload['period_partition']={'parent_accounting_period':parent_period,'own_effective_rule_period':label,'instruction':'本节点只编制本段有效规则与真实月份对象。原文若要求跨期全集/人员层累计，必须保留真实依赖，不得改成仅本段分母或实发合计。'}
             if owner=='roster' or node=='settlement_review':

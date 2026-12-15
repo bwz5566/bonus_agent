@@ -6145,8 +6145,8 @@ class AdaptiveCompiler:
         feedback=self.state.get('feedback',{})
         affected=scoped_review_blocks(feedback,units)
         empty_prompts.difference_update(scoped_review_blocks(feedback,units,verified_blanks=True))
-        confirmed_background={x['unit']:x['id'] for x in self.scope_evidence.decisions.values()
-                              if x['relations']==['context']} if award_scope else {}
+        required_sources={d['unit']:d for d in (award_scope or {}).get('applied_scope_choices',{}).values()
+                          if 'target' in d['relations']}
         blocked=set(source_rechecks) | affected | {uid for uid,ids in unit_answer_ids.items() if ids}
         mirrors=native_renderings(cat,units,award_scope,blocked=blocked)
         if mirrors:
@@ -6158,10 +6158,6 @@ class AdaptiveCompiler:
                 unit['physical_cells']=rows[uid]['clauses'][0]['meaning']
             if uid in mirrors:
                 proposals[uid]=deepcopy(mirrors[uid]['proposal'])
-                proofs.pop(uid,None)
-            elif (uid in confirmed_background and uid not in executable and uid not in source_rechecks
-                    and unit_answer_ids[uid]=={confirmed_background[uid]}):
-                proposals[uid]={'disposition':'context','reason':'本批已明确答复该段仅为背景，不作为计算依据。','clauses':[]}
                 proofs.pop(uid,None)
             elif uid in empty_prompts and uid not in source_rechecks and not unit_answer_ids[uid]:
                 proposals[uid]={'disposition':'context','reason':'原表空白提示已核对，保留实际填答和附件的独立审核。','clauses':[]}
@@ -6248,6 +6244,14 @@ class AdaptiveCompiler:
         self.state['adaptive_endpoint_source_policies']=deepcopy(endpoint_source_policies)
         self.state['adaptive_continuous_amount_policies']=deepcopy(continuous_amount_policies)
         self.state['adaptive_explicit_endpoint_source_policies']=deepcopy(explicit_native_endpoints)
+        # An earlier context-only extraction cannot settle a newly confirmed
+        # rule. Repair the individual unit before assembling the full contract.
+        for uid in required_sources:
+            if uid in proposals and not proposals[uid].get('clauses'):
+                pending[uid]=units[uid]
+                proposals.pop(uid)
+                proofs.pop(uid,None)
+                if uid in scoped_reused:scoped_reused.remove(uid)
         def compile_rule_chunk(chunk):
             task='adaptive/rules/'+fingerprint(chunk)[:16]
             from bonus_agent.adaptive_source_semantics import source_rule_review_projection,native_source_context_links,native_table_row_scope
@@ -6323,10 +6327,17 @@ class AdaptiveCompiler:
                     options.update(initial_candidate={'units':remembered},memory_proof=proof)
                 elif remembered:
                     data['current_source_memory_hints']={'units':remembered,'note':'仅为同一实际原件的历史候选规则；必须依据本期资料及独立复核重验，不是授权口径或金额'}
-            reply=self.ask(task,'scope_mapping',data,
-                source_rule_review_instructions(data),
-                lambda v,ch=chunk:preflight_rule_candidate(ch,v),**options)
-            preflight_rule_candidate(chunk,reply)
+            def validate_chunk(v):
+                proof=preflight_rule_candidate(chunk,v)
+                for uid in chunk.keys() & required_sources.keys():
+                    if not v['units'][uid]['clauses']:
+                        d=required_sources[uid]
+                        raise ProgramError(f'《{d["location"]}》已确认适用，请核对这条原文中的执行条件，不能只登记为背景。',
+                            owner='scope_mapping',kind='coverage',rules=[uid],
+                            details={'source_unit':uid,'confirmed_scope':d})
+                return proof
+            reply=self.ask(task,'scope_mapping',data,source_rule_review_instructions(data),validate_chunk,**options)
+            validate_chunk(reply)
             return task,reply
         if scoped_reused:self.event('adaptive/rules/unchanged_source_answer_scope',True,{'reused_units':scoped_reused,'reason':'已答复内容与这些实际原文单元没有证据关联；不重复读取未变化原件，财务答复仍由单独权威单元进入有效规则'})
         # Do not put unrelated answers in one extraction packet: every unit

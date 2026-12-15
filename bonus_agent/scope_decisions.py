@@ -94,6 +94,33 @@ def verified_choices(groups, units, target):
     return result
 
 
+def applied_choices(groups, units, decisions):
+    """Receipts for answers whose *only* effect is the verified membership decision.
+
+    An original paragraph still gets its own review. Neither a formula phase
+    selection nor a single extra word of free text is discharged by membership.
+    Never infer the effect by searching the user's answer for a phrase.
+    """
+    result = {}
+    for gid, d in decisions.items():
+        if d['answer'] not in OPTIONS[SCOPE]:
+            continue
+        aid = d['authority_group']
+        group = groups[aid]
+        if (not group.get('authority') or len(group['members']) != 1
+                or group.get('table') or group.get('spreadsheet')):
+            continue
+        uid = next(iter(group['members']))
+        u = units[uid]
+        if (uid != aid or u.get('source_segment') or u.get('superseded_entirely')
+                or u.get('active_text',u['text']) != d['answer']):
+            continue
+        result[uid] = {'group':gid, 'unit':d['unit'], 'id':d['id'], 'location':d['unit_location'],
+                       'answer':d['answer'], 'relations':d['relations'],
+                       'authority_digest':fingerprint(u['authority'])}
+    return result
+
+
 def untried_conflicts(state, code, conflicts):
     """One automatic retry per physical obligation and its actual decision context."""
     seen = state.setdefault('award_scope_recheck_attempts',{})

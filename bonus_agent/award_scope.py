@@ -21,7 +21,8 @@ from bonus_core.engine.adaptive import ProgramError
 LEGACY_VERSION = 'single_award_scope_v1'
 PHYSICAL_VERSION = 'single_award_scope_v2'
 SHARDED_VERSION = 'single_award_scope_v3'
-VERSION = 'single_award_scope_v4'
+CHOICE_VERSION = 'single_award_scope_v4'
+VERSION = 'single_award_scope_v5'
 
 
 def normalize_target(value):
@@ -111,7 +112,7 @@ def group_manifest(catalog, units, *, version=VERSION):
         groups[tid] = {'file': table.file, 'where': table.location(1, 1),
                        'title': table.title, 'table': tid,
                        'members': {uid: units[uid]['text'] for uid in members}}
-        if version in (PHYSICAL_VERSION,SHARDED_VERSION,VERSION):
+        if version in (PHYSICAL_VERSION,SHARDED_VERSION,CHOICE_VERSION,VERSION):
             groups[tid]['title_sources']={uid:text for uid,text in table.title_sources}
         for uid in members:
             if uid in assigned:
@@ -136,7 +137,7 @@ def group_manifest(catalog, units, *, version=VERSION):
     rank = {uid: i for i, uid in enumerate(units)}
     ordered = dict(sorted(groups.items(), key=lambda kv: min(rank[uid] for uid in kv[1]['members'])))
     entries = list(ordered.items())
-    if version == VERSION:
+    if version in (CHOICE_VERSION,VERSION):
         _mark_explicit_choices(entries)
     for i, (gid, group) in enumerate(entries):
         adjacent = []
@@ -241,7 +242,16 @@ def _bind_quote(gid, group, member):
     return '\n'.join(members[x] for x in ids)
 
 
-def prepare_decisions(groups, target, proposal, *, decisions=None):
+def _check_answer_roles(groups, records, applied):
+    # A substantive finance rule must stay operative in the clause compiler.
+    # Catch contradictory drafts here, before paying for a second extraction.
+    for gid, group in groups.items():
+        if group.get('authority') and gid not in applied and records[gid]['relation'] == 'context':
+            _fail(f'《{group["file"]}》{group["where"]} 是尚未落实的正式答复或修订。请核对其适用对象和实际条件，'
+                  '不能当背景略过。若确有矛盾，请指出两处原文。', group=gid)
+
+
+def prepare_decisions(groups, target, proposal, *, decisions=None, applied=None):
     """Bind a draft atomically before independent review. Never edit a receipt."""
     draft = deepcopy(proposal)
     if isinstance(draft, dict) and isinstance(draft.get('groups'), dict):
@@ -280,6 +290,8 @@ def prepare_decisions(groups, target, proposal, *, decisions=None):
                     f'本项未勾选，只作对照。原件第{choice["selected_where"]}段勾选了'
                     f'「{choice["selected_text"]}」。请复核是否存在另外填写的更正。'))
     validate_decisions(groups, target, draft, decisions=decisions)
+    if applied is not None:
+        _check_answer_roles(groups, draft['groups'], applied)
     proposal['groups'] = draft['groups']
     return proposal
 
@@ -400,6 +412,13 @@ def validate_scope_obligations(catalog,obligations):
 def finalize_scope(catalog,obligations):
     """The reviewed non-operative context stays in the audit, not bindings."""
     validate_scope_obligations(catalog,obligations)
+    scope = getattr(catalog, '_award_scope_contract', {})
+    covered = {r['unit'] for r in obligations.values()} if scope.get('applied_scope_choices') else set()
+    for decision in scope.get('applied_scope_choices', {}).values():
+        if 'target' in decision['relations'] and decision['unit'] not in covered:
+            raise ProgramError(f'《{decision["location"]}》已答复适用，但编制时漏掉了这段原文，请按原文重新核对。',
+                               owner='scope_mapping', kind='coverage', rules=[decision['unit']],
+                               details={'source_unit':decision['unit'], 'confirmed_scope':decision})
     context=getattr(catalog,'_award_scope_context',frozenset())
     if not context:return
     context_tables=getattr(catalog,'_award_scope_context_tables',frozenset())
@@ -411,7 +430,7 @@ def finalize_scope(catalog,obligations):
 
 def apply_scope(catalog, units, scope):
     """Re-prove the exact scope before using it in a frozen calculation."""
-    if not isinstance(scope, dict) or scope.get('version') not in (VERSION,SHARDED_VERSION,PHYSICAL_VERSION,LEGACY_VERSION):
+    if not isinstance(scope, dict) or scope.get('version') not in (VERSION,CHOICE_VERSION,SHARDED_VERSION,PHYSICAL_VERSION,LEGACY_VERSION):
         _fail('缺少当前版本的独立奖项范围合同。')
     target = normalize_target(scope.get('target'))
     strict=scope['version']!=LEGACY_VERSION
@@ -419,12 +438,19 @@ def apply_scope(catalog, units, scope):
     if not target or scope.get('source_digest') != fingerprint(groups):
         _fail('奖项范围与当前实际材料不一致，须重新核对所有适用条款。', target=target)
     choices = scope.get('groups')
-    from bonus_agent.scope_decisions import verified_choices
-    validate_decisions(groups, target, {'groups': choices}, decisions=verified_choices(groups,units,target))
+    from bonus_agent.scope_decisions import applied_choices, verified_choices
+    confirmed = verified_choices(groups, units, target)
+    validate_decisions(groups, target, {'groups': choices}, decisions=confirmed)
+    applied = {}
+    if scope['version'] == VERSION:
+        applied = applied_choices(groups, units, confirmed)
+        _check_answer_roles(groups, choices, applied)
+    if scope.get('applied_scope_choices', {}) != applied:
+        _fail('范围答复、对应原文或本批规则版本有变动，不能沿用原来的范围确认。')
     if scope.get('locations') != {gid: {'file': g['file'], 'where': g['where'], 'units': list(g['members'])} for gid, g in groups.items()}:
         _fail('奖项范围登记的来源位置与实际原件不一致。')
     large_receipts={}
-    if scope['version'] in (SHARDED_VERSION,VERSION):
+    if scope['version'] in (SHARDED_VERSION,CHOICE_VERSION,VERSION):
         from bonus_agent.scope_shards import oversized,verify_large_group
         expected={gid for gid,g in groups.items() if oversized(gid,g)}
         proofs=scope.get('large_group_proofs',{})
@@ -449,6 +475,21 @@ def apply_scope(catalog, units, scope):
     excluded = {uid for gid, v in choices.items()
                 if v['relation'] == 'other' or groups[gid].get('choice', {}).get('checked') is False
                 for uid in groups[gid]['members']}
+    # Only after verifying *both* groups and all review receipts. The
+    # decision is already executed here and remains in the frozen contract.
+    # Passing it back as a new clause would ask about the answer itself.
+    excluded.update(applied)
+    # An explicit decision about the entire, unique paragraph is stronger
+    # than a formula-shaped example in it. If a separate answer cites the
+    # same location, leave the paragraph for independent conflict review.
+    for d in applied.values():
+        if d['relations'] != ['context']:
+            continue
+        if not any(a.get('id') != d['id'] and any(
+                isinstance(e, dict) and e.get('ok') and e.get('file') == d['location']
+                for e in (a.get('evidence') or ()))
+                for u in units.values() if (a := u.get('authority'))):
+            excluded.add(d['unit'])
     allowed = set(units) - excluded
     # Isolate the actual native parameter sources as well as textual rules.
     # Otherwise a subsequent formula might still select an excluded table.
@@ -462,6 +503,7 @@ def apply_scope(catalog, units, scope):
     if strict:
         catalog._award_scope_contract=scope
         context={uid for gid,rec in choices.items() if rec['relation']=='context' for uid in groups[gid]['members']}
+        context.intersection_update(allowed)
         catalog._award_scope_context=frozenset(context)
         catalog._award_scope_context_tables=frozenset(groups[gid]['table'] for gid,rec in choices.items() if rec['relation']=='context' and groups[gid].get('table'))
         catalog._award_scope_context_parents=frozenset((units[uid].get('source_segment') or {}).get('parent',uid) for uid in context)
@@ -508,6 +550,8 @@ def compile_scope(compiler, units, target):
     groups = group_manifest(compiler.catalog, units)
     compiler.scope_evidence = ScopeEvidence(groups, units, compiler.state.get('questions', ()),
                                              compiler.state.get('question_scope'),target=target)
+    from bonus_agent.scope_decisions import applied_choices
+    applied = applied_choices(groups, units, compiler.scope_evidence.decisions)
     decisions = {}; reviews = [];large_proofs={}
     packets=list(scope_work_packets(groups))
     compiler.event('adaptive/award_scope/plan',True,{'batches':len(packets)})
@@ -541,7 +585,7 @@ def compile_scope(compiler, units, target):
             '每组只判定自己的 members。choice.checked=true 的答复单独判定适用范围，false 的备选项和 form_prompt_only 空白提示标 context（独属其他奖则 other）。selected_where 仅为已选段落的位置，该段单独审核。若另有书面更正或冲突，请指出两处原文并询问。'
             '仅返回本批 groups 的全部键，每组只选一个本组 members 的键。返回{"groups":{"实际组ID":{"relation":"target/shared/context/other","award":"target时必须为用户所选名称，other时写实际其他奖项，shared/context时写实际适用范围","quote_unit":"本组成员ID","reason":"按原文说明为什么适用或不适用"}}}。'
             '程序在复核前将 quote_unit 还原为原文 quote。复核时以完整组判断，引用可以只选一行，保持正确的 quote 不变。adjacent_context 只帮助理解，不得引用或新增为待判定组。仅判断范围，不编公式。',
-            lambda v, p=review_packet, c=confirmed: prepare_decisions(p, target, v, decisions=c))
+            lambda v, p=review_packet, c=confirmed: prepare_decisions(p, target, v, decisions=c, applied=applied))
         decisions.update(result['groups'])
         reviews.append({'groups': list(packet), 'source_digest': fingerprint(packet), 'receipt': deepcopy(compiler.state['receipts'][task]),'task':task})
     if not any(v['relation'] == 'target' for v in decisions.values()):
@@ -557,7 +601,15 @@ def compile_scope(compiler, units, target):
     scope = {'version': VERSION, 'target': target, 'source_digest': fingerprint(groups),
              'groups': decisions, 'reviews': reviews,'large_group_proofs':large_proofs,
              'locations': {gid: {'file': g['file'], 'where': g['where'], 'units': list(g['members'])} for gid, g in groups.items()}}
+    if applied:
+        scope['applied_scope_choices'] = applied
     active = apply_scope(compiler.catalog, units, scope)
+    if applied:
+        for uid in set(units) - set(active):
+            compiler.state.get('adaptive_rule_unit_proofs', {}).pop(uid, None)
+        compiler.event('adaptive/award_scope/applied_choices', True, {
+            'choices':[{k:d[k] for k in ('id','location','answer')} for d in applied.values()],
+            'action':'已按本批答复核对原文适用范围，答复保留在审核记录中。实际费率和金额仍按适用原文单独核算。'})
     compiler.state['award_scope_contract'] = deepcopy(scope)
     compiler.event('adaptive/award_scope/verified', True, {'target': target, 'scope_digest': fingerprint(scope),
         'included_groups': sum(v['relation'] != 'other' for v in decisions.values()),

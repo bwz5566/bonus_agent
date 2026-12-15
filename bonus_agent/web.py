@@ -843,6 +843,39 @@ def _word_review_failure(fixed):
     return None
 
 
+def _answered_scope_failure(fixed):
+    """Trace a recursive conflict to the customer's original decision."""
+    from bonus_agent.commission_chain import execution_profile, ADAPTIVE_MODE
+    from bonus_agent.scope_decisions import closed_choice, OPTIONS, SCOPE
+    details=fixed['adaptive_diagnostic'].get('details') or {}
+    conflicts=details.get('scope_conflicts') or []
+    if (details.get('failure_code')!='award_scope_context_conflict' or len(conflicts)!=1
+            or details.get('target')!=fixed.get('award_target')):
+        return None
+    conflict=conflicts[0]
+    for q in fixed.get('questions',[]):
+        if (q.get('id')!=conflict.get('where') or conflict.get('file')!='本批实际财务答复'
+                or conflict.get('group')!='Rans_'+str(q.get('id'))):
+            continue
+        d=closed_choice(q,fixed['award_target'],fixed.get('question_scope'))
+        if (not d or d['answer'] not in OPTIONS[SCOPE] or not conflict.get('actual_obligations')
+                or any(r.get('quote')!=d['answer'] or r.get('unit')!=conflict['group']
+                       for r in conflict['actual_obligations'])):
+            return None
+        file, where=d['unit_location'].rsplit(' / ',1)
+        position=f'第{where}段' if where.isdecimal() else where
+        changed=bool(fixed.get('profile') and fixed['profile']!=execution_profile(ADAPTIVE_MODE))
+        return dict(title='程序把已经确认的范围又当成了一条新规则',category='program',
+            guidance_version=1,failure_code=details['failure_code'],retry_blocked=True,version_changed=changed,
+            item=f'《{file}》{position}',identified=f'原文写着“{d["quote"]}”。你已选择“{d["answer"]}”。',
+            cause='程序已经记录了这条答复，又要求另一轮审核把答复本身编成计算步骤，导致两次检查互相冲突。',
+            missing='这条答复已保存，无需重复回答。重新核对时，程序会把它和对应原文一起检查。',
+            impact='本轮停在规则核对，还没有算出本版总额。',
+            advice=('程序已更新。点击“检查修复版本后续跑”，保留原材料和已提交的答复。'
+                    if changed else '请保留材料和答复，等程序更新后再继续。'))
+    return None
+
+
 def current_failure_context(last, fixed):
     """Restore source locations missing from old low-level diagnostics, without
     changing any recorded calculation, approval, or chat history."""
@@ -856,7 +889,7 @@ def current_failure_context(last, fixed):
                 if attempt.get('round')==last.get('n') and (view:=incomplete_usage_context(last['error'],attempt.get('evidence',{}))):
                     return view
     if fixed and fixed.get('status')=='FAILED' and last.get('error') and last['error']==fixed.get('error') and fixed.get('adaptive_diagnostic'):
-        if view:=_formula_scope_failure(fixed) or _word_review_failure(fixed):
+        if view:=_answered_scope_failure(fixed) or _formula_scope_failure(fixed) or _word_review_failure(fixed):
             return view
         from bonus_agent.commission_chain import _adaptive_failure_context, workflow_manifest
         return _adaptive_failure_context(fixed['adaptive_diagnostic'],fixed,workflow_manifest(fixed.get('mode','sales_commission_v2')))

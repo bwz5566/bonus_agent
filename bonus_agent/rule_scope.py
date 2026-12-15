@@ -72,6 +72,32 @@ def _comparisons(text,links):
             and numbers.issubset(values)][:2]
 
 
+def _needs_award_context(uid, units, decisions, scope):
+    """The answer is normally reviewed alone with its own question.
+
+    If the target is already explicit (including in a later answer tied to
+    this quote), its extraction already receives that evidence. Otherwise
+    let it see the same scoped, read-only declarations as the original rule.
+    """
+    from bonus_agent.award_scope import VERSION
+    u = units[uid]
+    auth = u['authority']
+    target = compact(scope.get('target',''))
+    if (scope.get('version') != VERSION or auth.get('kind') != 'question_answer'
+            or not auth.get('scope') or not target or target in compact(_raw(u))):
+        return False
+    for p in decisions:
+        later = units[p['id']]['authority']
+        if (p['id'] == uid or later.get('scope') != auth['scope']
+                or later.get('owner') != 'scope_mapping' or target not in compact(p['quote'])):
+            continue
+        if any(isinstance(e,dict) and e.get('ok') and e.get('kind') == 'original_quote'
+               and e.get('file') == u['file']+' / '+u['where']
+               and e.get('quote') and e['quote'] in _raw(u) for e in (later.get('evidence') or ())):
+            return False
+    return True
+
+
 def bind_rule_scope(units,scope):
     """Bind narrowly relevant evidence before looking up any reusable proof."""
     if not scope:
@@ -99,12 +125,14 @@ def bind_rule_scope(units,scope):
     signatures={}
     for uid,gid,record in entries:
         u=units[uid]
-        if u.get('authority') or u.get('primary_grain')=='direct_recipient_primary':
+        if u.get('primary_grain')=='direct_recipient_primary':
             continue
         raw=_raw(u)
+        if u.get('authority') and not _needs_award_context(uid,units,decisions,scope):
+            continue
         personal=recipient_equation(u)
         related=personal or re.search(r'个人.{0,12}(?:奖金|提成|分配|贡献奖)|奖金包|奖金池|提成池|(?:岗位|考核).{0,8}(?:比例|系数|占比)',raw)
-        comparisons_for_unit=_comparisons(raw,comparisons)
+        comparisons_for_unit=[] if u.get('authority') else _comparisons(raw,comparisons)
         if not related and not comparisons_for_unit:
             continue
         context={'group':gid,'relation':record['relation'],'award':record['award']}
@@ -122,6 +150,9 @@ def bind_rule_scope(units,scope):
             # in this source or its scope declaration. Not a new authorization.
             vocabulary=compact(raw+''.join(p['quote'] for p in refs))
             for p in decisions:
+                if p['id']==uid or (u.get('authority') and
+                        units[p['id']]['authority'].get('scope')!=u['authority']['scope']):
+                    continue
                 names=re.findall(r'["“「]([^"”」]{1,40}(?:奖金包|奖金池|提成池))["”」]',p['quote'])
                 stems=[re.sub(r'(奖金包|奖金池|提成池)$','',compact(n)) for n in names]
                 if any(compact(n) in vocabulary for n in names) or (len(stems)>1 and all(
@@ -129,6 +160,8 @@ def bind_rule_scope(units,scope):
                     refs.append(p)
             if refs:
                 context['references']=refs[:4]
+        if u.get('authority') and not context.get('references'):
+            continue
         u['review_scope']=context
         signatures[uid]=fingerprint(context)
     return signatures

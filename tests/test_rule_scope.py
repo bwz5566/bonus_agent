@@ -225,3 +225,33 @@ def test_scope_evidence_deduplication_preserves_ownership_and_retry_inputs():
     assert packet==before
     single=narrow_source_audit_packet(packet,{'F':units['F']})
     assert compact_scope_packet(single)=={'units':{'F':units['F']}}
+
+def test_scope_for_a_short_answer_keeps_current_award_evidence_across_audit():
+    from bonus_agent.award_scope import VERSION
+    from bonus_agent.rule_scope import bind_rule_scope
+    from bonus_agent.adaptive_rules import independent_source_units
+    units,scope=example()
+    scope['version']=VERSION
+    units['Y']['authority']['scope']='current'
+    def add(uid,body,**auth):
+        units[uid]=dict(file='财务答复',where=uid,text=body,
+                        authority=dict(kind='question_answer',id=uid,scope='current',owner='scope_mapping',**auth))
+        scope['locations'][uid]=dict(file='财务答复',where=uid,units=[uid])
+        scope['groups'][uid]=dict(relation='shared',award='季度奖',quote=body,reason='适用')
+    add('Q','北区奖金包照常计算，南区奖金包按0%计算。')
+    add('U','本奖项包含“北区奖金包”和“南区奖金包”两列。')
+    units['U']['authority']['scope']='old'
+    prior=bind_rule_scope(units,scope)
+    audited=independent_source_units({'Q':units['Q']})
+    ctx=audited['Q']['review_scope']
+    assert [ref['id'] for ref in ctx['references']]==['X','Y']
+    assert 'recipient_equation' not in ctx
+    units['X']['text']='范围：本季度仅核算北区奖金包。'
+    assert bind_rule_scope(units,scope)['Q']!=prior['Q']
+    add('Z','季度奖包含两个奖金包。',evidence=[dict(kind='original_quote',file='财务答复 / Q',ok=True,quote=units['Q']['text'])])
+    assert 'Q' not in bind_rule_scope(units,scope)
+    assert 'review_scope' not in units['Q']
+    units['Z']['authority']['evidence'][0]['ok']=False
+    assert 'Q' in bind_rule_scope(units,scope)
+    scope['version']='single_award_scope_v4'
+    assert 'Q' not in bind_rule_scope(units,scope)
