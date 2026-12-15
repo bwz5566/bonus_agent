@@ -1,0 +1,217 @@
+"""Source ledger and direct column adapters for calculation plans."""
+from __future__ import annotations
+
+from collections import Counter, defaultdict
+from datetime import date
+from decimal import Decimal, InvalidOperation
+import re
+from openpyxl.utils import column_index_from_string as index, get_column_letter as letter
+
+from bonus_agent.recovery import fingerprint
+from bonus_agent.commission_sources import ChainError
+from bonus_core.data.table import to_date
+from bonus_core.engine.adaptive import Dataset, Inputs, ProgramError, Record, contract
+from bonus_core.engine.award_plan import require
+
+
+def clean(value):
+    return re.sub(r'\s+', ' ', str(value if value is not None else '')).strip()
+
+
+def _read(source, row, col, *, display=False):
+    if row > len(source.rows) or col > len(source.rows[row-1]):
+        return None
+    if hasattr(source,'literal'):
+        return source.literal(row,col,display=display)
+    return source.cell(row,col)
+
+
+def _preview(source,row,col):
+    try:
+        v = _read(source,row,col,display=True)
+        return '' if v is None else clean(str(v))[:140]
+    except (ProgramError,ChainError):
+        return '单元格需单独核验'
+
+
+def _location(src, row, col=None):
+    if hasattr(src,'literal'):
+        return f'{src.file}/{src.name}!{(letter(col) if col else "")}{row}'
+    return src.location(row,col or 1)
+
+
+def _scalar(value, kind):
+    if value is None or (isinstance(value,str) and not value.strip()):
+        return None
+    if kind=='text':
+        return clean(str(value))
+    if kind=='mixed':
+        try:
+            return _scalar(value,'number')
+        except (InvalidOperation,ValueError):
+            return clean(value)
+    if kind=='date':
+        return to_date(value)
+    if isinstance(value,(bool,date)):
+        raise ValueError('不是数字')
+    raw=str(value).strip().replace('％','%')
+    pct=raw.endswith('%')
+    if ',' in raw:
+        if not re.fullmatch(r'[+-]?\d{1,3}(,\d{3})+(\.\d+)?%?',raw):
+            raise ValueError('千分位格式无效')
+        raw=raw.replace(',','')
+    number=Decimal(raw[:-1] if pct else raw)
+    if not number.is_finite() or abs(number.adjusted())>100:
+        raise ValueError('数值超界')
+    if kind=='percent':
+        if not pct:
+            raise ValueError('percent 需要原表百分号或百分比格式，裸数请查证单位后选 number 或 percent_points')
+        return number/100
+    if kind=='percent_points':
+        if pct: raise ValueError('字段已带百分号，不能再次除以 100')
+        return number/100
+    return number/100 if pct else number
+
+
+def bind(catalog, bindings):
+    """Bind exactly the selected physical fields. No implicit row joins or fill-down."""
+    require(isinstance(bindings,dict) and bindings,'缺少原表列绑定。',owner='scope_mapping')
+    tables={**catalog.sheets, **{k:v for k,v in catalog.tables.items() if not v.sheet_name}}
+    data={}
+    diagnostics={}
+    for sid,spec in bindings.items():
+        require(sid in tables, f'来源 {sid} 不在本批材料中。',owner='scope_mapping')
+        src=tables[sid]
+        contract(spec,required=('header','columns'),label=f'{sid}列绑定',owner='scope_mapping')
+        h,cols=spec['header'],spec['columns']
+        require(type(h) is int and 1<=h<len(src.rows) and isinstance(cols,dict) and cols,
+                f'{sid} 表头或列清单无效。',owner='scope_mapping')
+        fields={'ROW':dict(kind='number',label='原始行号')}
+        for col,binding in cols.items():
+            require(isinstance(col,str) and re.fullmatch('[A-Z]{1,3}',col) and col!='ROW'
+                    and isinstance(binding,list) and len(binding)==2 and isinstance(binding[0],str)
+                    and binding[1] in ('text','date','number','percent','percent_points','mixed'),
+                    f'{sid}.{col} 需要 [原表头, text/date/number/percent/percent_points/mixed]。',owner='scope_mapping',table=sid,column=col)
+            num=index(col)
+            actual=_preview(src,h,num)
+            require(actual and clean(binding[0])==actual,
+                    f'{sid} 的 {col}{h} 实际表头为“{actual}”，与绑定的“{binding[0]}”不一致。',
+                    owner='scope_mapping',column=col,actual=actual,table=sid)
+            fields[col]=dict(label=actual,kind=binding[1],index=num)
+        records=[]
+        for n in range(h+1,len(src.rows)+1):
+            if all(x is None or x=='' for x in src.rows[n-1]):
+                continue
+            values={'ROW':Decimal(n)}
+            cells={}
+            for col in cols:
+                col_def=fields[col]
+                j=col_def['index']
+                loc=_location(src,n,j)
+                v=_read(src,n,j,display=col_def['kind']=='text')
+                fmt=(getattr(src,'formats',None) or {}).get((n,j),'')
+                percent_format='%' in re.sub(r'"[^"]*"|\\.', '', fmt or '')
+                if col_def['kind']=='percent_points' and percent_format:
+                    raise ProgramError(f'{loc} 有百分比格式，读取原值即可，不能再除以 100。',owner='scope_mapping',location=loc)
+                try:
+                    kind=col_def['kind']
+                    if kind=='percent' and percent_format and not isinstance(v,str):
+                        kind='number'
+                    values[col]=_scalar(v,kind)
+                except (InvalidOperation,ValueError,TypeError,OverflowError) as exc:
+                    raise ProgramError(f'{loc}「{col_def["label"]}」的值 {str(v)[:60]!r} 不能按 {col_def["kind"]} 读取。{str(exc)[:120]}',
+                                       dataset=sid,location=loc,owner='scope_mapping',kind='data',
+                                       details={'column':col,'value':str(v)[:60]}) from exc
+                cells[col]=loc
+            records.append(Record(values,_location(src,n),cells))
+        data[sid]=Dataset(fields,tuple(records))
+        diagnostics[sid]=dict(count=len(records),columns={c:{'blank':sum(r.values[c] is None for r in records),
+            'distinct':len({r.values[c] for r in records if r.values[c] is not None})} for c in cols})
+    return Inputs(data,diagnostics=diagnostics)
+
+
+def binding_stats(inputs,main,keys):
+    require(isinstance(main,str) and main in inputs.datasets, '必须指定已绑定的真实主表。',owner='scope_mapping')
+    ds=inputs.datasets[main]
+    require(isinstance(keys,list) and keys and all(isinstance(k,str) and k in ds.fields for k in keys),
+            f'{main} 需要有效主键，比如逐行粒度可使用 ["ROW"]。',owner='scope_mapping')
+    counts=Counter(tuple(r.values[k] for k in keys) for r in ds.rows)
+    return dict(fields=inputs.diagnostics,main=main,keys=keys,rows=len(ds.rows),groups=len(counts),
+                duplicate_groups=sum(n>1 for n in counts.values()),missing_keys=sum(v for k,v in counts.items() if None in k))
+
+
+def _native_rows(src):
+    return [[_preview(src,n,j) for j in range(1,len(row)+1)] for n,row in enumerate(src.rows,1)]
+
+
+class Evidence:
+    """Index actual, case-local documents once. The ID is never the rule itself."""
+    def __init__(self, catalog, state):
+        self.catalog=catalog
+        self.period=state['period']
+        self.target=state.get('award_target','')
+        self.scope=state.get('business_scope') or {}
+        self.sources={}
+        self.sheets={}
+        self.tables={}
+        self.answers={}
+        self.notes=state.get('initial_instruction') or {}
+        self.where={}
+        self.refs=set()
+        from bonus_agent.parsing.docs import md_table
+        duplicates={(t.file, t.source_location or str(t.page), md_table(t.rows).strip())
+                    for t in catalog.tables.values() if not t.sheet_name}
+        for uid,u in catalog.blocks.items():
+            loc=u['file']+' / '+u['where']
+            if (u['file'],u['where'],u['text'].strip()) in duplicates:
+                continue
+            if (u.get('authority') or {}).get('kind')=='question_answer':
+                continue
+            self.sources[uid]=u['text']
+            self.where[uid]=loc
+        from bonus_agent.scope_decisions import closed_choice
+        self.context={}
+        for q in state.get('questions',[]):
+            if (not q.get('answer') or q.get('withdrawn') or q.get('scope_fingerprint')!=state.get('question_scope')
+                    or not q.get('decision_key') or not any(e.get('ok') for e in q.get('evidence',()))):
+                continue
+            self.answers[q['id']]={'question':q['text'],'answer':q['answer'],
+                                'sources':[e['file'] for e in q.get('evidence',()) if e.get('ok')]}
+            self.where[q['id']]='本批财务确认 / '+q['id']
+            decision=closed_choice(q,self.target,state.get('question_scope'))
+            if decision and 'target' not in decision['relations']:
+                match=[k for k,text in self.sources.items() if self.where[k]==decision['unit_location']
+                       and clean(text)==clean(decision['quote'])]
+                if len(match)==1:
+                    self.context[match[0]]=q['id']
+        for sid,s in catalog.sheets.items():
+            if not s.rows:continue
+            sample=range(1,min(4,len(s.rows))+1)
+            cols=max(len(s.rows[i-1]) for i in sample)
+            self.sheets[sid]=dict(file=s.file,sheet=s.name,rows=len(s.rows),
+                head={letter(j):[_preview(s,i,j) for i in sample] for j in range(1,cols+1)})
+            self.where[sid]=f'{s.file} / {s.name}'
+        for tid,t in catalog.tables.items():
+            if t.sheet_name:continue
+            self.tables[tid]=dict(file=t.file,location=t.location(1,1),columns=[letter(j+1) for j in range(max(map(len,t.rows)))],
+                                  rows=_native_rows(t))
+            self.where[tid]=t.location(1,1)
+        self.refs=set(self.where)-set(self.context)
+        self.key=fingerprint([self.target,self.period,self.scope,self.notes,state.get('files'),state.get('source_order'),
+                              self.sources,self.where,self.answers,state.get('active_rules')])
+
+    def outline(self):
+        grouped=defaultdict(list)
+        for k in self.sources:
+            if k in self.context: continue
+            grouped[self.where[k].split(' / ',1)[0]].append([k,self.where[k].split(' / ',1)[-1],self.sources[k]])
+        return {'award':self.target,'period':self.period,'organization':self.scope,'request':self.notes,
+                'documents':dict(grouped),'answers':self.answers,'excluded_by_answer':self.context,
+                'sheets':{k:{'file':v['file'],'sheet':v['sheet'],'rows':v['rows'],
+                            'headers':{c:x[0] for c,x in v['head'].items()}} for k,v in self.sheets.items()},
+                'tables':{k:{**v,'rows':v['rows'][:2],'count':len(v['rows'])} for k,v in self.tables.items()}}
+
+    def selected(self, ids):
+        require(isinstance(ids,list) and all(isinstance(x,str) and x in self.refs for x in ids),
+                '引用不存在，请检查这些编号 '+str([x for x in ids if x not in self.refs][:12] if isinstance(ids,list) and all(isinstance(x,str) for x in ids) else '') )
+        return {k:self.sources.get(k,self.answers.get(k,self.tables.get(k,self.sheets.get(k)))) for k in ids}

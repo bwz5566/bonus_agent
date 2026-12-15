@@ -80,6 +80,7 @@ class AgentScenario:
     memory_requested: bool | None = None
     period_confirmation: str = ''
     award_scheme: str = ''
+    planning: str = ''
     award_target: str = ''  # explicit one-award scope, case-local, not a financial rule
     business_scope: dict = field(default_factory=dict) # exact current organization/award applicability
     registered_confirmations: dict = field(default_factory=dict, repr=False) # actual matched scenario registrations, never model-authored
@@ -191,7 +192,7 @@ def prepare_author_case(reg: Registry, scenario_id, materials, out, *,use_memory
             except ValueError as exc:raise ScenarioError(str(exc)) from None
         scope=scope_record(organization,target,'independent') if organization else {}
         return AgentScenario('other_bonus','只核算本案已选奖项，按实际材料审核范围。'+scope_note(scope),execution='adaptive',
-            award_scheme='其他奖·'+target,award_target=target,use_memory=False,memory_requested=False,business_scope=scope)
+            award_scheme='其他奖·'+target,award_target=target,planning='goal',use_memory=False,memory_requested=False,business_scope=scope)
     if not scenario_id:
         if legacy:return None
         scope=scope_record(organization,'奖金','independent') if organization else {}

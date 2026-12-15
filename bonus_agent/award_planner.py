@@ -1,0 +1,368 @@
+"""Goal-directed planning for an independent award.
+
+The language model proposes scope, columns and a small dependency graph.
+No proposed amount, generated Python or implicit financial choice is accepted.
+"""
+from __future__ import annotations
+
+from collections import Counter
+from decimal import Decimal, InvalidOperation
+import json
+
+from bonus_agent.adaptive_audit import deep_receipt, review_evidence
+from bonus_agent.award_sources import Evidence, bind, binding_stats
+from bonus_agent.commission_sources import ChainError
+from bonus_agent.recovery import fingerprint
+from bonus_core.engine.adaptive import ProgramError, contract
+from bonus_core.engine.award_plan import build, calculate, require
+
+
+VERSION='award_plan_v1'
+OWNER={'goal':'scope_mapping','binding':'reference_mapping','formula':'project_policy'}
+LABEL={'goal':'核对本次要交付的结果','binding':'核对原表、字段和明细粒度','formula':'编制公式并用全部明细试算'}
+GOAL="""只规划本次要求交付什么。outputs只列可相加的独立组成项，程序自动计算合计及总和，禁止把总和再次作为一项。例如甲包、乙包及合计只填甲包和乙包。返回 {"mode":"summary","grain":"row","outputs":["本次独立奖金组成项名称"],"rules":["R1"],"tables":["S1","T1"],"reason":"依据及排除范围"}。
+grain为row逐笔核算，或group按同一对象多行归集计算。summary=只要总额或若干可相加的奖金包。direct=直接对应单一收款人的明细或按人计奖，需人员汇总。
+distribution=涉及奖金再分配、角色拆分、多重扣留去向、定制报表或复杂人员层计算，交给分配引擎。按本次明确范围决定，制度同时提到其他奖或更远的流程不代表本次都要做。
+rules列出必须给公式节点的原文ID，包括适用条件、排除、例外、计算、口径、舍入及实际勾选。tables列出所需的所有原始数据表和原生费率表ID。
+本批经核实的答复将自动传给后续节点。空白模板、未勾选选项和问题描述不属于生效规则。具体费率表行、数据匹配和计算留给下游。"""
+BIND="""只选择实际消耗的物理字段及明细粒度。返回 {"main":"S1","keys":["A","B"],"bindings":{"S1":{"header":1,"columns":{"A":["原表头","text"],"B":["日期","date"],"C":["金额","number"]}}}}。
+head按列列出前4行，rows为原表行，header从1计数。逐行可用技术键ROW，其他键会按相同键聚合。区分真实单据和重复明细，不得靠去重抹平冲突。
+row粒度下避免选择非唯一的组合，重复记录会造成冲突或遗漏。text保留格式及前导零，date用于日期，number保留原数值，带%文本自动转比例，小数百分比原值不再缩放。percent专用于全列已经有百分号或真实Excel百分比格式。percent_points仅用于已知裸百分数如25代表25%。同列混合数值及不计奖文字用mixed。
+连接键类型须一致，实际映射表优先，不要猜测同名或别名。原生T表也用列字母。不要绑定无关公式列。缺表请返回 {"redo":"goal","reason":"原文及缺表编号"}。"""
+LANGUAGE="""用简短表达式，数字用普通十进制，文本用单引号，布尔值True/False。先定义可复用中间指标，再引用变量。主表 S1.C 指本组唯一值，sum(S1.C) 或 avg(S1.C) 在本组聚合。
+get(S2.D,A=S1.B,C=level) 精确匹配一个值，允许重复且结果相同，找不到会报错。每张表有数字列ROW代表真实行号。sum_by(S1.C,B=S1.B) 跨全部筛选后主表按字段匹配汇总，其他表按全表；min_by/max_by/count_by/avg_by/has同样写法。匹配条件左边仅列字母，右边要类型一致。
+支持 + - * / == != < <= > >= and or not in ['甲','乙']，IF(条件,真值,假值)，CASE(条件1,值1,条件2,值2,默认值)，max,min,abs,round(数,位数),is_missing,concat,days_between(起,止),months_between,year_month,in_period(日期)。IF和CASE只计算选中分支。"""
+FORMULA="""仅编制可执行的计算图，不填实算金额。返回 {"where":"in_period(S1.B)","sources":["R1"],"metrics":{"amount":{"label":"奖项名称","expr":"round(S1.C*0.01,2)","sources":["R1"]}},"outputs":["amount"],"digits":2,"checks":[{"expr":"...","message":"具体检查不成立","sources":["R1"]}]}。
+where为行级布尔表达式，只用主表字段，明确期间和剔除规则。sources对应本案真实原文、表或答复ID。outputs是可相加的奖金项变量，label依次严格等于目标名称，不要重复加入总计。digits是汇总精度，明细舍入仅按原文显式round。direct另写person为归属姓名/唯一标识的指标名。checks可为空，每条应是有真实依据的恒成立关系。
+费率尽量按条件从实际表格读取。凡有例外都需要落到分支，不能复制样例金额、把缺失当零或把技术问题推给用户。若缺列或错误的粒度，返回 {"redo":"binding","reason":"具体列和依据"}，目标错误用goal。"""
+REVIEW="""只独立复核当前给出的部分。按真实的本次要求、已确认答复和实际生效条款判断。未选项、未填写备选栏不生效。无需用户回答已明确、可从原表算出、或本批数据未触发的假设。
+通过返回 {"status":"PASS","reason":"核验依据和结论"}。错误返回 {"status":"REVISE","redo":"goal或binding或formula","reason":"实际反例及影响","repair_advice":{"cause":"原因","change":"纠正办法","checks":["复验条件"]}}。
+只有确实改变本次金额或归属的业务歧义才返回 {"questions":[问题]}。"""
+INTERACTIVE="""\n请按要求直接返回JSON对象。只有现有原件与答复无法消除且影响本次结果的真实业务缺口才返回 {"questions":[问题]}，不要重复询问已答复的选择。"""
+
+
+def _validate_goal(ev, goal):
+    contract(goal,required=('mode','outputs','rules','tables','reason'),optional=('grain',),label='核算目标')
+    require(goal.get('grain','row') in ('row','group'),'请明确逐行核算还是多行聚合。')
+    require(goal['mode'] in ('summary','direct','distribution') and isinstance(goal['reason'],str)
+            and goal['reason'].strip(),'需要说明实际交付范围和原文依据。')
+    for key in ('outputs','rules','tables'):
+        values=goal[key]
+        require(isinstance(values,list) and values and all(isinstance(v,str) and v.strip() for v in values)
+                and len(set(values))==len(values),f'{key} 要列出不重复的真实名称或编号。')
+    ev.selected(goal['rules']+goal['tables'])
+    require(all(k in ev.sheets or k in ev.tables for k in goal['tables']),'数据表须引用 S 或 T 编号。')
+
+
+def _trial(inputs, binding, goal, result, period, refs):
+    contract(result,required=('where','sources','metrics','outputs','digits'),optional=('person','checks'),label='计算步骤')
+    plan=dict(result,main=binding['main'],keys=binding['keys'])
+    program=build(inputs,plan,period,refs)
+    labels=[plan['metrics'][k]['label'] for k in plan['outputs']]
+    # Display wording is checked against the source by the independent
+    # reviewer. A wording difference must not invalidate the data binding.
+    require(len(labels)==len(goal['outputs']),'请核对独立组成项的数量，合计由程序另行生成。',actual=labels,expected=goal['outputs'],stage='goal')
+    require((goal['mode']=='direct')==bool(plan.get('person')),'个人直接归属与团队奖金包的目标不一致。')
+    if goal.get('grain','row')=='row':
+        groups,_=program.prepare_population()
+        for k,rows in groups.items():
+            if len(rows)>1:
+                raise ProgramError(f'逐行核算却把 {len(rows)} 行合为同一对象 {k}。请重新选择原表唯一键，真实逐行也可以用 ROW。',owner='scope_mapping',
+                    details={'stage':'binding','keys':binding['keys'],'samples':[r.source for r in rows[:3]]})
+    basis=calculate(program,plan)
+    if plan.get('person'):
+        for row in basis['projects'].values():
+            name=row['metrics'][plan['person']]
+            require(isinstance(name,str) and name.strip(),f'{row["key"]} 缺少可核验的人员标识。',metric=plan['person'])
+    return program,basis
+
+
+def replay_basis(catalog,saved,period):
+    from bonus_agent.source_integrity import material_source_proof
+    require(saved['source_reader_version']==catalog.reader_version and
+            fingerprint(saved['material_source_proof'])==fingerprint(material_source_proof(catalog)),
+            '原件解析结果发生变化，需要重新绑定。')
+    parts=saved['parts']
+    require(parts['version']==VERSION and parts['period']==period,'核算版本或期间改变，请按原件重新计算。')
+    binding=parts['binding']
+    inputs=bind(catalog,binding['bindings'])
+    program,basis=_trial(inputs,binding,parts['goal'],parts['formula'],period,set(parts['refs']))
+    return program,basis,{},inputs,{}
+
+
+def summary(basis):
+    """Counterexamples and varied concrete rows. Never broadcast the full case history."""
+    rows=list(basis['projects'].values())
+    selected={}
+    if rows:
+        for row in (rows[0],min(rows,key=lambda r:r['alloc']),max(rows,key=lambda r:r['alloc'])):
+            selected[row['key']]=row['metrics']
+    groups={}
+    for k in basis['metric_fields']:
+        counts=Counter(str(row['metrics'][k]) for row in rows)
+        if len(counts)<=18:
+            groups[k]=dict(counts)
+            if len(selected)<10:
+                for value,_ in reversed(counts.most_common()):
+                    if len(selected)>=10:break
+                    if not any(str(m[k])==value for m in selected.values()):
+                        row=next(row for row in rows if str(row['metrics'][k])==value)
+                        selected[row['key']]=row['metrics']
+    return dict(totals=basis['totals'],checks={k:v for k,v in basis['checks'].items() if k!='excluded'},
+                excluded=len(basis['checks']['excluded']),groups=groups,examples=selected)
+
+
+class DistributionRequired(Exception):
+    """Switch engines before publishing any amount."""
+
+
+class Replan(Exception):
+    pass
+
+
+class AwardPlanner:
+    def __init__(self,catalog,state,ask,model,checker,event,question):
+        self.ev=Evidence(catalog,state)
+        self.state=state
+        self.ask,self.model,self.checker=ask,model,checker
+        self.event,self.question=event,question
+        self.cache=state.setdefault('award_steps',{})
+        self.failures=state.setdefault('award_corrections',{})
+        self.drafts=state.setdefault('award_drafts',{})
+        self.attempts=Counter()
+        self.goal=None
+        self._bound=None
+
+    def _repair(self,stage,proposal,issue):
+        # A failure is local to one set of sources and one actual candidate.
+        # Never consume a review loop on an unchanged rejected plan.
+        issue=json.loads(json.dumps(issue,ensure_ascii=False,default=str))
+        identity={k:v for k,v in proposal.items() if k!='reason'} if isinstance(proposal,dict) else proposal
+        symptom=issue.get('details') or {}
+        # A reworded rejection or a changed rationale isn't a new plan.
+        token=fingerprint([self.ev.key,stage,identity,issue.get('metric'),issue.get('kind'),
+                           symptom.get('column'),symptom.get('stage'),issue.get('redo')])
+        repeats=self.failures.get(token,0)+1
+        self.failures[token]=repeats
+        self.attempts[stage]+=1
+        previous=self.cache.pop(stage,{}).get('result')
+        self.drafts[stage]={'previous':previous or proposal,'counterexample':issue,'evidence':self.ev.key,
+                            'attempt':self.attempts[stage]}
+        self.event('award/'+stage+'/纠正',False,{'message':LABEL[stage],'problem':issue,'identical_failures':repeats})
+        if repeats>=3 or self.attempts[stage]>=8:
+            reason=issue.get('identified') or issue.get('reason','')
+            raise ProgramError(f'在“{LABEL[stage]}”未能继续。{reason} 已保留上次可核验的步骤，未发布疑似错误金额。',
+                owner=OWNER[stage],details={'task':stage,'cause':issue,'repeats':repeats,'stage':LABEL[stage]})
+        raise Replan()
+
+    def _questions(self,response,stage):
+        questions=response.get('questions')
+        if not questions:return
+        require(isinstance(questions,list) and isinstance(questions[0],dict),'请按原文提出一个具体、可以回答的业务问题。')
+        q=questions[0]
+        require(all(q.get(k) for k in ('text','source','identified','missing','impact','example','decision_type')),
+                '疑义须提供真实出处、已知情况、缺少什么、金额影响和一个例子。')
+        try:
+            known={x['id'] for x in self.state['questions']}
+            self.question(OWNER[stage],q)
+        except ChainError as exc:
+            raise ProgramError(str(exc),owner=OWNER[stage],kind='question') from exc
+        finally:
+            for added in self.state['questions']:
+                if added['id'] not in known:
+                    self.state.setdefault('award_question_steps',{})[added['id']]=stage
+        raise ProgramError('待确认的业务问题未成功登记。',owner=OWNER[stage])
+
+    def _propose(self,stage,data,prompt,validate):
+        digest=fingerprint([VERSION,stage,data,prompt,self.model.name])
+        record=self.cache.get(stage,{})
+        result=record.get('result') if record.get('input')==digest else None
+        if result is None:
+            self.event('award/'+stage+'/开始',True,{'message':LABEL[stage]})
+            repair=self.drafts.get(stage,{})
+            payload=dict(data)
+            if repair.get('evidence')==self.ev.key:
+                payload['correct']=repair
+                prompt+='\n纠正实际反例，保留已经核对的其他规则，交回当前节点修正后的完整对象。'
+            result=self.ask(self.model,'award/'+stage,payload,prompt+INTERACTIVE,owner=OWNER[stage],
+                            answer_ids=set(),think=bool(repair) and self.attempts[stage]>=2)
+        try:
+            require(isinstance(result,dict),'本节点需要一个JSON对象。')
+            self._questions(result,stage)
+            if result.get('redo') in tuple(OWNER) and result.get('reason'):
+                destination=result['redo']
+                if destination in self.cache and list(OWNER).index(destination)<list(OWNER).index(stage):
+                    self._repair(destination,self.cache[destination]['result'],result)
+                raise ProgramError(str(result['reason']))
+            if stage=='binding':
+                result=self._local_columns(result)
+            validated=validate(result)
+        except ProgramError as exc:
+            destination=exc.details.get('stage',stage)
+            if stage=='formula' and (exc.owner=='scope_mapping' and exc.details.get('column')
+                    or exc.dataset=='$project' and exc.kind=='duplicate'):
+                destination='binding'
+            if destination!=stage:
+                failed=exc.details
+                failed['failed_step']=stage
+                if exc.metric:failed['metric_contract']=result.get('metrics',{}).get(exc.metric)
+            self._repair(destination,result if destination==stage else None,exc.diagnostic())
+        self.cache[stage]={'input':digest,'result':result,'output':fingerprint(result)}
+        self.drafts.pop(stage,None)
+        return result,validated
+
+    def _review(self,node,data,instruction,stage):
+        digest=fingerprint([VERSION,node,data,instruction,self.checker.name])
+        receipts=self.state['receipts']
+        receipt=receipts.get(node,{})
+        if (receipt.get('inputs')==digest and receipt.get('reviewer')==self.checker.name
+                and deep_receipt(receipt)):
+            self.event(node,True,{'inputs':digest,'message':'输入与已独立复核版本完全一致，复用原审核。'})
+            return
+        expected_total=data['trial']['totals']['奖金合计'] if node=='basis_review' else None
+        protocol=REVIEW
+        if expected_total is not None:
+            protocol+='\n本次是总金额审核，PASS 必须额外返回 checked_total 字段，值为已核对的奖金合计金额（仅十进制字符串，不含单位、千分位）。若你核对的合计与 trial.totals 的奖金合计不一致，必须退回并说明原因。'
+        feedback={}
+        for _ in range(3):
+            response=self.ask(self.checker,node,{**data,**feedback},instruction+'\n'+protocol,
+                              owner=OWNER[stage],answer_ids=set(),review=True,think=True)
+            try:
+                require(isinstance(response,dict),'复核结果必须是对象。')
+                self._questions(response,stage)
+                reason=response.get('reason')
+                require(isinstance(reason,str) and reason.strip(),'复核应说明真实依据。')
+                if response.get('status')=='REVISE':
+                    target=response.get('redo',stage)
+                    require(isinstance(target,str) and target in self.cache,'请指出实际责任节点。')
+                    self._repair(target,self.cache[target]['result'],response)
+                require(response.get('status')=='PASS' and not any(response.get(k) for k in
+                        ('redo','patches','repair_advice','replacement','findings')),'有异议应退回纠正，只有全部核对无误才能通过。')
+                if expected_total is not None:
+                    try:actual=Decimal(str(response.get('checked_total','')))
+                    except InvalidOperation:actual=None
+                    require(actual is not None and actual.is_finite() and actual==expected_total,
+                            '独立审核给出的合计与实际待确认金额不一致或未填写。请重新核对两个数，若存在实际差异按责任步骤退回。',
+                            reviewed=response.get('checked_total'),reported=expected_total)
+                receipt=dict(status='PASS',inputs=digest,reviewer=self.checker.name,review=reason,
+                             semantic_review=review_evidence(self.state['events'],node,response))
+                if not deep_receipt(receipt):raise ChainError('没有取得有效的独立深度复核回执。')
+                if expected_total is not None:receipt['verified_total']=str(expected_total)
+                receipts[node]=receipt
+                self.event(node,True,receipt)
+                return
+            except ProgramError as exc:
+                feedback={'invalid_previous_response':response,'please_correct':exc.diagnostic()}
+        raise ProgramError('复核未能提供有效结论。'+feedback['please_correct']['identified'],owner=OWNER[stage],details=feedback)
+
+    def _local_columns(self,result):
+        # A malformed percentage or header on one column is not evidence
+        # against the identity key or any other binding. Revalidate the merge.
+        from copy import deepcopy
+        repair=self.drafts.get('binding',{})
+        if repair.get('evidence')!=self.ev.key:return result
+        previous=repair.get('previous')
+        issue=repair.get('counterexample',{})
+        detail=issue.get('details',{})
+        table=detail.get('table') or issue.get('dataset')
+        column=detail.get('column')
+        if (not isinstance(previous,dict) or not table or not column
+                or detail.get('failed_step') or not isinstance(result,dict)):
+            return result
+        try:
+            actual=previous['bindings'][table]['columns']
+            fixed=result['bindings'][table]['columns'][column]
+            if column not in actual:return result
+            merged=deepcopy(previous)
+            merged['bindings'][table]['columns'][column]=fixed
+            return merged
+        except (KeyError,TypeError):return result
+
+    def _bind(self,record):
+        contract(record,required=('main','keys','bindings'),label='数据绑定')
+        stamp=fingerprint(record)
+        if self._bound and self._bound[0]==stamp:return self._bound[1]
+        try:
+            result=bind(self.ev.catalog,record['bindings'])
+        except ChainError as exc:
+            raise ProgramError(str(exc),owner='scope_mapping',kind='binding') from exc
+        stats=binding_stats(result,record['main'],record['keys'])
+        self._bound=stamp,(result,stats)
+        return result,stats
+
+    def _compile(self):
+        ev=self.ev
+        overview=ev.outline()
+        owners=self.state.get('award_question_steps',{})
+        def relevant(stage):
+            return {k:v for k,v in ev.answers.items() if owners.get(k,'goal') in tuple(OWNER)[:list(OWNER).index(stage)+1]}
+        overview['answers']=relevant('goal')
+        goal,_=self._propose('goal',overview,GOAL,lambda value:_validate_goal(ev,value))
+        self.goal=goal
+        if goal['mode']=='distribution':
+            raise DistributionRequired(goal['reason'])
+        rules=ev.selected(goal['rules'])
+        tables=ev.selected(goal['tables'])
+        task={k:v for k,v in goal.items() if k!='reason'}
+        base={'period':ev.period,'award':ev.target,'organization':ev.scope,'request':ev.notes,'rules':rules,
+              'answers':ev.answers,'goal':task}
+        binding,(inputs,stats)=self._propose('binding',{**base,'tables':tables,'answers':relevant('binding')},BIND,self._bind)
+        selected={sid:ev.tables[sid] if sid in ev.tables else {c:ev.sheets[sid]['head'][c] for c in b['columns']}
+                  for sid,b in binding['bindings'].items()}
+        refs=sorted(set(rules)|set(binding['bindings'])|set(ev.answers))
+        packet={**base,'binding':binding,'selected':selected,'profile':stats}
+        formula,(program,basis)=self._propose('formula',packet,FORMULA+'\n'+LANGUAGE,
+              lambda f:_trial(inputs,binding,goal,f,ev.period,set(refs)))
+        parts=dict(version=VERSION,period=ev.period,goal=goal,binding=binding,formula=formula,refs=refs,evidence=ev.key)
+        self.state['adaptive_basis_contract']={'native':VERSION,'parts':parts,
+            'source_reader_version':ev.catalog.reader_version,'material_source_proof':self.state['material_source_proof']}
+        self.state['adaptive_rule_sources']={k:ev.catalog.blocks[k] for k in rules if k in ev.catalog.blocks}
+        evidence={k:{'id':k,'quote':block['text']} for k,block in self.state['adaptive_rule_sources'].items()}
+        self.state['specs']={'scope_mapping':goal,'reference_mapping':binding,'project_policy':{**formula,'evidence':evidence},
+                             'coefficient_policy':{'outputs':formula['outputs']},'hold_policy':{'mode':goal['mode']}}
+        self.program=program
+        self.packet=packet
+        self.formula=formula
+        self.report=summary(basis)
+        self.state['award_analysis']=json.loads(json.dumps(self.report,ensure_ascii=False,default=str))
+        self.event('scope_mapping',True,{'mode':goal['mode'],'reason':goal['reason'],'outputs':goal['outputs']})
+        self.event('reference_mapping',True,stats)
+        self.event('project_policy',True,{'metrics':basis['metric_fields'],'arithmetic_checks':basis['checks']['arithmetic_checks']})
+        self.event('coefficient_policy',True,{'outputs':formula['outputs'],'evidence':refs,'digits':formula['digits']})
+        self.event('hold_policy',True,{'mode':goal['mode'],'funding_checks':basis['checks']['funding_checks']})
+        self.delivery={'components':list(basis['components']),'workbook_totals':list(basis['totals']),
+            'separate_grand_total':'奖金合计','details':list(basis['metric_fields'].values()),'personal':goal['mode']=='direct'}
+        self._review('award/coverage',{**overview,'chosen':task,'used_tables':list(binding['bindings']),
+            'actual_delivery':self.delivery},
+            '按actual_delivery的实际汇总表头、明细和归属层级核对交付范围。chosen.outputs仅列独立金额组成，程序在workbook_totals另列合计。只检查规则、必要数据表和交付内容有无实质遗漏，费率和公式由后续审核。指出具体漏项编号。','goal')
+        return program,basis,{},inputs,{}
+
+    def build_basis(self):
+        while True:
+            try:return self._compile()
+            except Replan:continue
+
+    def review(self,node,basis,settlement=None):
+        try:
+            if settlement is None:
+                data={**self.packet,'formula':self.formula,'trial':self.report,'actual_delivery':self.delivery}
+                self._review(node,data,'从所附原表和规则复算关键样本，检查筛选、连接、例外和金额。逐项核对计算输出是否与原文要求的每一项对应，不得漏算或重复相加。trial.totals包含程序另行计算的奖金合计，outputs只列可相加的分项。主键定义在binding。'+LANGUAGE,'formula')
+            else:
+                data={'goal':self.goal,'period':self.ev.period,'answers':self.ev.answers,'rules':self.packet['rules'],'actual_delivery':self.delivery,
+                      'formula':self.formula,'confirmed':self.report['totals'],'result':{k:v for k,v in settlement.items() if k not in ('rows','parameter_evidence')}}
+                self._review(node,data,'只复核已确认金额与交付层级、归属、舍入及对账。summary只交付各奖金包和自动合计，allocated、pending仅统计个人发放和个人待分配，均应为零。不要重新编制已确认的公式。','formula')
+        except Replan:
+            return 'project_policy'
+        return None
+
+    def build_roster(self,basis,overrides):
+        from bonus_agent.award_report import settle
+        result=settle(self.program,basis,self.formula,overrides)
+        self.state['specs']['roster']={'mode':self.goal['mode'],'person':self.formula.get('person')}
+        self.state['adaptive_roster_contract']={'native':VERSION,'spec':self.state['specs']['roster']}
+        self.event('roster',True,{'mode':self.goal['mode'],'outputs':self.goal['outputs'],'checks':result['checks']})
+        return self.program,basis,result
+
+    def workbook(self,path,basis,settlement):
+        from bonus_agent.award_report import workbook
+        return workbook(path,self.ev,self.state,basis,settlement)

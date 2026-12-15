@@ -1,0 +1,90 @@
+"""Invariants across source renames, column order, denominator and payout boundaries."""
+from decimal import Decimal as D,ROUND_HALF_UP
+from types import SimpleNamespace
+from hypothesis import given,settings,strategies as st
+import pytest
+
+from bonus_agent.award_sources import bind
+from bonus_agent.award_planner import _trial
+from bonus_agent.award_insights import answer
+from bonus_agent.commission_sources import Sheet
+from bonus_core.engine.adaptive import ProgramError
+from bonus_core.engine.award_plan import build,calculate
+
+
+def material(rows,columns,formats=None):
+    sheet=Sheet('S1','f.xlsx','测试',rows,formats=formats)
+    return bind(SimpleNamespace(sheets={'S1':sheet},tables={}),{'S1':dict(header=1,columns=columns)})
+
+
+def plan(expr='round(S1.A*S1.B,2)'):
+    return dict(main='S1',keys=['ROW'],where='True',outputs=['p'],sources=['R1'],digits=2,
+                metrics={'p':dict(label='金额',expr=expr,sources=['R1'])})
+
+
+@settings(max_examples=45,deadline=None)
+@given(st.integers(-100000,100000),st.integers(0,100),st.booleans(),
+       st.sampled_from(['本币净额','Base','合格产值']),st.sampled_from(['text','format','points']))
+def test_column_and_unit_changes(cents,pct,flip,header,encoding):
+    amt=D(cents)/100
+    ratio={'text':str(pct)+'%','points':pct,'format':D(pct)/100}[encoding]
+    kind='percent_points' if encoding=='points' else 'percent'
+    columns=[(header,'number',amt),('适用率',kind,ratio)]
+    if flip:columns.reverse()
+    data=material([tuple(c[0] for c in columns),tuple(c[2] for c in columns)],
+                  {c:[item[0],item[1]] for c,item in zip('AB',columns)},
+                  {(2,1 if flip else 2):'0.00%'} if encoding=='format' else {})
+    spec=plan()
+    result=calculate(build(data,spec,'202702',{'R1'}),spec)
+    assert result['pool']==(amt*pct/100).quantize(D('.01'),rounding=ROUND_HALF_UP)
+
+
+def test_percent_points_and_percent_refuse_double_scale_and_ambiguous_numerics():
+    for raw,kind,fmt in [(25,'percent','0.0'),('25%','percent_points','General'),(0.25,'percent_points','0%')]:
+        with pytest.raises(ProgramError):
+            material([('数据',),(raw,)],{'A':['数据',kind]},{(2,1):fmt})
+    data=material([('数据',),(25,)],{'A':['数据','number']})
+    assert data.datasets['S1'].rows[0].values['A']==25
+
+
+def test_reject_recounted_subtotals_before_running():
+    data=material([('数据',),(25,)],{'A':['数据','number']})
+    p=plan('S1.A')
+    p['metrics'].update(other=dict(label='另项',expr='S1.A*2',sources=['R1']),
+                        total=dict(label='两个组成合起来',expr='p+other',sources=['R1']))
+    p['outputs'].extend(['other','total'])
+    with pytest.raises(ProgramError,match='重复引用'):
+        build(data,p,'202702',{'R1'})
+
+
+def test_row_and_group_are_not_interchangeable():
+    data=material([('批号','金额'),('x',25),('x',25)],{'A':['批号','text'],'B':['金额','number']})
+    p=plan('sum(S1.B)')
+    binding={k:p.pop(k) for k in ('main','keys')}
+    binding['keys']=['A']
+    goal={'mode':'summary','outputs':['金额'],'grain':'row'}
+    with pytest.raises(ProgramError,match='逐行核算'):
+        _trial(data,binding,goal,p,'202702',{'R1'})
+    goal['grain']='group'
+    _,result=_trial(data,binding,goal,p,'202702',{'R1'})
+    assert result['pool']==50
+
+
+@pytest.mark.parametrize('expr',["__import__('os')","S1.A.__class__","[i for i in []]","(lambda x:x)(0)","open('a')","1e309"])
+def test_user_text_cannot_execute(expr):
+    data=material([('数据',),(25,)],{'A':['数据','number']})
+    with pytest.raises(ProgramError):build(data,plan(expr),'202702',{'R1'})
+
+
+def test_insights_use_actual_evidence():
+    data=material([('类型','金额'),('x',25),('y',0)],{'A':['类型','text'],'B':['金额','number']})
+    p=plan('S1.B')
+    p['metrics']['kind']=dict(label='种类',expr='S1.A',sources=['S1'])
+    p['checks']=[dict(message='不可空',expr='not is_missing(kind)',sources=['R1'])]
+    basis=calculate(build(data,p,'202702',{'S1','R1'}),p)
+    state={'basis_view':basis,'period':'202702','adaptive_basis_contract':{'parts':{'formula':p}}}
+    assert '25.00' in answer(state,'按种类汇总')
+    assert '1 个' in answer(state,'哪些明细为零')
+    assert 'f.xlsx' in answer(state,next(iter(basis['projects'])))
+    assert '没有改变' in answer(state,'改成 12345 元')
+    assert basis['pool']==25

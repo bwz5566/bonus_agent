@@ -472,7 +472,7 @@ class Runner:
                 self._progress(job, '本版总额已确认，按你的停止请求不启动人员核算；可以稍后继续')
                 job.result, job.status = 'APPROVED', 'done'
                 return
-            self._progress(job, '总额已确认，正在恢复核算合同并继续人员金额', phase='calculation')
+            self._progress(job, '总额已确认，正在复核归属和生成报表', phase='calculation')
             self.store.audit(job.cid, job.by, '运行下一轮', new=False)
             self._run(job, False)
         except Exception as err:
@@ -645,6 +645,8 @@ class Runner:
                            "AWAITING_TOTAL_CONFIRMATION":"总额已独立复核，等待财务确认后继续人员分配",
                            "AWAITING_REVIEW":"独立复核未完成，已保留工作区；恢复复核后才能继续"
                            }.get(ar.status, f"未完成：{ar.error}")
+            if ar.status=='AWAITING_TOTAL_CONFIRMATION' and _team_only((getattr(ar.ws,'workflow',{}) or {}).get('fixed_commission',{})):
+                job.message='团队总额已复核，确认后生成汇总报表'
             if message:
                 made = bool(ar.outputs)          # 对话里改了东西才会生成新的一轮
                 note = (f"\n\n（已按修改生成第 {ar.round} 轮" + ("" if ar.error else f"：{job.message}") + "）" if made else "")
@@ -1133,6 +1135,8 @@ def status_text(case: dict | None) -> str:
     r = case["rounds"][-1]
     status = (cr.state_of(case) or {}).get('status') or r.get('status')
     label, cls = STATUS.get(status, (status, "mut"))
+    if status=='AWAITING_TOTAL_CONFIRMATION' and _team_only(cr.state_of(case) or {}):
+        label='总额已独立复核，等待确认后生成汇总报表'
     conf = " · <span class='ok'>已确认</span>" if r.get("confirmed") and status=='OK' else ""
     prefix = '最近记录 · ' if case.get('_overview_only') else ''
     return f"{prefix}第 {r['n']} 轮：<span class='{cls}'>{e(label)}</span>{conf}"
@@ -1244,6 +1248,50 @@ def pending_basis_confirmations(case: dict, out=None):
         yield name, basis, digest
 
 
+def analysis_section(cid,state,csrf):
+    if not state or state.get('status') not in ('OK','AWAITING_TOTAL_CONFIRMATION') or not state.get('basis_digest'):
+        return ''
+    choices=['总额是多少','金额最高的明细','哪些明细为零','已确认口径']
+    if state.get('award_analysis'):choices.extend(['计算公式','排除行'])
+    if state.get('status')=='OK' and not _team_only(state):choices.append('人员汇总')
+    examples=''.join(f'<button type="button" class="link" data-query="{e(x)}">{e(x)}</button> ' for x in choices)
+    fields=(f'<input type="hidden" name="version" value="{e(state["basis_digest"])}">'
+            '<input type="text" name="query" placeholder="输入对象编号、姓名或按字段汇总" maxlength="300" required>'
+            '<button>查询本版结果</button>')
+    return ('<section id="analysis"><h2>查金额和依据</h2>'
+            '<p class="mut">只读查询，不改动金额或审批，不调用外部模型。修改口径请使用财务反馈。</p>'
+            +examples+form(f'/cases/{cid}/analysis',fields,csrf)+
+            '''<div role="status" aria-live="polite"></div></section>
+<script>
+(() => {
+ const panel=document.querySelector('#analysis'), box=panel.querySelector('form'), answer=panel.querySelector('[role=status]');
+ panel.querySelectorAll('[data-query]').forEach(b=>b.addEventListener('click',()=>{
+    box.elements.query.value=b.dataset.query;box.requestSubmit();
+ }));
+ let revision=0;
+ box.addEventListener('submit',async e=>{
+   e.preventDefault();
+   const current=++revision, data=new FormData(box);
+   answer.textContent='正在核对当前版本…';
+   try {
+     const res=await fetch(box.action,{method:'POST',body:data});
+     const body=await res.json();
+     if(current!==revision)return;
+     const title=document.createElement('strong'), content=document.createElement('p');
+     title.textContent=data.get('query');content.style.whiteSpace='pre-wrap';content.style.overflowWrap='anywhere';
+     content.textContent=body.answer||body.detail||'未取到结果，请查看当前状态。';
+     answer.replaceChildren(title,content);
+   } catch(err) { if(current===revision)answer.textContent='未能读取本版结果，请检查登录或案卷状态。'; }
+ });
+})();
+</script>''')
+
+
+def _team_only(state):
+    parts=(state.get('adaptive_basis_contract') or {}).get('parts') or {}
+    return parts.get('goal',{}).get('mode')=='summary'
+
+
 def basis_confirmation_section(cid, out, case, csrf, approver, busy, current_issue='', *, pending=None):
     """Always make the next financial action and the reason for blocking visible."""
     blocks=[]
@@ -1263,7 +1311,10 @@ def basis_confirmation_section(cid, out, case, csrf, approver, busy, current_iss
         reason=current_issue or '本版项目复核或金额凭据尚未达到确认条件，请查看当前状态和节点回执。'
         blocks.append('<p class="warn">'+e(reason)+'</p><p><button type="button" disabled>确认本版本总额并继续人员分配</button></p>')
     if not blocks:return ''
-    return '<section id="basis-confirmation"><h2>总额预核算确认：下一步操作</h2>'+''.join(blocks)+'</section>'
+    content=''.join(blocks)
+    if _team_only(fixed):
+        content=content.replace('>确认本版本总额并继续人员分配</button>','>确认本版本总额并生成汇总报表</button>')
+    return '<section id="basis-confirmation"><h2>总额预核算确认：下一步操作</h2>'+content+'</section>'
 
 
 def files_table(base: Path, href: str, csrf: str | None = None, delete: str | None = None) -> str:
@@ -1796,6 +1847,8 @@ def create_app(root: str | Path, llm_factory: Callable[[], object], *, max_paral
         # logs and historical downloads. Viewers can see exactly why it is disabled.
         if not settings_wait and not role_wait and not progress:
             parts.append(basis_confirmation_section(cid,out,case,csrf,approver,busy,current_issue,pending=pending_confirmations))
+            if not current_issue:
+                parts.append(analysis_section(cid,fixed_saved,csrf))
         # Fixed-chain progress uses actual per-node receipts, not number of
         # generic tool calls. A running CLI acceptance writes the same atomic
         # checkpoint as the web worker, so it can also be inspected here.
@@ -2140,6 +2193,22 @@ def create_app(root: str | Path, llm_factory: Callable[[], object], *, max_paral
     @app.post("/cases/{cid}/expected/delete")
     async def delete_expected(cid: str, request: Request, u: dict = Depends(user)):
         return await _delete(cid, request, u, "expected")
+
+    @app.post("/cases/{cid}/analysis")
+    async def analysis_query(cid: str, request: Request, u: dict = Depends(user)):
+        from starlette.concurrency import run_in_threadpool
+        from bonus_agent.award_insights import inspect_case
+        directory=case_dir(cid)
+        f=await posted(request,u)
+        idle(cid)
+        version=str(f.get('version',''))
+        query=str(f.get('query','')).strip()
+        if not query or len(query)>300:raise HTTPException(400,'请输入不超过300字的问题。')
+        try:
+            response=await run_in_threadpool(inspect_case,directory/'out',version,query)
+        except (cs.ConfirmError,ValueError,OSError) as exc:
+            raise HTTPException(409,'当前版本未通过校验，请检查案卷进度和输入文件。') from exc
+        return {'version':version,'answer':response}
 
     @app.post("/cases/{cid}/answers")
     async def answers(cid: str, request: Request, u: dict = Depends(user)):

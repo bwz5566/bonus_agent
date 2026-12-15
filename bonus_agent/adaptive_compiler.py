@@ -5039,6 +5039,9 @@ def answer_owner_overrides(questions,rules):
 
 def replay_basis(catalog,saved,period):
     """Recompile only original, current-version bindings and actual rule units."""
+    if saved.get('native')=='award_plan_v1':
+        from bonus_agent.award_planner import replay_basis as replay_award
+        return replay_award(catalog,saved,period)
     if saved.get('native'):
         from bonus_agent.commission_grid_review import replay_basis as replay_grid
         return replay_grid(catalog,saved,period)
