@@ -142,6 +142,8 @@ def test_read_only_questions_in_web(tmp_path):
     page=c.get(url).text
     assert '确认本版本总额并生成汇总报表' in page
     assert '查金额和依据' in page
+    assert '之后计算人员金额' not in page
+    assert '生成汇总报表，本次不分配到个人' in page
     digest=cs.sha256(out/'case.json')
     data={'version':state['basis_digest'],'query':'总额是多少'}
     assert c.post(url+'/analysis',data=data).status_code==403

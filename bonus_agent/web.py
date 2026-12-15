@@ -464,12 +464,12 @@ class Runner:
                     raise cs.ConfirmError('当前核算期间与材料说明不同，请先确认本次核算设置')
                 result = cs.confirm_totals(d / 'out', scheme, digest, job.by)
             if result.get('already_confirmed'):
-                self._progress(job, '本版总额此前已确认，没有重复启动人员核算')
+                self._progress(job, '本版总额此前已确认，没有重复启动后续核算')
                 job.result, job.status = 'APPROVED', 'done'
                 return
             self.store.audit(job.cid, job.by, '确认核算总额', scheme=result['scheme'], digest=result['digest'])
             if job.cancel:
-                self._progress(job, '本版总额已确认，按你的停止请求不启动人员核算；可以稍后继续')
+                self._progress(job, '本版总额已确认，按你的要求暂停，稍后可以继续')
                 job.result, job.status = 'APPROVED', 'done'
                 return
             self._progress(job, '总额已确认，正在复核归属和生成报表', phase='calculation')
@@ -1816,7 +1816,8 @@ def create_app(root: str | Path, llm_factory: Callable[[], object], *, max_paral
         elif progress and editor:
             action = form(f'/cases/{cid}/run', '<button>从已保存的进度继续核算</button>', csrf)
         elif fixed_saved and fixed_saved.get('status')=='AWAITING_TOTAL_CONFIRMATION' and not current_issue:
-            action = '<p>本版总额已完成复核。<a href="#basis-confirmation">核对总额并确认</a>，之后计算人员金额；金额有误才登记财务修订。</p>'
+            next_step='生成汇总报表，本次不分配到个人' if _team_only(fixed_saved) else '计算人员金额'
+            action = f'<p>本版总额已完成复核。<a href="#basis-confirmation">核对总额并确认</a>，之后{next_step}。如有异议，请登记财务修订。</p>'
         elif fixed_saved and fixed_saved.get('status')=='AWAITING_TOTAL_CONFIRMATION' and current_issue:
             if editor:action=form(f'/cases/{cid}/run','<p><button>重新核验总额（保留已核验节点）</button></p>',csrf)
         elif last.get('status')=='NEEDS_CONFIRMATION' and waiting_questions:
