@@ -29,7 +29,7 @@ bonus-eval = "evals.run_eval:main"
 include = ["bonus_core*", "bonus_agent*", "evals*"]
 
 [tool.setuptools.package-data]
-bonus_agent = ["prompts/*.md", "config/*.yaml", "scenarios/packs/*/*.yaml", "scenarios/packs/*/*.md"]
+bonus_agent = ["case_progress.js", "prompts/*.md", "config/*.yaml", "scenarios/packs/*/*.yaml", "scenarios/packs/*/*.md"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

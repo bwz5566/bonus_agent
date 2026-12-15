@@ -510,8 +510,122 @@ def test_running_view_does_not_read_large_calculation_snapshots(env, monkeypatch
     assert '正在恢复已保存的计算合同' in page.text
     assert '[07] coefficient_policy ✓' in page.text
     assert f'/cases/{cid}/stop' in page.text
-    assert "http-equiv='refresh'" in page.text
+    assert "http-equiv='refresh'" not in page.text
+    assert '/assets/case-progress.js' in page.text
     assert '正在处理' in client.get('/').text
+    job.tokens = 12000
+    job.message = '正在核对 <材料>'
+    job.steps.extend(f'第 {i} 步' for i in range(8, 24))
+    url = f'/cases/{cid}/progress'
+    response = client.get(url)
+    assert response.headers['cache-control'] == 'no-store'
+    snapshot = response.json()
+    assert snapshot['running'] and snapshot['can_stop']
+    assert snapshot['fields']['message'] == job.message
+    assert '12,000' in snapshot['fields']['tokens']
+    assert snapshot['log'].splitlines() == list(reversed(job.steps[-15:]))
+    seen = snapshot['cursor']
+    job.cancel = True
+    delta = client.get(url, params={'seen': seen}).json()
+    assert not delta['can_stop'] and '已收到停止请求' in delta['fields']['cancel']
+    assert 'log' not in delta
+    job.steps.append('新记录')
+    assert client.get(url, params={'seen': seen}).json()['log'].startswith('新记录')
+    job.status = 'done'
+    assert client.get(url).json() == {'running': False}
+
+
+def test_progress_authorization_and_round_change(env):
+    from bonus_agent.web import Job
+    app, store, _, client, _ = env
+    cid = store.create('异步更新', 'alice')
+    path = f'/cases/{cid}'
+    job = Job(cid, 'alice', message='<img src=x>', steps=['<label>'])
+    app.state.runner.jobs[cid] = job
+    assert client.get(path + '/progress', follow_redirects=False).status_code == 303
+    viewer = as_(client, 'carol')
+    assert viewer.get('/cases/notacase/progress').status_code == 404
+    data = viewer.get(path + '/progress').json()
+    assert not data['can_stop'] and 'csrf' not in data
+    html = viewer.get(path).text
+    assert '/stop' not in html and '&lt;img src=x&gt;' in html and '&lt;label&gt;' in html
+    script = viewer.get('/assets/case-progress.js')
+    assert script.status_code == 200 and 'javascript' in script.headers['content-type']
+    assert 'location.reload' not in script.text
+    assert post(client, store, path + '/stop', user='carol').status_code == 403
+    current = Job(cid, 'alice', steps=['本轮新记录'])
+    app.state.runner.jobs[cid] = current
+    update = client.get(path + '/progress', params={'seen': data['cursor']}).json()
+    assert update['log'] == '本轮新记录'
+    assert post(client, store, path + '/stop', {'run_id': job.run_id}).status_code == 409
+    assert not current.cancel
+    current.status = 'failed'
+    assert client.get(path + '/progress').json() == {'running': False}
+    assert '/assets/case-progress.js' not in client.get(path).text
+
+
+def test_live_case_browser_keeps_reader_position_and_releases_the_answer_form(env):
+    """Optional Chromium regression. Serve every request from the isolated TestClient."""
+    from urllib.parse import urlsplit
+    from bonus_agent.web import Job
+    api = pytest.importorskip("playwright.sync_api")
+    app, store, _, client, _ = env
+    as_(client, 'alice')
+    cid = store.create('进度切换测试', 'alice')
+    path = f'/cases/{cid}'
+    job = Job(cid, 'alice', steps=[f'{i} 步 ' + '示例 ' * 55 for i in range(15)])
+    app.state.runner.jobs[cid] = job
+    calls = []
+
+    def serve(route):
+        url = urlsplit(route.request.url)
+        if url.hostname != 'testserver' or route.request.method != 'GET':
+            return route.abort()
+        calls.append(url.path)
+        response = client.get(url.path + '?' + url.query)
+        route.fulfill(status=response.status_code, body=response.content, headers=dict(response.headers))
+
+    with api.sync_playwright() as pw:
+        if not Path(pw.chromium.executable_path).exists():
+            pytest.skip("Chromium unavailable")
+        browser = pw.chromium.launch(executable_path=pw.chromium.executable_path)
+        try:
+            page = browser.new_page(viewport={'width': 740, 'height': 410})
+            page.route('**/*', serve)
+            page.goto('http://testserver' + path)
+            page.locator('summary').click()
+            page.evaluate("""() => {
+                const log = document.querySelector('pre');
+                log.focus();
+                log.scrollTop = 90;
+                window.scrollTo(0, 115);
+            }""")
+            position = """() => [document.querySelector('details').open,
+                document.querySelector('pre').scrollTop, scrollY]"""
+            job.tokens = 1234
+            job.steps.append('新记录 <img src=x>')
+            page.wait_for_selector('#show-latest:visible', timeout=10000)
+            assert page.evaluate(position) == [True, 90, 115]
+            assert page.evaluate("document.activeElement.tagName") == 'PRE'
+            assert '1,234' in page.locator('[data-progress=tokens]').inner_text()
+            assert '新记录' not in page.locator('pre').inner_text()
+            assert calls.count(path) == 1
+            page.reload()
+            assert page.evaluate(position) == [True, 90, 115]
+            assert '新记录' in page.locator('pre').inner_text() and not page.locator('pre img').count()
+            page.locator('summary').click()
+            job.status, job.message = 'done', '已结束'
+            page.locator('#progress-link').click()
+            page.wait_for_selector('#case-live', state='detached')
+            box = page.locator('textarea').first
+            box.fill('未提交的答复')
+            n = calls.count(path + '/progress')
+            page.wait_for_timeout(3300)
+            assert calls.count(path + '/progress') == n
+            assert box.input_value() == '未提交的答复'
+            assert calls.count(path) == 3
+        finally:
+            browser.close()
 
 
 def test_large_cases_index_does_not_decode_saved_calculation_state(env, monkeypatch):

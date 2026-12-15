@@ -304,6 +304,7 @@ class Job:
     local_rows: int = 0
     retained: int = 0
     revisions: int = 0
+    run_id: str = field(default_factory=lambda: secrets.token_hex(8))
 
 
 def record_review_progress(job, step):
@@ -976,6 +977,7 @@ button{background:var(--acc);color:#fff;border:0;border-radius:6px;padding:6px 1
 button.link{background:none;color:var(--bad);padding:0}header button.link{color:var(--acc)}input[type=text],input[type=password],textarea{width:100%;padding:6px;border:1px solid var(--line);border-radius:6px;background:var(--bg);color:var(--fg);font:inherit}
 .fail{border:1px solid var(--bad);border-radius:8px;padding:8px 12px;margin:8px 0} .q{border-top:1px solid var(--line);padding:10px 0}.q:first-of-type{border-top:0}.opt{display:block;margin:2px 0}
 .action-panel{border:2px solid var(--acc);padding:16px}.action-panel h2{color:var(--acc)}.action-panel button{padding:9px 18px}.action-panel p{margin:8px 0}.action-panel .secondary{margin-left:12px}dl{overflow-wrap:anywhere}dd{margin:0 0 10px 0}
+.progress-title{font-weight:600}#show-latest{margin-top:8px}
 pre{white-space:pre-wrap;background:var(--bg);padding:8px;border-radius:6px;max-height:320px;overflow:auto;margin:0}
 .wrap{overflow-x:auto}.chat{max-height:480px;overflow-y:auto;margin-bottom:10px}
 .msg{margin:8px 0;display:flex;flex-direction:column}.msg.user{align-items:flex-end}
@@ -1001,14 +1003,13 @@ def detail(a: dict) -> str:
     return "；".join(f"{DETAIL_NAMES.get(k, k)}：{v(x)}" for k, x in items)[:240]
 
 
-def page(title: str, body: str, user: dict | None, refresh: bool = False) -> str:
+def page(title: str, body: str, user: dict | None) -> str:
     who = "" if user is None else (
         f"<span class='mut'>{e(user['display'])}（{e('、'.join(ROLE_NAMES.get(r, r) for r in user['roles']) or '只读')}）"
         f" {form('/logout', '<button class=link>退出</button>', user['csrf'], inline=True)}</span>")
     return ("<!doctype html><html lang='zh-CN'><head><meta charset='utf-8'>"
             "<meta name='viewport' content='width=device-width,initial-scale=1'>"
-            + ("<meta http-equiv='refresh' content='3'>" if refresh else "")
-            + f"<title>{e(title)}</title><style>{CSS}</style></head><body>"
+            f"<title>{e(title)}</title><style>{CSS}</style></head><body>"
             f"<header><a href='/'>奖金计算</a>{who}</header>"
             f"<main>{body}</main></body></html>")
 
@@ -1095,35 +1096,59 @@ def status_text(case: dict | None) -> str:
     return f"{prefix}第 {r['n']} 轮：<span class='{cls}'>{e(label)}</span>{conf}"
 
 
-def running_case_body(cid: str, job: Job, u: dict) -> str:
-    """Poll only this small in-process job record while the writer is active.
-    Do not decode the full case/checkpoint, hash materials or rerun financial
-    checks for a browser refresh. The locked execution path owns those checks.
-    """
-    title = '总额确认：后台复算与版本核验' if job.phase == 'approval' else '智能体正在处理'
-    action = (f"<p><b>{e(title)}</b></p><p>{e(job.message or '已收到请求，等待后台执行')}</p>"
-              f"<p class='mut'>开始时间：{e(job.started.replace('T', ' '))}；最近进展：{e(job.updated_at.replace('T', ' '))}</p>"
-              "<p class='mut'>本轮尚未结束。可以离开或刷新页面，后台继续执行；不需要重复点击继续。请勿修改本轮材料。当前按轻量进度显示，完整底稿与核验记录在本轮结束后查看。</p>")
+def progress_snapshot(job: Job, u: dict, seen: str = '') -> dict:
+    """Read only the live job. Its log is append-only during one run."""
+    count = len(job.steps)
+    cursor = f'{job.run_id}.{count}'
+    fields = {
+        'title': '总额确认：后台复算与版本核验' if job.phase == 'approval' else '智能体正在处理',
+        'message': job.message or '已收到请求，等待后台执行',
+        'time': f"开始时间：{job.started.replace('T', ' ')} · 最近进展：{job.updated_at.replace('T', ' ')}",
+        'scope': '', 'rules': '', 'tokens': '',
+        'cancel': '已收到停止请求，将在当前安全步骤结束后停止。' if job.cancel else '',
+        'recent': (f'本轮已记录 {count} 步，显示最近 {min(15, count)} 步，最新的在最上面。' if count else
+                   '正在准备或复核本地计算。暂时没有模型执行记录。'),
+    }
     if job.scope_total or job.scope_done:
-        total=f' / {job.scope_total}' if job.scope_total else ''
-        action+=f"<p>奖项范围已核对 <b>{len(job.scope_done)}{total}</b> 组，其中复用 {len(job.scope_reused)} 组。</p>"
+        total = f' / {job.scope_total}' if job.scope_total else ''
+        fields['scope'] = f'奖项范围已核对 {len(job.scope_done)}{total} 组，其中复用 {len(job.scope_reused)} 组。'
     if job.rule_total is not None:
-        action+=(f"<p>本次规则复核已通过 <b>{len(job.rule_done)} / {job.rule_total}</b> 组（随拆分更新）。"
-                 f"已保留 {job.retained} 条原有审核，按原表直接核对 {job.local_rows} 行日期数据。</p>")
+        fields['rules'] = (f'本次规则复核已通过 {len(job.rule_done)} / {job.rule_total} 组（随拆分更新）。'
+                           f'已保留 {job.retained} 条原有审核，按原表直接核对 {job.local_rows} 行日期数据。')
     if job.tokens:
-        action+=(f"<p>本次已返回的请求共 <b>{job.tokens:,}</b> tokens，其中独立复核 {job.review_tokens:,}。"
-                 f"收到 {job.revisions} 次修改意见。模型返回修改意见时，该组仍在处理中。</p>")
-    if job.cancel:
-        action += '<p class="warn">已收到停止请求，将在当前安全步骤结束后停止。</p>'
-    elif 'editor' in u['roles']:
-        action += form(f'/cases/{cid}/stop', '<button>停止</button>', u['csrf'])
-    steps = job.steps[-15:]
-    recent = (f"<p class='mut'>本轮已记录 {len(job.steps)} 步，最近的 {len(steps)} 步：</p>"
-              f"<pre>{e(chr(10).join(reversed(steps)))}</pre>" if steps else
-              '<p class="mut">正在准备或复核本地计算。尚未出现模型步骤不代表运行失败。</p>')
-    return (f"<section class='action-panel' id='next-action'><h2>下一步操作</h2>{action}</section>"
-            f"<section><h2>实时进度</h2><details><summary>查看最近的执行记录</summary>{recent}</details></section>"
-            f"<p><a href='/cases/{cid}'>刷新进度</a> · <a href='/'>返回案卷列表</a></p>")
+        fields['tokens'] = (f'本次已返回的请求共 {job.tokens:,} tokens，其中独立复核 {job.review_tokens:,}。'
+                            f'收到 {job.revisions} 次修改意见。模型返回修改意见时，该组仍在处理中。')
+    snapshot = dict(running=True, run_id=job.run_id, cursor=cursor, fields=fields,
+                    can_stop='editor' in u['roles'] and not job.cancel and job.status == 'running')
+    if seen != cursor:
+        snapshot['log'] = '\n'.join(reversed(job.steps[max(0, count - 15):count]))
+    return snapshot
+
+
+def running_case_body(cid: str, job: Job, u: dict) -> str:
+    """The initial HTML and the small authenticated progress response share one view."""
+    snapshot = progress_snapshot(job, u)
+
+    def line(name, css=''):
+        value = snapshot['fields'][name]
+        hidden = '' if value else ' hidden'
+        return f"<p class='{css}' data-progress='{name}'{hidden}>{e(value)}</p>"
+
+    stop = ''
+    if snapshot['can_stop']:
+        stop = form(f'/cases/{cid}/stop', f"<input type='hidden' name='run_id' value='{job.run_id}'>"
+                    '<button>停止</button>', u['csrf'])
+    return (f"<div id='case-live' data-run='{job.run_id}' data-cursor='{snapshot['cursor']}'>"
+            "<section class='action-panel' id='next-action'><h2>下一步操作</h2>"
+            f"{line('title', 'progress-title')}{line('message')}{line('time', 'mut')}"
+            "<p class='mut'>进度会自动更新。离开页面后核算仍会继续，无需重复运行。本轮结束后可查看完整底稿和核验记录。</p>"
+            f"{line('scope')}{line('rules')}{line('tokens')}{line('cancel', 'warn')}{stop}</section>"
+            "<section><h2>实时进度</h2><details><summary>查看最近的执行记录</summary>"
+            f"{line('recent', 'mut')}<pre tabindex='0' data-progress='log'{' hidden' if not snapshot['log'] else ''}>"
+            f"{e(snapshot['log'])}</pre><button id='show-latest' type='button' hidden>有新记录，查看最新</button>"
+            "</details><p class='warn' role='status' id='progress-notice' hidden></p></section>"
+            f"<p><a id='progress-link' href='/cases/{cid}'>刷新进度</a> · <a href='/'>返回案卷列表</a></p>"
+            "</div><script defer src='/assets/case-progress.js'></script>")
 
 
 def pending_basis_confirmations(case: dict, out=None):
@@ -1556,6 +1581,19 @@ def create_app(root: str | Path, llm_factory: Callable[[], object], *, max_paral
                 f"<section><h2>计算结果</h2>{body or '<p class=mut>还没有计算</p>'}</section>",
                 f"<section><h2>操作记录</h2><div class='wrap'><table>{rows}</table></div></section>"]
 
+    @app.get("/assets/case-progress.js")
+    def progress_script():
+        return FileResponse(Path(__file__).with_name('case_progress.js'), media_type='application/javascript')
+
+    @app.get("/cases/{cid}/progress")
+    def progress(cid: str, seen: str = '', u: dict = Depends(user)):
+        case_dir(cid)
+        job = runner.jobs.get(cid)
+        # Let the worker finish writing chat and audit records before switching views.
+        if job is None or (job.status != 'running' and not (job.thread and job.thread.is_alive())):
+            return {'running': False}
+        return progress_snapshot(job, u, seen)
+
     @app.get("/cases/{cid}", response_class=HTMLResponse)
     def view(cid: str, request: Request, u: dict = Depends(user)):
         d = case_dir(cid)
@@ -1574,7 +1612,7 @@ def create_app(root: str | Path, llm_factory: Callable[[], object], *, max_paral
             # Return before loading any heavy case state, including after a
             # successful POST that scheduled approval or a new calculation.
             parts.append(running_case_body(cid, job, u))
-            return page(m['name'], ''.join(parts), u, refresh=True)
+            return page(m['name'], ''.join(parts), u)
         if m.get("mode") == "compute":
             return page(m["name"], "".join(parts + compute_sections(cid, m, u)), u)
         from bonus_agent.commission_artifacts import ArtifactIntegrityError
@@ -1656,7 +1694,6 @@ def create_app(root: str | Path, llm_factory: Callable[[], object], *, max_paral
             if job.result=='NEEDS_SETTINGS' and not settings_wait and not busy:
                 head='核算设置已保存，尚未开始计算'
             info += (f"<p class='{cls}'>{e(head)}（{e(job.by)}，{e(job.started[11:16])} 开始）</p>"
-                     # 最新的一步放在最上面：页面每 3 秒刷新一次会回到顶部，倒序才能一眼看到最新进展
                      + (f"<p class='mut'>最近 {min(len(job.steps), 15)} 步，最新的在最上面：</p>"
                         f"<pre>{e(chr(10).join(reversed(job.steps[-15:])))}</pre>" if job.steps else ""))
         qs = load_questions(out)
@@ -1924,7 +1961,7 @@ def create_app(root: str | Path, llm_factory: Callable[[], object], *, max_paral
         rows = "".join(f"<tr><td class='mut'>{e(a['at'][5:16].replace('T', ' '))}</td><td>{e(a['user'])}</td><td>{e(a['action'])}</td>"
                        f"<td class='mut'>{e(detail(a))}</td></tr>" for a in log)
         parts.append(f"<section><h2>操作记录</h2><div class='wrap'><table>{rows}</table></div></section>")
-        return page(m["name"], "".join(parts), u, refresh=busy)
+        return page(m["name"], "".join(parts), u)
 
     async def _upload(request: Request, u: dict, cid: str, area: str, single: bool = False) -> list[str]:
         case_dir(cid)
@@ -2165,9 +2202,11 @@ def create_app(root: str | Path, llm_factory: Callable[[], object], *, max_paral
     async def stop(cid: str, request: Request, u: dict = Depends(user)):
         need(u, "editor")
         case_dir(cid)
-        await posted(request, u)
+        f = await posted(request, u)
         job = runner.jobs.get(cid)
-        if job and runner.running(cid):
+        if job and f.get('run_id') and f['run_id'] != job.run_id:
+            raise HTTPException(409, "上一轮已经结束，请查看当前进度后再决定是否停止新一轮")
+        if job and job.status == 'running':
             job.cancel = True
             store.audit(cid, u["display"], "停止运行")
         return back(cid)
