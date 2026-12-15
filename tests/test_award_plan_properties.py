@@ -88,3 +88,31 @@ def test_insights_use_actual_evidence():
     assert 'f.xlsx' in answer(state,next(iter(basis['projects'])))
     assert '没有改变' in answer(state,'改成 12345 元')
     assert basis['pool']==25
+
+
+def test_member_formula_is_evaluated_before_group_sum_and_rounding():
+    data=material([('工号','计件数','价值'),('AX',2,5.05),('AX',4,1.21),('BY',5,3.345)],
+                  {'A':['工号','text'],'B':['计件数','number'],'C':['价值','number']})
+    p=plan('round(sum(raw),2)')
+    p['keys']=['A']
+    p['metrics'].update(rate=dict(label='费率',expr='0.06',sources=['R2']),
+                        raw=dict(label='逐笔原值',expr='S1.B*S1.C*rate',sources=['R3']))
+    program=build(data,p,'202702',{'R1','R2','R3'})
+    result=calculate(program,p)
+    assert result['pool']==D('1.90')
+    assert [r['alloc'] for r in result['projects'].values()]==[D('.90'),D('1.00')]
+    assert set(program.metrics['p']['rules'])=={'R1','R2','R3'}
+    assert 'raw' not in program.metrics
+    assert any(q['selected']==2 for q in result['trace_pool'].values())
+
+
+def test_member_formula_rejects_recursive_or_ambiguous_aggregation():
+    data=material([('工号','计件数'),('AX',2),('AX',3)],{'A':['工号','text'],'B':['计件数','number']})
+    p=plan('sum(raw)')
+    p['keys']=['A']
+    p['metrics']['raw']=dict(label='循环',expr='raw * 2',sources=['R1'])
+    with pytest.raises(ProgramError,match='循环'):
+        build(data,p,'202702',{'R1'})
+    p['metrics']['raw']['expr']='sum(S1.B)'
+    with pytest.raises(ProgramError,match='嵌套'):
+        build(data,p,'202702',{'R1'})

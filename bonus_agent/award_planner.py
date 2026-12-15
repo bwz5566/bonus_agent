@@ -20,8 +20,9 @@ from bonus_core.engine.award_plan import build, calculate, require
 VERSION='award_plan_v1'
 OWNER={'goal':'scope_mapping','binding':'reference_mapping','formula':'project_policy'}
 LABEL={'goal':'核对本次要交付的结果','binding':'核对原表、字段和明细粒度','formula':'编制公式并用全部明细试算'}
-GOAL="""只规划本次要求交付什么。outputs只列可相加的独立组成项，程序自动计算合计及总和，禁止把总和再次作为一项。例如甲包、乙包及合计只填甲包和乙包。返回 {"mode":"summary","grain":"row","outputs":["本次独立奖金组成项名称"],"rules":["R1"],"tables":["S1","T1"],"reason":"依据及排除范围"}。
-grain为row逐笔核算，或group按同一对象多行归集计算。summary=只要总额或若干可相加的奖金包。direct=直接对应单一收款人的明细或按人计奖，需人员汇总。
+GOAL="""只规划本次要求交付什么。outputs只列可相加的独立组成项，程序自动计算合计及总和，禁止把总和再次作为一项。例如甲包、乙包及合计只填甲包和乙包。返回对象字段 mode、grain、outputs、rules、tables、reason。outputs为独立奖金项名称数组，rules和tables均为真实编号数组，reason简述原文依据。先判断是否需要给出个人金额，其次判断在哪一层计算。
+grain为row逐笔核算，或group按同一对象多行归集计算。direct=按人员编号或姓名核算个人金额，按人汇总也必须用direct，即使没有再分配步骤。summary仅在完全不要求个人金额时使用。
+若grain=group，还要给group_by，逐项列出原文要求的分组字段在主表的真实表头。比如按学员编号汇总多笔、按学员分别出金额，选择direct和group，group_by只列学员编号，不加明细流水号。
 distribution=涉及奖金再分配、角色拆分、多重扣留去向、定制报表或复杂人员层计算，交给分配引擎。按本次明确范围决定，制度同时提到其他奖或更远的流程不代表本次都要做。
 rules列出必须给公式节点的原文ID，包括适用条件、排除、例外、计算、口径、舍入及实际勾选。tables列出所需的所有原始数据表和原生费率表ID。
 本批经核实的答复将自动传给后续节点。空白模板、未勾选选项和问题描述不属于生效规则。具体费率表行、数据匹配和计算留给下游。"""
@@ -29,7 +30,7 @@ BIND="""只选择实际消耗的物理字段及明细粒度。返回 {"main":"S1
 head按列列出前4行，rows为原表行，header从1计数。逐行可用技术键ROW，其他键会按相同键聚合。区分真实单据和重复明细，不得靠去重抹平冲突。
 row粒度下避免选择非唯一的组合，重复记录会造成冲突或遗漏。text保留格式及前导零，date用于日期，number保留原数值，带%文本自动转比例，小数百分比原值不再缩放。percent专用于全列已经有百分号或真实Excel百分比格式。percent_points仅用于已知裸百分数如25代表25%。同列混合数值及不计奖文字用mixed。
 连接键类型须一致，实际映射表优先，不要猜测同名或别名。原生T表也用列字母。不要绑定无关公式列。缺表请返回 {"redo":"goal","reason":"原文及缺表编号"}。"""
-LANGUAGE="""用简短表达式，数字用普通十进制，文本用单引号，布尔值True/False。先定义可复用中间指标，再引用变量。主表 S1.C 指本组唯一值，sum(S1.C) 或 avg(S1.C) 在本组聚合。
+LANGUAGE="""用简短表达式，数字用普通十进制，文本用单引号，布尔值True/False。先定义可复用中间指标，再引用变量。主表 S1.C 指本组唯一值。sum(S1.C)、avg(S1.C)、sum(S1.C*S1.D) 和 sum(逐行变量) 在本组聚合。不能嵌套汇总。in_period(S1.D) 只传一列实际日期，程序自动使用当前期间；year_month返回YYYYMM。
 get(S2.D,A=S1.B,C=level) 精确匹配一个值，允许重复且结果相同，找不到会报错。每张表有数字列ROW代表真实行号。sum_by(S1.C,B=S1.B) 跨全部筛选后主表按字段匹配汇总，其他表按全表；min_by/max_by/count_by/avg_by/has同样写法。匹配条件左边仅列字母，右边要类型一致。
 支持 + - * / == != < <= > >= and or not in ['甲','乙']，IF(条件,真值,假值)，CASE(条件1,值1,条件2,值2,默认值)，max,min,abs,round(数,位数),is_missing,concat,days_between(起,止),months_between,year_month,in_period(日期)。IF和CASE只计算选中分支。"""
 FORMULA="""仅编制可执行的计算图，不填实算金额。返回 {"where":"in_period(S1.B)","sources":["R1"],"metrics":{"amount":{"label":"奖项名称","expr":"round(S1.C*0.01,2)","sources":["R1"]}},"outputs":["amount"],"digits":2,"checks":[{"expr":"...","message":"具体检查不成立","sources":["R1"]}]}。
@@ -41,11 +42,24 @@ REVIEW="""只独立复核当前给出的部分。按真实的本次要求、已�
 INTERACTIVE="""\n请按要求直接返回JSON对象。只有现有原件与答复无法消除且影响本次结果的真实业务缺口才返回 {"questions":[问题]}，不要重复询问已答复的选择。"""
 
 
+def _decision_digest(contract):
+    import ast
+    result={k:v for k,v in contract.items() if k!='reason'}
+    if isinstance(result.get('metrics'),dict):
+        result['metrics']={k:{**m,'expr':ast.dump(ast.parse(m['expr'].strip(),mode='eval'))}
+                           for k,m in result['metrics'].items()}
+    return fingerprint(result)
+
+
 def _validate_goal(ev, goal):
-    contract(goal,required=('mode','outputs','rules','tables','reason'),optional=('grain',),label='核算目标')
+    contract(goal,required=('mode','outputs','rules','tables','reason'),optional=('grain','group_by'),label='核算目标')
     require(goal.get('grain','row') in ('row','group'),'请明确逐行核算还是多行聚合。')
     require(goal['mode'] in ('summary','direct','distribution') and isinstance(goal['reason'],str)
             and goal['reason'].strip(),'需要说明实际交付范围和原文依据。')
+    if goal.get('grain')=='group' and 'group_by' in goal:
+        by=goal.get('group_by')
+        require(isinstance(by,list) and by and all(isinstance(k,str) and k.strip() for k in by),
+                '多行归集需要在 group_by 写明原文要求的分组字段。')
     for key in ('outputs','rules','tables'):
         values=goal[key]
         require(isinstance(values,list) and values and all(isinstance(v,str) and v.strip() for v in values)
@@ -57,6 +71,8 @@ def _validate_goal(ev, goal):
 def _trial(inputs, binding, goal, result, period, refs):
     contract(result,required=('where','sources','metrics','outputs','digits'),optional=('person','checks'),label='计算步骤')
     plan=dict(result,main=binding['main'],keys=binding['keys'])
+    require(not plan.get('person') or goal['mode']=='direct',
+            '公式要求列出个人金额，但交付目标只包含汇总。请按原文确认是否要按工号或姓名列出人员金额。',stage='goal')
     program=build(inputs,plan,period,refs)
     labels=[plan['metrics'][k]['label'] for k in plan['outputs']]
     # Display wording is checked against the source by the independent
@@ -138,6 +154,12 @@ class AwardPlanner:
         # Never consume a review loop on an unchanged rejected plan.
         issue=json.loads(json.dumps(issue,ensure_ascii=False,default=str))
         identity={k:v for k,v in proposal.items() if k!='reason'} if isinstance(proposal,dict) else proposal
+        if stage=='formula' and issue.get('metric') and isinstance(identity,dict):
+            import ast
+            formula=(identity.get('metrics') or {}).get(issue['metric']) if isinstance(identity.get('metrics'),dict) else None
+            if isinstance(formula,dict) and isinstance(formula.get('expr'),str):
+                try:identity={'failed_expression':ast.dump(ast.parse(formula['expr'].strip(),mode='eval'))}
+                except (SyntaxError,RecursionError,ValueError,OverflowError):pass
         symptom=issue.get('details') or {}
         # A reworded rejection or a changed rationale isn't a new plan.
         token=fingerprint([self.ev.key,stage,identity,issue.get('metric'),issue.get('kind'),
@@ -177,6 +199,7 @@ class AwardPlanner:
         digest=fingerprint([VERSION,stage,data,prompt,self.model.name])
         record=self.cache.get(stage,{})
         result=record.get('result') if record.get('input')==digest else None
+        repair={}
         if result is None:
             self.event('award/'+stage+'/开始',True,{'message':LABEL[stage]})
             repair=self.drafts.get(stage,{})
@@ -184,6 +207,8 @@ class AwardPlanner:
             if repair.get('evidence')==self.ev.key:
                 payload['correct']=repair
                 prompt+='\n纠正实际反例，保留已经核对的其他规则，交回当前节点修正后的完整对象。'
+            if repair.get('evidence')==self.ev.key:
+                prompt+='\n重点查看 correct.counterexample。若反例成立必须改变实际字段，单改reason不产生变化。'
             result=self.ask(self.model,'award/'+stage,payload,prompt+INTERACTIVE,owner=OWNER[stage],
                             answer_ids=set(),think=bool(repair) and self.attempts[stage]>=2)
         try:
@@ -197,6 +222,12 @@ class AwardPlanner:
             if stage=='binding':
                 result=self._local_columns(result)
             validated=validate(result)
+            if repair.get('evidence')==self.ev.key and repair.get('counterexample',{}).get('status')=='REVISE':
+                previous=repair.get('previous') or {}
+                if isinstance(previous,dict) and _decision_digest(previous)==_decision_digest(result):
+                    # The reviewer has already seen this exact financial decision.
+                    # Keep the concrete objection when escalating the producer.
+                    self._repair(stage,result,repair['counterexample'])
         except ProgramError as exc:
             destination=exc.details.get('stage',stage)
             if stage=='formula' and (exc.owner=='scope_mapping' and exc.details.get('column')
@@ -280,13 +311,19 @@ class AwardPlanner:
 
     def _bind(self,record):
         contract(record,required=('main','keys','bindings'),label='数据绑定')
-        stamp=fingerprint(record)
+        stamp=fingerprint([record,self.goal.get('grain'),self.goal.get('group_by')])
         if self._bound and self._bound[0]==stamp:return self._bound[1]
         try:
             result=bind(self.ev.catalog,record['bindings'])
         except ChainError as exc:
             raise ProgramError(str(exc),owner='scope_mapping',kind='binding') from exc
         stats=binding_stats(result,record['main'],record['keys'])
+        if self.goal.get('grain')=='group' and self.goal.get('group_by'):
+            fields=result.datasets[record['main']].fields
+            keys=[fields[col]['label'] for col in record['keys']]
+            require(sorted(keys)==sorted(self.goal['group_by']),
+                    '分组键与交付对象不一致，增加流水号、金额或日期可能把同一组拆开。请按原文要求绑定分组字段。若原定分组有误请退回goal。',
+                    actual=keys,expected=self.goal['group_by'])
         self._bound=stamp,(result,stats)
         return result,stats
 
@@ -311,7 +348,12 @@ class AwardPlanner:
                   for sid,b in binding['bindings'].items()}
         refs=sorted(set(rules)|set(binding['bindings'])|set(ev.answers))
         packet={**base,'binding':binding,'selected':selected,'profile':stats}
-        formula,(program,basis)=self._propose('formula',packet,FORMULA+'\n'+LANGUAGE,
+        brief=FORMULA
+        if goal['mode']=='direct':
+            brief+='\n当前需要每人的金额。person与outputs同级，必须引用独立的文本型人员标识指标。按人员分组后到分可用round(sum(逐行原值),2)。每笔一条时保留实际精度，程序会按人累计再按digits舍入。'
+        else:
+            brief+='\n如果原文要求按员工分别汇总个人金额，当前目标不匹配，返回redo为goal并说明原文。'
+        formula,(program,basis)=self._propose('formula',packet,brief+'\n'+LANGUAGE,
               lambda f:_trial(inputs,binding,goal,f,ev.period,set(refs)))
         parts=dict(version=VERSION,period=ev.period,goal=goal,binding=binding,formula=formula,refs=refs,evidence=ev.key)
         self.state['adaptive_basis_contract']={'native':VERSION,'parts':parts,
@@ -330,7 +372,8 @@ class AwardPlanner:
         self.event('project_policy',True,{'metrics':basis['metric_fields'],'arithmetic_checks':basis['checks']['arithmetic_checks']})
         self.event('coefficient_policy',True,{'outputs':formula['outputs'],'evidence':refs,'digits':formula['digits']})
         self.event('hold_policy',True,{'mode':goal['mode'],'funding_checks':basis['checks']['funding_checks']})
-        self.delivery={'components':list(basis['components']),'workbook_totals':list(basis['totals']),
+        self.delivery={'key_columns':binding['keys'],'key_labels':[inputs.datasets[binding['main']].fields[k]['label'] for k in binding['keys']],
+            'components':list(basis['components']),'workbook_totals':list(basis['totals']),
             'separate_grand_total':'奖金合计','details':list(basis['metric_fields'].values()),'personal':goal['mode']=='direct'}
         self._review('award/coverage',{**overview,'chosen':task,'used_tables':list(binding['bindings']),
             'actual_delivery':self.delivery},

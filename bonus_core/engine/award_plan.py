@@ -40,6 +40,9 @@ class Expression:
     def __init__(self, inputs: Inputs, main: str):
         self.inputs, self.main = inputs, main
         self.reads = defaultdict(set)
+        self.definitions = {}
+        self.row_dependencies = defaultdict(set)
+        self.stack = []
 
     def field(self, node):
         require(isinstance(node, ast.Attribute) and isinstance(node.value, ast.Name),
@@ -56,6 +59,8 @@ class Expression:
             body = ast.parse(expression.strip(), mode='eval').body
             require(sum(1 for _ in ast.walk(body)) <= 1200, '单项公式过大，请拆出中间指标。')
             self.raw = expression.strip()
+            self.owner=metric
+            self.remaining=6000
             return self.lower(body, row)
         except ProgramError as exc:
             if not exc.metric:
@@ -66,7 +71,24 @@ class Expression:
             raise ProgramError(f'{metric or "筛选条件"}的表达式无法解析，{str(exc)[:160]}',
                                metric=metric, kind='contract', details={'expression':expression}) from None
 
+    def _member(self, name):
+        # A row alias inside sum(price * units) belongs to the source row,
+        # not to a made-up unique value for the entire employee/project.
+        require(name in self.definitions,f'逐行计算缺少指标 {name} 的定义。')
+        require(name not in self.stack and len(self.stack)<36,f'逐行表达式循环或过深，检查 {name} 的依赖。')
+        self.row_dependencies[self.owner].add(name)
+        original=self.raw
+        self.stack.append(name)
+        try:
+            self.raw=self.definitions[name].strip()
+            return self.lower(ast.parse(self.raw,mode='eval').body,'member')
+        finally:
+            self.raw=original
+            self.stack.pop()
+
     def lower(self, n, row):
+        self.remaining-=1
+        require(self.remaining>=0,'逐行计算展开后过大，请减少重复引用。')
         sub = lambda child: self.lower(child, row)
         if isinstance(n, ast.Constant):
             if isinstance(n.value, (str, bool)) or n.value is None:
@@ -77,6 +99,7 @@ class Expression:
             require(re.fullmatch(r'(?:\d{1,32}(?:\.\d{0,32})?|\.\d{1,32})',raw), '数字须写成普通十进制。')
             return {'num':raw}
         if isinstance(n, ast.Name):
+            if row=='member':return self._member(n.id)
             require(not row, '明细筛选必须使用本表原始字段，不能使用后续计算的指标。')
             return {'ref':n.id}
         if isinstance(n, ast.Attribute):
@@ -118,10 +141,10 @@ class Expression:
             return query('$population' if table == self.main else table,QUERIES[fn],col,filters)
         require(not n.keywords,f'{fn} 不接受带名称的参数。')
         if fn in ('sum','avg'):
-            require(not row and len(n.args)==1, f'{fn} 需要一个主表字段。')
-            table,col=self.field(n.args[0])
-            require(table==self.main, '跨表求和必须明确匹配条件。')
-            return query('$project',fn,col,{})
+            require(not row and len(n.args)==1, f'{fn} 需要一条主表逐行表达式，不能嵌套汇总。')
+            q=query('$project',fn,None,{})
+            q['query']['value']=self.lower(n.args[0],'member')
+            return q
         if fn=='case':
             require(len(n.args)>=3 and len(n.args)%2==1,'CASE 需按条件、结果成对填写，最后提供未命中的处理。')
             result=sub(n.args[-1])
@@ -156,6 +179,9 @@ def build(inputs, plan, period, evidence):
                 f'指标名 {name} 无效，请使用简短变量名。')
         contract(item,required=('label','expr','sources'),label=name)
         require(isinstance(item['label'],str) and item['label'].strip(),f'{name} 缺少指标说明。')
+        require(isinstance(item['expr'],str) and 0<len(item['expr'])<=12000,f'{name} 需提供有效的公式文本。')
+        parser.definitions[name]=item['expr']
+    for name,item in plan['metrics'].items():
         metrics[name]=dict(label=item['label'],expr=parser.parse(item['expr'],metric=name),rules=check_refs(item['sources']))
     outs=plan['outputs']
     require(isinstance(outs,list) and outs and all(isinstance(k,str) and k in metrics for k in outs) and len(set(outs))==len(outs),
@@ -188,17 +214,28 @@ def build(inputs, plan, period, evidence):
     for i,c in enumerate(plan.get('checks',[])):
         contract(c,required=('expr','message','sources'),label='业务校验')
         checks.append(dict(id=f'check{i}',expr=parser.parse(c['expr']),message=c['message'],rules=check_refs(c['sources'])))
-    program=CalculationProgram(inputs,dict(population=pop,metrics=metrics,funding=funds,checks=checks),period)
+    # Inline aliases are retained in the source contract and query trace.
+    # Only evaluate an alias at group level if a group expression needs it.
+    for k,aliases in parser.row_dependencies.items():
+        if k in metrics:
+            metrics[k]['rules']=list(dict.fromkeys(metrics[k]['rules']+[r for a in sorted(aliases) for r in metrics[a]['rules']]))
     needed=set(outs)
     if person:needed.add(person)
     from bonus_core.engine.adaptive import _expression_refs
     for check in checks:
         needed.update(_expression_refs(check['expr'],'ref'))
-    for k in reversed(program.order):
-        if k in needed:needed.update(program.deps[k])
-    unused=set(metrics)-needed-{'_sum'}
+    todo=list(needed)
+    while todo:
+        k=todo.pop()
+        require(k in metrics and k!='_sum',f'未找到可用的计算指标 {k}。')
+        edges=_expression_refs(metrics[k]['expr'],'ref')-needed
+        needed.update(edges)
+        todo.extend(edges)
+    inline=set().union(*(parser.row_dependencies[k] for k in needed|{None}))
+    unused=set(metrics)-needed-inline-{'_sum'}
     require(not unused,f'指标 {sorted(unused)} 未进入金额、归属或核验，检查是否漏接。')
-    return program
+    final={k:m for k,m in metrics.items() if k in needed or k=='_sum'}
+    return CalculationProgram(inputs,dict(population=pop,metrics=final,funding=funds,checks=checks),period)
 
 
 def calculate(program, plan):

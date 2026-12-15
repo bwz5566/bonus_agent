@@ -149,3 +149,49 @@ def test_read_only_questions_in_web(tmp_path):
     answer=post(c,store,url+'/analysis',data)
     assert answer.status_code==200 and '9.00' in answer.json()['answer']
     assert cs.sha256(out/'case.json')==digest
+
+
+def test_unchanged_rejection_goes_to_repair_instead_of_repeating_coverage(tmp_path):
+    class IncorrectTarget(Script):
+        def respond(self,node,data):
+            response=super().respond(node,data)
+            if node=='award/goal':
+                response['reason']='本轮说明 '+str(self.calls.count('award/goal'))
+                if self.calls.count('award/goal')>=3:
+                    self.mode='direct'
+                    response['mode']='direct'
+            if node=='award/coverage' and self.mode=='summary':
+                return dict(status='REVISE',reason='需要按个人归属',redo='goal')
+            return response
+    script=IncorrectTarget()
+    run,out=launch(tmp_path,script)
+    result=run()
+    assert result.status=='AWAITING_TOTAL_CONFIRMATION',result.error
+    assert script.calls.count('award/coverage')==2
+    assert script.calls.count('award/goal')==3
+    state=revision.state_of(cs.load_case(out))
+    assert state['adaptive_basis_contract']['parts']['goal']['mode']=='direct'
+
+
+def test_employee_grouping_repairs_an_extra_batch_key(tmp_path):
+    class SplitGroups(Script):
+        def respond(self,node,data):
+            response=super().respond(node,data)
+            if node=='award/goal':
+                response.update(grain='group',group_by=['负责人'])
+            if node=='award/binding':
+                response['keys']=['C'] if 'correct' in data else ['A','C']
+            if node=='award/formula':
+                response['metrics']['raw']=dict(label='批次原值',expr='S1.B*0.1',sources=['R1'])
+                response['metrics']['award']['expr']='round(sum(raw),2)'
+            return response
+    script=SplitGroups('direct')
+    run,out=launch(tmp_path,script)
+    result=run()
+    assert result.status=='AWAITING_TOTAL_CONFIRMATION',result.error
+    state=revision.state_of(cs.load_case(out))
+    basis=state['basis_view']
+    assert len(basis['projects'])==2 and basis['checks']['population_rows']==3
+    assert script.calls.count('award/binding')==2
+    assert script.calls.count('award/goal')==1
+    assert script.calls.count('award/formula')==1
