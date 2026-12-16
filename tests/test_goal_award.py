@@ -197,3 +197,42 @@ def test_employee_grouping_repairs_an_extra_batch_key(tmp_path):
     assert script.calls.count('award/binding')==2
     assert script.calls.count('award/goal')==1
     assert script.calls.count('award/formula')==1
+
+
+def test_formula_corrects_a_false_lookup_limitation_without_rebinding(tmp_path):
+    class UnsupportedLookup(Script):
+        def respond(self, node, data):
+            if node=='award/formula':
+                if 'correct' not in data:
+                    return dict(redo='binding',reason='没有拼接键，无法同时按两个条件匹配')
+                assert 'lookup_tests' in data['correct']['counterexample']['identified']
+            return super().respond(node, data)
+
+    script=UnsupportedLookup()
+    run,out=launch(tmp_path,script)
+    assert run().status=='AWAITING_TOTAL_CONFIRMATION'
+    assert script.calls.count('award/binding')==1
+    assert script.calls.count('award/formula')==2
+
+
+def test_verified_binding_failure_stops_with_reason_and_no_workbook(tmp_path):
+    class MissingColumn(Script):
+        def respond(self,node,data):
+            if node=='award/formula':
+                return dict(redo='binding',change='add',field='S1.B',reason='缺少计奖额')
+            result=super().respond(node,data)
+            if node=='award/binding':
+                del result['bindings']['S1']['columns']['B']
+            return result
+
+    script=MissingColumn()
+    run,out=launch(tmp_path,script)
+    response=run()
+    assert response.status=='FAILED'
+    assert '缺少计奖额' in response.error and 'KeyError' not in response.error
+    assert not (out/'总额预核算.xlsx').exists()
+    state=revision.state_of(cs.load_case(out))
+    assert not state.get('technical_traceback')
+    assert state['adaptive_diagnostic']['details']['stage']=='binding'
+    assert list(state['award_drafts'])==['binding']
+    assert script.calls.count('award/binding')==script.calls.count('award/formula')==3

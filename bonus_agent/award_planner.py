@@ -11,6 +11,7 @@ import json
 
 from bonus_agent.adaptive_audit import deep_receipt, review_evidence
 from bonus_agent.award_sources import Evidence, bind, binding_stats
+from bonus_agent.award_probes import lookup_alternatives, lookup_probes, normalized_tables
 from bonus_agent.commission_sources import ChainError
 from bonus_agent.recovery import fingerprint
 from bonus_core.engine.adaptive import ProgramError, contract
@@ -20,22 +21,24 @@ from bonus_core.engine.award_plan import build, calculate, require
 VERSION='award_plan_v1'
 OWNER={'goal':'scope_mapping','binding':'reference_mapping','formula':'project_policy'}
 LABEL={'goal':'核对本次要交付的结果','binding':'核对原表、字段和明细粒度','formula':'编制公式并用全部明细试算'}
-GOAL="""只规划本次要求交付什么。outputs只列可相加的独立组成项，程序自动计算合计及总和，禁止把总和再次作为一项。例如甲包、乙包及合计只填甲包和乙包。返回对象字段 mode、grain、outputs、rules、tables、reason。outputs为独立奖金项名称数组，rules和tables均为真实编号数组，reason简述原文依据。先判断是否需要给出个人金额，其次判断在哪一层计算。
+GOAL="""只规划本次要求交付什么。outputs只列可相加的独立组成项，程序自动计算合计及总和，禁止把总和再次作为一项。例如甲包、乙包及合计只填甲包和乙包。返回对象字段 mode、grain、outputs、rules、tables、reason。mode 必须且只能是 summary、direct、distribution 之一。outputs为独立奖金项名称数组，rules和tables均为真实编号数组，reason简述原文依据。先判断是否需要给出个人金额，其次判断在哪一层计算。
 grain为row逐笔核算，或group按同一对象多行归集计算。direct=按人员编号或姓名核算个人金额，按人汇总也必须用direct，即使没有再分配步骤。summary仅在完全不要求个人金额时使用。
 若grain=group，还要给group_by，逐项列出原文要求的分组字段在主表的真实表头。比如按学员编号汇总多笔、按学员分别出金额，选择direct和group，group_by只列学员编号，不加明细流水号。
 distribution=涉及奖金再分配、角色拆分、多重扣留去向、定制报表或复杂人员层计算，交给分配引擎。按本次明确范围决定，制度同时提到其他奖或更远的流程不代表本次都要做。
-rules列出必须给公式节点的原文ID，包括适用条件、排除、例外、计算、口径、舍入及实际勾选。tables列出所需的所有原始数据表和原生费率表ID。
+rules列出必须给公式节点的原文ID，包括适用条件、排除、例外、计算、口径、舍入及实际勾选。简短的答复必须同时列出它所回答的问题、适用对象和条件。tables列出所需的所有原始数据表和原生费率表ID。
 本批经核实的答复将自动传给后续节点。空白模板、未勾选选项和问题描述不属于生效规则。具体费率表行、数据匹配和计算留给下游。"""
 BIND="""只选择实际消耗的物理字段及明细粒度。返回 {"main":"S1","keys":["A","B"],"bindings":{"S1":{"header":1,"columns":{"A":["原表头","text"],"B":["日期","date"],"C":["金额","number"]}}}}。
 head按列列出前4行，rows为原表行，header从1计数。逐行可用技术键ROW，其他键会按相同键聚合。区分真实单据和重复明细，不得靠去重抹平冲突。
 row粒度下避免选择非唯一的组合，重复记录会造成冲突或遗漏。text保留格式及前导零，date用于日期，number保留原数值，带%文本自动转比例，小数百分比原值不再缩放。percent专用于全列已经有百分号或真实Excel百分比格式。percent_points仅用于已知裸百分数如25代表25%。同列混合数值及不计奖文字用mixed。
-连接键类型须一致，实际映射表优先，不要猜测同名或别名。原生T表也用列字母。不要绑定无关公式列。缺表请返回 {"redo":"goal","reason":"原文及缺表编号"}。"""
+连接键类型须一致，核对原表同名列，实际映射表优先，不要猜测同名或别名。原生T表也用列字母，逐列查看末尾是否有特殊文字。percent_with_text 指出了同时包含百分比和文字的物理列，保留两种原值用 mixed。仅把数据源编号放在bindings内，不得在最外层重复。不要绑定无关公式列。缺表请返回 {"redo":"goal","reason":"原文及缺表编号"}。"""
 LANGUAGE="""用简短表达式，数字用普通十进制，文本用单引号，布尔值True/False。先定义可复用中间指标，再引用变量。主表 S1.C 指本组唯一值。sum(S1.C)、avg(S1.C)、sum(S1.C*S1.D) 和 sum(逐行变量) 在本组聚合。不能嵌套汇总。in_period(S1.D) 只传一列实际日期，程序自动使用当前期间；year_month返回YYYYMM。
-get(S2.D,A=S1.B,C=level) 精确匹配一个值，允许重复且结果相同，找不到会报错。每张表有数字列ROW代表真实行号。sum_by(S1.C,B=S1.B) 跨全部筛选后主表按字段匹配汇总，其他表按全表；min_by/max_by/count_by/avg_by/has同样写法。匹配条件左边仅列字母，右边要类型一致。
+get(S2.D,A=S1.B,C=level) 同时按A、C两列精确匹配，条件可以更多，不需要拼接列。允许重复且结果相同，找不到会报错。每张表有数字列ROW代表真实行号。sum_by(S1.C,B=S1.B) 跨全部筛选后主表按字段匹配汇总，其他表按全表；min_by/max_by/count_by/avg_by/has同样写法。匹配条件左边仅列字母，右边要类型一致。
 支持 + - * / == != < <= > >= and or not in ['甲','乙']，IF(条件,真值,假值)，CASE(条件1,值1,条件2,值2,默认值)，max,min,abs,round(数,位数),is_missing,concat,days_between(起,止),months_between,year_month,in_period(日期)。IF和CASE只计算选中分支。"""
 FORMULA="""仅编制可执行的计算图，不填实算金额。返回 {"where":"in_period(S1.B)","sources":["R1"],"metrics":{"amount":{"label":"奖项名称","expr":"round(S1.C*0.01,2)","sources":["R1"]}},"outputs":["amount"],"digits":2,"checks":[{"expr":"...","message":"具体检查不成立","sources":["R1"]}]}。
-where为行级布尔表达式，只用主表字段，明确期间和剔除规则。sources对应本案真实原文、表或答复ID。outputs是可相加的奖金项变量，label依次严格等于目标名称，不要重复加入总计。digits是汇总精度，明细舍入仅按原文显式round。direct另写person为归属姓名/唯一标识的指标名。checks可为空，每条应是有真实依据的恒成立关系。
-费率尽量按条件从实际表格读取。凡有例外都需要落到分支，不能复制样例金额、把缺失当零或把技术问题推给用户。若缺列或错误的粒度，返回 {"redo":"binding","reason":"具体列和依据"}，目标错误用goal。"""
+where为行级布尔表达式，只用主表字段，明确期间和剔除规则。只按照明确排除条款筛选，对照表中的编号本身不代表排除，不要枚举样本名单。sources对应本案真实原文、表或答复ID。outputs是可相加的奖金项变量，label依次严格等于目标名称，不要重复加入总计。digits是汇总精度，明细舍入仅按原文显式round。direct另写person为归属姓名/唯一标识的指标名。checks可为空，每条应是有真实依据的恒成立关系。
+费率尽量按条件从实际表格读取。凡有例外都需要落到分支，不能复制样例金额、把缺失当零或把技术问题推给用户。关联时优先按真实对照表查找，禁止自行猜测编码转换。先引用已定义的指标，不要将其表达式展开重写，孤立指标会被拒绝。
+normalized 为小表全部绑定值，按此精确匹配，mixed 中百分比已转为数值，特殊文字须按规则分支。大表只展示样本，不代表只有这些值。lookup_tests 是程序对未筛选主表所做的查表试验，usable 为能取得唯一非空值的明细数。核对键的业务含义后可使用相应表达式，不代表必须采用。派生等级、分组统计应编制指标，不要求原表有现成列。
+若绑定真的需要修改，返回 {"redo":"binding","change":"add","field":"S1.D","reason":"原文及需要的表头"}。change 可选 add 增加实际列、type 更正列类型、main 改主表、keys 改分组键（后两项不用field）。用错表或查表条件时先改公式。目标错误用goal。"""
 REVIEW="""只独立复核当前给出的部分。按真实的本次要求、已确认答复和实际生效条款判断。未选项、未填写备选栏不生效。无需用户回答已明确、可从原表算出、或本批数据未触发的假设。
 通过返回 {"status":"PASS","reason":"核验依据和结论"}。错误返回 {"status":"REVISE","redo":"goal或binding或formula","reason":"实际反例及影响","repair_advice":{"cause":"原因","change":"纠正办法","checks":["复验条件"]}}。
 只有确实改变本次金额或归属的业务歧义才返回 {"questions":[问题]}。"""
@@ -54,8 +57,9 @@ def _decision_digest(contract):
 def _validate_goal(ev, goal):
     contract(goal,required=('mode','outputs','rules','tables','reason'),optional=('grain','group_by'),label='核算目标')
     require(goal.get('grain','row') in ('row','group'),'请明确逐行核算还是多行聚合。')
-    require(goal['mode'] in ('summary','direct','distribution') and isinstance(goal['reason'],str)
-            and goal['reason'].strip(),'需要说明实际交付范围和原文依据。')
+    require(goal['mode'] in ('summary','direct','distribution'),
+            f"mode={str(goal['mode'])[:60]} 无效。团队或总额选 summary，直接到人选 direct，另需拆分选 distribution。")
+    require(isinstance(goal['reason'],str) and goal['reason'].strip(),'需要说明实际交付范围和原文依据。')
     if goal.get('grain')=='group' and 'group_by' in goal:
         by=goal.get('group_by')
         require(isinstance(by,list) and by and all(isinstance(k,str) and k.strip() for k in by),
@@ -132,6 +136,10 @@ class DistributionRequired(Exception):
     """Switch engines before publishing any amount."""
 
 
+class RepairExhausted(ProgramError):
+    """Stop once. A terminal repair decision is not another model response."""
+
+
 class Replan(Exception):
     pass
 
@@ -145,6 +153,9 @@ class AwardPlanner:
         self.cache=state.setdefault('award_steps',{})
         self.failures=state.setdefault('award_corrections',{})
         self.drafts=state.setdefault('award_drafts',{})
+        # Older failed checkpoints could contain a translated display label as a key.
+        for label in LABEL.values():
+            self.drafts.pop(label,None)
         self.attempts=Counter()
         self.goal=None
         self._bound=None
@@ -160,7 +171,8 @@ class AwardPlanner:
             if isinstance(formula,dict) and isinstance(formula.get('expr'),str):
                 try:identity={'failed_expression':ast.dump(ast.parse(formula['expr'].strip(),mode='eval'))}
                 except (SyntaxError,RecursionError,ValueError,OverflowError):pass
-        symptom=issue.get('details') or {}
+        symptom=issue.get('details')
+        if not isinstance(symptom,dict):symptom={}
         # A reworded rejection or a changed rationale isn't a new plan.
         token=fingerprint([self.ev.key,stage,identity,issue.get('metric'),issue.get('kind'),
                            symptom.get('column'),symptom.get('stage'),issue.get('redo')])
@@ -173,8 +185,11 @@ class AwardPlanner:
         self.event('award/'+stage+'/纠正',False,{'message':LABEL[stage],'problem':issue,'identical_failures':repeats})
         if repeats>=3 or self.attempts[stage]>=8:
             reason=issue.get('identified') or issue.get('reason','')
-            raise ProgramError(f'在“{LABEL[stage]}”未能继续。{reason} 已保留上次可核验的步骤，未发布疑似错误金额。',
-                owner=OWNER[stage],details={'task':stage,'cause':issue,'repeats':repeats,'stage':LABEL[stage]})
+            raise RepairExhausted(f'在“{LABEL[stage]}”未能继续。{reason} 已保留上次可核验的步骤，未发布疑似错误金额。',
+                owner=OWNER[stage],kind='repair_exhausted',metric=issue.get('metric'),
+                location=issue.get('location'),dataset=issue.get('dataset'),
+                details={'task':stage,'stage':stage,'stage_label':LABEL[stage],'cause':issue,
+                         'failure_code':'award_repair_exhausted','repeats':repeats,'attempts':self.attempts[stage]})
         raise Replan()
 
     def _questions(self,response,stage):
@@ -195,6 +210,26 @@ class AwardPlanner:
                     self.state.setdefault('award_question_steps',{})[added['id']]=stage
         raise ProgramError('待确认的业务问题未成功登记。',owner=OWNER[stage])
 
+    def _binding_change(self,request):
+        """Ask the formula author for an actionable change before discarding a valid mapping."""
+        binding=self.cache['binding']['result']
+        change=request.get('change')
+        if change in ('main','keys'):
+            return
+        field=request.get('field')
+        hint=('已有绑定继续有效。可用 get(结果列,A=条件一,C=条件二) 同时按多列查表，'
+              '无需拼接。查看 lookup_tests 的实际匹配和 normalized 的完整小表。'
+              '请修正公式，或用 change 和 field 指明实际需要修改的绑定。')
+        require(isinstance(field,str) and field.count('.')==1 and change in ('add','type'),
+                hint,requested_change=request.get('reason'))
+        table,col=field.split('.')
+        cols=binding['bindings'].get(table,{}).get('columns',{})
+        if change=='type':
+            require(col in cols,f'{field} 未绑定，不能更改其类型。'+hint)
+            return
+        require(col not in cols and col!='ROW',f'{field} 已有绑定。'+hint)
+        require(self.ev.has_column(table,col),f'原件中未找到 {field}。'+hint)
+
     def _propose(self,stage,data,prompt,validate):
         digest=fingerprint([VERSION,stage,data,prompt,self.model.name])
         record=self.cache.get(stage,{})
@@ -207,16 +242,17 @@ class AwardPlanner:
             if repair.get('evidence')==self.ev.key:
                 payload['correct']=repair
                 prompt+='\n纠正实际反例，保留已经核对的其他规则，交回当前节点修正后的完整对象。'
-            if repair.get('evidence')==self.ev.key:
                 prompt+='\n重点查看 correct.counterexample。若反例成立必须改变实际字段，单改reason不产生变化。'
             result=self.ask(self.model,'award/'+stage,payload,prompt+INTERACTIVE,owner=OWNER[stage],
-                            answer_ids=set(),think=bool(repair) and self.attempts[stage]>=2)
+                            answer_ids=set(),think=bool(repair) and (stage=='formula' or self.attempts[stage]>=2))
         try:
             require(isinstance(result,dict),'本节点需要一个JSON对象。')
             self._questions(result,stage)
             if result.get('redo') in tuple(OWNER) and result.get('reason'):
                 destination=result['redo']
                 if destination in self.cache and list(OWNER).index(destination)<list(OWNER).index(stage):
+                    if stage=='formula' and destination=='binding':
+                        self._binding_change(result)
                     self._repair(destination,self.cache[destination]['result'],result)
                 raise ProgramError(str(result['reason']))
             if stage=='binding':
@@ -228,11 +264,26 @@ class AwardPlanner:
                     # The reviewer has already seen this exact financial decision.
                     # Keep the concrete objection when escalating the producer.
                     self._repair(stage,result,repair['counterexample'])
+        except RepairExhausted:
+            raise
         except ProgramError as exc:
             destination=exc.details.get('stage',stage)
-            if stage=='formula' and (exc.owner=='scope_mapping' and exc.details.get('column')
-                    or exc.dataset=='$project' and exc.kind=='duplicate'):
-                destination='binding'
+            if not isinstance(destination,str) or destination not in tuple(OWNER)[:list(OWNER).index(stage)+1]:
+                destination=stage
+            if stage=='formula':
+                if self._bound and exc.details.get('failure_code')=='lookup_empty':
+                    alternatives=lookup_alternatives(self._bound[1][0],exc.dataset,exc.details.get('match_values'))
+                    if alternatives:
+                        exc.details.update(other_keys_equal=alternatives,
+                            correction='保持其余条件不变，原表这一列有这些实际取值。按原文分别构造各表的匹配值，不要擅自选近似值。')
+                if exc.dataset=='$project' and exc.kind=='duplicate':
+                    destination='binding'
+                elif exc.owner=='scope_mapping' and exc.details.get('column'):
+                    table,col=exc.details.get('table'),exc.details['column']
+                    if self.ev.has_column(table,col):
+                        destination='binding'
+                    else:
+                        exc.details['correction']='原表没有这个物理列。请改用实际绑定的字段和 lookup_tests 中可查到的列，核对取数表。'
             if destination!=stage:
                 failed=exc.details
                 failed['failed_step']=stage
@@ -265,7 +316,7 @@ class AwardPlanner:
                 require(isinstance(reason,str) and reason.strip(),'复核应说明真实依据。')
                 if response.get('status')=='REVISE':
                     target=response.get('redo',stage)
-                    require(isinstance(target,str) and target in self.cache,'请指出实际责任节点。')
+                    require(isinstance(target,str) and target in OWNER and target in self.cache,'请指出实际责任节点。')
                     self._repair(target,self.cache[target]['result'],response)
                 require(response.get('status')=='PASS' and not any(response.get(k) for k in
                         ('redo','patches','repair_advice','replacement','findings')),'有异议应退回纠正，只有全部核对无误才能通过。')
@@ -282,6 +333,8 @@ class AwardPlanner:
                 receipts[node]=receipt
                 self.event(node,True,receipt)
                 return
+            except RepairExhausted:
+                raise
             except ProgramError as exc:
                 feedback={'invalid_previous_response':response,'please_correct':exc.diagnostic()}
         raise ProgramError('复核未能提供有效结论。'+feedback['please_correct']['identified'],owner=OWNER[stage],details=feedback)
@@ -324,6 +377,8 @@ class AwardPlanner:
             require(sorted(keys)==sorted(self.goal['group_by']),
                     '分组键与交付对象不一致，增加流水号、金额或日期可能把同一组拆开。请按原文要求绑定分组字段。若原定分组有误请退回goal。',
                     actual=keys,expected=self.goal['group_by'])
+        self._probes={'normalized':normalized_tables(result,record['main']),
+                      'lookup_tests':lookup_probes(result,record['main'])}
         self._bound=stamp,(result,stats)
         return result,stats
 
@@ -343,12 +398,20 @@ class AwardPlanner:
         task={k:v for k,v in goal.items() if k!='reason'}
         base={'period':ev.period,'award':ev.target,'organization':ev.scope,'request':ev.notes,'rules':rules,
               'answers':ev.answers,'goal':task}
+        form_context=ev.question_context(rules)
+        if form_context:
+            base['question_context']=form_context
         binding,(inputs,stats)=self._propose('binding',{**base,'tables':tables,'answers':relevant('binding')},BIND,self._bind)
         selected={sid:ev.tables[sid] if sid in ev.tables else {c:ev.sheets[sid]['head'][c] for c in b['columns']}
                   for sid,b in binding['bindings'].items()}
-        refs=sorted(set(rules)|set(binding['bindings'])|set(ev.answers))
-        packet={**base,'binding':binding,'selected':selected,'profile':stats}
+        context_refs=set(form_context)
+        for section in form_context.values():
+            context_refs.update(section['context'])
+        refs=sorted(set(rules)|set(binding['bindings'])|set(ev.answers)|context_refs)
+        packet={**base,'binding':binding,'selected':selected,'profile':stats,**self._probes}
         brief=FORMULA
+        if form_context:
+            brief+='\nquestion_context 把短答复与同一原件中的原题放在一起。按问题限定的对象、条件、奖金项处理，不能只在 sources 引用结论。未勾选和占位项不生效。对例外用 checks 检验触发条件下的实际金额或比例。'
         if goal['mode']=='direct':
             brief+='\n当前需要每人的金额。person与outputs同级，必须引用独立的文本型人员标识指标。按人员分组后到分可用round(sum(逐行原值),2)。每笔一条时保留实际精度，程序会按人累计再按digits舍入。'
         else:
@@ -358,7 +421,7 @@ class AwardPlanner:
         parts=dict(version=VERSION,period=ev.period,goal=goal,binding=binding,formula=formula,refs=refs,evidence=ev.key)
         self.state['adaptive_basis_contract']={'native':VERSION,'parts':parts,
             'source_reader_version':ev.catalog.reader_version,'material_source_proof':self.state['material_source_proof']}
-        self.state['adaptive_rule_sources']={k:ev.catalog.blocks[k] for k in rules if k in ev.catalog.blocks}
+        self.state['adaptive_rule_sources']={k:ev.catalog.blocks[k] for k in refs if k in ev.catalog.blocks}
         evidence={k:{'id':k,'quote':block['text']} for k,block in self.state['adaptive_rule_sources'].items()}
         self.state['specs']={'scope_mapping':goal,'reference_mapping':binding,'project_policy':{**formula,'evidence':evidence},
                              'coefficient_policy':{'outputs':formula['outputs']},'hold_policy':{'mode':goal['mode']}}
@@ -375,9 +438,9 @@ class AwardPlanner:
         self.delivery={'key_columns':binding['keys'],'key_labels':[inputs.datasets[binding['main']].fields[k]['label'] for k in binding['keys']],
             'components':list(basis['components']),'workbook_totals':list(basis['totals']),
             'separate_grand_total':'奖金合计','details':list(basis['metric_fields'].values()),'personal':goal['mode']=='direct'}
-        self._review('award/coverage',{**overview,'chosen':task,'used_tables':list(binding['bindings']),
+        self._review('award/coverage',{**overview,'answers':ev.answers,'chosen':task,'used_tables':list(binding['bindings']),
             'actual_delivery':self.delivery},
-            '按actual_delivery的实际汇总表头、明细和归属层级核对交付范围。chosen.outputs仅列独立金额组成，程序在workbook_totals另列合计。只检查规则、必要数据表和交付内容有无实质遗漏，费率和公式由后续审核。指出具体漏项编号。','goal')
+            '先核对本批答复和明确的交付边界，区分应计金额、当期发放和后续分配。若确实没有说明且影响本期，先提问要计算哪一种，并用同一笔金额举例，不能直接要求用户证明不涉及某种情况。按actual_delivery的实际汇总表头、明细和归属层级核对交付范围。chosen.outputs仅列独立金额组成，程序在workbook_totals另列合计。只检查规则、必要数据表和交付内容有无实质遗漏，费率和公式由后续审核。指出具体漏项编号。','goal')
         return program,basis,{},inputs,{}
 
     def build_basis(self):
@@ -389,7 +452,7 @@ class AwardPlanner:
         try:
             if settlement is None:
                 data={**self.packet,'formula':self.formula,'trial':self.report,'actual_delivery':self.delivery}
-                self._review(node,data,'从所附原表和规则复算关键样本，检查筛选、连接、例外和金额。逐项核对计算输出是否与原文要求的每一项对应，不得漏算或重复相加。trial.totals包含程序另行计算的奖金合计，outputs只列可相加的分项。主键定义在binding。'+LANGUAGE,'formula')
+                self._review(node,data,'先将 question_context 中的每个原题与实际答复、公式分支逐一对照。仅引用答复编号不代表实现了条件。根据原题构造一个触发例外的小例子，核对各项金额，遗漏须退回 formula。再从所附原表和规则复算关键样本，检查筛选、连接、例外和金额。逐项核对计算输出是否与原文要求的每一项对应，不得漏算或重复相加。trial.totals包含程序另行计算的奖金合计，outputs只列可相加的分项。主键定义在binding。'+LANGUAGE,'formula')
             else:
                 data={'goal':self.goal,'period':self.ev.period,'answers':self.ev.answers,'rules':self.packet['rules'],'actual_delivery':self.delivery,
                       'formula':self.formula,'confirmed':self.report['totals'],'result':{k:v for k,v in settlement.items() if k not in ('rows','parameter_evidence')}}

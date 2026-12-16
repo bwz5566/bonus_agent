@@ -1,0 +1,148 @@
+"""Regression cases for routing a failed lookup to the responsible stage."""
+from decimal import Decimal
+from types import SimpleNamespace
+
+import pytest
+from bonus_agent.award_planner import AwardPlanner, LABEL, RepairExhausted, _validate_goal
+from bonus_agent.award_probes import normalized_tables, lookup_probes
+from bonus_agent.award_sources import Evidence
+from bonus_core.engine.adaptive import Dataset, Inputs, ProgramError, Record
+from bonus_core.engine.award_plan import build, calculate
+
+
+def dataset(cols, rows):
+    fields = {c: dict(label=c, kind=k) for c, k in cols.items()}
+    return Dataset(fields, tuple(Record(dict(zip(cols,row)), str(i)) for i,row in enumerate(rows)))
+
+
+def example():
+    return Inputs({
+        'S1': dataset(dict(X='text', Y='text'), [('01','a'), ('02','b'), ('03','b'), ('04','a')]),
+        'S4': dataset(dict(F='text', U='text'), [('01','I'),('02','II'),('03','III'),('04','IV')]),
+        'T6': dataset(dict(Q='text', Z='text', N='mixed'), [
+            ('I','a',Decimal('0.04')), ('I','a',Decimal('0.04')), ('I','b',Decimal('0.08')),
+            ('II','b',Decimal('0.05')), ('III','b',Decimal('0.02')), ('IV','a',Decimal('0.03')),
+            ('V','c','未参加')])})
+
+
+def test_composite_lookup_probe_agrees_with_execution():
+    inputs = example()
+    probe = lookup_probes(inputs, 'S1')['T6'][0]
+    assert probe == dict(expr='get(T6.N,Q=get(S4.U,F=S1.X),Z=S1.Y)', usable=4,
+                         conflicting=0, blank_result=0, unmatched=0)
+    small = normalized_tables(inputs, 'S1')
+    assert small['T6']['rows'][4] == ['III','b',Decimal('0.02')]
+    assert small['T6']['rows'][-1][-1] == '未参加'
+    assert 'T6' not in normalized_tables(inputs, 'S1', budget=10)
+    plan = dict(main='S1', keys=['X'], where='True', sources=['R1'], outputs=['n'],digits=2,
+                metrics={'n':dict(expr=probe['expr'],label='奖金',sources=['T6'])})
+    result = calculate(build(inputs,plan,'2027-01',{'R1','T6'}),plan)
+    assert result['totals']['奖金合计'] == Decimal('0.14')
+
+
+def test_probe_reports_ambiguity_blanks_and_missing_separately():
+    inputs = example()
+    ref = inputs.datasets['T6']
+    inputs.datasets['T6'] = dataset(dict(Q='text', Z='text', N='mixed'),[
+        ('I','a',Decimal('1')),('I','a',Decimal('2')),('II','b',None),('IV','a',Decimal('0'))])
+    probe = lookup_probes(inputs, 'S1')['T6'][0]
+    assert [probe[k] for k in ('usable','conflicting','blank_result','unmatched')] == [1,1,1,1]
+    inputs.datasets['T6'] = ref
+    inputs.datasets['S4'] = dataset(dict(F='text', U='text'), [('01','I'),('01','II')])
+    assert all('get(S4.' not in p['expr'] for p in lookup_probes(inputs,'S1')['T6'])
+
+
+@pytest.fixture
+def planner():
+    catalog = SimpleNamespace(tables={}, blocks={}, sheets={})
+    state = dict(period='2027-01', questions=[], receipts={}, award_drafts={LABEL['binding']:{}})
+    events = []
+    llm = SimpleNamespace(name='fake')
+    p = AwardPlanner(catalog,state,None,llm,llm,lambda *args:events.append(args),None)
+    p.cache['binding'] = dict(result={'main':'S1','keys':['A'],'bindings':{'S1':{'columns':{'A':['单号','text']}}}})
+    p.ev.tables['S1'] = dict(columns=['A','B'])
+    p.log = events
+    return p
+
+
+@pytest.mark.parametrize('review',[False,True])
+def test_terminal_error_is_reported_once_at_original_owner(planner, review):
+    p = planner
+    p.attempts['binding']=7
+    calls = []
+    def ask(*args, **kw):
+        calls.append(args[1])
+        return dict(status='REVISE', redo='binding', change='add', field='S1.B', reason='需要原表金额列')
+    p.ask = ask
+    with pytest.raises(RepairExhausted, match='需要原表金额列') as err:
+        if review:
+            p._review('award/coverage',{},'','goal')
+        else:
+            p._propose('formula',{},'',None)
+    assert err.value.details['stage']=='binding'
+    assert err.value.details['attempts']==8
+    assert list(p.drafts)==['binding']
+    assert len(calls)==1
+    assert len([e for e in p.log if not e[1]])==1
+
+
+@pytest.mark.parametrize('request_body', [
+    dict(reason='不支持组合键'), dict(reason='增加已存在的字段',change='add',field='S1.A'),
+    dict(reason='需要不存在的拼接列',change='add',field='S1.X'),
+    dict(reason='改未绑定列类型',change='type',field='S1.B')])
+def test_unverified_binding_redo_stays_with_formula_author(planner,request_body):
+    p=planner
+    p.ask=lambda *a,**k:dict(redo='binding',**request_body)
+    from bonus_agent.award_planner import Replan
+    with pytest.raises(Replan):
+        p._propose('formula',{},'',None)
+    assert 'binding' in p.cache and list(p.drafts)==['formula']
+    assert 'lookup_tests' in p.drafts['formula']['counterexample']['identified']
+
+
+def test_bad_mode_has_a_specific_remedy():
+    with pytest.raises(ProgramError, match='mode=award.*summary'):
+        _validate_goal(None, dict(mode='award',reason='团队奖',rules=['R1'],tables=['S1'],outputs=['奖金']))
+
+
+def test_short_answer_stays_with_its_question_but_does_not_authorize_options():
+    blocks = {
+        'R5': ('口径.docx','11','1. 试用期入职人员如何计算季度奖？'),
+        'R6': ('口径.docx','12','只针对本季度新入职的人员。'),
+        'R7': ('口径.docx','13','☐ 按全额发放'),
+        'R9': ('口径.docx','15','按40%计算'),
+        'R10': ('口径.docx','16','2. 是否为主管额外加分？'),
+        'R11': ('口径.docx','17','不加'),
+        'R12': ('别的.docx','18','适用其他条件'),
+        'R13': ('口径.docx','30','备注')}
+    catalog=SimpleNamespace(tables={},sheets={},blocks={
+        k:dict(file=f,where=w,text=t) for k,(f,w,t) in blocks.items()})
+    ev=Evidence(catalog,dict(period='2027-06'))
+    ctx=ev.question_context(['R9','R11','R12','R13'])
+    assert ctx['R5']['selected']==['R9']
+    assert ctx['R5']['context']=={'R6':blocks['R6'][2]}
+    assert ctx['R10']['selected']==['R11']
+    assert 'R7' not in str(ctx)
+
+
+def test_more_complete_map_wins_over_same_named_but_partially_matching_column():
+    inputs=example()
+    inputs.datasets['S1']=dataset(dict(X='text', Y='text'), [('01','a'),('02','b'),('III','b'),('04','a')])
+    inputs.datasets['S1'].fields['X']['label']='Q'
+    inputs.datasets['S4']=dataset(dict(F='text',U='text'), [('01','I'),('02','II'),('III','III'),('04','IV')])
+    probe=lookup_probes(inputs,'S1')['T6'][0]
+    assert probe['expr']=='get(T6.N,Q=get(S4.U,F=S1.X),Z=S1.Y)'
+    assert probe['usable']==4
+
+
+def test_candidates_keep_every_other_key_and_never_rewrite_the_input():
+    from bonus_agent.award_probes import lookup_alternatives
+    inputs=example()
+    failed={'Q':'I','Z':'missing'}
+    alternatives=lookup_alternatives(inputs,'T6',failed)
+    assert alternatives=={'Z':['a','b']}
+    assert failed=={'Q':'I','Z':'missing'}
+    assert lookup_alternatives(inputs,'T6',{'Q':'X','Z':'missing'})=={}
+    assert lookup_alternatives(inputs,'T6',{'Q':'missing','Z':'a'})=={'Q':['I','IV']}
+    assert lookup_alternatives(inputs,'bad',failed)=={}
+    assert lookup_alternatives(inputs,'T6',{'BAD':'a'})=={}

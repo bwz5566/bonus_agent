@@ -78,7 +78,17 @@ def describe_adaptive_failure(diagnostic):
     cause='当前步骤产生了不符合验收条件的结果或定义。'
     problem=text or '该步骤尚未取得通过回执。';example=''
     steps=['先核对当前实际原文、字段及计算依赖。','只修改有实际反例的责任合同，再运行全部受影响对象的检查。']
-    if code in ('award_scope_shard_proof','award_scope_unit_too_large','award_scope_mixed_group'):
+    if code=='award_repair_exhausted':
+        category='program'
+        failed=d.get('cause') if isinstance(d.get('cause'),dict) else {}
+        stage=d.get('stage_label') or '当前步骤'
+        title=f'“{stage}”没能通过检查，已停止重复尝试。'
+        cause='程序连续修改后仍未通过验证，目前没有证据说明需要改动业务材料。'
+        problem=_show(failed.get('identified') or failed.get('reason') or text,500)
+        facts.append(f'这一步已纠正 {d.get("attempts",0)} 次，同一方案被退回 {d.get("repeats",0)} 次。')
+        if diagnostic.get('location'):facts.append('原表位置为 '+_show(diagnostic['location'],180))
+        steps=['保留已核对的步骤和本批答复，按最后一个失败原因修改取数或公式。','重新试算并独立核对，确认金额之前不会生成正式结果。']
+    elif code in ('award_scope_shard_proof','award_scope_unit_too_large','award_scope_mixed_group'):
         title='实际制度规则组尚未取得完整、相互一致的适用范围证据。'
         cause=text;problem='不能因为原文太长或分段结论不同，就省略规则、删掉表格行或把另一奖项纳入本奖。'
         if d.get('actual_unit'):facts.append('实际原文单元：'+_show(d['actual_unit']))

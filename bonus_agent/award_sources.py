@@ -195,6 +195,15 @@ class Evidence:
             if t.sheet_name:continue
             self.tables[tid]=dict(file=t.file,location=t.location(1,1),columns=[letter(j+1) for j in range(max(map(len,t.rows)))],
                                   rows=_native_rows(t))
+            table=self.tables[tid]
+            mixed=[]
+            for j,col in enumerate(table['columns']):
+                values=[r[j] for r in table['rows'][1:] if j<len(r) and r[j]]
+                if (any(v.endswith(('%','％')) and isinstance(_scalar(v,'mixed'),Decimal) for v in values)
+                        and any(isinstance(_scalar(v,'mixed'),str) for v in values)):
+                    mixed.append(col)
+            if mixed:
+                table['percent_with_text']=mixed
             self.where[tid]=t.location(1,1)
         self.refs=set(self.where)-set(self.context)
         self.key=fingerprint([self.target,self.period,self.scope,self.notes,state.get('files'),state.get('source_order'),
@@ -210,6 +219,51 @@ class Evidence:
                 'sheets':{k:{'file':v['file'],'sheet':v['sheet'],'rows':v['rows'],
                             'headers':{c:x[0] for c,x in v['head'].items()}} for k,v in self.sheets.items()},
                 'tables':{k:{**v,'rows':v['rows'][:2],'count':len(v['rows'])} for k,v in self.tables.items()}}
+
+    def question_context(self, ids):
+        """Keep a form answer with the nearby question it answers.
+
+        The surrounding text is context only. Never promote options, examples
+        or another document's paragraphs to financial decisions.
+        """
+        groups={}
+        active={}
+        selected=set(ids)
+        for uid,text in self.sources.items():
+            src=self.catalog.blocks[uid]
+            file=src['file']
+            position=str(src['where'])
+            if not position.isdigit() or uid in self.context:
+                continue
+            line=int(position)
+            text=text.strip()
+            if text.endswith(('？','?')) and len(text)<=300:
+                active[file]=(uid,line,{})
+                continue
+            if file not in active:
+                continue
+            question,start,notes=active[file]
+            if not 0<line-start<=10 or re.match(r'^[一二三四五六七八九十]+、',text):
+                active.pop(file)
+                continue
+            if uid in selected:
+                section=groups.setdefault(question,dict(question=self.sources[question],
+                    location=self.where[question],context=dict(notes),selected=[]))
+                section['selected'].append(uid)
+            elif (len(notes)<2 and 8<=len(text)<=350 and
+                  not text.startswith(('☐','☑','□','☒'))):
+                notes[uid]=text
+        return groups
+
+    def has_column(self,table,col):
+        if not isinstance(table,str) or not isinstance(col,str) or not re.fullmatch('[A-Z]{1,3}',col):
+            return False
+        if table in self.tables:
+            return col in self.tables[table]['columns']
+        if table in self.sheets:
+            j=index(col)
+            return any(len(row)>=j and row[j-1] not in (None,'') for row in self.catalog.sheets[table].rows)
+        return False
 
     def selected(self, ids):
         require(isinstance(ids,list) and all(isinstance(x,str) and x in self.refs for x in ids),
