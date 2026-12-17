@@ -110,6 +110,20 @@ def replay_basis(catalog,saved,period):
     return program,basis,{},inputs,{}
 
 
+def replay_settlement(catalog,saved,roster,period,*,basis=None,overrides=()):
+    """Recompute the original independent award, including direct attribution if present."""
+    from bonus_agent.award_report import settle
+    program,current,obligations,_,_=replay_basis(catalog,saved,period)
+    parts=saved['parts']
+    formula=parts['formula']
+    expected={'mode':parts['goal']['mode'],'person':formula.get('person')}
+    require(isinstance(roster,dict) and roster.get('native')==VERSION and roster.get('spec')==expected,
+            '本案的奖金汇总或人员归属方式与已核验版本不同，无法按原结果导出。',owner='roster')
+    require(basis is None or fingerprint(basis)==fingerprint(current),
+            '本次复算的明细与已核验金额不符。',owner='roster')
+    return program,current,settle(program,current,formula,overrides),obligations
+
+
 def summary(basis):
     """Counterexamples and varied concrete rows. Never broadcast the full case history."""
     rows=list(basis['projects'].values())

@@ -367,3 +367,58 @@ def test_projection_preserves_declared_precision_without_hiding_mismatch(digits,
     assert amount_text({'a':Decimal(amount)},digits)=={'a':expected}
     with pytest.raises(ProgramError):
         amount_text({'a':Decimal(amount)+Decimal(1).scaleb(-digits-1)},digits)
+
+
+@pytest.mark.parametrize('mode',['summary','direct'])
+def test_reexport_goal_award_from_web_without_reapproval(tmp_path,mode):
+    pytest.importorskip('fastapi')
+    from tests.test_web import TestClient,create_app,post,PW
+    from bonus_agent.commission_report import reports_for_case
+    app=create_app(tmp_path/'web',lambda:None)
+    store=app.state.store
+    store.users.add('alice',PW,['editor','approver'],'财务测试')
+    c=TestClient(app);c.sids={}
+    r=post(c,store,'/cases',{'name':'独立奖金','period':'2027-01','scenario':'other_bonus','award_target':'试制奖'})
+    cid=r.headers['location'].split('/')[-1].split('?')[0]
+    url=f'/cases/{cid}'
+    script=Script(mode)
+    run,out=launch(store.dir(cid),script)
+    assert run().status=='AWAITING_TOTAL_CONFIRMATION'
+    assert '下载正式结果' not in c.get(url).text
+    cs.confirm_totals(out,'其他奖·试制奖',revision.receipt_token(revision.state_of(cs.load_case(out))),'虚构验收')
+    assert run().status=='OK'
+    digest=cs.sha256(out/'case.json')
+    calls=len(script.calls)
+    orig=(out/'result.xlsx').read_bytes()
+    assert c.get(url+'/dl/out/result.xlsx').content==orig
+    assert c.post(url+'/reexport').status_code==403
+    response=post(c,store,url+'/reexport',{})
+    from urllib.parse import unquote
+    msg=unquote(response.headers['location'])
+    assert response.status_code==303 and '重新导出失败' not in msg,msg
+    reports=reports_for_case(out,cs.load_case(out))
+    assert len(reports)==1 and reports[0]['current']
+    record=reports[0]
+    assert record['metadata']['provider_calls']==0 and record['metadata']['source_recomputed_exactly']
+    assert record['metadata']['readback']['mode']==mode
+    assert record['metadata']['people']==(2 if mode=='direct' else 0)
+    assert cs.sha256(out/'case.json')==digest and (out/'result.xlsx').read_bytes()==orig
+    assert len(script.calls)==calls
+    href=url+'/dl/out/'+record['relative']
+    page=c.get(url).text
+    assert href in page and '下载正式结果' in page
+    response=c.get(href)
+    assert response.status_code==200 and response.content==(out/record['relative']).read_bytes()
+    w=load_workbook(out/record['relative'],read_only=True)
+    original=load_workbook(out/'result.xlsx',read_only=True)
+    try:
+        assert w.sheetnames==original.sheetnames
+        for title in w.sheetnames:assert list(w[title].values)==list(original[title].values)
+    finally:
+        w.close();original.close()
+    (store.dir(cid)/'口径.txt').write_text('适用口径已变',encoding='utf8')
+    refused=post(c,store,url+'/reexport',{})
+    assert '重新导出失败' in unquote(refused.headers['location'])
+    assert '下载正式结果' not in c.get(url).text
+    assert c.get(url+'/dl/out/result.xlsx').status_code==409
+    assert len(reports_for_case(out,cs.load_case(out)))==1

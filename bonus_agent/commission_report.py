@@ -27,8 +27,11 @@ REPORTS='report_versions'
 MANIFEST='manifest.json'
 
 
-def adaptive_report_profile():
+def adaptive_report_profile(*,award=False):
     root=Path(__file__).parent
+    if award:
+        return fingerprint({name:cs.sha256(root/name) for name in
+            ('commission_report.py','award_report.py','award_planner.py','award_sources.py')})
     files=[root/name for name in ('commission_report.py','adaptive_export.py','adaptive_report_contract.py','adaptive_report_eval.py','adaptive_report_layout.py')]
     files.append(root.parent/'bonus_core'/'report'/'xlcalc.py')
     return fingerprint({str(p.relative_to(root.parent)):cs.sha256(p) for p in files})
@@ -125,9 +128,9 @@ def reexport_fixed_case(out: Path,by: str):
     with cs.case_lock(out):
         case,rnd,outputs=cs._checked_round(out);state=cr.state_of(case)
         if not state or 'details' not in outputs or 'excel' not in outputs:
-            raise cs.ConfirmError('仅支持已完成固定提成链路的正式结果重新导出。')
+            raise cs.ConfirmError('仅支持已完成核验并留有核算明细的正式结果重新导出。')
         if state.get('receipts',{}).get('settlement_review',{}).get('status')!='PASS' or state.get('node_receipts',{}).get('export',{}).get('status')!='PASS':
-            raise cs.ConfirmError('原核算缺少实际人员独立复核及导出回读回执。')
+            raise cs.ConfirmError('缺少原核算的最终核对或报表回读记录，无法重新导出。')
         details=out/outputs['details'][0];original=out/outputs['excel'][0]
         original_case_hash=cs.sha256(out/cs.CASE_FILE)
         frozen=json.loads(details.read_text(encoding='utf8'))
@@ -136,11 +139,12 @@ def reexport_fixed_case(out: Path,by: str):
         catalog=Catalog.for_saved_contract(paths,state);specs=copy.deepcopy(state['specs']);rules=state.get('active_rules',[])
         overrides=cr.recipient_overrides(cr.load(out),state['period'])
         if overrides!=state.get('recipient_overrides',[]):raise cs.ConfirmError('人员修订版本已变化，须重新核算。')
+        award=False
         dynamic=state.get('mode')=='sales_commission_v2'
         if dynamic:
             from bonus_agent.adaptive_rules import attach_authorized_rules,attach_image_authority
             from bonus_agent.adaptive_questions import attach_question_authority
-            from bonus_agent.adaptive_compiler import replay_settlement
+            from bonus_agent.adaptive_compiler import replay_settlement,saved_plan_kind
             from bonus_agent.adaptive_export import FORMAT,write_adaptive_workbook,default_layout,verify_explicit_output_fields
             from bonus_agent.adaptive_report_contract import derive_report_requirements,enforce_report_requirements,report_context
             attach_authorized_rules(catalog,rules)
@@ -149,7 +153,9 @@ def reexport_fixed_case(out: Path,by: str):
             attach_reviewed_images(catalog,state)
             attach_question_authority(catalog,state.get('questions',[]),state.get('question_scope'))
             program,basis,settlement,obligations=replay_settlement(catalog,state['adaptive_basis_contract'],state['adaptive_roster_contract'],state['period'],overrides=overrides)
-            if state['adaptive_basis_contract'].get('native'):
+            kind=saved_plan_kind(state['adaptive_basis_contract'])
+            award=kind=='award'
+            if kind=='grid':
                 # Re-export the verified operator ledger with its original formula layout.
                 monthly=state['adaptive_basis_contract']['parts']['monthly']
                 specs={**next(iter(monthly.values())),'monthly':monthly,'roster':state['adaptive_roster_contract']['spec']}
@@ -166,7 +172,18 @@ def reexport_fixed_case(out: Path,by: str):
             raise cs.ConfirmError('逐项目复算与原批准的实际核算不一致；须发起财务修订，不能只更改报表。')
         if fingerprint(settlement)!=fingerprint(frozen['settlement']):
             raise cs.ConfirmError('逐角色/人员复算与原正式结果不一致；须重新核验人员金额。')
-        if dynamic:
+        if award:
+            from bonus_agent.award_sources import Evidence
+            from bonus_agent.award_report import reconcile_summary,workbook as write_award
+            award_sources=Evidence(catalog,state)
+            if award_sources.key!=state['adaptive_basis_contract']['parts']['evidence']:
+                raise cs.ConfirmError('本案的来源、答复或适用范围已变化，无法直接重新导出。')
+            if settlement.get('summary_only'):
+                # Older approvals predate the local projection check. Verify on
+                # this in-memory report only, without changing any case receipt.
+                verified=reconcile_summary(state,basis,settlement)
+                state={**state,'receipts':{**state['receipts'],'settlement_review':verified}}
+        elif dynamic:
             # The new report uses the actual original output obligations and
             # the same frozen calculation. Old accepted report aliases are
             # not automatically correct just because their numbers existed.
@@ -185,10 +202,14 @@ def reexport_fixed_case(out: Path,by: str):
               'source_settlement_digest':fingerprint(settlement),'source_details_sha256':cs.sha256(details),
               'source_workbook_sha256':cs.sha256(original),'source_case_sha256':original_case_hash,
               'source_total_approval':state['approval'],'source_final_confirmation':final_confirmation if final_confirmation.get('round')==rnd['n'] else None,
-              'format':FORMAT if dynamic else REPORT_FORMAT_VERSION,'export_profile':adaptive_report_profile() if dynamic else report_profile(),'provider_calls':0,
+              'format':FORMAT if dynamic else REPORT_FORMAT_VERSION,'export_profile':adaptive_report_profile(award=award) if dynamic else report_profile(),'provider_calls':0,
               'financial_amounts_changed':False,'new_financial_approval':False}
         workbook=dest/'result.xlsx'
-        if dynamic:
+        if award:
+            proof=write_award(workbook,award_sources,state,basis,settlement)
+            if adaptive_report_profile(award=True)!=meta['export_profile']:
+                raise cs.ConfirmError('导出期间报表程序发生变化，请重新导出。')
+        elif dynamic:
             proof=write_adaptive_workbook(workbook,basis,settlement,state,layout=layout,
                 record_details=evidence.get('record_details'),outcome_details=evidence.get('outcome_explanations'),program=program,catalog=catalog)
             meta['report_corrections']=corrections

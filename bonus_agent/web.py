@@ -1020,6 +1020,7 @@ th{color:var(--mut);font-weight:500}td:not(:last-child),th{white-space:nowrap}.m
 button{background:var(--acc);color:#fff;border:0;border-radius:6px;padding:6px 14px;cursor:pointer;font:inherit}
 button.link{background:none;color:var(--bad);padding:0}header button.link{color:var(--acc)}input[type=text],input[type=password],textarea{width:100%;padding:6px;border:1px solid var(--line);border-radius:6px;background:var(--bg);color:var(--fg);font:inherit}
 .fail{border:1px solid var(--bad);border-radius:8px;padding:8px 12px;margin:8px 0} .q{border-top:1px solid var(--line);padding:10px 0}.q:first-of-type{border-top:0}.opt{display:block;margin:2px 0}
+.download-result{display:inline-block;background:var(--acc);color:#fff;border-radius:6px;padding:9px 18px;text-decoration:none;font-weight:600}
 .action-panel{border:2px solid var(--acc);padding:16px}.action-panel h2{color:var(--acc)}.action-panel button{padding:9px 18px}.action-panel p{margin:8px 0}.action-panel .secondary{margin-left:12px}dl{overflow-wrap:anywhere}dd{margin:0 0 10px 0}
 .progress-title{font-weight:600}#show-latest{margin-top:8px}
 pre{white-space:pre-wrap;background:var(--bg);padding:8px;border-radius:6px;max-height:320px;overflow:auto;margin:0}
@@ -1796,6 +1797,11 @@ def create_app(root: str | Path, llm_factory: Callable[[], object], *, max_paral
                 if q['id'] in withdrawn:q['withdrawn']=withdrawn[q['id']]
         workflow = (case or {}).get('workspace', {}).get('workflow', {})
         waiting_questions = _waiting_questions(qs, case, m.get('period'))
+        reports=[];preferred_report=None
+        if fixed_saved:
+            from bonus_agent.commission_report import reports_for_case
+            reports=reports_for_case(out,case)
+            preferred_report=next((entry for entry in reports if entry['current'] and not current_issue),None)
         action = ''
         if busy:
             action = '<p>智能体正在处理，已完成的部分会保存。</p>'
@@ -1839,6 +1845,13 @@ def create_app(root: str | Path, llm_factory: Callable[[], object], *, max_paral
             action = form(f'/cases/{cid}/run', f"<p><button>{button}</button></p><details><summary class='mut'>高级操作</summary><label class='mut'><input type='checkbox' name='new' value='1'> 从头开始（不接着上一轮）</label></details>",csrf)
         if not busy and editor and waiting_questions and last.get('status')!='NEEDS_CONFIRMATION':
             action += '<p><a href="#questions">查看仍未回答的问题</a></p>'
+        if (fixed_saved and not busy and not current_issue and not progress and not role_wait and not settings_wait
+                and last.get('status')=='OK' and fixed_saved.get('status')=='OK'
+                and (last.get('outputs',{}).get('excel') or [None])[0]=='result.xlsx'):
+            path=preferred_report['relative'] if preferred_report else 'result.xlsx'
+            link=f"<a class='download-result' href='/cases/{cid}/dl/out/{e(path)}'>下载正式结果（Excel）</a>"
+            more=f'<details><summary>其他核算操作</summary>{action}</details>' if action else ''
+            action=link+'<p class="mut">已核验完成。直接下载即可，无需重新核算或再次确认金额。</p>'+more
         if action:
             parts.append(f"<section class='action-panel' id='next-action'><h2>下一步操作</h2>{action}</section>")
         roles_section=material_roles_section(cid,d,roles,csrf,editor)
@@ -1975,11 +1988,6 @@ def create_app(root: str | Path, llm_factory: Callable[[], object], *, max_paral
         if (out / rv.FILE).exists():
             parts.append(review_section(cid, out, csrf, approver and not busy))
         # 结果
-        reports=[];preferred_report=None
-        if fixed_saved:
-            from bonus_agent.commission_report import reports_for_case
-            reports=reports_for_case(out,case)
-            preferred_report=next((entry for entry in reports if entry['current'] and not current_issue),None)
         top = [p for p in sorted(out.glob("*")) if p.is_file() and p.name != cs.CASE_FILE]
         if fixed_saved:
             last_files={v[0] for v in last.get('outputs',{}).values()} if not revision or last.get('revision_id')==revision['id'] else set()
@@ -2008,9 +2016,9 @@ def create_app(root: str | Path, llm_factory: Callable[[], object], *, max_paral
             for entry in reports:
                 r=entry['metadata'];current=entry['current'] and not current_issue
                 label='当前核验金额对应的报表' if current else '历史报表（不是当前核验金额）'
-                report_body+=f"<p><b>{e(label)}</b> · 第 {e(r['source_round'])} 轮<br><a href='/cases/{cid}/dl/out/{e(entry['relative'])}'>下载新版核算底稿和汇总（{e(r['format'])}）</a> · {e(r['created_at'])}<br><span class='mut'>逐项目及人员金额已从原件重新复算；不产生新的财务审批。</span></p>"
+                report_body+=f"<p><b>{e(label)}</b> · 第 {e(r['source_round'])} 轮<br><a href='/cases/{cid}/dl/out/{e(entry['relative'])}'>下载新版核算底稿和汇总（{e(r['format'])}）</a> · {e(r['created_at'])}<br><span class='mut'>已从原件复算并核对本次交付金额，无需再次审批。</span></p>"
             if (editor or approver) and not busy and not current_issue and last.get('status')=='OK':
-                report_body+=form(f'/cases/{cid}/reexport','<p><button>按当前已核验结果重新导出（不调用大模型）</button> <span class="mut">仅报表结构修订，保留原结果和审批。</span></p>',csrf)
+                report_body+=form(f'/cases/{cid}/reexport','<p><button>按当前已核验结果重新导出（不调用大模型）</button> <span class="mut">需要新版报表时使用。程序会从原件复算并生成副本，保留原结果和审批。</span></p>',csrf)
             if report_body:parts.append('<section><h2>新版报表 / 历史导出修订</h2>'+report_body+'</section>')
         # 确认
         conf = (case or {}).get("confirmed")
@@ -2442,10 +2450,11 @@ def create_app(root: str | Path, llm_factory: Callable[[], object], *, max_paral
         if not {'editor','approver'}.intersection(u['roles']):raise HTTPException(403,'需要财务核算或审批权限')
         d=case_dir(cid);idle(cid);await posted(request,u)
         from bonus_agent.commission_report import reexport_fixed_case
-        try:workbook,meta=reexport_fixed_case(d/'out',u['display'])
+        from starlette.concurrency import run_in_threadpool
+        try:workbook,meta=await run_in_threadpool(reexport_fixed_case,d/'out',u['display'])
         except (cs.ConfirmError,cs.CaseBusyError,ValueError,OSError) as exc:return back(cid,f'重新导出失败：{exc}')
         store.audit(cid,u['display'],'仅报表重新导出',report=meta['id'],source_round=meta['source_round'],sha256=meta['workbook_sha256'])
-        return back(cid,'已生成新版报表，原项目、角色及人员金额完全不变；在「新版报表」下载。')
+        return back(cid,'已生成新版报表，核验金额和审批记录保持不变。点击上方“下载正式结果”即可保存。')
 
     @app.post("/cases/{cid}/template")
     async def template(cid: str, request: Request, u: dict = Depends(user)):

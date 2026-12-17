@@ -5037,12 +5037,24 @@ def answer_owner_overrides(questions,rules):
     return result
 
 
+def saved_plan_kind(saved):
+    """Route calculation and reporting by the same saved operator version."""
+    version=saved.get('native')
+    if version is None:return 'adaptive'
+    from bonus_agent.award_planner import VERSION as award_version
+    from bonus_agent.commission_grid import VERSION as grid_version
+    if version==award_version:return 'award'
+    if version==grid_version:return 'grid'
+    raise ProgramError('无法识别本案保存的核算方式或版本。请核对原核算记录，不能改用其他奖项的规则。',owner='scope_mapping')
+
+
 def replay_basis(catalog,saved,period):
     """Recompile only original, current-version bindings and actual rule units."""
-    if saved.get('native')=='award_plan_v1':
+    kind=saved_plan_kind(saved)
+    if kind=='award':
         from bonus_agent.award_planner import replay_basis as replay_award
         return replay_award(catalog,saved,period)
-    if saved.get('native'):
+    if kind=='grid':
         from bonus_agent.commission_grid_review import replay_basis as replay_grid
         return replay_grid(catalog,saved,period)
     paired_authority_version=saved.get('paired_source_authority_version')
@@ -5302,7 +5314,11 @@ def replay_basis(catalog,saved,period):
 
 
 def replay_settlement(catalog,saved,roster,period,*,basis=None,overrides=(),attribution_only=False,prepared=None,exact_records=False):
-    if saved.get('native'):
+    kind=saved_plan_kind(saved)
+    if kind=='award':
+        from bonus_agent.award_planner import replay_settlement as replay_award
+        return replay_award(catalog,saved,roster,period,basis=basis,overrides=overrides)
+    if kind=='grid':
         from bonus_agent.commission_grid_review import replay_settlement as replay_grid_people
         return replay_grid_people(catalog,saved,roster,period,basis=basis,overrides=overrides)
     # A prepared context exists only inside the same formal run, immediately
