@@ -239,6 +239,10 @@ class CaseService:
             award_target=target,
             organization_scope=organization,
         )
+        if key and f.get("controller", "internal") != "internal":
+            if f["controller"] != "external":
+                raise ValueError("编制方须为 internal 或 external。")
+            payload["controller"] = "external"
         with self._create_lock:
             if key:
                 for path in (store.root / "cases").glob("*/meta.json"):

@@ -172,7 +172,7 @@ class Store:
 
     def create(self, name: str, by: str, scenario: str | None = None, mode: str = "author", memory: bool = True,
                period: str | None = None, execution: str | None = None, award_target: str = '', organization_scope: str = '', *,
-               owner_id='', agent_user='', creation_key=None, creation_digest=None) -> str:
+               owner_id='', agent_user='', creation_key=None, creation_digest=None, controller='internal') -> str:
         """scenario 为空：通用流程（不分场景）。mode：author 编制（智能体起草规则）/ compute 计算（按已发布的规则版本）。"""
         if mode not in MODES or (mode == "compute" and not scenario):
             raise ValueError("计算模式要选场景")
@@ -186,6 +186,7 @@ class Store:
                 **({'award_target':award_target} if award_target else {}),
                 **({'organization_scope':organization_scope} if organization_scope else {}),
                 **({'owner_id':owner_id} if owner_id else {}),
+                **({'controller':controller} if controller=='external' else {}),
                 **({'agent_user':agent_user, 'creation_key':creation_key, 'creation_digest':creation_digest} if agent_user else {}),
                 **({"period": period} if period else {})}
         (d / "meta.json").write_text(json.dumps(meta, ensure_ascii=False), encoding="utf-8")
@@ -300,6 +301,7 @@ class Job:
     retained: int = 0
     revisions: int = 0
     run_id: str = field(default_factory=lambda: secrets.token_hex(8))
+    external: object | None = None
 
 
 def record_review_progress(job, step):
@@ -415,6 +417,12 @@ class Runner:
             if phase == 'calculation' and pending_materials(self.store.dir(cid), self.store.meta(cid)) is not None:
                 raise RuntimeError("请先核对本批材料清单并确认已传齐。未启动核算。")
             job = Job(cid, user, phase=phase, message=message)
+            if self.store.meta(cid).get('controller') == 'external':
+                from bonus_agent.external_author import NodeChannel
+                if not getattr(self, 'agent', None):
+                    raise RuntimeError('未启用 MCP，请先切换到网页编制。')
+                self.agent._access(cid)
+                job.external = NodeChannel(self, job)
             save_job(self.store, job)
             with self.lock:
                 self.jobs[cid] = job
@@ -611,6 +619,9 @@ class Runner:
             with self.slots, cs.case_lock(budget_dir):
                 self._progress(job, '正在加载材料与已保存的计算合同，重验本版核算依赖；本地复算可能需要一些时间')
                 llm = self.llm_factory()
+                if job.external:
+                    from bonus_agent.external_author import ExternalAuthor
+                    llm = ExternalAuthor(llm, job.external)
                 max_tokens = self.token_limit(job.cid)
                 budget = RunBudget.for_case(budget_dir / "usage.json", d / "out",
                                             llm.usage.prompt_tokens + llm.usage.completion_tokens, max_tokens,
@@ -1006,6 +1017,25 @@ def _answer_updates(qs, form, user):
         q.update(answer=ans, answered_by=user, answered_at=now())
         done.append(q["id"])
     return done
+
+
+def _save_form_answers(out, fixed, form, user, roles):
+    """Both channels use the same withdrawal, detail and amendment rules under the case lock."""
+    from bonus_agent.infra.atomic import write_text
+    if not ({"editor","approver"} if fixed else {"editor"}).intersection(roles):
+        raise PermissionError('需要财务经办或审批权限')
+    qs = load_questions(out)
+    persisted = {q['id']: q for q in (fixed or {}).get('questions', [])}
+    for q in qs:
+        if persisted.get(q['id'], {}).get('withdrawn'):
+            q['withdrawn'] = persisted[q['id']]['withdrawn']
+    before = {q['id']: q.get('answer') for q in qs}
+    done = _answer_updates(qs, form, user)
+    if any(before.get(qid) for qid in done) and 'approver' not in roles and fixed:
+        raise PermissionError('更正已经确认过的财务答复需要审批权限')
+    if done:
+        write_text(out/'questions.yaml', QUESTIONS_HEAD + yaml.safe_dump(qs, allow_unicode=True, sort_keys=False))
+    return done, qs
 
 
 def save_answers(out: Path, form: dict[str, str], user: str) -> list[str]:
@@ -1445,7 +1475,8 @@ def review_section(cid: str, out: Path, csrf: str, can_mark: bool) -> str:
 def create_app(root: str | Path, llm_factory: Callable[[], object], *, max_parallel: int = 2, model_name: str = "",
                max_steps: int = DEFAULT_MODEL_STEPS, max_tokens: int = 4_000_000, scenario_dirs: list[str | Path] | None = None,
                unlimited_case_tokens: Iterable[str] = (),auto_timeout_recovery: bool=True,max_seconds: float=DEFAULT_JOB_SECONDS,
-               mcp_user: str | None = None, mcp_token: str | None = None):
+               mcp_user: str | None = None, mcp_token: str | None = None,
+               decision_token: str | None = None, decision_user: str | None = None):
     """scenario_dirs：另外的场景目录（如财务维护的共享目录）；数据目录下的 scenarios/ 总会用上，规则版本和记忆默认写在那里。"""
     from fastapi import Depends, FastAPI, HTTPException, Request
     from fastapi.responses import FileResponse, HTMLResponse, RedirectResponse
@@ -1467,6 +1498,9 @@ def create_app(root: str | Path, llm_factory: Callable[[], object], *, max_paral
     if mcp_user is not None:
         from bonus_agent.mcp.server import install
         agent = install(app, service, mcp_user, mcp_token)
+        from bonus_agent.mcp.decisions import install_decisions
+        install_decisions(app, agent, decision_token, decision_user, mcp_token)
+    runner.agent = agent
     app.state.agent_cases = agent
 
     @app.middleware("http")
@@ -1617,14 +1651,33 @@ def create_app(root: str | Path, llm_factory: Callable[[], object], *, max_paral
                 + (f"<section><h2>新建</h2>{new}</section>" if new else ""))
         return page("案卷", body, u)
 
+    def _reclaim(cid,u):
+        # Standalone start after MCP was disabled. Only the original editor can revoke.
+        from bonus_agent.agent_cases import AgentCases
+        need(u,'editor')
+        if store.meta(cid).get("agent_user") != u["name"]:
+            raise HTTPException(403)
+        try:
+            AgentCases(service,u["name"]).share(cid,u,False)
+        except PermissionError:
+            raise HTTPException(403) from None
+        except (RuntimeError,cs.CaseBusyError) as err:
+            raise HTTPException(409,str(err)) from None
+
     @app.post('/cases/{cid}/agent-access')
     async def agent_access(cid: str, request: Request, u: dict = Depends(user)):
         case_dir(cid)
         f = await posted(request,u)
         if not agent:
-            raise HTTPException(404)
+            if f.get('grant') != '0' or 'controller' in f:
+                raise HTTPException(404)
+            _reclaim(cid,u)
+            return back(cid)
         try:
-            agent.share(cid,u,f.get('grant')=='1')
+            if 'controller' in f:
+                agent.handover(cid,u,f.get('version'),f.get('controller'))
+            else:
+                agent.share(cid,u,f.get('grant')=='1')
         except PermissionError as exc:
             raise HTTPException(403,str(exc)) from None
         except (RuntimeError,cs.CaseBusyError) as exc:
@@ -1798,6 +1851,8 @@ def create_app(root: str | Path, llm_factory: Callable[[], object], *, max_paral
             info += (f"<p class='{cls}'>{e(head)}（{e(job.by)}，{e(job.started[11:16])} 开始）</p>"
                      + (f"<p class='mut'>最近 {min(len(job.steps), 15)} 步，最新的在最上面：</p>"
                         f"<pre>{e(chr(10).join(reversed(job.steps[-15:])))}</pre>" if job.steps else ""))
+        chat_shared = bool(agent and getattr(agent,'chat_decisions',False) and m.get('agent_user'))
+        answer_version = service.version(cid) if chat_shared and not busy else ''
         qs = load_questions(out)
         if fixed_saved:
             withdrawn={q['id']:q.get('withdrawn') for q in fixed_saved.get('questions',[]) if q.get('withdrawn')}
@@ -1884,12 +1939,25 @@ def create_app(root: str | Path, llm_factory: Callable[[], object], *, max_paral
             parts.append(f"<section class='action-panel' id='next-action'><h2>下一步操作</h2>{action}</section>")
         if fixed_saved and not busy and not current_issue and last.get('status') in ('AWAITING_TOTAL_CONFIRMATION','OK'):
             parts.append(source_quality_section(fixed_saved.get('source_quality') or {}))
+        if not agent and editor and m.get('agent_user')==u['name'] and not busy:
+            parts.append('<section><h2>当前服务未启用 MCP</h2>' +
+                form(f'/cases/{cid}/agent-access',"<button name='grant' value='0'>撤回 Agent 访问并切回网页编制</button>",csrf) + '</section>')
         if agent and agent.can_share(m,u):
             shared = m.get('agent_user') == u['name']
             action_label = '撤回 Agent 访问' if shared else '允许 Agent 查看本案并启动核算'
             caption = '已开放给本机 Agent' if shared else '本案未向 Agent 开放'
             panel = form(f'/cases/{cid}/agent-access',
                 f"<button name='grant' value='{int(not shared)}'>{action_label}</button>", csrf)
+            if shared:
+                external = m.get('controller') == 'external'
+                panel += '<p>当前由' + ('聊天 Agent 逐节点编制，请在原对话中继续。' if external else '网页后台自动编制。') + '两端共用本案材料、答复和结果。</p>'
+                if not busy and last.get('status') not in ('OK','AWAITING_TOTAL_CONFIRMATION','APPROVED'):
+                    panel += '<p>切换后保留材料和答复，下次运行可能重新复核并要求确认总额。</p>'
+                    target = 'internal' if external else 'external'
+                    label = '切回网页自动编制' if external else '交给聊天 Agent 编制'
+                    panel += form(f'/cases/{cid}/agent-access',
+                        f"<input type='hidden' name='version' value='{service.version(cid)}'>"
+                        f"<button name='controller' value='{target}'>{label}</button>", csrf)
             parts.append(f"<section><h2>{caption}</h2><p>案卷编号 <code>{e(cid)}</code></p>"
                          "<p>授权后可读取本案业务明细、追溯依据、添加初始材料并使用本案模型预算。"
                          "答复建议不会自动生效，金额仍由你确认。</p>"+panel+"</section>")
@@ -2029,6 +2097,8 @@ def create_app(root: str | Path, llm_factory: Callable[[], object], *, max_paral
                 buttons = "<button>保存本次答复</button>"
                 if editor and waiting_questions and last.get('status') == 'NEEDS_CONFIRMATION' and not progress:
                     buttons += " <button name='resume' value='1'>保存答复并继续核算</button>"
+                if answer_version:
+                    body += f"<input type='hidden' name='answer_version' value='{answer_version}'>"
                 body = form(f"/cases/{cid}/answers", body + f"<p>{buttons}</p>", csrf)
             parts.append(f"<section id='questions'><h2>待确认的业务问题与答复记录</h2>{body}</section>")
         parts.append(chat_section)
@@ -2245,29 +2315,20 @@ def create_app(root: str | Path, llm_factory: Callable[[], object], *, max_paral
         if resume:
             need(u, 'editor')
         try:
-            with cs.case_lock(out):
+            with service.gate(cid), cs.case_lock(out):
+                idle(cid)
+                if (agent and getattr(agent,'chat_decisions',False) and store.meta(cid).get('agent_user')
+                        and f.get('answer_version') != service.version(cid)):
+                    raise HTTPException(409,'其他入口已更新本案，请刷新后核对当前问题，旧答复未写入。')
                 obj=cs.load_case(out);fixed=cr.state_of(obj)
                 if resume:
                     last = ((obj or {}).get('rounds') or [{}])[-1]
                     if last.get('status') != 'NEEDS_CONFIRMATION' or _newer_progress(_display_checkpoint(out), obj, cr.active_id(cr.load(out))):
                         return back(cid, '核算进度已更新，请查看当前问题和下一步操作。')
-                if fixed:
-                    if not {'editor','approver'}.intersection(u['roles']):raise HTTPException(403,'需要财务经办或审批权限')
-                    qs=load_questions(out)
-                    persisted={q['id']:q for q in fixed.get('questions',[])}
-                    for q in qs:
-                        if persisted.get(q['id'],{}).get('withdrawn'):q['withdrawn']=persisted[q['id']]['withdrawn']
-                    before={q['id']:q.get('answer') for q in qs}
-                    done=_answer_updates(qs,{k:str(v) for k,v in f.items()},u['display'])
-                    if any(before.get(qid) for qid in done) and 'approver' not in u['roles']:
-                        raise HTTPException(403,'更正已经确认过的财务答复需要审批权限')
-                    if done:
-                        from bonus_agent.infra.atomic import write_text
-                        write_text(out/'questions.yaml',QUESTIONS_HEAD+yaml.safe_dump(qs,allow_unicode=True,sort_keys=False))
-                else:
-                    need(u,'editor')
-                    done=save_answers(out,{k:str(v) for k,v in f.items()},u['display'])
-                    qs = load_questions(out)
+                try:
+                    done, qs = _save_form_answers(out, fixed, {k:str(v) for k,v in f.items()}, u['display'], u['roles'])
+                except PermissionError as exc:
+                    raise HTTPException(403, str(exc)) from None
                 if resume and done:
                     remaining = _waiting_questions(qs, obj, store.meta(cid).get('period'))
         except IncompleteAnswer as err:
@@ -2778,6 +2839,8 @@ def serve(root: str, host: str = "127.0.0.1", port: int = 8080, model: str | Non
         if host not in ('127.0.0.1', 'localhost', '::1'):
             raise SystemExit('启用 Agent 接口时请绑定本机回环地址。跨机器接入请配置受保护的反向代理。')
         kw['mcp_token'] = os.environ.get('BONUS_MCP_TOKEN')
+        kw['decision_token'] = os.environ.get('BONUS_DECISION_TOKEN')
+        kw['decision_user'] = os.environ.get('BONUS_OPENWEBUI_USER_ID')
         try:
             import mcp.server
         except ImportError:

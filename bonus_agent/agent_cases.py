@@ -47,6 +47,17 @@ def _waiting(out, obj, meta):
     ]
 
 
+def _question_details(q):
+    # Current case writers nest financial explanations in diagnosis. Older
+    # cases put these fields directly on the question.
+    diagnosis = q.get("diagnosis") or {}
+    return {
+        k: value
+        for k in ("identified", "missing", "impact", "example", "related_material", "source", "evidence")
+        if (value := q.get(k) or diagnosis.get(k))
+    }
+
+
 def _pending_approval(obj):
     from bonus_agent.web import pending_basis_confirmations
 
@@ -119,11 +130,66 @@ class AgentCases:
                 raise PermissionError("只有案卷所属账号可以变更 Agent 访问。")
             self.service.idle(cid)
             with cs.case_lock(self.store.dir(cid) / "out"):
+                if not grant:
+                    meta["controller"] = "internal"
                 meta["agent_user"] = self.account if grant else ""
                 self.store.save_meta(cid, meta)
                 self.store.audit(
                     cid, user["display"], "授权 Agent 访问本案" if grant else "撤回 Agent 访问本案"
                 )
+
+    def handover(self, cid, user, version, controller):
+        with self.service.gate(cid):
+            self.service.idle(cid)
+            meta = self.store.meta(cid)
+            if user["name"] != meta.get("owner_id", self.account) or not self.can_share(meta, user):
+                raise PermissionError("仅案卷所有者可切换编制方。")
+            if controller not in ("internal", "external") or (
+                controller == "external" and meta.get("agent_user") != self.account
+            ):
+                raise PermissionError("请先授权 Agent 访问本案。")
+            with cs.case_lock(self.store.dir(cid) / "out"):
+                if self.service.version(cid) != version:
+                    raise RuntimeError("进度已改变，请刷新后再切换编制方。")
+                if self._status(cid, meta)["status"] in (
+                    "OK",
+                    "AWAITING_TOTAL_CONFIRMATION",
+                    "APPROVED",
+                ):
+                    raise RuntimeError("本案已到总额确认或已完成。如需修改，请先登记修订。")
+                meta["controller"] = controller
+                self.store.save_meta(cid, meta)
+                self.store.audit(cid, user["display"], "切换编制方", controller=controller)
+
+    def node(self, cid, run_id, operation, **fields):
+        import time
+
+        deadline = time.monotonic() + 3
+        while True:
+            with self.service.gate(cid):
+                meta = self._access(cid)
+                job = self.service.runner.jobs.get(cid)
+                if (
+                    not job
+                    or not run_id
+                    or run_id != job.run_id
+                    or not job.external
+                    or meta.get("controller") != "external"
+                ):
+                    raise ValueError("请查询 bonus_status，使用本案外部编制任务的最新 run_id。")
+                if operation == "read":
+                    data = job.external.read(**fields)
+                    if data:
+                        return dict(case_id=cid, status="AWAITING_AGENT", **data)
+                    if not self.service.runner.running(cid) or time.monotonic() >= deadline:
+                        return self._status(cid, meta)
+                elif operation == "source":
+                    return job.external.source(**fields)
+                elif operation == "submit":
+                    return job.external.submit(**fields)
+                else:
+                    raise ValueError("未知的节点操作。")
+            time.sleep(0.1)
 
     def _access(self, cid):
         self.actor()
@@ -154,6 +220,8 @@ class AgentCases:
         task = self.service.task(cid)
         result = dict(
             case_id=cid,
+            controller=meta.get("controller", "internal"),
+            chat_decisions=getattr(self, "chat_decisions", False),
             web_url=f"/cases/{cid}",
             task=task,
             budget=self.service.budget(cid),
@@ -164,6 +232,14 @@ class AgentCases:
         )
         if self.service.runner.running(cid):
             job = self.service.runner.jobs[cid]
+            if job.external and (pending := job.external.read()):
+                return dict(
+                    result,
+                    status="AWAITING_AGENT",
+                    **pending,
+                    progress=job.message,
+                    next_action="调用 bonus_next_node 领取当前编制任务，查证原件后提交候选。",
+                )
             return dict(
                 result, status="RUNNING", progress=job.message, next_action="查询进度，无需再次启动。"
             )
@@ -221,15 +297,20 @@ class AgentCases:
             result["pending"] = len(waiting)
         elif task.get("status") == "interrupted" and state not in ("OK", "AWAITING_TOTAL_CONFIRMATION"):
             state = "INTERRUPTED"
+        elif state == "NEEDS_CONFIRMATION":
+            state = "READY_TO_RESUME"
         elif task.get("status") == "failed" and state == "READY":
             state = "FAILED"
         next_action = {
             "OK": "已核验完成，可查询结果或下载底稿。",
             "NEEDS_CONFIRMATION": "读取当前问题，请用户核对业务口径。",
+            "READY_TO_RESUME": "已收到答复。用户要求继续时用当前版本调用 bonus_resume。",
             "AWAITING_TOTAL_CONFIRMATION": "请用户在网页核对并确认总额。",
             "FAILED": "先查看诊断和证据，避免重复提交相同尝试。",
             "INTERRUPTED": "上次作业中断，可从已保存的检查点继续。",
         }.get(state, "从当前材料和已保存的节点开始或继续。")
+        if result["chat_decisions"] and state in ("NEEDS_CONFIRMATION", "AWAITING_TOTAL_CONFIRMATION"):
+            next_action = "调用 bonus_user_decision 请用户在聊天中亲自确认，也可在网页处理。"
         return dict(result, status=state, next_action=next_action)
 
     def status(self, cid):
@@ -273,7 +354,7 @@ class AgentCases:
                         "AWAITING_REVIEW",
                         "REVISION_PENDING",
                         "NEEDS_RECHECK",
-                        "NEEDS_CONFIRMATION",
+                        "READY_TO_RESUME",
                         "APPROVED",
                         "STOPPED",
                     }
@@ -362,21 +443,13 @@ class AgentCases:
                     revision_id=revision["id"], affected=revision["affected"], **self.status(cid)
                 )
             if operation == "questions":
-                fields = (
-                    "id",
-                    "text",
-                    "options",
-                    "identified",
-                    "missing",
-                    "example",
-                    "impact",
-                    "evidence",
-                    "source",
-                    "details",
-                )
+                fields = ("id", "text", "options", "details")
                 return dict(
                     questions=(
-                        [{k: q[k] for k in fields if k in q} for q in _waiting(out, obj, meta)]
+                        [
+                            {**{k: q[k] for k in fields if k in q}, **_question_details(q)}
+                            for q in _waiting(out, obj, meta)
+                        ]
                         if status["status"] == "NEEDS_CONFIRMATION"
                         else []
                     ),

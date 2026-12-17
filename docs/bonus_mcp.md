@@ -2,13 +2,15 @@
 
 保留原来的独立网页。默认只开放网页，已有启动命令不用改。需要 Agent 参与时，在同一个服务里打开 `/mcp`。用户可以从网页查看同一任务，答复疑问、确认总额、修订材料、下载结果。
 
+聊天 Agent 需要直接编制公式时，参见 [Open WebUI 部署与自测](openwebui_agent.md)。新建时显式传 `controller="external"`，旧客户端默认 `internal`。网页授权后可以移交编制方。
+
 ## 先跑隔离验收
 
 使用 Python 3.11 或更高版本，在项目根目录的独立虚拟环境中执行以下命令。
 
 ```powershell
 python -m pip install -e ".[agent,mcp,dev]"
-python -m pytest -v -rs tests/test_mcp_socket.py tests/test_mcp_service.py tests/test_acceptance_boundaries.py
+python -m pytest -v -rs tests/test_mcp_socket.py tests/test_mcp_author.py tests/test_mcp_service.py tests/test_acceptance_boundaries.py
 ```
 
 确认终端里有 `test_official_sdk_socket` 的通过记录。若显示 SDK 缺失而跳过，请检查安装和执行用的 Python 是否一致。
@@ -60,8 +62,10 @@ try {
 | `NEEDS_MATERIALS` | 补充本期输入 |
 | `NEEDS_MATERIAL_CONFIRMATION` | 与本批计划清单核对。未传完继续上传，已传齐调用 `bonus_finalize_materials` |
 | `NEEDS_SETTINGS`、`NEEDS_MATERIAL_REVIEW` | 让用户在网页核对期间或区分原件和参考答案 |
+| `AWAITING_AGENT` | 调用 `bonus_next_node`，必要时读取原件。提交本节点后查下一步 |
+| `READY_TO_RESUME` | 已收到答复，按用户要求续算 |
 | `RUNNING` | 查询本次任务和预算，等待核算结束 |
-| `NEEDS_CONFIRMATION` | 读待答问题，可交一份建议，待用户在网页明确答复 |
+| `NEEDS_CONFIRMATION` | 读待答问题，用户通过配套聊天确认工具或网页明确答复 |
 | `AWAITING_TOTAL_CONFIRMATION` | 展示本版预核算，让用户核对总额。总额有误时从网页登记修订 |
 | `FAILED` | 先看诊断。有具体证据才登记技术复核。相同错误反复出现时停止自动重试 |
 | `INTERRUPTED`、`REVISION_PENDING`、`NEEDS_RECHECK` | 查看中断原因、修订范围和预算，从现有检查点续算 |
@@ -110,12 +114,13 @@ async def submit_inputs(client, case_id, inputs):
 
 `digits` 和 `line_digits` 仅接受 0 至 12 的 JSON 整数。布尔值、字符串和浮点数都会被拒绝。省略 `line_digits` 或传 `null` 表示保留明细原值再汇总，传 `0` 表示先逐笔舍入到整数，两者结果可能不同。试算的方案名称可以使用 `path` 等业务标签，返回的方案名称与比例应和输入完全一致。
 
-## 21 个工具的职责
+## 24 个 MCP 工具的职责
 
 | 能力 | 工具 | 限制 |
 | --- | --- | --- |
 | 建案、材料 | `bonus_create_case`、`bonus_inspect_materials`、`bonus_attach_materials`、`bonus_finalize_materials` | 不接收服务器路径，不能覆盖同名不同内容的原件 |
 | 执行 | `bonus_status`、`bonus_start`、`bonus_resume`、`bonus_stop` | 与网页共用案卷锁、任务槽位、检查点及预算 |
+| 外部编制 | `bonus_next_node`、`bonus_read_source`、`bonus_submit_node` | 仅当前授权案卷的当前任务可读写。只有本次节点编号可提交一次候选 |
 | 追问 | `bonus_questions`、`bonus_answer` | 仅接受当前问题的建议，不能自动写成用户答复 |
 | 排障 | `bonus_diagnose`、`bonus_propose_revision`、`bonus_validate_revision` | 技术复核限已失败的核算。保存 `revision_id`，续算完成后以同一修订号检查 `verified` |
 | 解释 | `bonus_list_rules`、`bonus_explain_formula`、`bonus_trace_amount` | 按现有节点取公式片段，按准确项目编号和可选指标查证据 |

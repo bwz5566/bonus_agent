@@ -16,8 +16,10 @@ from mcp.client.streamable_http import streamable_http_client
 
 from bonus_agent.web import create_app, Store
 
+pytestmark = [pytest.mark.verify, pytest.mark.reread, pytest.mark.evidence]
 
-async def full_case(conn, base, password, inputs):
+
+async def full_case(conn, base, password, inputs, external=False):
     """Only the two LLM roles are simulated. Use independent clients for human and Agent."""
     import base64
     from decimal import Decimal
@@ -33,7 +35,8 @@ async def full_case(conn, base, password, inputs):
     st = await call(
         "bonus_create_case",
         name="带冲减的明细",
-        request_id="full-case",
+        request_id="full-case-" + str(external),
+        controller="external" if external else "internal",
         scenario="other_bonus",
         period="2027-01",
         award_target="试制奖",
@@ -54,7 +57,20 @@ async def full_case(conn, base, password, inputs):
         "bonus_finalize_materials", case_id=cid, version=st["version"], expected_files=manifest
     )
     assert st["status"] == "READY" and not st["task"]
-    await call("bonus_start", case_id=cid, version=st["version"])
+    job = await call("bonus_start", case_id=cid, version=st["version"])
+    if external:
+        from tests.test_goal_award import Script
+
+        external_agent = Script("direct")
+        run = dict(case_id=cid, run_id=job["run_id"])
+        for _ in range(20):
+            node = await call("bonus_next_node", **run)
+            if node["status"] == "RUNNING":
+                continue
+            if node["status"] != "AWAITING_AGENT":
+                break
+            output = external_agent.respond(node["node"], node["packet"]["input"])
+            await call("bonus_submit_node", **run, node_id=node["node_id"], response=output)
 
     async def wait_for(status):
         for _ in range(150):
@@ -132,8 +148,7 @@ async def handshake(url, token, mode, password, inputs):
             cid = case.structured_content["case_id"]
             status = await conn.call_tool("bonus_status", dict(case_id=cid))
             assert status.structured_content["status"] == "NEEDS_MATERIALS"
-            if mode == "auto":
-                await full_case(conn, url.removesuffix("/mcp"), password, inputs)
+            await full_case(conn, url.removesuffix("/mcp"), password, inputs, external=mode == "legacy")
 
 
 def test_official_sdk_socket(tmp_path):

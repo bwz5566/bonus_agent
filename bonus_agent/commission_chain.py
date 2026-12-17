@@ -1831,7 +1831,12 @@ def run_chain(llm,paths,out,*,scenario,period=None,answers=None,resume=True,max_
                 from bonus_agent.context import ContextBudgetError,guard_packet
                 guard_packet({'messages':messages},target,output_tokens=output_limit if adaptive else max(8192,getattr(target,'think_max_tokens',8192) if think else 8192))
                 guard(model_request=True,task=node)
-                try:raw=model.chat_json(messages,max_tokens=output_limit,think=think)
+                try:
+                    if model is llm and not semantic_check and hasattr(model,'external_request'):
+                        raw=model.external_request(node,instructions+common_suffix,json.loads(messages[-1]['content']),budget,catalog)
+                        guard(task=node)
+                    else:
+                        raw=model.chat_json(messages,max_tokens=output_limit,think=think)
                 except (RunBudgetError,LLMError) as exc:
                     exc.request_task=node
                     raise
