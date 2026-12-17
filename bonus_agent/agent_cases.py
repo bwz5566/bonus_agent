@@ -1,0 +1,528 @@
+"""The optional Agent has case-local editor capabilities and no approval authority."""
+
+from __future__ import annotations
+
+import base64
+import binascii
+import json
+import re
+
+from bonus_agent import case as cs, commission_revision as cr
+from bonus_agent.case_service import safe_name, load_questions, _waiting_questions
+from bonus_agent.infra.atomic import write_text
+from bonus_agent.material_roles import material_role_report
+
+
+def _page(items, offset, limit):
+    if offset < 0 or not 1 <= limit <= 50:
+        raise ValueError("起点不能为负，每次可读 1 到 50 项。")
+    return dict(
+        items=items[offset : offset + limit],
+        count=len(items),
+        offset=offset,
+        next_offset=offset + limit if offset + limit < len(items) else None,
+    )
+
+
+def _message(value, limit):
+    text = str(value).strip()
+    if not text or len(text) > limit:
+        raise ValueError(f"请填写 1 至 {limit} 字的具体说明。")
+    return text
+
+
+def _waiting(out, obj, meta):
+    state = cr.state_of(obj) or {}
+    withdrawn = {q["id"] for q in state.get("questions", []) if q.get("withdrawn")}
+    return [
+        q
+        for q in _waiting_questions(load_questions(out), obj, meta.get("period"))
+        if q["id"] not in withdrawn
+    ]
+
+
+def _pending_approval(obj):
+    from bonus_agent.web import pending_basis_confirmations
+
+    item = next(iter(pending_basis_confirmations(obj)), None)
+    if not item:
+        return {}
+    return dict(preview_totals=item[1].get("totals", {}), approval="需要用户核对本版总额")
+
+
+def _clean(obj):
+    # Never echo server input paths, provider settings, actual prompts, or full logs.
+    if isinstance(obj, dict):
+        return {
+            k: _clean(v)
+            for k, v in obj.items()
+            if k
+            not in {
+                "path",
+                "rule_store",
+                "api_key",
+                "prompt",
+                "raw_response",
+                "original_path",
+                "reference_archive",
+            }
+        }
+    if isinstance(obj, list):
+        return [_clean(v) for v in obj]
+    if isinstance(obj, str):
+        return re.sub(r"(?i)(?:[a-z]:[\\/]|/home/|/Users/)[^\n，；]+", "（本地文件）", obj)
+    return obj
+
+
+class AgentCases:
+    def __init__(self, service, account):
+        self.service, self.account = service, account
+        self.store = service.store
+        self.actor()
+
+    def actor(self):
+        info = self.store.users.load().get(self.account)
+        if not info or "editor" not in info.get("roles", ()):
+            raise PermissionError("Agent 没有关联有效的核算账号。")
+        return dict(name=self.account, roles=["editor"], display="Agent · " + self.account)
+
+    def can_share(self, meta, user):
+        return (
+            user["name"] == self.account
+            and "editor" in user["roles"]
+            and meta.get("mode") == "author"
+            and meta.get("execution") == "adaptive"
+            and (
+                meta.get("owner_id") == self.account
+                or (not meta.get("owner_id") and len(self.store.users.load()) == 1)
+            )
+        )
+
+    def share(self, cid, user, grant):
+        with self.service.gate(cid):
+            meta = self.store.meta(cid)
+            if not self.can_share(meta, user):
+                raise PermissionError("只有案卷所属账号可以变更 Agent 访问。")
+            self.service.idle(cid)
+            with cs.case_lock(self.store.dir(cid) / "out"):
+                meta["agent_user"] = self.account if grant else ""
+                self.store.save_meta(cid, meta)
+                self.store.audit(
+                    cid, user["display"], "授权 Agent 访问本案" if grant else "撤回 Agent 访问本案"
+                )
+
+    def _access(self, cid):
+        self.actor()
+        if not re.fullmatch("[a-f0-9]{12}", cid):
+            raise PermissionError("未授权访问。")
+        try:
+            meta = self.store.meta(cid)
+        except (KeyError, FileNotFoundError):
+            raise PermissionError("未授权访问。") from None
+        if meta.get("agent_user") != self.account or meta.get("mode") != "author":
+            raise PermissionError("未授权访问。")
+        return meta
+
+    def create(self, request_id, **fields):
+        request_id = _message(request_id, 100)
+        if not fields.get("period"):
+            raise ValueError("请明确本次核算期间。")
+        cid = self.service.create(self.actor(), fields, request_id=request_id)
+        return self.status(cid)
+
+    def _context(self, cid):
+        d = self.store.dir(cid)
+        obj = cs.load_case(d / "out", lightweight=True) or {}
+        last = (obj.get("rounds") or [{}])[-1]
+        return d, obj, last
+
+    def _status(self, cid, meta):
+        task = self.service.task(cid)
+        result = dict(
+            case_id=cid,
+            web_url=f"/cases/{cid}",
+            task=task,
+            budget=self.service.budget(cid),
+            period=meta.get("period"),
+            scenario=meta.get("scenario"),
+            organization=meta.get("organization_scope", ""),
+            award=meta.get("award_target", ""),
+        )
+        if self.service.runner.running(cid):
+            job = self.service.runner.jobs[cid]
+            return dict(
+                result, status="RUNNING", progress=job.message, next_action="查询进度，无需再次启动。"
+            )
+        d, obj, last = self._context(cid)
+        out = d / "out"
+        result.update(version=self.service.version(cid), round=last.get("n", 0))
+        roles = material_role_report(d)
+        settings = self.service.runner.period_report(cid, meta)
+        if not any((d / "materials").iterdir()):
+            return dict(result, status="NEEDS_MATERIALS", next_action="请上传本期材料。")
+        if roles["reports"] or roles["stale"] or roles["errors"]:
+            return dict(
+                result,
+                status="NEEDS_MATERIAL_REVIEW",
+                next_action="请在网页核对参考答案和输入材料的用途。",
+            )
+        if settings and meta.get("period_confirmation") != settings["signature"]:
+            return dict(
+                result,
+                status="NEEDS_SETTINGS",
+                next_action="请在网页核对本期与材料声明的期间。",
+                selected=settings["selected"],
+                declared=settings["declared"],
+            )
+        fixed = cr.state_of(obj) or {}
+        state = last.get("status", "READY")
+        revision = cr.active(cr.load(out))
+        if revision and (
+            revision["id"] != fixed.get("revision_id") or revision.get("status") == "REVISION_PENDING"
+        ):
+            state = "REVISION_PENDING"
+        elif state in ("OK", "AWAITING_TOTAL_CONFIRMATION"):
+            try:
+                cr.validate_current(out, obj, final=state == "OK")
+            except cs.ConfirmError as err:
+                return dict(result, status="NEEDS_RECHECK", next_action=str(err))
+            if state == "AWAITING_TOTAL_CONFIRMATION":
+                result.update(_pending_approval(obj))
+        waiting = _waiting(out, obj, meta)
+        if waiting and state not in ("REVISION_PENDING", "OK", "AWAITING_TOTAL_CONFIRMATION"):
+            state = "NEEDS_CONFIRMATION"
+            result["pending"] = len(waiting)
+        elif task.get("status") == "interrupted" and state not in ("OK", "AWAITING_TOTAL_CONFIRMATION"):
+            state = "INTERRUPTED"
+        elif task.get("status") == "failed" and state == "READY":
+            state = "FAILED"
+        next_action = {
+            "OK": "已核验完成，可查询结果或下载底稿。",
+            "NEEDS_CONFIRMATION": "读取当前问题，请用户核对业务口径。",
+            "AWAITING_TOTAL_CONFIRMATION": "请用户在网页核对并确认总额。",
+            "FAILED": "先查看诊断和证据，避免重复提交相同尝试。",
+            "INTERRUPTED": "上次作业中断，可从已保存的检查点继续。",
+        }.get(state, "从当前材料和已保存的节点开始或继续。")
+        return dict(result, status=state, next_action=next_action)
+
+    def status(self, cid):
+        with self.service.gate(cid):
+            return self._status(cid, self._access(cid))
+
+    def operate(self, cid, operation, version="", **params):
+        with self.service.gate(cid):
+            meta = self._access(cid)
+            user = self.actor()["display"]
+            if operation == "stop":
+                if not params.get("run_id"):
+                    raise ValueError("请提供正在运行的任务编号。")
+                return dict(stopping=self.service.stop(cid, user, params["run_id"]))
+            self.service.idle(cid)
+            status = self._status(cid, meta)
+            if version and version != status["version"]:
+                raise ValueError("任务或材料已变化，请重新查询状态后再操作。")
+            requires_version = operation in {
+                "start",
+                "resume",
+                "attach",
+                "revision",
+                "answer",
+                "trace",
+                "export",
+                "validate",
+            } or (operation == "result" and params.get("offset", 0) != 0)
+            if requires_version and not version:
+                raise ValueError("请提供查询进度时返回的当前版本。")
+            d, obj, last = self._context(cid)
+            out = d / "out"
+            if operation in ("start", "resume"):
+                allowed = (
+                    {"READY"}
+                    if operation == "start"
+                    else {
+                        "INTERRUPTED",
+                        "FAILED",
+                        "AWAITING_REVIEW",
+                        "REVISION_PENDING",
+                        "NEEDS_RECHECK",
+                        "NEEDS_CONFIRMATION",
+                        "APPROVED",
+                        "STOPPED",
+                    }
+                )
+                if status["status"] not in allowed or status.get("pending"):
+                    raise ValueError(status["next_action"])
+                if status["budget"].get("remaining") == 0:
+                    raise ValueError("案卷累计额度不足，未启动新任务。请核对实际用量和未确认的预留。")
+                job = self.service.start(cid, user, expected=version)
+                return dict(case_id=cid, run_id=job.run_id, accepted=True, web_url=status["web_url"])
+            if operation == "attach":
+                if status["status"] not in {
+                    "NEEDS_MATERIALS",
+                    "READY",
+                    "NEEDS_SETTINGS",
+                    "NEEDS_MATERIAL_REVIEW",
+                }:
+                    raise ValueError("已有任务，请在网页补正材料。")
+                name = params["name"]
+                if (
+                    name != safe_name(name)
+                    or len(name) > 160
+                    or re.search(r'[<>:"/\\|?*\x00-\x1f]', name)
+                    or re.match(r"(?i)^(?:CON|PRN|AUX|NUL|COM\d|LPT\d)\s*\.", name)
+                ):
+                    raise ValueError("仅接收普通文件名。")
+                try:
+                    data = base64.b64decode(params["content_base64"], validate=True)
+                except (ValueError, binascii.Error):
+                    raise ValueError("文件编码无效，请在网页上传原件。") from None
+                if not 0 < len(data) <= 4 * 1024**2:
+                    raise ValueError("请在网页上传大文件或核对空文件。")
+                self.service.upload(cid, user, "materials", [(name, data)], add_only=True)
+                return self.status(cid)
+            if operation == "inspect":
+                return dict(
+                    files=[
+                        dict(name=x.name, bytes=x.stat().st_size, sha256=cs.sha256(x))
+                        for x in sorted((d / "materials").iterdir())
+                        if x.is_file()
+                    ],
+                    **status,
+                )
+            if operation == "validate":
+                rev = cr.active(cr.load(out)) or {}
+                if not rev.get("id") or rev["id"] != params["revision_id"]:
+                    raise ValueError("请使用当前修订编号。")
+                verified = False
+                if status["status"] == "OK" and rev.get("status") == "OK":
+                    with cs.case_lock(out):
+                        _, rnd, _ = cs._checked_round(out)
+                        verified = (
+                            rnd.get("revision_id") == rev["id"]
+                            and self.service.version(cid) == status["version"]
+                        )
+                return dict(
+                    verified=verified,
+                    revision_id=rev["id"],
+                    revision_status=rev["status"],
+                    affected=rev.get("affected", []),
+                    **status,
+                )
+            if operation == "revision":
+                if (
+                    status["status"] != "FAILED"
+                    or last.get("status") != "FAILED"
+                    or not cr.state_of(obj)
+                ):
+                    raise ValueError(
+                        "仅可反馈已失败的计算。已完成或等待确认的任务需要用户在网页登记修订。"
+                    )
+                with cs.case_lock(out):
+                    if version != self.service.version(cid):
+                        raise ValueError("修订依据已变化，请重新查询。")
+                    revision = cr.submit_locked(
+                        out,
+                        cs.load_case(out),
+                        by=user,
+                        kind="discrepancy",
+                        description="技术排查建议，不能作为业务口径或审批依据。"
+                        + _message(params["reason"], 1600),
+                        evidence=_message(params["evidence"], 1600),
+                        stage=params["stage"],
+                    )
+                self.store.audit(cid, user, "登记技术复核", revision=revision["id"])
+                return dict(
+                    revision_id=revision["id"], affected=revision["affected"], **self.status(cid)
+                )
+            if operation == "questions":
+                fields = (
+                    "id",
+                    "text",
+                    "options",
+                    "identified",
+                    "missing",
+                    "example",
+                    "impact",
+                    "evidence",
+                    "source",
+                    "details",
+                )
+                return dict(
+                    questions=(
+                        [{k: q[k] for k in fields if k in q} for q in _waiting(out, obj, meta)]
+                        if status["status"] == "NEEDS_CONFIRMATION"
+                        else []
+                    ),
+                    **status,
+                )
+            if operation == "answer":
+                with cs.case_lock(out):
+                    if status["status"] != "NEEDS_CONFIRMATION" or version != self.service.version(cid):
+                        raise ValueError("没有与当前版本匹配的待答问题。")
+                    q = next(
+                        (q for q in _waiting(out, obj, meta) if q["id"] == params["question_id"]), None
+                    )
+                    if not q:
+                        raise ValueError("该问题已处理或不属于本案。")
+                    message = _message(params["suggestion"], 1600)
+                    suggestion = dict(version=version, question_id=q["id"], text=message)
+                    write_text(d / "agent_suggestion.json", json.dumps(suggestion, ensure_ascii=False))
+                    self.store.audit(cid, user, "提交答复建议，等待用户选择", question=q["id"])
+                return dict(status="USER_REVIEW_REQUIRED", web_url=status["web_url"] + "#questions")
+            if operation == "diagnose":
+                fixed = cr.state_of(obj) or {}
+                from bonus_agent.web import current_failure_context
+
+                failure = current_failure_context(last, fixed) or {}
+                job = self.service.runner.jobs.get(cid)
+                error = last.get("error") or (job.message if job and job.status == "failed" else "")
+                return dict(
+                    failure={
+                        k: failure[k]
+                        for k in (
+                            "summary",
+                            "cause",
+                            "owner",
+                            "stage",
+                            "message",
+                            "advice",
+                            "diagnosis",
+                            "repair_advice",
+                            "code",
+                        )
+                        if k in failure
+                    },
+                    error=str(error)[:1600],
+                    quality=fixed.get("source_quality", {}),
+                    **status,
+                )
+            if operation in ("rules", "formula"):
+                state = cr.state_of(obj) or {}
+                parts = state.get("adaptive_basis_contract", {}).get("parts", {})
+                if operation == "rules":
+                    return dict(
+                        active_rules=state.get("active_rules", []),
+                        sections=list(parts),
+                        nodes=list(state.get("specs", {})),
+                        **status,
+                    )
+                section = params["section"]
+                if section not in parts and section not in state.get("specs", {}):
+                    raise ValueError("请先查询本案实际存在的规则或公式节点。")
+                data = parts[section] if section in parts else state["specs"][section]
+                encoded = json.dumps(_clean(data), ensure_ascii=False, default=str)
+                offset = params["offset"]
+                if offset < 0 or offset > len(encoded):
+                    raise ValueError("片段起点超出范围。")
+                return dict(
+                    section=section,
+                    json_fragment=encoded[offset : offset + 6000],
+                    next_offset=offset + 6000 if offset + 6000 < len(encoded) else None,
+                    **status,
+                )
+            if status["status"] != "OK":
+                raise ValueError("本版尚无可交付结果。" + status["next_action"])
+            with cs.case_lock(out):
+                case, rnd, outputs = cs._checked_round(out)
+                if self.service.version(cid) != status["version"]:
+                    raise ValueError("核算结果已更新，请重新查看。")
+                return self._result(operation, params, status, out, rnd, outputs)
+
+    def compare(self, left, left_version, right, right_version):
+        # Independent, version-pinned reads. Never use local reference files as model input.
+        from decimal import Decimal, localcontext
+
+        if not left_version or not right_version:
+            raise ValueError("请先查询两个案卷的版本，再比较本次选定的结果。")
+        a, b = [
+            self.operate(cid, "result", v, view="summary")
+            for cid, v in [(left, left_version), (right, right_version)]
+        ]
+        if (a["scenario"], a["award"], a["summary_only"], a["organization"]) != (
+            b["scenario"],
+            b["award"],
+            b["summary_only"],
+            b["organization"],
+        ):
+            raise ValueError("所属组织、奖项或核算范围不一致，请分别核对。")
+        difference = {}
+        with localcontext() as ctx:
+            ctx.prec = 80
+            for key in sorted(set(a["totals"]) | set(b["totals"])):
+                x, y = a["totals"].get(key), b["totals"].get(key)
+                difference[key] = dict(
+                    before=x,
+                    after=y,
+                    change=(
+                        str(Decimal(str(y)) - Decimal(str(x)))
+                        if x is not None and y is not None
+                        else None
+                    ),
+                )
+        return dict(
+            before_period=a["period"],
+            after_period=b["period"],
+            differences=difference,
+            note="仅比较同名汇总项。期间可能重叠，不能相加，也不代表逐笔验收。",
+        )
+
+    def _result(self, operation, params, status, out, rnd, outputs):
+        if operation == "export":
+            if "excel" not in outputs or outputs["excel"][0] != "result.xlsx":
+                raise ValueError("本版缺少已验证的 Excel 文件。")
+            return dict(
+                download_url=status["web_url"] + "/dl/out/result.xlsx",
+                sha256=outputs["excel"][1],
+                requires_web_login=True,
+                **status,
+            )
+        if "details" not in outputs or outputs["details"][0] != "commission_details.json":
+            raise ValueError("本版没有可核验的结构化明细，请从网页查看原件。")
+        data = json.loads((out / "commission_details.json").read_text(encoding="utf8"))
+        basis, settlement = data["basis"], data["settlement"]
+        if operation == "trace":
+            key = params["project"]
+            if key not in basis["projects"]:
+                raise ValueError("请使用本版项目清单中的准确编号。")
+            project = basis["projects"][key]
+            metric = params.get("metric")
+            if metric:
+                traces = project.get("traces", {})
+                if metric not in traces:
+                    raise ValueError("该项目没有这个指标的独立追溯记录。")
+                pool = basis.get("trace_pool", {})
+                return dict(
+                    key=key,
+                    metric=metric,
+                    value=project["metrics"].get(metric),
+                    evidence=[
+                        pool.get(x.get("id"), x) if isinstance(x, dict) else x for x in traces[metric]
+                    ],
+                    **status,
+                )
+            return dict(project=project, **status)
+        if operation == "result":
+            view = params["view"]
+            if view == "summary":
+                return dict(
+                    totals=basis["totals"],
+                    pool=basis["pool"],
+                    projects=len(basis["projects"]),
+                    summary_only=settlement.get("summary_only", False),
+                    settlement={
+                        k: settlement[k]
+                        for k in ("allocated", "pending", "residual", "components")
+                        if k in settlement
+                    },
+                    people_count=len(settlement["people"]),
+                    confirmed=bool(rnd.get("confirmed")),
+                    **status,
+                )
+            if view == "projects":
+                rows = [dict(key=k, amount=x.get("alloc")) for k, x in basis["projects"].items()]
+            elif view in ("people", "rows"):
+                rows = settlement[view]
+            else:
+                raise ValueError("请选择汇总、项目、人员或角色明细。")
+            return dict(view=view, **_page(rows, params["offset"], params["limit"]), **status)
+        raise ValueError("本案不支持这项操作。")

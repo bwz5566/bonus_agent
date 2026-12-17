@@ -42,7 +42,10 @@ from bonus_agent import case as cs
 from bonus_agent import review as rv
 from bonus_agent import commission_revision as cr
 from bonus_agent.failure import diagnosis_items, explain as explain_failure, retryable, to_text
-from bonus_agent.parsing.docs import PARSERS
+from bonus_agent.case_service import (
+    CaseService, effective_settings, save_job, WEB_CASE_SCENARIOS,
+    safe_name, norm_period, load_questions, _waiting_questions, inactive_question,
+)
 from bonus_agent.case_preflight import check_period_files, settings_explanation
 from bonus_agent.material_roles import (active_material_paths, material_role_report, reference_explanation,
     isolate_reference_material, confirm_changed_input, reference_file_report, role_source_digest)
@@ -54,7 +57,6 @@ ROLES = {"editor": "传材料、答复问题、运行、按模板计算", "appro
 MODES = {"author": "编制", "compute": "计算"}
 # Restrict new Web cases only. Existing cases still resolve their own packs,
 # versions and memory through the complete registry.
-WEB_CASE_SCENARIOS = ("sales_commission", "other_bonus")
 PH = "如 2026-09；季度 2026Q3；年 2026；起止 2026-07~2026-09"     # 核算期间的写法提示
 COOKIE = "bonus_session"
 SESSION_SECONDS = 8 * 3600       # 登录 8 小时后要重新登录
@@ -169,7 +171,8 @@ class Store:
         return d
 
     def create(self, name: str, by: str, scenario: str | None = None, mode: str = "author", memory: bool = True,
-               period: str | None = None, execution: str | None = None, award_target: str = '', organization_scope: str = '') -> str:
+               period: str | None = None, execution: str | None = None, award_target: str = '', organization_scope: str = '', *,
+               owner_id='', agent_user='', creation_key=None, creation_digest=None) -> str:
         """scenario 为空：通用流程（不分场景）。mode：author 编制（智能体起草规则）/ compute 计算（按已发布的规则版本）。"""
         if mode not in MODES or (mode == "compute" and not scenario):
             raise ValueError("计算模式要选场景")
@@ -182,16 +185,19 @@ class Store:
                 **({'execution':execution} if execution and mode=='author' else {}),
                 **({'award_target':award_target} if award_target else {}),
                 **({'organization_scope':organization_scope} if organization_scope else {}),
+                **({'owner_id':owner_id} if owner_id else {}),
+                **({'agent_user':agent_user, 'creation_key':creation_key, 'creation_digest':creation_digest} if agent_user else {}),
                 **({"period": period} if period else {})}
         (d / "meta.json").write_text(json.dumps(meta, ensure_ascii=False), encoding="utf-8")
         self.audit(cid, by, "新建案卷", name=name, **({"scenario": scenario, "mode": MODES[mode]} if scenario else {}))
         return cid
 
     def save_meta(self, cid: str, meta: dict) -> None:
-        (self.dir(cid) / "meta.json").write_text(json.dumps(meta, ensure_ascii=False), encoding="utf-8")
+        from bonus_agent.infra.atomic import write_text
+        write_text(self.dir(cid)/"meta.json",json.dumps(meta,ensure_ascii=False))
 
     def meta(self, cid: str) -> dict:
-        return json.loads((self.dir(cid) / "meta.json").read_text(encoding="utf-8"))
+        return effective_settings(json.loads((self.dir(cid)/"meta.json").read_text(encoding="utf-8")))
 
     def _case_overview(self, d: Path) -> dict | None:
         """Display-only status, never used for approval or a calculation."""
@@ -260,17 +266,6 @@ def _unfinished(out: Path) -> bool:
     return not rounds or rounds[-1].get("status") in (None, "FAILED")
 
 
-def safe_name(name: str) -> str:
-    """上传文件名只取文件名部分，拒绝隐藏文件、临时文件和不支持的格式。"""
-    n = Path(str(name).replace("\\", "/")).name.strip()
-    if not n or n.startswith((".", "~$")) or n in ("..",):
-        raise ValueError(f"文件名不合法：{name}")
-    if Path(n).suffix.lower() not in PARSERS:
-        formats={'.doc':'.docx','.xls':'.xlsx','.ppt':'.pptx'}
-        if Path(n).suffix.lower() in formats:
-            raise ValueError(f'《{n}》是旧版Office文件。请在Word、Excel、PowerPoint或WPS中打开后另存为 {formats[Path(n).suffix.lower()]}，不要只改文件扩展名；保留原件以便核对。')
-        raise ValueError(f"不支持的格式：{n}（支持 {' '.join(sorted(PARSERS))}）")
-    return n
 
 
 def inside(base: Path, rel: str) -> Path:
@@ -360,7 +355,8 @@ class Runner:
         self.registry = registry or Registry([store.root / "scenarios"])
         self.auto_continue = auto_continue      # 步数用完时的接续上限；卡住不接续，tokens/时间按整个作业累计
         self.jobs: dict[str, Job] = {}
-        self.lock = threading.Lock()
+        self.lock = threading.RLock()
+        self._gates = {}
         self.slots = threading.Semaphore(max_parallel)
         self.max_steps, self.max_tokens = max_steps, max_tokens
         self.auto_timeout_recovery=auto_timeout_recovery
@@ -392,19 +388,34 @@ class Runner:
             old=cs.load_case(self.store.dir(cid)/'out',lightweight=True) or {}
             workspace=old.get('workspace') or {}
             if workspace and not workspace.get('workflow',{}).get('fixed_commission'):required=False
-        return check_period_files(active_material_paths(self.store.dir(cid)), meta, require_period=required)
+        return check_period_files(active_material_paths(self.store.dir(cid)), effective_settings(meta), require_period=required)
+
+    def gate(self, cid):
+        with self.lock:
+            return self._gates.setdefault(cid, threading.RLock())
 
     def running(self, cid: str) -> bool:
         j = self.jobs.get(cid)
-        return j is not None and j.status == "running"
+        return j is not None and (j.status == "running" or bool(j.thread and j.thread.is_alive()))
+
+    def _tracked(self, job, operation, *args):
+        try:
+            operation(job, *args)
+        finally:
+            if job.status == 'running':
+                job.status = 'failed'
+            save_job(self.store, job)
 
     def _reserve(self, cid: str, user: str, *, phase: str = 'calculation', message: str = '') -> Job:
         if self.store.meta(cid).get("mode") == "compute":
             raise RuntimeError("计算模式的案卷按已发布的规则版本计算，不运行智能体")
-        with self.lock:
+        with self.gate(cid):
             if self.running(cid):
                 raise RuntimeError("这个案卷正在运行，请等本轮结束")
-            job = self.jobs[cid] = Job(cid, user, phase=phase, message=message)
+            job = Job(cid, user, phase=phase, message=message)
+            save_job(self.store, job)
+            with self.lock:
+                self.jobs[cid] = job
             return job
 
     @staticmethod
@@ -424,11 +435,12 @@ class Runner:
                 self.store.audit(cid, user, "对话", text=message[:200])
             else:
                 self.store.audit(cid, user, "运行下一轮", new=new)
-            job.thread = threading.Thread(target=self._run, args=(job, new, message, instruction), daemon=True)
+            job.thread = threading.Thread(target=self._tracked, args=(job, self._run, new, message, instruction), daemon=True)
             job.thread.start()
         except Exception as err:
             self._progress(job, f'后台任务启动失败：{err}')
             job.status = 'failed'
+            save_job(self.store, job)
             raise RuntimeError(job.message) from err
         return job
 
@@ -441,11 +453,12 @@ class Runner:
         job = self._reserve(cid, user, phase='approval', message='已收到总额确认请求，等待后台复算')
         try:
             self.store.audit(cid, user, '提交总额确认', scheme=scheme, digest=digest)
-            job.thread = threading.Thread(target=self._confirm_and_run, args=(job, scheme, digest), daemon=True)
+            job.thread = threading.Thread(target=self._tracked, args=(job, self._confirm_and_run, scheme, digest), daemon=True)
             job.thread.start()
         except Exception as err:
             self._progress(job, f'后台确认任务启动失败：{err}')
             job.status = 'failed'
+            save_job(self.store, job)
             raise RuntimeError(job.message) from err
         return job
 
@@ -899,9 +912,6 @@ def current_failure_context(last, fixed):
 
 
 # ---------------- 问题答复 ----------------
-def load_questions(out: Path) -> list[dict]:
-    p = out / "questions.yaml"
-    return (yaml.safe_load(p.read_text(encoding="utf-8")) or []) if p.exists() else []
 
 
 def render_diagnosis(details) -> str:
@@ -963,21 +973,6 @@ def render_business_question_details(q) -> str:
     return body
 
 
-def inactive_question(q, workflow, last, period):
-    effect = workflow.get('batch_question_effects', {}).get(q['id'], {})
-    scope = workflow.get('applicability_questions', {}).get(q['id'], {})
-    pending = [p.get('id') if isinstance(p, dict) else p for p in (last.get('pending') or ())]
-    return bool(effect.get('version') and effect['version'] == workflow.get('view_basis_version')
-                and effect.get('question') == scope.get('question') and effect.get('scheme') == scope.get('scheme')
-                and last.get('period') == period and q['id'] not in pending
-                and not q.get('answer') and not q.get('withdrawn'))
-
-
-def _waiting_questions(questions, case, period):
-    workflow = (case or {}).get('workspace', {}).get('workflow', {})
-    last = ((case or {}).get('rounds') or [{}])[-1]
-    return [q for q in questions if q.get('blocking', True) and not q.get('withdrawn') and not q.get('answer')
-            and not inactive_question(q, workflow, last, period)]
 
 
 class IncompleteAnswer(ValueError):
@@ -1021,11 +1016,6 @@ def save_answers(out: Path, form: dict[str, str], user: str) -> list[str]:
     return done
 
 
-def norm_period(text) -> str | None:
-    """表单里的核算期间 -> 规范写法（如 2026-09、2026Q3）；空返回 None，看不懂抛 ValueError。"""
-    from bonus_core.data.period import Period
-    p = Period.parse(str(text or ""))
-    return p.label if p else None
 
 
 # ---------------- 页面 ----------------
@@ -1452,7 +1442,8 @@ def review_section(cid: str, out: Path, csrf: str, can_mark: bool) -> str:
 
 def create_app(root: str | Path, llm_factory: Callable[[], object], *, max_parallel: int = 2, model_name: str = "",
                max_steps: int = DEFAULT_MODEL_STEPS, max_tokens: int = 4_000_000, scenario_dirs: list[str | Path] | None = None,
-               unlimited_case_tokens: Iterable[str] = (),auto_timeout_recovery: bool=True,max_seconds: float=DEFAULT_JOB_SECONDS):
+               unlimited_case_tokens: Iterable[str] = (),auto_timeout_recovery: bool=True,max_seconds: float=DEFAULT_JOB_SECONDS,
+               mcp_user: str | None = None, mcp_token: str | None = None):
     """scenario_dirs：另外的场景目录（如财务维护的共享目录）；数据目录下的 scenarios/ 总会用上，规则版本和记忆默认写在那里。"""
     from fastapi import Depends, FastAPI, HTTPException, Request
     from fastapi.responses import FileResponse, HTMLResponse, RedirectResponse
@@ -1463,11 +1454,18 @@ def create_app(root: str | Path, llm_factory: Callable[[], object], *, max_paral
     registry = Registry([store.root / "scenarios", *(scenario_dirs or [])])
     runner = Runner(store, llm_factory, max_parallel, max_steps, max_tokens, registry=registry,
                     unlimited_case_tokens=unlimited_case_tokens,auto_timeout_recovery=auto_timeout_recovery,max_seconds=max_seconds)
+    service = CaseService(store, runner, WEB_CASE_SCENARIOS)
     app = FastAPI(title="奖金计算", docs_url=None, redoc_url=None, openapi_url=None)
     app.state.store, app.state.runner, app.state.registry = store, runner, registry
+    app.state.service = service
     sessions: dict[str, tuple[str, float]] = {}            # 会话号 -> (用户名, 到期时间)；服务重启后要重新登录
     failures: dict[str, list[float]] = {}                   # 用户名 -> 最近登录失败的时间
     app.state.sessions = sessions
+    agent = None
+    if mcp_user is not None:
+        from bonus_agent.mcp.server import install
+        agent = install(app, service, mcp_user, mcp_token)
+    app.state.agent_cases = agent
 
     @app.middleware("http")
     async def headers(request, call_next):
@@ -1617,40 +1615,26 @@ def create_app(root: str | Path, llm_factory: Callable[[], object], *, max_paral
                 + (f"<section><h2>新建</h2>{new}</section>" if new else ""))
         return page("案卷", body, u)
 
+    @app.post('/cases/{cid}/agent-access')
+    async def agent_access(cid: str, request: Request, u: dict = Depends(user)):
+        case_dir(cid)
+        f = await posted(request,u)
+        if not agent:
+            raise HTTPException(404)
+        try:
+            agent.share(cid,u,f.get('grant')=='1')
+        except PermissionError as exc:
+            raise HTTPException(403,str(exc)) from None
+        except (RuntimeError,cs.CaseBusyError) as exc:
+            raise HTTPException(409,str(exc)) from None
+        return back(cid)
+
     @app.post("/cases")
     async def create(request: Request, u: dict = Depends(user)):
         need(u, "editor")
         f = await posted(request, u)
-        name = str(f.get("name", "")).strip()[:100]
-        if not name:
-            raise HTTPException(400, "请填写名称")
-        sid, mode = str(f.get("scenario", "")).strip() or None, str(f.get("mode", "author"))
         try:
-            if sid not in WEB_CASE_SCENARIOS:
-                raise ValueError("该场景已停止新建或尚未选择。请返回首页刷新后重新选择场景。已有案卷可从列表打开。")
-            from bonus_agent.award_scope import normalize_target
-            from bonus_agent.scenarios.scope import normalize_organization
-            target=normalize_target(f.get('award_target'))
-            organization=normalize_organization(f.get('organization_scope'))
-            if mode=='author' and sid=='other_bonus' and not target:
-                raise ValueError('其他奖请填写本次要核算的一个具体奖项名称，避免把整份制度中的多个奖金重复计算。')
-            if target and (sid!='other_bonus' or mode!='author'):
-                raise ValueError('已填写“本次奖项”。请选“其他奖金计算（自适应）”和“编制”。若要核算第三事业群提成奖，请清空“本次奖项”。')
-            period = norm_period(f.get("period"))
-            scene=None
-            if sid:
-                scene=registry.get(sid)
-                if scene.business_scope and organization and organization!=scene.organization_scope:
-                    raise ValueError(f'所选场景仅适用「{scene.organization_scope}」。其他部门请选择“其他奖金计算（自适应）”和“编制”，并填写本次奖项。')
-                if scene.business_scope:organization=scene.organization_scope
-                if organization and not scene.business_scope and not scene.independent_scope and sid!='other_bonus':
-                    raise ValueError('所选共享场景未配置实际组织范围，请选择独立部门核算或正确的专用场景。')
-                if scene.independent_scope and mode=='compute':
-                    raise ValueError('独立部门核算只能按本案原件编制，不能选择其他部门已发布的规则。')
-                if mode == "compute":
-                    rl.get_release(registry, sid)
-            cid = store.create(name, u["display"], sid, mode, memory=f.get("memory") == "1" and not target and not (scene and scene.independent_scope),
-                               period=period,execution='adaptive' if mode=='author' else None,award_target=target,organization_scope=organization)
+            cid = service.create(u, f)
         except (ScenarioError, ValueError) as err:
             if "text/html" in request.headers.get("accept", ""):
                 return HTMLResponse(page("请核对新建信息",
@@ -1741,7 +1725,7 @@ def create_app(root: str | Path, llm_factory: Callable[[], object], *, max_paral
         ptext = f"核算期间：{m['period']}" if m.get("period") else "核算期间：未指定（不按期间筛选）"
         if editor and not busy:
             memory = ("<input type='hidden' name='edit_memory' value='1'><label class='mut'><input type='checkbox' name='memory' value='1'"
-                      + (" checked" if m.get('memory', True) else "") + "> 编制时参考场景记忆（全新独立自测请取消）</label>") if m.get('scenario') else ''
+                      + (" checked" if m.get('memory', True) else "") + "> 编制时参考场景记忆（全新独立自测请取消）</label>") if m.get('scenario') and m.get('scenario') != 'other_bonus' and not m.get('award_target') else '本案仅使用当前材料与本案答复。'
             parts.append("<div id='case-settings'>" + form(f"/cases/{cid}/period", f"<p class='mut'>{e(ptext)} <input type='text' name='period' "
                                                        f"value='{e(m.get('period') or '')}' placeholder='{PH}' style='max-width:18em'> "
                                                         f"{memory} <button>保存核算设置</button>（下一轮起生效）</p>", csrf, inline=True) + "</div>")
@@ -1875,9 +1859,30 @@ def create_app(root: str | Path, llm_factory: Callable[[], object], *, max_paral
             more=f'<details><summary>其他核算操作</summary>{action}</details>' if action else ''
             action=link+'<p class="mut">已核验完成。直接下载即可，无需重新核算或再次确认金额。</p>'+more
         if action:
+            if f'/cases/{cid}/run' in action:
+                tag = f"action='/cases/{cid}/run'"
+                proof = f"<input type='hidden' name='run_version' value='{service.version(cid)}'>"
+                action = action.replace(tag+'>', tag+'>'+proof)
             parts.append(f"<section class='action-panel' id='next-action'><h2>下一步操作</h2>{action}</section>")
         if fixed_saved and not busy and not current_issue and last.get('status') in ('AWAITING_TOTAL_CONFIRMATION','OK'):
             parts.append(source_quality_section(fixed_saved.get('source_quality') or {}))
+        if agent and agent.can_share(m,u):
+            shared = m.get('agent_user') == u['name']
+            action_label = '撤回 Agent 访问' if shared else '允许 Agent 查看本案并启动核算'
+            caption = '已开放给本机 Agent' if shared else '本案未向 Agent 开放'
+            panel = form(f'/cases/{cid}/agent-access',
+                f"<button name='grant' value='{int(not shared)}'>{action_label}</button>", csrf)
+            parts.append(f"<section><h2>{caption}</h2><p>案卷编号 <code>{e(cid)}</code></p>"
+                         "<p>授权后可读取本案业务明细、追溯依据、添加初始材料并使用本案模型预算。"
+                         "答复建议不会自动生效，金额仍由你确认。</p>"+panel+"</section>")
+            suggestion = d/'agent_suggestion.json'
+            if shared and suggestion.is_file() and waiting_questions:
+                draft = json.loads(suggestion.read_text(encoding='utf8'))
+                if draft['version']==service.version(cid) and any(q['id']==draft['question_id'] for q in waiting_questions):
+                    parts.append(f"<section><h2>Agent 对问题 {e(draft['question_id'])} 的建议</h2>"
+                                 f"<p>{e(draft['text'])}</p><p>请核对原件，在下方问题中亲自选择。尚未采纳。</p></section>")
+        if not job and service.task(cid).get('status')=='interrupted' and last.get('status') not in ('OK','AWAITING_TOTAL_CONFIRMATION'):
+            parts.append('<section class="warn">上次任务意外中断。可从已保存的进度继续，无需重新建案。</section>')
         roles_section=material_roles_section(cid,d,roles,csrf,editor)
         if roles_section:parts.append(roles_section)
         parts.append(f"<section><h2>状态</h2>{info}</section>")
@@ -2062,13 +2067,14 @@ def create_app(root: str | Path, llm_factory: Callable[[], object], *, max_paral
                     + (f"（方案 {e('、'.join(r['required_by']))} 引用了它的结果，必须录入）" if r["required_by"] else "") + "：" + e("；".join(f"{x['node']} {x['amount']}（{x['reason']}）"
                                                                     for x in r["adjustments"][:5]))
                     + ("……" if len(r["adjustments"]) > 5 else "") + "</label></p>" for r in opts["revisions"])
+            proof = f"<input type='hidden' name='result_version' value='{cs.confirmation_version(last)}'>"
             fixed=(case or {}).get('workspace',{}).get('workflow',{}).get('fixed_commission')
             if fixed:
-                cbody += form(f"/cases/{cid}/confirm", "<p>本版奖金核算链路已逐节点验收。后续每期重新绑定当前材料和规则，不使用旧版自由编制模板。</p>"
+                cbody += form(f"/cases/{cid}/confirm", proof + "<p>本版奖金核算链路已逐节点验收。后续每期重新绑定当前材料和规则，不使用旧版自由编制模板。</p>"
                               "<p><input type='text' name='note' placeholder='确认说明（可选）'></p>"
                               f"<button name='save' value='result'>确认第 {e(last['n'])} 轮核算结果</button>",csrf)
             else:
-                cbody += form(f"/cases/{cid}/confirm", ask + "<p><input type='text' name='note' placeholder='确认说明（可选）'></p>"
+                cbody += form(f"/cases/{cid}/confirm", proof + ask + "<p><input type='text' name='note' placeholder='确认说明（可选）'></p>"
                               f"<p><button name='save' value='template'>确认第 {e(last['n'])} 轮结果并录入模板</button> "
                               "<button name='save' value='result'>只确认结果，不录入模板</button></p>", csrf)
         if (out / rv.FILE).exists():
@@ -2108,7 +2114,7 @@ def create_app(root: str | Path, llm_factory: Callable[[], object], *, max_paral
         return await _save(cid, u, [x for x in f.getlist("files") if getattr(x, "filename", "")], area, single)
 
     async def _save(cid: str, u: dict, files: list, area: str, single: bool = False, description: str = '') -> list[str]:
-        d = case_dir(cid)
+        case_dir(cid)
         if not files:
             raise HTTPException(400, "没有选择文件")
         if single:
@@ -2123,48 +2129,10 @@ def create_app(root: str | Path, llm_factory: Callable[[], object], *, max_paral
             if len(data) > MAX_UPLOAD:
                 raise HTTPException(413, f"{name} 超过 {MAX_UPLOAD // 1024 // 1024} MB")
             got.append((name, data))
-        # A browser directory upload may contain a.xlsx from two folders.
-        # Preserve both distinct payloads rather than letting the second
-        # overwrite the first before the source inventory sees either.
-        if area=='materials' and not single:
-            unique=[];allocated={};existing={p.name.casefold():p for p in (d/area).iterdir() if p.is_file()}
-            alias_originals={}
-            for name,data in got:
-                digest=hashlib.sha256(data).hexdigest();original=name
-                if name.casefold() in allocated:
-                    if allocated[name.casefold()]==digest:continue
-                    stem=Path(name).stem;suffix=Path(name).suffix
-                    for width in (12,24,64):
-                        name=f'{stem}-{digest[:width]}{suffix}';key=name.casefold()
-                        if key in allocated and allocated[key]==digest:break
-                        if key not in allocated and (key not in existing or cs.sha256(existing[key])==digest):break
-                    else:raise HTTPException(409,f'《{original}》同名材料冲突，不能覆盖其他文件；请为不同原件指定不同文件名。')
-                key=name.casefold()
-                if key in allocated and allocated[key]==digest:continue
-                if key in existing:name=existing[key].name
-                if name!=original:alias_originals[name]=original
-                allocated[key]=digest;unique.append((name,data))
-            got=unique
-        else:alias_originals={}
-        saved = []
         try:
-            with cs.case_lock(d/'out'):
-                obj=cs.load_case(d/'out')
-                if area=='materials' and cr.state_of(obj):
-                    changed=[d/area/name for name,data in got if not (d/area/name).is_file() or cs.sha256(d/area/name)!=hashlib.sha256(data).hexdigest()]
-                    if changed or description:
-                        cr.submit_locked(d/'out',obj,by=u['display'],kind='material_correction' if changed else 'discrepancy',
-                                         description='上传材料：'+'、'.join(name for name,_ in got)+(f'；{description}' if description else ''),source_changes=changed)
-                if single:
-                    for old in (d / area).glob("*"):
-                        old.unlink()
-                for name, data in got:
-                    (d / area / name).write_bytes(data)
-                    saved.append(name)
-                    store.audit(cid, u["display"], "上传" + ("期望结果" if area == "expected" else "材料"), file=name,
-                                sha256=hashlib.sha256(data).hexdigest(), size=len(data),**({'original_name':alias_originals[name]} if name in alias_originals else {}))
-        except (cr.RevisionError,cs.CaseBusyError) as err:raise HTTPException(409,str(err)) from None
-        return saved
+            return service.upload(cid, u["display"], area, got, single, description)
+        except (ValueError, RuntimeError) as err:
+            raise HTTPException(409, str(err)) from None
 
     @app.post("/cases/{cid}/materials")
     async def upload(cid: str, request: Request, u: dict = Depends(user)):
@@ -2329,6 +2297,8 @@ def create_app(root: str | Path, llm_factory: Callable[[], object], *, max_paral
         if not any((d / "materials").iterdir()):
             return back(cid, "还没有材料，请先上传")
         if f.get('confirm_period'):
+            if f.get('run_version') and f['run_version'] != service.version(cid):
+                return back(cid, '核算状态有变化，请重新检查本次期间')
             idle(cid)
             meta = store.meta(cid)
             check = runner.period_report(cid, meta)
@@ -2338,16 +2308,12 @@ def create_app(root: str | Path, llm_factory: Callable[[], object], *, max_paral
             store.save_meta(cid, meta)
             store.audit(cid, u['display'], '确认本次核算期间', period=check['selected'], material_periods=check['declared'],
                         signature=check['signature'])
-        return start_next_round(cid, d, u, new=f.get("new") == "1")
+        return start_next_round(cid, d, u, new=f.get("new") == "1",
+                                expected=None if f.get('confirm_period') else f.get('run_version'))
 
-    def start_next_round(cid, d, u, *, new=False):
-        fix = rv.instruction(d / "out") if not new else ""
+    def start_next_round(cid, d, u, *, new=False, expected=None):
         try:
-            if fix:                   # 口径单上标了有误：作为修改要求交给智能体，改完重新试算（start 会把它记进对话，这里不再重复记）
-                runner.start(cid, u["display"], message=fix)
-                rv.mark_sent(d / "out")
-                return back(cid)
-            runner.start(cid, u["display"], new=new)
+            service.start(cid, u["display"], new=new, expected=expected)
         except RuntimeError as err:
             raise HTTPException(409, str(err)) from None
         return back(cid)
@@ -2357,12 +2323,10 @@ def create_app(root: str | Path, llm_factory: Callable[[], object], *, max_paral
         need(u, "editor")
         case_dir(cid)
         f = await posted(request, u)
-        job = runner.jobs.get(cid)
-        if job and f.get('run_id') and f['run_id'] != job.run_id:
-            raise HTTPException(409, "上一轮已经结束，请查看当前进度后再决定是否停止新一轮")
-        if job and job.status == 'running':
-            job.cancel = True
-            store.audit(cid, u["display"], "停止运行")
+        try:
+            service.stop(cid, u['display'], f.get('run_id'))
+        except RuntimeError as err:
+            raise HTTPException(409, str(err)) from None
         return back(cid)
 
     @app.post("/cases/{cid}/chat")
@@ -2462,7 +2426,8 @@ def create_app(root: str | Path, llm_factory: Callable[[], object], *, max_paral
         save = str(f.get("save", "template")) != "result"
         picked = [str(x) for x in f.getlist("revision")] if hasattr(f, "getlist") else []
         try:   # 页面上没勾选就是都不录入：选择已经摆在表单里了
-            tpl = cs.confirm(d / "out", by=u["display"], note=note, save_template=save, revisions=picked)
+            tpl = cs.confirm(d / "out", by=u["display"], note=note, save_template=save, revisions=picked,
+                             expected_version=str(f.get("result_version", "")))
         except (cs.CaseBusyError, cs.ConfirmError) as err:
             store.audit(cid, u["display"], "确认被拒绝", reason=str(err))
             return back(cid, f"不能确认：{err}")
@@ -2533,8 +2498,11 @@ def create_app(root: str | Path, llm_factory: Callable[[], object], *, max_paral
             if not check or check['declared']!=[period] or not hmac.compare_digest(str(f['adopt_period']),check['signature']):
                 return back(cid,'材料或核算设置已经变化，请重新核对本次期间')
         memory = f.get('memory') == '1' if m.get('scenario') and f.get('edit_memory') == '1' else m.get('memory', True)
+        isolated = bool(m.get('award_target') or m.get('scenario') == 'other_bonus')
+        if isolated:
+            memory = False
         period_changed = period != m.get('period')
-        memory_changed = memory != m.get('memory', True)
+        memory_changed = not isolated and memory != m.get('memory', True)
         if period_changed or memory_changed:
             out=case_dir(cid)/'out'
             try:
@@ -2772,5 +2740,14 @@ def serve(root: str, host: str = "127.0.0.1", port: int = 8080, model: str | Non
         raise SystemExit(f"还没有用户，先运行：bonus-agent user add --data {root} 用户名 --roles editor,approver")
     print(f"数据目录：{Path(root).resolve()}；用户：{'、'.join(users)}；模型：{name}；浏览器打开 http://{host}:{port}",
           flush=True)
+    if kw.get('mcp_user') is not None:
+        import os
+        if host not in ('127.0.0.1', 'localhost', '::1'):
+            raise SystemExit('启用 Agent 接口时请绑定本机回环地址。跨机器接入请配置受保护的反向代理。')
+        kw['mcp_token'] = os.environ.get('BONUS_MCP_TOKEN')
+        try:
+            import mcp.server
+        except ImportError:
+            raise SystemExit('请在当前 Python 环境安装可选依赖：python -m pip install ".[mcp]"') from None
     app = create_app(root, lambda: LLM.from_config(model, cfg, checker), model_name=name, **kw)
     uvicorn.run(app, host=host, port=port)

@@ -48,10 +48,11 @@ class Match:
     blank: list[str] = field(default_factory=list)                         # 本次结果里有、期望结果里金额为空的对象
     extra: list[str] = field(default_factory=list)  # same entity scope, actual objects absent from acceptance
     partial: bool = False
+    conflicts: list[str] = field(default_factory=list)
 
     @property
     def ok(self) -> bool:
-        return self.total > 0 and self.matched == self.total and not self.ambiguous and not self.missing and not self.blank and not self.extra
+        return self.total > 0 and self.matched == self.total and not self.ambiguous and not self.missing and not self.blank and not self.extra and not self.conflicts
 
     @property
     def sheet(self) -> str:
@@ -66,7 +67,8 @@ def _num(v) -> Decimal | None:
     if isinstance(v, bool) or v in (None, ""):
         return None
     try:
-        return Decimal(str(v).replace(",", ""))
+        amount = Decimal(str(v).replace(",", ""))
+        return amount if amount.is_finite() else None
     except InvalidOperation:
         return None
 
@@ -191,6 +193,7 @@ def _compare(results, path, column, where, complete=True) -> list[Match]:
         for rev, res in revs.items():
             for metric, ours in _figures(res).items():
                 total = Match(scheme, rev, metric, partial=not complete)
+                observations = {}
                 seen: set[str] = set()
                 for st in tables:
                     # 普通对象表排除合计；显式汇总指标必须核对合计行本身。
@@ -200,19 +203,26 @@ def _compare(results, path, column, where, complete=True) -> list[Match]:
                                  column if metric == "应得" else None)
                     if m.ambiguous:
                         total.ambiguous.append((st.sheet, m.ambiguous))
-                    fresh = [(k, e, a) for k, e, a in m.diffs if k not in seen]
-                    keys = m.keys - seen
-                    lost = [(k, e) for k, e in m.missing if k not in seen and k not in {x for x, _ in total.missing}]
-                    if not keys and not lost:
-                        continue
-                    seen |= keys
-                    total.missing += lost
-                    total.blank += [k for k in m.blank if k not in total.blank]
-                    total.total += len(lost)
-                    total.sources.append((st.sheet, m.column))
-                    total.total += len(keys)
-                    total.matched += len(keys) - len(fresh)
-                    total.diffs += fresh
+                    if m.observations or m.missing or m.blank:
+                        total.sources.append((st.sheet, m.column))
+                    for key, amount, row in m.observations:
+                        source = f'《{st.sheet}》第{row}行「{m.column}」'
+                        observations.setdefault(key, {}).setdefault(amount, []).append(source)
+                    known = {k for k, _ in total.missing}
+                    total.missing.extend((k, v) for k, v in m.missing if k not in known)
+                    total.blank.extend(k for k in m.blank if k not in total.blank)
+                # Group before deciding correctness. Sheet order must never choose the answer.
+                for key, values in sorted(observations.items()):
+                    seen.add(key)
+                    if len(values) > 1:
+                        facts = '、'.join(f'{sorted(src)[0]}为 {v:,}' for v, src in sorted(values.items()))
+                        total.conflicts.append(f'{key} 在{facts}')
+                    else:
+                        amount = next(iter(values))
+                        if abs(amount - ours[key]) > TOL:
+                            total.diffs.append((key, amount, ours[key]))
+                total.total = len(seen) + len(total.missing)
+                total.matched = len(seen) - len(total.conflicts) - len(total.diffs)
                 if complete:
                     for group in _coverage_groups(res,metric):
                         covered={k for k in group if k in seen or ('|' in k and k.replace('|','') in seen)}
@@ -239,6 +249,7 @@ class _SheetMatch:
     diffs: list = field(default_factory=list)
     ambiguous: list[str] = field(default_factory=list)
     missing: list = field(default_factory=list)       # (编号, 期望)：期望里有、结果里没有
+    observations: list = field(default_factory=list)
     blank: list = field(default_factory=list)         # 编号：结果里有、期望的金额为空
 
     @property
@@ -320,7 +331,9 @@ def _best_in(st, scheme, rev, metric, ours, schemes, revs, column=None) -> _Shee
         if keep[r] and k and k not in ours and v is not None:
             missing.setdefault(k, v)
     return _SheetMatch(st.headers[j], {k for k, _ in pairs}, [(k, v, ours[k]) for k, v in pairs if abs(v - ours[k]) > TOL],
-                       missing=sorted(missing.items()), blank=blank)
+                       missing=sorted(missing.items()), blank=blank,
+                       observations=[(texts[id_col][r],v,st.rows[r][0]) for r in rows
+                                     if (v:=_num(cols[j][r])) is not None])
 
 
 def report(matches: list[Match]) -> list[str]:
@@ -343,6 +356,8 @@ def report(matches: list[Match]) -> list[str]:
             for sheet, cols in m.ambiguous:
                 line += (f"；{m.metric}无法确定用哪一列（「{sheet}」里 {'、'.join(cols)} 都可能是），"
                          "未核对，请用 --expected-column 指定列名")
+            if m.conflicts:
+                line += f'；{m.metric}参考金额冲突，需核对原表后再验收。' + '；'.join(m.conflicts[:10])
             if m.missing:
                 line += (f"；期望结果里有、本次结果里没有的 {len(m.missing)} 个：" + "、".join(f"{k}（期望 {e:,}）" for k, e in m.missing[:10])
                          + ("……" if len(m.missing) > 10 else ""))

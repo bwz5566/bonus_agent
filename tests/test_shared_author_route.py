@@ -108,6 +108,10 @@ def test_new_web_other_award_upload_and_approved_result_one_user(tmp_path):
             self.original=(deepcopy(self.ds),deepcopy(self.params),deepcopy(self.plan),deepcopy(self.roster))
         def reply(self,msg):
             p=json.loads(msg[-1]['content'])
+            if p['current_node']=='award/goal':
+                # The uploaded policy explicitly splits two roles, with a pending balance.
+                return dict(mode='distribution',outputs=['合同奖励'],tables=['S1'],rules=['R1'],
+                            reason='项目核算后按合作伙伴、售后服务分配，未指定实名的部分待分配')
             if p['current_node']=='adaptive/source_inventory':
                 actual={s['file']:s['id'] for s in p['input']['sheets']};mapping={sid:actual[name] for sid,name in self.source_files.items()}
                 def remap(x):
@@ -146,5 +150,6 @@ def test_new_web_other_award_upload_and_approved_result_one_user(tmp_path):
     job=app.state.runner.jobs[cid];job.thread.join(60)
     current=rv.state_of(cs.load_case(out));assert current['status']=='OK',(job.status,job.message,current.get('status'))
     assert rv.approval_matches(current) and current['approval']['by']=='单一测试财务'
+    assert D(current['basis_view']['pool']) == D('108.80')
     assert (out/'result.xlsx').exists() and set(json.loads((out/'engine_results.json').read_text('utf8')))=={scheme}
     assert '本版奖金核算链路已逐节点验收' in client.get(f'/cases/{cid}').text

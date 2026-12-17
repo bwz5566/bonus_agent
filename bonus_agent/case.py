@@ -610,8 +610,16 @@ def check_template(out: Path, data: list[Path] | None = None, *, revisions: list
                 "warnings": dict(sorted(Counter(w.code for w in warnings).items()))}
 
 
+def confirmation_version(rnd: dict) -> str:
+    """Bind the visible round and its actual delivery files, not just the total."""
+    fields = ('n', 'at', 'status', 'revision_id', 'period', 'files', 'digest', 'financial_digest', 'outputs')
+    payload = json.dumps({k: rnd.get(k) for k in fields}, sort_keys=True, ensure_ascii=False, default=str)
+    return hashlib.sha256(payload.encode()).hexdigest()
+
+
 def confirm(out: Path, by: str, note: str = "", data: list[Path] | None = None, review: bool = True, *,
-            save_template: bool = True, revisions: list[str] | None = None) -> Path | None:
+            save_template: bool = True, revisions: list[str] | None = None,
+            expected_version: str | None = None) -> Path | None:
     """财务确认最新一轮。按需用选定修订复算并冻结模板，供场景发布后每期使用。
 
     review=False 表示口径单已在线下核对。save_template=False 表示只确认本轮结果。
@@ -621,11 +629,11 @@ def confirm(out: Path, by: str, note: str = "", data: list[Path] | None = None, 
     if not out.is_dir():
         raise ConfirmError(f"案卷目录不存在：{out}")
     with case_lock(out):
-        return _confirm(out, by, note, data, review, save_template, revisions)
+        return _confirm(out, by, note, data, review, save_template, revisions, expected_version)
 
 
 def _confirm(out: Path, by: str, note: str, data: list[Path] | None, review: bool,
-             save_template: bool, revisions: list[str] | None) -> Path | None:
+             save_template: bool, revisions: list[str] | None, expected_version=None) -> Path | None:
     import yaml
 
     from bonus_core.template import MANIFEST, Template
@@ -645,8 +653,15 @@ def _confirm(out: Path, by: str, note: str, data: list[Path] | None, review: boo
             raise ConfirmError(f"口径单还有 {len(st['pending'])} / {st['total']} 行没确认"
                                f"（{'、'.join(r['id'] for r in st['pending'][:10])}{'……' if len(st['pending']) > 10 else ''}），"
                                "逐条确认后才能确认结果")
+    version = confirmation_version(rnd)
+    if expected_version is not None:
+        if expected_version != version:
+            raise ConfirmError("页面对应的结果已变化或缺少版本，请刷新后核对最新明细。此次没有确认任何金额。")
+        if rnd.get('confirmed'):
+            raise ConfirmError("本版结果已确认，无需重复操作。")
     at = datetime.now().isoformat(timespec="seconds")
-    record = {"by": by, "at": at, "round": rnd["n"], "note": note, "summary": rnd.get("summary", ""), "template": None}
+    record = {"by": by, "at": at, "round": rnd["n"], "note": note, "summary": rnd.get("summary", ""), "template": None,
+              "version": version}
     if not save_template:
         case.setdefault("confirmations", []).append(record)
         case["confirmed"] = record

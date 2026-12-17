@@ -141,6 +141,7 @@ def main(argv=None) -> int:
     p.add_argument("--port", type=int, default=8080, help="默认 8080（8000 留给本地 vLLM）")
     p.add_argument("--model")
     p.add_argument("--checker", help="交叉验证（独立复读、独立算式）用的另一个模型，如 qwen-a；不写就用主模型自己验证")
+    p.add_argument("--mcp-user", help="为一个已有核算账号启用本机 /mcp，令牌从 BONUS_MCP_TOKEN 读取。默认关闭。")
     p.add_argument("--max-parallel", type=int, default=2, help="同时最多运行几个案卷")
     p.add_argument("--max-steps", type=int, default=DEFAULT_MODEL_STEPS, help=f"每轮最多多少次模型请求（自适应核算；审计日志不计入），默认 {DEFAULT_MODEL_STEPS}；累计token和时间上限仍生效")
     p.add_argument("--max-tokens", type=int, default=8_000_000,
@@ -283,6 +284,7 @@ def main(argv=None) -> int:
         from bonus_agent.web import serve
         serve(a.data, a.host, a.port, a.model, max_parallel=a.max_parallel, checker=a.checker,
               max_steps=a.max_steps, max_tokens=a.max_tokens, unlimited_case_tokens=a.unlimited_case_tokens,
+              **({'mcp_user':a.mcp_user} if a.mcp_user is not None else {}),
               auto_timeout_recovery=not a.no_timeout_recovery,
               **({'max_seconds':a.max_seconds} if a.max_seconds is not None else {}))
         return 0

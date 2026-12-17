@@ -16,7 +16,15 @@
     let timer, active = false, finished = false, delay = 3000;
 
     // Manual refresh should restore only the view, never business data or form values.
+    // On reload Chromium may move a focused scroll container during teardown.
+    // Take the visible position before that starts. Keep pagehide as a fallback.
+    let leaving = false;
+    function captureBeforeUnload() {
+        remember();
+        leaving = true;
+    }
     function remember() {
+        if (leaving) return;
         try {
             sessionStorage.setItem(key, JSON.stringify([live.dataset.run, details.open, log.scrollTop, window.scrollY]));
         } catch (_) { /* Storage may be disabled. */ }
@@ -65,6 +73,7 @@
         finished = true;
         clearTimeout(timer);
         document.removeEventListener("visibilitychange", schedule);
+        window.removeEventListener("beforeunload", captureBeforeUnload);
         window.removeEventListener("pagehide", remember);
         link.removeEventListener("click", refresh);
         if (stop) stop.hidden = true;
@@ -137,6 +146,8 @@
         if (!document.hidden) poll();
     }
     link.addEventListener("click", refresh);
+    window.addEventListener("beforeunload", captureBeforeUnload);
+    window.addEventListener("pageshow", () => { leaving = false; });
     window.addEventListener("pagehide", remember);
     document.addEventListener("visibilitychange", schedule);
     if (!document.hidden) timer = setTimeout(poll, delay);

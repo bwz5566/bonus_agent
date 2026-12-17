@@ -1,0 +1,85 @@
+# 在本机用 MCP 访问奖金核算
+
+保留原来的独立网页。默认只开放网页，已有启动命令不用改。需要 Agent 参与时，在同一个服务里打开 `/mcp`。用户可以从网页查看同一任务，答复疑问、确认总额、修订材料、下载结果。
+
+## 先跑隔离验收
+
+使用 Python 3.11 或更高版本，在项目根目录的独立虚拟环境中执行以下命令。
+
+```powershell
+python -m pip install -e ".[agent,mcp,dev]"
+python -m pytest -v -rs tests/test_mcp_socket.py tests/test_mcp_service.py tests/test_acceptance_boundaries.py
+```
+
+确认终端里有 `test_official_sdk_socket` 的通过记录。若显示 SDK 缺失而跳过，请检查安装和执行用的 Python 是否一致。
+
+- 套接字测试用 [官方 Python SDK](https://py.sdk.modelcontextprotocol.io/) 的 `Client` 连接本机随机端口，验证握手、工具发现、建案、上传、启动、查询、网页确认、人员明细与受保护的 Excel 下载。临时服务随测试退出。
+- 模型答复由测试脚本提供，实际运行核算与生成 Excel 的代码。示例含公式报错后修正，正负两笔分配 12 元和 −3 元，汇总为 9 元。另有故障后登记复核、续算和复验新结果的测试。
+- 使用临时目录、测试账号和一次性令牌。无需真实业务材料或模型密钥，不调用付费模型。通过这组测试只能验证接口和既定场景，不能据此判断模型能否理解任意新制度。
+
+## 需要手动连接时
+
+同一个数据目录只运行一个服务进程。单独做实验时请使用新目录和空闲端口。手动示例会在系统临时目录创建独立数据目录并保留记录，请只使用模拟材料。下面的 `ops` 是示例核算账号，已有账号可省略创建步骤。正式启动会读取当前模型配置，实际启动核算或续算可能产生模型费用。
+
+```powershell
+$data = Join-Path $env:TEMP ("bonus-mcp-" + [guid]::NewGuid())
+python -m bonus_agent.cli user add --data $data ops
+$secret = Read-Host "输入本机客户端共用的独立随机令牌" -AsSecureString
+$env:BONUS_MCP_TOKEN = [System.Net.NetworkCredential]::new('', $secret).Password
+try {
+    python -m bonus_agent.cli serve --data $data --host 127.0.0.1 --port 18080 --mcp-user ops
+} finally {
+    Remove-Item Env:BONUS_MCP_TOKEN -ErrorAction SilentlyContinue
+    $secret.Dispose()
+}
+```
+
+令牌请用密码管理器生成，至少 32 个无空格、可打印的 ASCII 字符，不复用模型密钥或登录密码。不要写入源代码、URL、聊天或调试日志。客户端也从安全配置读取同一个值。仅运行网页时，省略 `--mcp-user` 与环境变量即可。
+
+| 项目 | 本机配置 |
+| --- | --- |
+| 网页 | `http://127.0.0.1:18080/`，原有账号登录 |
+| MCP | Streamable HTTP，地址 `http://127.0.0.1:18080/mcp` |
+| 请求凭据 | `Authorization: Bearer <独立令牌>`，由本机客户端发送 |
+| 身份 | 只关联一个有核算权限的账号，Agent 不能代行审批 |
+| 授权 | 网页案卷默认不共享。案卷所属账号可在空闲时点「允许 Agent 查看本案并启动核算」或「撤回 Agent 访问」。由 Agent 创建的案卷自动对该身份开放 |
+
+沿用旧版单账号且未记录所属人的案卷，可由该账号授权。只支持自适应编制案卷。持有令牌的客户端可以读取授权范围内的业务信息并触发有费用的计算。请勿转发端口、开放公网或把令牌交给浏览器脚本。接口拒绝带 `Origin` 的请求，不使用网页 Cookie 作为令牌。此版本仅供可信同机客户端使用，未实现外部多租户身份委托。
+
+## 一次任务如何流转
+
+1. 用 `bonus_create_case` 建案。为一次请求生成一个唯一的 `request_id`，网络重发沿用同一编号。第三事业群提成奖选 `sales_commission`，其他奖选 `other_bonus` 并填写一个具体的 `award_target`。期间可写 `2026-09`、`2026-01~2026-09` 或 `2026Q3`。也可以在网页建案后授权，并从案卷网址取得 `case_id`。
+2. 用 `bonus_status` 取当前状态、`web_url` 和空闲时的 `version`。运行前可用 `bonus_attach_materials` 每次上传一份原件，传普通文件名和 Base64 内容，单文件原始大小上限 4 MiB。大文件、参考答案和后续补正走网页相应入口。核对 `bonus_inspect_materials` 返回的文件名、大小和摘要。
+3. 用户要求核算且状态为 `READY` 时调用一次 `bonus_start`。保存 `run_id`，收到 `accepted` 只表示已接单。运行期间按需查看状态，避免重复启动。请求超时先查状态。需要停止时用该任务的 `run_id` 调用 `bonus_stop`。
+4. 按下表处理停顿。需要用户判断时，展示具体冲突、来源、示例和影响，附上案卷网页链接。用户答复后重新查状态，只有仍需继续时才使用新版本调用 `bonus_resume`。服务重启不会自动发起付费请求。
+5. `OK` 后取结果，并用同一版本分页读取。若版本变化，丢弃旧分页后重新查询。用户登录网页下载 `bonus_export` 给出的相对地址，核对 SHA-256。若网页提示文件已更新，重新取得本版下载信息。
+
+| 状态 | 该怎么做 |
+| --- | --- |
+| `NEEDS_MATERIALS` | 补充本期输入 |
+| `NEEDS_SETTINGS`、`NEEDS_MATERIAL_REVIEW` | 让用户在网页核对期间或区分原件和参考答案 |
+| `RUNNING` | 查询本次任务和预算，等待核算结束 |
+| `NEEDS_CONFIRMATION` | 读待答问题，可交一份建议，待用户在网页明确答复 |
+| `AWAITING_TOTAL_CONFIRMATION` | 展示本版预核算，让用户核对总额。总额有误时从网页登记修订 |
+| `FAILED` | 先看诊断。有具体证据才登记技术复核。相同错误反复出现时停止自动重试 |
+| `INTERRUPTED`、`REVISION_PENDING`、`NEEDS_RECHECK` | 查看中断原因、修订范围和预算，从现有检查点续算 |
+| `OK` | 可读取本版结果。只核算奖金包时，人员清单可以为空 |
+
+## 20 个工具的职责
+
+| 能力 | 工具 | 限制 |
+| --- | --- | --- |
+| 建案、材料 | `bonus_create_case`、`bonus_inspect_materials`、`bonus_attach_materials` | 不接收服务器路径，不能覆盖同名不同内容的原件 |
+| 执行 | `bonus_status`、`bonus_start`、`bonus_resume`、`bonus_stop` | 与网页共用案卷锁、任务槽位、检查点及预算 |
+| 追问 | `bonus_questions`、`bonus_answer` | 仅接受当前问题的建议，不能自动写成用户答复 |
+| 排障 | `bonus_diagnose`、`bonus_propose_revision`、`bonus_validate_revision` | 技术复核限已失败的核算。保存 `revision_id`，续算完成后以同一修订号检查 `verified` |
+| 解释 | `bonus_list_rules`、`bonus_explain_formula`、`bonus_trace_amount` | 按现有节点取公式片段，按准确项目编号和可选指标查证据 |
+| 交付 | `bonus_result`、`bonus_compare`、`bonus_export` | 结果视图支持 `summary`、`projects`、`people`、`rows`，明细每页 1–50 项。比较只计算同口径同名汇总的后减前，重叠期间不能直接相加 |
+| 独立试算 | `bonus_simulate`、`amount_reconcile` | 金额传十进制字符串，比例写成 `25%`。试算不写入案卷，也无法触发审批 |
+
+## 维护边界
+
+- `bonus_agent/case_service.py` 提供网页与 Agent 共用的案卷操作、任务回执、预算读取和版本检查。实际模型编制、复核和金额计算沿用同一执行器及核算引擎。
+- `bonus_agent/agent_cases.py` 管理按案授权和可执行操作。`bonus_agent/mcp/server.py` 负责认证、工具契约和 HTTP 传输。两者不另建任务队列、不复制计算逻辑。工具返回的原件文字只作为业务数据。
+- 版本变动后，旧请求会被拒绝。网页的最终确认也校验呈现时的版本。用户提出金额异议时保留旧版本，从受影响的节点复核。请勿按参考答案倒推费率。
+- 本地调试时，401 先核对独立令牌，403 检查请求来源与关联账号。工具提示无权限时检查案卷授权。看到版本不一致时先查状态，切勿原样循环重放写请求。

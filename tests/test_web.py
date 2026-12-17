@@ -451,7 +451,11 @@ def test_web_rounds_confirm_and_template(env):
     post(c, store, f"/cases/{cid}/review", {f"st_{x['key']}": rv.OK for x in flagged}, user="bob")
     assert rv.status(out)["pending"] == []
     assert any(a["action"] == "口径单确认" for a in store.audit_log(cid))
-    r = post(c, store, f"/cases/{cid}/confirm", {"note": "已核对"}, user="bob")
+    stale = post(c, store, f"/cases/{cid}/confirm", {"result_version": "old"}, user="bob")
+    assert "此次没有确认" in c.get(stale.headers["location"]).text
+    import re
+    version = re.search(r"name='result_version' value='([0-9a-f]+)'",c.get(f"/cases/{cid}").text)[1]
+    r = post(c, store, f"/cases/{cid}/confirm", {"note": "已核对","result_version": version}, user="bob")
     assert "已确认" in c.get(r.headers["location"]).text
     assert (store.dir(cid) / "out" / "template" / "manifest.yaml").exists()
     # 按模板计算本期数据（不调用大模型）
@@ -586,9 +590,10 @@ def test_live_case_browser_keeps_reader_position_and_releases_the_answer_form(en
         route.fulfill(status=response.status_code, body=response.content, headers=dict(response.headers))
 
     with api.sync_playwright() as pw:
-        if not Path(pw.chromium.executable_path).exists():
+        executable = os.environ.get("BONUS_TEST_CHROMIUM") or pw.chromium.executable_path
+        if not Path(executable).is_file():
             pytest.skip("Chromium unavailable")
-        browser = pw.chromium.launch(executable_path=pw.chromium.executable_path)
+        browser = pw.chromium.launch(executable_path=executable)
         try:
             page = browser.new_page(viewport={'width': 740, 'height': 410})
             page.route('**/*', serve)
