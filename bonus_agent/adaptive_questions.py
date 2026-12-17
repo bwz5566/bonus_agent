@@ -517,6 +517,10 @@ def attach_question_authority(catalog,questions,scope):
     """
     from bonus_agent.adaptive_rules import PHASES
     attached=[]
+    # Data dispositions never become model rules. Replay needs the actual
+    # case-scoped answers to validate the physical records again.
+    catalog.quality_scope=scope
+    catalog.quality_questions=[q.model_dump(mode='json') if hasattr(q,'model_dump') else q for q in questions]
     if not scope:return attached
     for q in questions:
         if hasattr(q,'model_dump'):q=q.model_dump(mode='json')

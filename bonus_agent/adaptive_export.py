@@ -413,6 +413,8 @@ def _verify_scalar_formula(expression,expected,leaves,sheet,requirement,location
 def write_adaptive_workbook(path,basis,settlement,state,*,layout=None,record_details=None,outcome_details=None,program=None,catalog=None):
     final=settlement is not None or layout is not None
     contract_state=state['adaptive_basis_contract'];metrics,scope=report_context(state)
+    from bonus_agent.source_quality import report_rows
+    quality_rows=[tuple(row) for row in report_rows(state)]
     scope_rows=[]
     if award_scope:=contract_state.get('award_scope_contract'):
         for gid, decision in award_scope['groups'].items():
@@ -493,6 +495,10 @@ def write_adaptive_workbook(path,basis,settlement,state,*,layout=None,record_det
                 sheet=book.add_worksheet(name);head(sheet,projection_headers);sheet.set_column(2,2,65)
                 for ri,row in enumerate(rows,1):
                     for ci,item in enumerate(row):value(sheet,ri,ci,item)
+            if quality_rows:
+                quality_sheet=book.add_worksheet('材料核对');head(quality_sheet,quality_rows[0])
+                for ri,row in enumerate(quality_rows[1:],1):
+                    for ci,item in enumerate(row):value(quality_sheet,ri,ci,item)
             if scope_rows:
                 award_sheet=book.add_worksheet('奖项范围');head(award_sheet,['本次奖项','原件组ID','来源文件','真实位置','适用判断','所属奖项或范围','原文证据','审核判断依据'])
                 for ri,row in enumerate(scope_rows,1):
@@ -907,6 +913,8 @@ def write_adaptive_workbook(path,basis,settlement,state,*,layout=None,record_det
                     if got is None or want is None or len(got)!=len(want) or not all(_equal(a,b) for a,b in zip(got,want)):
                         raise ProgramError('Excel原始字段追溯的物理源单元格或实际值回读不一致',owner='export',kind='check',
                             details={'failure_code':'report_projection_readback','actual':got,'expected':want})
+            if quality_rows and list(cached['材料核对'].values)!=quality_rows:
+                raise ProgramError('Excel材料核对明细与原件处理记录回读不一致',owner='export',kind='check')
             if scope_rows and list(cached['奖项范围'].values)[1:]!=scope_rows:raise ProgramError('Excel奖项范围及排除依据回读不一致',owner='export',kind='check')
             actual_modes=[(row[0],row[4]) for row in list(cached['节点验收'].values)[1:]]
             if actual_modes!=review_mode_rows:raise ProgramError('Excel真实审核方式回读不一致',owner='export',kind='check')

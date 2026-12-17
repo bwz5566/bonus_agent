@@ -1246,6 +1246,7 @@ def run_chain(llm,paths,out,*,scenario,period=None,answers=None,resume=True,max_
     from bonus_agent.agent import Workspace,AgentResult,Step,_code_version
     from bonus_agent.auto import Inventory,collect_files
     from bonus_agent.extract_rules import Question
+    from bonus_agent.source_quality import SourceDecisionRequired, review_program, record_quality
     from bonus_agent.commission_export import write_workbook,result_object
     from bonus_agent.adaptive_export import write_adaptive_workbook
 
@@ -3994,7 +3995,7 @@ def run_chain(llm,paths,out,*,scenario,period=None,answers=None,resume=True,max_
         if adaptive:
             from bonus_agent.adaptive_questions import contradicted_missing_parameter_table,already_confirmed_endpoint_question,already_explicit_endpoint_question,deferred_progressive_endpoint_question,internal_review_packet_question,deferred_untriggered_recipient_share_question
             for q in ws.questions:
-                if q.answer or q.withdrawn or not q.blocking:continue
+                if q.answer or q.withdrawn or not q.blocking or q.decision_type=='source_quality':continue
                 if packet_issue:=internal_review_packet_question(q.model_dump(),q.related):
                     q.withdrawn='程序核对：此前的问题要求财务补程序内部审核字段，不涉及真实业务口径；已由程序修正审核责任分片并撤回，未填写或推定财务答复。'
                     event('adaptive/questions/internal_review_packet_withdrawn',True,{'question_id':q.id,'actual_protocol_issue':packet_issue,'action':q.withdrawn})
@@ -4160,6 +4161,11 @@ def run_chain(llm,paths,out,*,scenario,period=None,answers=None,resume=True,max_
                         node('hold_policy',data,prompt,lambda obj:compile_hold_policy(catalog,obj,set(data['text'])|rv.authorized_source_ids(obj)))
                         active_node='basis'
                         guard();basis=calculate_basis(catalog,specs,label,context={'history_single_month_confirmed':history_confirmation(ws.questions,label,source_key),'source_key':source_key})
+                    if adaptive:
+                        if not planner and not grid_compiler:
+                            quality=review_program(catalog,program,basis,state)
+                            if quality:state['adaptive_basis_contract']['parts']['source_quality']=quality
+                        record_quality(state,basis,program)
                     version_gate('主对象金额计算')
                     basis_digest=fingerprint(basis)
                     if adaptive and not grid_compiler:
@@ -4347,6 +4353,19 @@ def run_chain(llm,paths,out,*,scenario,period=None,answers=None,resume=True,max_
             current_units,_=prepared_rule_units(catalog,state['adaptive_basis_contract']['inventory'],label,
                 semantic_version=state['adaptive_basis_contract'].get('source_semantic_version'))
             state['adaptive_memory']['saved']=memory.remember_case(state,current_units)
+    except SourceDecisionRequired as exc:
+        # Local comparison, not an LLM claim. Never auto-answer or resubmit it to a model.
+        q=Question(**exc.question,round=rnd['n'])
+        prior=next((a for a in ws.questions if a.id==q.id and not a.withdrawn),None)
+        if prior:
+            prior.answer=None
+            prior.options=q.options
+            prior.diagnosis=q.diagnosis
+            prior.diagnosis['missing']='请使用本次列出的处理方式，或更正原件后再算。'
+        else:ws.questions.append(q)
+        state.pop('source_quality',None)
+        state['status']='NEEDS_CONFIRMATION';state['pending_node']='scope_mapping';ws.done=True
+        checkpoint()
     except _Waiting:pass
     except ProgramError as exc:
         error=str(exc);state['adaptive_diagnostic']=jsonable(exc.diagnostic())

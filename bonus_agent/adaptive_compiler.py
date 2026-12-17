@@ -5310,6 +5310,9 @@ def replay_basis(catalog,saved,period):
     # are still retained in the full manifest and exported at finalization.
     basis_units={v['unit'] for rid,v in obligations.items() if v['phase'] in BASIS_PHASES or rid in shared_rounding}
     basis['rule_unit_decisions']={k:{'disposition':v['disposition'],'reason':v['reason'],'file':v['source']['file'],'where':v['source']['where']} for k,v in decisions.items() if k in basis_units}
+    if 'source_quality' in parts:
+        from bonus_agent.source_quality import review_program
+        review_program(catalog,p,basis,saved=parts['source_quality'])
     return p,basis,obligations,datasets,fragment
 
 

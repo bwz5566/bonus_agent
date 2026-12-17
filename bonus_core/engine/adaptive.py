@@ -721,7 +721,17 @@ class CalculationProgram:
             if q['empty']=='zero':return finish(_native(0,exact))
             reason=('empty_source' if not observation['source_row_count'] else 'no_key_match' if not observation['matched_before_filter']
                     else 'filtered_out' if not rows else 'all_values_null')
-            raise ProgramError(f'{name}/{agg} 没有可用匹配行',dataset=name,kind='data',details={**observation,
+            dataset=self.inputs.datasets.get(name)
+            fields=dataset.fields if dataset else {}
+            source=dataset.rows[0].source.rsplit('!',1)[0] if dataset and dataset.rows else name
+            keys='、'.join(f"{fields.get(k,{}).get('label') or k}={str(v)[:100]}"
+                          for k,v in observation['match_values'].items())
+            origin=ctx.row.source if ctx.row else ctx.project_rows[0].source if ctx.project_rows else ''
+            why={'empty_source':'原表没有数据','no_key_match':'查不到这组条件',
+                 'filtered_out':'找到了对应行，但筛选后没有可用记录','all_values_null':'对应行的取值列全部为空'}[reason]
+            detail=(f'从 {origin} 查找。' if origin else '')+f'在 {source} 中{why}。'
+            if keys:detail+=f'请核对匹配条件和原表记录（{keys}）。'
+            raise ProgramError(f'{name}/{agg} 没有可用匹配行。'+detail,dataset=name,kind='data',details={**observation,
                 'failure_code':'lookup_empty','empty_reason':reason,'match':q.get('match'),'query':q,'rows':rows[:20],
                 'selected_row_count':len(rows),'usable_value_count':len(values),'null_value_count':len(null_rows),
                 'null_value_rows':null_rows[:20],'empty_policy':q['empty'],'null_policy':q['nulls']})
@@ -858,6 +868,17 @@ class CalculationProgram:
                     'indicator_confidence':{name:{'min_score':min((v['score'] for v in risk_index[name]),default=100 if groups else 0),
                         'risk_projects':len(risk_index[name]),'examples':sorted(risk_index[name],key=lambda v:v['score'])[:3]} for name in self.metrics}}
             return self._basis
+
+    def exact_allocations(self, basis):
+        """Use the rational execution for totals that may fall exactly on a tie."""
+        if basis['projects'].keys() != self._contexts.keys():
+            raise ProgramError('核算对象与逐笔金额明细不一致。',owner='hold_policy',kind='balance')
+        metric = self.funding['alloc']
+        for key, project in basis['projects'].items():
+            decimal_ctx, rational_ctx = self._contexts[key]
+            if project['alloc'] != decimal_ctx.metrics[metric]:
+                raise ProgramError(f'核算对象 {key} 的金额与原公式计算值不一致。',owner='hold_policy',kind='balance',key=key)
+            yield rational_ctx.metrics[metric]
 
     def validate_roster(self,plan):
         contract(plan,required=('roles','rounding','rules'),label='人员分配合同',owner='roster')

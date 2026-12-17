@@ -128,8 +128,12 @@ def tables(ev,state,basis,settlement):
         for start in range(0,len(value),16000):
             sources.append([k,ev.where[k],value[start:start+16000]])
     yield '原文和字段',sources,None
+    from bonus_agent.source_quality import report_rows
+    if quality:=report_rows(state):
+        yield '材料核对',quality,None
     if basis['checks']['excluded']:
-        yield '排除明细',[['原始位置','筛选条件'],*[[k,plan['where']] for k in basis['checks']['excluded']]],None
+        removed=set(parts.get('source_quality',{}).get('excluded',()))
+        yield '排除明细',[['原始位置','筛选条件'],*[[k,'按本批材料核对答复排除' if k in removed else plan['where']] for k in basis['checks']['excluded']]],None
 
 
 def _cell(value):
@@ -172,6 +176,10 @@ def workbook(path,ev,state,basis,settlement):
             sheet.set_column(0,0,32)
             if title in ('核算汇总','计算明细','原文和字段','规则和公式','排除明细'):sheet.set_column(1,1,56)
             if title in ('原文和字段','规则和公式'):sheet.set_column(2,2,88)
+            if title=='材料核对':
+                sheet.set_column(1,1,58)
+                sheet.set_column(2,2,38)
+                sheet.set_column(3,3,80)
             fmt=book.add_format({'num_format':'#,##0'+('.'+'0'*digits if digits else '')}) if digits is not None else None
             data[title]=[]
             for i,row in enumerate(rows):

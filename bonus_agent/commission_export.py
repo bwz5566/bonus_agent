@@ -76,7 +76,9 @@ def write_workbook(path,basis,settlement,specs,state,*,catalog,report_metadata=N
     monthly=specs.get('monthly')
     if monthly:
         from bonus_agent.commission_report_sources import build_monthly_report_sources
-        report_inputs=build_monthly_report_sources(catalog,basis,monthly)
+        from bonus_agent.source_quality import without_sales
+        removed=state.get('adaptive_basis_contract',{}).get('parts',{}).get('source_quality',{}).get('excluded',())
+        report_inputs=build_monthly_report_sources(without_sales(catalog,removed) if removed else catalog,basis,monthly)
     else:
         report_inputs=build_report_sources(catalog,basis,specs,state['period'])
     slots=inline_role_slots(settlement)
@@ -109,6 +111,12 @@ def write_workbook(path,basis,settlement,specs,state,*,catalog,report_metadata=N
                 ws.write_row(0,0,labels,fmt_h);ws.set_row(0,36);ws.freeze_panes(1,1)
                 for i,w in enumerate(widths or [18]*len(labels)):ws.set_column(i,i,w)
                 ws.hide_gridlines(2)
+            from bonus_agent.source_quality import report_rows
+            review_rows=report_rows(state)
+            if review_rows:
+                checks_sheet=book.add_worksheet('材料核对')
+                header(checks_sheet,review_rows[0],[24,62,36,64])
+                for index,values in enumerate(review_rows[1:],1):checks_sheet.write_row(index,0,values)
             def value(ws,r,c,v,fmt=None):
                 if v is None:ws.write_blank(r,c,None,fmt)
                 elif isinstance(v,D):ws.write_number(r,c,float(v),fmt)
@@ -373,6 +381,8 @@ def write_workbook(path,basis,settlement,specs,state,*,catalog,report_metadata=N
         try:
             pr=list(book['提成奖核算底稿'].values)[1:]
             from decimal import Decimal
+            if review_rows and list(book['材料核对'].values)!=list(map(tuple,review_rows)):
+                raise ValueError('材料核对明细未完整写入工作簿')
             observed={row[0]:Decimal(str(row[39])) for row in pr}
             if len(pr)!=len(observed) or observed!={k:v['alloc'] for k,v in basis['projects'].items()}:raise ValueError('Excel 项目金额回读不一致')
             def equal(actual,expected):

@@ -172,6 +172,7 @@ class Evidence:
         from bonus_agent.scope_decisions import closed_choice
         self.context={}
         for q in state.get('questions',[]):
+            if q.get('decision_type')=='source_quality':continue
             if (not q.get('answer') or q.get('withdrawn') or q.get('scope_fingerprint')!=state.get('question_scope')
                     or not q.get('decision_key') or not any(e.get('ok') for e in q.get('evidence',()))):
                 continue

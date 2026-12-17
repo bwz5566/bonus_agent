@@ -48,8 +48,24 @@ def norm(x):
     return re.sub(r'\s+', '', string(x)).replace('（', '(').replace('）', ')').casefold()
 
 
+def header_row(sheet):
+    """Skip a blank prefix or a single title, never an ambiguous data section."""
+    title_seen = False
+    for n, row in enumerate(sheet.rows, 1):
+        values = [v for v in row if v is not None and str(v).strip()]
+        if not values:
+            continue
+        if (not title_seen and len(values)==1 and isinstance(values[0],str)
+                and re.search(r'表|清单|明细|名单|预算|数据',values[0])
+                and not re.search(r'剔除|不计|例外|合计|封顶|条件|备注|规则|仅限',values[0])):
+            title_seen = True
+            continue
+        return n
+    return 1
+
+
 def heads(sheet):
-    return [norm(v) for v in sheet.rows[0]] if sheet.rows else []
+    return [norm(v) for v in sheet.rows[header_row(sheet)-1]] if sheet.rows else []
 
 
 def cols(headers, *labels):
@@ -78,7 +94,7 @@ def bind(s, fields, **aliases):
         if key == 'customer' and cols(h, '客户简称2'):
             candidates = cols(h, '客户简称2')
         mapping[key] = one(candidates, s.file + '/' + s.name + ' ' + key)
-    return {'sheet':s.id, 'header_row':1, 'columns':mapping}
+    return {'sheet':s.id, 'header_row':header_row(s), 'columns':mapping}
 
 
 def unique_rows(catalog, predicate, label):
@@ -171,7 +187,7 @@ def discover(catalog, period, state):
         ensure_supported_sources(catalog,index)
         if len(index['periods'])>1:
             require(re.search(r'快照用于.+全部项目',text) and re.search(r'按实际人员身份汇总.*角色原值后四舍五入',text), '跨期快照或舍入依据不足')
-        require(not any(q.get('answer') and not q.get('withdrawn') and
+        require(not any(q.get('answer') and not q.get('withdrawn') and q.get('decision_type')!='source_quality' and
                         not any(e.get('image_digest') for e in q.get('evidence',[]))
                         for q in state.get('questions',[])), '财务补充口径交由通用流程')
         return index

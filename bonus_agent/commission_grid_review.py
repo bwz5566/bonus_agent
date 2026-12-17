@@ -142,13 +142,14 @@ def hold_packet(catalog):
 def people_packet(catalog, routes, index):
     s=catalog.sheet(index['roster'])
     examples=[]
-    for i,row in enumerate(s.rows[1:],2):
+    heading=index['roster']['header_row']
+    for i,row in enumerate(s.rows[heading:],heading+1):
         if any(isinstance(v,str) and '%' in v for v in row):
             examples.append({'row':i,'values':[str(v or '')[:80] for v in row]})
             if len(examples)==2:break
     return {'routes':{k:catalog.table(k).title for k in sorted(routes)},'tables':tables(catalog,'roster'),
             'allowed_variants':{tid:grid.role_variants(catalog.table(tid)) for tid in grid.grid_tables(catalog,'roster')},
-            'roster':{'sheet':s.file,'columns':s.rows[0],'text_examples_for_format_only':examples},
+            'roster':{'sheet':s.file,'columns':s.rows[heading-1],'text_examples_for_format_only':examples},
             'sources':texts(catalog,SOURCE_TOPICS['roster'])}, (
         '只编制人员归属。按本期名单及规则选择销售阶梯所属的制度角色表和分区。routes要且只要输入routes列出的表号。'
         'variant只从所选表号的allowed_variants中逐字选取。单值表只允许空字符串。新老项目是程序按月龄选择的列，不是分区。'
@@ -329,7 +330,8 @@ class GridCompiler:
             self.event(name,True,{'verified_months':list(self.scopes),'columns':columns})
         data,prompt=project_packet(catalog,self.regions,self.filters)
         data['sales_scope']={m:v['sales'] for m,v in self.scopes.items()}
-        data['source_headers']={sid:{'file':s.file,'sheet':s.name,'labels':[str(v or '')[:80] for v in s.rows[0]]}
+        data['source_headers']={sid:{'file':s.file,'sheet':s.name,'labels':[str(v or '')[:80] for v in s.rows[grid.header_row(s)-1]],
+                                           **({'header_row':grid.header_row(s)} if grid.header_row(s)!=1 else {})}
                                 for sid,s in catalog.sheets.items() if s.rows}
         data['scope_notes']=texts(catalog,SCOPE_NOTES)
         prompt+=' 核对项目范围和销售字段。若存在未纳入本次计算的额外计奖条件，回复 {"status":"UNSUPPORTED","reason":"具体材料原文"}。'
@@ -355,7 +357,10 @@ class GridCompiler:
                 sid=evidence['id']
                 rule_sources[sid]=deepcopy(catalog.blocks[sid])
         self.state['adaptive_rule_sources']=rule_sources
-        return None,grid.compute_grid(catalog,monthly),{},{},{}
+        from bonus_agent.source_quality import grid_quality
+        basis,proof=grid_quality(catalog,monthly,grid.compute_grid(catalog,monthly),state=self.state)
+        if proof:self.state['adaptive_basis_contract']['parts']['source_quality']=proof
+        return None,basis,{},{},{}
 
     def build_roster(self,basis,overrides):
         routes={p['route'] for p in basis['projects'].values()}
@@ -382,6 +387,9 @@ class GridCompiler:
         else:
             data.update(selections=state['adaptive_roster_contract']['choices'],
                         person_totals=settlement['people'],pool=basis['pool'])
+        if proof:=state['adaptive_basis_contract']['parts'].get('source_quality'):
+            from bonus_agent.source_quality import decision_summary
+            data['confirmed_source_choices']=decision_summary(proof)
         digest=fingerprint([self.prefix,data,prompt,basis,settlement])
         receipt=state['receipts'].get(name,{})
         if receipt.get('inputs')==digest and deep_receipt(receipt) and receipt.get('reviewer')==self.checker.name:
@@ -439,7 +447,11 @@ def replay_basis(catalog,saved,period):
     h=grid.hold_policy(catalog,answers['hold_policy'])
     compiled=grid.bind_months(catalog,index,scopes,dict(project_policy=p,coefficient_policy=c,hold_policy=h))
     grid.require(fingerprint(compiled)==fingerprint(saved['parts']['monthly']),'本次原件与已审参数无法对应')
-    return None,grid.compute_grid(catalog,compiled),{},{},{}
+    basis=grid.compute_grid(catalog,compiled)
+    if 'source_quality' in saved['parts']:
+        from bonus_agent.source_quality import grid_quality
+        basis,_=grid_quality(catalog,compiled,basis,saved=saved['parts']['source_quality'])
+    return None,basis,{},{},{}
 
 
 def replay_settlement(catalog,saved,roster,period,*,basis=None,overrides=()):

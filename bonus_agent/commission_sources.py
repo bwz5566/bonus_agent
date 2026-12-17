@@ -582,6 +582,8 @@ def population(catalog, mapping, period, policy):
             excluded['非本期']+=1;continue
         if string(row.get('exclude')) in policy['filter']['exclude_values']:
             excluded['书面排除标记']+=1;continue
+        if where in getattr(catalog,'excluded_sales',()):
+            excluded['已确认的明细排除']+=1;continue
         amt=number(row['amount'],where)
         if policy['filter']['exclude_zero'] and amt==0:
             excluded['零销售']+=1;continue

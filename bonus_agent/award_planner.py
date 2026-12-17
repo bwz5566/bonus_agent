@@ -107,7 +107,10 @@ def replay_basis(catalog,saved,period):
     binding=parts['binding']
     inputs=bind(catalog,binding['bindings'])
     program,basis=_trial(inputs,binding,parts['goal'],parts['formula'],period,set(parts['refs']))
-    return program,basis,{},inputs,{}
+    if 'source_quality' in parts:
+        from bonus_agent.source_quality import award_quality
+        (program,basis),_=award_quality(catalog,parts,inputs,program,basis,saved=parts['source_quality'])
+    return program,basis,{},program.inputs,{}
 
 
 def replay_settlement(catalog,saved,roster,period,*,basis=None,overrides=()):
@@ -459,6 +462,12 @@ class AwardPlanner:
         formula,(program,basis)=self._propose('formula',packet,brief+'\n'+LANGUAGE,
               lambda f:_trial(inputs,binding,goal,f,ev.period,set(refs)))
         parts=dict(version=VERSION,period=ev.period,goal=goal,binding=binding,formula=formula,refs=refs,evidence=ev.key)
+        from bonus_agent.source_quality import award_quality,decision_summary
+        (program,basis),proof=award_quality(ev.catalog,parts,inputs,program,basis,state=self.state)
+        if proof:
+            parts['source_quality']=proof
+            packet['confirmed_source_choices']=decision_summary(proof)
+            inputs=program.inputs
         self.state['adaptive_basis_contract']={'native':VERSION,'parts':parts,
             'source_reader_version':ev.catalog.reader_version,'material_source_proof':self.state['material_source_proof']}
         self.state['adaptive_rule_sources']={k:ev.catalog.blocks[k] for k in refs if k in ev.catalog.blocks}

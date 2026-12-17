@@ -913,10 +913,30 @@ def render_diagnosis(details) -> str:
     return body
 
 
+def source_quality_section(review):
+    notes=[]
+    for item in review.get('decisions',()):
+        notes.append(f"<p><b>{e(item['answer'])}</b> · {e(item['groups'])} 组<br>{e(item['impact'])}</p>")
+    dates=review.get('dates',[])
+    if dates:
+        rows=''.join(f"<li>{e(d['source'])} · {e(d['fields'])} · 核算金额 {e(d['amount'])}</li>" for d in dates[:10])
+        notes.append(f"<p class='warn'>{len(dates)} 条核算结果的日期间隔为负，结束日期早于起始日期。"
+                     "当前按已有规则计算，请核对日期定义。涉及金额不等于多发金额。</p>"
+                     f"<details><summary>查看示例（最多 10 条）</summary><ul>{rows}</ul></details>")
+    if not notes:return ''
+    return "<section><h2>材料核对</h2>"+''.join(notes)+"</section>"
+
+
 def render_business_question_details(q) -> str:
     """A finance-facing decision card, with real evidence and an example."""
     from bonus_agent.adaptive_questions import question_example
     d=q.get('diagnosis') or {};kind=q.get('decision_type','policy')
+    if kind=='source_quality':
+        entries=''.join(f"<li>{e(t.get('file',''))} · {e(t.get('where',''))}</li>" for t in q.get('evidence',[]))
+        return ("<p class='warn'><b>对本批金额的影响</b><br>"+e(d.get('impact',''))+"</p>"
+                +"<p>"+e(d.get('missing',''))+"</p>"
+                +"<details><summary>查看涉及的全部原始行</summary><ol>"+entries+"</ol></details>"
+                +"<p class='mut'>"+e(d.get('example',''))+"</p>")
     label={'policy':'需要确定业务口径','binding':'需要确认数据对应关系','identity':'需要确认人员或对象身份','material':'需要补充实际材料'}.get(kind,'需要确认的业务事项')
     body=f"<p class='mut'>{e(label)}（只决定业务含义，不需要你修改代码或公式）</p>"
     evidence=q.get('evidence') or [];verified=[x for x in evidence if x.get('ok')];unverified=[x for x in evidence if not x.get('ok')]
@@ -971,6 +991,8 @@ def _answer_updates(qs, form, user):
             continue
         pick = (form.get(f"ans_{q['id']}") or "").strip()
         text = (form.get(f"text_{q['id']}") or "").strip()
+        if q.get('decision_type')=='source_quality' and (text or pick==OTHER):
+            raise IncompleteAnswer('请核对列出的处理方式。只有部分行有误时请更正原表重新上传，不能将文字说明自动套用到所有行。')
         if pick == OTHER or (not pick and text):
             if not detail_supplied('',text) or answer_needs_detail(text):
                 raise IncompleteAnswer('选择其他时，请填写具体口径或注明对应材料和位置。本次未保存，请补充后再提交。')
@@ -1854,6 +1876,8 @@ def create_app(root: str | Path, llm_factory: Callable[[], object], *, max_paral
             action=link+'<p class="mut">已核验完成。直接下载即可，无需重新核算或再次确认金额。</p>'+more
         if action:
             parts.append(f"<section class='action-panel' id='next-action'><h2>下一步操作</h2>{action}</section>")
+        if fixed_saved and not busy and not current_issue and last.get('status') in ('AWAITING_TOTAL_CONFIRMATION','OK'):
+            parts.append(source_quality_section(fixed_saved.get('source_quality') or {}))
         roles_section=material_roles_section(cid,d,roles,csrf,editor)
         if roles_section:parts.append(roles_section)
         parts.append(f"<section><h2>状态</h2>{info}</section>")
@@ -1959,8 +1983,9 @@ def create_app(root: str | Path, llm_factory: Callable[[], object], *, max_paral
                     reference=(q.get('diagnosis') or {}).get('rate_reference')
                     source_id='ref_'+e(q['id'])
                     choices=f" list='{source_id}'" if reference else ''
-                    opts += (f"<label class='opt'><input type='radio' name='ans_{e(q['id'])}' value='{OTHER}'> 其他（在下面写明）</label>"
-                             f"<input type='text' name='text_{e(q['id'])}'{choices} placeholder='补充说明或其他答复'>")
+                    if q.get('decision_type')!='source_quality':
+                        opts += (f"<label class='opt'><input type='radio' name='ans_{e(q['id'])}' value='{OTHER}'> 其他（在下面写明）</label>"
+                                 f"<input type='text' name='text_{e(q['id'])}'{choices} placeholder='补充说明或其他答复'>")
                     if reference:
                         opts += (f"<datalist id='{source_id}'><option value='{e(reference)}'></option></datalist>"
                                  f"<p class='mut'>如需引用原表，可在补充说明中选择或复制这段文字<br><code>{e(reference)}</code></p>")
