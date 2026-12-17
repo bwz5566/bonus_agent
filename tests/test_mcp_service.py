@@ -83,6 +83,166 @@ def attach(peer, st):
     )
 
 
+def seal(peer, st, files=None):
+    cid = st["case_id"]
+    if files is None:
+        files = peer.call("bonus_inspect_materials", case_id=cid)["files"]
+    return peer.call(
+        "bonus_finalize_materials", case_id=cid, version=st["version"], expected_files=files
+    )
+
+
+def test_preserve_user_labels_without_leaking_private_fields(pair):
+    from decimal import Decimal
+    from hypothesis import example, given, settings, strategies as st
+
+    peer, _, _ = pair
+    names = st.sampled_from(
+        [
+            "path",
+            "prompt",
+            "rule_store",
+            "api_key",
+            "raw_response",
+            "original_path",
+            "reference_archive",
+            "业务 / 方案",
+            "A",
+            "B",
+        ]
+    )
+
+    @settings(max_examples=25, deadline=None)
+    @given(st.dictionaries(names, st.integers(-90000, 90000), min_size=1))
+    @example({"A": 1000, "path": 1200, "B": 2500})
+    def roundtrip(points):
+        rates = {name: f"{Decimal(bp) / 100}%" for name, bp in points.items()}
+        res = peer.call("bonus_simulate", amount="100", rates=rates, digits=2)
+        assert set(res["scenarios"]) == set(points)
+        for name, bp in points.items():
+            item = res["scenarios"][name]
+            assert item["rate"] == rates[name] and Decimal(item["amount"]) == Decimal(bp) / 100
+
+    roundtrip()
+
+    from bonus_agent.agent_cases import _clean, NamedValues
+
+    assert _clean(
+        {
+            "api_key": "secret",
+            "path": "C:/data",
+            "values": NamedValues(
+                {"path": {"api_key": "secret", "amount": "12"}, "prompt": {"raw_response": "secret"}}
+            ),
+        }
+    ) == {"values": {"path": {"amount": "12"}, "prompt": {}}}
+
+
+def test_partial_or_wrong_rate_result_rejected(pair, monkeypatch):
+    from bonus_core.engine import scenarios
+
+    peer, _, _ = pair
+    for rows in ({}, {"A": {"rate": "12%", "amount": "12"}}):
+        monkeypatch.setattr(scenarios, "simulate", lambda *args: {"scenarios": rows})
+        err = peer.call("bonus_simulate", amount="100", rates={"A": "10%"}, digits=2, error=True)
+        assert "不一致" in err
+
+
+def test_precision_rejected_before_conversion(pair):
+    peer, _, _ = pair
+    trial = dict(amount="12.345", rates={"A": "100%"}, digits=2)
+    check = dict(values=["12.345"], expected="12.35", digits=2)
+    for v in (True, False, "2", 2.0, 2.5, -1, 13):
+        for tool, data, field in [
+            ("bonus_simulate", trial, "digits"),
+            ("amount_reconcile", check, "digits"),
+            ("amount_reconcile", check, "line_digits"),
+        ]:
+            error = peer.call(tool, error=True, **{**data, field: v})
+            assert field in error and "整数" in error
+    for digits in (0, 1, 2, 12):
+        row = peer.call("amount_reconcile", **dict(check, digits=digits, line_digits=None))
+        assert row["digits"] == digits and row["line_digits"] is None
+    assert peer.call("bonus_simulate", **trial)["scenarios"]["A"]["amount"] == "12.35"
+
+
+def test_agent_upload_requires_exact_manifest_before_start(pair):
+    import hashlib
+
+    peer, post, state = pair
+    st = attach(peer, new(peer))
+    assert st["status"] == "NEEDS_MATERIAL_CONFIRMATION"
+    cid = st["case_id"]
+    args = dict(case_id=cid, version=st["version"])
+    assert "清单" in peer.call("bonus_start", **args, error=True)
+    peer.call("bonus_resume", **args, error=True)
+    assert post(st["web_url"] + "/run", run_version=st["version"]).status_code == 409
+    assert post(st["web_url"] + "/chat", text="开始核算").status_code == 409
+    assert not state.service.task(cid)
+    files = peer.call("bonus_inspect_materials", case_id=cid)["files"]
+    row = files[0]
+    detail = dict(name="orders.csv", sha256=hashlib.sha256(b"order").hexdigest())
+    for wrong in [[], files * 2, [dict(row, sha256="0" * 64)], [dict(row, bytes=2)], files + [detail]]:
+        peer.call("bonus_finalize_materials", expected_files=wrong, **args, error=True)
+    assert peer.call("bonus_status", case_id=cid)["version"] == st["version"]
+    single = seal(peer, st, files)
+    assert single["status"] == "READY" and single["version"] != st["version"]
+    peer.call("bonus_start", error=True, **args)
+    st2 = peer.call(
+        "bonus_attach_materials",
+        case_id=cid,
+        version=single["version"],
+        name=detail["name"],
+        content_base64=base64.b64encode(b"order").decode(),
+    )
+    assert st2["status"] == "NEEDS_MATERIAL_CONFIRMATION"
+    v2 = dict(case_id=cid, version=st2["version"])
+    assert "orders.csv" in peer.call("bonus_finalize_materials", expected_files=files, error=True, **v2)
+    ready = seal(peer, st2, [detail, row])
+    assert ready["status"] == "READY"
+    assert not state.service.task(cid)
+    # Keep the receipt through a service restart. A change at the same filename invalidates it.
+    again = create_app(
+        state.store.root, lambda: None, mcp_user="ops", mcp_token=secrets.token_urlsafe(40)
+    )
+    assert again.state.agent_cases.status(cid)["status"] == "READY"
+    (state.store.dir(cid) / "materials" / "rules.md").write_bytes(b"other")
+    changed = peer.call("bonus_status", case_id=cid)
+    assert changed["status"] == "NEEDS_MATERIAL_CONFIRMATION"
+    peer.call("bonus_start", case_id=cid, version=changed["version"], error=True)
+    assert not state.service.task(cid)
+
+
+def test_web_and_agent_share_the_same_material_gate(pair):
+    import re
+    from bonus_agent.recovery import fingerprint
+
+    peer, post, state = pair
+    st = attach(peer, new(peer))
+    url = st["web_url"]
+    cid = st["case_id"]
+    params = dict(case_id=cid)
+    page = peer.http.get(url).text
+    assert "确认本批材料已传齐" in page and "rules.md" in page
+    assert f"action='{url}/run'" not in page
+    visible = re.search(rf"action='{url}/confirm-materials'[^>]*>(.*?)</form>", page, re.S)[1]
+    version = re.search(r"name='version' value='([^']+)'", visible)[1]
+    digest = re.search(r"name='digest' value='([^']+)'", visible)[1]
+    files = peer.call("bonus_inspect_materials", **params)["files"]
+    assert version == st["version"] and digest == fingerprint(files)
+    assert post(url + "/confirm-materials", version=version, digest="outdated").status_code == 303
+    assert peer.call("bonus_status", **params)["status"] == "NEEDS_MATERIAL_CONFIRMATION"
+    assert post(url + "/confirm-materials", version=version, digest=digest).status_code == 303
+    ready = peer.call("bonus_status", **params)
+    assert ready["status"] == "READY" and not state.service.task(cid)
+    assert f"action='{url}/run'" in peer.http.get(url).text
+    changed = post(url + "/materials", files={"files": ("rules.md", b"replacement")})
+    assert changed.status_code == 303
+    assert post(url + "/confirm-materials", version=version, digest=digest).status_code == 303
+    assert peer.call("bonus_status", **params)["status"] == "NEEDS_MATERIAL_CONFIRMATION"
+    assert not state.service.task(cid)
+
+
 def test_opt_in_and_auth(tmp_path, pair):
     peer, post, state = pair
     assert TestClient(create_app(tmp_path, lambda: None)).post("/mcp").status_code == 404
@@ -152,7 +312,7 @@ def test_shared_web_agent_job_and_restart(pair, monkeypatch):
         content_base64="SGVsbG8=",
         error=True,
     )
-    st = attach(peer, empty)
+    st = seal(peer, attach(peer, empty))
     assert st["status"] == "READY", st
     assert "rules.md" in peer.http.get(url).text
     peer.call("bonus_start", error=True, case_id=cid, version=empty["version"])
@@ -195,7 +355,7 @@ def test_failed_launch_has_a_durable_receipt(pair, approval):
     from bonus_agent.case_service import read_job
 
     peer, _, state = pair
-    cid = attach(peer, new(peer))["case_id"]
+    cid = seal(peer, attach(peer, new(peer)))["case_id"]
     with patch.object(threading.Thread, "start", side_effect=RuntimeError("thread unavailable")):
         with pytest.raises(RuntimeError, match="thread unavailable"):
             if approval:
@@ -291,6 +451,7 @@ def test_new_agent_case_web_approval_mcp_delivery(pair, tmp_path, mode):
             name=p.name,
             content_base64=base64.b64encode(p.read_bytes()).decode(),
         )
+    order = seal(peer, order)
     peer.call("bonus_start", case_id=cid, version=order["version"])
 
     def finish(status):
@@ -371,6 +532,7 @@ def test_failure_proposal_needs_a_new_verified_round(pair, tmp_path):
             name=p.name,
             content_base64=base64.b64encode(p.read_bytes()).decode(),
         )
+    order = seal(peer, order)
     peer.call("bonus_start", case_id=cid, version=order["version"])
     job = state.runner.jobs[cid]
     job.thread.join(90)

@@ -118,6 +118,63 @@ def read_job(store, cid):
     return saved
 
 
+def material_inventory(directory: Path) -> list[dict]:
+    """The same active inputs as the runner, without isolated reference answers."""
+    from bonus_agent.material_roles import active_material_paths
+
+    return [
+        dict(
+            name=p.relative_to((directory / "materials").resolve()).as_posix(),
+            bytes=p.stat().st_size,
+            sha256=cs.sha256(p),
+        )
+        for p in active_material_paths(directory)
+    ]
+
+
+def initial_agent_upload(directory: Path, meta: dict) -> bool:
+    # Existing rounds follow their own revision and approval workflow.
+    if not (meta.get("agent_user") or meta.get("creation_key")):
+        return False
+    case = cs.load_case(directory / "out", lightweight=True) or {}
+    return not case.get("rounds")
+
+
+def pending_materials(directory: Path, meta: dict) -> list[dict] | None:
+    """None means no confirmation is due. An empty list means no active input."""
+    if not initial_agent_upload(directory, meta):
+        return None
+    files = material_inventory(directory)
+    if files and meta.get("agent_material_digest") == fingerprint(files):
+        return None
+    return files
+
+
+def check_material_manifest(files: list[dict], requested: list[dict]):
+    if not files or not requested:
+        raise ValueError("材料清单为空。请先上传本期需要参与核算的原件。")
+    expected = {f["name"]: f for f in requested}
+    if len(requested) != len(expected):
+        raise ValueError("清单内有重复文件名，请每份原件只列一次。")
+    actual = {f["name"]: f for f in files}
+    missing = expected.keys() - actual.keys()
+    extra = actual.keys() - expected.keys()
+    changed = {
+        name
+        for name in expected.keys() & actual.keys()
+        if expected[name]["sha256"].lower() != actual[name]["sha256"]
+        or expected[name].get("bytes") not in (None, actual[name]["bytes"])
+    }
+    problems = []
+    for label, names in [("还缺", missing), ("清单未列出", extra), ("内容或大小不符", changed)]:
+        if names:
+            problems.append(f"{label}《{'》《'.join(sorted(names)[:5])}》")
+    if problems:
+        raise ValueError("材料清单不一致。" + "。".join(problems) + "。请核对原件后重新提交完整清单。")
+    if any(f["bytes"] == 0 for f in files):
+        raise ValueError("材料含空文件，请在网页补正原件后重新核对清单。")
+
+
 class CaseService:
     def __init__(self, store, runner, scenarios=WEB_CASE_SCENARIOS):
         self.scenarios = scenarios
@@ -210,6 +267,34 @@ class CaseService:
         if self.runner.running(cid):
             raise RuntimeError("本案正在核算，请查看当前任务进度。")
 
+    def finalize_materials(self, cid, user, version, *, expected_files=None, displayed_digest=None):
+        """Acknowledge the input batch only. Never schedule a job or approve a total."""
+        from bonus_agent.material_roles import material_role_report
+
+        with self.gate(cid):
+            self.idle(cid)
+            d = self.store.dir(cid)
+            with cs.case_lock(d / "out"):
+                if not version or version != self.version(cid):
+                    raise ValueError("材料或案卷已变化，请刷新并重新核对清单。")
+                meta = self.store.meta(cid)
+                if not initial_agent_upload(d, meta):
+                    raise ValueError("本案无需确认初始上传。已有核算记录时请在网页登记修订。")
+                roles = material_role_report(d)
+                if roles["reports"] or roles["stale"] or roles["errors"]:
+                    raise ValueError("请先在网页核对本批材料用途。")
+                files = material_inventory(d)
+                digest = fingerprint(files)
+                if expected_files is None:
+                    if not displayed_digest or displayed_digest != digest:
+                        raise ValueError("网页显示的清单已变化，请刷新并核对本批材料。")
+                    expected_files = files
+                check_material_manifest(files, expected_files)
+                if meta.get("agent_material_digest") != digest:
+                    meta["agent_material_digest"] = digest
+                    self.store.save_meta(cid, meta)
+                    self.store.audit(cid, user, "核对初始材料清单", file_count=len(files), digest=digest)
+
     def start(self, cid, user, *, new=False, expected=None):
         with self.gate(cid):
             self.idle(cid)
@@ -267,7 +352,7 @@ class CaseService:
             out / cs.CASE_FILE,
             out / "questions.yaml",
             out / "commission_checkpoint.json",
-            *sorted((d / "materials").glob("*")),
+            *sorted((d / "materials").rglob("*")),
         ]
         return fingerprint(
             [

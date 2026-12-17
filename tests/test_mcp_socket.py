@@ -39,7 +39,9 @@ async def full_case(conn, base, password, inputs):
         award_target="试制奖",
     )
     cid = st["case_id"]
+    manifest = []
     for file in inputs:
+        manifest.append(dict(name=file.name, sha256=hashlib.sha256(file.read_bytes()).hexdigest()))
         st = await call(
             "bonus_attach_materials",
             case_id=cid,
@@ -47,6 +49,11 @@ async def full_case(conn, base, password, inputs):
             name=file.name,
             content_base64=base64.b64encode(file.read_bytes()).decode(),
         )
+        assert st["status"] == "NEEDS_MATERIAL_CONFIRMATION"
+    st = await call(
+        "bonus_finalize_materials", case_id=cid, version=st["version"], expected_files=manifest
+    )
+    assert st["status"] == "READY" and not st["task"]
     await call("bonus_start", case_id=cid, version=st["version"])
 
     async def wait_for(status):
@@ -89,7 +96,19 @@ async def handshake(url, token, mode, password, inputs):
         transport = streamable_http_client(url, http_client=http)
         async with Client(transport, mode=mode) as conn:
             tools = await conn.list_tools()
-            assert "bonus_status" in {tool.name for tool in tools.tools}
+            assert {"bonus_status", "bonus_finalize_materials"} <= {tool.name for tool in tools.tools}
+            trial = await conn.call_tool(
+                "bonus_simulate",
+                dict(amount="100", rates={"A": "10%", "path": "12%", "B": "25%"}, digits=2),
+            )
+            assert (
+                not trial.is_error and trial.structured_content["scenarios"]["path"]["amount"] == "12.00"
+            )
+            bad_precision = await conn.call_tool(
+                "amount_reconcile",
+                {"values": ["12.345"], "expected": "12.35", "digits": 2, "line_digits": False},
+            )
+            assert bad_precision.is_error and "整数" in bad_precision.content[0].text
             trial = await conn.call_tool(
                 "amount_reconcile",
                 {"values": ["-8.005", "10.00"], "expected": "1.99", "digits": 2, "line_digits": 2},

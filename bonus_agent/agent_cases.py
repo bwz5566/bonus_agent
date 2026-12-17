@@ -8,7 +8,13 @@ import json
 import re
 
 from bonus_agent import case as cs, commission_revision as cr
-from bonus_agent.case_service import safe_name, load_questions, _waiting_questions
+from bonus_agent.case_service import (
+    safe_name,
+    load_questions,
+    _waiting_questions,
+    material_inventory,
+    pending_materials,
+)
 from bonus_agent.infra.atomic import write_text
 from bonus_agent.material_roles import material_role_report
 
@@ -47,7 +53,14 @@ def _pending_approval(obj):
     item = next(iter(pending_basis_confirmations(obj)), None)
     if not item:
         return {}
-    return dict(preview_totals=item[1].get("totals", {}), approval="需要用户核对本版总额")
+    return dict(preview_totals=NamedValues(item[1].get("totals", {})), approval="需要用户核对本版总额")
+
+
+class NamedValues(dict):
+    """Only mark maps keyed by business labels, never arbitrary metadata.
+
+    Their keys are data. Each value still goes through the normal redaction rules.
+    """
 
 
 def _clean(obj):
@@ -56,7 +69,8 @@ def _clean(obj):
         return {
             k: _clean(v)
             for k, v in obj.items()
-            if k
+            if isinstance(obj, NamedValues)
+            or k
             not in {
                 "path",
                 "rule_store",
@@ -166,6 +180,19 @@ class AgentCases:
                 status="NEEDS_MATERIAL_REVIEW",
                 next_action="请在网页核对参考答案和输入材料的用途。",
             )
+        pending = pending_materials(d, meta)
+        if pending is not None:
+            if not pending:
+                return dict(
+                    result, status="NEEDS_MATERIALS", next_action="没有参与计算的原件，请补充本期输入。"
+                )
+            return dict(
+                result,
+                status="NEEDS_MATERIAL_CONFIRMATION",
+                uploaded_count=len(pending),
+                next_action="请核对本批计划上传的完整清单。传齐后调用 bonus_finalize_materials 或在网页确认材料。"
+                "尚未启动核算。",
+            )
         if settings and meta.get("period_confirmation") != settings["signature"]:
             return dict(
                 result,
@@ -225,6 +252,7 @@ class AgentCases:
                 "start",
                 "resume",
                 "attach",
+                "finalize",
                 "revision",
                 "answer",
                 "trace",
@@ -259,6 +287,7 @@ class AgentCases:
             if operation == "attach":
                 if status["status"] not in {
                     "NEEDS_MATERIALS",
+                    "NEEDS_MATERIAL_CONFIRMATION",
                     "READY",
                     "NEEDS_SETTINGS",
                     "NEEDS_MATERIAL_REVIEW",
@@ -281,14 +310,12 @@ class AgentCases:
                 self.service.upload(cid, user, "materials", [(name, data)], add_only=True)
                 return self.status(cid)
             if operation == "inspect":
-                return dict(
-                    files=[
-                        dict(name=x.name, bytes=x.stat().st_size, sha256=cs.sha256(x))
-                        for x in sorted((d / "materials").iterdir())
-                        if x.is_file()
-                    ],
-                    **status,
+                return dict(files=material_inventory(d), **status)
+            if operation == "finalize":
+                self.service.finalize_materials(
+                    cid, user, version, expected_files=params["expected_files"]
                 )
+                return self.status(cid)
             if operation == "validate":
                 rev = cr.active(cr.load(out)) or {}
                 if not rev.get("id") or rev["id"] != params["revision_id"]:
@@ -462,7 +489,7 @@ class AgentCases:
         return dict(
             before_period=a["period"],
             after_period=b["period"],
-            differences=difference,
+            differences=NamedValues(difference),
             note="仅比较同名汇总项。期间可能重叠，不能相加，也不代表逐笔验收。",
         )
 
@@ -500,12 +527,16 @@ class AgentCases:
                     ],
                     **status,
                 )
-            return dict(project=project, **status)
+            public = dict(project)
+            for key in ("metrics", "traces"):
+                if isinstance(public.get(key), dict):
+                    public[key] = NamedValues(public[key])
+            return dict(project=public, **status)
         if operation == "result":
             view = params["view"]
             if view == "summary":
                 return dict(
-                    totals=basis["totals"],
+                    totals=NamedValues(basis["totals"]),
                     pool=basis["pool"],
                     projects=len(basis["projects"]),
                     summary_only=settlement.get("summary_only", False),

@@ -13,7 +13,7 @@ python -m pytest -v -rs tests/test_mcp_socket.py tests/test_mcp_service.py tests
 
 确认终端里有 `test_official_sdk_socket` 的通过记录。若显示 SDK 缺失而跳过，请检查安装和执行用的 Python 是否一致。
 
-- 套接字测试用 [官方 Python SDK](https://py.sdk.modelcontextprotocol.io/) 的 `Client` 连接本机随机端口，验证握手、工具发现、建案、上传、启动、查询、网页确认、人员明细与受保护的 Excel 下载。临时服务随测试退出。
+- 套接字测试用 [官方 Python SDK](https://py.sdk.modelcontextprotocol.io/) 的 `Client` 连接本机随机端口，验证握手、工具发现、建案、上传、核对清单、启动、查询、网页确认、人员明细与受保护的 Excel 下载。临时服务随测试退出。
 - 模型答复由测试脚本提供，实际运行核算与生成 Excel 的代码。示例含公式报错后修正，正负两笔分配 12 元和 −3 元，汇总为 9 元。另有故障后登记复核、续算和复验新结果的测试。
 - 使用临时目录、测试账号和一次性令牌。无需真实业务材料或模型密钥，不调用付费模型。通过这组测试只能验证接口和既定场景，不能据此判断模型能否理解任意新制度。
 
@@ -50,13 +50,15 @@ try {
 
 1. 用 `bonus_create_case` 建案。为一次请求生成一个唯一的 `request_id`，网络重发沿用同一编号。第三事业群提成奖选 `sales_commission`，其他奖选 `other_bonus` 并填写一个具体的 `award_target`。期间可写 `2026-09`、`2026-01~2026-09` 或 `2026Q3`。也可以在网页建案后授权，并从案卷网址取得 `case_id`。
 2. 用 `bonus_status` 取当前状态、`web_url` 和空闲时的 `version`。运行前可用 `bonus_attach_materials` 每次上传一份原件，传普通文件名和 Base64 内容，单文件原始大小上限 4 MiB。大文件、参考答案和后续补正走网页相应入口。核对 `bonus_inspect_materials` 返回的文件名、大小和摘要。
-3. 用户要求核算且状态为 `READY` 时调用一次 `bonus_start`。保存 `run_id`，收到 `accepted` 只表示已接单。运行期间按需查看状态，避免重复启动。请求超时先查状态。需要停止时用该任务的 `run_id` 调用 `bonus_stop`。
-4. 按下表处理停顿。需要用户判断时，展示具体冲突、来源、示例和影响，附上案卷网页链接。用户答复后重新查状态，只有仍需继续时才使用新版本调用 `bonus_resume`。服务重启不会自动发起付费请求。
-5. `OK` 后取结果，并用同一版本分页读取。若版本变化，丢弃旧分页后重新查询。用户登录网页下载 `bonus_export` 给出的相对地址，核对 SHA-256。若网页提示文件已更新，重新取得本版下载信息。
+3. 传齐后调用 `bonus_finalize_materials` 核对计划清单，也可由用户在网页确认材料。每次写入都使用最新的 `version`。
+4. 用户要求核算且状态为 `READY` 时调用一次 `bonus_start`。保存 `run_id`，收到 `accepted` 只表示已接单。运行期间按需查看状态，避免重复启动。请求超时先查状态。需要停止时用该任务的 `run_id` 调用 `bonus_stop`。
+5. 按下表处理停顿。需要用户判断时，展示具体冲突、来源、示例和影响，附上案卷网页链接。用户答复后重新查状态，只有仍需继续时才使用新版本调用 `bonus_resume`。服务重启不会自动发起付费请求。
+6. `OK` 后取结果，并用同一版本分页读取。若版本变化，丢弃旧分页后重新查询。用户登录网页下载 `bonus_export` 给出的相对地址，核对 SHA-256。若网页提示文件已更新，重新取得本版下载信息。
 
 | 状态 | 该怎么做 |
 | --- | --- |
 | `NEEDS_MATERIALS` | 补充本期输入 |
+| `NEEDS_MATERIAL_CONFIRMATION` | 与本批计划清单核对。未传完继续上传，已传齐调用 `bonus_finalize_materials` |
 | `NEEDS_SETTINGS`、`NEEDS_MATERIAL_REVIEW` | 让用户在网页核对期间或区分原件和参考答案 |
 | `RUNNING` | 查询本次任务和预算，等待核算结束 |
 | `NEEDS_CONFIRMATION` | 读待答问题，可交一份建议，待用户在网页明确答复 |
@@ -65,11 +67,54 @@ try {
 | `INTERRUPTED`、`REVISION_PENDING`、`NEEDS_RECHECK` | 查看中断原因、修订范围和预算，从现有检查点续算 |
 | `OK` | 可读取本版结果。只核算奖金包时，人员清单可以为空 |
 
-## 20 个工具的职责
+## 更新客户端和已有案卷
+
+服务更新后请重新连接并刷新工具列表，确认存在 `bonus_finalize_materials`。首次核算前，MCP 新建和网页授权的案卷都需要核对清单。旧客户端只上传文件就调用 `bonus_start` 会收到补充步骤提示。此时可升级客户端，也可以在网页的「下一步操作」核对文件名及摘要，点击「确认本批材料已传齐」。不需要重新建案或重新上传相同的文件。
+
+单独使用网页且从未授权的案卷保持原流程。已有核算轮次的案卷继续使用原有修订和复核流程。核对上传清单不会确认业务规则、批准金额或自动付费。清单只能证明文件与计划相符，材料本身能否支撑业务规则仍需核算时判定。
+
+### 自动化核对清单
+
+客户端在开始上传前保存计划发送的全部输入。在调用端对原件字节计算 SHA-256，不要把服务器已收文件列表原样当作计划清单。制度和明细可以合并在一个文件里。参考答案不参与核算，应使用网页的独立入口。
+
+下面的 Python 片段假定 `client` 已连接，`case_id` 是目标案卷，`inputs` 是本批待传的 `Path` 对象列表，文件大小在接口限制内。只执行传输与清单核对。
+
+```python
+import base64
+import hashlib
+
+async def submit_inputs(client, case_id, inputs):
+    async def call(tool, **args):
+        reply = await client.call_tool(tool, {"case_id": case_id, **args})
+        if reply.is_error:
+            raise ValueError(reply.content[0].text)
+        return reply.structured_content
+
+    batch = [(p.name, p.read_bytes()) for p in inputs]
+    manifest = [
+        {"name": name, "sha256": hashlib.sha256(data).hexdigest(), "bytes": len(data)}
+        for name, data in batch
+    ]
+    status = await call("bonus_status")
+    for name, data in batch:
+        status = await call(
+            "bonus_attach_materials", version=status["version"],
+            name=name, content_base64=base64.b64encode(data).decode("ascii")
+        )
+    return await call("bonus_finalize_materials", version=status["version"], expected_files=manifest)
+```
+
+清单中的 `name` 和 `sha256` 必填，`bytes` 可选。服务会指出缺失、多出、重名、空文件或内容不同的原件。若首次核算前新增或替换了输入，重新核对清单，再使用返回的最新 `version`。上传超时后先查 `bonus_inspect_materials`，按当前状态补传。遇到需要人工分离的含答案原件，先在网页处理用途，再核对实际参与计算的输入。
+
+### 金额参数
+
+`digits` 和 `line_digits` 仅接受 0 至 12 的 JSON 整数。布尔值、字符串和浮点数都会被拒绝。省略 `line_digits` 或传 `null` 表示保留明细原值再汇总，传 `0` 表示先逐笔舍入到整数，两者结果可能不同。试算的方案名称可以使用 `path` 等业务标签，返回的方案名称与比例应和输入完全一致。
+
+## 21 个工具的职责
 
 | 能力 | 工具 | 限制 |
 | --- | --- | --- |
-| 建案、材料 | `bonus_create_case`、`bonus_inspect_materials`、`bonus_attach_materials` | 不接收服务器路径，不能覆盖同名不同内容的原件 |
+| 建案、材料 | `bonus_create_case`、`bonus_inspect_materials`、`bonus_attach_materials`、`bonus_finalize_materials` | 不接收服务器路径，不能覆盖同名不同内容的原件 |
 | 执行 | `bonus_status`、`bonus_start`、`bonus_resume`、`bonus_stop` | 与网页共用案卷锁、任务槽位、检查点及预算 |
 | 追问 | `bonus_questions`、`bonus_answer` | 仅接受当前问题的建议，不能自动写成用户答复 |
 | 排障 | `bonus_diagnose`、`bonus_propose_revision`、`bonus_validate_revision` | 技术复核限已失败的核算。保存 `revision_id`，续算完成后以同一修订号检查 `verified` |

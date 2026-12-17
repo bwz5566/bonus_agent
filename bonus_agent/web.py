@@ -44,7 +44,7 @@ from bonus_agent import commission_revision as cr
 from bonus_agent.failure import diagnosis_items, explain as explain_failure, retryable, to_text
 from bonus_agent.case_service import (
     CaseService, effective_settings, save_job, WEB_CASE_SCENARIOS,
-    safe_name, norm_period, load_questions, _waiting_questions, inactive_question,
+    safe_name, norm_period, load_questions, _waiting_questions, inactive_question, pending_materials,
 )
 from bonus_agent.case_preflight import check_period_files, settings_explanation
 from bonus_agent.material_roles import (active_material_paths, material_role_report, reference_explanation,
@@ -412,6 +412,8 @@ class Runner:
         with self.gate(cid):
             if self.running(cid):
                 raise RuntimeError("这个案卷正在运行，请等本轮结束")
+            if phase == 'calculation' and pending_materials(self.store.dir(cid), self.store.meta(cid)) is not None:
+                raise RuntimeError("请先核对本批材料清单并确认已传齐。未启动核算。")
             job = Job(cid, user, phase=phase, message=message)
             save_job(self.store, job)
             with self.lock:
@@ -1808,6 +1810,7 @@ def create_app(root: str | Path, llm_factory: Callable[[], object], *, max_paral
             from bonus_agent.commission_report import reports_for_case
             reports=reports_for_case(out,case)
             preferred_report=next((entry for entry in reports if entry['current'] and not current_issue),None)
+        upload_pending = None if role_wait or busy else pending_materials(d, m)
         action = ''
         if busy:
             action = '<p>智能体正在处理，已完成的部分会保存。</p>'
@@ -1815,6 +1818,21 @@ def create_app(root: str | Path, llm_factory: Callable[[], object], *, max_paral
                 action += form(f'/cases/{cid}/stop', '<button>停止</button>' if not job.cancel else '<p class="mut">正在停止……</p>', csrf)
         elif role_wait:
             action='<p>先在<a href="#material-roles">材料用途与原件核对</a>确认文件用途或补正实际原件。程序不会将参考答案当作计算材料。</p>'
+        elif upload_pending is not None:
+            if not upload_pending:
+                action = "<p>还没有参与核算的材料。请上传本次要算的原件。</p>"
+            else:
+                items = ''.join(
+                    f"<li>{e(x['name'])} · {x['bytes']:,} 字节 · SHA-256 <code>{e(x['sha256'][:12])}…</code></li>"
+                    for x in upload_pending
+                )
+                action = (f'<p><b>请核对本批材料清单</b>，当前有 {len(upload_pending)} 份输入。</p>'
+                          f'<ul>{items}</ul><p>如果还有未传的文件，请先补齐。确认清单只表示已传完，不启动核算。</p>')
+                if editor:
+                    action += form(f'/cases/{cid}/confirm-materials',
+                        f"<input type='hidden' name='version' value='{service.version(cid)}'>"
+                        f"<input type='hidden' name='digest' value='{evidence_hash(upload_pending)}'>"
+                        "<button>确认本批材料已传齐</button>", csrf)
         elif settings_wait:
             declared=settings_report['declared']
             action = '<p class="warn"><b>先核对核算期间</b>：'+('材料写的是 '+e('、'.join(declared)) if declared else '材料中未找到明确的本次核算期间')+'，当前设置为 '+e(settings_report['selected'] or '未填写')+'。</p>'
@@ -2138,6 +2156,8 @@ def create_app(root: str | Path, llm_factory: Callable[[], object], *, max_paral
     async def upload(cid: str, request: Request, u: dict = Depends(user)):
         need(u, "editor")
         names = await _upload(request, u, cid, "materials")
+        if pending_materials(case_dir(cid), store.meta(cid)) is not None:
+            return back(cid, f"已上传 {len(names)} 个文件。传齐后请在下一步操作核对清单。")
         return back(cid, f"已上传 {len(names)} 个文件，点“运行下一轮”处理")
 
     @app.post('/cases/{cid}/material-role')
@@ -2289,6 +2309,17 @@ def create_app(root: str | Path, llm_factory: Callable[[], object], *, max_paral
         return back(cid, "；".join(errs) if errs else f"已记录：确认 {n_ok} 行" + (f"，有误 {n_bad} 行（点“运行下一轮”交给智能体改正）"
                                                                             if n_bad else ""))
 
+    @app.post("/cases/{cid}/confirm-materials")
+    async def confirm_materials(cid: str, request: Request, u: dict = Depends(user)):
+        need(u, "editor")
+        case_dir(cid)
+        f = await posted(request, u)
+        try:
+            service.finalize_materials(cid, u["display"], f.get("version"), displayed_digest=f.get("digest"))
+        except (RuntimeError, ValueError, cs.CaseBusyError) as err:
+            return back(cid, str(err))
+        return back(cid, "已核对本批材料，尚未启动核算。请查看下一步操作。")
+
     @app.post("/cases/{cid}/run")
     async def run(cid: str, request: Request, u: dict = Depends(user)):
         need(u, "editor")
@@ -2352,6 +2383,8 @@ def create_app(root: str | Path, llm_factory: Callable[[], object], *, max_paral
             elif files:                                  # 材料：附言作为说明，按新材料处理一轮
                 names = await _save(cid, u, files, "materials",description=text if fixed else '')
                 store.chat_add(cid, "user", u["display"], f"上传了材料：{'、'.join(names)}" + (f"\n{text}" if text else ""))
+                if pending_materials(case_dir(cid), store.meta(cid)) is not None:
+                    return back(cid, '已保存上传的原件。请先确认材料清单，再开始核算。')
                 runner.start(cid, u["display"], instruction=None if fixed else text or None)
             elif fixed:
                 store.chat_add(cid,'user',u['display'],text)
