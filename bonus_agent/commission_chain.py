@@ -4113,6 +4113,9 @@ def run_chain(llm,paths,out,*,scenario,period=None,answers=None,resume=True,max_
         if (adaptive and not grid_compiler and award_target and not parent_period and
                 (existing.get('native')==award_version or not existing and getattr(scenario,'planning','')=='goal')):
             planner=AwardPlanner(catalog,state,ask,llm,checker,event,question)
+            if (resume and stored and stored.get('profile')!=ph
+                    and checkpoint_matches_source(stored,**committed_scope)):
+                planner.reuse_candidates(stored)
             retained_at_start=retained_roster_at_start=None
         retained=retained_at_start
         run_stage='basis'

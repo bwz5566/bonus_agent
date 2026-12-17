@@ -159,6 +159,31 @@ class AwardPlanner:
         self.attempts=Counter()
         self.goal=None
         self._bound=None
+        self._previous_reviews={}
+        self._previous_basis=None
+
+    def reuse_candidates(self,previous):
+        """Recompile proposals after a code upgrade. Only exact review inputs may reuse evidence."""
+        from copy import deepcopy
+        saved=previous.get('adaptive_basis_contract') or {}
+        parts=saved.get('parts') or {}
+        if (saved.get('native')!=VERSION or parts.get('evidence')!=self.ev.key
+                or saved.get('source_reader_version')!=self.ev.catalog.reader_version
+                or fingerprint(saved.get('material_source_proof'))!=fingerprint(self.state['material_source_proof'])
+                or previous.get('award_drafts') or self.cache):
+            return
+        steps=previous.get('award_steps',{})
+        for stage in OWNER:
+            record=steps.get(stage,{})
+            if (not record.get('input') or not isinstance(record.get('result'),dict)
+                    or record['result']!=parts.get(stage) or record.get('output')!=fingerprint(record['result'])):
+                return
+        self.cache.update(deepcopy(steps))
+        self.state['award_question_steps']=deepcopy(previous.get('award_question_steps',{}))
+        self._previous_reviews={name:deepcopy(previous['receipts'][name])
+                                for name in ('award/coverage','basis_review')
+                                if deep_receipt(previous.get('receipts',{}).get(name))}
+        self._previous_basis=previous.get('basis_digest')
 
     def _repair(self,stage,proposal,issue):
         # A failure is local to one set of sources and one actual candidate.
@@ -296,9 +321,10 @@ class AwardPlanner:
     def _review(self,node,data,instruction,stage):
         digest=fingerprint([VERSION,node,data,instruction,self.checker.name])
         receipts=self.state['receipts']
-        receipt=receipts.get(node,{})
+        receipt=receipts.get(node) or self._previous_reviews.pop(node,{})
         if (receipt.get('inputs')==digest and receipt.get('reviewer')==self.checker.name
                 and deep_receipt(receipt)):
+            receipts[node]=receipt
             self.event(node,True,{'inputs':digest,'message':'输入与已独立复核版本完全一致，复用原审核。'})
             return
         expected_total=data['trial']['totals']['奖金合计'] if node=='basis_review' else None
@@ -451,12 +477,24 @@ class AwardPlanner:
     def review(self,node,basis,settlement=None):
         try:
             if settlement is None:
+                if self._previous_basis and fingerprint(basis)!=self._previous_basis:
+                    self._previous_reviews.pop('basis_review',None)
                 data={**self.packet,'formula':self.formula,'trial':self.report,'actual_delivery':self.delivery}
                 self._review(node,data,'先将 question_context 中的每个原题与实际答复、公式分支逐一对照。仅引用答复编号不代表实现了条件。根据原题构造一个触发例外的小例子，核对各项金额，遗漏须退回 formula。再从所附原表和规则复算关键样本，检查筛选、连接、例外和金额。逐项核对计算输出是否与原文要求的每一项对应，不得漏算或重复相加。trial.totals包含程序另行计算的奖金合计，outputs只列可相加的分项。主键定义在binding。'+LANGUAGE,'formula')
+            elif self.goal['mode']=='summary':
+                # No new financial decision after approval. The independent coverage
+                # and basis reviews remain mandatory. Verify the final projection locally.
+                from bonus_agent.award_report import reconcile_summary
+                self.state['receipts'].pop(node,None)
+                receipt=reconcile_summary(self.state,basis,settlement)
+                self.state['receipts'][node]=receipt
+                self.event(node,True,receipt)
             else:
+                from bonus_agent.award_report import amount_text
                 data={'goal':self.goal,'period':self.ev.period,'answers':self.ev.answers,'rules':self.packet['rules'],'actual_delivery':self.delivery,
-                      'formula':self.formula,'confirmed':self.report['totals'],'result':{k:v for k,v in settlement.items() if k not in ('rows','parameter_evidence')}}
-                self._review(node,data,'只复核已确认金额与交付层级、归属、舍入及对账。summary只交付各奖金包和自动合计，allocated、pending仅统计个人发放和个人待分配，均应为零。不要重新编制已确认的公式。','formula')
+                      'formula':self.formula,'confirmed':amount_text(self.report['totals'],self.formula['digits']),
+                      'result':{k:v for k,v in settlement.items() if k not in ('rows','parameter_evidence')}}
+                self._review(node,data,'只复核已确认金额与实际人员归属、舍入及对账。confirmed 含分项及单独合计，result 是人员归属明细，合计不再分配。数值相等时末尾零不影响金额。不要重新编制已确认的公式。','formula')
         except Replan:
             return 'project_policy'
         return None

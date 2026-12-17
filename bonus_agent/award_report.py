@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 from datetime import date
-from decimal import Decimal
+from decimal import Decimal, InvalidOperation
 import json
 
 from openpyxl import load_workbook
@@ -11,6 +11,62 @@ import xlsxwriter
 from bonus_agent.adaptive_export import FORMAT
 from bonus_core.engine.adaptive import Dataset, Record, ProgramError
 from bonus_core.engine.award_plan import require
+
+
+def amount_text(values, digits):
+    """Format confirmed monetary fields only. Never round an error away."""
+    result={}
+    for key,value in values.items():
+        require(isinstance(value,Decimal) and value.is_finite(),
+                f'核对失败，{key} 没有有效的核算金额。',owner='settlement_review')
+        text=format(value,f'.{digits}f')
+        require(Decimal(text)==value,
+                f'核对失败，{key} 的金额 {value} 超出约定的 {digits} 位精度。',owner='settlement_review')
+        result[key]=text
+    return result
+
+
+def reconcile_summary(state,basis,settlement):
+    """No new allocation exists. Compare the actual delivery to the signed calculation."""
+    from fractions import Fraction
+    from bonus_agent.adaptive_audit import deep_receipt
+    from bonus_agent.commission_revision import approval_matches
+    from bonus_agent.recovery import fingerprint
+
+    def check(ok,reason):
+        require(ok,'奖金汇总核对失败。'+reason+' 已暂停输出，请核查本版明细和汇总。',owner='settlement_review')
+
+    parts=state['adaptive_basis_contract']['parts']
+    plan=parts['formula']
+    review=state['receipts'].get('basis_review',{})
+    check(parts['goal']['mode']=='summary' and not plan.get('person') and settlement.get('summary_only') is True,
+          '本次交付范围与汇总方式不符。')
+    check(deep_receipt(review) and deep_receipt(state['receipts'].get('award/coverage'))
+          and approval_matches(state) and state['basis_digest']==fingerprint(basis),
+          '缺少匹配的独立复核或审批，或审批后明细有变动。')
+    labels=[plan['metrics'][k]['label'] for k in plan['outputs']]
+    totals=basis['totals']
+    check(list(totals)==labels+['奖金合计'] and len(set(labels))==len(labels),
+          '奖金组成项有重复、遗漏或缺少单独的合计。')
+    components={k:totals[k] for k in labels}
+    check(components==basis.get('components')==settlement.get('components'),
+          '报表分项与确认金额不一致。')
+    verified=amount_text(totals,plan['digits'])
+    grand=totals['奖金合计']
+    try:reviewed=Decimal(str(review.get('verified_total','')))
+    except InvalidOperation:reviewed=None
+    check(reviewed is not None and reviewed.is_finite() and reviewed==grand,'合计与独立核算回执不同。')
+    difference=Fraction(grand)-sum(map(Fraction,components.values()))
+    check(difference==basis['checks']['component_rounding']==settlement.get('residual'),
+          '合计与分项之和的差额不符合本次舍入规则。')
+    check(settlement.get('allocated')==settlement.get('pending')==0
+          and settlement.get('rows')==settlement.get('people')==[]
+          and settlement.get('checks')==dict(projects=len(basis['projects']),people=0,role_rows=0),
+          '只应交付汇总，但出现了人员分配或核算对象数量不一致。')
+    return dict(status='PASS',kind='summary_reconciliation',reviewer='程序逐项核对',
+                review='仅交付汇总。已核对独立复核回执、审批版本、明细、各奖金包、单独合计及舍入差额。',
+                inputs=fingerprint([state['basis_digest'],review,settlement]),
+                verified_totals=verified,component_rounding=str(settlement['residual']))
 
 
 def settle(program,basis,formula,overrides):
@@ -85,6 +141,25 @@ def _cell(value):
     return value
 
 
+def _verify_summary_sheet(sheet,expected,digits):
+    # Compare to the approved amounts independently from the writer's rows.
+    seen=set()
+    style='#,##0'+('.'+'0'*digits if digits else '')
+    for cells in sheet.iter_rows(min_row=2):
+        label=cells[0].value
+        if label not in expected:continue
+        cell=cells[1]
+        try:amount=Decimal(str(cell.value))
+        except InvalidOperation:amount=None
+        require(label not in seen and amount is not None and amount.is_finite()
+                and amount==Decimal(expected[label]),f'汇总表的“{label}”有重复或与核验金额不符。',owner='export')
+        if cell.data_type=='n':
+            require(cell.number_format==style,f'汇总表的“{label}”未按约定精度显示。',owner='export')
+        seen.add(label)
+    missing=set(expected)-seen
+    require(not missing,'汇总表缺少已确认金额：'+'、'.join(sorted(missing)),owner='export')
+
+
 def workbook(path,ev,state,basis,settlement):
     data={}
     with xlsxwriter.Workbook(str(path),{'strings_to_formulas':False,'strings_to_urls':False}) as book:
@@ -111,6 +186,14 @@ def workbook(path,ev,state,basis,settlement):
     cells=0
     try:
         require(book.sheetnames==list(data),'报表页签与实际交付清单不符。',owner='export')
+        if (state['adaptive_basis_contract']['parts']['goal']['mode']=='summary'):
+            digits=state['adaptive_basis_contract']['parts']['formula']['digits']
+            expected=amount_text(basis['totals'],digits)
+            if settlement is not None:
+                receipt=state['receipts'].get('settlement_review',{})
+                require(receipt.get('verified_totals')==expected,'汇总金额与交付核对记录不一致。',owner='export')
+            require('核算汇总' in book.sheetnames,'缺少核算汇总页。',owner='export')
+            _verify_summary_sheet(book['核算汇总'],expected,digits)
         for title,rows in data.items():
             sheet=book[title]
             require((sheet.max_row,sheet.max_column)==(len(rows),len(rows[0])),title+' 回读行列数不一致。',owner='export')

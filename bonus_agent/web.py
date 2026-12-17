@@ -1868,6 +1868,9 @@ def create_app(root: str | Path, llm_factory: Callable[[], object], *, max_paral
             from bonus_agent.commission_chain import ADAPTIVE_MODE,workflow_manifest
             adaptive_view=fixed.get('mode')==ADAPTIVE_MODE
             if adaptive_view:names=[(n['id'],n['name']) for n in workflow_manifest(ADAPTIVE_MODE)['nodes']]
+            if _team_only(fixed):
+                labels={'roster':'核对汇总范围','settlement':'生成奖金包汇总','settlement_review':'核对已确认金额与汇总'}
+                names=[(node,labels.get(node,label)) for node,label in names]
             observed={x.get('node'):x for x in fixed.get('events',[])}
             lines=[]
             for node,label in names:

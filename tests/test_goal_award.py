@@ -88,7 +88,7 @@ def test_formal_goal_run(tmp_path,mode):
     before=len(script.calls)
     final=run()
     assert final.status=='OK',final.error
-    assert script.calls[before:]==['settlement_review']
+    assert script.calls[before:]==(['settlement_review'] if mode=='direct' else [])
     w=load_workbook(out/'result.xlsx',read_only=True)
     assert ('人员汇总' in w.sheetnames)==(mode=='direct')
     if mode=='direct':
@@ -236,3 +236,134 @@ def test_verified_binding_failure_stops_with_reason_and_no_workbook(tmp_path):
     assert state['adaptive_diagnostic']['details']['stage']=='binding'
     assert list(state['award_drafts'])==['binding']
     assert script.calls.count('award/binding')==script.calls.count('award/formula')==3
+
+
+@pytest.mark.parametrize('complaint', ['只显示一位小数', '分项列表没有合计'])
+def test_approved_summary_is_reconciled_against_real_workbook(tmp_path, complaint):
+    class TeamScript(Script):
+        def respond(self,node,data):
+            if node=='settlement_review':
+                return dict(status='REVISE',redo='goal' if '合计' in complaint else 'formula',
+                            reason=complaint)
+            r=super().respond(node,data)
+            if node=='award/goal':
+                r['outputs']=['甲包','乙包']
+            if node=='award/formula':
+                r.update(outputs=['a','b'],metrics={
+                    'a':dict(label='甲包',expr='S1.B*0.07',sources=['R1']),
+                    'b':dict(label='乙包',expr='S1.B*0.03',sources=['R1'])})
+            return r
+    script=TeamScript()
+    run,out=launch(tmp_path,script)
+    (tmp_path/'口径.txt').write_text('按每笔计奖额计算甲包7%与乙包3%，含冲减，汇总到分。',encoding='utf8')
+    assert run().status=='AWAITING_TOTAL_CONFIRMATION'
+    state=revision.state_of(cs.load_case(out))
+    token=revision.receipt_token(state)
+    cs.confirm_totals(out,'其他奖·试制奖',token,'虚构验收')
+    before=len(script.calls)
+    result=run()
+    assert result.status=='OK',result.error
+    assert not script.calls[before:]
+    current=revision.state_of(cs.load_case(out))
+    assert revision.approval_matches(current) and revision.receipt_token(current)==token
+    receipt=current['receipts']['settlement_review']
+    assert receipt['kind']=='summary_reconciliation' and 'semantic_review' not in receipt
+    assert receipt['verified_totals']=={'甲包':'6.30','乙包':'2.70','奖金合计':'9.00'}
+    w=load_workbook(out/'result.xlsx',read_only=True)
+    try:
+        summary={row[0].value:row[1] for row in w['核算汇总']}
+        for label,value in receipt['verified_totals'].items():
+            assert Decimal(str(summary[label].value))==Decimal(value)
+            assert summary[label].number_format=='#,##0.00'
+        assert '人员汇总' not in w.sheetnames
+    finally:w.close()
+
+
+def test_summary_rechecks_source_plans_after_executable_change(tmp_path,monkeypatch):
+    from bonus_agent import commission_chain as chain
+    script=Script()
+    run,out=launch(tmp_path,script)
+    with monkeypatch.context() as old:
+        old.setattr(chain,'execution_profile',lambda *a:'previous-code')
+        assert run().status=='AWAITING_TOTAL_CONFIRMATION'
+        before=revision.state_of(cs.load_case(out))
+        cs.confirm_totals(out,'其他奖·试制奖',revision.receipt_token(before),'虚构验收')
+    pos=len(script.calls)
+    result=run()
+    assert result.status=='OK',result.error
+    assert not script.calls[pos:]
+    new=revision.state_of(cs.load_case(out))
+    assert new['profile']!=before['profile']
+    assert new['basis_digest']==before['basis_digest']
+    assert new['approval']['revalidated_from']==before['identity']
+
+
+@pytest.mark.parametrize('problem',['component','hidden_share','residual','total','missing_component'])
+def test_summary_rejects_real_settlement_mismatch_without_replanning(tmp_path,monkeypatch,problem):
+    from bonus_agent import award_report
+    original=award_report.settle
+    def broken(program,basis,formula,overrides):
+        result=original(program,basis,formula,overrides)
+        if problem=='component':result['components']={'试制奖金':Decimal('9.01')}
+        if problem=='missing_component':result['components']={}
+        if problem=='hidden_share':result['allocated']=Decimal('.01')
+        if problem=='residual':result['residual']=Decimal('.01')
+        if problem=='total':basis['totals']['奖金合计']=Decimal('9.01')
+        return result
+    script=Script()
+    run,out=launch(tmp_path,script)
+    assert run().status=='AWAITING_TOTAL_CONFIRMATION'
+    state=revision.state_of(cs.load_case(out))
+    cs.confirm_totals(out,'其他奖·试制奖',revision.receipt_token(state),'虚构验收')
+    before=len(script.calls)
+    monkeypatch.setattr(award_report,'settle',broken)
+    result=run()
+    assert result.status=='FAILED' and not (out/'result.xlsx').exists()
+    assert not script.calls[before:]
+    assert '核对' in result.error or '核验' in result.error
+
+def test_summary_keeps_genuine_rounding_difference_and_detects_omitted_excel_total(tmp_path,monkeypatch):
+    from bonus_agent import award_report
+    class SeparateTotals(Script):
+        def respond(self,node,data):
+            result=super().respond(node,data)
+            if node=='award/goal':result['outputs']=['甲','乙']
+            if node=='award/formula':
+                result.update(outputs=['a','b'],metrics={
+                    'a':dict(label='甲',expr='S1.B/18000',sources=['R1']),
+                    'b':dict(label='乙',expr='S1.B/18000',sources=['R1'])})
+            if node=='basis_review':result['checked_total']='0.01'
+            return result
+    script=SeparateTotals()
+    run,out=launch(tmp_path,script)
+    (tmp_path/'口径.txt').write_text('甲、乙分别按金额除以18000，分项与整体各自汇总后到分。',encoding='utf8')
+    assert run().status=='AWAITING_TOTAL_CONFIRMATION'
+    state=revision.state_of(cs.load_case(out))
+    cs.confirm_totals(out,'其他奖·试制奖',revision.receipt_token(state),'虚构验收')
+    original=award_report.tables
+    def remove_total(*args):
+        for name,rows,digits in original(*args):
+            if name=='核算汇总':rows=[r for r in rows if r[0]!='奖金合计']
+            yield name,rows,digits
+    pos=len(script.calls)
+    with monkeypatch.context() as bad_export:
+        bad_export.setattr(award_report,'tables',remove_total)
+        failed=run()
+        assert failed.status=='FAILED' and '奖金合计' in failed.error
+        assert not (out/'result.xlsx').exists()
+    result=run()
+    assert result.status=='OK',result.error
+    state=revision.state_of(cs.load_case(out))
+    assert not script.calls[pos:] and revision.approval_matches(state)
+    receipt=state['receipts']['settlement_review']
+    assert receipt['verified_totals']=={'甲':'0.01','乙':'0.01','奖金合计':'0.01'}
+    assert receipt['component_rounding']=='-0.01'
+
+
+@pytest.mark.parametrize('digits,amount,expected',[(0,'-2','-2'),(2,'3.4','3.40'),(4,'0','0.0000'),(3,'-0.001','-0.001')])
+def test_projection_preserves_declared_precision_without_hiding_mismatch(digits,amount,expected):
+    from bonus_agent.award_report import amount_text
+    from bonus_core.engine.adaptive import ProgramError
+    assert amount_text({'a':Decimal(amount)},digits)=={'a':expected}
+    with pytest.raises(ProgramError):
+        amount_text({'a':Decimal(amount)+Decimal(1).scaleb(-digits-1)},digits)

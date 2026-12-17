@@ -47,8 +47,16 @@ def result_object(basis,settlement,state):
     reconciliation={'name':'人员与待分配舍入对账','total':str(basis['sums']['alloc']),'allocated':str(settlement['allocated']),
                               'pending':str(settlement['pending']),'residual':str(settlement['residual'])}
     if settlement.get('summary_only'):
-        reconciliation={'name':'奖金包合计核对（本次不分配到个人）','total':str(basis['totals']['奖金合计']),
-                        'components':jsonable_metrics(basis['components']),'residual':str(settlement['residual'])}
+        components=jsonable_metrics(basis['components'])
+        total=str(basis['totals']['奖金合计'])
+        review=state.get('receipts',{}).get('settlement_review',{})
+        if review.get('kind')=='summary_reconciliation':
+            amounts=review['verified_totals']
+            totals=[(k,amounts[k]) for k in basis['totals']]
+            components={k:amounts[k] for k in basis['components']}
+            total=amounts['奖金合计']
+        reconciliation={'name':'奖金包合计核对（本次不分配到个人）','total':total,
+                        'components':components,'residual':str(settlement['residual'])}
     if bridge:=settlement.get('funding_bridge'):reconciliation['funding_bridge']=jsonable_metrics(bridge)
     return Result(scheme_name(state),'adaptive-commission-v2' if adaptive else 'fixed-commission-v1',ENGINE_VERSION,fingerprint({'files':state['files'],'contract':revision_contract,'basis':fingerprint(basis),'settlement':fingerprint(settlement),'profile':state['profile'],'revision':state.get('revision_id','')}),
                   str(basis['sums']['alloc']),str(basis['pool']),['项目'],nodes,{}, {},[],data_hash=fingerprint(state['files']),
