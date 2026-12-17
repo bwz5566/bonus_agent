@@ -20,6 +20,18 @@ def reply(model='deepseek-v4-pro'):
     return result
 
 
+@pytest.mark.parametrize('profile', [None, 'deepseek-flash-pro'])
+def test_official_flash_rolling_id_and_separate_pro_review(profile):
+    # The release suffix (e.g. 1214) is not a valid model ID.
+    cfg = yaml.safe_load(DEFAULT_CONFIG.read_text(encoding='utf-8'))
+    assert cfg['providers']['deepseek']['base_url'] == 'https://api.deepseek.com/v1'
+    llm = LLM.from_config(profile, config())
+    assert llm.model == llm.image_llm.model == 'deepseek-flash'
+    assert llm.think_llm.model == llm.checker_llm.model == 'deepseek-v4-pro'
+    assert llm.checker_required and llm.checker_llm is not llm
+    assert llm.checker_llm.image_llm.model == 'deepseek-flash'
+
+
 def test_repair_profile_is_optional_and_keeps_an_independent_high_effort_checker():
     cfg = config()
     llm = LLM.from_config('deepseek-pro-repair', cfg)

@@ -173,12 +173,14 @@ bonus run --rules rules.yaml --mapping mapping.yaml \
 
 ### Windows 本机启动与可选模型
 
-默认使用 DeepSeek：在本地 `config/secrets.yaml` 配置 `providers.deepseek.api_key` 或设置 `DEEPSEEK_API_KEY`，保存后重启网页服务。环境变量优先。
+默认使用 DeepSeek。在本地 `config/secrets.yaml` 配置 `providers.deepseek.api_key` 或设置 `DEEPSEEK_API_KEY`，保存后重启网页服务。环境变量优先。
 
 ```powershell
 Set-Location D:\hy_project\bonus_agent
 .\tools\restart-local.ps1
 ```
+
+根据 [DeepSeek 官方更新日志](https://api-docs.deepseek.com/zh-cn/updates/)，自 2026 年 12 月 14 日起，官方 `https://api.deepseek.com/v1` 的 `deepseek-flash` 已升级到 DeepSeek-V4.1-Flash-1214。启动和 API 请求继续用 `deepseek-flash`。它随官方更新，模型列表可能只显示系列名，无法锁定到某个历史快照。执行和图片转写使用 Flash，独立复核使用 `deepseek-v4-pro`。
 
 脚本在端口 8080 启动服务，默认模型为 `deepseek-flash`，数据目录为 `D:\bonus_data`。看到模型名和 PID 后打开 <http://127.0.0.1:8080>。Flash 分节点编制，Pro 局部诊断及独立复核，程序执行确定性计算。当前默认不接入 Kimi。切换服务会保留案卷和累计用量。
 
@@ -286,7 +288,7 @@ bonus-agent serve --data /srv/bonus --host 127.0.0.1 --port 8080 [--model local]
 
 在 `bonus_agent/config/models.yaml`（或自己的 `config/models.yaml`）的 `local_vllm` 里填 vLLM 地址，把 `default` 改成本地模型即可；本地 vLLM 支持 `json_mode: json_schema` 约束解码，输出更稳定。
 
-现在默认用内网自建 Qwen 服务 A（`models.yaml` 里的 `qwen-a`，地址在 `local_qwen`）；服务 B 是 `qwen-b`（地址在 `local_qwen_b`），用 `--model qwen-b`。Key 写进 `config/secrets.yaml` 的 `local_qwen` / `local_qwen_b`，或环境变量 `LOCAL_QWEN_API_KEY` / `LOCAL_QWEN_B_API_KEY`；要换回 DeepSeek 用 `--model deepseek-flash`。
+也可以用 `--model qwen-a` 切换至内网自建 Qwen 服务 A（地址在 `local_qwen`）；服务 B 是 `qwen-b`（地址在 `local_qwen_b`），用 `--model qwen-b`。Key 写进 `config/secrets.yaml` 的 `local_qwen` / `local_qwen_b`，或环境变量 `LOCAL_QWEN_API_KEY` / `LOCAL_QWEN_B_API_KEY`；要换回 DeepSeek 用 `--model deepseek-flash`。
 
 交叉验证：`--checker qwen-a`（regress、serve、auto 都可以加）让独立复读和独立算式改用另一个模型，主流程仍用 `--model` 的模型。两个模型错法不同，验得更真；另一个模型连不上时自动退回主模型，并在复读记录里写明。也可以在 `models.yaml` 的模型下写 `checker: qwen-a` 作为默认。
 

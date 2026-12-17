@@ -188,7 +188,9 @@ models:
     extra_body: {enable_thinking: false}
     cache: explicit
 
-  # ---- DeepSeek（2026-10-29 用 /models 实测：deepseek-flash 能看图，deepseek-v4-pro 只有文本；deepseek-chat 是 flash 的别名）----
+  # ---- DeepSeek 官方接口 https://api-docs.deepseek.com/zh-cn/updates/ ----
+  # 2026-12-14 起 deepseek-flash 自动指向 DeepSeek-V4.1-Flash-1214。
+  # 1214 是发布标识。请求始终使用官方滚动别名，文本与看图共用。独立复核仍使用 Pro。
   # vision：不能看图的模型写 false，或写另一个能看图的模型名，由它转写图片；不写默认能看图。
   # 不能看图又没配看图模型时，图片里的规则由智能体向财务提问，不会猜。
   deepseek-flash:               # DeepSeek-V4.1-Flash，文本 + 图片，上下文 1M
