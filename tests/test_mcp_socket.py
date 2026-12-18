@@ -19,6 +19,24 @@ from bonus_agent.web import create_app, Store
 pytestmark = [pytest.mark.verify, pytest.mark.reread, pytest.mark.evidence]
 
 
+class ProgressDeadline:
+    """Bound stalled and endlessly changing test runs independently of polling speed."""
+    def __init__(self):
+        self.deadline = time.monotonic() + 480
+        self.idle = time.monotonic() + 90
+        self.last = None
+
+    def check(self, st):
+        job = st.get("task") or {}
+        mark = (st["status"], job.get("steps"), st.get("node_id"))
+        now = time.monotonic()
+        if now >= self.deadline or now >= self.idle:
+            raise TimeoutError(f"等待超时，最后进度 {self.last}，当前 {mark}")
+        if mark != self.last:
+            self.last = mark
+            self.idle = now + 90
+
+
 async def full_case(conn, base, password, inputs, external=False):
     """Only the two LLM roles are simulated. Use independent clients for human and Agent."""
     import base64
@@ -63,8 +81,10 @@ async def full_case(conn, base, password, inputs, external=False):
 
         external_agent = Script("direct")
         run = dict(case_id=cid, run_id=job["run_id"])
-        for _ in range(20):
+        progress = ProgressDeadline()
+        while True:
             node = await call("bonus_next_node", **run)
+            progress.check(node)
             if node["status"] == "RUNNING":
                 continue
             if node["status"] != "AWAITING_AGENT":
@@ -73,13 +93,14 @@ async def full_case(conn, base, password, inputs, external=False):
             await call("bonus_submit_node", **run, node_id=node["node_id"], response=output)
 
     async def wait_for(status):
-        for _ in range(150):
+        progress = ProgressDeadline()
+        while True:
             task = await call("bonus_status", case_id=cid)
+            progress.check(task)
             if task["status"] != "RUNNING":
                 assert task["status"] == status, task
                 return task
             await asyncio.sleep(0.4)
-        raise TimeoutError("未到达 " + status)
 
     preview = await wait_for("AWAITING_TOTAL_CONFIRMATION")
     assert any(Decimal(str(x)) == 9 for x in preview["preview_totals"].values())

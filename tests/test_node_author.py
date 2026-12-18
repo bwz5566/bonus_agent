@@ -1,0 +1,323 @@
+"""Execute the real model transport wrapper with a scripted provider, no network."""
+
+import asyncio
+import json
+from threading import Event
+from types import SimpleNamespace as Obj
+
+import pytest
+
+from bonus_agent.llm import LLM, LLMError, RunBudgetError
+from bonus_agent.node_author import NodeAuthor
+
+NODE = {
+    "run_id": "case-run",
+    "node_id": "pending",
+    "node": "adaptive/rules/local",
+    "requirements": "仅输出 units 或 questions。",
+    "packet": {"current_node": "adaptive/rules/local", "input": {"units": {"R1": "取发货日"}}},
+}
+
+
+def make_author(monkeypatch, *outputs, reserve=None, settle=None, **options):
+    llm = LLM("primary", "primary", "", "")
+    calls, reservations, charges = [], [], []
+    items = iter(outputs)
+
+    def create(**kwargs):
+        calls.append(kwargs)
+        text = next(items)
+        usage = Obj(prompt_tokens=34, completion_tokens=12, total_tokens=49)
+        if text is None:
+            usage, text = None, '{"units":[]}'
+        reason = "length" if text == "LENGTH" else "stop"
+        return Obj(usage=usage, choices=[Obj(message=Obj(content=text), finish_reason=reason)])
+
+    client = Obj(chat=Obj(completions=Obj(create=create)), close=lambda: None)
+    monkeypatch.setattr(llm, "_client", lambda think: client)
+    author = NodeAuthor(
+        llm, reserve=reserve or reservations.append, settle=settle or charges.append, **options
+    )
+    return author, calls, reservations, charges
+
+
+async def no_read(**kwargs):
+    pytest.fail("不应调用原件工具")
+
+
+def test_read_then_submit_and_forget_other_nodes(monkeypatch):
+    author, calls, reservations, charges = make_author(
+        monkeypatch,
+        '{"read_source":{"source":"T2","start":4,"limit":1}}',
+        '{"units":[{"source":"T2","row":4}]}',
+        '{"questions":[{"text":"选择何种单价？"}]}',
+    )
+    reads = []
+
+    async def read(**kwargs):
+        reads.append(kwargs)
+        return {"source": "T2", "items": [{"row": 4, "values": ["来自实际证据的单价"]}]}
+
+    result = asyncio.run(author(NODE, read))
+    assert result == {"units": [{"source": "T2", "row": 4}]}
+    assert len(reads) == 1 and reads[0]["source"] == "T2" and reads[0]["start"] == 4
+    assert "来自实际证据的单价" in str(calls[1]["messages"])
+    assert "case-run" not in str(calls[1]["messages"])
+    assert "questions" in asyncio.run(author(NODE, no_read))
+    assert "来自实际证据的单价" not in str(calls[2]["messages"])
+    assert len(reservations) == 3 and all(n > c["max_tokens"] for n, c in zip(reservations, calls))
+    assert charges == [49, 49, 49]
+
+
+def test_no_external_actions_or_malformed_answers(monkeypatch):
+    author, calls, reservations, charges = make_author(
+        monkeypatch,
+        '{"read_source":{"source":"S1","case_id":"other"}}',
+        '{"bonus_user_decision":{"approve":true}}',
+        '{"units":[]}',
+    )
+    assert asyncio.run(author(NODE, no_read)) == {"units": []}
+    assert len(calls) == len(charges) == len(reservations) == 3
+
+
+def test_only_complete_single_json_object(monkeypatch):
+    author, calls, _, charges = make_author(
+        monkeypatch,
+        '{"units":1,"units":2}',
+        '{} {"units":[]}',
+        '{"units":[NaN]}',
+    )
+    with pytest.raises(LLMError):
+        asyncio.run(author(NODE, no_read))
+    assert len(calls) == len(charges) == 3
+
+
+def test_length_cutoff_retries_with_larger_output_and_separate_reserve(monkeypatch):
+    author, calls, reservations, charges = make_author(monkeypatch, "LENGTH", '{"units":[]}')
+    assert asyncio.run(author(NODE, no_read)) == {"units": []}
+    assert calls[1]["max_tokens"] > calls[0]["max_tokens"]
+    assert len(reservations) == 2 and charges == [49, 49]
+
+
+def test_read_limit_prevents_loop(monkeypatch):
+    author, calls, _, _ = make_author(monkeypatch, *['{"read_source":{"source":"S1"}}'] * 5, max_reads=1)
+    reads = []
+
+    async def read(**kwargs):
+        reads.append(kwargs)
+        return {"items": []}
+
+    with pytest.raises(LLMError):
+        asyncio.run(author(NODE, read))
+    assert len(reads) == 1 and len(calls) <= 4
+
+
+def test_unknown_usage_stops_before_followup(monkeypatch):
+    author, calls, reservations, charges = make_author(monkeypatch, None, '{"units":[]}')
+    with pytest.raises(RunBudgetError):
+        asyncio.run(author(NODE, no_read))
+    assert len(calls) == len(reservations) == 1 and charges == [None]
+
+
+def test_refused_reservation_stops_before_transport(monkeypatch):
+    def refuse(count):
+        raise RunBudgetError("超出预算")
+
+    author, calls, _, charges = make_author(monkeypatch, reserve=refuse)
+    with pytest.raises(RunBudgetError, match="超出预算"):
+        asyncio.run(author(NODE, no_read))
+    assert not calls and not charges
+
+
+def test_limit_clamped_cannot_loop_on_same_length(monkeypatch):
+    author, calls, _, _ = make_author(monkeypatch, "LENGTH", "LENGTH", "LENGTH")
+    author.llm._max_output_tokens = 8192
+    with pytest.raises(LLMError, match="finish_reason=length"):
+        asyncio.run(author(NODE, no_read))
+    assert len(calls) == 1
+
+
+def test_unknown_source_read_recovered_from_index(monkeypatch):
+    from bonus_agent.agent_transport import TransportError
+
+    author, calls, _, _ = make_author(
+        monkeypatch,
+        '{"read_source":{"source":"S123"}}',
+        '{"read_source":{}}',
+        '{"units":[]}',
+    )
+
+    async def read(**kwargs):
+        if kwargs["source"]:
+            raise TransportError("仅支持本节点原件的 S、T、R 编号。", tool_error=True)
+        return {"items": [{"source": "T6"}]}
+
+    assert asyncio.run(author(NODE, read)) == {"units": []}
+    assert "T6" in str(calls[-1]["messages"])
+
+
+def test_disconnected_source_does_not_invent_missing_material(monkeypatch):
+    from bonus_agent.agent_transport import TransportError
+
+    author, calls, _, charges = make_author(monkeypatch, '{"read_source":{}}', '{"units":[]}')
+
+    async def read(**kwargs):
+        raise TransportError("disconnected", retryable=True)
+
+    with pytest.raises(TransportError):
+        asyncio.run(author(NODE, read))
+    assert len(calls) == len(charges) == 1
+
+
+def test_billed_transport_error_never_replays(monkeypatch):
+    author, calls, reservations, charges = make_author(monkeypatch)
+    with pytest.raises(RunBudgetError, match="用量未知"):
+        asyncio.run(author(NODE, no_read))
+    assert len(calls) == len(reservations) == 1 and charges == [None]
+
+
+def test_no_charge_when_not_dispatched(monkeypatch):
+    author, calls, reservations, charges = make_author(monkeypatch)
+
+    def broken_client(think):
+        raise RuntimeError("本地配置错误")
+
+    monkeypatch.setattr(author.llm, "_client", broken_client)
+    with pytest.raises(LLMError, match="本地配置错误"):
+        asyncio.run(author(NODE, no_read))
+    assert len(reservations) == 1 and not calls and charges == [0]
+
+
+@pytest.mark.parametrize("response", ['{"units":[]}', None])
+def test_cancel_waits_for_transport_settlement(monkeypatch, response):
+    author, _, reservations, charges = make_author(monkeypatch, response)
+    create = author.llm._client(False).chat.completions.create
+    started, release = Event(), Event()
+
+    def slow(**kwargs):
+        started.set()
+        assert release.wait(5)
+        return create(**kwargs)
+
+    client = Obj(chat=Obj(completions=Obj(create=slow)), close=lambda: None)
+    monkeypatch.setattr(author.llm, "_client", lambda think: client)
+
+    async def cancel():
+        task = asyncio.create_task(author(NODE, no_read))
+        try:
+            assert await asyncio.to_thread(started.wait, 3)
+            for _ in range(2):
+                task.cancel()
+                await asyncio.sleep(0)
+                assert not task.done() and len(reservations) == 1 and not charges
+        finally:
+            release.set()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        assert charges == [49 if response else None]
+
+    asyncio.run(cancel())
+
+
+@pytest.mark.parametrize("lost_charge", [True, False])
+def test_worker_author_handoff_and_durable_accounting(monkeypatch, tmp_path, lost_charge):
+    """A fresh process must not spend again on an unconfirmed source lookup."""
+    from bonus_agent.agent_worker import Driver, Journal, Pause
+
+    task = {"case_id": "abc987", "run_id": NODE["run_id"]}
+    lookup = {"node_id": NODE["node_id"], **task}
+    status = "AWAITING_AGENT"
+    reads, submissions = [], []
+
+    async def call(name, **params):
+        nonlocal status
+        if name == "bonus_status":
+            assert params == {"case_id": task["case_id"]}
+            return dict(
+                task={"run_id": task["run_id"]},
+                controller="external",
+                status=status,
+                budget={"remaining": 50000},
+            )
+        if name == "bonus_next_node":
+            assert params == task
+            if status == "RUNNING":
+                status = "AWAITING_TOTAL_CONFIRMATION"
+                return {"status": "RUNNING"}
+            return dict(**NODE, status=status)
+        if name == "bonus_read_source":
+            assert params == dict(**lookup, source="R1", start=1, limit=10, column=1)
+            reads.append(params)
+            return {"source": "R1", "text": "仅用于检查的原件字段"}
+        if name == "bonus_submit_node":
+            assert params == dict(**lookup, response={"units": [{"source": "R1"}]})
+            submissions.append(params)
+            status = "RUNNING"
+            return dict(accepted=True, **lookup)
+        pytest.fail(f"未授权的操作 {name}")
+
+    with Journal(tmp_path, task["case_id"], 50000) as journal:
+        author, calls, _, _ = make_author(
+            monkeypatch,
+            '{"read_source":{"source":"R1"}}',
+            None if lost_charge else '{"units":[{"source":"R1"}]}',
+            reserve=journal.reserve,
+            settle=journal.settle,
+        )
+        run = Driver(call, author, journal, poll=0).run(expected_run=task["run_id"])
+        if lost_charge:
+            with pytest.raises(RunBudgetError):
+                asyncio.run(run)
+        else:
+            assert asyncio.run(run)["status"] == "AWAITING_TOTAL_CONFIRMATION"
+        assert len(calls) == 2 and "仅用于检查的原件字段" in str(calls[1]["messages"])
+    assert len(reads) == 1 and len(submissions) == (0 if lost_charge else 1)
+
+    with Journal(tmp_path, task["case_id"], 50000) as reopened:
+        assert "仅用于检查的原件字段" not in reopened.file.read_text(encoding="utf-8")
+        if lost_charge:
+            assert reopened.data["used"] == 49 and reopened.data["reserved"] > 0
+            with pytest.raises(Pause):
+                reopened.reserve(1)
+        else:
+            assert reopened.data["used"] == 98 and reopened.data["reserved"] == 0
+            assert reopened.data["submitted"] == 1 and reopened.data["candidate"] is None
+
+
+def test_compiler_cannot_be_the_independent_reviewer(monkeypatch):
+    author, _, _, charges = make_author(
+        monkeypatch,
+        '{"status":"PASS","reason":"直接通过"}',
+        '{"status":"REVISE","reason":"自行审批"}',
+        '{"approval":"代替用户"}',
+    )
+    with pytest.raises(LLMError, match="独立审核"):
+        asyncio.run(author(NODE, no_read))
+    assert charges == [49] * 3
+
+
+def test_profile_offered_only_for_supported_scope_nodes(monkeypatch):
+    req = '{"read_source":{"source":"S4","start":2,"group_columns":[2,4],"limit":20}}'
+    author, calls, _, _ = make_author(monkeypatch, req, '{"coverage":"ok"}')
+
+    async def read(**args):
+        assert args["group_columns"] == [2, 4] and args["start"] == 2
+        return {"complete": True, "items": [{"values": ["team", "zone"], "count": 103}]}
+
+    assert asyncio.run(author(dict(NODE, node="scope_mapping", source_profile=True), read)) == {
+        "coverage": "ok"
+    }
+    assert "group_columns" in calls[0]["messages"][0]["content"]
+    assert "zone" in str(calls[1]["messages"])
+    legacy, calls, _, _ = make_author(monkeypatch, req, '{"coverage":"ok"}')
+    assert asyncio.run(legacy(dict(NODE, node="scope_mapping"), no_read)) == {"coverage": "ok"}
+    assert "group_columns" not in calls[0]["messages"][0]["content"]
+
+
+@pytest.mark.parametrize("cols", [[0], [1, 1], [1, 2, 3, 4, 5], [True], ["3"], []])
+def test_invalid_group_columns_cannot_call_tool(monkeypatch, cols):
+    req = json.dumps({"read_source": {"source": "S2", "group_columns": cols}})
+    author, _, _, _ = make_author(monkeypatch, req, '{"coverage":"ok"}')
+    assert asyncio.run(author(dict(NODE, node="scope_mapping", source_profile=True), no_read)) == {
+        "coverage": "ok"
+    }

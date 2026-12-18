@@ -1,0 +1,521 @@
+"""Persistent external Agent. The MCP server remains the authority on case state."""
+
+from __future__ import annotations
+
+import argparse
+import asyncio
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import secrets
+import tempfile
+import time
+
+from bonus_agent.agent_transport import MCPTransport, TransportError
+
+ACTIVE = {"RUNNING", "AWAITING_AGENT"}
+HUMAN = {"NEEDS_CONFIRMATION", "AWAITING_TOTAL_CONFIRMATION"}
+
+
+class Pause(RuntimeError):
+    """Do not reissue a paid call or override a business decision."""
+
+
+def digest(value):
+    return hashlib.sha256(
+        json.dumps(value, ensure_ascii=False, sort_keys=True, allow_nan=False).encode()
+    ).hexdigest()
+
+
+def event(**fields):
+    print(
+        json.dumps(dict(time=time.strftime("%Y-%m-%d %H:%M:%S"), **fields), ensure_ascii=False), flush=True
+    )
+
+
+class BudgetPause(Pause):
+    pass
+
+
+class DuplicatePause(Pause):
+    pass
+
+
+class Journal:
+    """One writer per endpoint/case. Never journal tokens, source packets or model prompts."""
+
+    def __init__(self, root, cid, limit):
+        if not re.fullmatch(r"[a-zA-Z0-9_-]{1,64}", cid) or limit <= 0:
+            raise Pause("案卷编号或编制额度无效。")
+        self.cid = cid
+        self.limit = limit
+        self.root = Path(root)
+        self.file = self.root / (cid + ".json")
+        self.available = None
+
+    def __enter__(self):
+        self.root.mkdir(mode=0o700, parents=True, exist_ok=True)
+        self.lock = self.file.with_suffix(".lock").open("a+b")
+        try:
+            self.lock.seek(0)
+            if os.name == "nt":
+                import msvcrt
+
+                msvcrt.locking(self.lock.fileno(), msvcrt.LK_NBLCK, 1)
+            else:
+                import fcntl
+
+                fcntl.flock(self.lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError:
+            self.lock.close()
+            raise Pause("已有 Agent 正在处理此案，或本地锁不可用。") from None
+        try:
+            self.data = (
+                json.loads(self.file.read_text(encoding="utf-8"))
+                if self.file.exists()
+                else dict(used=0, reserved=0, submitted=0)
+            )
+            if any(
+                type(self.data[k]) is not int or self.data[k] < 0 for k in ("used", "reserved", "submitted")
+            ):
+                raise Pause("编制账本损坏，请核实历史用量。")
+        except BaseException:
+            self.lock.close()
+            raise
+        return self
+
+    def __exit__(self, *_):
+        self.lock.close()
+
+    def save(self, **fields):
+        data = dict(self.data, **fields)
+        with tempfile.NamedTemporaryFile(dir=self.root, mode="w", delete=False, encoding="utf-8") as tmp:
+            json.dump(data, tmp, ensure_ascii=False, allow_nan=False)
+            tmp.flush()
+            os.fsync(tmp.fileno())
+        os.replace(tmp.name, self.file)
+        self.data = data
+
+    def reserve(self, estimate):
+        if self.data["reserved"]:
+            raise Pause("上一次编制请求未确认用量，已保留额度，请先对账。")
+        ceiling = self.limit if self.available is None else min(self.limit, self.available)
+        if type(estimate) is not int or estimate <= 0 or self.data["used"] + estimate > ceiling:
+            raise BudgetPause("本次编制可能超出剩余额度，未发送模型请求。")
+        self.save(reserved=estimate)
+
+    def settle(self, used):
+        if used is not None:
+            if not self.data["reserved"] or type(used) is not int or used < 0:
+                raise Pause("模型用量回执无效。")
+            self.save(used=self.data["used"] + used, reserved=0)
+            if self.data["used"] > self.limit or (
+                self.available is not None and self.data["used"] > self.available
+            ):
+                raise BudgetPause("实际用量超过编制额度，停止自动提交。")
+
+
+class Driver:
+    """Only the Agent advances work. Every reconnect first reconciles with the server."""
+
+    def __init__(self, call, author, journal, poll=2):
+        self.call = call
+        self.author = author
+        self.log = journal
+        self.cid = journal.cid
+        self.poll = poll
+        self.last = None
+        self.worker_id = None
+        self.source_profile = False
+
+    async def request(self, name, **args):
+        if self.worker_id and name in {"bonus_next_node", "bonus_read_source", "bonus_submit_node"}:
+            args["worker_id"] = self.worker_id
+        if asyncio.current_task().cancelling():
+            raise asyncio.CancelledError
+        data = await self.call(name, case_id=self.cid, **args)
+        if asyncio.current_task().cancelling():
+            raise asyncio.CancelledError
+        if data.get("case_id", self.cid) != self.cid:
+            raise Pause("服务返回的案号不一致。")
+        return data
+
+    async def packet(self, run_id, node):
+        if node.get("run_id") != run_id or not node.get("node_id"):
+            raise Pause("节点与当前执行编号不匹配。")
+        if "json_part" not in node:
+            if node.get("next_offset") is not None:
+                raise Pause("节点首包不完整。")
+            return node
+        identity = dict(run_id=run_id, node_id=node["node_id"])
+        parts = []
+        checksum = node.get("packet_sha256")
+        node_name = node["node"]
+        offset = 0
+        while True:
+            part = node.get("json_part")
+            if (
+                not isinstance(part, str)
+                or not part
+                or node.get("offset") != offset
+                or node.get("packet_sha256") != checksum
+                or node.get("node") != node_name
+                or any(node.get(k) != v for k, v in identity.items())
+            ):
+                raise Pause("节点分页错位，请核对服务版本。")
+            parts.append(part)
+            end = node.get("next_offset")
+            if offset + len(part) > 8_000_000 or len(parts) > 400:
+                raise Pause("当前节点过大，请先拆分编制任务。")
+            if end is None:
+                break
+            if type(end) is not int or end <= offset:
+                raise Pause("节点分页位置无效。")
+            if end != offset + len(part):
+                # Legacy servers re-mask serialized JSON after slicing at
+                # 24000 characters. Offsets refer to the original page. Keep
+                # all masks. Only accept a verified overlap on both sides.
+                if checksum or end != offset + 24000 or "（本地文件）" not in part or len(part) < 80:
+                    raise Pause("节点分页不连续。")
+                overlap = await self.request("bonus_next_node", offset=end - 80, **identity)
+                if (
+                    overlap.get("offset") != end - 80
+                    or overlap.get("node") != node_name
+                    or any(overlap.get(k) != v for k, v in identity.items())
+                    or not overlap.get("json_part", "").startswith(part[-80:])
+                ):
+                    raise Pause("脱敏分片末尾未通过交叉核对。")
+                boundary = overlap["json_part"][80:160]
+                if not boundary:
+                    raise Pause("缺少下一页的交叉核对内容。")
+            else:
+                boundary = ""
+            offset = end
+            node = await self.request("bonus_next_node", offset=offset, **identity)
+            if boundary and not node.get("json_part", "").startswith(boundary):
+                raise Pause("下一页原文与交叉核对不符。")
+        body = "".join(parts)
+        if checksum is not None and hashlib.sha256(body.encode()).hexdigest() != checksum:
+            raise Pause("节点内容摘要不一致。")
+        try:
+            obj = json.loads(body)
+        except ValueError:
+            raise Pause("本节点分片无法还原完整 JSON。") from None
+        return dict(**identity, node=node["node"], requirements=obj["requirements"], packet=obj["packet"])
+
+    async def submit(self, run_id, raw):
+        node = await self.packet(run_id, raw)
+        if self.source_profile:
+            node["source_profile"] = True
+        event(
+            case=self.cid,
+            run=run_id,
+            status="AUTHORING",
+            node=node["node"],
+            submitted=self.log.data["submitted"],
+        )
+        self.log.save(status="AUTHORING", node=node["node"], node_id=node["node_id"])
+        keys = dict(run_id=run_id, node_id=node["node_id"])
+        signature = digest([keys, node["requirements"], node["packet"]])
+        saved = self.log.data
+        if saved.get("ack") == signature:
+            raise Pause("服务重复返回已接收节点，停止重复提交。")
+        if saved.get("pending") == signature:
+            answer = saved["candidate"]
+        else:
+
+            async def read_source(**params):
+                return await self.request("bonus_read_source", **keys, **params)
+
+            answer = await self.author(node, read_source)
+            if not isinstance(answer, dict) or not answer:
+                raise Pause("编制未返回完整候选。")
+            if self.log.data["reserved"]:
+                raise Pause("本次用量未核实，保留预留额度。")
+            pair = digest([node["node"], node["packet"], answer])
+            repeats = self.log.data.get("repeats", 0) + 1 if pair == self.log.data.get("pair") else 1
+            if repeats >= 3:
+                raise DuplicatePause("连续三个相同输入生成相同候选，请检查退回原因。")
+            self.log.save(pending=signature, candidate=answer, pair=pair, repeats=repeats)
+        reply = await self.request("bonus_submit_node", **keys, response=answer)
+        if not reply.get("accepted") or any(reply.get(k) != v for k, v in keys.items()):
+            raise Pause("未取得本节点接收回执。")
+        self.log.save(
+            pending=None,
+            candidate=None,
+            ack=signature,
+            recoveries=0,
+            submitted=self.log.data["submitted"] + 1,
+        )
+
+    async def run(self, *, resume=False, start=False, expected_run=None):
+        st = await self.request("bonus_status")
+        if st.get("controller") != "external":
+            raise Pause("案卷由独立网页编制，未接管。")
+        self.source_profile = st.get("source_profile") is True
+        if st.get("agent_dispatch"):
+            self.worker_id = self.log.data.get("worker_id") or secrets.token_hex(16)
+            self.log.save(worker_id=self.worker_id)
+        state = st["status"]
+        task = st.get("task") or {}
+        run = task.get("run_id")
+        if expected_run and (run != expected_run or state not in ACTIVE):
+            return st
+        allowed = state == "READY" and start
+        if resume and not task.get("cancelled") and not task.get("canceled"):
+            if state in {"READY_TO_RESUME", "APPROVED", "INTERRUPTED"}:
+                allowed = True
+            if state == "FAILED":
+                diag = await self.request("bonus_diagnose")
+                allowed = "未及时收到外部 Agent 的节点答复" in diag.get("error", "")
+                if not allowed:
+                    st["error"] = diag.get("error", "")[:400]
+        if allowed:
+            if self.log.data["reserved"] or self.log.data["used"] >= self.log.limit:
+                raise Pause("编制额度未核清或不足，未启动任务。")
+            if self.log.data.get("recoveries", 0) >= 2:
+                raise Pause("多次恢复未产生新提交，请检查服务。")
+            if (st.get("budget") or {}).get("unconfirmed_reserved_tokens"):
+                raise Pause("核算服务有请求尚未核实用量，请先核对。")
+            if self.log.data.get("launch") != st["version"]:
+                self.log.save(launch=st["version"], recoveries=self.log.data.get("recoveries", 0) + 1)
+            job = await self.request(
+                "bonus_start" if state == "READY" else "bonus_resume", version=st["version"]
+            )
+            if not job.get("accepted") or not job.get("run_id"):
+                raise Pause("服务未返回运行编号。")
+            run = job["run_id"]
+            st = await self.request("bonus_status")
+            state = st["status"]
+        while True:
+            task = st.get("task") or {}
+            if st.get("controller", "external") != "external" or task.get("run_id", run) != run:
+                raise Pause("本轮执行或编制方已变更，停止使用旧任务。")
+            state = st["status"]
+            budget = st.get("budget", {})
+            if "remaining" in budget:
+                self.log.available = budget["remaining"]
+            mark = (state, st.get("node_id"), task.get("updated_at"), run)
+            if mark != self.last:
+                self.last = mark
+                # Never retain an unacknowledged candidate after a terminal state.
+                clear = {}
+                if state not in ACTIVE:
+                    clear = dict(pending=None, candidate=None)
+                self.log.save(
+                    status=state, run_id=run, node=st.get("node"), node_id=st.get("node_id"), **clear
+                )
+                event(
+                    case=self.cid,
+                    status=state,
+                    run=run,
+                    node=st.get("node"),
+                    author_used=self.log.data["used"],
+                    server_used=budget.get("actual_used_tokens"),
+                    steps=task.get("steps"),
+                    submitted=self.log.data["submitted"],
+                )
+            if state not in ACTIVE:
+                if state == "OK":
+                    version = st["version"]
+                    summary = await self.request("bonus_result", view="summary", version=version)
+                    export = await self.request("bonus_export", version=version)
+                    if any(
+                        x.get("version") != version or x.get("status") != "OK" for x in (summary, export)
+                    ) or not export.get("sha256"):
+                        raise Pause("结果和导出版本不一致。")
+                    st.update(summary=summary, download_url=export["download_url"], sha256=export["sha256"])
+                return st
+            if not run:
+                raise Pause("缺少运行编号。")
+            node = await self.request("bonus_next_node", run_id=run)
+            if node["status"] == "AWAITING_AGENT" and ("requirements" in node or "json_part" in node):
+                try:
+                    await self.submit(run, node)
+                except (TransportError, ConnectionError):
+                    # A lost reply may have been accepted. Never cancel another node.
+                    raise
+                except Exception as exc:
+                    if self.worker_id and node.get("run_id") == run and node.get("node_id"):
+                        from bonus_agent.llm import LLMError, RunBudgetError
+
+                        if self.log.data["reserved"]:
+                            reason = "usage_unknown"
+                        elif isinstance(exc, (BudgetPause, RunBudgetError)):
+                            reason = "budget"
+                        elif isinstance(exc, DuplicatePause):
+                            reason = "repeated"
+                        elif isinstance(exc, LLMError):
+                            reason = "model"
+                        else:
+                            reason = "protocol"
+                        try:
+                            await self.request(
+                                "bonus_worker_pause",
+                                worker_id=self.worker_id,
+                                run_id=run,
+                                node_id=node["node_id"],
+                                reason=reason,
+                            )
+                        except TransportError:
+                            event(case=self.cid, action="待处理节点可能已变化，请核对暂停状态。")
+                    raise
+                st = await self.request("bonus_status")
+            elif node["status"] == "RUNNING":
+                await asyncio.sleep(self.poll)
+                st = node
+            else:
+                st = await self.request("bonus_status")
+
+
+def build_author(args, journal):
+    from bonus_agent.llm import LLM
+    from bonus_agent.node_author import NodeAuthor
+
+    return NodeAuthor(
+        LLM.from_config(args.model, _auxiliary=True), reserve=journal.reserve, settle=journal.settle
+    )
+
+
+async def client_session(args, cid, expected_run=None):
+    endpoint = MCPTransport(args.url, allow_lan=args.allow_lan)
+    folder = Path(args.state_dir) / digest(endpoint.url)[:24]
+    with Journal(folder, cid, args.author_limit) as journal:
+        author = build_author(args, journal)
+        for retry in range(6):
+            try:
+                async with MCPTransport(args.url, allow_lan=args.allow_lan) as client:
+                    agent = Driver(client.call, author, journal, poll=args.poll)
+                    result = await agent.run(
+                        resume=args.resume, start=args.start, expected_run=expected_run
+                    )
+                    state = result["status"]
+                    if state == "FAILED" and not result.get("error"):
+                        diag = await agent.request("bonus_diagnose")
+                        result["error"] = str(diag.get("error", ""))[:400]
+                    report = {
+                        key: result[key]
+                        for key in (
+                            "status",
+                            "web_url",
+                            "next_action",
+                            "download_url",
+                            "sha256",
+                            "pending",
+                            "round",
+                        )
+                        if key in result
+                    }
+                    if not args.watch:
+                        for key in ("error", "preview_totals", "version"):
+                            if result.get(key):
+                                report[key] = result[key]
+                        if state == "OK":
+                            for key in ("projects", "people_count", "pool", "settlement", "totals"):
+                                report[key] = result["summary"].get(key)
+                    event(case=cid, author_used=journal.data["used"], **report)
+                    return state
+            except TransportError as exc:
+                if not exc.retryable or retry == 5:
+                    raise
+                event(case=cid, retry=retry + 1, action="连接中断，将从服务端核对当前任务及节点。")
+                await asyncio.sleep(min(30, 2**retry))
+
+
+async def watch(args):
+    """One task per live case. Human actions stay on the server and issue a new run id."""
+    workers = {}
+    delayed = 0
+    try:
+        while not asyncio.current_task().cancelling():
+            try:
+                async with MCPTransport(args.url, allow_lan=args.allow_lan) as client:
+                    queue = await client.call("bonus_worker_jobs")
+                # A transport may finish unwinding a cancel scope by returning
+                # a response. Do not launch another round during shutdown.
+                if asyncio.current_task().cancelling():
+                    break
+                jobs = {r["case_id"]: r["run_id"] for r in queue["cases"]}
+                delayed = 0
+            except TransportError as exc:
+                if not exc.retryable:
+                    raise
+                delayed = min(60, 2 * delayed + 2)
+                event(action="暂时无法读取外部任务，稍后重新连接。", delay=delayed)
+                await asyncio.sleep(delayed)
+                continue
+            for cid, (run_id, task) in list(workers.items()):
+                if task.done() and (
+                    jobs.get(cid) != run_id or (not task.cancelled() and task.result() == "TRANSPORT_RETRY")
+                ):
+                    del workers[cid]
+            for cid, run_id in jobs.items():
+                if cid not in workers:
+                    task = asyncio.create_task(safe_session(args, cid, run_id))
+                    workers[cid] = (run_id, task)
+            await asyncio.sleep(args.poll)
+    finally:
+        active = [task for _, task in workers.values()]
+        for task in active:
+            task.cancel()
+        await asyncio.gather(*active, return_exceptions=True)
+
+
+async def safe_session(args, cid, run_id=None):
+    try:
+        return await client_session(args, cid, run_id)
+    except (Pause, TransportError) as exc:
+        if isinstance(exc, TransportError) and exc.retryable:
+            event(case=cid, status="TRANSPORT_RETRY", reason="连接未恢复，重新发现任务后核对节点。")
+            return "TRANSPORT_RETRY"
+        event(case=cid, status="PAUSED", reason=str(exc)[:420])
+    except Exception as exc:
+        from bonus_agent.llm import LLMError, RunBudgetError
+
+        reason = (
+            "请核对编制模型的配置、用量与当前节点。"
+            if isinstance(exc, (LLMError, RunBudgetError))
+            else "请检查运行环境、网络与本案服务状态。"
+        )
+        event(case=cid, status="PAUSED", failure=type(exc).__name__, reason=reason)
+    return "PAUSED"
+
+
+def main():
+    parser = argparse.ArgumentParser(description="独立运行的奖金 Agent，通过 MCP 编制、核算和核验。")
+    which = parser.add_mutually_exclusive_group(required=True)
+    which.add_argument("--case", help="单个已授权的外部案卷")
+    which.add_argument("--watch", action="store_true", help="接收服务端明确派发的运行中任务")
+    action = parser.add_mutually_exclusive_group()
+    action.add_argument("--resume", action="store_true", help="按已授权检查点恢复，拒绝盲重试")
+    action.add_argument("--start", action="store_true", help="仅当 READY 时按当前版本启动一次")
+    parser.add_argument("--model", default="deepseek-flash")
+    parser.add_argument("--author-limit", type=int, required=True, help="每案本地累计编制 token 额度")
+    parser.add_argument("--state-dir", type=Path, default=Path.home() / ".bonus-agent" / "workers")
+    parser.add_argument("--url", default="http://127.0.0.1:18080/mcp")
+    parser.add_argument("--allow-lan", action="store_true")
+    parser.add_argument("--poll", type=int, default=3, choices=range(1, 61), metavar="1-60")
+    args = parser.parse_args()
+    if args.author_limit <= 0 or (args.watch and (args.resume or args.start)):
+        parser.error("需要正数额度。常驻模式只领取已启动的任务。")
+    if args.case and not re.fullmatch("[a-f0-9]{12}", args.case):
+        parser.error("请提供服务端返回的 12 位案卷编号。")
+    try:
+        if args.watch:
+            asyncio.run(watch(args))
+        else:
+            state = asyncio.run(safe_session(args, args.case))
+            if state not in HUMAN | {"OK"}:
+                return 2
+    except TransportError as exc:
+        event(status="PAUSED", reason=str(exc))
+        return 2
+    except KeyboardInterrupt:
+        return 130
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

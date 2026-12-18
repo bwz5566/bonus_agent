@@ -904,9 +904,28 @@ def _answered_scope_failure(fixed):
     return None
 
 
-def current_failure_context(last, fixed):
+def current_failure_context(last, fixed, *, dispatch=False):
     """Restore source locations missing from old low-level diagnostics, without
     changing any recorded calculation, approval, or chat history."""
+    if last.get("status") == "FAILED" and (last.get("error") or "").startswith("常驻 Agent 暂停编制"):
+        from bonus_agent.external_author import WORKER_PAUSES, worker_pause_message
+        for reason, (cause, advice) in WORKER_PAUSES.items():
+            if last["error"] == worker_pause_message(reason):
+                return dict(
+                    guidance_version=1, category="handoff", failure_code="worker_" + reason,
+                    title="常驻 Agent 暂停了本步编制", cause=cause, advice=advice,
+                    impact="已保留通过的步骤，本步尚未形成正式结果。",
+                )
+    if last.get("status") == "FAILED" and (last.get("error") or "").startswith("未及时收到外部 Agent 的节点答复"):
+        return dict(
+            guidance_version=1, category="handoff", failure_code="external_agent_timeout",
+            title="等待外部 Agent 提交结果超时，核算已暂停",
+            identified="核算服务已发出编制任务，等待期内没有收到本步答复。",
+            cause="本步需要 Agent 提交编制结果后才能继续校验。仅查询进度无法完成这一步。",
+            impact="已保留通过的步骤。当前没有新结果可供确认，也无需重新上传材料。",
+            advice=("请检查常驻 Agent 是否运行并能连接核算服务，恢复后点「重试」继续原案。"
+                    if dispatch else "确认当前编制方式可用后点「重试」。若由聊天 Agent 编制，请在原对话中让它继续处理待办。"),
+        )
     if (fixed and fixed.get('status')=='FAILED' and last.get('error') and last['error']==fixed.get('error')
             and not last.get('failure_context') and '模型请求用量未确认' in last['error']):
         from bonus_agent.failure import incomplete_usage_context
@@ -1200,6 +1219,11 @@ def progress_snapshot(job: Job, u: dict, seen: str = '') -> dict:
         'recent': (f'本轮已记录 {count} 步，显示最近 {min(15, count)} 步，最新的在最上面。' if count else
                    '正在准备或复核本地计算。暂时没有模型执行记录。'),
     }
+    if job.external:
+        remaining = job.external.wait_remaining()
+        if remaining is not None:
+            minutes, seconds = divmod(remaining, 60)
+            fields["title"] = f"等待 Agent 回传结果，本步等待还剩 {minutes} 分 {seconds:02d} 秒"
     if job.scope_total or job.scope_done:
         total = f' / {job.scope_total}' if job.scope_total else ''
         fields['scope'] = f'奖项范围已核对 {len(job.scope_done)}{total} 组，其中复用 {len(job.scope_reused)} 组。'
@@ -1225,6 +1249,14 @@ def running_case_body(cid: str, job: Job, u: dict) -> str:
         hidden = '' if value else ' hidden'
         return f"<p class='{css}' data-progress='{name}'{hidden}>{e(value)}</p>"
 
+    hint = "离开页面后核算仍会继续，无需重复运行。"
+    if job.external:
+        hint = (
+            "已启用常驻 Agent。它会在运行期间领取待办，遇到业务疑问或金额确认时由你决定。"
+            if job.external.agent_dispatch else
+            "由聊天 Agent 编制。若对话已经结束，请让它接着处理本案待办，无需重新启动。"
+        )
+        hint += "这里只显示核算服务的用量，外部编制单独计量。"
     stop = ''
     if snapshot['can_stop']:
         stop = form(f'/cases/{cid}/stop', f"<input type='hidden' name='run_id' value='{job.run_id}'>"
@@ -1232,7 +1264,7 @@ def running_case_body(cid: str, job: Job, u: dict) -> str:
     return (f"<div id='case-live' data-run='{job.run_id}' data-cursor='{snapshot['cursor']}'>"
             "<section class='action-panel' id='next-action'><h2>下一步操作</h2>"
             f"{line('title', 'progress-title')}{line('message')}{line('time', 'mut')}"
-            "<p class='mut'>进度会自动更新。离开页面后核算仍会继续，无需重复运行。本轮结束后可查看完整底稿和核验记录。</p>"
+            f"<p class='mut'>进度会自动更新。{e(hint)}本轮结束后可查看执行记录。</p>"
             f"{line('scope')}{line('rules')}{line('tokens')}{line('cancel', 'warn')}{stop}</section>"
             "<section><h2>实时进度</h2><details><summary>查看最近的执行记录</summary>"
             f"{line('recent', 'mut')}<pre tabindex='0' data-progress='log'{' hidden' if not snapshot['log'] else ''}>"
@@ -1792,7 +1824,8 @@ def create_app(root: str | Path, llm_factory: Callable[[], object], *, max_paral
         settings_wait = bool(settings_report and m.get('period_confirmation') != settings_report['signature'])
         last = (case or {}).get("rounds", [{}])[-1] if case else {}
         fixed_saved=cr.state_of(case)
-        saved_failure=current_failure_context(last,fixed_saved)
+        dispatch = bool(agent and agent.agent_dispatch)
+        saved_failure=current_failure_context(last, fixed_saved, dispatch=dispatch and m.get("controller") == "external")
         revision=cr.active(cr.load(out)) if fixed_saved else None
         current_issue=''
         pending_confirmations=None
@@ -1950,11 +1983,15 @@ def create_app(root: str | Path, llm_factory: Callable[[], object], *, max_paral
                 f"<button name='grant' value='{int(not shared)}'>{action_label}</button>", csrf)
             if shared:
                 external = m.get('controller') == 'external'
-                panel += '<p>当前由' + ('聊天 Agent 逐节点编制，请在原对话中继续。' if external else '网页后台自动编制。') + '两端共用本案材料、答复和结果。</p>'
+                how = "网页后台自动编制。"
+                if external:
+                    how = ("常驻 Agent 编制。启动核算后，常驻进程会领取本案任务，外部编制用量单独计量。"
+                           if dispatch else "聊天 Agent 逐节点编制，请在原对话中继续。")
+                panel += f"<p>当前由{how}两端共用本案材料、答复和结果。</p>"
                 if not busy and last.get('status') not in ('OK','AWAITING_TOTAL_CONFIRMATION','APPROVED'):
                     panel += '<p>切换后保留材料和答复，下次运行可能重新复核并要求确认总额。</p>'
                     target = 'internal' if external else 'external'
-                    label = '切回网页自动编制' if external else '交给聊天 Agent 编制'
+                    label = '切回网页自动编制' if external else ('交给常驻 Agent 编制' if dispatch else '交给聊天 Agent 编制')
                     panel += form(f'/cases/{cid}/agent-access',
                         f"<input type='hidden' name='version' value='{service.version(cid)}'>"
                         f"<button name='controller' value='{target}'>{label}</button>", csrf)

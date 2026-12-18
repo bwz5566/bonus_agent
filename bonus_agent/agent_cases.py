@@ -74,6 +74,16 @@ class NamedValues(dict):
     """
 
 
+def _expression_path(value):
+    # Numeric operand indices and field identifiers are part of the formula.
+    # Never carry string filesystem paths, directory separators or traversal.
+    return isinstance(value, list) and all(
+        type(part) is int and part >= 0
+        or isinstance(part, str) and re.fullmatch(r"[\w-]{1,128}", part)
+        for part in value
+    )
+
+
 def _clean(obj):
     # Never echo server input paths, provider settings, actual prompts, or full logs.
     if isinstance(obj, dict):
@@ -81,6 +91,7 @@ def _clean(obj):
             k: _clean(v)
             for k, v in obj.items()
             if isinstance(obj, NamedValues)
+            or (k == "path" and _expression_path(v))
             or k
             not in {
                 "path",
@@ -100,9 +111,10 @@ def _clean(obj):
 
 
 class AgentCases:
-    def __init__(self, service, account):
+    def __init__(self, service, account, *, agent_dispatch=False):
         self.service, self.account = service, account
         self.store = service.store
+        self.agent_dispatch = agent_dispatch
         self.actor()
 
     def actor(self):
@@ -161,7 +173,33 @@ class AgentCases:
                 self.store.save_meta(cid, meta)
                 self.store.audit(cid, user["display"], "切换编制方", controller=controller)
 
-    def node(self, cid, run_id, operation, **fields):
+    def worker_jobs(self):
+        """Discover current runs only; the worker must still re-check the run at each node."""
+        if not self.agent_dispatch:
+            raise PermissionError("未启用常驻 Agent。")
+        user = self.actor()
+        runner = self.service.runner
+        with runner.lock:
+            candidates = [
+                (cid, job) for cid, job in runner.jobs.items()
+                if job.external is not None and job.status == "running" and not job.cancel
+            ]
+        # Never hold the runner lock while acquiring a case gate. start() uses
+        # the other order. A replacement may have arrived since the snapshot.
+        cases = []
+        for cid, job in sorted(candidates):
+            with self.service.gate(cid):
+                if runner.jobs.get(cid) is not job or job.status != "running" or job.cancel:
+                    continue
+                try:
+                    meta = self._access(cid)
+                except PermissionError:
+                    continue
+                if meta.get("controller") == "external" and self.can_share(meta, user):
+                    cases.append(dict(case_id=cid, run_id=job.run_id))
+        return {"cases": cases}
+
+    def node(self, cid, run_id, operation, *, worker_id='', **fields):
         import time
 
         deadline = time.monotonic() + 3
@@ -177,16 +215,33 @@ class AgentCases:
                     or meta.get("controller") != "external"
                 ):
                     raise ValueError("请查询 bonus_status，使用本案外部编制任务的最新 run_id。")
+                if self.agent_dispatch:
+                    # This is a writer lock, not an additional credential. The MCP
+                    # identity and case authorization were verified above.
+                    if not re.fullmatch(r"[a-f0-9]{32}", worker_id):
+                        raise ValueError("此案由常驻 Agent 编制，聊天端请使用 bonus_status 查看进度。")
+                    attached = getattr(job, "worker_id", None)
+                    if attached is None and operation == "read" and not fields.get("offset"):
+                        job.worker_id = worker_id
+                    elif attached != worker_id:
+                        raise ValueError("本轮已有其他 Agent 或尚未领取，不能跨进程提交。")
                 if operation == "read":
                     data = job.external.read(**fields)
                     if data:
                         return dict(case_id=cid, status="AWAITING_AGENT", **data)
                     if not self.service.runner.running(cid) or time.monotonic() >= deadline:
-                        return self._status(cid, meta)
+                        status = self._status(cid, meta)
+                        if status["status"] != "AWAITING_AGENT":
+                            return status
+                        # A node arrived between the last empty read and status.
+                        # The status only has its identity; fetch the real page.
+                        continue
                 elif operation == "source":
                     return job.external.source(**fields)
                 elif operation == "submit":
                     return job.external.submit(**fields)
+                elif operation == "pause" and self.agent_dispatch and job.status == "running":
+                    return job.external.pause(**fields)
                 else:
                     raise ValueError("未知的节点操作。")
             time.sleep(0.1)
@@ -230,18 +285,35 @@ class AgentCases:
             organization=meta.get("organization_scope", ""),
             award=meta.get("award_target", ""),
         )
+        if result["controller"] == "external":
+            result["source_profile"] = True
+        dispatched = self.agent_dispatch and result["controller"] == "external"
+        if dispatched:
+            result["agent_dispatch"] = True
         if self.service.runner.running(cid):
             job = self.service.runner.jobs[cid]
+            if dispatched:
+                result["worker_attached"] = bool(getattr(job, "worker_id", None))
             if job.external and (pending := job.external.read()):
                 return dict(
                     result,
                     status="AWAITING_AGENT",
                     **pending,
-                    progress=job.message,
-                    next_action="调用 bonus_next_node 领取当前编制任务，查证原件后提交候选。",
+                    progress=(
+                        f"等待常驻 Agent 提交节点 {pending['node']}。"
+                        if dispatched else job.message
+                    ),
+                    next_action=(
+                        "已启用常驻 Agent。聊天端只查进度，不要重复编制或启动。若进度没有变化，请检查常驻进程。"
+                        if dispatched else "调用 bonus_next_node 领取当前编制任务，查证原件后提交候选。"
+                    ),
                 )
             return dict(
-                result, status="RUNNING", progress=job.message, next_action="查询进度，无需再次启动。"
+                result, status="RUNNING", progress=job.message,
+                next_action=(
+                    "已启用常驻 Agent。聊天端只查进度，不要重复编制或启动。"
+                    if dispatched else "查询进度，无需再次启动。"
+                ),
             )
         d, obj, last = self._context(cid)
         out = d / "out"
@@ -364,7 +436,12 @@ class AgentCases:
                 if status["budget"].get("remaining") == 0:
                     raise ValueError("案卷累计额度不足，未启动新任务。请核对实际用量和未确认的预留。")
                 job = self.service.start(cid, user, expected=version)
-                return dict(case_id=cid, run_id=job.run_id, accepted=True, web_url=status["web_url"])
+                receipt = dict(case_id=cid, run_id=job.run_id, accepted=True, web_url=status["web_url"])
+                if status.get("agent_dispatch"):
+                    receipt.update(
+                        agent_dispatch=True, next_action="已启用常驻 Agent。聊天端只查进度，不要重复编制或启动。"
+                    )
+                return receipt
             if operation == "attach":
                 if status["status"] not in {
                     "NEEDS_MATERIALS",
@@ -473,7 +550,9 @@ class AgentCases:
                 fixed = cr.state_of(obj) or {}
                 from bonus_agent.web import current_failure_context
 
-                failure = current_failure_context(last, fixed) or {}
+                failure = current_failure_context(
+                    last, fixed, dispatch=self.agent_dispatch and meta.get("controller") == "external"
+                ) or {}
                 job = self.service.runner.jobs.get(cid)
                 error = last.get("error") or (job.message if job and job.status == "failed" else "")
                 return dict(
