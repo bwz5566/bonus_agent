@@ -11,7 +11,30 @@
 
 `controller=internal` 的独立网页案卷继续由原后台编制，常驻 Agent 不接管。开关关闭时，原来的聊天逐节点编制方式仍可用，见 [聊天配置](openwebui_agent.md)。本方案没有向已关闭的聊天主动推送通知的通道。要看进度，可打开案卷或在原对话查状态。
 
-## 同机部署
+## 已有 Linux 服务的一键部署
+
+已有 `bonus-agent.service`、同机 `127.0.0.1:18080`、`--mcp-user` 和 `.mcp.env` 的用户优先使用此方案。若自己维护了 worker 单元或使用其他端口，请跳到下方手工方案，两个方案只选一种。先确定模型和本批材料的使用授权，常驻进程使用 `deepseek-flash` 编制，独立复核沿用原服务配置。
+
+以现有服务的普通运行账号进入 `systemctl show bonus-agent -p WorkingDirectory` 指向的项目目录。等活跃案卷结束，在维护窗口拉取已经发布的代码。脚本本身不会修改 Git 分支或安装 Python 包。
+
+```bash
+cd /home/ai/hy_bwz/bonus_agent
+git pull --ff-only origin main
+python3 tools/deploy_agent_worker.py
+```
+
+默认只检查目录、依赖、服务配置、文件权限和案卷任务状态。若缺少 Python 依赖，按下方手工方案的 pip 命令补齐后重查。检查不要求 sudo，也不会打开密钥文件。确认预算后运行以下一条命令。示例中的 300 万只代表每个案卷的累计编制上限，请按授权额度修改。
+
+```bash
+python3 tools/deploy_agent_worker.py --apply --author-limit 3000000
+```
+
+- 只在显式应用时请求 sudo。安装 `bonus-agent-worker.service` 以及 `bonus-agent.service.d/` 下的 `99-bonus-agent-worker.conf`、`worker-dispatch.env`。原服务目录、账号、密钥、配置和反向代理均保留。脚本使用现有虚拟环境的 `python -m bonus_agent.agent_worker`，不额外监听端口。
+- 应用时会重启奖金服务和常驻 Agent。请暂缓提交新任务。检查脚本会在应用前及重启前复查 `cases/*/task.json`，遇到正在执行或无法判定的任务会退出。历史中断留下的 running 记录也需要核对，勿删除回执。检查和重启之间仍可能有新请求进入。
+- 脚本检查两个进程的启动稳定性和原有 MCP 鉴权入口。若启动异常，会在无活跃任务时尝试恢复之前的托管文件，保留当前 Git 代码。实际模型、授权和业务结果仍需按下文验收。代码更新后可重复执行同一应用命令。遇到自定义单元，脚本拒绝覆盖。
+- 正常启动后继续完成下文 Open WebUI 配置。原来已暂停的案卷仍需明确发起一次续算。请勿复制或重建同一案卷。
+
+## 手工同机部署
 
 以下命令适用于服务账号 `ai` 和现有 `bonus-agent.service`。先核对服务目录，等正在执行的案卷结束后再更新。保留现有资料、模型配置、登录账号和 MCP 代理。请在代码已发布到所用分支后拉取。
 
@@ -71,7 +94,7 @@ sudo journalctl -u bonus-agent-worker -n 20 --no-pager
 
 ## 配置 Open WebUI
 
-保留原 MCP 连接、已有文件上传工具和 [本人确认工具](../integrations/openwebui_bonus.py)。服务更新后刷新 MCP 工具列表，检查 `bonus_worker_jobs` 是否已列出。用下列说明**替换**专用聊天模型里旧的「领取节点、提交节点」说明。保留与本地文件直传有关的配置。
+保留原 MCP 连接和已有文件上传工具。若已在 Open WebUI 导入过[本人确认工具](../integrations/openwebui_bonus.py)，请用当前源文件更新该工具至 1.1.0，保留原配置。仅更新奖金服务不会改动已导入的工具副本。新版本在当前问题的弹窗中显示已核对版本的 Agent 建议，用户可选其他答案或取消。服务更新后刷新 MCP 工具列表，检查 `bonus_worker_jobs` 是否已列出。用下列说明**替换**专用聊天模型里旧的「领取节点、提交节点」说明。保留与本地文件直传有关的配置。
 
 ```text
 你负责用户交互。已有案卷先查询 bonus_status，保留同一 case_id。
@@ -101,7 +124,7 @@ sudo systemd-run --wait --collect --unit=bonus-agent-one \
   --property=EnvironmentFile=/home/ai/hy_bwz/bonus_data/.mcp.env \
   --property='UnsetEnvironment=BONUS_DECISION_TOKEN BONUS_OPENWEBUI_USER_ID' \
   --property=UMask=0077 \
-  /home/ai/hy_bwz/bonus_agent/.venv/bin/bonus-agent-worker \
+  /home/ai/hy_bwz/bonus_agent/.venv/bin/python -m bonus_agent.agent_worker \
   --case "$CASE_ID" --resume --model deepseek-flash \
   --author-limit 3000000 --state-dir /home/ai/hy_bwz/bonus_data/agent-state
 sudo journalctl -u bonus-agent-one -n 20 --no-pager
@@ -119,7 +142,16 @@ sudo journalctl -u bonus-agent-worker -f
 - 服务显示 `active` 只能证明进程在运行。启动获准测试案卷后，结束聊天回复，观察相同运行编号下的 `node`、`submitted` 和服务进展是否跨过至少一次独立复核。若卡在 `AWAITING_AGENT`，检查两侧配置、常驻服务日志、案卷授权及是否有第二个编制进程。
 - 用户确认前应停在对应问题或本版本总额。本人完成决定后，确认后续运行编号得到处理。只有 `OK`、版本一致、下载链接可用并经核对后，才算完成。不能把预核算金额作为已核验的人员结果。
 - 连接失败先核对服务地址和令牌配置，不能把密钥、原始材料或完整日志复制到对话里。断线后的写入先核对当前状态，避免重复计费。
-- 回退时等活动任务退出，停止并禁用 `bonus-agent-worker`，把 `BONUS_AGENT_DISPATCH` 改回 `0`，重启 `bonus-agent` 并刷新聊天工具。外部案卷若需改回网页编制，由本人在案卷空闲时切换。
+- 回退时等活动任务退出，停止并禁用 `bonus-agent-worker`，一键方案请在 `/etc/systemd/system/bonus-agent.service.d/worker-dispatch.env` 中、手工方案请在 `.mcp.env` 中把 `BONUS_AGENT_DISPATCH` 改回 `0`，重启 `bonus-agent` 并刷新聊天工具。外部案卷若需改回网页编制，由本人在案卷空闲时切换。
+
+## 同名列如何核对
+
+例如订单明细有两列都叫“客户”，项目编号包含客户。在符合本期筛选条件的同一批明细上，程序分别用两列拼出完整项目编号，再比较已声明关联的参考表。若第一列只对上 8 个项目、第二列对上全部 10 个，审核时可以看到命中数和不同的实际行。部分名单只覆盖部分项目，不能用它要求所有项目都在名单里。
+
+- 自动比较仅覆盖单一直接来源的文本或编号键，参考表需要声明完整的唯一关联键。多个来源、未声明的关联、无法追溯的行或复杂转换仍按原流程复核。程序不会根据“客户2”的数字后缀选第二列。
+- 有至少两份不同表的完整支持、没有反向证据、项目数相同，并且审核问题明确属于列绑定、引用的物理单元格核对一致时，可将实测结果交还当前审核步骤再看一次。如果复核仍有疑问，由用户明确决定。该比较不修改字段或金额，不产生用户答复。
+- 取数和关联简单的小表可在一次独立复核中检查，仍须覆盖原来的字段和关联。输出被截断时重新分片。全局复核、总额确认和人员复核都保留。
+- 若案卷在旧服务上已提出问题，升级后仍须在原案答复。等待答复不会调用编制模型。确认后如状态是“待继续”，在原聊天要求继续同一案卷。
 
 ## 判断任务是否有人处理
 
@@ -134,3 +166,16 @@ sudo journalctl -u bonus-agent-worker -f
 遇到规则范围或字段对应问题，Agent 可用 `bonus_read_source` 的 `group_columns` 参数统计原表上 1 至 4 列的实际组合。以行号 2 开始、列号 2 和 4 为例，`{"source":"S1","start":2,"group_columns":[2,4],"limit":30}` 会同时返回各组合次数和首行。它查的是原表显示值，包含未过滤行。必须再结合期间、剔除标志等规则判断业务范围。`complete=false` 时不能把返回的部分组合视为完整清单。旧服务器未声明 `source_profile` 时只提供逐页查证。
 
 文件路径和密钥在生成分页前已被过滤。新服务对分片提供整包 SHA-256，Agent 拼接后核对。连接旧版服务时，若二次脱敏导致分页变短，Agent 只在脱敏标记存在、边界交叉核实通过且能解析完整对象时继续，隐藏的值不会被还原。
+
+
+## 单案跟随
+
+现有服务器尚未启用常驻派发时，可以让一个外部 Agent 跟随同一案卷，跨过业务答复和总额确认。确保没有其他客户端为这份案卷编制，沿用同一服务地址、账本目录和已授权的累计编制额度。在服务主机上使用已有的 MCP 环境变量，下面的命令默认访问本机。
+
+```bash
+.venv/bin/bonus-agent-worker --case "$CASE_ID" --follow --author-limit "$AUTHOR_LIMIT" --state-dir "$STATE_DIR"
+```
+
+跟随进程只接收已经开始的任务。等待用户决定时只查状态，无模型费用。保存答复后若页面仍显示“待继续”，由用户在聊天或网页发起继续。停止、失败、撤回授权或切回网页编制时，跟随进程退出，不会自动重试、替人答复或批准总额。保持进程运行直到完成。已启用常驻派发的服务使用 `--watch`。
+
+`bonus_status` 和网页按当前步骤显示领取状态。运行中的 `worker_attached` 表示这一轮已绑定编制进程。等待编制时的 `node_claimed` 表示已取过这一步的材料，不能证明进程此刻仍在线。`waiting_seconds` 从服务提出任务开始计算，`remaining_seconds` 是这一步的剩余等待时间，查看状态不会延长时限。

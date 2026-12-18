@@ -90,6 +90,8 @@ class NodeChannel:
         self.pending = None
         self.catalog = None
         self.response = None
+        self.opened_at = None
+        self.claimed_node = None
 
     @contextmanager
     def _yield_slot(self):
@@ -116,6 +118,8 @@ class NodeChannel:
                 f"等待对话中的 Agent 编制 {node}。请在原聊天中继续，或停止后切换回网页编制。"
             )
             self.runner._progress(job, message)
+            self.opened_at = time.monotonic()
+            self.claimed_node = None
             self.pending = (identity, data, encoded, deadline)
             self.condition.notify_all()
             try:
@@ -148,7 +152,44 @@ class NodeChannel:
                 return None
             return max(0, math.ceil(self.pending[3] - time.monotonic()))
 
-    def read(self, node_id=None, offset=0):
+    def wait_status(self):
+        """One atomic snapshot. A case-level connection is not proof of a node pickup."""
+        with self.condition:
+            remaining = self.wait_remaining()
+            if remaining is None:
+                return None
+            identity = self.pending[0]
+            node = identity["node"]
+            claimed = self.claimed_node == identity["node_id"]
+            elapsed = int(time.monotonic() - self.opened_at) if self.opened_at is not None else 0
+            label = next((label for prefix, label in (
+                ("scope_mapping", "核算范围、分组和参与计算的原始记录"),
+                ("reference_mapping", "辅助表与核算对象的对应关系"),
+                ("adaptive/source_inventory", "输入材料与数据来源"),
+                ("adaptive/rules/", "本组业务规则"),
+                ("adaptive/roster", "人员名单和分配依据"),
+                ("adaptive/award_scope", "材料适用的奖项"),
+            ) if node.startswith(prefix)), "本步核算要求")
+            agent = "常驻 Agent" if self.agent_dispatch else "聊天 Agent"
+            if claimed:
+                message = f"{agent} 已领取{label}，等待它交回结果。"
+            elif self.agent_dispatch:
+                message = f"常驻 Agent 尚未领取任务。待处理的是{label}。"
+                if elapsed >= 30:
+                    message += "请检查常驻服务是否运行并已连接。无需重新提交材料或答复。"
+            else:
+                message = f"聊天 Agent 尚未领取任务。待处理的是{label}。请在原聊天中继续，不要重复启动。"
+            return dict(**identity, node_claimed=claimed, waiting_seconds=max(0, elapsed),
+                        remaining_seconds=remaining, progress=message)
+
+    def wait_for_node(self, seconds):
+        # Never hold the per-case gate while waiting. The caller revalidates
+        # permissions and job identity before handing out any new content.
+        with self.condition:
+            if not self.job.cancel and (not self.pending or self.response is not None):
+                self.condition.wait(timeout=seconds)
+
+    def read(self, node_id=None, offset=0, *, claim=False):
         with self.condition:
             if not self.pending or self.response is not None or self.job.cancel:
                 return None
@@ -159,6 +200,8 @@ class NodeChannel:
                 raise ValueError("节点已更新，请重新读取当前节点。")
             if not 0 <= offset < len(encoded):
                 raise ValueError("分页位置超出当前节点。")
+            if claim and not offset and time.monotonic() < deadline:
+                self.claimed_node = identity["node_id"]
             if len(encoded) <= 28000 and not offset:
                 return dict(**identity, **data, next_offset=None)
             end = offset + 24000

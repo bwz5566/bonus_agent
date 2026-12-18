@@ -1686,6 +1686,12 @@ def literal_elapsed_categories(catalog,scope,datasets,obligations,attributes):
     return result,covered
 
 
+def category_evidence(program):
+    from bonus_agent.adaptive_category_evidence import joint_categories
+    domains=observed_category_domains(program)
+    return domains,joint_categories(program,domains)
+
+
 def observed_category_domains(program,*,limit=24):
     """Small exact, counted domains from the evaluated actual population.
 
@@ -5624,7 +5630,7 @@ def validate_scope_contract(cat,inventory,rules,period,v,*,parent_period=None,ev
     return p,scope_proofs
 
 
-def validate_reference_contract(cat,inventory,rules,period,scope,v,*,authority_proofs=None,event=None,parent_period=None):
+def validate_reference_contract(cat,inventory,rules,period,scope,v,*,authority_proofs=None,event=None,parent_period=None,review_observations=None):
     """Real reference binding gate, including executable source authority evidence."""
     event=event or (lambda *args,**kwargs:None);datasets=deepcopy(scope['datasets'])
     contract(v,required=('datasets','checks'),optional=('structural_checks','authority_proofs','history_contract','source_checks','source_check_proofs','workflow_overview_proofs'),label='参考源绑定',owner='reference_mapping')
@@ -5707,6 +5713,13 @@ def validate_reference_contract(cat,inventory,rules,period,scope,v,*,authority_p
     if v.get('source_checks'):v['source_check_proofs']={rid:receipts[rid] for rid in v['source_checks']}
     if receipts:event('reference_mapping/source_assertion_receipts',True,{'proofs':receipts,'reason':'使用实际全量数据和当前程序验证回执，既不复制绑定也不造恒真检查'})
     coverage(rules,{'scope_mapping':scope,'reference_mapping':v},phases=['reference_mapping'],program_evidence=receipts)
+    if review_observations is not None:
+        from bonus_agent.source_proofs import duplicate_key_observations
+        measured = duplicate_key_observations(cat,data,inputs,scope['population'],period)
+        if measured:
+            review_observations.extend(measured)
+            event('reference_mapping/duplicate_key_measurements',True,{'comparisons':measured,
+                'action':'只对同一批入选明细逐列比较各表真实命中情况，供独立复核。未变更取数、规则或金额。'})
     return receipts
 
 
@@ -6474,8 +6487,10 @@ class AdaptiveCompiler:
         recipient_authorities=explicit_recipient_sources(cat,rules)
         historical_axes=history_axes(cat,scope,rules)
         def validate_ref(v):
-            receipts=validate_reference_contract(cat,inventory,rules,period,scope,v,authority_proofs=authority_proofs,event=self.event,parent_period=self.state.get('partition_parent_period'))
-            self.state['adaptive_reference_source_receipts']={'candidate_digest':fingerprint(v),'receipts':deepcopy({rid:receipts[rid] for rid in owned_assertions if rid in receipts})}
+            observations=[]
+            receipts=validate_reference_contract(cat,inventory,rules,period,scope,v,authority_proofs=authority_proofs,event=self.event,parent_period=self.state.get('partition_parent_period'),review_observations=observations)
+            self.state['adaptive_reference_source_receipts']={'candidate_digest':fingerprint(v),'receipts':deepcopy({rid:receipts[rid] for rid in owned_assertions if rid in receipts}),
+                'duplicate_key_observations':observations}
         reference=self.ask('reference_mapping','reference_mapping',{'period':period,'physical_sheets':profiles,'rules':ref_rules,
                 **({'actual_object_plan':object_plan} if object_plan else {}),
                 'global_binding_assertions':{k:v['binding_assertions'] for k,v in rules.items() if v.get('binding_assertions')},
@@ -6794,7 +6809,7 @@ class AdaptiveCompiler:
             # The first calculation prompt sees the actual small categorical
             # domains. Later groups reuse domains measured during validation.
             probe=deepcopy(previous);_merge_fragment(probe,prepared,phase)
-            self._actual_categories=observed_category_domains(_compile_prefix(self.catalog,datasets,scope['population'],probe,self.period,owner=phase))
+            self._actual_categories,self._category_groups=category_evidence(_compile_prefix(self.catalog,datasets,scope['population'],probe,self.period,owner=phase))
         if phase=='coefficient_policy':
             scope_probe=_compile_prefix(self.catalog,scope['datasets'],scope['population'],_empty_fragment(),self.period,calculate=False,allow_unbound=True)
             history,history_covered=source_period_averages(self.catalog,scope,all_rules,self.period,scope_probe,history_period=self.state.get('partition_parent_period'),history_binding=self.state.get('specs',{}).get('reference_mapping',{}).get('history_contract'))
@@ -7026,15 +7041,16 @@ class AdaptiveCompiler:
             if verified is None:
                 probe_program=_compile_prefix(self.catalog,datasets,scope['population'],combined,self.period,owner=phase)
                 parameters=probe_program.inputs.parameters
-                categories=observed_category_domains(probe_program)
+                categories,category_groups=category_evidence(probe_program)
             else:
-                parameters,categories=verified
+                parameters,categories,category_groups=verified
                 observed=self.state.setdefault('adaptive_local_validation_reuse',{});observed[phase]=observed.get(phase,0)+1
             formula_ids=set(group['rules']) if all_group_rules else {r for r in group['rules'] if all_rules[r].get('formula')}
             if formula_ids:
                 coverage(all_rules,{phase:v},phases=[phase],required_ids=formula_ids,formula_bindings=combined['formula_bindings'],metrics=combined['metrics'],parameters=parameters,keys=scope['population']['keys'],paired_category_evidence=paired_sources)
-            self._actual_categories=categories
-            if verified is None:local_validation.remember(context,combined,(parameters,categories))
+            self._actual_categories,self._category_groups=categories,category_groups
+            if verified is None:
+                local_validation.remember(context,combined,(parameters,categories,category_groups))
         # Re-evaluate completed groups against the current dependency prefix
         # before asking for a new outline. An upgrade or an unrelated failed
         # group must not discard actual reviewed upstream calculations.
@@ -7248,9 +7264,19 @@ class AdaptiveCompiler:
                 continue
             if native and native_proof:
                 binding_task=f'adaptive/{phase}/tier_binding/{gid}';group_task=f'adaptive/{phase}/group/{gid}'
+                from bonus_agent.adaptive_category_evidence import confirmed_policy_sources,validate_actual_selectors
                 domains=getattr(self,'_actual_categories',{});compiled={}
+                joint=getattr(self,'_category_groups',None)
+                checked_sources=self.state.get('specs',{}).get('reference_mapping',{}).get('source_check_proofs',{})
+                answers=confirmed_policy_sources(native_proof,checked_sources,all_rules,units)
+                selection_context={}
+                if joint:
+                    selection_context['actual_combinations']=joint
+                if answers:
+                    selection_context['confirmed_policy_sources']=answers
                 def valid_native_binding(v):
                     candidate=build_native_progressive_fragment(native,v,available,domains,native_proof,owner=phase)
+                    validate_actual_selectors(v,joint,phase)
                     validate_group(candidate,available,group,open_metrics=True,all_group_rules=True)
                     compiled[fingerprint(v)]=candidate
                 try:
@@ -7263,12 +7289,14 @@ class AdaptiveCompiler:
                             for mid in native_proof['base_candidates']},
                         'source_category_evidence':{mid:{'label':m['label'],'actual_rule_sources':{r:all_rules[r]['quote'] for r in m['rules'] if r in all_rules}}
                             for mid,m in available['metrics'].items() if mid in domains and mid.startswith(('source_category:','source_elapsed_category:'))},
-                        'actual_categories':domains,'source_binding_proof':native_proof,
+                        'actual_categories':domains,'source_binding_proof':native_proof,**selection_context,
                         'shared_applicability_rules':{rid:r['quote'] for rid,r in shared.items()}},
                         ('只绑定此一个参考比率的分类整档系数。程序已证明原始比率、缺值回退和费率轴，不再编制这些算式。' if is_factor else
                          '只绑定此一个累进金额的真实基数和制度适用类别，不生成计算表达式、不复制费率、不改变原文。')+
                         'base_metric选actual base_metrics中的实际数值指标，source_binding_proof.required_base非空则必须使用它。'
                         'selectors为actual_categories中的实际类别ID，原文明确归类时必须直接使用source_category，不改字面值。'
+                        +('actual_combinations 按列顺序列出本批实际共现的值和对象数，只核对所选维度，禁止拼凑组合。' if joint else '')
+                        +('按 confirmed_policy_sources 的本案答复和实际表号核对条件、例外。未列组合实际出现且无法确定时才询问。' if answers else '')
                         +('程序已证明每张物理制度表的两类月龄费率列，自动展开age_metric；只绑定其余类别到表ID，禁止把age_metric再列为selector。' if mode=='table_age' else
                           '直接绑定真实类别组合到实际schedule ID，真实费率列和分类均须一致。')+
                         '\n输出{"base_metric":"实际基数ID","selectors":["实际类别ID"],"cases":[{"values":["实际类别值"],"'+case_field+'":"实际ID"}]}。逐个实际对象都须唯一命中；保留有原文依据的全部制度分支，不能设默认值。若原文或材料确实无法确定对应关系，用正式questions给出具体原文、实际类别及不同口径影响，请财务确认。',valid_native_binding)

@@ -313,7 +313,7 @@ def record_review_progress(job, step):
         job.review_tokens+=amount
     if name.endswith('/范围与公式冲突'):
         return '同一条公式的适用范围有分歧，正在核对对应制度、原文和已答复内容。'
-    if not step.ok or not name.startswith('adaptive/'):
+    if not step.ok or not (name.startswith('adaptive/') or name.endswith('/独立复核')):
         return ''
     try:
         result=json.loads(step.result)
@@ -543,7 +543,18 @@ class Runner:
             if plan.get('recommendation'):
                 stage='修改后的合同已通过独立深度复核' if s.tool.endswith('/修复已深度核验') else '已完成局部校验，正在重新深度审核' if s.tool.endswith('/修复待深度复核') else '深度审核已给出具体修改建议'
                 progress=stage+'：'+plan['recommendation']
-        Runner._progress(job,revision or progress)
+        update=revision or progress
+        if review:=getattr(s,'args',{}).get('mapping_review_progress'):
+            source={'scope_mapping':'核算范围','reference_mapping':'辅助表关联','adaptive/roster/mapping':'人员名单'}.get(
+                s.tool.split('/review_facets/')[0],'数据绑定')
+            part={'fields':'列和取值','structure':'表结构和关联','small_table':'单表字段与关联','source':'取数范围','global':'跨表一致性'}.get(
+                review['kind'],'数据依据')
+            if s.ok and not revision and s.tool.endswith('/重验'):
+                update='本组材料和依据未变，已复用通过的审核记录。'
+            elif s.ok and not revision and s.tool.endswith('/独立复核'):
+                update='已收到本组复核意见，继续核对。'
+            update=f"{source}，第 {review['position']} / {review['total']} 组（{part}）。{update}"
+        Runner._progress(job,update)
         try:     # 逐步落盘：强制关掉服务时也留下过程，便于排查
             with open(out / "running_steps.txt", "a" if n > 1 else "w", encoding="utf-8") as f:
                 f.write(f"{line}\n    思考：{(getattr(s, 'thought', '') or '（没写）')[:600]}\n"
@@ -1220,10 +1231,12 @@ def progress_snapshot(job: Job, u: dict, seen: str = '') -> dict:
                    '正在准备或复核本地计算。暂时没有模型执行记录。'),
     }
     if job.external:
-        remaining = job.external.wait_remaining()
-        if remaining is not None:
-            minutes, seconds = divmod(remaining, 60)
-            fields["title"] = f"等待 Agent 回传结果，本步等待还剩 {minutes} 分 {seconds:02d} 秒"
+        pending = job.external.wait_status()
+        if pending is not None:
+            minutes, seconds = divmod(pending["remaining_seconds"], 60)
+            stage = "已领取，等待 Agent 回传结果" if pending["node_claimed"] else "尚未领取，等待 Agent 接手"
+            fields["message"] = pending["progress"]
+            fields["title"] = f"{stage}，本步等待还剩 {minutes} 分 {seconds:02d} 秒"
     if job.scope_total or job.scope_done:
         total = f' / {job.scope_total}' if job.scope_total else ''
         fields['scope'] = f'奖项范围已核对 {len(job.scope_done)}{total} 组，其中复用 {len(job.scope_reused)} 组。'
@@ -1254,7 +1267,7 @@ def running_case_body(cid: str, job: Job, u: dict) -> str:
         hint = (
             "已启用常驻 Agent。它会在运行期间领取待办，遇到业务疑问或金额确认时由你决定。"
             if job.external.agent_dispatch else
-            "由聊天 Agent 编制。若对话已经结束，请让它接着处理本案待办，无需重新启动。"
+            "由聊天 Agent 编制。如果任务无人领取，请在原聊天中继续。已有人接手时无需重复启动。"
         )
         hint += "这里只显示核算服务的用量，外部编制单独计量。"
     stop = ''
@@ -1998,12 +2011,12 @@ def create_app(root: str | Path, llm_factory: Callable[[], object], *, max_paral
             parts.append(f"<section><h2>{caption}</h2><p>案卷编号 <code>{e(cid)}</code></p>"
                          "<p>授权后可读取本案业务明细、追溯依据、添加初始材料并使用本案模型预算。"
                          "答复建议不会自动生效，金额仍由你确认。</p>"+panel+"</section>")
-            suggestion = d/'agent_suggestion.json'
-            if shared and suggestion.is_file() and waiting_questions:
-                draft = json.loads(suggestion.read_text(encoding='utf8'))
-                if draft['version']==service.version(cid) and any(q['id']==draft['question_id'] for q in waiting_questions):
-                    parts.append(f"<section><h2>Agent 对问题 {e(draft['question_id'])} 的建议</h2>"
-                                 f"<p>{e(draft['text'])}</p><p>请核对原件，在下方问题中亲自选择。尚未采纳。</p></section>")
+            if shared and waiting_questions and (d/'agent_suggestion.json').is_file():
+                from bonus_agent.mcp.decisions import question_suggestion
+                if suggestion := question_suggestion(d,service.version(cid),{q['id'] for q in waiting_questions}):
+                    qid, suggestion_text = suggestion
+                    parts.append(f"<section><h2>Agent 对问题 {e(qid)} 的建议</h2>"
+                                 f"<p>{e(suggestion_text)}</p><p>请核对原件，在下方问题中亲自选择。尚未采纳。</p></section>")
         if not job and service.task(cid).get('status')=='interrupted' and last.get('status') not in ('OK','AWAITING_TOTAL_CONFIRMATION'):
             parts.append('<section class="warn">上次任务意外中断。可从已保存的进度继续，无需重新建案。</section>')
         roles_section=material_roles_section(cid,d,roles,csrf,editor)

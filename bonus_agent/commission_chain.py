@@ -1563,12 +1563,16 @@ def run_chain(llm,paths,out,*,scenario,period=None,answers=None,resume=True,max_
         state['checkpoint_at']=time.time();state['questions']=[q.model_dump(mode='json') for q in ws.questions]
         if out:save_hot(out/CHECKPOINT)
 
+    # Presentation only. This never enters model inputs or review cache keys.
+    mapping_progress={}
     def event(node,ok,result,*,model=None,thought='',request=None,usage_delta=None,review_base=None):
         u=usage_delta or {}
         progress=budget.model_step_status(max(0,llm.usage.calls-u0.get('calls',0))) if adaptive else None
         s=Step(node,{'node':node,'checkpoint':identity[:12],**({'model_request_progress':progress} if progress is not None else {})},dump(result) if not isinstance(result,str) else result,ok,
                thought=thought,deep=bool(request and request.get('thinking')),at=datetime.now().strftime('%H:%M:%S'),request=request or {},
                tokens_in=u.get('prompt_tokens',0),tokens_out=u.get('completion_tokens',0),model_secs=u.get('latency_s',0))
+        if mapping_progress and node.startswith(mapping_progress['prefix']):
+            s.args['mapping_review_progress']={k:v for k,v in mapping_progress.items() if k!='prefix'}
         steps.append(s)
         record={'round':rnd['n'],'node':node,'status':'PASS' if ok else 'FAIL','model':getattr(model,'name',None),'result':jsonable(result),'request':request or {}}
         if adaptive and (task_input:=state.get('task_inputs',{}).get(node.removesuffix('/解析').removesuffix('/独立复核'))):
@@ -1972,9 +1976,11 @@ def run_chain(llm,paths,out,*,scenario,period=None,answers=None,resume=True,max_
     def reference_review_evidence(data,candidate):
         # A receipt is evidence only for the exact current validated mapping.
         # In particular, a facet patch can change the physical sources.
-        data={k:v for k,v in data.items() if k!='program_verified_reference_source_receipts'}
+        data={k:v for k,v in data.items() if k not in ('program_verified_reference_source_receipts','duplicate_key_observations')}
         if (source:=state.get('adaptive_reference_source_receipts')) and source.get('candidate_digest')==fingerprint(candidate):
             data['program_verified_reference_source_receipts']=source['receipts']
+            if source.get('duplicate_key_observations'):
+                data['duplicate_key_observations']=source['duplicate_key_observations']
         return data
 
     def scope_review_evidence(data,candidate):
@@ -2022,12 +2028,19 @@ def run_chain(llm,paths,out,*,scenario,period=None,answers=None,resume=True,max_
                     data['program_verified_candidate_evidence']=proof
             facets=mapping_review_facets(data,work,field_chunk=chunk_size,rule_chunk=rule_chunk,actual_rule_catalogue=state.get('adaptive_rule_obligation_index',{}),actual_catalog=catalog,actual_period=label)
             if facets is None:return None
+            def facet_key(facet):
+                return fingerprint({'identity':identity,'reviewer':checker.name,'node':name,'facet':facet,
+                                    'answers':[(q.id,q.answer) for q in ws.questions if question_owner(q)==owner and q.answer and not q.withdrawn]})
+            if name=='reference_mapping' and chunk_size==DEFAULT_FIELD_CHUNK:
+                from bonus_agent.adaptive_review_packets import compact_reference_reviews
+                facets=compact_reference_reviews(facets,work,retained=lambda f:facet_key(f) in cache)
             final_proofs=[];changed=False;resplit=False
-            for facet in facets:
+            for index,facet in enumerate(facets,1):
                 fid=facet['id'];task=name+'/review_facets/'+fid
-                actual_input={'identity':identity,'reviewer':checker.name,'node':name,'facet':facet,
-                              'answers':[(q.id,q.answer) for q in ws.questions if question_owner(q)==owner and q.answer and not q.withdrawn]}
-                key=fingerprint(actual_input);state.setdefault('task_inputs',{})[task]=key;state.setdefault('task_owners',{})[task]=owner
+                mapping_progress.update(prefix=task+'/',position=index,total=len(facets),kind=facet['kind'])
+                key=facet_key(facet)
+                state.setdefault('task_inputs',{})[task]=key
+                state.setdefault('task_owners',{})[task]=owner
                 old=cache.get(key,{})
                 old_response=old.get('response')
                 actual_record=next((e for e in reversed(state.get('events',[])) if e.get('node')==task+'/独立复核' and e.get('status')=='PASS'
@@ -2039,6 +2052,7 @@ def run_chain(llm,paths,out,*,scenario,period=None,answers=None,resume=True,max_
                     event(task+'/重验',True,{'review_input':key,'receipt':proof['response_digest'],'action':'相同片段与实际依赖/原件/财务版本未改变，保留实际独立审核回执'})
                 else:
                     criteria={
+                        'small_table':'只核对此一张小表。结合真实表头逐列核对字段、类型、空值、原始单位和列号，再核对表的用途、原文粒度、取数范围、聚合和外键关系。不得擅加限制或修改其他表。assessment分别说明取数和关联依据。跨表一致性另行核验。',
                         'fields':'逐个核对本片段真实字段、物理列/重复表头、类型、原始单位、空值、缺列依据、是否忠实保存原始值。不得擅加数值限制。已确认主键及其他真实字段仅作只读依赖。',
                         'structure':'核对本实际数据集的业务用途、原文定义的对象粒度、实际聚合与外键关系及来源之间的兼容性。程序已检查物理行范围、表头列和重复记录；只有发现违反原文的实际业务差异才提交补丁。不是人员金额或派生指标计算。',
                         'source':'只核对指定实际物理来源是否对应本期业务对象、原文要求的筛选、排除、完整记录范围和有效表头。其他来源数组元素仅保留真实下标，只读。不要重复程序已经验证的行数和正确字段；只有具体原文/源表反例才报告差异。',
@@ -2057,6 +2071,8 @@ def run_chain(llm,paths,out,*,scenario,period=None,answers=None,resume=True,max_
                         criteria+=' program_verified_scope_equivalences含程序独立从当前实际原件逐物理行重算的完整主集合。核对实际全部期间、排除条件及真实成员指纹；不得以旧说明适用月份或其他阶段的规则再过滤真实合格行。若有不在证明中的真实排除原文，必须指出具体原文和实际受影响记录。'
                     if facet['input'].get('actual_primary_key_bindings'):
                         criteria+=' actual_primary_key_bindings列出当前完整合同所有真实主键字段及其实际物理列、关联原文；只读，不把其他分片未显示的主键误作缺失。'
+                    if facet['input'].get('duplicate_key_observations'):
+                        criteria+=' duplicate_key_observations对本期实际入选明细替换同名键，逐表给出真实命中数。先核对原文、用户答复及业务含义。多张独立来源都只完整支持同一列且无反例时，不因重名或样例值不同重复提问。只覆盖部分对象的清单不要求全匹配。如有明确相反原文、不同来源支持不同列或证据不足，列出矛盾和实际影响，不按多数或旧数字拍板。'
                     if facet['input'].get('actual_same_header_field_roles'):
                         criteria+=' actual_same_header_field_roles明确同一实际表头各物理列及每个字段是否主键。非主键辅助字段可以保留不同原始列供实际原文比较，不能把辅助列改成主键列来替代正确的主键；actual_comparison_rules保留真实选择与比较列，记录的旧项目数量不是新材料验收目标。若真实主键错误，应提出该主键所在片段或全局的真实反例，不改另一辅助字段来代替它。'
                     if facet['input'].get('actual_unpivot_label_values'):
@@ -2072,9 +2088,10 @@ def run_chain(llm,paths,out,*,scenario,period=None,answers=None,resume=True,max_
                             # facet. Split the actual field/rule group, not the
                             # same full contract or its financial formula.
                             too_large=isinstance(exc,LLMError) and 'finish_reason=length' in str(exc) or isinstance(exc,ProgramError) and exc.details.get('failure_code')=='context_budget'
-                            if too_large and ((facet['kind']=='fields' and chunk_size>1) or (facet['kind']=='global' and rule_chunk>1 and len(facet['rule_ids'])>1)):
+                            if too_large and ((facet['kind'] in ('fields','small_table') and chunk_size>1) or (facet['kind']=='global' and rule_chunk>1 and len(facet['rule_ids'])>1)):
                                 old_sizes=(chunk_size,rule_chunk)
-                                if facet['kind']=='fields':chunk_size=max(1,chunk_size//2)
+                                if facet['kind'] in ('fields','small_table'):
+                                    chunk_size=max(1,chunk_size//2)
                                 else:rule_chunk=max(1,rule_chunk//2)
                                 split_count+=1;resplit=True;save_pending();event(task+'/细分',True,{'actual_protocol':getattr(exc,'protocol_details',{}),'before':old_sizes,'after':[chunk_size,rule_chunk],
                                     'action':'实际原文和合同不变，按更小字段/规则片段重新复核；保留未改变的实际回执'});break
@@ -2082,7 +2099,16 @@ def run_chain(llm,paths,out,*,scenario,period=None,answers=None,resume=True,max_
                         if inquiries:=unresolved_questions(response):
                             from bonus_agent.adaptive_questions import verified_question_evidence
                             from bonus_agent.adaptive_review_packets import verified_wide_view_question
-                            observed=[verified_wide_view_question(catalog,state,name,q,verified_question_evidence(catalog,q.get('evidence') or q.get('source') or []),label) for q in inquiries]
+                            citations=[verified_question_evidence(catalog,q.get('evidence') or q.get('source') or []) for q in inquiries]
+                            if not rejected and name=='reference_mapping' and facet['input'].get('duplicate_key_observations'):
+                                from bonus_agent.source_proofs import duplicate_key_review_feedback
+                                feedback=duplicate_key_review_feedback(inquiries,citations,facet['input']['duplicate_key_observations'])
+                                if feedback:
+                                    rejected[fingerprint(feedback)]=feedback
+                                    local_feedback=dump(feedback)
+                                    event(task+'/同名列实测反馈',False,feedback)
+                                    continue
+                            observed=[verified_wide_view_question(catalog,state,name,q,claims,label) for q,claims in zip(inquiries,citations)]
                             if observed and all(observed):
                                 signature=fingerprint({'technical_wide_view':observed});feedback={'actual_already_bound_views':observed,
                                     'action':'当前完整候选已经逐实际物理列展开，不需财务选择内部宽表/长表结构。按真实转换后的标签和值独立复核当前候选；真实业务问题另列。'}

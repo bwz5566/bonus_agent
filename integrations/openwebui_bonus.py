@@ -1,7 +1,7 @@
 """
 title: 奖金核算用户确认
 description: 从奖金服务获取当前问题或总额，只提交聊天用户亲自核对的决定。
-version: 1.0.0
+version: 1.1.0
 requirements: httpx
 """
 
@@ -48,6 +48,14 @@ async def _request(valves, user_id, case_id, action, **fields):
     if result.get("case_id") != case_id:
         raise ValueError("wrong case")
     return result
+
+
+def _suggestion_line(value):
+    """Render untrusted advice as a single line, never as markup or form data."""
+    if not isinstance(value, str) or len(value) > 1600:
+        return ""
+    line = "".join(c if c.isprintable() else " " for c in value).strip()
+    return line.translate(str.maketrans("<>&[]`*~_|\\", "＜＞＆［］｀＊～＿｜＼"))
 
 
 def _answer(text, options):
@@ -164,6 +172,10 @@ class Tools:
                     )
                 if len(evidence) > 4:
                     parts.append(f"共 {len(evidence)} 处依据，此处显示前 4 处。可取消并查看案卷原件。")
+                suggestion = _suggestion_line(card.get("agent_suggestion"))
+                if suggestion:
+                    parts.append("Agent 建议（仅供参考，尚未采纳）　" + suggestion)
+                    parts.append("请核对原件后亲自作答。只有你填写并确认的内容才会生效。")
                 parts.extend(f"{i}）{opt}" for i, opt in enumerate(options, 1))
                 hint = (
                     "请填选项序号"

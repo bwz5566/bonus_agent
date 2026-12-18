@@ -69,6 +69,34 @@ def _current(cases, cid, meta, roles):
     return card
 
 
+def question_suggestion(directory, version, question_ids):
+    """Optional display text only. Ignore malformed, unrelated and obsolete drafts."""
+    path = directory / "agent_suggestion.json"
+    try:
+        if path.is_symlink() or not path.is_file():
+            return None
+        with path.open("rb") as stream:
+            raw = stream.read(16385)
+        if len(raw) > 16384:
+            return None
+        draft = json.loads(raw.decode("utf8"))
+    except (OSError, ValueError, RecursionError):
+        return None
+    if (
+        not isinstance(draft, dict)
+        or set(draft) != {"version", "question_id", "text"}
+        or draft["version"] != version
+        or not isinstance(draft["question_id"], str)
+        or draft["question_id"] not in question_ids
+        or not isinstance(draft["text"], str)
+        or not 1 <= len(draft["text"]) <= 1600
+    ):
+        return None
+    # A suggestion must never start a new option line or override text direction.
+    text = "".join(c if c.isprintable() else " " for c in draft["text"]).strip()
+    return (draft["question_id"], text) if text else None
+
+
 def decide(cases, data):
     from bonus_agent.web import _save_form_answers
 
@@ -108,6 +136,11 @@ def decide(cases, data):
         with cs.case_lock(out):
             card = _current(cases, cid, meta, roles)
             if data.get("action") == "preview":
+                # The signed response covers the advice, but a model edit cannot
+                # change a human decision receipt or supply an answer at commit.
+                if card["kind"] == "answer" and cases.can_share(meta, cases.actor()):
+                    if suggestion := question_suggestion(out.parent, card["version"], {card["question_id"]}):
+                        card["agent_suggestion"] = suggestion[1]
                 return card
             if data.get("action") != "commit" or data.get("receipt") != card["receipt"]:
                 raise ValueError("材料、问题或金额版本已变化，请重新核对。")

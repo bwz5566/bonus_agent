@@ -41,6 +41,8 @@ def test_worker_discovery_and_chat_handoff(tmp_path, monkeypatch, dispatch):
             fields = progress.json()["fields"]
             assert token not in live and token not in progress.text
             assert "本步等待还剩" in fields["title"] and "本步等待还剩" in live
+            assert st["node_claimed"] and st["remaining_seconds"] > 0
+            assert "已领取" in fields["message"] and "已领取" in st["progress"]
             assert fields["message"] in live
             if dispatch:
                 assert "常驻 Agent" in fields["message"] and "原聊天中继续" not in live
@@ -138,6 +140,9 @@ def test_only_attached_worker_can_pause_current_node(tmp_path, monkeypatch):
                 assert job.external.condition.wait_for(lambda: job.external.pending, timeout=25)
             st = peer.call("bonus_status", case_id=cid)
             assert st["status"] == "AWAITING_AGENT" and not st["worker_attached"]
+            assert not st["node_claimed"] and "尚未领取" in st["progress"]
+            assert st["remaining_seconds"] > 0 and st["waiting_seconds"] >= 0
+            assert not peer.call("bonus_status", case_id=cid)["node_claimed"]
             args = dict(**run, node_id=st["node_id"], worker_id="a" * 32, reason="usage_unknown")
             assert "尚未领取" in peer.call("bonus_worker_pause", error=True, **args)
             node = peer.call("bonus_next_node", **run, worker_id=args["worker_id"])
@@ -230,3 +235,26 @@ def test_read_when_node_appears_between_last_poll_and_status():
         result = cases.node("cid", "run", "read", node_id="", offset=0)
     assert result["packet"] == full["packet"]
     assert result["requirements"] == full["requirements"]
+
+
+def test_claim_belongs_to_one_node_and_does_not_extend_the_deadline():
+    import time
+    from types import SimpleNamespace
+    from bonus_agent.external_author import NodeChannel
+
+    job = Job("b" * 12, "ops")
+    channel = NodeChannel(SimpleNamespace(agent=SimpleNamespace(agent_dispatch=True)), job)
+    deadline = time.monotonic() + 45
+    for key in ("one", "two"):
+        channel.pending = (dict(run_id=job.run_id, node_id=key, node="scope_mapping"), {}, "{}", deadline)
+        assert not channel.wait_status()["node_claimed"]
+        assert "销售" not in channel.wait_status()["progress"]  # No scenario assumptions.
+        assert "核算范围" in channel.wait_status()["progress"]
+        with pytest.raises(ValueError):
+            channel.read("bad", claim=True)
+        assert not channel.wait_status()["node_claimed"]
+        assert channel.read("", claim=True)["node_id"] == key
+        assert channel.wait_status()["node_claimed"]
+        assert channel.pending[3] == deadline
+    channel.response = {"done": True}
+    assert channel.wait_status() is None

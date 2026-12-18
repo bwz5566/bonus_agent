@@ -1,0 +1,175 @@
+"""The deployment tests never touch real services, credentials or case data."""
+
+import json
+from pathlib import Path
+import shutil
+import subprocess
+
+import pytest
+
+from tools import deploy_agent_worker as deploy
+
+
+@pytest.fixture
+def site(monkeypatch, tmp_path):
+    project = tmp_path / "app"
+    data = tmp_path / "data"
+    units = tmp_path / "units"
+    (project / ".venv/bin").mkdir(parents=True)
+    (project / ".venv/bin/python").touch()
+    (data / "cases").mkdir(parents=True)
+    (data / ".mcp.env").touch()
+    units.mkdir()
+    props = dict(
+        User="ai",
+        WorkingDirectory=str(project),
+        ActiveState="active",
+        MainPID="902",
+        EnvironmentFiles=f"{data / '.mcp.env'} (ignore_errors=no)",
+        ExecStart=f"{{ path={project}/.venv/bin/bonus-agent ; argv[]={project}/.venv/bin/bonus-agent "
+        f"serve --data {data} --host 127.0.0.1 --port 18080 --mcp-user ops ; }}",
+    )
+    commands = []
+
+    def prop(service, key):
+        if service == deploy.WORKER:
+            return {
+                "FragmentPath": "",
+                "DropInPaths": "",
+                "ActiveState": "inactive",
+                "UnitFileState": "",
+            }[key]
+        return props[key]
+
+    def invoke(*cmd):
+        commands.append(cmd)
+        if cmd[0] == "install":
+            f = Path(cmd[-1])
+            f.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copyfile(cmd[-2], f)
+        if cmd[0] == "unlink":
+            Path(cmd[-1]).unlink()
+
+    monkeypatch.setattr(
+        deploy.subprocess, "run", lambda *a, **kw: subprocess.CompletedProcess([], 0)
+    )
+    monkeypatch.setattr(deploy, "prop", prop)
+    monkeypatch.setattr(deploy, "privileged", invoke)
+    monkeypatch.setattr(deploy, "check_local", lambda *args: None)
+    monkeypatch.setattr(deploy, "wait_ready", lambda service: None)
+    monkeypatch.setattr(deploy, "PROJECT", project)
+    monkeypatch.setattr(deploy, "UNITS", units)
+    return data, units, props, commands
+
+
+def test_check_only_and_apply(site, monkeypatch, capsys):
+    data, units, props, commands = site
+    read = Path.read_text
+
+    def deny_secret(self, *args, **kwargs):
+        assert self.name != ".mcp.env"
+        return read(self, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "read_text", deny_secret)
+    assert deploy.main([]) == 0
+    assert not commands and not list(units.iterdir())
+    assert deploy.main(["--apply", "--author-limit", "120000"]) == 0
+    service = (units / deploy.WORKER).read_text(encoding="utf8")
+    assert (
+        "User=ai" in service
+        and "--watch" in service
+        and "--author-limit 120000" in service
+    )
+    assert "UnsetEnvironment=BONUS_DECISION_TOKEN BONUS_OPENWEBUI_USER_ID" in service
+    assert "18081" not in service and "listen" not in service.lower()
+    assert f"EnvironmentFile={data}/.mcp.env" in service
+    assert (data / ".mcp.env").stat().st_size == 0
+    assert not (units / deploy.SERVER).exists()
+    assert ("systemctl", "restart", deploy.SERVER) in commands
+    assert ("systemctl", "restart", deploy.WORKER) in commands
+    assert "argv[]" not in capsys.readouterr().out
+
+
+@pytest.mark.parametrize(
+    "record", [{"status": "running"}, {"status": "other"}, "malformed"]
+)
+def test_no_changes_if_running_or_uncertain(site, record):
+    data, units, _, commands = site
+    case = data / "cases" / "0123456789ab"
+    case.mkdir()
+    (case / "task.json").write_text(
+        json.dumps(record) if isinstance(record, dict) else record
+    )
+    assert deploy.main(["--apply", "--author-limit", "200"]) != 0
+    assert not commands and not list(units.iterdir())
+
+
+def test_refuses_existing_custom_service(site):
+    _, units, _, commands = site
+    worker = units / deploy.WORKER
+    worker.write_text("handwritten")
+    assert deploy.main(["--apply", "--author-limit", "200"]) != 0
+    assert not commands and worker.read_text() == "handwritten"
+
+
+def test_wrong_port_and_directory_fail_closed(site):
+    _, _, props, commands = site
+    props["ExecStart"] = props["ExecStart"].replace("18080", "8000")
+    assert deploy.main(["--apply", "--author-limit", "200"]) != 0
+    props["WorkingDirectory"] += "-elsewhere"
+    assert deploy.main([]) != 0
+    assert not commands
+
+
+def test_failure_restores_previous_unit_files(site, monkeypatch):
+    _, units, _, _ = site
+    assert deploy.main(["--apply", "--author-limit", "300"]) == 0
+    before = {p: p.read_bytes() for p in units.rglob("*") if p.is_file()}
+
+    def fail(service):
+        if service == deploy.WORKER:
+            raise deploy.Blocked("worker unavailable")
+
+    monkeypatch.setattr(deploy, "wait_ready", fail)
+    assert deploy.main(["--apply", "--author-limit", "400"]) != 0
+    assert {p: p.read_bytes() for p in units.rglob("*") if p.is_file()} == before
+
+
+def test_command_failure_does_not_log_process_output(monkeypatch, capsys):
+    def fail(*args, **kwargs):
+        return subprocess.CompletedProcess([], 1, "private", "secret")
+
+    monkeypatch.setattr(subprocess, "run", fail)
+    with pytest.raises(deploy.Blocked) as exc:
+        deploy.prop(deploy.SERVER, "ExecStart")
+    assert "private" not in str(exc.value) and "secret" not in str(exc.value)
+    assert not capsys.readouterr().out
+
+
+def test_new_job_during_sudo_prevents_restart(site, monkeypatch):
+    data, units, _, commands = site
+
+    def authenticate(*args, **kwargs):
+        case = data / "cases" / "0123456789ab"
+        case.mkdir()
+        (case / "task.json").write_text('{"status":"running"}')
+        return subprocess.CompletedProcess([], 0)
+
+    monkeypatch.setattr(subprocess, "run", authenticate)
+    assert deploy.main(["--apply", "--author-limit", "200"]) != 0
+    assert not commands and not list(units.iterdir())
+
+
+def test_explicit_limit_and_repeat_update(site):
+    data, units, _, commands = site
+    with pytest.raises(SystemExit):
+        deploy.main(["--apply"])
+    assert not commands
+    case = data / "cases" / "0123456789ab"
+    case.mkdir()
+    (case / "task.json").write_text('{"status":"done"}')
+    for _ in range(2):
+        assert deploy.main(["--apply", "--author-limit", "12345"]) == 0
+    assert len([cmd for cmd in commands if cmd[0] == "install"]) == 3
+    dispatch = units / (deploy.SERVER + ".d") / "worker-dispatch.env"
+    assert "BONUS_AGENT_DISPATCH=1" in dispatch.read_text()

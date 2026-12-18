@@ -712,8 +712,21 @@ def source_rule_review_instructions(packet):
         focused.append('仅带input_checklist的行已核实为取数清单。按原文完整保留各资料和字段，使用source/binding，不把名称连接符编成算式。accounting_scope若存在，是所选期间与本批明确范围一致的原文证据，不因取数指令里的相对时间把主核算期再前移。真实历史基数、比较或回溯规则仍需独立落实，材料有冲突时指出原文和影响。')
     if isinstance(units,dict) and any(u.get('readonly_report_answer') for u in units.values() if isinstance(u,dict)):
         focused.append('readonly_report_answer由当前原件明确的原始报表列和实际用户只读答复证明。整条答复均属报表输出义务，包括所指物理列、仅使用已核验入选行、唯一值和冲突不猜；不把其中“读取/原始行/核算”等局部词语拆到上游主集合或资金计算，不据此新增金额或改批准。实际报表字段仍须按原件独立证明。')
-    if isinstance(units,dict) and any(u.get('question_execution_route_version') for u in units.values() if isinstance(u,dict)):
-        focused.append('真实财务答复的权威文本、范围、答复者和原始提问位置不可改写；提问所在节点不等于所有语句的执行责任。对各实际业务义务按其真正执行层分别登记level/operation，不得遗漏或把有效答复变成背景。纯数值或没有独立动作的选择保留已有业务上下文。reference_coefficient_answer_consumer为程序按当前物理来源、实际列名、原制度分档表及原规则交叉核对的同一参考系数消费关系，归coefficient_policy而非项目基础值层；该证明不决定具体部门、档位或计算结果。核对完整答复，依据实际原件补充独立义务；不将原始比率直接当系数。')
+    answers=[u for u in units.values() if isinstance(u,dict) and u.get('question_execution_route_version')
+             and not u.get('superseded_entirely')] if isinstance(units,dict) else []
+    if answers:
+        focused.append('财务答复的原文、范围、答复者和提问位置不可改写。提问所在节点不等于所有语句的执行责任。按每项真实义务分别登记level/operation，纯数值或没有独立动作的选择保留原业务上下文。核对完整答复和实际原件，不遗漏独立义务，不将原始比率直接当系数。')
+    if any(u.get('reference_coefficient_answer_consumer') for u in answers):
+        focused.append('仅对标有reference_coefficient_answer_consumer的答复，程序已交叉核对物理来源、实际列名、原制度分档表和原规则。同一参考系数消费关系归coefficient_policy。此证明不决定具体部门、档位或金额。')
+    # Follow the same answer eligibility as executable routing. Mentioning
+    # a column or a page alone cannot establish which table a record uses.
+    from bonus_agent.adaptive_questions import answer_route_flexible
+    if any(not any(u.get(k) for k in ('reference_coefficient_answer_consumer','readonly_report_answer','role_category_alias_authority'))
+           and answer_route_flexible(u) for u in answers):
+        focused.append(
+            '对可逐条判断的答复，结合整段原文区分取数与计奖。只指定从哪个文件、页、表或字段取数，用level=source、operation=binding、kind=policy。关联完整性检查可用kind=validation。'
+            '若根据主对象的实际取值决定适用哪张计奖表、制度页或档位，选择条件和对应关系用level=primary、operation=calculation、kind=policy。保留联合条件及每条对应关系，不能因写了列号或页码就当作物理定位。独立的字段绑定、参数、公式仍各自登记。'
+            '若另要求核实上述计奖条件未列的组合，单列level=primary、operation=validation、kind=validation。按实际对象核实，不猜默认档位或擅自排除。')
     if isinstance(units,dict) and any(isinstance(u,dict) and u.get('current_recipient_share_branch_proof') for u in units.values()):
         focused.append('current_recipient_share_branch_proof给出本期真实名单全量检查：原文所说空比例且多个不同姓名条件的实际命中为0。保留原文中的真实条件、单名与空名口径和后续财务确认义务；当前不选择多人均分或首人，不就未发生的情况重复问财务。若后续实际项目数据触发该条件，才提供真实行、影响金额及可回答选项。')
     for key,content in guidance.items():

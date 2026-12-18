@@ -6,6 +6,7 @@ import argparse
 import asyncio
 import hashlib
 import json
+import math
 import os
 from pathlib import Path
 import re
@@ -30,9 +31,14 @@ def digest(value):
 
 
 def event(**fields):
-    print(
-        json.dumps(dict(time=time.strftime("%Y-%m-%d %H:%M:%S"), **fields), ensure_ascii=False), flush=True
-    )
+    print(json.dumps(dict(time=time.strftime("%Y-%m-%d %H:%M:%S"), **fields), ensure_ascii=False), flush=True)
+
+
+class _StatusChanged(Exception):
+    """A fresh authenticated status supersedes an obsolete run or node."""
+
+    def __init__(self, status):
+        self.status = status
 
 
 class BudgetPause(Pause):
@@ -129,17 +135,49 @@ class Driver:
         self.last = None
         self.worker_id = None
         self.source_profile = False
+        self.follow = False
+        self.deadline_key = None
+        self.deadline = None
 
     async def request(self, name, **args):
         if self.worker_id and name in {"bonus_next_node", "bonus_read_source", "bonus_submit_node"}:
             args["worker_id"] = self.worker_id
         if asyncio.current_task().cancelling():
             raise asyncio.CancelledError
-        data = await self.call(name, case_id=self.cid, **args)
+        started = time.monotonic()
+        try:
+            data = await self.call(name, case_id=self.cid, **args)
+        except TransportError as exc:
+            # A human can complete a decision between two polls, even while
+            # the previous next_node call is in flight. Never replay that call.
+            if self.follow and exc.tool_error and not exc.retryable and args.get("run_id"):
+                current = await self.request("bonus_status")
+                replaced = args.get("node_id") and (
+                    current.get("status") == "RUNNING"
+                    or current.get("node_id") not in (None, args["node_id"])
+                )
+                if (
+                    (current.get("task") or {}).get("run_id") != args["run_id"]
+                    or current["status"] not in ACTIVE
+                    or replaced
+                ):
+                    raise _StatusChanged(current) from None
+            raise
         if asyncio.current_task().cancelling():
             raise asyncio.CancelledError
         if data.get("case_id", self.cid) != self.cid:
             raise Pause("服务返回的案号不一致。")
+        if name in {"bonus_status", "bonus_next_node"} and data.get("node_id"):
+            seconds = data.get("remaining_seconds")
+            key = ((data.get("task") or {}).get("run_id", data.get("run_id")), data["node_id"])
+            if self.deadline_key != key:
+                self.deadline_key, self.deadline = key, None
+            if seconds is not None:
+                if type(seconds) not in (int, float) or not math.isfinite(seconds):
+                    raise Pause("节点剩余时间无效。")
+                # The server rounds up to full seconds. Allow a second for submission.
+                expiry = started + seconds - 2
+                self.deadline = expiry if self.deadline is None else min(self.deadline, expiry)
         return data
 
     async def packet(self, run_id, node):
@@ -222,14 +260,51 @@ class Driver:
         saved = self.log.data
         if saved.get("ack") == signature:
             raise Pause("服务重复返回已接收节点，停止重复提交。")
+        if self.deadline is not None and time.monotonic() >= self.deadline:
+            raise Pause("当前节点已到提交时限，未发起模型请求。")
         if saved.get("pending") == signature:
             answer = saved["candidate"]
         else:
+            from bonus_agent.node_author import NodeAuthor
+
+            # The initial page and each successful source read already validate
+            # the node. Only poll again for a new deadline or unverified retry.
+            check = self.deadline is None and bool(self.worker_id or self.source_profile)
+
+            async def before_request():
+                nonlocal check
+                if check:
+                    current = await self.request("bonus_status")
+                    task = current.get("task") or {}
+                    if current.get("controller") != "external" or bool(current.get("agent_dispatch")) != bool(
+                        self.worker_id
+                    ):
+                        raise Pause("节点编制方已变更，停止调用模型。")
+                    if current.get("status") == "AWAITING_AGENT" and not current.get("node_id"):
+                        raise Pause("服务未返回可核对的待办编号，停止追加编制。")
+                    if (
+                        current.get("status") != "AWAITING_AGENT"
+                        or task.get("run_id") != run_id
+                        or current.get("node_id") != keys["node_id"]
+                    ):
+                        raise _StatusChanged(current)
+                    if task.get("cancelled") or task.get("canceled"):
+                        raise Pause("任务已取消，停止编制。")
+                check = True
+                if self.deadline is not None and time.monotonic() >= self.deadline:
+                    raise Pause("节点剩余时间不足，停止追加编制。")
+                return self.deadline
 
             async def read_source(**params):
-                return await self.request("bonus_read_source", **keys, **params)
+                nonlocal check
+                source = await self.request("bonus_read_source", **keys, **params)
+                check = False
+                return source
 
-            answer = await self.author(node, read_source)
+            if isinstance(self.author, NodeAuthor):
+                answer = await self.author(node, read_source, before_request=before_request)
+            else:
+                answer = await self.author(node, read_source)
             if not isinstance(answer, dict) or not answer:
                 raise Pause("编制未返回完整候选。")
             if self.log.data["reserved"]:
@@ -239,6 +314,8 @@ class Driver:
             if repeats >= 3:
                 raise DuplicatePause("连续三个相同输入生成相同候选，请检查退回原因。")
             self.log.save(pending=signature, candidate=answer, pair=pair, repeats=repeats)
+        if self.deadline is not None and time.monotonic() >= self.deadline:
+            raise Pause("节点已到提交时限，停止提交。")
         reply = await self.request("bonus_submit_node", **keys, response=answer)
         if not reply.get("accepted") or any(reply.get(k) != v for k, v in keys.items()):
             raise Pause("未取得本节点接收回执。")
@@ -250,12 +327,19 @@ class Driver:
             submitted=self.log.data["submitted"] + 1,
         )
 
-    async def run(self, *, resume=False, start=False, expected_run=None):
+    async def run(self, *, resume=False, start=False, expected_run=None, follow=False):
+        # On older servers there is no dispatch queue. Observe a single case
+        # across decisions, without ever starting a job or answering a question.
+        if follow and (resume or start or expected_run):
+            raise Pause("单案跟随只能接收已经启动的任务。")
+        self.follow = follow
         st = await self.request("bonus_status")
         if st.get("controller") != "external":
             raise Pause("案卷由独立网页编制，未接管。")
         self.source_profile = st.get("source_profile") is True
         if st.get("agent_dispatch"):
+            if follow:
+                raise Pause("服务器已启用常驻 Agent，请使用 --watch，避免重复接单。")
             self.worker_id = self.log.data.get("worker_id") or secrets.token_hex(16)
             self.log.save(worker_id=self.worker_id)
         state = st["status"]
@@ -291,8 +375,18 @@ class Driver:
             state = st["status"]
         while True:
             task = st.get("task") or {}
-            if st.get("controller", "external") != "external" or task.get("run_id", run) != run:
+            if st.get("controller", "external") != "external" or (follow and st.get("agent_dispatch")):
                 raise Pause("本轮执行或编制方已变更，停止使用旧任务。")
+            if task.get("run_id", run) != run:
+                if not follow or st.get("controller") != "external" or st.get("case_id") != self.cid:
+                    raise Pause("本轮执行已变更，停止使用旧任务。")
+                # Only the authenticated case status can announce a replacement.
+                # Discard any previous candidate even if its node name is reused.
+                run = task.get("run_id")
+                self.source_profile = st.get("source_profile") is True
+                self.log.save(pending=None, candidate=None)
+            if st["status"] in ACTIVE and (task.get("cancelled") or task.get("canceled")):
+                raise Pause("任务已取消，停止编制。")
             state = st["status"]
             budget = st.get("budget", {})
             if "remaining" in budget:
@@ -318,6 +412,14 @@ class Driver:
                     submitted=self.log.data["submitted"],
                 )
             if state not in ACTIVE:
+                if follow and state in HUMAN | {"READY_TO_RESUME", "APPROVED"}:
+                    # No model calls while the user decides. Re-read the run
+                    # identity from the authenticated status, not a chat message.
+                    await asyncio.sleep(self.poll * 5)
+                    st = await self.request("bonus_status")
+                    if st.get("controller") != "external" or st.get("agent_dispatch"):
+                        raise Pause("编制方已变更，停止本机跟随。")
+                    continue
                 if state == "OK":
                     version = st["version"]
                     summary = await self.request("bonus_result", view="summary", version=version)
@@ -330,14 +432,34 @@ class Driver:
                 return st
             if not run:
                 raise Pause("缺少运行编号。")
-            node = await self.request("bonus_next_node", run_id=run)
+            requested_at = time.monotonic()
+            try:
+                node = await self.request("bonus_next_node", run_id=run)
+            except _StatusChanged as changed:
+                st = changed.status
+                continue
             if node["status"] == "AWAITING_AGENT" and ("requirements" in node or "json_part" in node):
                 try:
                     await self.submit(run, node)
-                except (TransportError, ConnectionError):
-                    # A lost reply may have been accepted. Never cancel another node.
-                    raise
+                except _StatusChanged as changed:
+                    st = changed.status
+                    continue
                 except Exception as exc:
+                    # A lost reply may have been accepted. Only an explicit
+                    # rejection for our still-pending node can end that wait.
+                    if isinstance(exc, ConnectionError):
+                        raise
+                    if isinstance(exc, TransportError):
+                        if exc.retryable or not exc.tool_error or not self.worker_id:
+                            raise
+                        current = await self.request("bonus_status")
+                        if (
+                            current.get("status") != "AWAITING_AGENT"
+                            or (current.get("task") or {}).get("run_id") != run
+                            or current.get("node_id") != node.get("node_id")
+                            or not current.get("worker_attached")
+                        ):
+                            raise
                     if self.worker_id and node.get("run_id") == run and node.get("node_id"):
                         from bonus_agent.llm import LLMError, RunBudgetError
 
@@ -364,8 +486,16 @@ class Driver:
                     raise
                 st = await self.request("bonus_status")
             elif node["status"] == "RUNNING":
-                await asyncio.sleep(self.poll)
-                st = node
+                # bonus_next_node already waits up to three seconds. Count
+                # that time toward the polling interval, not in addition to it.
+                delay = self.poll - (time.monotonic() - requested_at)
+                if delay > 0:
+                    await asyncio.sleep(delay)
+                st = (
+                    await self.request("bonus_status")
+                    if follow and (node.get("task") or {}).get("run_id", run) != run
+                    else node
+                )
             else:
                 st = await self.request("bonus_status")
 
@@ -384,12 +514,27 @@ async def client_session(args, cid, expected_run=None):
     folder = Path(args.state_dir) / digest(endpoint.url)[:24]
     with Journal(folder, cid, args.author_limit) as journal:
         author = build_author(args, journal)
-        for retry in range(6):
+        # A successful status read resets intermittent status failures, but
+        # must not mask repeated failures of a different RPC (e.g. submit).
+        failures = {}
+        while True:
+            rpc = "connect"
             try:
                 async with MCPTransport(args.url, allow_lan=args.allow_lan) as client:
-                    agent = Driver(client.call, author, journal, poll=args.poll)
+
+                    async def call(name, **params):
+                        nonlocal rpc
+                        rpc = name
+                        result = await client.call(name, **params)
+                        failures.pop(name, None)
+                        return result
+
+                    agent = Driver(call, author, journal, poll=args.poll)
                     result = await agent.run(
-                        resume=args.resume, start=args.start, expected_run=expected_run
+                        resume=args.resume,
+                        start=args.start,
+                        expected_run=expected_run,
+                        follow=getattr(args, "follow", False),
                     )
                     state = result["status"]
                     if state == "FAILED" and not result.get("error"):
@@ -418,8 +563,10 @@ async def client_session(args, cid, expected_run=None):
                     event(case=cid, author_used=journal.data["used"], **report)
                     return state
             except TransportError as exc:
-                if not exc.retryable or retry == 5:
+                retry = failures.get(rpc, 0)
+                if not exc.retryable or retry >= 5:
                     raise
+                failures[rpc] = retry + 1
                 event(case=cid, retry=retry + 1, action="连接中断，将从服务端核对当前任务及节点。")
                 await asyncio.sleep(min(30, 2**retry))
 
@@ -447,6 +594,11 @@ async def watch(args):
                 await asyncio.sleep(delayed)
                 continue
             for cid, (run_id, task) in list(workers.items()):
+                # A new id is authoritative. An empty queue by itself can
+                # also mean successful completion while export is in flight.
+                # Keep the slot until the old writer settles its last call.
+                if cid in jobs and jobs[cid] != run_id and not task.done() and not task.cancelling():
+                    task.cancel()
                 if task.done() and (
                     jobs.get(cid) != run_id or (not task.cancelled() and task.result() == "TRANSPORT_RETRY")
                 ):
@@ -491,6 +643,11 @@ def main():
     action = parser.add_mutually_exclusive_group()
     action.add_argument("--resume", action="store_true", help="按已授权检查点恢复，拒绝盲重试")
     action.add_argument("--start", action="store_true", help="仅当 READY 时按当前版本启动一次")
+    action.add_argument(
+        "--follow",
+        action="store_true",
+        help="仅跟随本案已启动的外部任务，业务确认时只读等待，适用于未启用常驻派发的服务",
+    )
     parser.add_argument("--model", default="deepseek-flash")
     parser.add_argument("--author-limit", type=int, required=True, help="每案本地累计编制 token 额度")
     parser.add_argument("--state-dir", type=Path, default=Path.home() / ".bonus-agent" / "workers")
@@ -498,7 +655,7 @@ def main():
     parser.add_argument("--allow-lan", action="store_true")
     parser.add_argument("--poll", type=int, default=3, choices=range(1, 61), metavar="1-60")
     args = parser.parse_args()
-    if args.author_limit <= 0 or (args.watch and (args.resume or args.start)):
+    if args.author_limit <= 0 or (args.watch and (args.resume or args.start or args.follow)):
         parser.error("需要正数额度。常驻模式只领取已启动的任务。")
     if args.case and not re.fullmatch("[a-f0-9]{12}", args.case):
         parser.error("请提供服务端返回的 12 位案卷编号。")

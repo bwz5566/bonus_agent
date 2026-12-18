@@ -226,7 +226,7 @@ class AgentCases:
                     elif attached != worker_id:
                         raise ValueError("本轮已有其他 Agent 或尚未领取，不能跨进程提交。")
                 if operation == "read":
-                    data = job.external.read(**fields)
+                    data = job.external.read(**fields, claim=True)
                     if data:
                         return dict(case_id=cid, status="AWAITING_AGENT", **data)
                     if not self.service.runner.running(cid) or time.monotonic() >= deadline:
@@ -244,7 +244,7 @@ class AgentCases:
                     return job.external.pause(**fields)
                 else:
                     raise ValueError("未知的节点操作。")
-            time.sleep(0.1)
+            job.external.wait_for_node(min(0.5, max(0.0, deadline - time.monotonic())))
 
     def _access(self, cid):
         self.actor()
@@ -294,15 +294,11 @@ class AgentCases:
             job = self.service.runner.jobs[cid]
             if dispatched:
                 result["worker_attached"] = bool(getattr(job, "worker_id", None))
-            if job.external and (pending := job.external.read()):
+            if job.external and (pending := job.external.wait_status()):
                 return dict(
                     result,
                     status="AWAITING_AGENT",
                     **pending,
-                    progress=(
-                        f"等待常驻 Agent 提交节点 {pending['node']}。"
-                        if dispatched else job.message
-                    ),
                     next_action=(
                         "已启用常驻 Agent。聊天端只查进度，不要重复编制或启动。若进度没有变化，请检查常驻进程。"
                         if dispatched else "调用 bonus_next_node 领取当前编制任务，查证原件后提交候选。"

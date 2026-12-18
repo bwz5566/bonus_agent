@@ -322,6 +322,9 @@ def test_real_progressive_family_replans_split_category_and_amount_then_binds_ph
             assert '/tier_binding/' in name
             assert data['rules']['r1']['quote']==rules['r1']['quote']
             assert data['source_binding_proof']['mode']=='table_age'
+            actual=data['actual_combinations']
+            assert category in actual['selectors'] and age in actual['selectors']
+            assert sum(g['count'] for g in actual['groups'])==len(p.basis()['projects'])
             v=deepcopy(binding)
         validate(v)
         state['specs'][name]=deepcopy(v)

@@ -321,3 +321,87 @@ def test_invalid_group_columns_cannot_call_tool(monkeypatch, cols):
     assert asyncio.run(author(dict(NODE, node="scope_mapping", source_profile=True), no_read)) == {
         "coverage": "ok"
     }
+
+
+@pytest.mark.parametrize("source", ["Rans_q-890af0cbe987", "Rans_q1", "Rrev_v2", "Rimg_0123abcd", "T1R2", "S3C1", "R9P2"])
+def test_catalogue_block_source(monkeypatch, source):
+    author, calls, _, _ = make_author(
+        monkeypatch, json.dumps({"read_source": {"source": source}}), '{"units":[]}'
+    )
+    reads = []
+
+    async def read(**args):
+        reads.append(args["source"])
+        return {"source": args["source"], "text": "该案已确认的原文"}
+
+    assert asyncio.run(author(NODE, read)) == {"units": []}
+    assert reads == [source]
+    assert "该案已确认的原文" in str(calls[1]["messages"])
+
+
+@pytest.mark.parametrize("query", [
+    {"source": "Rans_"}, {"source": "Rans_q1:2"}, {"source": "Rans_../q1"},
+    {"source": "Rans_q1", "node_id": "other"}, {"source": "Rans_q1", "group_columns": [1]},
+    {"source": "T1R2", "group_columns": [1]}, {"source": "S0"}, {"source": "S1R0"},
+])
+def test_non_catalogue_source_or_grouping_a_block_is_rejected(monkeypatch, query):
+    author, _, _, _ = make_author(monkeypatch, json.dumps({"read_source": query}), '{"units":[]}')
+    node = dict(NODE, node="scope_mapping", source_profile=True)
+    assert asyncio.run(author(node, no_read)) == {"units": []}
+
+
+@pytest.mark.parametrize(("query", "hint"), [
+    ({"source": "T1", "group_columns": [3]}, "R2C3"),
+    ({"source": "T1", "group_columns": [1], "start": 5}, "只有 2 行"),
+])
+def test_real_profile_read_error_corrected_within_node(monkeypatch, query, hint):
+    from bonus_agent.agent_transport import TransportError
+    from bonus_agent.external_author import NodeChannel
+
+    author, calls, _, charges = make_author(
+        monkeypatch,
+        json.dumps({"read_source": query}),
+        '{"read_source":{"source":"T1","start":2,"group_columns":[1]}}',
+        '{"units":[]}',
+    )
+    node = dict(NODE, node="scope_mapping", source_profile=True)
+    channel = NodeChannel(Obj(), Obj(cancel=False))
+    channel.pending = ({"node_id": "pending"}, {}, "{}", float("inf"))
+    channel.catalog = Obj(sheets={}, tables={"T1": Obj(rows=[["名称", "金额", "其他"], ["甲", 10]])})
+
+    async def read(**args):
+        try:
+            return channel.source("pending", **args)
+        except ValueError as exc:
+            raise TransportError(f"Error executing tool bonus_read_source: {exc}", tool_error=True)
+
+    assert asyncio.run(author(node, read)) == {"units": []}
+    assert hint in str(calls[1]["messages"])
+    assert "read_error" in str(calls[1]["messages"])
+    assert "甲" in str(calls[2]["messages"])
+    assert charges == [49] * 3
+
+
+@pytest.mark.parametrize(("message", "retryable"), [
+    ("未获本案访问权限。请在案卷页面确认授权。", False),
+    ("节点已更新，请重新读取当前节点。", False),
+    ("未授权访问分组。", False),
+    ("明细过多，请缩小分页范围或在网页查看完整底稿。", True),
+    ("Error executing tool bonus_status: 仅支持本节点原件的 S、T、R 编号。", False),
+    ("T2 不存在 R2C3，无法完整计数，请核对列号及该行宽度。", False),
+])
+def test_unrelated_source_failures_never_become_evidence(monkeypatch, message, retryable):
+    from bonus_agent.agent_transport import TransportError
+
+    author, calls, _, charges = make_author(
+        monkeypatch, '{"read_source":{"source":"T1","group_columns":[3]}}', '{"units":[]}'
+    )
+    failure = TransportError(message, tool_error=True, retryable=retryable)
+
+    async def read(**args):
+        raise failure
+
+    with pytest.raises(TransportError) as exc:
+        asyncio.run(author(dict(NODE, node="scope_mapping", source_profile=True), read))
+    assert exc.value is failure
+    assert len(calls) == len(charges) == 1

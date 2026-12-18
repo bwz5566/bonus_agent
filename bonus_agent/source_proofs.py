@@ -25,8 +25,20 @@ def execute_key_comparison(cat,datasets,inputs,population,period,rule,*,field,al
     explicitly selected actual reference fields. There is no assumed key
     arity, count target, award name, header spelling, or fixed column.
     """
-    rid=rule['id'];keys=population['keys'];main_id=population['dataset'];main=datasets[main_id]
+    return _measure_source_keys(cat,datasets,inputs,population,period,rule,field=field,
+                                alternatives=alternatives,references=references,
+                                selected_label=selected_label,expected_header=expected_header,require_full=True)
+
+
+def _measure_source_keys(cat,datasets,inputs,population,period,rule,*,field,alternatives,references,
+                         selected_label,expected_header=None,require_full=False,reference_scopes=None):
+    rid=rule['id'] if rule is not None else None
+    keys=population['keys']
+    main_id=population['dataset']
+    main=datasets[main_id]
     def fail(msg,*,owner='reference_mapping',**detail):
+        if rule is None:
+            raise ProgramError(msg,owner=owner,kind='binding',details=detail)
         raise ProgramError(msg,owner=owner,kind='binding',rules=[rid],details={'failure_code':'source_key_comparison','actual_rule':rule['quote'],**detail})
     if field not in keys:fail('比较字段必须是实际主对象键，不是未参与核算的列',owner='scope_mapping',field=field,actual_keys=keys)
     if not isinstance(alternatives,dict) or not alternatives or len(alternatives)>8 or selected_label in alternatives:
@@ -71,6 +83,9 @@ def execute_key_comparison(cat,datasets,inputs,population,period,rule,*,field,al
     program=CalculationProgram(inputs,validation_program_plan(population),period)
     groups,_=program.prepare_population();sets={selected_label:set(groups),**{a:set() for a in alternatives}}
     different={a:0 for a in alternatives};examples={a:[] for a in alternatives};index=keys.index(field)
+    # Keep one original row for each distinct competing key pair, only
+    # for the advisory projection. Strict proof receipts stay unchanged.
+    competing = {}
     for key,rows in groups.items():
         for row in rows:
             # All comparisons share the *actual* population. Recover the row
@@ -92,20 +107,193 @@ def execute_key_comparison(cat,datasets,inputs,population,period,rule,*,field,al
                 alt=convert_value(raw,main['fields'][field],location=where)
                 other=(*key[:index],alt,*key[index+1:]);sets[name].add(other)
                 if other!=key:
+                    if not require_full:
+                        competing.setdefault((key, other, name), row.source)
                     different[name]+=1
                     if len(examples[name])<4:examples[name].append({'row':row.source,'selected':key[index],'alternative':alt})
     paths=[['datasets',main_id,'fields',field]];observed=[]
     for ref in references:
         name=ref['dataset'];mapping=ref['key_map'];d=datasets[name]
-        actual={tuple(row.values[mapping[k]] for k in keys) for row in inputs.datasets[name].rows}
+        rows = inputs.datasets[name].rows
+        scope = (reference_scopes or {}).get(name)
+        if scope is not None:
+            from bonus_core.data.period import Period
+            window = Period.parse(period)
+            if not window or scope['window'] != 'period':
+                fail('参考表的实际关联期间无法验证', dataset=name)
+            within = []
+            for row in rows:
+                inside = window.contains(row.values[scope['field']])
+                if inside is None:
+                    fail('参考行缺少可核验的关联期间', dataset=name)
+                if inside:
+                    within.append(row)
+            rows = within
+        actual={tuple(row.values[mapping[k]] for k in keys) for row in rows}
         missing=sets[selected_label]-actual
         entry={'subject':ref.get('subject',name),'dataset':name,'actual_keys':{f:k for k,f in mapping.items()},
                'matched':{c:len(values&actual) for c,values in sets.items()},'missing_selected_examples':sorted(missing,key=str)[:5],
                'reference_sources':[cat.sheet(s).file+'/'+cat.sheet(s).name for s in d['sources']]}
-        if missing:fail('当前真实主对象键未完整覆盖选定参考来源，不能按历史观察数或只贴规则编号通过',actual_population=len(sets[selected_label]),**entry)
+        if not require_full:
+            if scope is not None:
+                entry['scope'] = {'field': scope['field'], 'period': window.label}
+            # A tied hit count can hide rows that point in opposite directions.
+            for (original, alternative, column), row in competing.items():
+                if original not in actual and alternative in actual:
+                    entry.setdefault('alternate_only_examples', []).append({
+                        'row': row, 'column': column, 'selected': list(original), 'alternate': list(alternative)})
+                    if len(entry['alternate_only_examples']) >= 2:
+                        break
+        if require_full and missing:
+            fail('当前真实主对象键未完整覆盖选定参考来源，不能按历史观察数或只贴规则编号通过',actual_population=len(sets[selected_label]),**entry)
         observed.append(entry);paths.append(['datasets',name,'grain'])
     return {'actual_key_counts':{c:len(s) for c,s in sets.items()},'different_rows':different,'different_examples':examples,
             'references':observed,'actual_views':[{'view':i,'sheet':sh.id,'file':sh.file,'fields':actual} for i,(sh,_,_,actual) in enumerate(views)]},paths
+
+
+def duplicate_key_observations(cat, datasets, inputs, population, period):
+    """Read-only comparisons of directly bound keys. Never approve a choice.
+
+    Only physically independent, unique complete keys can corroborate a
+    candidate. A subset list is still shown, even if its coverage is low.
+    No guessed relationship or historical data enters this measurement.
+    """
+    from openpyxl.utils import get_column_letter
+
+    main_id = population['dataset']
+    main = datasets[main_id]
+    keys = population['keys']
+    if not main.get('sources') or len(main['sources']) != 1 or not keys:
+        return []
+    src = main['sources'][0]
+    if src.get('unpivot'):
+        return []
+    sh = cat.sheet(src)
+    refs = []
+    scopes = {}
+    for name, spec in sorted(datasets.items()):
+        if name == main_id or spec['grain']['kind'] != 'unique' or len(spec.get('sources', [])) != 1:
+            continue
+        if cat.sheet(spec['sources'][0]).id == sh.id:
+            continue
+        maps = {}
+        for rel in spec.get('relationships', []):
+            if not isinstance(rel, dict) or rel.get('target') != main_id:
+                continue
+            left, right = rel.get('fields', []), rel.get('target_fields', [])
+            if (len(left) == len(right) == len(keys) == len(set(left))
+                    and set(right) == set(keys) and set(left) == set(spec['grain']['keys'])):
+                scope = rel.get('scope')
+                if scope is not None and (not isinstance(scope, dict) or scope.get('window') != 'period'
+                        or spec['fields'].get(scope.get('field'), {}).get('kind') not in ('month', 'date')):
+                    continue
+                scope_field = scope['field'] if scope else None
+                maps[(tuple(sorted(zip(right, left))), scope_field)] = scope
+        if len(maps) == 1:
+            (key_map, _), scopes[name] = next(iter(maps.items()))
+            refs.append({'dataset': name, 'key_map': dict(key_map)})
+    if not 1 <= len(refs) <= 32:
+        return []
+    try:
+        headings = sh.header_values(src)
+    except (ChainError, ProgramError, IndexError):
+        return []
+    observations = []
+    for key in keys:
+        # An alternative must be read as the same scalar type with no
+        # per-column transformations, aliases, or header-name heuristics.
+        col = src.get('columns', {}).get(key)
+        if not isinstance(col, str) or main['fields'][key]['kind'] not in ('id', 'text'):
+            continue
+        try:
+            heading = sh.header_label(src, column_index_from_string(col), verify=True)
+            if not isinstance(heading, str) or not heading.strip():
+                continue
+            options = [get_column_letter(i) for i, h in enumerate(headings, 1)
+                       if isinstance(h, str) and h.strip() == heading.strip()]
+            if col not in options or not 2 <= len(options) <= 9:
+                continue
+            if any(str(sh.header_label(src, column_index_from_string(c), verify=True)).strip()
+                   != heading.strip() for c in options):
+                continue
+            proof, _ = _measure_source_keys(cat, datasets, inputs, population, period,
+                None, field=key, selected_label=col, alternatives={c: {'0': c} for c in options if c != col},
+                references=refs, reference_scopes=scopes)
+        except (ValueError, IndexError):
+            # The optional comparison must never weaken or replace the
+            # mandatory validations for the selected key or source rules.
+            continue
+        actual = proof['actual_key_counts']
+        if not actual[col]:
+            continue
+        supports = set()
+        conflicts = set()
+        for row in proof['references']:
+            hits = row['matched']
+            physical = row['reference_sources'][0]
+            if hits[col] == actual[col] and all(hits[c] < actual[c] for c in actual if c != col):
+                supports.add(physical)
+            if row.get('alternate_only_examples') or any(
+                    hits[c] * actual[col] > hits[col] * actual[c] for c in actual if c != col):
+                conflicts.add(physical)
+        observations.append(dict(proof, dataset=main_id, field=key, selected_column=col,
+            supporting_source_count=len(supports - conflicts), conflicting_sources=sorted(conflicts),
+            review_only=True))
+    return observations
+
+
+def duplicate_key_review_feedback(questions, evidence, observations):
+    """One local reconsideration for an already measured column choice.
+
+    This is never a business decision. The same question on a second review
+    is left for the user, as are incompatible or incomplete observations.
+    """
+    if not questions or len(questions) != len(evidence):
+        return None
+    reconsider = []
+    for question, citations in zip(questions, evidence):
+        if not isinstance(question, dict):
+            return None
+        if question.get('decision_type', question.get('kind')) != 'binding':
+            return None
+        options = question.get('options')
+        if not isinstance(options, list) or len(options) < 2 or not all(isinstance(v, str) for v in options):
+            return None
+        matches = []
+        for proof in observations:
+            if (proof.get('supporting_source_count', 0) < 2 or proof.get('conflicting_sources')
+                    or not proof.get('review_only') or len(proof['actual_views']) != 1):
+                continue
+            counts = proof['actual_key_counts']
+            if len(options) != len(counts) or len(set(counts.values())) != 1 or not all(proof['different_rows'].values()):
+                continue
+            # Each answer must designate exactly one physical alternative.
+            opts = [set(re.findall(r'(?<![a-zA-Z])[A-Z]{1,3}(?![a-zA-Z])', v)) & counts.keys()
+                    for v in options]
+            if any(len(x) != 1 for x in opts) or set.union(*opts) != counts.keys():
+                continue
+            # Never use a guessed sheet ID or a bare column letter alone.
+            # Both physical cells on the same differing row must be verified.
+            cells = {(item['file'], str(item['quote']).strip()) for item in citations
+                     if item.get('kind') == 'physical_cell' and item.get('ok')}
+            selected = proof['selected_column']
+            def cited(example, alt):
+                path, _, number = example['row'].rpartition('!')
+                if not number.isdigit():
+                    return False
+                return all((f'{path}!{c}{number}', str(example[k]).strip()) in cells
+                           for c, k in ((selected, 'selected'), (alt, 'alternative')))
+            others = set(counts) - {selected}
+            if not all(any(cited(ex, alt) for ex in proof['different_examples'][alt]) for alt in others):
+                continue
+            matches.append({'field': proof['field'], 'selected_column': selected,
+                            'actual_key_counts': counts, 'reference_matches': {
+                                r['dataset']: r['matched'] for r in proof['references']}})
+        if len(matches) != 1:
+            return None
+        reconsider.extend(matches)
+    return {'actual_key_comparison': reconsider,
+            'action': '请用已核验的原件、答复和逐表匹配数复核本次列选择。同名本身不能证明有误。若仍有业务冲突或需要用户决定，保留问题并明确指出冲突，不自动批准。'}
 
 
 def typed_source_check_receipts(cat,rules,datasets,inputs,population,period,checks):

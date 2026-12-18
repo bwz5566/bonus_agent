@@ -72,8 +72,9 @@ async def approve_synthetic_preview(web, path):
     assert response.status_code == 303
 
 
-def test_watch_across_review_and_web_approval(tmp_path, monkeypatch, serve):  # noqa: F811
-    monkeypatch.setenv("BONUS_AGENT_DISPATCH", "1")
+@pytest.mark.parametrize("dispatch", [True, False], ids=["daemon", "single-follow"])
+def test_watch_across_review_and_web_approval(tmp_path, monkeypatch, serve, dispatch):  # noqa: F811
+    monkeypatch.setenv("BONUS_AGENT_DISPATCH", "1" if dispatch else "0")
     # Keep the second run alive until the worker has independently discovered it.
     # The scripted reviewer otherwise finishes faster than the dispatch poll.
     second_run = threading.Event()
@@ -95,7 +96,8 @@ def test_watch_across_review_and_web_approval(tmp_path, monkeypatch, serve):  # 
         state_dir=tmp_path / "ledger",
         author_limit=3000000,
         poll=0.1,
-        watch=True,
+        watch=dispatch,
+        follow=not dispatch,
         start=False,
         resume=False,
     )
@@ -135,13 +137,15 @@ def test_watch_across_review_and_web_approval(tmp_path, monkeypatch, serve):  # 
 
     async def run():
         cid, run_id = await launch(url, sources(tmp_path))
-        worker = asyncio.create_task(agent_worker.watch(args))
+        worker = asyncio.create_task(agent_worker.watch(args) if dispatch else agent_worker.safe_session(args, cid))
 
         async def wait_status(client, target):
             from tests.test_mcp_socket import ProgressDeadline
             progress = ProgressDeadline()
             while True:
-                assert not worker.done() and not any(e.get("status") == "PAUSED" for e in events), events
+                assert not any(e.get("status") == "PAUSED" for e in events), events
+                if worker.done():
+                    assert not dispatch and target == "OK" and worker.result() == "OK", events
                 st = await client.call("bonus_status", case_id=cid)
                 progress.check(st)
                 assert st["status"] in {"RUNNING", "AWAITING_AGENT", target}, st
