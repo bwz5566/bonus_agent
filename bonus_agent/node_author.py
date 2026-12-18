@@ -69,6 +69,67 @@ source 照抄目录中的表或原文块编号（含 Rans_ 开头的本案答复
 """
 
 
+def _source_rule_refs(value):
+    """Mirror executable rule references, never count a label or note."""
+    bound = set()
+    if isinstance(value, dict):
+        for key, val in value.items():
+            if key == "rules" and isinstance(val, list):
+                bound.update(rid for rid in val if isinstance(rid, str))
+            elif isinstance(val, (dict, list)):
+                bound.update(_source_rule_refs(val))
+    elif isinstance(value, list):
+        for row in value:
+            bound.update(_source_rule_refs(row))
+    return bound
+
+
+def _answer_obligations(node, packet):
+    # The service decides ownership. Do not move a rule to a more convenient
+    # phase, copy prior answers into a different case, or create model receipts.
+    src = packet.get("input")
+    if node != "reference_mapping" or not isinstance(src, dict):
+        return {}
+    rules = src.get("rules")
+    if not isinstance(rules, dict):
+        return {}
+    prior = _source_rule_refs(src.get("already_bound"))
+    for key in ("program_owned_source_assertions", "program_verified_authority_requirements"):
+        if isinstance(src.get(key), dict):
+            prior.update(src[key])
+    return {
+        rid: row["quote"][:400]
+        for rid, row in rules.items()
+        if isinstance(rid, str)
+        and rid.startswith("Rans_")
+        and rid not in prior
+        and isinstance(row, dict)
+        and row.get("phase") == "reference_mapping"
+        and isinstance(row.get("quote"), str)
+        and row["quote"].strip()
+    }
+
+
+def _unbound_answers(candidate, required):
+    if not required or candidate.get("questions") or not isinstance(candidate.get("datasets"), dict):
+        return {}
+    refs = _source_rule_refs(candidate["datasets"]) | _source_rule_refs(candidate.get("checks"))
+    if isinstance(candidate.get("source_checks"), dict):
+        refs.update(candidate["source_checks"])
+    return {rid: quote for rid, quote in required.items() if rid not in refs}
+
+
+_BIND_CURRENT_ANSWERS = (
+    "本节点还有本案答复的来源约束。提交前逐条核实下列实际 ID。"
+    "already_bound 只读，已有字段不代表当前答复已被引用。以原件和答复为准。"
+    "若答复指定主表列用于分组或制度匹配，而原主表未引用答复，可在本节点绑定同表必要字段的只读投影，"
+    "保留本期真实列、实际行粒度及适用范围。它只用于核验，不能再计金额、重复声明主表或新增主对象。"
+    "列和适用范围约束应在真正使用它的字段、数据集、关联或检查的 rules 内引用对应 ID。"
+    "指定制度表时遵循本节点支持的来源核对合同，后续仍须用实际制度计算。"
+    "严禁无关挂靠、恒真检查、在注释中填 ID 或编造缺失材料。真实冲突给出证据和问题。"
+)
+
+
 def _json(data):
     return json.dumps(data, ensure_ascii=False, separators=(",", ":"), allow_nan=False)
 
@@ -244,6 +305,10 @@ class NodeAuthor:
             {"role": "system", "content": _INSTRUCTIONS + requirements + (_PROFILE if profile else "")},
             {"role": "user", "content": _json(packet)},
         ]
+        required = _answer_obligations(node["node"], packet)
+        if required:
+            messages.append({"role": "user", "content": _BIND_CURRENT_ANSWERS + _json(required)})
+        coverage_retry = False
         seen = set()
         floor = errors = 0
         while True:
@@ -283,6 +348,20 @@ class NodeAuthor:
             try:
                 candidate = _decode(text)
                 if "read_source" not in candidate:
+                    missing = _unbound_answers(candidate, required)
+                    if missing and not coverage_retry:
+                        # One focused retry. The canonical server still gets
+                        # the final candidate for full validation and review.
+                        coverage_retry = True
+                        messages.extend([
+                            {"role": "assistant", "content": text},
+                            {"role": "user", "content": (
+                                "本次候选在实际字段、数据集、检查或来源证明中仍未找到下列答复约束。"
+                                "请补足真实缺项，保留无关的正确绑定，重新提交完整合同。"
+                                "如原件确实无法满足请说明实质矛盾。" + _json(missing)
+                            )},
+                        ])
+                        continue
                     return candidate
                 args = _lookup(candidate, profile=profile)
                 if len(seen) >= self.max_reads:

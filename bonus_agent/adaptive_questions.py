@@ -472,6 +472,66 @@ def decision_identity(node,scope,question,evidence):
         'missing':_norm(question.get('missing','')),'options':sorted(_norm(x) for x in question.get('options',[]))})[:24]
 
 
+def _physical_choice(options):
+    """Identify a simple, single-target source choice. Never infer a column."""
+    if not isinstance(options,list) or len(options)<2:return None
+    columns=[];targets=set();sheets=set()
+    for option in options:
+        if not isinstance(option,str):return None
+        text=unicodedata.normalize('NFKC',option).strip()
+        refs=re.findall(r'(?<![A-Za-z])([A-Z]{1,3})\s*列',text)
+        if len(refs)!=1 or text.count('作为')!=1 or re.search(r'不取|不使用|排除|改为|不要|不作为|不得|放弃',text):return None
+        if column_index_from_string(refs[0])>16384:return None
+        columns.append(refs[0])
+        sheets.update(re.findall(r'(?<![A-Za-z0-9])S[0-9]+(?![A-Za-z0-9])',text))
+        field=text.split('作为',1)[1].strip()
+        # Only a single, explicit field label or an ID followed by its label.
+        if not re.fullmatch(r'(?:[A-Za-z_][A-Za-z0-9_]*/)?[\w]+',field):return None
+        targets.add(field.split('/')[-1])
+    if len(set(columns))!=len(columns) or len(targets)!=1 or len(sheets)>1:return None
+    return columns,targets.pop(),sheets
+
+
+def binding_answer_feedback(questions,citations,existing,*,scope,owner):
+    """Give the reviewer one chance to reconcile a confirmed physical choice.
+
+    This is evidence for another independent review, never an answer, a patch,
+    a change of rule ownership, or a waiver of a new business conflict.
+    """
+    phases=('scope_mapping','reference_mapping')
+    if owner not in phases or not scope or len(questions)!=1 or len(citations)!=1:return None
+    question=questions[0];evidence=citations[0]
+    if not isinstance(question,dict) or question.get('decision_type')!='binding':return None
+    def verified_cells(items):
+        if not items or not all(isinstance(e,dict) and e.get('ok') is True and e.get('kind')=='physical_cell'
+                                and e.get('file') and str(e.get('quote','')).strip() for e in items):return None
+        return sorted((e['file'],str(e['quote'])) for e in items)
+    cells=verified_cells(evidence)
+    choice=_physical_choice(question.get('options'))
+    if not cells or not choice:return None
+    cols,target,sheets=choice
+    # At least one of the offered columns must be in the cited cells.
+    if not any(any(re.search(fr'!{col}[1-9][0-9]*$',file) for col in cols) for file,_ in cells):return None
+    records=[]
+    for item in existing:
+        q=_question_dict(item)
+        if (q.get('withdrawn') or not q.get('answer') or q.get('decision_type')!='binding'
+                or (q.get('decision_owner') or q.get('related')) not in phases
+                or q.get('scope_fingerprint')!=scope or verified_cells(q.get('evidence'))!=cells):continue
+        old=_physical_choice(q.get('options'))
+        if not old or old[1]!=target or set(old[0])!=set(cols):continue
+        if sheets and old[2] and old[2]!=sheets:continue
+        answer=q['answer'].split('；补充说明：',1)[0].strip()
+        if answer not in q['options']:return None
+        records.append({'id':q['id'],'question':q['text'],'answer':q['answer'],
+                        'selected_column':old[0][q['options'].index(answer)]})
+    if len(records)!=1:return None
+    return {'current_question':question.get('text'),'confirmed_binding':records[0],
+            'source_cells':evidence,'target':target,
+            'action':'本批同一物理单元格、同一字段和备选列已有明确答复。核对候选与原答复，按所选列判断条件，'
+                     '另一列值不同本身不构成新冲突。如绑定错误请修正。如另有原文冲突，说明新的证据和影响，仍可提问。'}
+
+
 def same_business_decision(existing,question,*,owner,scope,evidence):
     """Conservative cross-wording dedup, including already answered items."""
     if existing.withdrawn or (existing.decision_owner or existing.related)!=owner:return False

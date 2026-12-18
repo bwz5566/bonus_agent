@@ -1973,6 +1973,26 @@ def run_chain(llm,paths,out,*,scenario,period=None,answers=None,resume=True,max_
               review_base=candidate if adaptive and review and candidate is not None else None)
         return raw
 
+    def ask_binding_review(model,task,data,instructions,**kwargs):
+        """Recheck a repeated column question once, using the original decision."""
+        response=ask(model,task,data,instructions,**kwargs)
+        owner=kwargs.get('owner')
+        if not adaptive or owner not in ('scope_mapping','reference_mapping'):return response
+        inquiries=unresolved_questions(response)
+        if len(inquiries)!=1 or not isinstance(inquiries[0],dict):return response
+        from bonus_agent.adaptive_questions import binding_answer_feedback,verified_question_evidence
+        claims=inquiries[0].get('evidence') or inquiries[0].get('source') or []
+        if isinstance(claims,dict):claims=[claims]
+        if not isinstance(claims,list) or not claims:return response
+        citations=[verified_question_evidence(catalog,claims)]
+        if len(citations[0])!=len(claims):return response
+        record=binding_answer_feedback(inquiries,citations,ws.questions,scope=state.get('question_scope'),owner=owner)
+        if not record:return response
+        event(task+'/原答复核对',True,record)
+        prior=kwargs.get('feedback') or ''
+        kwargs['feedback']='\n'.join(filter(None,[prior if isinstance(prior,str) else dump(prior),dump(record)]))
+        return ask(model,task,data,instructions,**kwargs)
+
     def reference_review_evidence(data,candidate):
         # A receipt is evidence only for the exact current validated mapping.
         # In particular, a facet patch can change the physical sources.
@@ -2058,7 +2078,7 @@ def run_chain(llm,paths,out,*,scenario,period=None,answers=None,resume=True,max_
                         'source':'只核对指定实际物理来源是否对应本期业务对象、原文要求的筛选、排除、完整记录范围和有效表头。其他来源数组元素仅保留真实下标，只读。不要重复程序已经验证的行数和正确字段；只有具体原文/源表反例才报告差异。',
                         'global':'核对当前实际主对象、期间、业务键、参加条件及参考来源关系；按本片段给出的每条真实原文核对其执行绑定和跨表完整性。不虚构未显示的表或规则；全局候选其他字段见实际绑定摘要。'
                     }[facet['kind']]
-                    if name=='scope_mapping':criteria+=' source_binding_requirements仅提示需要保留的下游原始字段；本节点不编制参考表、系数、暂扣或人员分配。'
+                    if name=='scope_mapping':criteria+=' source_binding_requirements提示需要保留的下游原始字段。当前答复明确指定的主键物理列按答复核对，即使原答复在其他阶段登记。选定列不满足条件时核对其余分支，不能为了满足条件改用另一同名列；本节点不编制参考表、系数、暂扣或人员分配。'
                     elif name=='reference_mapping':criteria+=' required_basis_metrics仅表示未来计算需要的实际物理来源及字段，不在这里算指标；program_verified_authority_requirements是程序独立核对的实际原文适用范围证明，不能修改或编造恒真检查。program_verified_reference_source_receipts是当前完整合同实际核验的只读证据；对同一ID核对其原文、实际键匹配/制度位置和涉及的真实源，不再要求重复source_checks；如有真实反例，修改有问题的实际数据源/字段、反馈具体证据。自动生成的history_contract与source_history:专用投影只负责历史月、分组、金额明细，不需要项目唯一键或非累计字段。真实额外规则另行绑定。'
                     elif name=='adaptive/roster/mapping':criteria+=' 只绑定实际人员和份额来源，不重新计算已确认项目金额、不预设人员分配公式。'
                     if facet['input'].get('actual_relationship_evidence'):
@@ -2080,7 +2100,7 @@ def run_chain(llm,paths,out,*,scenario,period=None,answers=None,resume=True,max_
                     rejected={};local_feedback=''
                     while True:
                         try:
-                            response=ask(checker,task,facet['input'],criteria,feedback=local_feedback,
+                            response=ask_binding_review(checker,task,facet['input'],criteria,feedback=local_feedback,
                                 candidate=facet['candidate'],review=True,think=True,owner=owner,review_facet=facet,full_candidate=work,
                                 candidate_validation={'status':'PASS','candidate_digest':fingerprint(work),'scope':'完整合同实际程序校验已通过；本轮独立审核指定片段'})
                         except (LLMError,ProgramError) as exc:
@@ -3072,7 +3092,7 @@ def run_chain(llm,paths,out,*,scenario,period=None,answers=None,resume=True,max_
                             current_review_instructions+='\nactual_linked_rule_references是当前完整候选实际引用的真实跨阶段原文。rules只列本阶段责任，不是全案规则表。不要仅因另阶段真实ID未列rules而删除；独立核对它与实际物理绑定的关系。另阶段的公式、金额义务仍需该阶段执行。'
                         if adaptive and name=='scope_mapping' and any(p.get('kind')=='actual_source_population_membership' for p in review_data.get('program_verified_scope_equivalences',[])):
                             current_review_instructions+='\n完整主集合已由程序按实际所选期间及真实原文逐行独立重算。不能添加会漏算合格行的月份等限制；有真实不同规则需指明原文及实际反例，不以其他文档原适用期限猜测主集合。'
-                        review=ask(checker,name,review_data,current_review_instructions+('\n已授权规则必须按版本记录解释，不可用被明确替代的原口径否定新版本。' if rules else ''),candidate=draft,
+                        review=ask_binding_review(checker,name,review_data,current_review_instructions+('\n已授权规则必须按版本记录解释，不可用被明确替代的原口径否定新版本。' if rules else ''),candidate=draft,
                                    feedback=invalid if adaptive else invalid or (feedback if rejected_previous_review is None else ''),review=True,think=deep_review,owner=owner,
                                    candidate_validation={'status':'FAIL' if invalid else 'PASS','candidate_digest':fingerprint(draft)},
                                    rejected_previous_review=rejected_previous_review,split_on_length=adaptive and name in MAPPING_NODES and not invalid and mapping_review_needed(name,draft),answer_ids=answer_ids,
