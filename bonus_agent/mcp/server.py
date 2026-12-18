@@ -18,6 +18,7 @@ from starlette.routing import Route
 from bonus_agent.agent_cases import AgentCases, NamedValues, _clean
 from bonus_agent.case import CaseBusyError, ConfirmError
 from bonus_agent.commission_revision import RevisionError
+from bonus_agent.mcp.links import add_case_links, public_origin
 from bonus_agent.scenarios import ScenarioError
 
 
@@ -57,6 +58,7 @@ def install(app, service, account, token):
 
     if not token or len(token) < 32 or not token.isascii() or not token.isprintable() or " " in token:
         raise ValueError("请用 BONUS_MCP_TOKEN 配置独立的随机访问令牌，至少 32 个无空格 ASCII 字符。")
+    origin = public_origin(os.environ.get("BONUS_PUBLIC_WEB_URL", ""))
     cases = AgentCases(service, account, agent_dispatch=os.environ.get("BONUS_AGENT_DISPATCH") == "1")
     author_instruction = (
         "外部编制已启用常驻 Agent。聊天端启动后只调用 bonus_status 查询进度，"
@@ -87,6 +89,12 @@ def install(app, service, account, token):
                 result = dict(_clean(raw), json_part=part)
             else:
                 result = _clean(raw)
+            if origin and isinstance(result, dict):
+                if fn == cases.create:
+                    add_case_links(result, origin, result.get("case_id"))
+                elif fn in (cases.status, cases.operate, cases.node):
+                    export = fn == cases.operate and args[1] == "export"
+                    add_case_links(result, origin, args[0], args[2] if export else "")
             if len(json.dumps(result, ensure_ascii=False, default=str)) > 64000:
                 raise ValueError("明细过多，请缩小分页范围或在网页查看完整底稿。")
             return result
@@ -194,7 +202,7 @@ def install(app, service, account, token):
 
     @server.tool(structured_output=True)
     async def bonus_status(case_id: str) -> dict[str, Any]:
-        """查询本案状态、下一步和版本。运行中的任务仅查询，不再次启动。"""
+        """查询本案状态、下一步和版本。运行中的任务仅查询，不再次启动。如有 web_link，可提供给用户打开案卷。"""
         return await invoke(cases.status, case_id)
 
     @server.tool(structured_output=True)
@@ -315,7 +323,7 @@ def install(app, service, account, token):
 
     @server.tool(structured_output=True)
     async def bonus_export(case_id: str, version: str) -> dict[str, Any]:
-        """获取本版已核验 Excel 的网页登录下载地址和 SHA256。不覆盖文件，不重新审批。"""
+        """获取本版已核验 Excel 的网页登录下载地址和 SHA256。有 download_link 时直接提供该链接，否则仅有站内相对路径。"""
         return await invoke(cases.operate, case_id, "export", version)
 
     @server.tool(structured_output=True)

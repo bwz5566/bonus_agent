@@ -2839,6 +2839,40 @@ def create_app(root: str | Path, llm_factory: Callable[[], object], *, max_paral
         registry.memory(sid).remove([str(x) for x in f.getlist("del")])
         return RedirectResponse(f"/scenarios/{sid}", status_code=303)
 
+    @app.get("/cases/{cid}/exports/{version}/{digest}/result.xlsx")
+    def download_verified_result(cid: str, version: str, digest: str, u: dict = Depends(user)):
+        """Serve the exact workbook identified by the Agent, including after login."""
+        from fastapi.responses import Response
+
+        if not all(re.fullmatch(r"[0-9a-f]{64}", value) for value in (version, digest)):
+            raise HTTPException(404, "下载链接不完整，请在原案卷重新获取结果。")
+        out = case_dir(cid) / "out"
+        stale = "核算版本或文件已变化，请在原案卷重新获取本版报表。"
+        try:
+            with service.gate(cid):
+                idle(cid)
+                with cs.case_lock(out):
+                    if service.version(cid) != version:
+                        raise HTTPException(409, stale)
+                    _, _, outputs = cs._checked_round(out)
+                    if tuple(outputs.get("excel", ())) != ("result.xlsx", digest):
+                        raise HTTPException(409, stale)
+                    # FileResponse opens the path later, after the lock has been
+                    # released. Return only the very bytes we just verified.
+                    payload = inside(out, "result.xlsx").read_bytes()
+                    if hashlib.sha256(payload).hexdigest() != digest:
+                        raise HTTPException(409, stale)
+        except cs.CaseBusyError:
+            raise HTTPException(409, "案卷正在计算或确认，请待本轮结束后再获取报表。") from None
+        except (OSError, ValueError, KeyError):
+            raise HTTPException(409, stale) from None
+        store.audit(cid, u["display"], "下载", file="out/result.xlsx", version=version, sha256=digest)
+        return Response(
+            content=payload,
+            media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+            headers={"Content-Disposition": 'attachment; filename="result.xlsx"'},
+        )
+
     @app.get("/cases/{cid}/dl/{area}/{rel:path}")
     def download(cid: str, area: str, rel: str, u: dict = Depends(user)):
         d = case_dir(cid)

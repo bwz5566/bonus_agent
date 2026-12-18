@@ -646,7 +646,7 @@ class AgentCases:
             if "excel" not in outputs or outputs["excel"][0] != "result.xlsx":
                 raise ValueError("本版缺少已验证的 Excel 文件。")
             return dict(
-                download_url=status["web_url"] + "/dl/out/result.xlsx",
+                download_url=f"{status['web_url']}/exports/{status['version']}/{outputs['excel'][1]}/result.xlsx",
                 sha256=outputs["excel"][1],
                 requires_web_login=True,
                 **status,

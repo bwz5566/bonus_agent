@@ -123,7 +123,10 @@ async def full_case(conn, base, password, inputs, external=False):
         view = await call("bonus_result", view="people", **args)
         assert {p["name"]: Decimal(p["amount"]) for p in view["items"]} == {"甲": 12, "乙": -3}
         link = await call("bonus_export", **args)
-        book = await browser.get(link["download_url"])
+        assert result["web_link"] == base + result["web_url"]
+        assert link["download_link"] == base + link["download_url"]
+        assert link["download_link"].endswith(f"/exports/{result['version']}/{link['sha256']}/result.xlsx")
+        book = await browser.get(link["download_link"])
         assert book.status_code == 200
         assert hashlib.sha256(book.content).hexdigest() == link["sha256"]
 
@@ -172,7 +175,7 @@ async def handshake(url, token, mode, password, inputs):
             await full_case(conn, url.removesuffix("/mcp"), password, inputs, external=mode == "legacy")
 
 
-def test_official_sdk_socket(tmp_path):
+def test_official_sdk_socket(tmp_path, monkeypatch):
     key = secrets.token_urlsafe(40)
     from bonus_agent.llm import FakeLLM
     from tests.test_goal_award import Script, sources
@@ -187,10 +190,11 @@ def test_official_sdk_socket(tmp_path):
         return primary
 
     Store(tmp_path).users.add("ops", password, ["editor", "approver"])
-    app = create_app(tmp_path, llm, mcp_user="ops", mcp_token=key)
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
         sock.bind(("127.0.0.1", 0))
         port = sock.getsockname()[1]
+        monkeypatch.setenv("BONUS_PUBLIC_WEB_URL", f"http://127.0.0.1:{port}")
+        app = create_app(tmp_path, llm, mcp_user="ops", mcp_token=key)
         config = uvicorn.Config(app, host="127.0.0.1", port=port, log_level="error", ws="none")
         server = uvicorn.Server(config)
         thread = threading.Thread(target=server.run, kwargs={"sockets": [sock]}, daemon=True)

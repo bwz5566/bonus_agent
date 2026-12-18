@@ -417,7 +417,7 @@ def test_suggestion_is_not_financial_answer(pair):
 
 
 @pytest.mark.parametrize("mode", ["summary", "direct"])
-def test_new_agent_case_web_approval_mcp_delivery(pair, tmp_path, mode):
+def test_new_agent_case_web_approval_mcp_delivery(pair, tmp_path, mode, monkeypatch):
     """Actual compiler, automatic formula correction, approval and Excel. Only model IO is scripted."""
     from tests.test_goal_award import Script, sources
     from bonus_agent.llm import FakeLLM
@@ -494,8 +494,47 @@ def test_new_agent_case_web_approval_mcp_delivery(pair, tmp_path, mode):
     peer.call("bonus_trace_amount", project=items["items"][0]["key"], **kw)
     assert summary["budget"]["limit"] == state.runner.max_tokens
     output = peer.call("bonus_export", **kw)
-    assert hashlib.sha256(peer.http.get(output["download_url"]).content).hexdigest() == output["sha256"]
-    (out / "result.xlsx").write_bytes(b"unverified")
+    link = output["download_url"]
+    old = peer.http.get(link)
+    assert old.status_code == 200 and hashlib.sha256(old.content).hexdigest() == output["sha256"]
+    assert "no-store" in old.headers["cache-control"]
+    assert link == f"/cases/{cid}/exports/{kw['version']}/{output['sha256']}/result.xlsx"
+    assert output["requires_web_login"]
+    # The login page preserves the pinned path, even for a fresh session.
+    peer.http.cookies.clear()
+    redirect = peer.http.get(link, follow_redirects=False)
+    assert redirect.status_code == 303
+    from urllib.parse import parse_qs, urlparse
+    assert parse_qs(urlparse(redirect.headers["location"]).query)["next"] == [link]
+    back = peer.http.post("/login", data=dict(username="ops", password=PW, next=link), follow_redirects=False)
+    assert back.status_code == 303 and back.headers["location"] == link
+    assert peer.http.get(link).content == old.content
+    # Even identical bytes must not make an old link current after a new run.
+    job = state.runner.jobs[cid]
+    with monkeypatch.context() as change:
+        change.setattr(job, "status", "running")
+        assert peer.http.get(link).status_code == 409
+    with cs.case_lock(out):
+        assert peer.http.get(link).status_code == 409
+    with monkeypatch.context() as change:
+        change.setattr(job, "run_id", "changed_run")
+        assert peer.http.get(link).status_code == 409
+        fresh = peer.call("bonus_status", case_id=cid)
+        current_link = peer.call("bonus_export", case_id=cid, version=fresh["version"])["download_url"]
+        assert current_link != link and peer.http.get(current_link).content == old.content
+    assert peer.http.get(link.replace(output["sha256"], "0" * 64)).status_code == 409
+    # A file swapped after validation must never be served under a prior hash.
+    original_audit = state.store.audit
+    def replace_after_validation(*args, **kwargs):
+        original_audit(*args, **kwargs)
+        (out / "result.xlsx").write_bytes(b"unverified")
+
+    with monkeypatch.context() as change:
+        change.setattr(state.store, "audit", replace_after_validation)
+        resp = peer.http.get(link)
+        assert resp.status_code == 409 or (resp.status_code == 200 and resp.content == old.content)
+    assert (out / "result.xlsx").read_bytes() == b"unverified"
+    assert peer.http.get(link).status_code == 409
     peer.call("bonus_export", error=True, **kw)
 
 

@@ -429,6 +429,8 @@ class Driver:
                     ) or not export.get("sha256"):
                         raise Pause("结果和导出版本不一致。")
                     st.update(summary=summary, download_url=export["download_url"], sha256=export["sha256"])
+                    if export.get("download_link"):
+                        st["download_link"] = export["download_link"]
                 return st
             if not run:
                 raise Pause("缺少运行编号。")
@@ -545,8 +547,10 @@ async def client_session(args, cid, expected_run=None):
                         for key in (
                             "status",
                             "web_url",
+                            "web_link",
                             "next_action",
                             "download_url",
+                            "download_link",
                             "sha256",
                             "pending",
                             "round",
