@@ -69,6 +69,64 @@ def jsonable_metrics(value):
     return json.loads(json.dumps(value,ensure_ascii=False,default=str))
 
 
+def _checked_people_rows(summary, people):
+    # Column C controls the SUMIF totals. Treat a wrong destination as a
+    # reconciliation failure even if every amount still matches its cache.
+    rows = summary[8:8+len(people)]
+    for n, item in enumerate(people, 9):
+        row = rows[n-9] if n-9 < len(rows) else ()
+        destination = '实名人员' if item['destination'] == 'person' else '待分配'
+        if len(row) < 3 or row[0] != item['name'] or row[2] != destination:
+            raise ValueError(f'核算汇总!A{n}:C{n} 的姓名、类别或资金去向与本次核算不一致')
+        try:
+            matched = D(str(row[1])) == item['amount']
+        except (ArithmeticError, ValueError):
+            matched = False
+        if not matched:
+            raise ValueError(f'核算汇总!B{n} 的分配金额与本次核算不一致')
+    end = 8 + len(people)
+    if len(summary) <= end or not summary[end] or summary[end][0] != '实名人员合计':
+        raise ValueError(f'核算汇总!A{end+1} 预期为实名人员合计，请核对人员行数')
+    return rows
+
+
+def _checked_formula_rows(sheet, expected, *, expressions):
+    """Read a generated sheet once, checking all formula addresses in this view.
+
+    The two views catch different errors. A correct cached number can conceal
+    a wrong row reference, while a correct formula can have a stale cache.
+    An empty result and numeric zero are different financial observations.
+    """
+    seen = 0
+    for row_no, cells in enumerate(sheet.iter_rows(), 1):
+        for col_no, cell in enumerate(cells, 1):
+            planned = expected.get((row_no, col_no))
+            if planned is None:
+                if expressions and cell.data_type == "f":
+                    raise ValueError(f"{sheet.title}!{get_column_letter(col_no)}{row_no} 出现计划外公式")
+                continue
+            seen += 1
+            formula, cached = planned
+            actual = cell.value
+            if expressions:
+                valid = cell.data_type == "f" and actual == formula
+            elif cached == "":
+                valid = actual in ("", None)
+            else:
+                valid = cell.data_type != "e" and actual == cached and isinstance(actual, bool) == isinstance(cached, bool)
+            if not valid:
+                what = "公式或引用位置" if expressions else "公式保存值"
+                raise ValueError(f"{sheet.title}!{get_column_letter(col_no)}{row_no} 的{what}与本次核算不一致")
+        yield cells
+    if seen != len(expected):
+        # A truncated worksheet can lack entire rows or columns. Report
+        # the first missing coordinate, without including any source values.
+        for row_no, col_no in sorted(expected):
+            if row_no > sheet.max_row or col_no > sheet.max_column:
+                raise ValueError(f"{sheet.title}!{get_column_letter(col_no)}{row_no} 缺少预期公式单元格")
+        raise ValueError(f"{sheet.title} 未完整读回预期的公式单元格")
+
+
 def write_workbook(path,basis,settlement,specs,state,*,catalog,report_metadata=None):
     # All financial decisions have already been made by the verified engine.
     # The output adapter reconstructs the actual reference inputs, not a
@@ -122,9 +180,14 @@ def write_workbook(path,basis,settlement,specs,state,*,catalog,report_metadata=N
                 elif isinstance(v,D):ws.write_number(r,c,float(v),fmt)
                 elif isinstance(v,bool):ws.write_boolean(r,c,v,fmt)
                 else:ws.write(r,c,v,fmt)
+            formula_cells=defaultdict(dict)
             def formula(ws,r,c,expr,cached,fmt=None):
                 if isinstance(cached,D):cached=float(cached)
                 if cached is None:cached=''
+                address=(r+1,c+1)
+                if address in formula_cells[ws.name]:
+                    raise ValueError(f'{ws.name}!{get_column_letter(c+1)}{r+1} 重复写入公式')
+                formula_cells[ws.name][address]=(expr,cached)
                 ws.write_formula(r,c,expr,fmt,cached)
             header(params,['计算节点','路线/指标','适用','下限','费率/系数','含下界','原文区间','来源位置','原文值'],[18,18,15,18,18,12,32,65,25])
             pr=1; ranges={}; param_cells={}
@@ -379,7 +442,13 @@ def write_workbook(path,basis,settlement,specs,state,*,catalog,report_metadata=N
         # existence of formulas before atomic publication.
         book=load_workbook(target,read_only=True,data_only=True)
         try:
-            pr=list(book['提成奖核算底稿'].values)[1:]
+            def cached_rows(title):
+                return (tuple(cell.value for cell in row) for row in
+                        _checked_formula_rows(book[title],formula_cells[title],expressions=False))
+            pr=list(cached_rows('提成奖核算底稿'))[1:]
+            for title in formula_cells.keys()-{'提成奖核算底稿','核算汇总','角色分配'}:
+                for _ in cached_rows(title):
+                    pass
             from decimal import Decimal
             if review_rows and list(book['材料核对'].values)!=list(map(tuple,review_rows)):
                 raise ValueError('材料核对明细未完整写入工作簿')
@@ -404,16 +473,25 @@ def write_workbook(path,basis,settlement,specs,state,*,catalog,report_metadata=N
                             if row[column]!=item['name'] or not equal(row[column+1],item['raw']):raise ValueError(f'{key}/{role} 主表人员明细回读不一致')
                         elif row[column] not in ('',None) or row[column+1] not in ('',None):raise ValueError(f'{key}/{role} 主表多出未核验的人员明细')
                     if not equal(row[total_col],p['alloc']) or not equal(row[check_col],ZERO):raise ValueError(f'{key} 主表角色金额未闭合')
-            sum_rows=list(book['核算汇总'].values)
+            sum_rows=list(cached_rows('核算汇总'))
+            if settlement:
+                role_values=cached_rows('角色分配')
+                next(role_values,None)
+                for n,entry in enumerate(settlement['rows'],2):
+                    row=next(role_values,())
+                    if (len(row)<9 or row[:4]!=(entry['project'],entry['role'],entry['name'],entry['destination'])
+                            or not all(equal(row[c],entry[k]) for c,k in ((5,'role_rate'),(6,'share'),(7,'raw')))):
+                        raise ValueError(f'角色分配!A{n}:I{n} 与核验名单、去向、比例或角色原值不一致')
+                if next(role_values,None) is not None:
+                    raise ValueError('角色分配表含有未核验的额外记录')
             if {r[0]:Decimal(str(r[1])) for r in sum_rows[1:5]}!=basis['totals']:raise ValueError('Excel 核算总额回读不同')
             if settlement:
-                out_people={r[0]:Decimal(str(r[1])) for r in sum_rows[8:8+len(settlement['people'])]}
+                people_rows=_checked_people_rows(sum_rows,settlement['people'])
                 if monthly and len(monthly)>1:
-                    for row in sum_rows[8:8+len(settlement['people'])]:
+                    for row in people_rows:
                         for j,when in enumerate(basis['monthly_totals'],3):
                             if not equal(row[j],raw_monthly[row[0],when]):
                                 raise ValueError(f"{row[0]} 在 {when} 的人员月度原值回读不符")
-                if out_people!={x['name']:x['amount'] for x in settlement['people']}:raise ValueError('Excel 人员及待分配回读不同')
                 totals_by_label={r[0]:r[1] for r in sum_rows if r[0]}
                 for label,amount in [('实名人员合计',settlement['allocated']),('待分配合计',settlement['pending']),('舍入尾差（不转加个人）',settlement['residual']),('分配合计（含待分配及尾差）',basis['sums']['alloc']),('可分配金额核对差额',ZERO)]:
                     if not equal(totals_by_label.get(label),amount):raise ValueError(f'Excel 汇总 {label} 回读不同')
@@ -424,9 +502,15 @@ def write_workbook(path,basis,settlement,specs,state,*,catalog,report_metadata=N
         try:
             expected_columns={8,10}|set(range(12,41))|{route_col,match_col}
             if settlement:expected_columns|=set(range(role_start,note_col))|{total_col,check_col}
-            for n,row in enumerate(formulas['提成奖核算底稿'].iter_rows(min_row=2),2):
+            def formula_rows(title):
+                return _checked_formula_rows(formulas[title],formula_cells[title],expressions=True)
+            for title in formula_cells.keys()-{'提成奖核算底稿','核算汇总'}:
+                for _ in formula_rows(title):
+                    pass
+            for n,row in enumerate(formula_rows('提成奖核算底稿'),1):
+                if n==1:continue
                 if any(row[c].data_type!='f' for c in expected_columns):raise ValueError(f'Excel 项目第{n}行必需计算/人员字段缺公式')
-            sum_formula_rows=list(formulas['核算汇总'].values)
+            sum_formula_rows=[tuple(c.value for c in row) for row in formula_rows('核算汇总')]
             if not all(isinstance(sum_formula_rows[n][1],str) and sum_formula_rows[n][1].startswith('=') for n in range(1,5)):raise ValueError('Excel 汇总缺公式')
             if settlement:
                 calc_labels={'实名人员合计','待分配合计','舍入尾差（不转加个人）','分配合计（含待分配及尾差）','可分配金额核对差额'}
@@ -434,6 +518,6 @@ def write_workbook(path,basis,settlement,specs,state,*,catalog,report_metadata=N
                 if formulas['角色分配']['H2'].data_type!='f':raise ValueError('Excel 角色明细缺公式')
         finally:formulas.close()
         target.replace(path)
-        return {'format':REPORT_FORMAT_VERSION,'export_profile':report_profile(),'project_columns':len(headers),'role_slots':len(slots),'reference_records':ref_r-1,'history_month_rows':hist_r-1,'people':len(settlement['people']) if settlement else 0}
+        return {'format':REPORT_FORMAT_VERSION,'export_profile':report_profile(),'verified_formulas':sum(map(len,formula_cells.values())),'project_columns':len(headers),'role_slots':len(slots),'reference_records':ref_r-1,'history_month_rows':hist_r-1,'people':len(settlement['people']) if settlement else 0}
     finally:
         target.unlink(missing_ok=True)
