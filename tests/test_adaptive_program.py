@@ -63,6 +63,26 @@ def fixture():
     return c,ds,parameters,plan,roster
 
 
+@pytest.mark.parametrize('sign',[1,-1])
+def test_rounding_shortcut_changes_real_money_for_two_half_cents(sign):
+    from bonus_agent.adaptive_role_matrix import infer_person_rounding
+    c,ds,params,plan,roster=fixture()
+    rows=c.sheets['S1'].rows
+    rows[1]=(*rows[1][:-1],D('1200.16')*sign-200)
+    rows[2]=(*rows[2][:-1],D('800.25')*sign)
+    for role in roster['roles'].values():role['rate']={'num':'0.5'}
+    p=CalculationProgram(compile_inputs(c,ds,params,{},period='202701'),plan,'2027-01')
+    basis=p.basis()
+    assert basis['pool']==D('108.82')*sign
+    for text,total in [('人员奖金每笔四舍五入到两位再汇总，汇总后不再四舍五入。','54.42'),
+                       ('员工按编号汇总后四舍五入到两位。','54.41')]:
+        roster['rounding']=infer_person_rounding({'r':{'quote':text}})
+        assert roster['rounding']
+        result=p.settlement(roster,basis)
+        assert next(r['amount'] for r in result['people'] if r['id']=='A001')==D(total)*sign
+        assert result['allocated']+result['pending']+result['residual']==basis['pool']
+
+
 def test_different_keys_sources_indicator_roles_and_same_name_identities():
     c,ds,params,plan,roster=fixture()
     p=CalculationProgram(compile_inputs(c,ds,params,{},period='202701'),plan,'2027-01')

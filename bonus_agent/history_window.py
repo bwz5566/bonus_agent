@@ -21,6 +21,7 @@ CALENDAR = "calendar"
 class Window:
     denominator: str
     subject: str | None
+    amount_basis: str | None = None
 
 
 _MONTH_RANGE = (
@@ -36,6 +37,11 @@ _SUM = re.compile(_TITLE + r"[:=按]?(?:该)?(?P<group>\w{1,24}?)?" + _MONTH_RAN
 _CUMULATIVE = re.compile(_TITLE + r"(?:按(?:现行|本次|本批|原有|原)?规则)?从" + _MONTH_RANGE
                          + r",(?:再)?除(?:以)?(?P<divisor>.+)")
 _ACTIVE = re.compile(r"(?:(?:该)?(?P<subject>\w{1,24}?))?实际有出货的?(?:不同)?月份数")
+_LOCAL_SALES = re.compile(r"出货金额(?:用|取|采用|使用)(?:实际)?销售(?:金额|额)\(本位币\)")
+# A request to check a list of dimensions does not set a denominator.
+# Do not suppress the rest of the clause, including any actual exception.
+_AUDIT_LIST = re.compile(r"(?:核对|核验|检查)(?:各项?)?(?:指标)?的?分子[、,]分母"
+                         r"(?=[、,。;]|$)")
 _CALENDAR = re.compile(
     r"(?:(?:本年|当年)截至(?:本月|当月|核算月|项目月)的?)?自然月份?数"
     r"(?:\(含无出货月份\)|,不按实际有出货的?月份数)?"
@@ -70,15 +76,29 @@ def definition(quote):
     """Only a complete statement plus an optional linked prohibition."""
     q = re.sub(r"^(?:[-*]|\d+[.、)])", "", normalized(quote)).rstrip("。;；.")
     parts = [x for x in re.split(r"[。;；]+", q) if x]
-    if not parts or not all(prohibition(s) for s in parts[1:]):
+    if not parts:
         return None
+    # A statement naming the amount is operative. Carry it into physical
+    # binding so the explanation cannot silently change the currency.
+    basis = None
+    for part in parts[1:]:
+        if prohibition(part):
+            continue
+        if basis or not _LOCAL_SALES.fullmatch(part):
+            return None
+        basis = "local_sales"
     match = _SUM.fullmatch(parts[0]) or _CUMULATIVE.fullmatch(parts[0])
     if not match:
         return None
     groups = {match.groupdict().get(k) for k in ("title", "group")} - {None}
     if len(groups) > 1 or any(_UNSAFE.search(x) for x in groups):
         return None
-    return divisor(match["divisor"], group=next(iter(groups), None))
+    tail = match["divisor"]
+    active = re.sub(r"\((?:不是|非|不按)(?:期间总月数|自然月份?数)\)$", "", tail)
+    window = divisor(active, group=next(iter(groups), None))
+    if not window or (active != tail and window.denominator != ACTIVE):
+        return None
+    return Window(window.denominator, window.subject, basis)
 
 
 def resolve(rules):
@@ -94,16 +114,19 @@ def resolve(rules):
         return None
     modes = {m.denominator for m in matched.values()}
     subjects = {m.subject for m in matched.values()} - {None}
-    if len(modes) != 1 or len(subjects) > 1:
+    amounts = {m.amount_basis for m in matched.values()} - {None}
+    if len(modes) != 1 or len(subjects) > 1 or len(amounts) > 1:
         return None
     units = {rules[rid].get("unit") for rid in matched} - {None}
     for rid, rule in rules.items():
         if rid in matched:
             continue
         text = normalized(rule["quote"])
+        if rule.get("kind") == "validation":
+            text = _AUDIT_LIST.sub("", text)
         if (rule.get("unit") in units or re.search(r"月平均|月均", text)) and _OVERRIDE.search(text) and not prohibition(text):
             return None
-    return list(matched), Window(modes.pop(), next(iter(subjects), None))
+    return list(matched), Window(modes.pop(), next(iter(subjects), None), next(iter(amounts), None))
 
 
 def expression(shared, amount, month, mode):

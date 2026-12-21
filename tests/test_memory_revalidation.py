@@ -290,3 +290,18 @@ def test_changed_roster_then_changed_policy_and_period_reach_workbook(tmp_path):
     for label in ("seed", "roster", "policy", "February"):
         verified, _, _ = cs._checked_round(tmp_path / label)
         assert rv.approval_matches(rv.state_of(verified))
+    from tools.verify_archived_bonus import verify
+    verified = verify(tmp_path / "February")
+    assert verified["calculation"] == verified["delivery"] == "MATCH"
+    assert Decimal(verified["total"]) == Decimal("64.00")
+    # A damaged copy of the output cannot invalidate the independent
+    # arithmetic, and matching arithmetic cannot certify that copy.
+    book_path = tmp_path / "February" / "result.xlsx"
+    original = book_path.read_bytes()
+    try:
+        book_path.write_bytes(original[:-5])
+        damaged = verify(tmp_path / "February")
+        assert damaged["calculation"] == "MATCH"
+        assert damaged["delivery"] == "UNVERIFIED" and "result.xlsx" in damaged["reason"]
+    finally:
+        book_path.write_bytes(original)

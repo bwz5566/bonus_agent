@@ -90,6 +90,57 @@ def test_noncurrent_event_cannot_replace_current_assignment():
     source_scope['deferred']['future']['checked_datasets']=['fake-sheet']
     with pytest.raises(ProgramError,match='不存在的来源'):
         normalize_matrix_scope(matrix,rules,{'roster':{'sources':[{'sheet':'S9'}]}},source_scope,{'upstream'})
+@pytest.mark.parametrize('quote', [
+    '人员按月汇总后四舍五入到两位，再累计各月。',
+    '每月先按员工编号累计后四舍五入到分，季度合计。',
+    '财务要求按人员累计后四舍五入到分，不执行该规则。',
+    '员工奖金汇总后四舍五入到分或每笔四舍五入到分。',
+    '只有销售部适用，员工按姓名汇总后四舍五入到两位。',
+    '按人员汇总后四舍五入到分的做法已经废止。',
+    '若本月回款达标，员工按姓名汇总后四舍五入到分。',
+    '个人提成按人员累计后四舍五入到两位，仅作报表显示。',
+    '员工汇总后四舍五入，费率保留两位。',
+    '本次按人员汇总后四舍五入到两位，待分配金额逐条四舍五入到分。',
+    '不得按人员汇总后四舍五入到两位。',
+    '按员工汇总后不需要四舍五入至分。',
+    '上月按人员汇总后四舍五入到两位，本期另行通知。',
+    '例如按人累计后四舍五入到两位，仅作演示。',
+    '按姓名汇总后四舍五入到两位，仅供参考。',
+    '员工按编号汇总后四舍五入到两位吗？',
+    '每个项目汇总后四舍五入至分，角色金额保留原值。',
+    '每笔订单四舍五入至分，随后计算个人提成。',
+    '各待分配项按各自汇总值到分。',
+    '个人奖金逐笔四舍五入到两位，或按人员汇总后四舍五入到两位。',
+    '员工按工号累计后先保留原值。项目销售额四舍五入到两位。',
+    '员工累计金额仅在报表展示时四舍五入到两位。',
+    '人员汇总后四舍五入到分，个人明细每笔四舍五入到分。',
+])
+def test_rounding_shortcut_requires_affirmative_recipient_rule(quote):
+    from bonus_agent.adaptive_role_matrix import infer_person_rounding
+    assert infer_person_rounding({'r':{'unit':'U','quote':quote}}) is None
+
+
+@pytest.mark.parametrize('quote,when', [
+    ('财务本次确认：先按人员汇总，再四舍五入到两位。','after_sum'),
+    ('每条角色金额保留原值，员工汇总后四舍五入保留两位。','after_sum'),
+    ('员工个人份额每笔四舍五入到分再汇总，汇总后不再四舍五入。','per_record'),
+    ('按每位员工逐笔四舍五入保留两位，按编号汇总后不再舍入。','per_record'),
+    ('个人提成先逐笔四舍五入到两位，汇总后不再四舍五入到两位。','per_record'),
+    ('人员与待分配金额分别按其汇总值保留到分。','after_sum'),
+])
+def test_rounding_shortcut_keeps_precision_and_timing_in_same_instruction(quote,when):
+    from bonus_agent.adaptive_role_matrix import infer_person_rounding
+    assert infer_person_rounding({'r':{'unit':'U','quote':quote}})=={'when':when,'digits':2,'rules':['r']}
+
+
+def test_rounding_shortcut_does_not_mix_conflicting_rules_or_import_example_precision():
+    from bonus_agent.adaptive_role_matrix import infer_person_rounding
+    rules={'a':{'quote':'员工按编号汇总后四舍五入至分。'},'b':{'quote':'个人收入每笔四舍五入到两位。'}}
+    assert infer_person_rounding(rules) is None
+    rules['b']['quote']='示例：员工奖金每笔四舍五入到三位。'
+    assert infer_person_rounding(rules)=={'when':'after_sum','digits':2,'rules':['a']}
+
+
 def test_person_and_pending_rounding_share_confirmed_after_sum_precision():
     from bonus_agent.adaptive_role_matrix import infer_person_rounding
     rules={'p':{'unit':'U','quote':'按实际人员身份汇总全部角色原值后四舍五入到两位。'},

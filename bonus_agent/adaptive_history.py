@@ -46,6 +46,11 @@ def history_axes(catalog,scope,obligations):
     amounts={x['expr']['query']['value']['field'] for x in sums.values()}
     if len(amounts)!=1:return None
     physical=_physical_columns(catalog,ds)
+    if window.amount_basis:
+        columns=physical.get(next(iter(amounts)))
+        if (window.amount_basis!='local_sales' or not columns
+                or any(not re.fullmatch(r'(?:实际)?销售(?:金额|额)\(本位币\)',c['heading']) for c in columns)):
+            return None
     groups={k for k in pop['keys'] if k!=month and any(re.search(r'月平均|月均',r['quote']) and
         any(c['heading'] and c['heading'] in normalized(r['quote']) for c in physical.get(k,[])) for r in obligations.values() if r['phase']=='coefficient_policy')}
     if len(groups)!=1:return None

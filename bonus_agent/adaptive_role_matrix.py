@@ -959,17 +959,43 @@ def infer_person_rounding(rules):
     """
     from bonus_agent.adaptive_rules import explicit_rounding_precisions
     decisions={}
+    has_person=False
     for rid,rule in rules.items():
         q=semantic_label(rule['quote'])
-        actual=explicit_rounding_precisions(q)
-        if len(actual)>1:return None
-        if not actual:continue
-        digits=next(iter(actual))
-        if re.search(r'(?:汇总|累计).*(?:四舍五入|(?:保留)?(?:到|至)分)',q):when='after_sum'
-        elif re.search(r'(?:逐条|逐记录|逐笔|每条|每笔).*(?:四舍五入|保留(?:到|至)分)',q) and not re.search(r'不提前|不逐|没有|不得提前|无需',q):when='per_record'
-        else:continue
-        decisions[rid]=(when,digits)
-    if not decisions or len(set(decisions.values()))!=1:return None
+        if not explicit_rounding_precisions(q):continue
+        # Examples and older policies are not instructions for this batch.
+        if re.search(r'例如|示例|举例|演示|仅供参考|上月|上期|历史|以往|旧版|曾经',q):
+            if re.search(r'本批|本次|当前|改为',q):return None
+            continue
+        # One global operator cannot encode a conditional rule, another
+        # aggregation grain, or a choice among different treatments.
+        if re.search(r'[?]|是否|或|二选一|展示|显示|废止|撤销|停用|取消|不执行|不采用'
+                     r'|按月|逐月|每月|各月|分月|分段|按季|逐季|各季度|分部门|分区域',q):return None
+        for sentence in re.split(r'[;。!]',q):
+            if not explicit_rounding_precisions(sentence):continue
+            if re.search(r'若|如果|仅当|只有|仅限|只适用|除非|例外|取决于',sentence):return None
+            # Join “先按人汇总，再四舍五入” but never read the precision
+            # of another amount or a negated second step across a boundary.
+            sentence=re.sub(r'(?<=汇总|累计),(?=(?:再|然后)?(?:四舍五入|保留))','',sentence)
+            for part in sentence.split(','):
+                precision=explicit_rounding_precisions(part)
+                if not precision:continue
+                if re.search(r'不再(?:进行)?(?:四舍五入|舍入)',part):continue
+                if re.search(r'不|未|无须|无需|禁止|严禁|避免|切勿',part):return None
+                if re.search(r'项目|订单|部门|团队|奖金包|全公司',part):continue
+                person=re.search(r'人员|员工|个人|按人|每人|逐人|姓名|工号|收款人',part)
+                if not person and '待分配' not in part:continue
+                rounding=re.search(r'四舍五入|(?:保留)?(?:到|至)分',part)
+                if not rounding:return None
+                before=part[:rounding.start()]
+                grouped=bool(re.search(r'汇总|累计',before))
+                each=bool(re.search(r'逐条|逐记录|逐笔|每条|每笔',before))
+                if each==grouped or len(precision)!=1:return None
+                decision=('after_sum' if grouped else 'per_record',next(iter(precision)))
+                if rid in decisions and decisions[rid]!=decision:return None
+                decisions[rid]=decision
+                has_person=has_person or bool(person)
+    if not has_person or len(set(decisions.values()))!=1:return None
     when,digits=next(iter(decisions.values()))
     # Keep an original same-unit reconciliation instruction with the actual
     # recipient rounding decision rather than inventing a new person formula.

@@ -1,0 +1,91 @@
+"""Replay completed local cases against current code, without a model or reapproval.
+
+Only pass trusted, locally generated output directories. This compares prior
+calculation evidence. It cannot grant approval, publish results or send files.
+"""
+from __future__ import annotations
+
+import argparse
+from copy import deepcopy
+import json
+from pathlib import Path
+import sys
+
+if __name__ == "__main__":
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
+from bonus_agent import case as cs, commission_revision as rv
+from bonus_agent.adaptive_compiler import replay_settlement
+from bonus_agent.adaptive_images import attach_reviewed_images
+from bonus_agent.adaptive_questions import attach_question_authority
+from bonus_agent.adaptive_rules import attach_authorized_rules, attach_image_authority
+from bonus_agent.commission_sources import Catalog
+from bonus_agent.recovery import fingerprint
+
+
+def verify(out: Path) -> dict:
+    """Check one saved program. Keep arithmetic and delivery checks distinct."""
+    case = cs.load_case(out)
+    if not case or case.get("_recovery") or not case.get("rounds"):
+        raise ValueError("没有当前完整案卷，不能用恢复副本代替。")
+    last = case["rounds"][-1]
+    state = rv.state_of(case) or {}
+    if last.get("status") != "OK" or state.get("status") != "OK" or not rv.approval_matches(state):
+        raise ValueError("本版没有已确认总额和已完成的正式结果。")
+    receipt = state.get("adaptive_report_validation") or {}
+    if (receipt.get("status") != "PASS" or not receipt.get("settlement_digest")
+            or receipt.get("basis_digest") != state.get("basis_digest")):
+        raise ValueError("缺少这版项目或结算的完整回读记录。")
+    paths = [Path(item["path"]) for item in last["source_inputs"]]
+    if (not paths or [p.name for p in paths] != state["source_order"]
+            or cs.fingerprint(paths) != state["files"]):
+        raise ValueError("核算原件或顺序已改变。")
+    catalog = Catalog.for_saved_contract(paths, state)
+    answers, scope = state.get("questions", []), state.get("question_scope")
+    attach_authorized_rules(catalog, state.get("active_rules", []))
+    attach_image_authority(catalog, answers, scope)
+    attach_question_authority(catalog, answers, scope)
+    attach_reviewed_images(catalog, state)
+    overrides = state.get("recipient_overrides", [])
+    rv.attach_recipient_sources(catalog, overrides)
+    _, basis, settlement, _ = replay_settlement(
+        catalog, deepcopy(state["adaptive_basis_contract"]), deepcopy(state["adaptive_roster_contract"]),
+        state["period"], overrides=overrides,
+    )
+    if fingerprint(basis) != receipt["basis_digest"]:
+        raise ValueError("项目复算和本版登记的项目结果不同。")
+    if fingerprint(settlement) != receipt["settlement_digest"]:
+        raise ValueError("项目一致，人员或奖金包复算和登记结果不同。")
+    result = dict(period=state["period"], objects=len(basis["projects"]), total=str(basis["pool"]),
+                  calculation="MATCH", delivery="UNVERIFIED")
+    if not settlement.get("summary_only"):
+        result.update({k: str(settlement[k]) for k in ("allocated", "pending", "residual")})
+    try:
+        current, checked, outputs = cs._checked_round(out)
+        if (current.get("_recovery") or checked != last or not outputs.get("excel")
+                or rv.state_of(current).get("adaptive_report_validation") != receipt):
+            raise ValueError("复算期间版本发生变化或缺少工作簿。")
+    except (OSError, cs.ConfirmError, ValueError) as exc:
+        result["reason"] = str(exc)
+    else:
+        result["delivery"] = "MATCH"
+    return result
+
+
+def main(argv=None):
+    ap = argparse.ArgumentParser(description="本机复算已完成的案卷，核对原件、项目、结算及交付文件。")
+    ap.add_argument("out", nargs="+", type=Path, help="可信的本地案卷输出目录，含 case.json")
+    failed = False
+    for path in ap.parse_args(argv).out:
+        try:
+            result = verify(path)
+        except Exception as exc:
+            result = {"calculation": "UNVERIFIED", "delivery": "UNVERIFIED",
+                      "reason": f"{type(exc).__name__} {exc}"}
+        print(json.dumps({"path": str(path), **result}, ensure_ascii=False), flush=True)
+        failed |= result["delivery"] != "MATCH"
+    return int(failed)
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

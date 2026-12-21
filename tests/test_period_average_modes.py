@@ -18,6 +18,60 @@ PERIODS = ["2027-03", "2027-01~2027-03"]
 
 
 
+def explicit_currency_case(period):
+    cat, inv, scope, rules = case(period, ACTIVE)
+    for sheet in cat.sheets.values():
+        sheet.rows[0] = tuple(s.replace('出货金额','销售金额(本位币)') for s in sheet.rows[0])
+    rules['A:1']['quote'] = '按项目汇总销售金额(本位币)'
+    rules['B:1']['quote'] = ('1. 月平均出货：该门店本年1月到本月的出货金额合计 ÷ '
+                             '该门店实际有出货的月份数（不是期间总月数）。出货金额用实际销售额（本位币）。')
+    rules['C:1'] = dict(rules['B:1'], unit='C', kind='validation',
+                         quote='月平均出货、达成率依据正式制度。分别核对指标的分子、分母、期间、分组键。')
+    return cat, inv, scope, rules
+
+
+@pytest.mark.parametrize("period", PERIODS)
+def test_full_amount_definition_reconciles_activity_months_and_audit_instruction(period):
+    cat, inv, scope, rules = explicit_currency_case(period)
+    result, metric, _ = values(cat, inv, scope, rules, period)
+    assert result["202703","A"] == 300
+    assert metric['rules'] == ['B:1']
+    assert '实际出货' in metric['label']
+    # Two definitions agree. Retain both rule IDs in the saved metric.
+    rules['D:1'] = dict(rules['B:1'], unit='D',
+                         quote='门店月平均出货按现行规则从本年1月累计至各项目所属月份，再除该门店实际有出货的月份数')
+    result, metric, _ = values(cat, inv, scope, rules, period)
+    assert result["202703","A"] == 300 and set(metric['rules']) == {'B:1','D:1'}
+
+
+@pytest.mark.parametrize("edit", [
+    ('不是期间总月数','不足3个月按3个月'), ('不是期间总月数','改按自然月数'),
+    ('本位币','原币'), ('实际销售额','预算额'), ('销售额','销售额扣除退货'),
+    ('。出货金额用','。只有已回款的出货金额用'), ('实际有出货','实际有付款'),
+])
+def test_explanation_does_not_swallow_a_change_in_basis(edit):
+    cat, _, scope, rules = explicit_currency_case('2027-03')
+    text = rules['B:1']['quote']
+    rules['B:1']['quote'] = text.replace(*edit)
+    assert text != rules['B:1']['quote']
+    assert history_axes(cat, scope, rules) is None
+
+
+@pytest.mark.parametrize("header", ['销售金额(原币)', '销售金额(万元)', '销售金额', '计划销售金额(本位币)'])
+def test_amount_qualifier_requires_real_matching_money_column(header):
+    cat, _, scope, rules = explicit_currency_case('2027-03')
+    cat.sheets['S1'].rows[0] = ('月份','门店',header)
+    rules['A:1']['quote'] = '按项目汇总'+header
+    assert history_axes(cat, scope, rules) is None
+
+
+@pytest.mark.parametrize("extra", ['分母按3个月。','分母另行核对。','本次以自然月数为准。'])
+def test_other_denominator_instruction_survives_a_checklist(extra):
+    cat, _, scope, rules = explicit_currency_case('2027-03')
+    rules['C:1']['quote'] += extra
+    assert history_axes(cat, scope, rules) is None
+
+
 def test_answer_does_not_silence_an_unresolved_competing_month_definition():
     cat, scope, rules = sample()
     for i, mode in enumerate((CALENDAR, ACTIVE)):
