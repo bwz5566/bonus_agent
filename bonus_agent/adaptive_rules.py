@@ -206,6 +206,11 @@ def source_index(catalog):
     docs=defaultdict(lambda:{'text_units':[],'tables':[],'unreadable':[]})
     for k,v in catalog.blocks.items():
         if not k.startswith('R'):continue
+        # User decisions remain executable in rule_units. They are not
+        # uploaded documents. Counting their text here would invalidate
+        # inventory even when its scoped financial_answers did not change.
+        if (v.get('authority') or {}).get('kind')=='question_answer':
+            continue
         docs[v['file']]['text_units'].append({'id':k,'where':v['where'],'preview':v['text'][:180]})
     for k,t in catalog.tables.items():
         if not t.sheet_name:docs[t.file]['tables'].append({'id':k,'page':t.page,'title':t.title[:220],'headers':t.rows[:1],'rows':len(t.rows)})

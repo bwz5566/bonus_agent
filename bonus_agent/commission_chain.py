@@ -2119,6 +2119,8 @@ def run_chain(llm,paths,out,*,scenario,period=None,answers=None,resume=True,max_
                         criteria+=' actual_primary_key_bindings列出当前完整合同所有真实主键字段及其实际物理列、关联原文；只读，不把其他分片未显示的主键误作缺失。'
                     if facet['input'].get('duplicate_key_observations'):
                         criteria+=' duplicate_key_observations对本期实际入选明细替换同名键，逐表给出真实命中数。先核对原文、用户答复及业务含义。多张独立来源都只完整支持同一列且无反例时，不因重名或样例值不同重复提问。只覆盖部分对象的清单不要求全匹配。如有明确相反原文、不同来源支持不同列或证据不足，列出矛盾和实际影响，不按多数或旧数字拍板。'
+                        if any(p.get('unlinked_counterexample') for p in facet['input']['duplicate_key_observations']):
+                            criteria+=' unlinked_counterexample是相同完整键字段在不同文件中发现的漏配示例，未声明外键。核对原件是否确实要求关联，说明具体差异。不能据命中数自动改列或替代有效答复。若确有冲突，指出主键、备选列及受影响的原行，交回主键核对。'
                     if facet['input'].get('actual_same_header_field_roles'):
                         criteria+=' actual_same_header_field_roles明确同一实际表头各物理列及每个字段是否主键。非主键辅助字段可以保留不同原始列供实际原文比较，不能把辅助列改成主键列来替代正确的主键；actual_comparison_rules保留真实选择与比较列，记录的旧项目数量不是新材料验收目标。若真实主键错误，应提出该主键所在片段或全局的真实反例，不改另一辅助字段来代替它。'
                     if facet['input'].get('actual_unpivot_label_values'):
@@ -2243,9 +2245,15 @@ def run_chain(llm,paths,out,*,scenario,period=None,answers=None,resume=True,max_
             prior_scope=state.get('receipts',{}).get(name) or state.get('prior_accepted_specs',{}).get(name,{}).get('receipt',{})
             prior_context=prior_scope.get('scope_source_check',{}).get('current_sources',[])
             answer_ids=scope_evidence.answer_ids(data['groups'],ws.questions,prior_context)
-        elif adaptive and award_target and (name=='adaptive/source_inventory' or name.startswith('adaptive/source_inventory/')):
-            from bonus_agent.scope_evidence import inventory_context
-            data,answer_ids=inventory_context(catalog,data,ws.questions,state.get('question_scope'))
+        elif adaptive and (name=='adaptive/source_inventory' or name.startswith('adaptive/source_inventory/')):
+            # A capacity split cannot broaden the set of financial decisions
+            # visible to the physical inventory.
+            if award_target:
+                from bonus_agent.scope_evidence import inventory_context
+                data,answer_ids=inventory_context(catalog,data,ws.questions,state.get('question_scope'))
+            else:
+                from bonus_agent.adaptive_questions import inventory_answer_ids
+                answer_ids=inventory_answer_ids(ws.questions)
         if adaptive and name=='adaptive/source_inventory':
             history_context=(committed_drafts.get(name) or {}).get('verified_history_source_context')
             if history_context:
@@ -2264,9 +2272,6 @@ def run_chain(llm,paths,out,*,scenario,period=None,answers=None,resume=True,max_
                     'actual_audit_attempts':attempt+1}
                 raise exc
             seen.add(sig)
-        if adaptive and name=='adaptive/source_inventory' and not award_target:
-            from bonus_agent.adaptive_questions import inventory_answer_ids
-            answer_ids=inventory_answer_ids(ws.questions)
         if structure_only and (not adaptive or not name.startswith('adaptive/') or not name.endswith('/outline')):
             raise ProgramError('仅非金额分组结构可由程序直接复核',owner=owner)
         state.setdefault('task_owners',{})[name]=owner

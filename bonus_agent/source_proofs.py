@@ -154,9 +154,9 @@ def _measure_source_keys(cat,datasets,inputs,population,period,rule,*,field,alte
 def duplicate_key_observations(cat, datasets, inputs, population, period):
     """Read-only comparisons of directly bound keys. Never approve a choice.
 
-    Only physically independent, unique complete keys can corroborate a
-    candidate. A subset list is still shown, even if its coverage is low.
-    No guessed relationship or historical data enters this measurement.
+    Only declared links can corroborate a candidate. When no direct links
+    exist, identical key schemas can expose counterexamples for review only.
+    No guessed relationship is added to the contract.
     """
     from openpyxl.utils import get_column_letter
 
@@ -192,6 +192,24 @@ def duplicate_key_observations(cat, datasets, inputs, population, period):
         if len(maps) == 1:
             (key_map, _), scopes[name] = next(iter(maps.items()))
             refs.append({'dataset': name, 'key_map': dict(key_map)})
+    unlinked = not refs
+    if unlinked:
+        # A model may bind every component of the same key without declaring
+        # a foreign key. Never infer aliases, partial keys or time windows.
+        if len(keys) < 2 or len(set(keys)) != len(keys):
+            return []
+        for name, spec in sorted(datasets.items()):
+            if (name == main_id or spec.get('relationships') or spec['grain']['kind'] != 'unique'
+                    or len(spec.get('sources', [])) != 1 or set(spec['grain']['keys']) != set(keys)):
+                continue
+            view = spec['sources'][0]
+            if (view.get('unpivot') or cat.sheet(view).file == sh.file
+                    or not all(isinstance(view.get('columns', {}).get(k), str)
+                               and main['fields'][k]['kind'] == spec['fields'][k]['kind'] for k in keys)):
+                continue
+            refs.append({'dataset': name, 'key_map': {k: k for k in keys}})
+        if len(refs) < 2:
+            return []
     if not 1 <= len(refs) <= 32:
         return []
     try:
@@ -225,6 +243,24 @@ def duplicate_key_observations(cat, datasets, inputs, population, period):
             continue
         actual = proof['actual_key_counts']
         if not actual[col]:
+            continue
+        if unlinked:
+            # A different count alone is inconclusive. Require an actual row
+            # where the alternative matches and the chosen column does not,
+            # with full alternative coverage in separate physical workbooks.
+            files = {c: set() for c in options if c != col}
+            for row in proof['references']:
+                hits = row['matched']
+                if hits[col] >= actual[col]:
+                    continue
+                for example in row.get('alternate_only_examples', []):
+                    c = example['column']
+                    if actual[c] and hits[c] == actual[c]:
+                        files[c].add(cat.sheet(datasets[row['dataset']]['sources'][0]).file)
+            evidence = {c: len(names) for c, names in files.items() if len(names) >= 2}
+            if evidence:
+                observations.append(dict(proof, dataset=main_id, field=key, selected_column=col,
+                    supporting_source_count=0, unlinked_counterexample=evidence, review_only=True))
             continue
         supports = set()
         conflicts = set()
