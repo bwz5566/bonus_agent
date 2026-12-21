@@ -4531,7 +4531,10 @@ def explicit_reference_pairs(catalog,scope,reference,obligations):
             headings=[normalized(x) if x is not None else '' for x in sheet.header_values(src)]
             for field,binding in src['columns'].items():
                 col=binding['column'] if isinstance(binding,dict) else binding
-                i=column_index_from_string(col)-1;label=headings[i]
+                i=column_index_from_string(col)-1
+                if i>=len(headings):
+                    raise ProgramError(f'{sheet.id}.{field}：{col}{h} 超出实际表头范围，请从原表核对列号。',owner='reference_mapping',kind='binding',location=f'{sheet.file}/{sheet.name}!{col}{h}')
+                label=headings[i]
                 if not label:continue
                 result[field].add(label+str(headings[:i+1].count(label)) if headings.count(label)>1 else label)
         return result
@@ -5188,6 +5191,8 @@ def replay_basis(catalog,saved,period):
     normalize_full_period_population(rechecked,scope_rules,period)
     apply_literal_source_exclusions(catalog,rechecked,scope_rules)
     p=rechecked['population'];p['where'],_=normalize_exact_numeric_predicates(p['where'],rechecked['datasets'][p['dataset']]['fields'])
+    from bonus_agent.explicit_source_binding import verify_physical_answer_evidence
+    verify_physical_answer_evidence(catalog,rechecked,obligations,saved)
     scope_links=apply_actual_source_rule_links(catalog,rechecked,rechecked['datasets'],obligations)
     from bonus_agent.adaptive_source_assertions import apply_quality_contracts,source_assertion_receipts,validate_reference_lookup_usage
     apply_quality_contracts(catalog,rechecked['datasets'],obligations,owner='scope_mapping')
@@ -5662,6 +5667,10 @@ def validate_scope_contract(cat,inventory,rules,period,v,*,parent_period=None,ev
         scope_proofs.append(projection);event('scope_mapping/physical_primary_projection',True,projection)
     if changes:=normalize_primary_key_occurrences(cat,v,rules):
         event('scope_mapping/explicit_column_occurrence',True,{'changes':changes,'reason':'原文明示主键字段的实际列次序；保留两个物理原值，纠正跨来源绑定，不改业务身份或金额规则'})
+    from bonus_agent.explicit_source_binding import attach_explicit_bindings
+    if bindings:=attach_explicit_bindings(cat,v,rules):
+        event('scope_mapping/explicit_source_bindings',True,{'changes':bindings,
+            'reason':'本批有效答复逐列指明了主表取数位置，与当前原件的表头和已绑定字段一致。仅补充引用，不改变取数范围和金额。'})
     links=apply_actual_source_rule_links(cat,v,v['datasets'],rules)
     if physical:={x['rule']:x['physical_binding_evidence'] for x in links if x.get('physical_binding_evidence')}:
         event('scope_mapping/physical_binding_evidence',True,{'proofs':physical,'reason':'实际原文共享真实物理绑定，不依赖模型是否重复写规则ID'})
@@ -5734,6 +5743,10 @@ def validate_reference_contract(cat,inventory,rules,period,scope,v,*,authority_p
     event=event or (lambda *args,**kwargs:None);datasets=deepcopy(scope['datasets'])
     contract(v,required=('datasets','checks'),optional=('structural_checks','authority_proofs','history_contract','source_checks','source_check_proofs','workflow_overview_proofs'),label='参考源绑定',owner='reference_mapping')
     from bonus_agent.adaptive_sources import validate_unpivot_shapes,validate_dataset_container_shapes
+    # Never allow an empty object/string or malformed item to become an
+    # empty list while preparing optional reference evidence.
+    if not isinstance(v['checks'],list) or any(not isinstance(c,dict) for c in v['checks']):
+        raise ProgramError('检查项 checks 必须是检查对象列表；没有检查项时请提交 []。',owner='reference_mapping',kind='contract')
     validate_dataset_container_shapes(v['datasets'],owner='reference_mapping')
     validate_unpivot_shapes(v['datasets'],owner='reference_mapping')
     if identities:=normalize_dataset_source_identities(cat,v['datasets'],owner='reference_mapping'):
@@ -5769,12 +5782,18 @@ def validate_reference_contract(cat,inventory,rules,period,scope,v,*,authority_p
     checked=deepcopy(data);quality=apply_quality_contracts(cat,checked,rules,owner='reference_mapping',complete=True)
     if checked!=data:
         changed=next(k for k in data if data[k]!=checked[k]);raise ProgramError('全局数据校验尚未进入实际绑定合同，应返回真实源生产节点补正',owner='scope_mapping' if changed in scope['datasets'] else 'reference_mapping',kind='coverage',dataset=changed)
-    if not isinstance(v['checks'],list):raise ProgramError('检查项须列表',owner='reference_mapping')
+    from bonus_agent.reference_comparison import compile_comparisons
+    comparisons=compile_comparisons(cat,scope,data,rules,v['checks'])
     removed,_=normalize_unbacked_sign_checks(v,rules)
     if removed:event('reference_mapping/source_check_normalization',True,{'removed_unbacked_checks':removed,'action':'保留已有真实粒度、字段、参考关联及全部原文校验义务；不增加无来源正负限制'})
     normalize_reference_checks(scope,v,rules,catalog=cat)
     canonical_program(v,period)
     normalize_reference_checks(scope,v,rules,catalog=cat)
+    if comparisons:
+        if any(sum(isinstance(c,dict) and c.get('id')==ident for c in v['checks'])!=1 for ident in comparisons):
+            raise ProgramError('跨表核对未保留在实际可执行检查中',owner='reference_mapping',kind='coverage')
+        event('reference_mapping/compare_by_key',True,{'compiled_checks':comparisons,
+            'action':'已按完整对象键生成属性检查，接下来对全部入选对象执行并独立审核。'})
     for check in v['checks']:
         contract(check,required=('id','expr','message','rules'),optional=('owner',),label='补充源真实校验',owner='reference_mapping')
         if not isinstance(check['expr'],dict):raise ProgramError(f'{check["id"]} 必须为可执行布尔表达式 JSON，不能用文字或常量伪造检查；已有实际relationships无需重复检查',owner='reference_mapping',kind='contract',rules=check['rules'])
@@ -6592,6 +6611,9 @@ class AdaptiveCompiler:
             +DATASET_HELP+'\n'+EXPRESSION_HELP+'\n输出{"datasets":{...},"population":{"dataset":"主数据集ID","keys":[由原文决定的任意组合键字段],"where":真实明细筛选表达式（无则true）, "rules":[条款ID]}}。'
             '程序会将主对象唯一的真实月份键限制在案卷所选核算期间；不要把历史月份纳入本期主集合，原始历史数据仍保留供累计/平均等指标按原文查询。'
             '先覆盖范围、主对象属性和后续计算所需的真实主字段。真实原始记录可以有相同项目键，由引擎分组；不从同一原始明细另造只含项目键的project_master并声明原件唯一。where的所有字段来自实际population.dataset同一行。分类、档次、项目新老等不等于原始行排除。若actual_primary_grain明确本期人员全员（含0金额）均需保留，where不能用资格/是否有奖励记录筛掉在册员工，资格属于后续金额条件。参考/历史及其他粒度源可留给下一绑定节点；人员主表若是主对象外键目标、参数来源或全表校验对象，也必须在总额确认前绑定并核查实际数据。'+scope_help,validate_scope)
+        from bonus_agent.explicit_source_binding import physical_answer_evidence
+        if binding_evidence:=physical_answer_evidence(cat,scope,rules):
+            semantic_meta['physical_answer_evidence']=binding_evidence
         parts['scope_mapping']=scope;datasets=deepcopy(scope['datasets'])
         ref_rules=_clauses_for(rules,'reference_mapping')
         from bonus_agent.adaptive_source_assertions import EFFECTS as source_assertion_effects,processing_overview_rule
@@ -6609,6 +6631,7 @@ class AdaptiveCompiler:
             receipts=validate_reference_contract(cat,inventory,rules,period,scope,v,authority_proofs=authority_proofs,event=self.event,parent_period=self.state.get('partition_parent_period'),review_observations=observations)
             self.state['adaptive_reference_source_receipts']={'candidate_digest':fingerprint(v),'receipts':deepcopy({rid:receipts[rid] for rid in owned_assertions if rid in receipts}),
                 'duplicate_key_observations':observations}
+        from bonus_agent.reference_comparison import comparison_help
         reference=self.ask('reference_mapping','reference_mapping',{'period':period,'physical_sheets':profiles,'rules':ref_rules,
                 **({'actual_object_plan':object_plan} if object_plan else {}),
                 'global_binding_assertions':{k:v['binding_assertions'] for k,v in rules.items() if v.get('binding_assertions')},
@@ -6628,7 +6651,7 @@ class AdaptiveCompiler:
             'program_owned_source_assertions列出的实际规则ID已分配给程序执行全量来源证明（包括实际参考键比较、实际制度索引、表清单、数量、布局、字段约束及纯流程性指标总说明）。纯流程总说明的具体指标仍按后续各真实原文执行并独立审核，不需制造额外检查。绑定所需真实数据集与字段即可，不为这些ID提交source_checks、恒真检查或伪造回执；独立复核读取program_verified_reference_source_receipts中的同一原文及实际证据。索引定位不代替后续资金公式。'
             '字段kind=ratio不等于0–100%或±100%的业务限值；原文规定保留空值、缺值兜底或按档位取值时，不添加未经授权的minimum/maximum或数值合理范围。唯一性和外键由grain/relationships执行，不需要重复count/distinct_count/unique/all检查。仅当原文存在尚未被上述真实合同实现的独立校验义务时才输出checks，否则明确checks=[]。'
             '\n独立的真实来源核对规则可提交source_checks（可选），不要求原文符合某种固定句式。键比较写 {"实际条款ID":{"kind":"key_coverage_comparison","quote":"该实际条款的完整原文","key_field":"已绑定主对象键字段","alternatives":{"候选名称":{"0":"实际备用列","1":"第二个真实主来源视图的备用列"}},"references":[{"dataset":"实际绑定参考表","key_map":{"主键字段":"参考字段"}}]}}。alternatives必须按实际主数据源顺序从0开始覆盖每个来源视图，key_map必须包含全部真实主键；程序重算每个候选真实匹配，不使用历史数量作目标。制度索引写 {"实际条款ID":{"kind":"policy_table_index","quote":"完整原文","entries":[{"table":"真实表ID","file":"实际文件名","label":"原文类别","page":实际页码,"sheet":实际工作表或null}],"usage":"tier或parameters"}}。页码/工作表必须与actual_policy_table_index一致；最终资金图必须真实使用这些表。仅对真实来源/绑定校验且无金额公式的条款采用这两种合同，不能代替其他规则。source_check_proofs由程序生成，独立复核必须核对该原文是否真的要求所提交的完整操作。'
-            '\n输出{"datasets":{...},"checks":[{"id":"检查ID","expr":真实布尔表达式JSON对象,"message":"不符时的具体含义","rules":[条款ID]}],"source_checks":{可选实际来源核对}}。已有关系完整且无新增需求时明确输出{"datasets":{},"checks":[]}。禁止将SQL/集合符号/自然语言/常量true当成可执行表达式；仅本层数据检查，依赖未来指标的检查留后续计算节点。'+REFERENCE_QUERY_HELP,validate_ref,archive_epoch='physical-binding-evidence-v3')
+            '\n输出{"datasets":{...},"checks":[{"id":"检查ID","expr":真实布尔表达式JSON对象,"message":"不符时的具体含义","rules":[条款ID]}],"source_checks":{可选实际来源核对}}。已有关系完整且无新增需求时明确输出{"datasets":{},"checks":[]}。禁止将SQL/集合符号/自然语言/常量true当成可执行表达式；仅本层数据检查，依赖未来指标的检查留后续计算节点。'+REFERENCE_QUERY_HELP+comparison_help(ref_rules),validate_ref,archive_epoch='physical-binding-evidence-v3')
         parts['reference_mapping']=reference;_merge_map(datasets,reference['datasets'],'数据集','reference_mapping')
         aggregate=_empty_fragment();aggregate['checks']=deepcopy(reference['checks'])
         scope_probe=_compile_prefix(cat,scope['datasets'],scope['population'],_empty_fragment(),period,calculate=False,allow_unbound=True)

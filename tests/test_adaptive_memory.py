@@ -40,9 +40,53 @@ def test_memory_is_retrieved_for_exact_rule_sources_and_switch_really_disables_i
     files2=_write_sources(tmp_path/'new_materials');transaction=next(f for f in files2 if f.name=='transactions.csv');transaction.write_text(transaction.read_text('utf8').replace(',1000',',1500',1),encoding='utf8')
     c2=MemoryContracts();out2=tmp_path/'second';second,flash=_run(c2,files2,out2,scenario)
     assert second.status=='AWAITING_TOTAL_CONFIRMATION',second.error
-    s2=rv.state_of(cs.load_case(out2));assert D(s2['basis_view']['pool'])>D(s1['basis_view']['pool'])
+    # The second batch adds 500 to the first contract only. Its revenue is
+    # 1,500 + 200, with 10% commission, 80% collection and 20% retention.
+    from openpyxl import load_workbook
+    import pytest
+
+    s2 = rv.state_of(cs.load_case(out2))
+    assert D(s1['basis_view']['pool']) == D('108.80')
+    assert D(s2['basis_view']['pool']) == D('140.80')
+    assert {p['key_values']['agreement']: D(p['alloc']) for p in s2['basis_view']['projects'].values()} == {
+        '0007': D('108.80'), '0008': D('32.00')
+    }
     assert any(e['node'].endswith('/当前原件经验候选') for e in s2['events']) and c2.rule_requests<c1.rule_requests and c2.current_reviews>0
-    assert not s2.get('approval')  # old total confirmation was not reused
+    assert not s2.get('approval')
+    assert rv.receipt_token(s1) != rv.receipt_token(s2)
+    with pytest.raises(cs.ConfirmError, match='当前版本没有该待确认总额'):
+        cs.confirm_totals(out2, SCHEME, rv.receipt_token(s1), '虚构测试财务')
+    assert not rv.state_of(cs.load_case(out2)).get('approval')
+    assert not (out2 / 'result.xlsx').exists()
+    cs.confirm_totals(out2, SCHEME, rv.receipt_token(s2), '虚构测试财务')
+    finished2, _ = _run(c2, files2, out2, scenario)
+    assert finished2.status == 'OK', finished2.error
+    final_case, _, _ = cs._checked_round(out2)
+    assert rv.approval_matches(rv.state_of(final_case))
+
+    # Names are deliberately identical. Compare by destination and employee ID.
+    expected = {
+        ('person', 'A001'): D('84.48'),
+        ('person', 'B001'): D('43.52'),
+        ('pending', '售后服务待分配'): D('12.80'),
+    }
+    settlement = json.loads((out2 / 'commission_details.json').read_text('utf8'))['settlement']
+    assert len(settlement['people']) == len(expected)
+    assert {(r['destination'], r['id']): D(r['amount']) for r in settlement['people']} == expected
+    assert D(settlement['residual']) == 0
+    book = load_workbook(out2 / 'result.xlsx', data_only=True, read_only=True)
+    try:
+        rows = list(book['核算汇总'].values)
+        people = [r for r in rows if r[3] in ('person', 'pending')]
+        assert len(people) == len(expected)
+        assert {(r[3], r[2]): D(str(r[1])) for r in people} == expected
+        totals = {
+            '合计': D('176.00'), '履约暂扣': D('35.20'), '可分配': D('140.80'),
+            '实名人员合计': D('128.00'), '待分配合计': D('12.80'), '人员及待分配合计': D('140.80'),
+        }
+        assert {r[0]: D(str(r[1])) for r in rows if r[0] in totals} == totals
+    finally:
+        book.close()
     # Same inputs but an explicit no-memory switch really bypasses retrieval.
     scenario.use_memory=False;c3=MemoryContracts();out3=tmp_path/'third';third,_=_run(c3,files2,out3,scenario)
     assert third.status=='AWAITING_TOTAL_CONFIRMATION',third.error

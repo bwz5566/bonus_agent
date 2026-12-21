@@ -431,6 +431,10 @@ def validate_dataset_container_shapes(specs,*,owner='scope_mapping'):
         if not isinstance(ds['fields'],dict) or not ds['fields'] or any(not isinstance(k,str) or not isinstance(v,dict) for k,v in ds['fields'].items()):
             raise ProgramError(f'{name} fields必须是字段ID到字段合同对象的非空映射',owner=owner,kind='contract',dataset=name)
         grain=contract(ds['grain'],required=('kind','keys','duplicates'),optional=('rules',),label=f'{name} 数据粒度',owner=owner)
+        for part, item in [('数据集',ds),('粒度',grain),*ds['fields'].items()]:
+            ids=item.get('rules',[])
+            if not isinstance(ids,list) or any(not isinstance(rid,str) or not rid.strip() for rid in ids):
+                raise ProgramError(f'{name}/{part} 的 rules 必须是实际规则编号列表',owner=owner,kind='contract',dataset=name)
         if grain['kind'] not in ('detail','unique') or grain['duplicates'] not in ('error','identical') or not isinstance(grain['keys'],list) or any(not isinstance(k,str) for k in grain['keys']):
             raise ProgramError(f'{name} grain必须是包含kind、keys字符串列表及duplicates的合法粒度对象',owner=owner,kind='contract',dataset=name)
         if not isinstance(ds['sources'],list) or not ds['sources']:
@@ -439,6 +443,10 @@ def validate_dataset_container_shapes(specs,*,owner='scope_mapping'):
             contract(src,required=('sheet','header_row','columns'),optional=('start_row','end_row','skip','constants','excluded_ranges','absent_fields','header_rows','unpivot','row_scope'),label=f'{name}/来源{index+1}',owner=owner)
             if type(src['header_row']) is not int or not isinstance(src['columns'],dict):
                 raise ProgramError(f'{name}/来源{index+1}的header_row须为整数且columns须为实际字段到列的对象',owner=owner,kind='contract',dataset=name)
+            for field,binding in src['columns'].items():
+                col=binding.get('column') if isinstance(binding,dict) else binding
+                if not isinstance(col,str) or not re.fullmatch(r'[A-Z]{1,3}',col):
+                    raise ProgramError(f"{name}/{src['sheet']}.{field} 未提供有效物理列字母，请对照原件表头填写列号。",owner=owner,kind='binding',dataset=name)
             if any(not isinstance(src.get(k,{}),dict) for k in ('constants','absent_fields')) or any(not isinstance(src.get(k,[]),list) for k in ('skip','excluded_ranges')):
                 raise ProgramError(f'{name}/来源{index+1}的常量、缺列、排除范围或筛选容器类型无效',owner=owner,kind='contract',dataset=name)
     return specs
