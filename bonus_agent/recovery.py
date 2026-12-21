@@ -268,6 +268,11 @@ class RunBudget:
     _input_ratios: dict = field(default_factory=dict, init=False, repr=False)
     _limit_scope: str = field(default='case', init=False, repr=False)
     _opening_tokens: int = field(default=0, init=False, repr=False)
+    _author_path: Path | None = field(default=None, init=False, repr=False)
+    _author_opening: int = field(default=0, init=False, repr=False)
+    _author_entry: dict | None = field(default=None, init=False, repr=False)
+    _author_stamp: tuple | None = field(default=None, init=False, repr=False)
+    _author_error: str = field(default='', init=False, repr=False)
     _last_unknown_reservation: dict = field(default_factory=dict, init=False, repr=False)
     _timeout_recoveries: list = field(default_factory=list, init=False, repr=False)
     _timeout_recovery_keys: set = field(default_factory=set, init=False, repr=False)
@@ -282,6 +287,13 @@ class RunBudget:
         budget = cls(start_tokens,max_tokens,max_seconds,started=time.monotonic(),auto_timeout_recovery=auto_timeout_recovery)
         budget._limit_scope=limit_scope
         budget._ledger = ledger
+        if ledger.name == 'usage.json' and ledger.parent.name == '.model_budget':
+            budget._author_path = ledger.with_name('author.json')
+            entry = budget._read_author(fresh=True)
+            if budget._author_error:
+                raise ValueError(budget._author_error)
+            if entry and limit_scope == 'window':
+                budget._author_opening = entry['used']
         if ledger.exists():
             try:
                 saved = json.loads(ledger.read_text(encoding='utf-8'))
@@ -408,7 +420,35 @@ class RunBudget:
             exc.request_not_sent=True
             raise exc
 
-    def snapshot(self):
+    def _read_author(self, *, fresh):
+        """Keep the two ledgers separate. Cache only unchanged display snapshots."""
+        if self._author_path is None:
+            return None
+        from bonus_agent.author_meter import read_meter
+
+        try:
+            try:
+                st = self._author_path.lstat()
+            except FileNotFoundError:
+                if self._author_entry is None and not self._author_error:
+                    return None  # legacy case: no external meter
+                raise ValueError('已登记的编制账本丢失')
+            stamp = (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns)
+            if not fresh and not self._author_error and stamp == self._author_stamp:
+                return self._author_entry
+            entry = read_meter(self._author_path)
+            prior = self._author_entry
+            if entry is None or prior and (entry['ledger_id'] != prior['ledger_id']
+                    or entry['sequence'] < prior['sequence'] or entry['used'] < prior['used']):
+                raise ValueError('编制账本丢失、身份变化或用量回退')
+            self._author_entry, self._author_stamp, self._author_error = entry, stamp, ''
+        except (OSError, ValueError):
+            # A corrupt external receipt must not interrupt settlement or
+            # prevent persisting the service's own already incurred usage.
+            self._author_error = '外部编制账本异常，请核对编制用量，已停止新增模型调用。'
+        return self._author_entry
+
+    def snapshot(self, *, _fresh=False):
         with self._lock:
             used = self._prior_tokens + sum(max(0, u.prompt_tokens + u.completion_tokens - baseline)
                                             for u, baseline in self._accounts.values())
@@ -423,6 +463,14 @@ class RunBudget:
                 state['scope'] = 'case'
                 state['limit_scope']=self._limit_scope
                 state['opening_accounted_tokens']=self._opening_tokens
+            if author := self._read_author(fresh=_fresh):
+                # Both used counters are cumulative. Only window admission
+                # excludes the author charges recorded before this run.
+                total = accounted + author['used'] - self._author_opening + author['reserved']
+                remaining = max(0, self.max_tokens - total) if self.max_tokens else None
+                state.update(author_used_tokens=author['used'], author_reserved_tokens=author['reserved'],
+                             combined_used_tokens=used + author['used'],
+                             combined_remaining_tokens=0 if self._author_error else remaining)
             if self._request_failure:
                 state['request_failure'] = copy.deepcopy(self._request_failure)
             if self._optional_timeouts:
@@ -446,16 +494,20 @@ class RunBudget:
         from bonus_agent.llm import RunBudgetError
         self.bind(llm)
         with self._lock:
-            if error := self.check(llm):
-                self._halted = error
+            state = self.snapshot(_fresh=True)
+            if error := self._check_state(state):
+                if not self._author_error and not state.get('author_reserved_tokens'):
+                    self._halted = error
                 raise RunBudgetError(error)
             self.ensure_request_window(llm)
             self.ensure_model_step()
             amount = int(input_tokens) + int(output_tokens)
-            state = self.snapshot()
-            if state['remaining_tokens'] is not None and amount > state['remaining_tokens']:
+            remaining = state.get('combined_remaining_tokens', state['remaining_tokens'])
+            if remaining is not None and amount > remaining:
+                author = (f'外部编制累计 {state["author_used_tokens"]} tokens，'
+                          if 'author_used_tokens' in state else '')
                 message = (f'作业预算事前拦截：已报告实际用量 {state["actual_used_tokens"]} tokens，'
-                           f'剩余额度 {state["remaining_tokens"]}，本请求估算输入 {input_tokens} '
+                           f'{author}剩余额度 {remaining}，本请求估算输入 {input_tokens} '
                            f'+ 输出上限 {output_tokens}，超过总上限 {self.max_tokens} 的剩余额度；'
                            '输入为保守估算，未发出请求')
                 if _OPTIONAL_BUDGET.get()[0] is not self:
@@ -562,7 +614,9 @@ class RunBudget:
             if actual.get('sequence')!=failure.get('budget_request_sequence') or not actual.get('amount'):return None
             key=fingerprint({'model':model,'packet':packet})
             if key in self._timeout_recovery_keys or len(self._timeout_recoveries)>=TIMEOUT_RECOVERIES_PER_JOB:return None
-            current=self.snapshot();remaining=current['remaining_seconds'];tokens=current['remaining_tokens']
+            current=self.snapshot(_fresh=True)
+            if self._author_error or current.get('author_reserved_tokens'):return None
+            remaining=current['remaining_seconds'];tokens=current.get('combined_remaining_tokens',current['remaining_tokens'])
             progress=self.model_step_status()
             if progress['limit'] is not None and progress['used']>=progress['limit']:return None
             if tokens is None or tokens<actual['amount']:return None
@@ -594,9 +648,14 @@ class RunBudget:
     def after_response(self):
         """Late or unexpectedly over-budget responses cannot reach the tool executor."""
         from bonus_agent.llm import RunBudgetError
-        state = self.snapshot()
-        if state['remaining_seconds'] == 0:
+        state = self.snapshot(_fresh=True)
+        if self._author_error:
+            self._halted = self._author_error
+        elif state['remaining_seconds'] == 0:
             self._halted = f'作业达到总时间上限 {self.max_seconds:g} 秒；已记录响应实际用量，未执行返回动作'
+        elif (self.max_tokens and 'combined_used_tokens' in state
+              and state['combined_used_tokens'] - self._author_opening + state['unconfirmed_reserved_tokens'] > self.max_tokens):
+            self._halted = '核算服务与外部编制的实际用量及服务未确认预留合计超过总上限，已保存用量，未执行返回动作'
         elif self.max_tokens and state['actual_used_tokens'] > self.max_tokens:
             self._halted = (f'服务报告实际用量 {state["actual_used_tokens"]} tokens 超过总上限 {self.max_tokens}；'
                             '输入估算低于服务实际计数，已停止，未执行返回动作')
@@ -608,12 +667,19 @@ class RunBudget:
 
     def check(self, llm):
         self.bind(llm)
-        if self._halted:
-            return self._halted
-        state = self.snapshot()
-        used = state['actual_used_tokens'] + state['unconfirmed_reserved_tokens']
+        with self._lock:
+            return self._halted or self._check_state(self.snapshot(_fresh=True))
+
+    def _check_state(self, state):
+        if self._halted or self._author_error:
+            return self._halted or self._author_error
+        if state.get('author_reserved_tokens'):
+            return f'外部编制仍有 {state["author_reserved_tokens"]} tokens 在途预留未结算，暂不发出新模型请求。'
+        used = state.get('combined_used_tokens', state['actual_used_tokens']) - self._author_opening + state['unconfirmed_reserved_tokens']
         if self.max_tokens and used >= self.max_tokens:
             scope = '案卷累计' if self._ledger is not None else '作业'
+            if 'combined_used_tokens' in state:
+                scope += '（含外部编制）'
             return f'{scope} tokens 用量 {used} 达到总上限 {self.max_tokens}，停止自动接续'
         if self.max_seconds and time.monotonic() - self.started >= self.max_seconds:
             return f'作业达到总时间上限 {self.max_seconds:g} 秒，停止自动接续'

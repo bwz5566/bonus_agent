@@ -332,13 +332,54 @@ class AgentCases:
                         continue
                 elif operation == "source":
                     return job.external.source(**fields)
+                elif operation == "reserve":
+                    # Hold the same case gate and node lock through admission.
+                    # A cancellation, expiry or handoff cannot admit a stale model call.
+                    with job.external.condition:
+                        if (job.status != "running" or not job.external.wait_status()
+                                or job.external.claimed_node != fields["node_id"]):
+                            raise ValueError("只能为本轮已领取且仍在等待的编制节点预留额度。")
+                        return self._record_meter(cid, run_id=run_id, stage=operation, **fields)
                 elif operation == "submit":
+                    if self.service.budget(cid).get("author_meter", {}).get("reserved"):
+                        raise ValueError("本次编制用量尚未结算，暂不能交给复核。")
                     return job.external.submit(**fields)
                 elif operation == "pause" and self.agent_dispatch and job.status == "running":
                     return job.external.pause(**fields)
                 else:
                     raise ValueError("未知的节点操作。")
             job.external.wait_for_node(min(0.5, max(0.0, deadline - time.monotonic())))
+
+    def _record_meter(self, cid, **fields):
+        from bonus_agent.author_meter import update_meter, view_meter
+
+        budget = self.service.budget(cid)
+        if "actual_used_tokens" not in budget:
+            raise ValueError("服务用量账本还没有建立，不能登记编制。")
+        if fields["stage"] == "reserve" and (
+                budget.get("inflight_reserved_tokens") or budget.get("unconfirmed_reserved_tokens")):
+            raise ValueError("核算服务仍有在途请求或用量待确认，未允许编制。")
+        path = self.store.dir(cid) / ".model_budget" / "author.json"
+        entry = update_meter(path, remaining=budget.get("remaining"), **fields)
+        return dict(case_id=cid, accepted=True, author_meter=view_meter(entry))
+
+    def author_usage(self, cid, *, stage, run_id, node_id, worker_id, version, **fields):
+        if stage == "reserve":
+            return self.node(cid, run_id, stage, worker_id=worker_id, node_id=node_id, **fields)
+        with self.service.gate(cid):
+            meta = self._access(cid)
+            if stage == "sync":
+                # A single migration before the owner asks to resume a
+                # legacy case. Never let an idle sync replace another ledger.
+                self.service.idle(cid)
+                if (meta.get("controller") != "external" or not version or self.service.version(cid) != version
+                        or not fields["used"]):
+                    raise ValueError("请核对原案版本和原编制历史用量。")
+            elif stage != "settle":
+                raise ValueError("无效的编制用量操作。")
+            # A provider may reply after cancellation or restart. Only a
+            # matching durable reservation can be settled. No job is launched.
+            return self._record_meter(cid, run_id=run_id, node_id=node_id, stage=stage, **fields)
 
     def _access(self, cid):
         self.actor()
@@ -367,6 +408,11 @@ class AgentCases:
 
     def _status(self, cid, meta):
         task = self.service.task(cid)
+        # The review can settle and publish a new author task during a read.
+        # Sample the balance after observing that task, never before it.
+        running = self.service.runner.running(cid)
+        job = self.service.runner.jobs[cid] if running else None
+        pending = job.external.wait_status() if job and job.external else None
         result = dict(
             case_id=cid,
             controller=meta.get("controller", "internal"),
@@ -381,20 +427,22 @@ class AgentCases:
         )
         if result["controller"] == "external":
             result["source_profile"] = True
+            result["author_meter_version"] = 1
             # Scope the public view only. The shared service ledger and the
             # version bound to a user's decision remain unchanged.
             result["budget"] = dict(
                 result["budget"], scope="server_only", includes_external_author=False,
-                includes_chat=False, note=EXTERNAL_BUDGET_NOTE,
+                includes_chat=False,
+                note=("请使用 combined 查看编制与核算合计，remaining 单项只扣核算服务。合计不含聊天。"
+                      if result["budget"].get("combined") else EXTERNAL_BUDGET_NOTE),
             )
         dispatched = self.agent_dispatch and result["controller"] == "external"
         if dispatched:
             result["agent_dispatch"] = True
-        if self.service.runner.running(cid):
-            job = self.service.runner.jobs[cid]
+        if running:
             if dispatched:
                 result["worker_attached"] = bool(getattr(job, "worker_id", None))
-            if job.external and (pending := job.external.wait_status()):
+            if pending:
                 return dict(
                     result,
                     status="AWAITING_AGENT",
@@ -552,6 +600,10 @@ class AgentCases:
                 )
                 if status["status"] not in allowed or status.get("pending"):
                     raise ValueError(status["next_action"])
+                if status["budget"].get("author_meter", {}).get("reserved"):
+                    raise ValueError("上一笔编制请求用量尚未核实，未启动新任务。请用原编制进程核对回执。")
+                if status["budget"].get("combined", {}).get("remaining") == 0:
+                    raise ValueError("编制和核算服务合计可用额度已用完，请先核对本案用量。")
                 if status["budget"].get("remaining") == 0:
                     if status["budget"].get("scope") == "server_only":
                         raise ValueError("核算服务额度不足，未启动新任务。请核对实际用量和预留。" + EXTERNAL_BUDGET_NOTE)

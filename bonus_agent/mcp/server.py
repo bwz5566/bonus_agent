@@ -194,6 +194,17 @@ def install(app, service, account, token):
         )
 
     @server.tool(structured_output=True)
+    async def bonus_author_usage(
+        case_id: str, ledger_id: str, sequence: StrictInt, stage: Literal["reserve", "settle", "sync"],
+        used: StrictInt, reserved: StrictInt, run_id: str = "", node_id: str = "",
+        worker_id: str = "", version: str = "",
+    ) -> dict[str, Any]:
+        """仅供配套编制进程自动登记真实用量。聊天模型不得估算、编造或代填账本。不会启动任务、提交候选或审批。"""
+        return await invoke(cases.author_usage, case_id, ledger_id=ledger_id, sequence=sequence, stage=stage,
+                            used=used, reserved=reserved, run_id=run_id, node_id=node_id, worker_id=worker_id,
+                            version=version)
+
+    @server.tool(structured_output=True)
     async def bonus_submit_node(
         case_id: str, run_id: str, node_id: str, response: dict[str, Any], worker_id: str = ""
     ) -> dict[str, Any]:
@@ -202,7 +213,7 @@ def install(app, service, account, token):
 
     @server.tool(structured_output=True)
     async def bonus_status(case_id: str) -> dict[str, Any]:
-        """查询本案状态、下一步和版本。运行中的任务仅查询，不再次启动。budget.scope 为 server_only 时，向用户注明余额仅限核算服务，不含外部编制和聊天用量。如有 web_link，可提供给用户打开案卷。"""
+        """查询本案状态、下一步和版本。运行中的任务仅查询，不再次启动。有 budget.combined 时用其中的 remaining 说明编制与核算合计余额，不含聊天。否则 server_only 仅含核算服务。如有 web_link，可提供给用户打开案卷。"""
         return await invoke(cases.status, case_id)
 
     @server.tool(structured_output=True)

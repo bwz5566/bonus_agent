@@ -344,6 +344,20 @@ class CaseService:
             report.update({k: values[k] for k in keys})
             if limit is not None:
                 report["remaining"] = max(0, limit - sum(values[k] for k in keys))
+        from bonus_agent.author_meter import read_meter, view_meter
+        record = read_meter(path.with_name("author.json"))
+        if record:
+            if not path.is_file():
+                raise ValueError("缺少核算服务用量记录，无法核对编制与复核合计。")
+            # Keep remaining server-only for earlier workers. It is not an
+            # allowance on top of the author's usage.
+            report["author_meter"] = view_meter(record)
+            report["combined"] = dict(
+                actual_used_tokens=report["actual_used_tokens"] + record["used"],
+                reserved_tokens=report["unconfirmed_reserved_tokens"] + report["inflight_reserved_tokens"] + record["reserved"],
+                remaining=None if limit is None else max(0, report["remaining"] - record["used"] - record["reserved"]),
+                includes_chat=False,
+            )
         return report
 
     def version(self, cid):

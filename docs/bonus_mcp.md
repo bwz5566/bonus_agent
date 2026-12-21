@@ -137,6 +137,7 @@ async def submit_inputs(client, case_id, inputs):
 | 建案、材料 | `bonus_create_case`、`bonus_inspect_materials`、`bonus_attach_materials`、`bonus_finalize_materials` | 不接收服务器路径，不能覆盖同名不同内容的原件 |
 | 执行 | `bonus_status`、`bonus_start`、`bonus_resume`、`bonus_stop` | 与网页共用案卷锁、任务槽位、检查点及预算 |
 | 外部编制 | `bonus_next_node`、`bonus_read_source`、`bonus_submit_node` | 仅当前授权案卷的当前任务可读写。只有本次节点编号可提交一次候选 |
+| 编制用量 | `bonus_author_usage` | 配套编制进程自动登记累计量和预留。聊天模型不代填。读取进度时优先看 `budget.combined.remaining`，合计不含聊天用量。见[旧案迁移](agent_worker.md#核对两端合计用量) |
 | 追问 | `bonus_questions`、`bonus_answer` | 仅接受当前问题的建议，不能自动写成用户答复 |
 | 排障 | `bonus_diagnose`、`bonus_propose_revision`、`bonus_validate_revision` | 技术复核限已失败的核算。保存 `revision_id`，续算完成后以同一修订号检查 `verified` |
 | 解释 | `bonus_list_rules`、`bonus_explain_formula`、`bonus_trace_amount` | 按现有节点取公式片段，按准确项目编号和可选指标查证据 |

@@ -1237,7 +1237,22 @@ def status_text(case: dict | None) -> str:
     return f"{prefix}第 {r['n']} 轮：<span class='{cls}'>{e(label)}</span>{conf}"
 
 
-def progress_snapshot(job: Job, u: dict, seen: str = '') -> dict:
+def _case_usage_notice(service, cid: str) -> tuple[str, str]:
+    """Render only public counts, never the ledger identity or the underlying record."""
+    try:
+        balance = service.budget(cid)
+    except (OSError, ValueError):
+        return "", "用量记录未能读取，暂时无法核对余额。请保留原记录。"
+    if not (combined := balance.get("combined")):
+        return "", ""
+    remaining = combined["remaining"]
+    left = "未设累计上限" if remaining is None else f"合计剩余 {remaining:,}"
+    return (f"编制与核算合计已用 {combined['actual_used_tokens']:,} tokens",
+            f"（编制 {balance['author_meter']['used']:,}，核算服务 {balance['actual_used_tokens']:,}）。"
+            f"预留 {combined['reserved_tokens']:,}，{left}。不含聊天用量。")
+
+
+def progress_snapshot(job: Job, u: dict, seen: str = '', *, balance: str = '') -> dict:
     """Read only the live job. Its log is append-only during one run."""
     count = len(job.steps)
     cursor = f'{job.run_id}.{count}'
@@ -1245,7 +1260,7 @@ def progress_snapshot(job: Job, u: dict, seen: str = '') -> dict:
         'title': '总额确认：后台复算与版本核验' if job.phase == 'approval' else '智能体正在处理',
         'message': job.message or '已收到请求，等待后台执行',
         'time': f"开始时间：{job.started.replace('T', ' ')} · 最近进展：{job.updated_at.replace('T', ' ')}",
-        'scope': '', 'rules': '', 'tokens': '',
+        'scope': '', 'rules': '', 'tokens': '', 'balance': balance,
         'cancel': '已收到停止请求，将在当前安全步骤结束后停止。' if job.cancel else '',
         'recent': (f'本轮已记录 {count} 步，显示最近 {min(15, count)} 步，最新的在最上面。' if count else
                    '正在准备或复核本地计算。暂时没有模型执行记录。'),
@@ -1264,9 +1279,10 @@ def progress_snapshot(job: Job, u: dict, seen: str = '') -> dict:
         fields['rules'] = (f'本次规则复核已通过 {len(job.rule_done)} / {job.rule_total} 组（随拆分更新）。'
                            f'已保留 {job.retained} 条原有审核，按原表直接核对 {job.local_rows} 行日期数据。')
     if job.tokens:
-        fields['tokens'] = (f'本次已返回的请求共 {job.tokens:,} tokens，其中独立复核 {job.review_tokens:,}。'
+        scope = '本轮核算服务' if balance else '本次'
+        fields['tokens'] = (f'{scope}已返回的请求共 {job.tokens:,} tokens，其中独立复核 {job.review_tokens:,}。'
                             f'收到 {job.revisions} 次修改意见。模型返回修改意见时，该组仍在处理中。')
-    if job.external:
+    if job.external and not balance:
         fields['tokens'] += EXTERNAL_BUDGET_NOTE
     snapshot = dict(running=True, run_id=job.run_id, cursor=cursor, fields=fields,
                     can_stop='editor' in u['roles'] and not job.cancel and job.status == 'running')
@@ -1275,9 +1291,9 @@ def progress_snapshot(job: Job, u: dict, seen: str = '') -> dict:
     return snapshot
 
 
-def running_case_body(cid: str, job: Job, u: dict) -> str:
+def running_case_body(cid: str, job: Job, u: dict, *, balance: str = '') -> str:
     """The initial HTML and the small authenticated progress response share one view."""
-    snapshot = progress_snapshot(job, u)
+    snapshot = progress_snapshot(job, u, balance=balance)
 
     def line(name, css=''):
         value = snapshot['fields'][name]
@@ -1299,7 +1315,7 @@ def running_case_body(cid: str, job: Job, u: dict) -> str:
             "<section class='action-panel' id='next-action'><h2>下一步操作</h2>"
             f"{line('title', 'progress-title')}{line('message')}{line('time', 'mut')}"
             f"<p class='mut'>进度会自动更新。{e(hint)}本轮结束后可查看执行记录。</p>"
-            f"{line('scope')}{line('rules')}{line('tokens')}{line('cancel', 'warn')}{stop}</section>"
+            f"{line('scope')}{line('rules')}{line('tokens')}{line('balance')}{line('cancel', 'warn')}{stop}</section>"
             "<section><h2>实时进度</h2><details><summary>查看最近的执行记录</summary>"
             f"{line('recent', 'mut')}<pre tabindex='0' data-progress='log'{' hidden' if not snapshot['log'] else ''}>"
             f"{e(snapshot['log'])}</pre><button id='show-latest' type='button' hidden>有新记录，查看最新</button>"
@@ -1806,6 +1822,10 @@ def create_app(root: str | Path, llm_factory: Callable[[], object], *, max_paral
     def progress_script():
         return FileResponse(Path(__file__).with_name('case_progress.js'), media_type='application/javascript')
 
+    def live_balance(cid: str) -> str:
+        # The ledger can change without an appended step or a new log cursor.
+        return " ".join(_case_usage_notice(service, cid)).strip()
+
     @app.get("/cases/{cid}/progress")
     def progress(cid: str, seen: str = '', u: dict = Depends(user)):
         case_dir(cid)
@@ -1813,7 +1833,7 @@ def create_app(root: str | Path, llm_factory: Callable[[], object], *, max_paral
         # Let the worker finish writing chat and audit records before switching views.
         if job is None or (job.status != 'running' and not (job.thread and job.thread.is_alive())):
             return {'running': False}
-        return progress_snapshot(job, u, seen)
+        return progress_snapshot(job, u, seen, balance=live_balance(cid))
 
     @app.get("/cases/{cid}", response_class=HTMLResponse)
     def view(cid: str, request: Request, u: dict = Depends(user)):
@@ -1832,7 +1852,7 @@ def create_app(root: str | Path, llm_factory: Callable[[], object], *, max_paral
         if busy and job:
             # Return before loading any heavy case state, including after a
             # successful POST that scheduled approval or a new calculation.
-            parts.append(running_case_body(cid, job, u))
+            parts.append(running_case_body(cid, job, u, balance=live_balance(cid)))
             return page(m['name'], ''.join(parts), u)
         if m.get("mode") == "compute":
             return page(m["name"], "".join(parts + compute_sections(cid, m, u)), u)
@@ -1908,7 +1928,12 @@ def create_app(root: str | Path, llm_factory: Callable[[], object], *, max_paral
         if cid in runner.unlimited_case_tokens:
             info += ("<p class='mut'>核算服务当前不设累计 token 上限，用量继续记账。</p>" if external else
                      "<p class='mut'>本案卷当前不设累计 token 上限，用量继续记账。</p>")
-        if external:
+        usage_title, usage_detail = _case_usage_notice(service, cid)
+        if usage_title:
+            info += f"<p><b>{e(usage_title)}</b> {e(usage_detail)}</p>"
+        elif usage_detail:
+            info += f"<p class='bad'>{e(usage_detail)}</p>"
+        elif external:
             info += f"<p class='mut'>{EXTERNAL_BUDGET_NOTE}</p>"
         check = out / "expected_check.txt"
         if check.exists() and not busy and not current_issue:

@@ -62,6 +62,7 @@ class Journal:
         self.available = None
         self.server_used = None
         self.server_unconfirmed = 0
+        self.link = None
 
     def __enter__(self):
         self.root.mkdir(mode=0o700, parents=True, exist_ok=True)
@@ -111,7 +112,7 @@ class Journal:
         # An explicit unlimited limit supersedes a previously finite limit.
         if not isinstance(budget, dict):
             raise Pause("服务端额度格式无效。")
-        for key in ("remaining", "actual_used_tokens", "unconfirmed_reserved_tokens", "limit"):
+        for key in ("remaining", "actual_used_tokens", "unconfirmed_reserved_tokens", "inflight_reserved_tokens", "limit"):
             if key in budget and not (key == "limit" and budget[key] is None):
                 if type(budget[key]) is not int or budget[key] < 0:
                     raise Pause("服务端额度格式无效。")
@@ -138,17 +139,119 @@ class Journal:
         balance = self.snapshot()
         if type(estimate) is not int or estimate <= 0 or estimate > balance["author_reservable"]:
             raise BudgetPause(f"外部编制可预留 {balance['author_reservable']} tokens，本次额度不足，未发送模型请求。")
-        self.save(reserved=estimate)
+        if self.link:
+            self.link.reserve(estimate)
+        else:
+            self.save(reserved=estimate)
 
     def settle(self, used):
         if used is not None:
             if not self.data["reserved"] or type(used) is not int or used < 0:
                 raise Pause("模型用量回执无效。")
-            self.save(used=self.data["used"] + used, reserved=0)
+            if self.link:
+                self.link.settle(self.data["used"] + used)
+            else:
+                self.save(used=self.data["used"] + used, reserved=0)
             if self.data["used"] > self.limit or (
                 self.available is not None and self.data["used"] > self.available
             ):
                 raise BudgetPause("实际用量超过编制额度，停止自动提交。")
+
+
+class LinkedMeter:
+    """Synchronize cumulative counters, never add an RPC reply as a delta.
+
+    A paid call starts only after the service acknowledges its reservation.
+    The worker still owns its independent, possibly smaller, author limit.
+    """
+
+    def __init__(self, journal, request, parent):
+        self.log = journal
+        self.request = request
+        self.parent = parent
+        self.loop = asyncio.get_running_loop()
+        self.keys = {}
+
+    async def publish(self, entry, **extra):
+        from bonus_agent.author_meter import view_meter
+
+        for attempt in range(3):
+            try:
+                result = await self.request("bonus_author_usage", **entry, **extra)
+                if not result.get("accepted") or result.get("author_meter") != view_meter(entry):
+                    raise Pause("编制用量回执与本机记录不同，请核对原案账本。")
+                return
+            except TransportError as exc:
+                if not exc.retryable or exc.tool_error or attempt == 2:
+                    raise
+                await asyncio.sleep(0.25 * (attempt + 1))
+
+    async def connect(self, status, *, launching=False):
+        from bonus_agent.author_meter import view_meter
+
+        previous = self.log.data.get("meter")
+        remote = status.get("budget", {}).get("author_meter")
+        if previous:
+            if (previous["used"], previous["reserved"]) != (self.log.data["used"], self.log.data["reserved"]):
+                raise Pause("本机编制用量与上次同步记录不一致。")
+            if self.log.data.get("preparing"):
+                # The local prepare marker is cleared durably BEFORE any
+                # model request. Its presence proves this call was not sent.
+                if remote == view_meter(previous):
+                    previous = dict(previous, stage="settle", reserved=0)
+                    self.log.save(meter=previous, reserved=0, preparing=False, owe_settlement=True)
+                elif remote == self.log.data.get("previous_receipt"):
+                    previous = self.log.data.get("previous_meter")
+                    self.log.save(meter=previous, reserved=0, preparing=False)
+                else:
+                    raise Pause("编制预留与服务记录不一致，未启动新的请求。")
+            if self.log.data.get("owe_settlement"):
+                await self.flush()
+                return
+            if previous and previous["stage"] == "sync" and remote is None and launching:
+                await self.publish(previous, version=status["version"])
+                return
+        if (view_meter(previous) if previous else None) != remote:
+            raise Pause("服务与本机编制用量不同，请使用原服务地址、原编制账本和同一案号。")
+        if self.log.data["reserved"]:
+            raise Pause("上次编制模型的用量尚未确认，保留预留，不重复计费。")
+        if launching and not previous and self.log.data["used"]:
+            entry = dict(ledger_id=secrets.token_hex(16), sequence=0, stage="sync",
+                         used=self.log.data["used"], reserved=0, run_id="", node_id="")
+            self.log.save(meter=entry)
+            await self.publish(entry, version=status["version"])
+
+    async def flush(self):
+        if self.log.data.get("owe_settlement"):
+            await self.publish(self.log.data["meter"])
+            self.log.save(owe_settlement=False)
+
+    def reserve(self, estimate):
+        # Invoked in NodeAuthor's SDK thread. A provider may retry within
+        # that same thread, before the next async author step.
+        from bonus_agent.author_meter import view_meter
+
+        if self.parent.cancelling():
+            raise Pause("编制已取消，没有发起新请求。")
+        if self.log.data.get("owe_settlement"):
+            asyncio.run_coroutine_threadsafe(self.flush(), self.loop).result()
+        old = self.log.data.get("meter")
+        entry = dict(ledger_id=old["ledger_id"] if old else secrets.token_hex(16),
+                     sequence=old["sequence"] + 1 if old else 1, stage="reserve",
+                     used=self.log.data["used"], reserved=estimate, **self.keys)
+        self.log.save(meter=entry, reserved=estimate, preparing=True,
+                      previous_meter=old, previous_receipt=view_meter(old) if old else None)
+        asyncio.run_coroutine_threadsafe(self.publish(entry), self.loop).result()
+        self.log.save(preparing=False, previous_meter=None, previous_receipt=None)
+        if self.parent.cancelling():
+            self.settle(self.log.data["used"])
+            raise Pause("编制已取消，预留未用于模型请求。")
+
+    def settle(self, total):
+        # Persist provider usage before any RPC. The last candidate is also
+        # journaled before submission, so an ACK loss need not re-author it.
+        entry = dict(self.log.data["meter"], used=total, reserved=0, stage="settle")
+        self.log.save(meter=entry, used=total, reserved=0, owe_settlement=True)
 
 
 class Driver:
@@ -168,7 +271,7 @@ class Driver:
         self.deadline = None
 
     async def request(self, name, **args):
-        if self.worker_id and name in {"bonus_next_node", "bonus_read_source", "bonus_submit_node"}:
+        if self.worker_id and name in {"bonus_next_node", "bonus_read_source", "bonus_submit_node", "bonus_author_usage"}:
             args["worker_id"] = self.worker_id
         if asyncio.current_task().cancelling():
             raise asyncio.CancelledError
@@ -284,6 +387,8 @@ class Driver:
         )
         self.log.save(status="AUTHORING", node=node["node"], node_id=node["node_id"])
         keys = dict(run_id=run_id, node_id=node["node_id"])
+        if self.log.link:
+            self.log.link.keys = keys
         signature = digest([keys, node["requirements"], node["packet"]])
         saved = self.log.data
         if saved.get("ack") == signature:
@@ -307,7 +412,7 @@ class Driver:
                 and (status.get("task") or {}).get("run_id") == run_id
                 and status.get("node_id") == keys["node_id"]
             )
-            check = not (same_node and fresh_balance) or (
+            check = bool(budget.get("inflight_reserved_tokens")) or not (same_node and fresh_balance) or (
                 self.deadline is None and bool(self.worker_id or self.source_profile)
             )
 
@@ -337,6 +442,8 @@ class Driver:
                     raise Pause("任务已取消，停止编制。")
                 budget = current.get("budget", {})
                 self.log.observe_budget(budget)
+                if budget.get("inflight_reserved_tokens"):
+                    raise Pause("核算服务仍有在途请求，尚未取得最新余额，未发送编制请求。")
                 if self.log.server_unconfirmed:
                     raise Pause("核算服务仍有未确认用量，暂停编制，请先核对。")
                 if "remaining" not in budget and (
@@ -373,6 +480,8 @@ class Driver:
 
             async def before_request():
                 nonlocal check
+                if self.log.link:
+                    await self.log.link.flush()
                 if check:
                     await author_read()
                 check = True
@@ -382,6 +491,8 @@ class Driver:
 
             async def read_source(**params):
                 nonlocal check
+                if self.log.link:
+                    await self.log.link.flush()
                 source = await author_read(params)
                 check = False
                 return source
@@ -403,6 +514,8 @@ class Driver:
             self.log.save(pending=signature, candidate=answer, pair=pair, repeats=repeats)
         if self.deadline is not None and time.monotonic() >= self.deadline:
             raise Pause("节点已到提交时限，停止提交。")
+        if self.log.link:
+            await self.log.link.flush()
         reply = await self.request("bonus_submit_node", **keys, response=answer)
         if not reply.get("accepted") or any(reply.get(k) != v for k, v in keys.items()):
             raise Pause("未取得本节点接收回执。")
@@ -443,6 +556,15 @@ class Driver:
                 allowed = "未及时收到外部 Agent 的节点答复" in diag.get("error", "")
                 if not allowed:
                     st["error"] = diag.get("error", "")[:400]
+        from bonus_agent.node_author import NodeAuthor
+
+        self.log.link = None
+        if isinstance(self.author, NodeAuthor):
+            if st.get("author_meter_version") == 1:
+                self.log.link = LinkedMeter(self.log, self.request, asyncio.current_task())
+                await self.log.link.connect(st, launching=allowed)
+            elif self.log.data.get("meter"):
+                raise Pause("本案已启用合计记账，服务未返回记账能力，未启动新请求。")
         if allowed:
             if self.log.data.get("recoveries", 0) >= 2:
                 raise Pause("多次恢复未产生新提交，请检查服务。")
@@ -533,7 +655,16 @@ class Driver:
                 continue
             if node["status"] == "AWAITING_AGENT" and ("requirements" in node or "json_part" in node):
                 try:
-                    await self.submit(run, node, status=st)
+                    try:
+                        await self.submit(run, node, status=st)
+                    finally:
+                        if self.log.link and self.log.data.get("owe_settlement"):
+                            # Cancellation cannot discard a billable response.
+                            # A transport failure leaves the durable receipt for reconnect.
+                            if asyncio.current_task().cancelling():
+                                await asyncio.shield(self.log.link.flush())
+                            else:
+                                await self.log.link.flush()
                 except _StatusChanged as changed:
                     st = changed.status
                     continue
@@ -624,6 +755,32 @@ def build_author(args, journal):
         thinking=mode, reasoner=reasoner,
         report_route=lambda **info: event(case=journal.cid, status="AUTHOR_PLAN", **info),
     )
+
+
+async def sync_usage(args):
+    """Migrate only the existing local counter, without loading a model."""
+    from bonus_agent.author_meter import view_meter
+
+    cid = args.case
+    async with MCPTransport(args.url, allow_lan=args.allow_lan) as client:
+        folder = Path(args.state_dir) / digest(client.url)[:24]
+        with Journal(folder, cid, args.author_limit) as journal:
+            driver = Driver(client.call, None, journal)
+            status = await driver.request("bonus_status")
+            if (status.get("controller") != "external" or status.get("author_meter_version") != 1
+                    or status.get("status") in ACTIVE or not status.get("version")):
+                raise Pause("仅能核对支持合计记账的已暂停外部案卷，不会自动启动。")
+            if not journal.data.get("meter") and not journal.data["used"]:
+                raise Pause("未找到该案的原编制记录，请核对服务地址和账本目录。")
+            meter = LinkedMeter(journal, driver.request, asyncio.current_task())
+            await meter.connect(status, launching=True)
+            current = await driver.request("bonus_status")
+            budget = current.get("budget", {})
+            if (current.get("version") != status["version"] or not journal.data.get("meter")
+                    or budget.get("author_meter") != view_meter(journal.data["meter"])
+                    or not budget.get("combined")):
+                raise Pause("同步后未取得同版合计回执，请核对原账本，未启动模型。")
+            event(case=cid, status="USAGE_SYNCED", author_used=journal.data["used"], **budget["combined"])
 
 
 async def client_session(args, cid, expected_run=None):
@@ -765,6 +922,7 @@ def main():
     which.add_argument("--case", help="单个已授权的外部案卷")
     which.add_argument("--watch", action="store_true", help="接收服务端明确派发的运行中任务")
     action = parser.add_mutually_exclusive_group()
+    action.add_argument("--sync-usage", action="store_true", help="仅同步原编制账本到已停案卷，不加载模型或启动核算")
     action.add_argument("--resume", action="store_true", help="按已授权检查点恢复，拒绝盲重试")
     action.add_argument("--start", action="store_true", help="仅当 READY 时按当前版本启动一次")
     action.add_argument(
@@ -781,18 +939,20 @@ def main():
     parser.add_argument("--allow-lan", action="store_true")
     parser.add_argument("--poll", type=int, default=3, choices=range(1, 61), metavar="1-60")
     args = parser.parse_args()
-    if args.author_limit <= 0 or (args.watch and (args.resume or args.start or args.follow)):
+    if args.author_limit <= 0 or (args.watch and (args.resume or args.start or args.follow or args.sync_usage)):
         parser.error("需要正数额度。常驻模式只领取已启动的任务。")
     if args.case and not re.fullmatch("[a-f0-9]{12}", args.case):
         parser.error("请提供服务端返回的 12 位案卷编号。")
     try:
-        if args.watch:
+        if args.sync_usage:
+            asyncio.run(sync_usage(args))
+        elif args.watch:
             asyncio.run(watch(args))
         else:
             state = asyncio.run(safe_session(args, args.case))
             if state not in HUMAN | {"OK"}:
                 return 2
-    except TransportError as exc:
+    except (Pause, TransportError) as exc:
         event(status="PAUSED", reason=str(exc))
         return 2
     except KeyboardInterrupt:

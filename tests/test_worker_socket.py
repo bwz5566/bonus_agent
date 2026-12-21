@@ -126,14 +126,18 @@ def test_watch_across_review_and_web_approval(tmp_path, monkeypatch, serve, disp
         usage = Obj(prompt_tokens=34, completion_tokens=12, total_tokens=46)
         return Obj(usage=usage, choices=[Obj(message=Obj(content=text), finish_reason="stop")])
 
-    def fake_model(model, _auxiliary):
-        assert model == "synthetic" and _auxiliary
-        llm = LLM("primary", "primary", "", "")
-        client = Obj(chat=Obj(completions=Obj(create=create)), close=lambda: None)
-        llm._client = lambda think: client
-        return llm
+    # Load the real route from a synthetic configuration. Only the provider
+    # itself is mocked, so this also exercises the worker's configuration API.
+    monkeypatch.setattr("bonus_agent.llm.load_config", lambda: {
+        "providers": {"fixture": {"base_url": "https://offline.invalid/v1"}},
+        "models": {"synthetic": {"model": "synthetic", "provider": "fixture"}},
+    })
 
-    monkeypatch.setattr(LLM, "from_config", staticmethod(fake_model))
+    def local_client(model, think):
+        assert model.name == "synthetic" and model.checker_llm is None and not think
+        return Obj(chat=Obj(completions=Obj(create=create)), close=lambda: None)
+
+    monkeypatch.setattr(LLM, "_client", local_client)
 
     async def run():
         cid, run_id = await launch(url, sources(tmp_path))
@@ -173,6 +177,11 @@ def test_watch_across_review_and_web_approval(tmp_path, monkeypatch, serve, disp
                 await approve_synthetic_preview(web, preview["web_url"])
                 final = await wait_status(observer, "OK")
                 assert final["task"]["run_id"] != run_id
+                budget = final["budget"]
+                assert budget["author_meter"]["sequence"] == 5
+                assert budget["author_meter"]["used"] == 230
+                assert budget["combined"]["actual_used_tokens"] == budget["actual_used_tokens"] + 230
+                assert budget["combined"]["reserved_tokens"] == 0
                 assert "settlement_review" in reviewer.calls
                 for _ in range(200):
                     exported = next((e for e in events if e.get("download_url")), None)
