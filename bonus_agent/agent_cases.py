@@ -497,6 +497,9 @@ class AgentCases:
                 declared=settings["declared"],
             )
         fixed = cr.state_of(obj) or {}
+        from bonus_agent.adaptive_memory import experience_summary
+        if summary := experience_summary(obj):
+            result["experience"] = summary
         state = last.get("status", "READY")
         revision = cr.active(cr.load(out))
         waiting = _waiting(out, obj, meta)

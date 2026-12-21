@@ -6552,12 +6552,10 @@ class AdaptiveCompiler:
             actual_literals={uid:f for uid,unit in chunk.items() if not any(unit.get(k) for k in ('structural_header','administrative_preamble','superseded_entirely'))
                 and (f:=explicit_formulas(unit.get('active_text',unit['text'])))}
             if actual_literals:data['program_observed_literal_formulas']=actual_literals
-            if self.memory is not None:
-                remembered,proof=self.memory.source_candidates({u:v for u,v in chunk.items() if u not in source_rechecks},self.state.get('files',{}))
-                if remembered and set(remembered)==set(chunk):
-                    options.update(initial_candidate={'units':remembered},memory_proof=proof)
-                elif remembered:
-                    data['current_source_memory_hints']={'units':remembered,'note':'仅为同一实际原件的历史候选规则；必须依据本期资料及独立复核重验，不是授权口径或金额'}
+            if self.memory is not None and not ids:
+                # Pass source coordinates, never advice, to the independent
+                # reader. Look up live candidates only after it has finished.
+                options['memory_units']={u:v for u,v in chunk.items() if u not in source_rechecks}
             def validate_chunk(v):
                 proof=preflight_rule_candidate(chunk,v)
                 for uid in chunk.keys() & required_sources.keys():

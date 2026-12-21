@@ -1562,8 +1562,10 @@ def run_chain(llm,paths,out,*,scenario,period=None,answers=None,resume=True,max_
         if not award_target and not independent_business_scope and getattr(scenario,'use_memory',False) and getattr(scenario,'memory_store',None):
             from bonus_agent.adaptive_memory import AdaptiveMemory
             memory=AdaptiveMemory(scenario.memory_store,getattr(scenario,'id','sales_commission'))
-        state['adaptive_memory']={'enabled':memory is not None,'source_candidates':len(memory.data['sources']) if memory else 0,
-                                 'verified_lessons':len(memory.data['repairs']) if memory else 0,**({'warning':memory.warning} if memory and memory.warning else {})}
+        from bonus_agent.llm import FakeLLM
+        memory_simulated=isinstance(getattr(llm,'checker_llm',None),FakeLLM)
+        state['adaptive_memory']={'enabled':memory is not None,
+            **(memory.counts(simulated=memory_simulated) if memory else {'source_candidates':0,'verified_lessons':0})}
     if not previous and financial_text:state['initial_instruction']={'text':financial_text,'owner':rv._route('unknown',financial_text)}
     # A submitted revision's case-level decisions survive a restart/new round.
     # A scoped personnel change may retain an actual prior project approval.
@@ -1596,6 +1598,8 @@ def run_chain(llm,paths,out,*,scenario,period=None,answers=None,resume=True,max_
     projection=StateProjection(out) if out else None
 
     def projected_state():
+        if memory is not None and memory.warning:
+            state['adaptive_memory']['warning']=memory.warning
         return projection.project(state) if projection else state
 
     def save_hot(path):
@@ -1812,7 +1816,7 @@ def run_chain(llm,paths,out,*,scenario,period=None,answers=None,resume=True,max_
             if adaptive:
                 from bonus_agent.adaptive_diagnostics import model_repair_plan
                 if local_plan:=model_repair_plan(feedback):payload['repair_plan']=local_plan
-                if memory is not None and (hints:=memory.repair_hints(feedback)):
+                if memory is not None and model is llm and not review and not semantic_check and (hints:=memory.repair_hints(feedback)):
                     payload['verified_repair_memory']={'lessons':hints,'note':'仅同类已验证技术修复经验；必须核对本期真实材料和实际合同，不套用历史数值或财务口径'}
         review_projection=None;editable_candidate=candidate;projection_instructions=''
         if candidate is not None:
@@ -2050,6 +2054,8 @@ def run_chain(llm,paths,out,*,scenario,period=None,answers=None,resume=True,max_
             request['reference_edit']={'base_digest':reference_slot.digest,'path':list(reference_slot.path),
                                        'reply_digest':fingerprint(raw),'expanded_digest':fingerprint(proposal)}
             raw=proposal
+        if payload.get('verified_repair_memory'):
+            request['repair_memory_count']=len(payload['verified_repair_memory']['lessons'])
         if semantic_check:request['semantic_review_policy']=AUDIT_VERSION
         if review_projection:request['actual_review_projection']=copy.deepcopy(review_projection)
         event(node+('/独立复核' if review else '/解析'),True,raw,model=model,request=request,usage_delta=delta(),
@@ -2310,7 +2316,7 @@ def run_chain(llm,paths,out,*,scenario,period=None,answers=None,resume=True,max_
         old_error['details']={**old_details,'prior_failed_round':handoff.get('round'),'repeat_count':count}
         return handoff,old_error
 
-    def node(name,data,instructions,validator,*,owner=None,archive_epoch=None,structure_only=False,initial_candidate=None,memory_proof=None,case_archive_draft=None,answer_ids=None,review_instructions=None,review_readonly_fields=None,candidate_evidence=None,candidate_readonly_fields=None,scope_evidence=None):
+    def node(name,data,instructions,validator,*,owner=None,archive_epoch=None,structure_only=False,memory_units=None,case_archive_draft=None,answer_ids=None,review_instructions=None,review_readonly_fields=None,candidate_evidence=None,candidate_readonly_fields=None,scope_evidence=None):
         if scope_evidence is not None:
             prior_scope=state.get('receipts',{}).get(name) or state.get('prior_accepted_specs',{}).get(name,{}).get('receipt',{})
             prior_context=prior_scope.get('scope_source_check',{}).get('current_sources',[])
@@ -2988,14 +2994,23 @@ def run_chain(llm,paths,out,*,scenario,period=None,answers=None,resume=True,max_
                             'action':'同源实际修订草稿已按当前原件重验；不继承旧REVISE或批准，重新独立审核'})
                 except (ProgramError,ChainError,ValueError,TypeError,KeyError,IndexError) as exc:
                     event(name+'/同案未批准规则草稿重验',False,{'reason':str(exc),'action':'本版实际原件校验未通过，不继承旧草稿'})
+        # Re-read AFTER the source-only reviewer returns. A user may have
+        # disabled a candidate during that call. No hints enter review inputs.
+        remembered={};memory_proof={};partial_memory=False
+        if (adaptive and memory_units and memory is not None and not scoped and not answer_ids
+                and not feedback and draft is None and name.startswith('adaptive/rules/')):
+            from bonus_agent.adaptive_memory import original_context
+            if original_context(state):
+                remembered,memory_proof=memory.source_candidates(memory_units,state['files'],simulated=memory_simulated)
+                partial_memory=bool(remembered) and set(remembered)!=set(data['units'])
         formula_proof=None
-        if formula_key and draft is None and not feedback and initial_candidate is None:
+        if formula_key and draft is None and not feedback:
             from bonus_agent.formula_drafts import current_candidate
             if proposal:=current_candidate(memory,formula_key,state,data.get('group')):
                 draft,formula_proof=proposal
-        if adaptive and draft is None and not feedback and initial_candidate is not None and memory_proof and memory is not None:
+        if remembered and not partial_memory:
             try:
-                remembered=copy.deepcopy(initial_candidate);validator(remembered)
+                remembered={'units':remembered};validator(remembered)
                 if unresolved_questions(remembered):raise ProgramError('跨案规则候选含未决问题，需按本批实际材料重新编制',owner=owner,kind='coverage')
                 draft=remembered
                 event(name+'/当前原件经验候选',True,{'memory_proof':memory_proof,'candidate_digest':fingerprint(remembered),
@@ -3077,6 +3092,12 @@ def run_chain(llm,paths,out,*,scenario,period=None,answers=None,resume=True,max_
                         else:
                             repair_base=slot.draft if len(dump(slot.draft))<=16000 else None
                     author_data={**data,'scope_source_check':scope_lookup} if scope_lookup else data
+                    if partial_memory and not feedback and not repair_base:
+                        partial_memory=False
+                        author_data={**author_data,'current_source_memory_hints':{'units':remembered,
+                            'note':'同一原件的历史解释仅供参考。请从当前原文核对，所有规则仍须本批独立复核。'}}
+                        event(name+'/部分原件经验提示',True,{'memory_proof':memory_proof,
+                            'action':'只向编制方提供仍有效的原文提示，其他条款从本批原件识别。'})
                     if name=='reference_mapping' and attempt==0 and not rejected and answered_reference_checkpoint:
                         from bonus_agent.reference_trial import answered_trial
                         trial=answered_trial(answered_reference_checkpoint,state,catalog,checker.name,label)
@@ -4785,11 +4806,18 @@ def run_chain(llm,paths,out,*,scenario,period=None,answers=None,resume=True,max_
             from bonus_agent.failure import stop_diagnosis
             failure_context=stop_diagnosis(error,cs.snapshot(ws,fixed_projection=projected_state()))
         event('stop',False,failure_context or {'identified':error,'missing':'见节点回执和原始反例','impact':'未完成，不发布未核验结果'})
+    if memory is not None:
+        memory.refresh()
+        state['adaptive_memory'].update(memory.counts(simulated=memory_simulated))
+        if memory.warning:state['adaptive_memory']['warning']=memory.warning
     state['questions']=[q.model_dump(mode='json') for q in ws.questions]
     checkpoint()
     usage={k:max(0,getattr(llm.usage,k,0)-u0.get(k,0)) for k in ('calls','prompt_tokens','completion_tokens','cached_tokens')}
     usage.update(secs=round(time.monotonic()-start),steps=len(steps),deep_steps=sum(s.deep for s in steps),budget=budget.snapshot())
-    if adaptive:usage['model_request_progress']=budget.model_step_status(usage['calls'])
+    if adaptive:
+        from bonus_agent.adaptive_memory import round_experience
+        rnd['experience']=round_experience(state,rnd['n'])
+        usage['model_request_progress']=budget.model_step_status(usage['calls'])
     ar=AgentResult(ws,steps,None,next(iter(results.values()))['R0'] if results else None,error,results=results)
     ar.failure_context=failure_context
     ar.round=rnd['n'];ar.usage=usage;ar.deep_steps=usage['deep_steps'];ar.pending=[q.model_dump() for q in ws.questions if q.blocking and not q.answer and not q.withdrawn];ar.recheck='逐项目、角色独立算术及Excel回读' if results else ''

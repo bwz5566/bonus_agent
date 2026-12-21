@@ -73,6 +73,10 @@ def test_memory_is_retrieved_for_exact_rule_sources_and_switch_really_disables_i
     assert finished2.status == 'OK', finished2.error
     final_case, _, _ = cs._checked_round(out2)
     assert rv.approval_matches(rv.state_of(final_case))
+    from bonus_agent.adaptive_memory import experience_summary
+    summary = experience_summary(final_case)
+    assert summary["recorded_rounds"] == 2 and summary["formula_passed"] == len(groups)
+    assert summary["source_units"] == len(mem["sources"]) and not summary["formula_rejected"]
 
     # Names are deliberately identical. Compare by destination and employee ID.
     expected = {
@@ -126,6 +130,8 @@ def test_memory_is_retrieved_for_exact_rule_sources_and_switch_really_disables_i
         assert target in c4.audited and (c4.written & groups) == {target}
         s4 = rv.state_of(cs.load_case(tmp_path / "stale_formula"))
         assert D(s4["basis_view"]["pool"]) == D("140.80") and not s4.get("approval")
+        report = experience_summary(cs.load_case(tmp_path / "stale_formula"))
+        assert report["formula_rejected"] == 1 and report["formula_passed"] == len(groups)-1
 
     # Same inputs but an explicit no-memory switch really bypasses retrieval.
     scenario.use_memory=False;c3=MemoryContracts();out3=tmp_path/'third';third,_=_run(c3,files2,out3,scenario)
@@ -144,6 +150,18 @@ def test_user_can_withdraw_incorrect_advisory_memory_without_erasing_or_resurrec
     receipt={'status':'PASS','reviewer':'fixture-pro','output':fingerprint(proposal)}
     state={'status':'OK','files':files,'profile':'synthetic','period':'2027-05','receipts':{'basis_review':{'status':'PASS'},'settlement_review':{'status':'PASS'}},
            'adaptive_rule_unit_proofs':{'R1':{'digest':fingerprint(unit),'proposal':proposal,'receipt':receipt}},'repair_tickets':{}}
+    from copy import deepcopy
+    proof=state["adaptive_rule_unit_proofs"]["R1"]
+    from bonus_agent.adaptive_audit import VERSION
+    from bonus_agent.adaptive_questions import SOURCE_ANSWER_SCOPE_VERSION
+    receipt = proof["receipt"]
+    task = "adaptive/rules/one"
+    packet = {"units": {"R1": deepcopy(proposal)}}
+    receipt.update(output=fingerprint(packet), semantic_review={"semantic_review_policy": VERSION,
+                   "decision": "PASS", "thinking": True, "response_digest": "proof"})
+    proof.update(task=task, answer_scope_version=SOURCE_ANSWER_SCOPE_VERSION, answer_ids=[], answer_key=fingerprint([]))
+    state["receipts"][task] = deepcopy(receipt)
+    state["specs"] = {task: packet}
     path=tmp_path/'memory'/'adaptive_memory.json';mem=AdaptiveMemory(path,'fictional')
     assert mem.remember_case(state,{'R1':unit})['sources']==1
     key=source_unit_key(unit,files);assert mem.source_candidates({'R1':unit},files)[0]['R1']==proposal

@@ -5,7 +5,7 @@ import json
 import pytest
 
 from bonus_agent.adaptive_audit import VERSION
-from bonus_agent.adaptive_memory import AdaptiveMemory
+from bonus_agent.adaptive_memory import AdaptiveMemory, SOURCE_EVIDENCE
 from bonus_agent.commission_sources import Catalog, Sheet
 from bonus_agent.formula_drafts import accepted_drafts, current_candidate, draft_key
 from bonus_agent.recovery import fingerprint
@@ -43,7 +43,7 @@ def fixture():
     state["adaptive_formula_inputs"] = {NAME: {"inputs": "input", "simulated": False, "key": key}}
     sources = {"origin": {"proposal": {"clauses": []}, "proposal_digest": fingerprint({"clauses": []}),
                           "status": "case_validated", "profile": "p", "period": "202701",
-                          "review_receipt": "pass", "source_sha": "r"}}
+                          "review_receipt": "pass", "source_sha": "r", "evidence_version": SOURCE_EVIDENCE, "simulated": False}}
     return state, cat, payload, sources, key
 
 

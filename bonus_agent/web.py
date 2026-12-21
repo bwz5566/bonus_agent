@@ -2132,7 +2132,15 @@ def create_app(root: str | Path, llm_factory: Callable[[], object], *, max_paral
             if memory:=fixed.get('adaptive_memory'):
                 saved=memory.get('saved') or {}
                 history_link=(f"<p><a href='/scenarios/{e(m.get('scenario'))}#adaptive-history'>查看并停用不正确的历史经验</a>。本批材料或财务口径有变化，请在下方财务反馈与版本修订说明正确口径；不让历史记忆覆盖本批实际原文。</p>" if m.get('scenario') else '')
-                parts.append(f"<section><h2>本案记忆使用</h2><p>{'已启用：同原件才提供历史候选，并须重新核验' if memory.get('enabled') else '未启用跨案经验'}</p><p>可用规则候选 {e(memory.get('source_candidates',0))} 项；已验证技术经验 {e(memory.get('verified_lessons',0))} 项。{'本轮新增/更新规则候选 '+str(saved.get('sources',0))+' 项。' if saved else ''}</p>"+history_link+(f"<p class='warn'>{e(memory['warning'])}</p>" if memory.get('warning') else '')+'</section>')
+                from bonus_agent.adaptive_memory import experience_summary
+                recorded=experience_summary(case)
+                counts=recorded['description'] if recorded else '暂无已保存的经验使用记录。'
+                available=(f"<p>经验库中可参考的规则有 {e(memory.get('source_candidates',0))} 条，修复经验有 {e(memory.get('verified_lessons',0))} 条。"
+                           + (f"本轮保存或更新了 {e(saved.get('sources',0))} 条规则解释。" if saved.get('status')=='saved' else '')+'</p>'
+                           if memory.get('enabled') else '')
+                experience_mode='本轮允许参考历史经验，金额仍用本批数据重算。' if memory.get('enabled') else '本轮未启用跨案经验。'
+                parts.append(f"<section><h2>本案记忆使用</h2><p>{experience_mode}</p><p>{e(counts)}</p>"+available+history_link+
+                             (f"<p class='warn'>{e(memory['warning'])}</p>" if memory.get('warning') else '')+'</section>')
             if risks:=(fixed.get('indicator_risk') or {}).get('metrics'):
                 ranked=sorted(risks.items(),key=lambda kv:(kv[1].get('score') is not None,kv[1].get('score') if kv[1].get('score') is not None else -1,kv[0]))[:8]
                 risk_rows=''.join(f"<li>{e(v.get('label',k))}：{e('暂无运行证据' if v.get('score') is None else str(v['score'])+' / 100')}；{e('、'.join(v.get('reasons',[])+[reason for x in v.get('examples',[])[:1] for reason in x.get('reasons',[])]))}</li>" for k,v in ranked)
@@ -2838,9 +2846,10 @@ def create_app(root: str | Path, llm_factory: Callable[[], object], *, max_paral
         if is_adaptive_execution(sc.execution) and not sc.independent_scope:
             from bonus_agent.adaptive_memory import AdaptiveMemory,memory_record_problem,memory_record_time
             stored_memory=AdaptiveMemory(registry.state_dir(sid)/'adaptive_memory.json',sid)
-            active_sources=sum(not memory_record_problem('sources',x) for x in stored_memory.data['sources'].values());active_repairs=sum(not memory_record_problem('repairs',x) for x in stored_memory.data['repairs'].values())
+            counts=stored_memory.counts()
+            active_sources,active_repairs=counts['source_candidates'],counts['verified_lessons']
             withdrawn=sum(len(x) for x in stored_memory.data.get('withdrawals',{}).values())
-            adaptive_summary=f"<div id='adaptive-history'><h3>历史经验（可核对、可停用）</h3><p>正在使用的规则候选 {active_sources} 项；修复经验 {active_repairs} 项；已停用 {withdrawn} 项。经验只用于辅助识别，同原件才可参考，仍须本批复核；它不是财务批准，也不会继承旧金额。</p>"
+            adaptive_summary=f"<div id='adaptive-history'><h3>历史经验（可核对、可停用）</h3><p>可参考规则 {active_sources} 项，修复经验 {active_repairs} 项，已停用 {withdrawn} 项。只有当前原件与历史记录一致时，编制方才会参考。每批都要重新复核和确认金额。停用后下次读取即生效，已发出的请求和历史结果保留。</p>"
             if stored_memory.warning:adaptive_summary+=f"<p class='warn'>{e(stored_memory.warning)}</p>"
             else:
                 adaptive_summary+=f"<form method='get' action='/scenarios/{e(sid)}#adaptive-history'><label>按材料名称、原文关键词或错误名称查找 <input name='memory_search' value='{e(memory_search)}' placeholder='输入关键词'></label> <button>查找</button></form>"
@@ -2854,6 +2863,8 @@ def create_app(root: str | Path, llm_factory: Callable[[], object], *, max_paral
                         if not text:text=str(proposal.get('reason') or record.get('code',''))
                         disabled=stored_memory.data.get('withdrawals',{}).get(section,{}).get(key) or record.get('withdrawn')
                         problem=memory_record_problem(section,record)
+                        if section=='sources' and not problem and record.get('simulated'):
+                            problem='只在模拟测试中验证过，正式核算会重新编制'
                         if needle and needle not in f'{where} {text} {record.get("code","")} {record.get("period","")} {disabled or ""}'.casefold():continue
                         title=where or ('原件规则经验（旧记录未保存精确位置）' if section=='sources' else '技术修复经验：'+str(record.get('code','')))
                         choice=f"<label><input type='checkbox' name='entry' value='{e(section+':'+key)}'> 停用</label> " if approver and not disabled else ''

@@ -191,10 +191,14 @@ def current_candidate(memory, key, state, group):
                 or len(record["sources"]) != len(state["adaptive_rule_unit_proofs"])
                 or record["digest"] != fingerprint({k: v for k,v in record.items() if k != "digest"})):
             return None
+        expected_mode = next((v.get("simulated") for v in state.get("adaptive_formula_inputs", {}).values()
+                              if v.get("key") == key), None)
+        if type(expected_mode) is not bool:
+            return None
         for source, digest in record["sources"].items():
             origin = data["sources"][source]
             if (source in data["withdrawals"]["sources"] or memory_record_problem("sources", origin)
-                    or origin["proposal_digest"] != digest):
+                    or origin.get("simulated") != expected_mode or origin["proposal_digest"] != digest):
                 return None
         draft = deepcopy(record["draft"])
         if not _restricted(draft, state["adaptive_rule_obligation_index"]):

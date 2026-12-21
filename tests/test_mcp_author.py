@@ -326,6 +326,11 @@ def test_sales_adaptive_author_and_web_approval(tmp_path, repair_reference):
         assert response.status_code == 303
         last, nodes = advance({"run_id": app.state.runner.jobs[cid].run_id}, "OK")
         assert "adaptive/roster/mapping" in nodes
+        status = peer.call("bonus_status", case_id=cid)
+        info = status["experience"]
+        assert info["recorded_rounds"] == 2 and info["last_recorded_round"] == status["round"]
+        assert info["source_units"] == info["formula_passed"] == 0
+        assert info["description"] in http.get(st["web_url"]).text
         rows = peer.call("bonus_result", case_id=cid, version=last["version"], view="people")["items"]
         assert {r["id"]: Decimal(r["amount"]) for r in rows} == {
             "A001": Decimal("65.28"),
