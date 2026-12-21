@@ -39,6 +39,7 @@ from urllib.parse import quote
 import yaml
 
 from bonus_agent import case as cs
+from bonus_agent.agent_cases import EXTERNAL_BUDGET_NOTE
 from bonus_agent import review as rv
 from bonus_agent import commission_revision as cr
 from bonus_agent.failure import diagnosis_items, explain as explain_failure, retryable, to_text
@@ -691,7 +692,7 @@ class Runner:
                 if not made:
                     job.result, job.message = "", "已回复"
             else:                                # 每轮的结果都在对话里交代：没完成先说原因，再说需要什么帮助
-                self.store.chat_add(job.cid, "agent", "智能体", round_text(ar))
+                self.store.chat_add(job.cid, "agent", "智能体", round_text(ar, external=bool(job.external)))
             if ar.outputs or not message:
                 self.store.audit(job.cid, job.by, "本轮结束", round=ar.round, status=ar.status, error=ar.error)
         except Exception as e:  # 失败要如实显示，不能当作完成
@@ -734,15 +735,23 @@ def output_kind(name: str) -> tuple[str, str]:
                            "expected_check.txt": "和期望结果的核对"}.get(name, "")
 
 
-def round_text(ar) -> str:
+def round_text(ar, *, external=False) -> str:
     """每轮结束时在对话里的交代。财务的说明里带了提问时，智能体的回答放在最前面（没算完也显示）。"""
     from bonus_agent.agent import ANSWER_NOTE
     answer = (getattr(getattr(ar, "ws", None), "notes", None) or {}).get(ANSWER_NOTE, "")
-    text = _round_status(ar) + usage_text(getattr(ar, "usage", None))
+    text = _round_status(ar) + usage_text(getattr(ar, "usage", None), external=external)
     return f"{answer}\n\n{text}" if answer else text
 
 
-def usage_text(u: dict | None) -> str:
+def _server_usage_footer(text: str) -> str:
+    """Scope only automatically generated usage lines, including legacy chat entries."""
+    if EXTERNAL_BUDGET_NOTE in text:
+        return text
+    return (text.replace("案卷累计已报告用量 ", "核算服务累计已报告用量 ")
+                .replace("。剩余额度 ", "。核算服务剩余额度 ") + "\n" + EXTERNAL_BUDGET_NOTE)
+
+
+def usage_text(u: dict | None, *, external=False) -> str:
     """一轮的用时和用量，附在每轮的交代后面。"""
     if not u:
         return ""
@@ -754,11 +763,12 @@ def usage_text(u: dict | None) -> str:
             case_usage += f"另有 {budget['unconfirmed_reserved_tokens']:,} tokens 用量待确认。"
         if budget["remaining_tokens"] is not None:
             case_usage += f"剩余额度 {budget['remaining_tokens']:,} tokens。"
-    return (f"\n（本轮用时 {u.get('secs', 0) // 60} 分 {u.get('secs', 0) % 60} 秒，{u.get('steps', 0)} 步"
+    text = (f"\n（本轮用时 {u.get('secs', 0) // 60} 分 {u.get('secs', 0) % 60} 秒，{u.get('steps', 0)} 步"
             + (f"，其中深度思考 {u['deep_steps']} 步" if u.get("deep_steps") else "")
             + f"；调用模型 {u.get('calls', 0)} 次，输入 {u.get('prompt_tokens', 0):,} tokens"
             + (f"（其中命中缓存 {u['cached_tokens']:,}）" if u.get("cached_tokens") else "")
             + f"，输出 {u.get('completion_tokens', 0):,} tokens）" + case_usage)
+    return _server_usage_footer(text) if external else text
 
 
 def _round_status(ar) -> str:
@@ -784,7 +794,7 @@ def _round_status(ar) -> str:
     return f"第 {ar.round} 轮已出结果，请核对。" + (f"\n{ar.ws.summary}" if getattr(ar.ws, "summary", "") else "")
 
 
-def display_chat_text(message, rounds):
+def display_chat_text(message, rounds, *, external=False):
     """Render old automatic status messages using current explanations.
 
     Do not rewrite stored messages or replace a user's own words.
@@ -792,12 +802,22 @@ def display_chat_text(message, rounds):
     text = message['text']
     if message.get('role') != 'agent':
         return text
+    # Keep the original scope of newly written external messages even if
+    # the user later returns control to the built-in author.
+    external = external or EXTERNAL_BUDGET_NOTE in text
+    if external:
+        footer = re.search(r'(?m)^(?:（本轮用时 |案卷累计已报告用量 )', text)
+        if footer:
+            text = text[:footer.start()] + _server_usage_footer(text[footer.start():])
     if match := re.search(r'(?:^|\n\n)第 (\d+) 轮没做完。', text):
         recorded = next((r for r in rounds if r.get('n') == int(match[1]) and r.get('error')), None)
         if recorded:
             prefix = text[:match.start()].rstrip()
             summary = f"第 {recorded['n']} 轮没做完。{to_text(recorded['error'], diagnosis=recorded.get('failure_context'))}"
-            return (prefix + '\n\n' if prefix else '') + summary + usage_text(recorded.get('usage'))
+            usage = usage_text(recorded.get('usage'), external=external)
+            if external and not usage and footer:
+                usage = '\n' + text[footer.start():]
+            return (prefix + '\n\n' if prefix else '') + summary + usage
     if re.match(r'第 \d+ 轮(?:暂停|没做完)|（没有完成）|这一轮', text):
         return re.sub(r'(?m)^怎么(?:继续|回答)：[^\n]*\n?', '', text).rstrip()
     return text
@@ -1246,6 +1266,8 @@ def progress_snapshot(job: Job, u: dict, seen: str = '') -> dict:
     if job.tokens:
         fields['tokens'] = (f'本次已返回的请求共 {job.tokens:,} tokens，其中独立复核 {job.review_tokens:,}。'
                             f'收到 {job.revisions} 次修改意见。模型返回修改意见时，该组仍在处理中。')
+    if job.external:
+        fields['tokens'] += EXTERNAL_BUDGET_NOTE
     snapshot = dict(running=True, run_id=job.run_id, cursor=cursor, fields=fields,
                     can_stop='editor' in u['roles'] and not job.cancel and job.status == 'running')
     if seen != cursor:
@@ -1269,7 +1291,6 @@ def running_case_body(cid: str, job: Job, u: dict) -> str:
             if job.external.agent_dispatch else
             "由聊天 Agent 编制。如果任务无人领取，请在原聊天中继续。已有人接手时无需重复启动。"
         )
-        hint += "这里只显示核算服务的用量，外部编制单独计量。"
     stop = ''
     if snapshot['can_stop']:
         stop = form(f'/cases/{cid}/stop', f"<input type='hidden' name='run_id' value='{job.run_id}'>"
@@ -1838,7 +1859,8 @@ def create_app(root: str | Path, llm_factory: Callable[[], object], *, max_paral
         last = (case or {}).get("rounds", [{}])[-1] if case else {}
         fixed_saved=cr.state_of(case)
         dispatch = bool(agent and agent.agent_dispatch)
-        saved_failure=current_failure_context(last, fixed_saved, dispatch=dispatch and m.get("controller") == "external")
+        external = m.get("controller") == "external"
+        saved_failure=current_failure_context(last, fixed_saved, dispatch=dispatch and external)
         revision=cr.active(cr.load(out)) if fixed_saved else None
         current_issue=''
         pending_confirmations=None
@@ -1884,7 +1906,10 @@ def create_app(root: str | Path, llm_factory: Callable[[], object], *, max_paral
         if model_name:
             info += f"<p class='mut'>模型：{e(model_name)}</p>"
         if cid in runner.unlimited_case_tokens:
-            info += "<p class='mut'>本案卷当前不设累计 token 上限，用量继续记账。</p>"
+            info += ("<p class='mut'>核算服务当前不设累计 token 上限，用量继续记账。</p>" if external else
+                     "<p class='mut'>本案卷当前不设累计 token 上限，用量继续记账。</p>")
+        if external:
+            info += f"<p class='mut'>{EXTERNAL_BUDGET_NOTE}</p>"
         check = out / "expected_check.txt"
         if check.exists() and not busy and not current_issue:
             info += f"<p class='mut'>与期望结果核对：</p><pre>{e(check.read_text(encoding='utf-8'))}</pre>"
@@ -1995,7 +2020,6 @@ def create_app(root: str | Path, llm_factory: Callable[[], object], *, max_paral
             panel = form(f'/cases/{cid}/agent-access',
                 f"<button name='grant' value='{int(not shared)}'>{action_label}</button>", csrf)
             if shared:
-                external = m.get('controller') == 'external'
                 how = "网页后台自动编制。"
                 if external:
                     how = ("常驻 Agent 编制。启动核算后，常驻进程会领取本案任务，外部编制用量单独计量。"
@@ -2077,7 +2101,7 @@ def create_app(root: str | Path, llm_factory: Callable[[], object], *, max_paral
             rounds=[*rounds[:-1],{**rounds[-1],'failure_context':saved_failure}]
         chat_messages=store.chat(cid)[-40:]
         msgs = "".join(f"<div class='msg {m['role']}'><div class='mut'>{e(m['user'])} · {e(m['at'][5:16].replace('T', ' '))}</div>"
-                       f"<div class='bubble'>{e(display_chat_text(m,rounds))}</div></div>" for m in chat_messages)
+                       f"<div class='bubble'>{e(display_chat_text(m, rounds, external=external))}</div></div>" for m in chat_messages)
         if settings_wait:
             notice=settings_explanation(settings_report)
             if not chat_messages or chat_messages[-1].get('text')!=notice:

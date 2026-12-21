@@ -202,7 +202,7 @@ def install(app, service, account, token):
 
     @server.tool(structured_output=True)
     async def bonus_status(case_id: str) -> dict[str, Any]:
-        """查询本案状态、下一步和版本。运行中的任务仅查询，不再次启动。如有 web_link，可提供给用户打开案卷。"""
+        """查询本案状态、下一步和版本。运行中的任务仅查询，不再次启动。budget.scope 为 server_only 时，向用户注明余额仅限核算服务，不含外部编制和聊天用量。如有 web_link，可提供给用户打开案卷。"""
         return await invoke(cases.status, case_id)
 
     @server.tool(structured_output=True)

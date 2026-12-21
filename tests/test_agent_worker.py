@@ -346,3 +346,163 @@ def test_real_mcp_masks_before_pagination(monkeypatch, tmp_path):
         finally:
             peer.call("bonus_stop", **run)
             app.state.runner.jobs[run["case_id"]].thread.join(10)
+
+
+def test_legacy_handoff_uses_post_review_budget_before_first_request(tmp_path, monkeypatch):
+    from bonus_agent.agent_worker import BudgetPause
+    from tests.test_node_author import NODE, make_author
+
+    tools = []
+
+    async def call(name, **kw):
+        tools.append(name)
+        if name == "bonus_status":
+            ready = "bonus_next_node" in tools
+            return dict(controller="external", task={"run_id": NODE["run_id"]},
+                        status="AWAITING_AGENT" if ready else "RUNNING",
+                        node_id=NODE["node_id"] if ready else None,
+                        budget={"remaining": 100 if ready else 50000})
+        if name == "bonus_next_node":
+            return dict(**NODE, status="AWAITING_AGENT")
+        pytest.fail("stale balance allowed a paid turn and submission")
+
+    with Journal(tmp_path, "abc", 50000) as log:
+        author, calls, *_ = make_author(monkeypatch, '{"units":[]}', reserve=log.reserve, settle=log.settle)
+        with pytest.raises(BudgetPause):
+            asyncio.run(Driver(call, author, log, poll=0).run(follow=True))
+        assert not calls and not log.data["reserved"] and not log.data["used"]
+        assert tools == ["bonus_status", "bonus_next_node", "bonus_status"]
+
+
+def test_budget_snapshot_limits_reservations_without_exposing_candidate(tmp_path):
+    from bonus_agent.agent_worker import BudgetPause
+
+    with Journal(tmp_path, "abc", 3000000) as log:
+        log.save(used=2625347, candidate={"private": "private-data"}, worker_id="private-id")
+        log.available = 2810053
+        info = log.snapshot()
+        assert info["author_remaining"] == 374653
+        assert info["server_remaining"] == 2810053
+        assert info["author_reservable"] == 184706
+        assert "private" not in json.dumps(info)
+        with pytest.raises(BudgetPause):
+            log.reserve(184707)
+        log.reserve(184706)
+        assert log.snapshot()["author_reservable"] == 0
+        log.settle(None)
+        assert log.snapshot()["author_reserved"] == 184706
+        with pytest.raises(Pause):
+            log.reserve(1)
+        log.settle(100)
+        assert log.snapshot()["author_reservable"] == 184606
+        log.available = None
+        assert log.snapshot()["author_reservable"] == 374553
+
+
+@pytest.mark.parametrize("budget", [{"remaining": 50000}, {"limit": None}])
+def test_same_pending_budget_needs_no_extra_poll(tmp_path, monkeypatch, budget):
+    from tests.test_node_author import NODE, make_author
+
+    tools = []
+
+    async def call(name, **kw):
+        tools.append(name)
+        if name == "bonus_status":
+            terminal = "bonus_submit_node" in tools
+            return dict(controller="external", task={"run_id": NODE["run_id"]},
+                        status="STOPPED" if terminal else "AWAITING_AGENT",
+                        node_id=NODE["node_id"], budget=budget)
+        if name == "bonus_next_node":
+            return dict(**NODE, status="AWAITING_AGENT")
+        assert name == "bonus_submit_node"
+        return dict(accepted=True, node_id=kw["node_id"], run_id=kw["run_id"])
+
+    with Journal(tmp_path, "abc", 50000) as log:
+        author, calls, *_ = make_author(monkeypatch, '{"units":[]}', reserve=log.reserve, settle=log.settle)
+        assert asyncio.run(Driver(call, author, log, poll=0).run(follow=True))["status"] == "STOPPED"
+        assert len(calls) == 1 and log.data["submitted"] == 1
+        assert tools == ["bonus_status", "bonus_next_node", "bonus_submit_node", "bonus_status"]
+
+
+@pytest.mark.parametrize("fault", ["cancelled", "missing_id", "missing_balance", "unknown", "bad_balance"])
+def test_no_paid_call_when_handoff_cannot_be_verified(tmp_path, monkeypatch, fault):
+    from tests.test_node_author import NODE, make_author
+
+    tools = []
+
+    async def call(name, **kw):
+        tools.append(name)
+        if name == "bonus_next_node":
+            return dict(**NODE, status="AWAITING_AGENT")
+        assert name == "bonus_status"
+        state = dict(controller="external", task={"run_id": NODE["run_id"]},
+                     status="RUNNING", budget={"remaining": 50000})
+        if "bonus_next_node" in tools:
+            state.update(status="AWAITING_AGENT", node_id=NODE["node_id"])
+            if fault == "missing_id":
+                state.pop("node_id")
+            if fault == "cancelled":
+                state["task"]["cancelled"] = True
+            if fault == "missing_balance":
+                state.pop("budget")
+            if fault == "unknown":
+                state["budget"]["unconfirmed_reserved_tokens"] = 10
+            if fault == "bad_balance":
+                state["budget"]["remaining"] = True
+        return state
+
+    with Journal(tmp_path, "abc", 50000) as log:
+        author, calls, *_ = make_author(monkeypatch, '{"units":[]}', reserve=log.reserve, settle=log.settle)
+        with pytest.raises(Pause):
+            asyncio.run(Driver(call, author, log, poll=0).run(follow=True))
+        assert not calls and log.data["reserved"] == log.data["used"] == 0
+        assert tools == ["bonus_status", "bonus_next_node", "bonus_status"]
+
+
+def test_budget_refresh_lifts_explicit_unlimited_server_and_keeps_author_cap(tmp_path):
+    with Journal(tmp_path, "abc", 100) as log:
+        log.save(used=70)
+        log.observe_budget({"limit": 140, "remaining": 80, "actual_used_tokens": 40,
+                            "inflight_reserved_tokens": 20})
+        assert log.snapshot()["author_reservable"] == 10
+        log.observe_budget({"limit": None, "actual_used_tokens": 60})
+        assert log.snapshot()["server_remaining"] is None
+        assert log.snapshot()["author_reservable"] == 30
+        with pytest.raises(Pause):
+            log.reserve(31)
+        log.reserve(30)
+        assert log.snapshot()["author_reservable"] == 0
+
+
+@pytest.mark.parametrize("ledger_ready", [True, False])
+def test_first_claim_refreshes_finite_limit_before_ledger_visible(tmp_path, monkeypatch, ledger_ready):
+    from tests.test_node_author import NODE, make_author
+
+    tools = []
+
+    async def call(name, **kw):
+        tools.append(name)
+        if name == "bonus_status":
+            budget = {"limit": 50000}
+            if ledger_ready and "bonus_next_node" in tools:
+                budget.update(remaining=50000, actual_used_tokens=0)
+            terminal = "bonus_submit_node" in tools
+            return dict(controller="external", task={"run_id": NODE["run_id"]},
+                        status="STOPPED" if terminal else "AWAITING_AGENT",
+                        node_id=NODE["node_id"], budget=budget)
+        if name == "bonus_next_node":
+            return dict(**NODE, status="AWAITING_AGENT")
+        assert name == "bonus_submit_node"
+        return dict(accepted=True, node_id=kw["node_id"], run_id=kw["run_id"])
+
+    with Journal(tmp_path, "abc", 50000) as log:
+        author, calls, *_ = make_author(monkeypatch, '{"units":[]}', reserve=log.reserve, settle=log.settle)
+        run = Driver(call, author, log, poll=0).run(follow=True)
+        if ledger_ready:
+            assert asyncio.run(run)["status"] == "STOPPED"
+            assert len(calls) == log.data["submitted"] == 1
+        else:
+            with pytest.raises(Pause, match="剩余额度"):
+                asyncio.run(run)
+            assert not calls and not log.data["reserved"] and not log.data["submitted"]
+        assert tools[:3] == ["bonus_status", "bonus_next_node", "bonus_status"]

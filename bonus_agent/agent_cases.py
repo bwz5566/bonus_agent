@@ -20,6 +20,9 @@ from bonus_agent.infra.atomic import write_text
 from bonus_agent.material_roles import material_role_report
 
 
+EXTERNAL_BUDGET_NOTE = "这里只显示核算服务的用量和额度，不含外部编制和聊天用量。"
+
+
 def _page(items, offset, limit):
     if offset < 0 or not 1 <= limit <= 50:
         raise ValueError("起点不能为负，每次可读 1 到 50 项。")
@@ -342,6 +345,12 @@ class AgentCases:
         )
         if result["controller"] == "external":
             result["source_profile"] = True
+            # Scope the public view only. The shared service ledger and the
+            # version bound to a user's decision remain unchanged.
+            result["budget"] = dict(
+                result["budget"], scope="server_only", includes_external_author=False,
+                includes_chat=False, note=EXTERNAL_BUDGET_NOTE,
+            )
         dispatched = self.agent_dispatch and result["controller"] == "external"
         if dispatched:
             result["agent_dispatch"] = True
@@ -496,6 +505,8 @@ class AgentCases:
                 if status["status"] not in allowed or status.get("pending"):
                     raise ValueError(status["next_action"])
                 if status["budget"].get("remaining") == 0:
+                    if status["budget"].get("scope") == "server_only":
+                        raise ValueError("核算服务额度不足，未启动新任务。请核对实际用量和预留。" + EXTERNAL_BUDGET_NOTE)
                     raise ValueError("案卷累计额度不足，未启动新任务。请核对实际用量和未确认的预留。")
                 job = self.service.start(cid, user, expected=version)
                 receipt = dict(case_id=cid, run_id=job.run_id, accepted=True, web_url=status["web_url"])

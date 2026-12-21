@@ -60,6 +60,8 @@ class Journal:
         self.root = Path(root)
         self.file = self.root / (cid + ".json")
         self.available = None
+        self.server_used = None
+        self.server_unconfirmed = 0
 
     def __enter__(self):
         self.root.mkdir(mode=0o700, parents=True, exist_ok=True)
@@ -104,12 +106,38 @@ class Journal:
         os.replace(tmp.name, self.file)
         self.data = data
 
+    def observe_budget(self, budget):
+        # The server has already deducted its own pending reservations.
+        # An explicit unlimited limit supersedes a previously finite limit.
+        if not isinstance(budget, dict):
+            raise Pause("服务端额度格式无效。")
+        for key in ("remaining", "actual_used_tokens", "unconfirmed_reserved_tokens", "limit"):
+            if key in budget and not (key == "limit" and budget[key] is None):
+                if type(budget[key]) is not int or budget[key] < 0:
+                    raise Pause("服务端额度格式无效。")
+        if "remaining" in budget:
+            self.available = budget["remaining"]
+        elif "limit" in budget and budget["limit"] is None:
+            self.available = None
+        self.server_used = budget.get("actual_used_tokens")
+        self.server_unconfirmed = budget.get("unconfirmed_reserved_tokens", 0)
+
+    def snapshot(self):
+        """Numeric fields only. The two ledgers are independent, not an atomic sum."""
+        used, held = self.data["used"], self.data["reserved"]
+        local = max(0, self.limit - used - held)
+        room = local if self.available is None else min(local, max(0, self.available - used))
+        return dict(author_limit=self.limit, author_used=used, author_reserved=held,
+                    author_remaining=local, server_used=self.server_used, server_remaining=self.available,
+                    server_unconfirmed=self.server_unconfirmed,
+                    author_reservable=0 if held or self.server_unconfirmed else room)
+
     def reserve(self, estimate):
         if self.data["reserved"]:
             raise Pause("上一次编制请求未确认用量，已保留额度，请先对账。")
-        ceiling = self.limit if self.available is None else min(self.limit, self.available)
-        if type(estimate) is not int or estimate <= 0 or self.data["used"] + estimate > ceiling:
-            raise BudgetPause("本次编制可能超出剩余额度，未发送模型请求。")
+        balance = self.snapshot()
+        if type(estimate) is not int or estimate <= 0 or estimate > balance["author_reservable"]:
+            raise BudgetPause(f"外部编制可预留 {balance['author_reservable']} tokens，本次额度不足，未发送模型请求。")
         self.save(reserved=estimate)
 
     def settle(self, used):
@@ -243,7 +271,7 @@ class Driver:
             raise Pause("本节点分片无法还原完整 JSON。") from None
         return dict(**identity, node=node["node"], requirements=obj["requirements"], packet=obj["packet"])
 
-    async def submit(self, run_id, raw):
+    async def submit(self, run_id, raw, *, status=None):
         node = await self.packet(run_id, raw)
         if self.source_profile:
             node["source_profile"] = True
@@ -267,9 +295,21 @@ class Driver:
         else:
             from bonus_agent.node_author import NodeAuthor
 
-            # The initial page and each successful source read already validate
-            # the node. Only poll again for a new deadline or unverified retry.
-            check = self.deadline is None and bool(self.worker_id or self.source_profile)
+            # A long poll can span a paid server review. A RUNNING balance
+            # belongs to the previous step, even on servers without deadlines.
+            status = status or {}
+            budget = status.get("budget") or {}
+            fresh_balance = "remaining" in budget or (
+                self.log.available is None and budget.get("limit") is None
+            )
+            same_node = (
+                status.get("status") == "AWAITING_AGENT"
+                and (status.get("task") or {}).get("run_id") == run_id
+                and status.get("node_id") == keys["node_id"]
+            )
+            check = not (same_node and fresh_balance) or (
+                self.deadline is None and bool(self.worker_id or self.source_profile)
+            )
 
             used_at_start = saved["used"]
 
@@ -280,21 +320,30 @@ class Driver:
                     self.worker_id
                 ):
                     raise Pause("节点编制方已变更，停止调用模型。")
+                # Some legacy status replies omit node_id. Accept those only
+                # for the initial balance refresh on an already claimed page.
                 if current.get("status") == "AWAITING_AGENT" and not current.get("node_id"):
-                    raise Pause("服务未返回可核对的待办编号，停止追加编制。")
+                    if (self.worker_id or self.source_profile or status.get("node_id")
+                            or status.get("status") != "AWAITING_AGENT"
+                            or self.log.data["used"] != used_at_start):
+                        raise Pause("服务未返回可核对的待办编号，停止追加编制。")
                 if (
                     current.get("status") != "AWAITING_AGENT"
                     or task.get("run_id") != run_id
-                    or current.get("node_id") != keys["node_id"]
+                    or current.get("node_id") not in (None, keys["node_id"])
                 ):
                     raise _StatusChanged(current)
                 if task.get("cancelled") or task.get("canceled"):
                     raise Pause("任务已取消，停止编制。")
-                budget = current.get("budget") or {}
-                if budget.get("unconfirmed_reserved_tokens"):
+                budget = current.get("budget", {})
+                self.log.observe_budget(budget)
+                if self.log.server_unconfirmed:
                     raise Pause("核算服务仍有未确认用量，暂停编制，请先核对。")
-                if "remaining" in budget:
-                    self.log.available = budget["remaining"]
+                if "remaining" not in budget and (
+                    self.log.available is not None or budget.get("limit") is not None
+                ):
+                    raise Pause("当前节点缺少服务端剩余额度，停止追加编制。")
+                event(case=self.cid, run=run_id, node=node["node"], status="BUDGET", **self.log.snapshot())
 
             async def author_read(params=None):
                 # Each MCP request has its own SDK session. Keep the live
@@ -340,6 +389,8 @@ class Driver:
             if isinstance(self.author, NodeAuthor):
                 answer = await self.author(node, read_source, before_request=before_request)
             else:
+                if check and budget:
+                    await before_request()
                 answer = await self.author(node, read_source)
             if not isinstance(answer, dict) or not answer:
                 raise Pause("编制未返回完整候选。")
@@ -393,17 +444,18 @@ class Driver:
                 if not allowed:
                     st["error"] = diag.get("error", "")[:400]
         if allowed:
-            if self.log.data["reserved"] or self.log.data["used"] >= self.log.limit:
-                raise Pause("编制额度未核清或不足，未启动任务。")
             if self.log.data.get("recoveries", 0) >= 2:
                 raise Pause("多次恢复未产生新提交，请检查服务。")
             budget = st.get("budget") or {}
-            if budget.get("unconfirmed_reserved_tokens"):
+            self.log.observe_budget(budget)
+            if self.log.server_unconfirmed:
                 raise Pause("核算服务有请求尚未核实用量，请先核对。")
             # A crashed server may still report the old request as in flight
             # until the next run opens its ledger. Do not launch that run to find out.
             if resume and budget.get("inflight_reserved_tokens"):
                 raise Pause("上次模型请求尚未收到用量回执。自动续跑可能重复计费，请先核对账单和案卷用量。")
+            if not self.log.snapshot()["author_reservable"]:
+                raise Pause("编制额度未核清或不足，未启动任务。")
             if self.log.data.get("launch") != st["version"]:
                 self.log.save(launch=st["version"], recoveries=self.log.data.get("recoveries", 0) + 1)
             job = await self.request(
@@ -429,10 +481,9 @@ class Driver:
             if st["status"] in ACTIVE and (task.get("cancelled") or task.get("canceled")):
                 raise Pause("任务已取消，停止编制。")
             state = st["status"]
-            budget = st.get("budget", {})
-            if "remaining" in budget:
-                self.log.available = budget["remaining"]
-            mark = (state, st.get("node_id"), task.get("updated_at"), run)
+            if "budget" in st:
+                self.log.observe_budget(st["budget"])
+            mark = (state, st.get("node_id"), task.get("updated_at"), run, self.log.available)
             if mark != self.last:
                 self.last = mark
                 # Never retain an unacknowledged candidate after a terminal state.
@@ -447,8 +498,7 @@ class Driver:
                     status=state,
                     run=run,
                     node=st.get("node"),
-                    author_used=self.log.data["used"],
-                    server_used=budget.get("actual_used_tokens"),
+                    **self.log.snapshot(),
                     steps=task.get("steps"),
                     submitted=self.log.data["submitted"],
                 )
@@ -483,7 +533,7 @@ class Driver:
                 continue
             if node["status"] == "AWAITING_AGENT" and ("requirements" in node or "json_part" in node):
                 try:
-                    await self.submit(run, node)
+                    await self.submit(run, node, status=st)
                 except _StatusChanged as changed:
                     st = changed.status
                     continue
@@ -605,7 +655,7 @@ async def client_session(args, cid, expected_run=None):
                         if state == "OK":
                             for key in ("projects", "people_count", "pool", "settlement", "totals"):
                                 report[key] = result["summary"].get(key)
-                    event(case=cid, author_used=journal.data["used"], **report)
+                    event(case=cid, **journal.snapshot(), **report)
                     return state
             except TransportError as exc:
                 retry = failures.get(rpc, 0)
