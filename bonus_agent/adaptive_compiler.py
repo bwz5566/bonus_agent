@@ -1266,7 +1266,48 @@ def _source_column_exceptions(sheet, profile, limit=12):
     return result[:limit]
 
 
-def _binding_context(catalog,inventory,stage):
+def _formula_header_hints(profiles, rules):
+    """Show coordinates of matching formula terms, without inferring a binding."""
+    available = {}
+    for profile in profiles:
+        if profile['material_kind'] not in ('data', 'mixed'):
+            continue
+        for row in profile.get('header_candidates', [])[:1]:
+            for col, header in row['cells'].items():
+                name = normalized(header)
+                if 2 <= len(name) <= 48 and not name.isnumeric():
+                    available.setdefault(name, []).append((profile, col + str(row['row'])))
+    remaining = 32
+    for rid, rule in rules.items():
+        if rule.get('phase') not in METRIC_PHASES or not isinstance(rule.get('formula'), str):
+            continue
+        formula = normalized(rule['formula'])
+        quote = normalized(rule.get('quote', ''))
+        if not formula or formula not in quote:
+            continue
+        operands = set(re.split(r'[+*/(),=<>|\-]', formula))
+        # Inspect a condition before its formula, never treat the output
+        # label on the left of the assignment as a new primary data field.
+        before = quote.partition(formula)[0].rpartition('=')[0]
+        conditions = set(re.findall(r'(?<!\w)([^\W\d]\w{1,47}?)(?=属于|等于|不等于|为|[<>=≤≥])', before))
+        matches = [pair for term in sorted(operands | conditions) for pair in available.get(term, [])]
+        if not matches or len(matches) > min(12, remaining):
+            continue
+        # Show every competing position for a rule or none of them.
+        from openpyxl.utils import column_index_from_string
+        for profile, address in sorted(matches, key=lambda x: column_index_from_string(x[1].rstrip('0123456789'))):
+            profile.setdefault('formula_header_hints', {}).setdefault(rid, []).append(address)
+        remaining -= len(matches)
+    for profile in profiles:
+        if profile.get('formula_header_hints'):
+            profile['formula_hint_note'] = (
+                '按原文公式变量或条件找到的候选表头坐标。核实表头和粒度，绑定本阶段确需的原件字段。'
+                '同名时逐列核对。不自动选列，不把逐行值设成常量，未绑定不等于原件没有。'
+            )
+            break
+
+
+def _binding_context(catalog,inventory,stage,*,rules=None):
     # Provide actual header/coordinate candidates for every data or mixed
     # source. Names and language do not decide whether it is visible.
     result=[]
@@ -1284,6 +1325,8 @@ def _binding_context(catalog,inventory,stage):
         profile['physical_sheet_name']=profile.pop('sheet');profile['contract_sheet_value']=sid
         result.append(dict(profile,material_kind=inventory['sheets'][sid]['kind'],
             **({'formula_or_error_columns':s.unresolved_columns[:32],'formula_or_error_column_count':len(s.unresolved_columns)} if s.unresolved_columns else {})))
+    if rules and stage == 'basis':
+        _formula_header_hints(result, rules)
     return result
 
 
@@ -6509,7 +6552,7 @@ class AdaptiveCompiler:
                 owner='reference_mapping',kind='material',rules=[rid],location=f'{origin["file"]}/{origin["where"]}',
                 details={'failure_code':'document_scope_authority_missing','actual_material_conflict':True,'current_period':period,
                     'actual_source':{'unit':r['unit'],'file':origin['file'],'where':origin['where'],'quote':r['quote']}})
-        profiles=_binding_context(cat,inventory,'basis');parts={}
+        profiles=_binding_context(cat,inventory,'basis',rules=rules);parts={}
         if any(p.get('column_observations') for p in profiles):
             # One shared explanation, without copying row contents or defaults.
             for profile in profiles:
