@@ -88,7 +88,7 @@ def _answer_obligations(node, packet):
     # The service decides ownership. Do not move a rule to a more convenient
     # phase, copy prior answers into a different case, or create model receipts.
     src = packet.get("input")
-    if node != "reference_mapping" or not isinstance(src, dict):
+    if node not in ("scope_mapping", "reference_mapping") or not isinstance(src, dict):
         return {}
     rules = src.get("rules")
     if not isinstance(rules, dict):
@@ -101,22 +101,33 @@ def _answer_obligations(node, packet):
         rid: row["quote"][:400]
         for rid, row in rules.items()
         if isinstance(rid, str)
-        and rid.startswith("Rans_")
+        and (node == "scope_mapping" or rid.startswith("Rans_"))
         and rid not in prior
         and isinstance(row, dict)
-        and row.get("phase") == "reference_mapping"
+        and row.get("phase") == node
         and isinstance(row.get("quote"), str)
         and row["quote"].strip()
     }
 
 
-def _unbound_answers(candidate, required):
+def _unbound_answers(candidate, required, *, scope=False):
     if not required or candidate.get("questions") or not isinstance(candidate.get("datasets"), dict):
         return {}
     refs = _source_rule_refs(candidate["datasets"]) | _source_rule_refs(candidate.get("checks"))
-    if isinstance(candidate.get("source_checks"), dict):
+    if scope:
+        refs.update(_source_rule_refs(candidate.get("population")))
+    elif isinstance(candidate.get("source_checks"), dict):
         refs.update(candidate["source_checks"])
     return {rid: quote for rid, quote in required.items() if rid not in refs}
+
+
+_BIND_SCOPE = (
+    "先逐条核对本阶段实际范围条款。来源页标题也可能限定适用对象，不能只处理分组键和金额筛选。"
+    "核对原件、真实分类字段及取值。按条款实际作用把 ID 写入 population.rules 或相应真实绑定。"
+    "区分控制成员范围和仅决定选表的条件，不能把分类差异当成排除条件。"
+    "本期已答的物理列选择遵循原答复。缺少适用关系时只就具体差异提问。"
+    "不得为凑齐引用捏造口径、删除未匹配成员或仅在注释中列 ID。"
+)
 
 
 _BIND_CURRENT_ANSWERS = (
@@ -307,7 +318,10 @@ class NodeAuthor:
         ]
         required = _answer_obligations(node["node"], packet)
         if required:
-            messages.append({"role": "user", "content": _BIND_CURRENT_ANSWERS + _json(required)})
+            scope = node["node"] == "scope_mapping"
+            # Full clauses are already in the packet. Avoid a second copy.
+            guidance = _BIND_SCOPE if scope else _BIND_CURRENT_ANSWERS
+            messages.append({"role": "user", "content": guidance + _json(list(required) if scope else required)})
         coverage_retry = False
         seen = set()
         floor = errors = 0
@@ -348,7 +362,7 @@ class NodeAuthor:
             try:
                 candidate = _decode(text)
                 if "read_source" not in candidate:
-                    missing = _unbound_answers(candidate, required)
+                    missing = _unbound_answers(candidate, required, scope=node["node"] == "scope_mapping")
                     if missing and not coverage_retry:
                         # One focused retry. The canonical server still gets
                         # the final candidate for full validation and review.
@@ -356,7 +370,7 @@ class NodeAuthor:
                         messages.extend([
                             {"role": "assistant", "content": text},
                             {"role": "user", "content": (
-                                "本次候选在实际字段、数据集、检查或来源证明中仍未找到下列答复约束。"
+                                "在当前候选的适用范围、字段、数据集、检查或来源证明中仍未找到下列条款。"
                                 "请补足真实缺项，保留无关的正确绑定，重新提交完整合同。"
                                 "如原件确实无法满足请说明实质矛盾。" + _json(missing)
                             )},

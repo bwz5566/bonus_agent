@@ -271,25 +271,61 @@ class Driver:
             # the node. Only poll again for a new deadline or unverified retry.
             check = self.deadline is None and bool(self.worker_id or self.source_profile)
 
+            used_at_start = saved["used"]
+
+            async def validate_node():
+                current = await self.request("bonus_status")
+                task = current.get("task") or {}
+                if current.get("controller") != "external" or bool(current.get("agent_dispatch")) != bool(
+                    self.worker_id
+                ):
+                    raise Pause("节点编制方已变更，停止调用模型。")
+                if current.get("status") == "AWAITING_AGENT" and not current.get("node_id"):
+                    raise Pause("服务未返回可核对的待办编号，停止追加编制。")
+                if (
+                    current.get("status") != "AWAITING_AGENT"
+                    or task.get("run_id") != run_id
+                    or current.get("node_id") != keys["node_id"]
+                ):
+                    raise _StatusChanged(current)
+                if task.get("cancelled") or task.get("canceled"):
+                    raise Pause("任务已取消，停止编制。")
+                budget = current.get("budget") or {}
+                if budget.get("unconfirmed_reserved_tokens"):
+                    raise Pause("核算服务仍有未确认用量，暂停编制，请先核对。")
+                if "remaining" in budget:
+                    self.log.available = budget["remaining"]
+
+            async def author_read(params=None):
+                # Each MCP request has its own SDK session. Keep the live
+                # conversation here, so a lost lookup cannot reissue paid turns.
+                for attempt in range(6):
+                    try:
+                        if attempt or params is None:
+                            await validate_node()
+                        if self.deadline is not None and time.monotonic() >= self.deadline:
+                            raise Pause("节点剩余时间不足，停止追加编制。")
+                        if params is None:
+                            return
+                        return await self.request("bonus_read_source", **keys, **params)
+                    except TransportError as exc:
+                        if not exc.retryable or exc.tool_error or self.log.data["used"] == used_at_start:
+                            raise
+                        if self.log.data["reserved"]:
+                            raise Pause("上次编制用量尚未核实，请先对账。") from None
+                        if attempt == 5:
+                            # Don't let client_session or watch restart a paid node.
+                            raise TransportError("多次重连仍未读到原件或节点状态，已暂停以免重复计费。") from None
+                        delay = 2**attempt
+                        if self.deadline is not None and time.monotonic() + delay >= self.deadline:
+                            raise Pause("重连时间不足，已保留用量，停止追加编制。") from None
+                        event(case=self.cid, retry=attempt + 1, action="节点读取中断，核实原任务后只重试读取。")
+                        await asyncio.sleep(delay)
+
             async def before_request():
                 nonlocal check
                 if check:
-                    current = await self.request("bonus_status")
-                    task = current.get("task") or {}
-                    if current.get("controller") != "external" or bool(current.get("agent_dispatch")) != bool(
-                        self.worker_id
-                    ):
-                        raise Pause("节点编制方已变更，停止调用模型。")
-                    if current.get("status") == "AWAITING_AGENT" and not current.get("node_id"):
-                        raise Pause("服务未返回可核对的待办编号，停止追加编制。")
-                    if (
-                        current.get("status") != "AWAITING_AGENT"
-                        or task.get("run_id") != run_id
-                        or current.get("node_id") != keys["node_id"]
-                    ):
-                        raise _StatusChanged(current)
-                    if task.get("cancelled") or task.get("canceled"):
-                        raise Pause("任务已取消，停止编制。")
+                    await author_read()
                 check = True
                 if self.deadline is not None and time.monotonic() >= self.deadline:
                     raise Pause("节点剩余时间不足，停止追加编制。")
@@ -297,7 +333,7 @@ class Driver:
 
             async def read_source(**params):
                 nonlocal check
-                source = await self.request("bonus_read_source", **keys, **params)
+                source = await author_read(params)
                 check = False
                 return source
 
@@ -361,8 +397,13 @@ class Driver:
                 raise Pause("编制额度未核清或不足，未启动任务。")
             if self.log.data.get("recoveries", 0) >= 2:
                 raise Pause("多次恢复未产生新提交，请检查服务。")
-            if (st.get("budget") or {}).get("unconfirmed_reserved_tokens"):
+            budget = st.get("budget") or {}
+            if budget.get("unconfirmed_reserved_tokens"):
                 raise Pause("核算服务有请求尚未核实用量，请先核对。")
+            # A crashed server may still report the old request as in flight
+            # until the next run opens its ledger. Do not launch that run to find out.
+            if resume and budget.get("inflight_reserved_tokens"):
+                raise Pause("上次模型请求尚未收到用量回执。自动续跑可能重复计费，请先核对账单和案卷用量。")
             if self.log.data.get("launch") != st["version"]:
                 self.log.save(launch=st["version"], recoveries=self.log.data.get("recoveries", 0) + 1)
             job = await self.request(

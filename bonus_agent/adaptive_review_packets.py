@@ -15,6 +15,7 @@ from bonus_core.engine.adaptive import ProgramError
 
 MAPPING_NODES={'scope_mapping','reference_mapping','adaptive/roster/mapping'}
 DEFAULT_FIELD_CHUNK=16
+_MAPPING_RULE_EVIDENCE=('rules','source_binding_requirements','global_binding_assertions','required_basis_metrics','actual_population_boundary','program_owned_source_assertions','program_verified_reference_source_receipts')
 
 
 def observation_review(value,*,owner,task,require_assessment=False):
@@ -633,7 +634,7 @@ def mapping_review_facets(data,candidate,*,field_chunk=DEFAULT_FIELD_CHUNK,rule_
     if field_chunk<1 or rule_chunk<1:raise ValueError('review packet size must be positive')
     # Preserve original downstream binding obligations too. A rule assigned to
     # later calculation may require a specific physical source/field now.
-    evidence_keys=('rules','source_binding_requirements','global_binding_assertions','required_basis_metrics','actual_population_boundary','program_owned_source_assertions','program_verified_reference_source_receipts')
+    evidence_keys=_MAPPING_RULE_EVIDENCE
     evidence={k:v for k in evidence_keys if isinstance((v:=data.get(k)),dict)}
     rules=evidence.get('rules',{});all_rule_ids=set().union(*(set(v) for v in evidence.values()))
     profiles=data.get('physical_sheets',[]);profiles=profiles if isinstance(profiles,list) else []
@@ -779,6 +780,87 @@ def mapping_review_facets(data,candidate,*,field_chunk=DEFAULT_FIELD_CHUNK,rule_
     missing=[list(path) for path in _leaves(candidate) if not any(_prefix(path,p) for p in covered)]
     if missing or reviewed_rules!=all_rule_ids:return None
     return facets
+
+
+def compact_global_tail(facets, *, retained=None):
+    """Join a tiny rule overflow only when the full review context is unchanged.
+
+    The splitter has already proved coverage. Retain every citation, including
+    read-only links that the other packet shows as an owned rule. Never reuse
+    a verdict from one of the inputs as a verdict on their union.
+    """
+    import json
+
+    if len(facets) < 2:
+        return facets
+    a, b = facets[-2:]
+    if any(f.get("kind") != "global" or f.get("global_scope") is not True for f in (a, b)):
+        return facets
+    left, right = a.get("rule_ids"), b.get("rule_ids")
+    if (not isinstance(left, list) or not isinstance(right, list)
+            or len(left) != 12 or len(right) not in (1, 2)
+            or not all(isinstance(rid, str) and rid for rid in left + right)
+            or left + right != sorted(set(left + right))):
+        return facets
+    if retained and (retained(a) or retained(b)):
+        return facets
+
+    def common(packet, varying):
+        return {k: v for k, v in packet.items() if k not in varying}
+
+    # Both facets must bind exactly the same complete candidate, paths and
+    # source views. Unknown future context fields also have to match.
+    varying = {"id", "input", "rule_ids"}
+    if (not isinstance(a.get("candidate"), dict) or not isinstance(a.get("allowed_paths"), list)
+            or fingerprint(common(a, varying)) != fingerprint(common(b, varying))):
+        return facets
+    x, y = a.get("input"), b.get("input")
+    if not isinstance(x, dict) or not isinstance(y, dict) or not x.get("all_actual_dataset_bindings"):
+        return facets
+    links = "actual_linked_rule_references"
+    varying = {*_MAPPING_RULE_EVIDENCE, links}
+    if fingerprint(common(x, varying)) != fingerprint(common(y, varying)):
+        return facets
+    evidence = set(x) & set(_MAPPING_RULE_EVIDENCE)
+    if evidence != set(y) & set(_MAPPING_RULE_EVIDENCE):
+        return facets
+    for ctx, ids in ((x, left), (y, right)):
+        if not isinstance(ctx.get(links, {}), dict) or any(not isinstance(ctx[k], dict) for k in evidence):
+            return facets
+        if set().union(*(ctx[k] for k in evidence)) != set(ids):
+            return facets
+
+    # A linked quote is omitted by the splitter only if the same original
+    # rule is present in this packet's rules. Reject stale or divergent links.
+    joined = {}
+    for ctx, other in ((x, y), (y, x)):
+        for rid, link in ctx.get(links, {}).items():
+            if not isinstance(rid, str) or not isinstance(link, dict):
+                return facets
+            if rid in joined and fingerprint(joined[rid]) != fingerprint(link):
+                return facets
+            if rid not in other.get(links, {}):
+                rule = other.get("rules", {}).get(rid)
+                if (not isinstance(rule, dict) or not rule.get("quote")
+                        or any(fingerprint(rule.get(k)) != fingerprint(link.get(k))
+                               for k in ("quote", "source", "unit"))
+                        or rule.get("phase") != link.get("responsible_phase")):
+                    return facets
+            joined[rid] = link
+
+    context = dict(x)
+    for key in evidence:
+        context[key] = {**x[key], **y[key]}
+    if joined:
+        context[links] = {k: joined[k] for k in sorted(joined)}
+    result = dict(a, id="global_tail_" + fingerprint((a, b))[:14], input=context, rule_ids=left + right)
+
+    def size(packet):
+        return len(json.dumps(packet, ensure_ascii=False, default=str).encode("utf-8"))
+
+    if size(result) > min(28 * 1024, max(size(a), size(b)) * 115 // 100):
+        return facets
+    return [*facets[:-2], deepcopy(result)]
 
 
 def compact_reference_reviews(facets, candidate, *, retained=None):

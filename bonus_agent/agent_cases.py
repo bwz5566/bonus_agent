@@ -13,6 +13,7 @@ from bonus_agent.case_service import (
     load_questions,
     _waiting_questions,
     material_inventory,
+    norm_period,
     pending_materials,
 )
 from bonus_agent.infra.atomic import write_text
@@ -45,6 +46,60 @@ def _waiting(out, obj, meta):
         for q in _waiting_questions(load_questions(out), obj, meta.get("period"))
         if q["id"] not in withdrawn
     ]
+
+
+def _failed_checkpoint(out, task, obj, revision, period):
+    """Report an uncommitted stop only for the current run and unchanged inputs."""
+    if (
+        task.get("status") != "failed"
+        or task.get("phase") != "calculation"
+        or not task.get("run_id")
+        or task.get("cancelled")
+    ):
+        return None
+    # The complete checkpoint can be large. Never read it in the normal
+    # polling path or treat it as a substitute for a verified case snapshot.
+    path = out / "commission_checkpoint.json"
+    try:
+        live = json.loads(path.read_text(encoding="utf8"))
+        if not isinstance(live, dict) or live.get("status") != "FAILED":
+            return None
+        if live.get("revision_id", "") != (revision or {}).get("id", ""):
+            return None
+        saved_period = live.get("partition_parent_period") or live.get("period")
+        if saved_period and period and norm_period(saved_period) != norm_period(period):
+            return None
+        number = cs.new_round(obj, {})["n"]
+        if "attempt_run_id" in live or "attempt_round" in live:
+            if live.get("attempt_run_id") != task["run_id"] or live.get("attempt_round") != number:
+                return None
+        else:
+            # Legacy checkpoints lack a run ID. Require the final stop to
+            # fall inside the same persisted failed task's execution window.
+            from datetime import datetime
+
+            receipt = out.parent / "task.json"
+            if json.loads(receipt.read_text(encoding="utf8")) != task:
+                return None
+            stop = live["events"][-1]
+            if stop.get("node") != "stop" or stop.get("status") != "FAIL" or stop.get("round") != number:
+                return None
+            started = datetime.fromisoformat(task["started"]).timestamp()
+            stamp = live["checkpoint_at"]
+            if not started <= stamp <= receipt.stat().st_mtime + 1:
+                return None
+            if stamp <= (cr.state_of(obj) or {}).get("checkpoint_at", 0):
+                return None
+        if live.get("questions", []) != load_questions(out):
+            return None
+        if live.get("files"):
+            from bonus_agent.material_roles import active_material_paths
+
+            if live["files"] != cs.fingerprint(active_material_paths(out.parent)):
+                return None
+        return number, str(live.get("error") or "本轮核算未完成。")[:800]
+    except (OSError, ValueError, TypeError, KeyError, IndexError, AttributeError, OverflowError):
+        return None
 
 
 def _question_details(q):
@@ -348,6 +403,18 @@ class AgentCases:
         fixed = cr.state_of(obj) or {}
         state = last.get("status", "READY")
         revision = cr.active(cr.load(out))
+        waiting = _waiting(out, obj, meta)
+        if not waiting and (failed := _failed_checkpoint(out, task, obj, revision, meta.get("period"))):
+            number, error = failed
+            result.update(saved_round=result["round"], round=number, unsaved_error=error)
+            return dict(
+                result,
+                status="FAILED",
+                next_action=(
+                    f"第 {number} 轮失败，本轮停止原因已记录，正式案卷仍是第 {result['saved_round']} 轮。"
+                    "请先用 bonus_diagnose 核对本轮错误和用量，避免重复启动。"
+                ),
+            )
         if revision and (
             revision["id"] != fixed.get("revision_id") or revision.get("status") == "REVISION_PENDING"
         ):
@@ -359,7 +426,6 @@ class AgentCases:
                 return dict(result, status="NEEDS_RECHECK", next_action=str(err))
             if state == "AWAITING_TOTAL_CONFIRMATION":
                 result.update(_pending_approval(obj))
-        waiting = _waiting(out, obj, meta)
         if waiting and state not in ("REVISION_PENDING", "OK", "AWAITING_TOTAL_CONFIRMATION"):
             state = "NEEDS_CONFIRMATION"
             result["pending"] = len(waiting)
@@ -492,6 +558,7 @@ class AgentCases:
             if operation == "revision":
                 if (
                     status["status"] != "FAILED"
+                    or "unsaved_error" in status
                     or last.get("status") != "FAILED"
                     or not cr.state_of(obj)
                 ):
@@ -543,6 +610,13 @@ class AgentCases:
                     self.store.audit(cid, user, "提交答复建议，等待用户选择", question=q["id"])
                 return dict(status="USER_REVIEW_REQUIRED", web_url=status["web_url"] + "#questions")
             if operation == "diagnose":
+                if "unsaved_error" in status:
+                    return dict(
+                        error=status["unsaved_error"],
+                        failure={"code": "round_not_saved", "advice": status["next_action"]},
+                        quality={},
+                        **status,
+                    )
                 fixed = cr.state_of(obj) or {}
                 from bonus_agent.web import current_failure_context
 

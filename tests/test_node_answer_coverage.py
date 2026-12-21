@@ -82,3 +82,14 @@ def test_no_answer_reminder_outside_reference_authoring(monkeypatch, name):
 def test_ordinary_source_rules_do_not_trigger_answer_retry(monkeypatch):
     ordinary = {**RULE, "id": "R17:1", "unit": "R17", "source": {"file": "制度", "where": "第1行"}}
     submit(monkeypatch, task(rules={ordinary["id"]: ordinary}), {"datasets": {}, "checks": []})
+
+
+def test_scope_must_bind_real_population_including_document_scope(monkeypatch):
+    rid = "R7:1"
+    choice = {**RULE, "id": rid, "quote": "只计直营门店", "phase": "scope_mapping"}
+    node = task("scope_mapping", rules={rid: choice, RID: RULE})
+    first = {"datasets": {"stores": {"label": rid}}, "population": {"rules": []}}
+    good = {"datasets": {"stores": {}}, "population": {"rules": [rid]}}
+    submit(monkeypatch, node, first, good)
+    submit(monkeypatch, node, good)
+    submit(monkeypatch, node, {"questions": [{"text": "哪类门店属于直营？"}]})

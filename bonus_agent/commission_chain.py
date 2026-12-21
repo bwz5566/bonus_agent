@@ -243,6 +243,12 @@ def jsonable(x):
     return json.loads(json.dumps(x,ensure_ascii=False,default=str))
 
 
+def _save_root_review(history,key,outcome):
+    # Calculations retain Decimal/Fraction precision. The audit trail follows
+    # the same JSON conversion as the stop event and the diagnostic snapshot.
+    history[key]=jsonable(outcome)
+
+
 def dump(x):return json.dumps(x,ensure_ascii=False,default=str)
 
 
@@ -1560,6 +1566,14 @@ def run_chain(llm,paths,out,*,scenario,period=None,answers=None,resume=True,max_
         write_text(path,json.dumps(projected_state(),ensure_ascii=False,separators=(',',':'),default=str))
 
     def checkpoint():
+        # Only the dispatcher can identify the launch. These markers are
+        # audit metadata, never authority to resume or approve money.
+        run_id=getattr(getattr(getattr(llm,'channel',None),'job',None),'run_id',None)
+        if isinstance(run_id,str) and run_id:
+            state.update(attempt_run_id=run_id,attempt_round=rnd['n'])
+        else:
+            state.pop('attempt_run_id',None)
+            state.pop('attempt_round',None)
         state['checkpoint_at']=time.time();state['questions']=[q.model_dump(mode='json') for q in ws.questions]
         if out:save_hot(out/CHECKPOINT)
 
@@ -1713,6 +1727,15 @@ def run_chain(llm,paths,out,*,scenario,period=None,answers=None,resume=True,max_
                     **({'related_material':note} if note else {}),**({'rate_reference':reference} if reference else {})}))
         state['pending_node']=node;state['status']='NEEDS_CONFIRMATION';ws.done=True;checkpoint()
         if wait:raise _Waiting()
+
+    def check_budget_authority(exc):
+        if not adaptive or exc.details.get('failure_code')!='zero_denominator':
+            return
+        from bonus_agent.budget_policy import zero_budget_question
+        from bonus_agent.adaptive_questions import verified_question_evidence
+        if decision:=zero_budget_question(state,exc.diagnostic()):
+            if verified_question_evidence(catalog,decision['source']):
+                question('coefficient_policy',decision)
 
     def ask(model,node,data,instructions,*,candidate=None,feedback='',review=False,think=False,owner=None,
             candidate_validation=None,rejected_previous_review=None,review_facet=None,full_candidate=None,split_on_length=False,answer_ids=None,review_readonly_fields=None):
@@ -2054,6 +2077,9 @@ def run_chain(llm,paths,out,*,scenario,period=None,answers=None,resume=True,max_
             if name=='reference_mapping' and chunk_size==DEFAULT_FIELD_CHUNK:
                 from bonus_agent.adaptive_review_packets import compact_reference_reviews
                 facets=compact_reference_reviews(facets,work,retained=lambda f:facet_key(f) in cache)
+            if rule_chunk==12 and not split_count:
+                from bonus_agent.adaptive_review_packets import compact_global_tail
+                facets=compact_global_tail(facets,retained=lambda f:facet_key(f) in cache)
             final_proofs=[];changed=False;resplit=False
             for index,facet in enumerate(facets,1):
                 fid=facet['id'];task=name+'/review_facets/'+fid
@@ -2112,7 +2138,10 @@ def run_chain(llm,paths,out,*,scenario,period=None,answers=None,resume=True,max_
                                 old_sizes=(chunk_size,rule_chunk)
                                 if facet['kind'] in ('fields','small_table'):
                                     chunk_size=max(1,chunk_size//2)
-                                else:rule_chunk=max(1,rule_chunk//2)
+                                elif not facet['id'].startswith('global_tail_'):
+                                    rule_chunk=max(1,rule_chunk//2)
+                                # A combined tail first falls back to the unmodified
+                                # split. Persist the split count so it stays split.
                                 split_count+=1;resplit=True;save_pending();event(task+'/细分',True,{'actual_protocol':getattr(exc,'protocol_details',{}),'before':old_sizes,'after':[chunk_size,rule_chunk],
                                     'action':'实际原文和合同不变，按更小字段/规则片段重新复核；保留未改变的实际回执'});break
                             raise
@@ -2906,6 +2935,7 @@ def run_chain(llm,paths,out,*,scenario,period=None,answers=None,resume=True,max_
         from bonus_agent.adaptive_limits import STRUCTURAL_ATTEMPTS
         local_progress=repairs.LocalFailureProgress(extend_on_executable_progress=not structure_only) if adaptive else None
         scope_lookup=None
+        required_cell_retried=False
         attempt=-1;initial_semantic_revisions=semantic_revisions
         while True:
             attempt+=1
@@ -2932,6 +2962,7 @@ def run_chain(llm,paths,out,*,scenario,period=None,answers=None,resume=True,max_
                     if repair is not None:draft=repair
                     else:invalid=feedback
                 except ProgramError as exc:
+                    check_budget_authority(exc)
                     if adaptive:
                         # Even an invalid candidate is real evidence. It is
                         # not placed in the accepted specs, but its identity
@@ -2951,6 +2982,25 @@ def run_chain(llm,paths,out,*,scenario,period=None,answers=None,resume=True,max_
                         exc.details={**exc.details,'early_ownership_review':True,'task':name};raise
                     validation_error=last_program_error=exc;invalid=dump(exc.diagnostic())
                 except (ChainError,KeyError,TypeError,ValueError,IndexError) as exc:invalid=str(exc)
+                if (adaptive and not required_cell_retried and validation_error is not None
+                        and name in ('scope_mapping','reference_mapping','adaptive/roster/mapping')
+                        and validation_error.details.get('physical_required_value_missing') is True
+                        and validation_error.details.get('source_sheet') and validation_error.details.get('field')
+                        and validation_error.details.get('physical_column') and validation_error.details.get('physical_row')
+                        and local_progress.can_attempt(local_attempt_index+1)):
+                    # An invalid read is not a reviewed business decision. Offer
+                    # the author one correction before a costly full review.
+                    # Even a repeated bad draft still reaches the normal reviewer.
+                    required_cell_retried=True
+                    feedback=dump({**validation_error.diagnostic(),
+                        'author_check':'核对报错原件坐标、真实行范围及同类列。只按原文修正读取约束。'
+                        '不得把空白当零、静默排除记录或放宽主键和金额规则。真实缺数影响计算时提出具体疑义。'})
+                    state.setdefault('feedback',{})[name]=feedback
+                    event(name+'/required_cell_preflight',False,{'diagnostic':validation_error.diagnostic(),
+                        'action':'原件中发现声明必填的空单元格，先交编制方核对一次。新合同仍须校验和独立复核。'})
+                    draft=None
+                    rejected_previous_review=None
+                    continue
                 typed_invalid=bool(adaptive and invalid and validation_error is not None and validation_error.details.get('failure_code')=='typed_symbol_scope')
                 if adaptive and invalid and not typed_invalid:
                     signature=fingerprint({'candidate':draft,'counterexample':invalid})
@@ -3940,7 +3990,7 @@ def run_chain(llm,paths,out,*,scenario,period=None,answers=None,resume=True,max_
                 root_key=fingerprint({'failure':semantic_failure_identity(exc.diagnostic()),'dependencies':packet['dependency_snapshot'],'epoch':source_binding_epoch(state),'profile':ph})
                 history=state.setdefault('adaptive_root_diagnoses',{})
                 if root_key not in history:
-                    history[root_key]={'status':'REQUESTED','failure':exc.diagnostic()}
+                    _save_root_review(history,root_key,{'status':'REQUESTED','failure':exc.diagnostic()})
                     try:
                         response=ask(checker,'adaptive/repair_root/'+root_key[:14],packet,
                             '当前局部修复已经用尽。先核对actual_producers中标为REJECTED的真实失败合同（含实际已执行的审核补丁、具体反例及省略路径），再核对其他真实上游生产任务。合同自身缺检查、字段或关联时，允许定位其实际父对象/列表，不得编造缺失字段的当前值。不能猜一个新金额、删除原文、重新分配角色或修改程序代码。若有确切可核对的责任位置，返回 {"status":"ROOT","task":"actual_producers中的真实任务ID","path":[实际合同路径],"actual":该路径当前真实值,"reason":"为什么这个依赖需要重验，证据是什么","repair_advice":{"cause":"实际根因","change":"如何修复该合同","checks":["具体验收条件"]}}；无证据返回 {"status":"UNRESOLVED","reason":"已识别什么，具体缺什么","repair_advice":{"cause":"尚未证明原因的实际限制","change":"下一步需要补查的真实证据或流程","checks":["取得何种证据后才允许修订"]}}。',review=True,think=True,owner=exc.owner)
@@ -3953,7 +4003,7 @@ def run_chain(llm,paths,out,*,scenario,period=None,answers=None,resume=True,max_
                         plan=build_repair_plan(graph,exc.owner,packet['actual_failed_tasks'],diagnostic=exc.diagnostic())
                         plan.update(mode='diagnosis_only',execution_blocked=True)
                         exc.details={**exc.details,'repair_plan':plan,'root_review_protocol_error':stop.diagnostic()}
-                        history[root_key]={'status':'UNRESOLVED','failure':exc.diagnostic(),'review_error':stop.diagnostic(),'repair_plan':plan}
+                        _save_root_review(history,root_key,{'status':'UNRESOLVED','failure':exc.diagnostic(),'review_error':stop.diagnostic(),'repair_plan':plan})
                         raise exc from stop
                     selected=repairs.validate_root_selection(packet,response)
                     from bonus_agent.adaptive_audit import repair_plan as build_repair_plan,review_advice
@@ -3961,7 +4011,7 @@ def run_chain(llm,paths,out,*,scenario,period=None,answers=None,resume=True,max_
                     plan=build_repair_plan(graph,selected['owner'] if selected else exc.owner,selected['tasks'] if selected else packet['actual_failed_tasks'],
                         advice=advice,diagnostic=exc.diagnostic())
                     if not selected:plan.update(mode='diagnosis_only',execution_blocked=True)
-                    history[root_key]={'status':'LOCATED' if selected else 'UNRESOLVED','failure':exc.diagnostic(),'response':response,'selected':selected,'repair_plan':plan}
+                    _save_root_review(history,root_key,{'status':'LOCATED' if selected else 'UNRESOLVED','failure':exc.diagnostic(),'response':response,'selected':selected,'repair_plan':plan})
                     exc.details['repair_plan']=plan
                     event('adaptive/repair_root/'+root_key[:14]+'/outcome',bool(selected),{'selected':selected,'actual_failure':exc.diagnostic(),'repair_plan':plan,'action':'根因建议必须回到实际生产合同重新编译与独立核验；没有真实路径不自动修改'})
                     if selected:
@@ -4024,6 +4074,11 @@ def run_chain(llm,paths,out,*,scenario,period=None,answers=None,resume=True,max_
             from bonus_agent.adaptive_rules import attach_authorized_rules,attach_image_authority
             from bonus_agent.adaptive_questions import attach_question_authority
             attach_authorized_rules(catalog,current_rules)
+            if resume and previous:
+                from bonus_agent.image_answer_continuity import retain_image_confirmations
+                if carried:=retain_image_confirmations(catalog,ws.questions,previous=previous,state=state):
+                    event('adaptive/questions/image_confirmations_retained',True,{'records':carried,
+                        'action':'本案原图、位置和既有装饰确认逐项一致。沿用核验记录，未代填答复或确认金额。'})
             state['questions']=[q.model_dump(mode='json') for q in ws.questions]
             attach_image_authority(catalog,ws.questions,state.get('question_scope'))
             attach_question_authority(catalog,ws.questions,state.get('question_scope'))
@@ -4389,6 +4444,7 @@ def run_chain(llm,paths,out,*,scenario,period=None,answers=None,resume=True,max_
                 run_stage='basis';basis=None;settlement=None
             except ProgramError as exc:
                 if not adaptive or planner:raise
+                check_budget_authority(exc)
                 observed=run_stage;run_stage=adaptive_repair(exc,observed_stage=observed)
                 if run_stage is None:raise exc
                 if run_stage!=observed:

@@ -98,7 +98,8 @@ def convert_value(value,spec,*,location='',unit=None):
     kind=spec['kind'];unit=unit or spec.get('unit','raw')
     if value is None or isinstance(value,str) and not value.strip():
         if spec.get('nullable',False):return None
-        raise ProgramError(f'{location} 必需字段为空',owner='scope_mapping',kind='data',location=location)
+        raise ProgramError(f'{location} 必需字段为空',owner='scope_mapping',kind='data',location=location,
+                           details={'physical_required_value_missing':True})
     try:
         if kind in ('text','id'):
             val=string(value)

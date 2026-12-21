@@ -1223,13 +1223,61 @@ def _clauses_for(obligations,phase):return {k:v for k,v in obligations.items() i
 def _compact(rules):return {k:{'meaning':v['meaning'],'kind':v['kind'],'phase':v['phase'],**({'binding_assertions':v['binding_assertions']} if v.get('binding_assertions') else {}),**({'defined_formula_symbols':v['defined_formula_symbols']} if v.get('defined_formula_symbols') else {}),**({'named_intermediate':v['named_intermediate']} if v.get('named_intermediate') else {})} for k,v in rules.items()}
 
 
+def _source_column_exceptions(sheet, profile, limit=12):
+    """Bounded physical examples under a possible header, never row exclusions."""
+    from decimal import Decimal
+    from openpyxl.utils import get_column_letter
+    from bonus_agent.source_workbook import unresolved
+    heads=profile.get('header_candidates') or []
+    if not heads or not limit:
+        return []
+    h=heads[0]['row']
+    # Avoid inferring blanks in sparse rows or inheriting merged/absent cells.
+    samples={}
+    for n in range(h+1,len(sheet.rows)+1):
+        row=sheet.rows[n-1]
+        if not any(x is not None and x!='' for x in row):
+            continue
+        for j,x in enumerate(row[:len(sheet.rows[h-1])],1):
+            if sheet.rows[h-1][j-1] in ('',None) or unresolved(x):
+                continue
+            if x is None or isinstance(x,str) and not x.strip():
+                kind='blank'
+            elif isinstance(x,(int,float,Decimal)) and not isinstance(x,bool):
+                kind='number'
+            elif isinstance(x,str) and re.search(r'[^\d\s,.+%￥$()\-]',x):
+                kind='text'
+            elif isinstance(x,str):
+                kind='numeric_text'
+            else:
+                continue
+            record=samples.setdefault(j,{})
+            if kind in record or sheet.merge_anchor(n,j)!=(n,j):
+                continue
+            record[kind]=n
+    result=[]
+    for j,record in samples.items():
+        mixed='text' in record and 'number' in record
+        if not mixed and not ('blank' in record and len(record)>1):
+            continue
+        col=get_column_letter(j)
+        result.append({'column':col,**{k:col+str(record[k]) for k in sorted(record)}})
+    result.sort(key=lambda item:('number' not in item or 'text' not in item,item['column']))
+    return result[:limit]
+
+
 def _binding_context(catalog,inventory,stage):
     # Provide actual header/coordinate candidates for every data or mixed
     # source. Names and language do not decide whether it is visible.
     result=[]
+    remaining=48
     for sid,s in catalog.sheets.items():
         if inventory['sheets'][sid]['kind'] not in ('data','mixed','rule'):continue
         profile=s.profile(1,compact=True)
+        if remaining and inventory['sheets'][sid]['kind'] in ('data','mixed'):
+            if samples:=_source_column_exceptions(s,profile,min(12,remaining)):
+                profile['column_observations']=samples
+                remaining-=len(samples)
         # Do not expose an overloaded "sheet": "Sheet1" next to the
         # executable contract's identically named field. Only id is a
         # binding value; the original name remains visible as evidence.
@@ -2254,15 +2302,15 @@ def source_group_budget_coefficients(catalog,scope,datasets,units,obligations,at
         if not table or not table['percent_axis'] or s.get('method')!='whole':continue
         form=next((f for f in table['forms'] if f['layout']==layout),None)
         if form and '预算' in normalized(table['title']+' '+str(form['axis'])):axes[sid]=form['rate_label']
+    from bonus_agent.budget_policy import budget_zero_authority
     definitions={};common_zero={}
     for rid,r in obligations.items():
         if r['phase']!='coefficient_policy' or r.get('formula'):continue
         quote=normalized(r['quote'])
         m=_group_budget_definition(r['quote'])
         if m:definitions[rid]=m
-        if re.search(r'达成(?:率|比例).*查不到预算',quote) and re.search(r'预算(?:为|等于|=)0',quote):
-            z=re.search(r'系数(?:指定|固定|取)(?:为)?([+-]?\d+(?:\.\d+)?)',quote)
-            if z:common_zero[rid]=to_decimal(z[1])
+        if explicit:=budget_zero_authority(quote):
+            common_zero[rid]=explicit
     metrics={};compiled={};covered=set()
     for rid,m in definitions.items():
         amount=raw_field(m[2],money=True)
@@ -2298,7 +2346,13 @@ def source_group_budget_coefficients(catalog,scope,datasets,units,obligations,at
                 candidates.append((name,value,dict(zip(relation['fields'],map(operand,relation['target_fields']))),dims,relation,month_fields))
         applicable=[sid for sid,label in axes.items() if prefix in normalized(label)]
         if len(candidates)!=1 or len(applicable)!=1:continue
-        name,value,match,dims,relation,month_fields=candidates[0];sid=applicable[0];fallback=to_decimal(m[5]);zero=[k for k,v in common_zero.items() if v==fallback]
+        name,value,match,dims,relation,month_fields=candidates[0]
+        sid=applicable[0]
+        fallback=to_decimal(m[5])
+        applicable_zero={k:v for k,(target,v) in common_zero.items() if target in ('',prefix)}
+        if any(v!=fallback for v in applicable_zero.values()):
+            continue
+        zero=list(applicable_zero)
         original_match=deepcopy(match);match,where,casefold_evidence=lookup_casefold(name,datasets[name],relation,match)
         suffix=':'.join([pop['dataset'],*dims,name]);total,denom,ratio,factor=[f'source_group_{kind}:{suffix}' for kind in ('sum','budget','ratio','factor')]
         metrics[total]=node(f'{prefix}实际销售额（原文分组明细合计，不使用项目计算基数）',{'query':{'dataset':'$population','aggregate':'sum','match':{f:operand(f) for f in dims},'value':{'field':amount},'empty':'zero','nulls':'error'}},[rid])
@@ -2317,8 +2371,10 @@ def source_group_budget_coefficients(catalog,scope,datasets,units,obligations,at
     # ratio implementations have been materialized. Do not silently consume
     # a partially implemented policy.
     if compiled and set(compiled)==set(definitions):
-        for rid,value in common_zero.items():
-            if all(v['fallback']==value for v in compiled.values()):covered.add(rid)
+        for rid,(target,value) in common_zero.items():
+            applicable_targets=[v for v in compiled.values() if target in ('',v['prefix'])]
+            if applicable_targets and all(v['fallback']==value for v in applicable_targets):
+                covered.add(rid)
         for rid,r in obligations.items():
             if r['phase']!='coefficient_policy' or rid in covered or r.get('formula'):continue
             quote=normalized(r['quote'])
@@ -6454,6 +6510,12 @@ class AdaptiveCompiler:
                 details={'failure_code':'document_scope_authority_missing','actual_material_conflict':True,'current_period':period,
                     'actual_source':{'unit':r['unit'],'file':origin['file'],'where':origin['where'],'quote':r['quote']}})
         profiles=_binding_context(cat,inventory,'basis');parts={}
+        if any(p.get('column_observations') for p in profiles):
+            # One shared explanation, without copying row contents or defaults.
+            for profile in profiles:
+                if profile.get('column_observations'):
+                    profile['observation_note']='原件示例坐标，表头以下可能含合计或注释。按实际范围核验空值和混合类型，不擅自填零、改键或删行。'
+                    break
         scope_rules=_clauses_for(rules,'scope_mapping')
         from bonus_agent.adaptive_object_plan import source_plan
         object_plan=source_plan(cat,inventory,rules)
