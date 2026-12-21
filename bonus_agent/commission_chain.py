@@ -563,6 +563,31 @@ def archived_candidate(events,name):
     return pairs[-1] if pairs else (None,None)
 
 
+def _candidate_history(snapshot):
+    """Detach technical-upgrade candidates, without copied checkpoint prefixes.
+
+    Legacy resumes appended a snapshot of the entire run on every round.
+    Only collapse consecutive, fully identical prefixes of the next run.
+    A different attempt, even with the same round or task, stays intact.
+    Never change the live event log, saved round, approval or receipt.
+    """
+    events=snapshot.get('candidate_archive',[])+snapshot.get('events',[])
+    if not all(isinstance(e,dict) and type(e.get('round')) is int for e in events):
+        return copy.deepcopy(events)
+    starts=[0]+[i for i in range(1,len(events)) if events[i]['round']<events[i-1]['round']]
+    if len(starts)==1:return copy.deepcopy(events)
+    starts.append(len(events))
+    kept=[]
+    for i,(start,end) in enumerate(zip(starts,starts[1:])):
+        batch=events[start:end]
+        if i+2<len(starts) and len(batch)<=starts[i+2]-end:
+            prefix=events[end:end+len(batch)]
+            # Dict equality alone would equate a flag with 1 or a float.
+            if batch==prefix and fingerprint(batch)==fingerprint(prefix):continue
+        kept.extend(batch)
+    return copy.deepcopy(kept)
+
+
 def archived_candidates(events,name):
     """Actual proposal/review pairs, retaining independently revised drafts.
 
@@ -809,6 +834,38 @@ def prior_mapping_input_matches(record,inputs_payload,prior_identity,reviewer):
     return receipt.get('inputs')==fingerprint({**inputs_payload,'identity':prior_identity})
 
 
+def _inventory_review_scope(state,receipt):
+    """Bind a reviewed inventory to its revision and material decisions only."""
+    from bonus_agent.adaptive_questions import inventory_answer_ids
+    questions=state.get('questions',[])
+    owners=state.get('revision_owners',[])
+    if (not state.get('revision_id') or not isinstance(owners,list) or 'scope_mapping' not in owners
+            or not all(isinstance(o,str) for o in owners) or not isinstance(questions,list)
+            or not all(isinstance(q,dict) for q in questions)):
+        return None
+    relevant=inventory_answer_ids(questions)
+    return fingerprint({'revision':state['revision_id'],'owners':sorted(owners),
+        'award':state.get('award_target') or '','scope':state.get('question_scope'),
+        'decisions':[q for q in questions if q.get('id') in relevant],'receipt':receipt})
+
+
+def _reviewed_inventory_after_revision(state,task,receipt):
+    """A reuse marker alone cannot prove a review after the latest revision."""
+    inputs=receipt.get('inputs')
+    if not inputs or (state.get('task_inputs') or {}).get(task)!=inputs:return None
+    epoch=source_binding_epoch(state)
+    for event_record in reversed(state.get('events') or []):
+        if not isinstance(event_record,dict) or event_record.get('node')!=task:continue
+        result=event_record.get('result')
+        if (event_record.get('status')!='PASS' or event_record.get('source_binding_epoch')!=epoch
+                or event_record.get('task_input_fingerprint')!=inputs or not isinstance(result,dict)):
+            return None
+        if result.get('reused') is True and 'receipt' not in result:continue
+        if result.get('receipt')!=receipt:return None
+        return _inventory_review_scope(state,receipt)
+    return None
+
+
 def verified_committed_producer_drafts(committed,reviewer):
     """Keep accepted producer candidates from the last persisted case round.
 
@@ -829,6 +886,8 @@ def verified_committed_producer_drafts(committed,reviewer):
         if receipt.get('output')!=fingerprint(spec) or not receipt.get('inputs'):continue
         result[task]={'task':task,'owner':owner,'spec':copy.deepcopy(spec),'receipt':copy.deepcopy(receipt),
                       'input_identity':committed['identity'],'physical_epoch':physical_binding_epoch(committed)}
+        if task=='adaptive/source_inventory' and owner=='scope_mapping' and owner in committed.get('revision_owners',[]):
+            result[task]['inventory_revision_proof']=_reviewed_inventory_after_revision(committed,task,receipt)
     return result
 
 
@@ -836,8 +895,16 @@ def revalidate_committed_producer(record,*,task,owner,reviewer,state,inputs_payl
     """Return a currently validated draft and whether its EXACT review inputs match."""
     from bonus_agent.adaptive_audit import deep_receipt
     if not isinstance(record,dict) or record.get('task')!=task or record.get('owner')!=owner or record.get('physical_epoch')!=physical_binding_epoch(state):return None,False
-    if owner in state.get('revision_owners',[]) or owner not in (*NODE_ORDER[:5],'roster'):return None,False
+    if owner not in (*NODE_ORDER[:5],'roster'):return None,False
     receipt=record.get('receipt',{});spec=record.get('spec')
+    if owner in state.get('revision_owners',[]) or 'inventory_revision_proof' in record:
+        # An affected node remains invalid until this exact revision has
+        # actually been reviewed. Never apply this exception to money.
+        proof=record.get('inventory_revision_proof')
+        feedback=state.get('feedback') or {}
+        if (task!='adaptive/source_inventory' or owner!='scope_mapping' or not proof or record.get('history_only')
+                or task in feedback or owner in feedback or proof!=_inventory_review_scope(state,receipt)):
+            return None,False
     if not isinstance(spec,dict) or not deep_receipt(receipt) or receipt.get('reviewer')!=reviewer or receipt.get('semantic_review',{}).get('simulated') or receipt.get('output')!=fingerprint(spec):return None,False
     actual=copy.deepcopy(spec);validator(actual)
     exact=(not record.get('history_only') and receipt.get('archive_epoch')==profile_epoch and fingerprint(actual)==receipt['output']
@@ -1427,14 +1494,15 @@ def run_chain(llm,paths,out,*,scenario,period=None,answers=None,resume=True,max_
     archive=[]
     if resume:
         stored=(old or {}).get('workspace',{}).get('workflow',{}).get('fixed_commission')
-        cp=None;checkpoint_selected=False
+        cp=None;cp_matches=False;checkpoint_selected=False
         if out and (out/CHECKPOINT).exists():
             from bonus_agent.commission_artifacts import hydrate_state
             cp=json.loads((out/CHECKPOINT).read_text(encoding='utf-8'))
             if adaptive and isinstance(cp,dict) and cp.get('checkpoint_at',0)>(stored or {}).get('checkpoint_at',0) and ((cp.get('business_scope') or {})!=business_scope or cp.get('award_target','')!=award_target):
                 raise ChainError('当前未完成检查点的所属组织或奖项与本案选择不同。请新建案卷，不覆盖原有计算记录。',owner='scope_mapping')
-            if adaptive and checkpoint_matches_source(cp,mode=mode,files=hashes,source_order=source_order,period=label,parent_period=parent_period,
-                    scheme=scheme,route=route_profile,revision_id=rv.active_id(ledger),active_rules=current_rules,business_scope=business_scope,award_target=award_target) and cp.get('checkpoint_at',0)>(stored or {}).get('checkpoint_at',0):
+            cp_matches=not adaptive or checkpoint_matches_source(cp,mode=mode,files=hashes,source_order=source_order,period=label,parent_period=parent_period,
+                    scheme=scheme,route=route_profile,revision_id=rv.active_id(ledger),active_rules=current_rules,business_scope=business_scope,award_target=award_target)
+            if adaptive and cp_matches and cp.get('checkpoint_at',0)>(stored or {}).get('checkpoint_at',0):
                 # In particular, a process can stop during its very first
                 # round, before case.json exists. Reuse the actual newer
                 # checkpoint's independently reviewed prefix on a technical
@@ -1460,7 +1528,7 @@ def run_chain(llm,paths,out,*,scenario,period=None,answers=None,resume=True,max_
             # On a technical upgrade, revalidate the actual previous model
             # proposals against the unchanged source. Never inherit money or
             # approval receipts from a different executable version.
-            archive=copy.deepcopy(stored.get('candidate_archive',[])+stored.get('events',[]))
+            archive=_candidate_history(stored)
             state['questions']=copy.deepcopy(stored.get('questions',[]))
             state['basis_revision']=stored.get('basis_revision','')
             if stored.get('confirmation_version'):state['confirmation_version']=stored['confirmation_version']
@@ -1515,12 +1583,17 @@ def run_chain(llm,paths,out,*,scenario,period=None,answers=None,resume=True,max_
             # original policy paragraph. The compiler must revalidate exact
             # unchanged source units; all monetary/source contracts are new.
             state['unchanged_rule_candidates']=unchanged_rule_candidates(stored,hashes,getattr(getattr(llm,'checker_llm',None),'name',''))
-        if cp is not None:
+        if cp is not None and cp_matches:
             from bonus_agent.commission_artifacts import hydrate_state
             if (cp.get('identity')==identity and cp.get('revision_id','')==rv.active_id(ledger)
                     and cp.get('checkpoint_at',0)>state.get('checkpoint_at',0)):state=hydrate_state(out,cp)
-            elif cp.get('mode',MODE)==mode and cp.get('files')==hashes and cp.get('period')==label and not archive and last.get('model')==llm.name and cp.get('model_route_fingerprint') in (None,route_profile) and (cp.get('source_order') or [x['name'] for x in last.get('source_inputs',[])])==source_order:
-                archive=copy.deepcopy(cp.get('candidate_archive',[])+cp.get('events',[]))
+            # A same-build snapshot is already represented in state.events.
+            # Archiving it on each resume made checkpoint sizes quadratic.
+            elif (cp.get('identity')!=identity and not archive and not state.get('candidate_archive')
+                    and cp.get('mode',MODE)==mode and cp.get('files')==hashes and cp.get('period')==label
+                    and last.get('model')==llm.name and cp.get('model_route_fingerprint') in (None,route_profile)
+                    and (cp.get('source_order') or [x['name'] for x in last.get('source_inputs',[])])==source_order):
+                archive=_candidate_history(cp)
     if archive:state['candidate_archive']=archive
     # The most recent interrupted checkpoint is the right active state, but
     # it can have lost a previously accepted producer after an unrelated

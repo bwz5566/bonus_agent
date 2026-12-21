@@ -198,6 +198,9 @@ def test_official_resume_preserves_original_award_without_recompiling_the_answer
         # index, not the current (binding-only) model prompt.
         cp=json.loads((tmp_path/'out'/'commission_checkpoint.json').read_text(encoding='utf-8-sig'))
         assert [v['quote'] for v in cp['adaptive_rule_obligation_index'].values()]==[active]
+        proof=next(e['result'] for e in reversed(cp['events']) if e['node']=='adaptive/rules/source_semantic_contracts')
+        assert proof['digest']==cp['adaptive_source_semantics']['digest']
+        assert all(v['unit'] in cp['adaptive_rule_decisions'] for v in cp['adaptive_rule_obligation_index'].values())
         assert alternative not in json.dumps(d,ensure_ascii=False)
         raise AtBinding()
     def run(answers=None):

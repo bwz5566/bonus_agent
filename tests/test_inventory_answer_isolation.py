@@ -144,6 +144,9 @@ def test_actual_answer_reuses_only_physical_inventory_and_enters_rule_extraction
     assert not [p["current_node"] for p in calls if p["current_node"].startswith(INVENTORY)]
     state = rv.state_of(cs.load_case(out))
     assert state["receipts"][tasks[0]] == receipt
+    # Earlier events already belong to this same active run. A hot
+    # checkpoint is not another independent historical attempt.
+    assert not state.get("candidate_archive")
     uid = "Rans_" + q["id"]
     assert state["adaptive_rule_sources"][uid]["text"] == answer, second.error
     assert any(uid in p["input"].get("units", {}) for p in calls)

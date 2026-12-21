@@ -6613,19 +6613,22 @@ class AdaptiveCompiler:
         if registered:=getattr(cat,'registered_confirmation_proofs',{}):
             semantic_meta['registered_confirmation_proofs']=deepcopy(registered)
         self.state['adaptive_source_semantics']=deepcopy(semantic_witness)
-        self.event('adaptive/rules/source_semantic_contracts',True,{'version':semantic_witness['version'],'digest':semantic_witness['digest'],
-            'actual_units':len(semantic_witness['units']),'changes':semantic_witness['changes'],
-            'action':'原文完整语义单元决定职责及来源证据，不依赖模型恰好如何拆句；保留原始独立审核回执'})
         from bonus_agent.adaptive_rules import explicit_rule_effect
         self.state['adaptive_rule_effects']={rid:effect for rid,r in rules.items() if not units[r['unit']].get('authority') and not r.get('formula') and r.get('kind')!='output'
             and (effect:=explicit_rule_effect(r['quote'],units[r['unit']])) and effect['phase']==r['phase']}
         self._rule_ownership_context=(units,deepcopy(proposals),deepcopy(rules),answer_key)
         routed=answer_owner_overrides(self.state.get('questions',[]),rules)
-        if routed!=self.state.get('question_owner_overrides',{}):
-            self.state['question_owner_overrides']=routed
-            if routed:self.event('adaptive/answer_routing',True,{'owners':routed,'reason':'已保存财务答复跟随原文责任修正；历史问题及答复不改写'})
+        routing_changed=routed!=self.state.get('question_owner_overrides',{})
+        if routing_changed:self.state['question_owner_overrides']=routed
         self.state['adaptive_rule_decisions']={k:{'disposition':v['disposition'],'reason':v['reason'],'file':v['source']['file'],'where':v['source']['where']} for k,v in decisions.items()}
         self.state['adaptive_rule_obligation_index']={rid:{'unit':r['unit'],'quote':r['quote'],'source':r['source'],'phase':r['phase']} for rid,r in rules.items()}
+        # Each event immediately persists a resumable checkpoint. Publish
+        # only after the rule index, decisions and routing agree.
+        self.event('adaptive/rules/source_semantic_contracts',True,{'version':semantic_witness['version'],'digest':semantic_witness['digest'],
+            'actual_units':len(semantic_witness['units']),'changes':semantic_witness['changes'],
+            'action':'原文完整语义单元决定职责及来源证据，不依赖模型恰好如何拆句；保留原始独立审核回执'})
+        if routing_changed and routed:
+            self.event('adaptive/answer_routing',True,{'owners':routed,'reason':'已保存财务答复跟随原文责任修正；历史问题及答复不改写'})
         # Document applicability is a source authority obligation, not the
         # selected primary population. Prove it before any data binding so
         # an expired supplemental rule cannot become an accidental filter.
