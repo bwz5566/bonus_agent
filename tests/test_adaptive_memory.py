@@ -16,9 +16,10 @@ def _run(c,files,out,scenario):
 
 
 class MemoryContracts(Contracts):
-    def __init__(self):super().__init__();self.bad_gross=False;self.rule_requests=0;self.current_reviews=0
+    def __init__(self):super().__init__();self.bad_gross=False;self.rule_requests=0;self.current_reviews=0;self.written=set();self.audited=set()
     def reply(self,msg):
         if json.loads(msg[-1]['content'])['current_node'].startswith('adaptive/rules/'):self.rule_requests+=1
+        self.written.add(json.loads(msg[-1]['content'])['current_node'])
         return super().reply(msg)
     def reviewer(self,msg):
         p=json.loads(msg[-1]['content'])
@@ -26,10 +27,11 @@ class MemoryContracts(Contracts):
             # Interpret from the new case's source units; the fixture must not
             # require that Flash always compiled every source before review.
             self.handle_units(p['input']);self.current_reviews+=1
+        self.audited.add(p['current_node'])
         return super().reviewer(msg)
 
 
-def test_memory_is_retrieved_for_exact_rule_sources_and_switch_really_disables_it(tmp_path):
+def test_memory_is_retrieved_for_exact_rule_sources_and_switch_really_disables_it(tmp_path, monkeypatch):
     store=tmp_path/'scenario'/'adaptive_memory.json'
     scenario=SimpleNamespace(id='fictional',execution=ADAPTIVE_MODE,files=[],rule_store=None,use_memory=True,memory_store=store)
     files1=_write_sources(tmp_path/'first_materials');out1=tmp_path/'first';c1=MemoryContracts()
@@ -38,6 +40,9 @@ def test_memory_is_retrieved_for_exact_rule_sources_and_switch_really_disables_i
     finished,_=_run(c1,files1,out1,scenario);assert finished.status=='OK',finished.error
     mem=json.loads(store.read_text('utf8'));assert mem['sources'];assert 'projects' not in mem and 'people' not in mem
     files2=_write_sources(tmp_path/'new_materials');transaction=next(f for f in files2 if f.name=='transactions.csv');transaction.write_text(transaction.read_text('utf8').replace(',1000',',1500',1),encoding='utf8')
+    # Excel saves the archive timestamp too. Keep the exact same policy
+    # bytes; the only deliberate business value change is in transactions.
+    (tmp_path/'new_materials'/'rate.xlsx').write_bytes((tmp_path/'first_materials'/'rate.xlsx').read_bytes())
     c2=MemoryContracts();out2=tmp_path/'second';second,flash=_run(c2,files2,out2,scenario)
     assert second.status=='AWAITING_TOTAL_CONFIRMATION',second.error
     # The second batch adds 500 to the first contract only. Its revenue is
@@ -52,6 +57,11 @@ def test_memory_is_retrieved_for_exact_rule_sources_and_switch_really_disables_i
         '0007': D('108.80'), '0008': D('32.00')
     }
     assert any(e['node'].endswith('/当前原件经验候选') for e in s2['events']) and c2.rule_requests<c1.rule_requests and c2.current_reviews>0
+    groups = {n for n in c1.written if '/group/' in n and '_policy/' in n}
+    assert len(groups) == 3
+    assert not (c2.written & groups)
+    assert groups <= c2.audited
+    assert {e['node'].rsplit('/',1)[0] for e in s2['events'] if e['node'].endswith('/本批公式草稿重验')} == groups
     assert not s2.get('approval')
     assert rv.receipt_token(s1) != rv.receipt_token(s2)
     with pytest.raises(cs.ConfirmError, match='当前版本没有该待确认总额'):
@@ -87,11 +97,42 @@ def test_memory_is_retrieved_for_exact_rule_sources_and_switch_really_disables_i
         assert {r[0]: D(str(r[1])) for r in rows if r[0] in totals} == totals
     finally:
         book.close()
+    # A stale local draft is not business authority. Force one mismatched
+    # join. Its concrete counterexample must reach the current author once.
+    from bonus_agent import formula_drafts
+    original = formula_drafts.current_candidate
+    target = "adaptive/coefficient_policy/group/collection"
+    def misbound(*args, **kwargs):
+        result = original(*args, **kwargs)
+        if result and "collect_factor" in result[0]["metrics"]:
+            query = result[0]["metrics"]["collect_factor"]["expr"]["query"]
+            query["match"] = {"agreement": {"key": "office"}}
+        return result
+    class Capture(MemoryContracts):
+        def __init__(self):
+            super().__init__()
+            self.errors = []
+        def reply(self, msg):
+            data = json.loads(msg[-1]["content"])
+            if data["current_node"] == target:
+                self.errors.append(data.get("specific_counterexample"))
+            return super().reply(msg)
+    with monkeypatch.context() as scoped:
+        scoped.setattr(formula_drafts, "current_candidate", misbound)
+        c4 = Capture()
+        fourth, _ = _run(c4, files2, tmp_path / "stale_formula", scenario)
+        assert fourth.status == "AWAITING_TOTAL_CONFIRMATION", fourth.error
+        assert len(c4.errors) == 1 and "lookup_empty" in str(c4.errors[0])
+        assert target in c4.audited and (c4.written & groups) == {target}
+        s4 = rv.state_of(cs.load_case(tmp_path / "stale_formula"))
+        assert D(s4["basis_view"]["pool"]) == D("140.80") and not s4.get("approval")
+
     # Same inputs but an explicit no-memory switch really bypasses retrieval.
     scenario.use_memory=False;c3=MemoryContracts();out3=tmp_path/'third';third,_=_run(c3,files2,out3,scenario)
     assert third.status=='AWAITING_TOTAL_CONFIRMATION',third.error
     s3=rv.state_of(cs.load_case(out3));assert not s3['adaptive_memory']['enabled'] and not any(e['node'].endswith('/当前原件经验候选') for e in s3['events'])
     assert D(s3['basis_view']['pool'])==D(s2['basis_view']['pool'])
+    assert groups <= c3.written and not s3.get('adaptive_formula_inputs')
 
 
 def test_user_can_withdraw_incorrect_advisory_memory_without_erasing_or_resurrecting_it(tmp_path,monkeypatch):

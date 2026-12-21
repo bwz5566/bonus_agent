@@ -2320,6 +2320,14 @@ def run_chain(llm,paths,out,*,scenario,period=None,answers=None,resume=True,max_
         if scoped:data={**data,'financial_revision':scoped};inputs_payload['data']=data
         inputs=fingerprint(inputs_payload)
         if adaptive:state.setdefault('task_inputs',{})[name]=inputs
+        formula_key=None
+        if adaptive and memory is not None and not scoped and not ws.questions and not memory.warning and '/group/' in name:
+            from bonus_agent.formula_drafts import draft_key
+            from bonus_agent.llm import FakeLLM
+            simulated=isinstance(checker,FakeLLM)
+            formula_key=draft_key(state,catalog,memory.scenario,inputs_payload,simulated=simulated)
+            if formula_key:
+                state.setdefault('adaptive_formula_inputs',{})[name]={'inputs':inputs,'key':formula_key,'simulated':simulated}
         # Source-first semantic extraction is deliberately independent of
         # Flash's candidate and of the candidate-review verdict. For prose
         # carrying business meaning it establishes an additional set of real
@@ -2905,6 +2913,11 @@ def run_chain(llm,paths,out,*,scenario,period=None,answers=None,resume=True,max_
                             'action':'同源实际修订草稿已按当前原件重验；不继承旧REVISE或批准，重新独立审核'})
                 except (ProgramError,ChainError,ValueError,TypeError,KeyError,IndexError) as exc:
                     event(name+'/同案未批准规则草稿重验',False,{'reason':str(exc),'action':'本版实际原件校验未通过，不继承旧草稿'})
+        formula_proof=None
+        if formula_key and draft is None and not feedback and initial_candidate is None:
+            from bonus_agent.formula_drafts import current_candidate
+            if proposal:=current_candidate(memory,formula_key,state,data.get('group')):
+                draft,formula_proof=proposal
         if adaptive and draft is None and not feedback and initial_candidate is not None and memory_proof and memory is not None:
             try:
                 remembered=copy.deepcopy(initial_candidate);validator(remembered)
@@ -2988,6 +3001,22 @@ def run_chain(llm,paths,out,*,scenario,period=None,answers=None,resume=True,max_
                         exc.details={**exc.details,'early_ownership_review':True,'task':name};raise
                     validation_error=last_program_error=exc;invalid=dump(exc.diagnostic())
                 except (ChainError,KeyError,TypeError,ValueError,IndexError) as exc:invalid=str(exc)
+                if formula_proof is not None:
+                    # Use the same validation and upstream error routing as a
+                    # live author. A rejected draft is a one-off local probe.
+                    detail={'proof':formula_proof,'candidate_digest':fingerprint(draft)}
+                    formula_proof=None
+                    if invalid:
+                        feedback=invalid
+                        state.setdefault('feedback',{})[name]=feedback
+                        event(name+'/本批公式草稿重验',False,{**detail,
+                            'diagnostic':validation_error.diagnostic() if validation_error is not None else invalid,
+                            'action':'草稿未通过本批校验。将具体反例交给编制方，仅重新编制本组公式。'})
+                        draft=None
+                        attempt-=1
+                        continue
+                    event(name+'/本批公式草稿重验',True,{**detail,
+                        'action':'制度与字段绑定一致，已用本批数据校验公式草稿。仍需本批独立复核和审批。'})
                 if (adaptive and not query_match_retried and validation_error is not None
                         and validation_error.details.get('failure_code') == 'query_match_comparison'
                         and validation_error.metric and not locked_contract

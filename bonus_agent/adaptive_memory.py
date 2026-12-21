@@ -143,6 +143,14 @@ class AdaptiveMemory:
                 sources={k:v for k,v in sources.items() if k not in latest['withdrawals']['sources']}
                 lessons={k:v for k,v in lessons.items() if k not in latest['withdrawals']['repairs']}
                 latest['sources'].update(sources);latest['repairs'].update(lessons)
+                from bonus_agent.formula_drafts import accepted_drafts
+                drafts=accepted_drafts(state,sources)
+                if drafts:
+                    prior=latest.get('formula_drafts')
+                    if not isinstance(prior,dict):prior={}
+                    # Only symbolic proposals. Withdrawing any supporting
+                    # source disables every proposal that depends on it.
+                    latest['formula_drafts']=dict(list({**prior,**drafts}.items())[-64:])
                 for k,limit in [('sources',1500),('repairs',300)]:
                     disabled={key:v for key,v in latest[k].items() if key in latest['withdrawals'][k]}
                     active=[(key,v) for key,v in latest[k].items() if key not in disabled]
