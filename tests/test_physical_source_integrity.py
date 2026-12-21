@@ -32,6 +32,47 @@ def _control(element):
     sdt.append(payload);parent.insert(index,sdt);payload.append(element)
 
 
+@pytest.mark.parametrize("part", ["body", "merged", "header", "footer", "missing_image"])
+def test_word_table_leaf_drawing_is_visible_exactly_once(tmp_path, part):
+    from docx.oxml.ns import qn
+    from docx.shared import Inches
+
+    path = tmp_path / "inline.docx"
+    doc = Document()
+    if part in {"header", "footer"}:
+        table = getattr(doc.sections[0], part).add_table(rows=1, cols=2, width=Inches(3))
+    else:
+        table = doc.add_table(rows=1, cols=2)
+    cell = table.cell(0, 0)
+    if part == "merged":
+        cell = cell.merge(table.cell(0, 1))
+    cell.text = "按图示档位计奖"
+    blob = io.BytesIO()
+    Image.new("RGB", (16, 8), "blue").save(blob, format="PNG")
+    cell.paragraphs[0].add_run().add_picture(blob)
+    image = next(cell._tc.iter(qn("a:blip")))
+    assert len(image) == 0 and image.get(qn("r:embed"))
+    if part == "missing_image":
+        image.set(qn("r:embed"), "rIdAbsent")
+    doc.save(path)
+
+    parsed = parse_docx(path)
+    if part == "missing_image":
+        assert any("图像引用" in x["reason"] and "单元格1" in x["where"] for x in parsed.issues)
+        with pytest.raises(ValueError, match="图像"):
+            parsed.require_complete_structures()
+        return
+    parsed.require_complete_structures()
+    pictures = [b for b in parsed.blocks if b.kind == "image"]
+    assert len(pictures) == 1 and pictures[0].image == blob.getvalue()
+    assert "/行1/单元格1/" in pictures[0].where
+    if part in {"header", "footer"}:
+        assert part in pictures[0].where
+    assert len(Catalog([path]).physical_images) == 1
+    old = parse_docx(path, reader_version=LEGACY_SOURCE_READER)
+    assert not any(b.kind == "image" for b in old.blocks)
+
+
 def test_visible_word_controls_and_actual_unknown_structure(tmp_path):
     path=tmp_path/'rules.docx';doc=Document()
     doc.add_paragraph('适用条件以本制度为准')

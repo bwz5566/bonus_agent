@@ -93,6 +93,14 @@ def parse_docx(path: Path, *, reader_version=CURRENT_SOURCE_READER) -> ParsedDoc
             for child in children:
                 original_locations.setdefault(child,physical_location(child));parent.insert(at,child);at+=1
             parent.remove(wrapper)
+    def has_picture(el):
+        blips = el.iter(qn("a:blip"))
+        if not strict:
+            # Frozen v1 contracts used element truthiness (has children).
+            return any(len(blip) > 0 for blip in blips)
+        # A normal inline image can consist entirely of an r:embed attribute.
+        return next(blips, None) is not None
+
     def pictures(el, parent, where=None):
         for i, blip in enumerate(el.iter(qn("a:blip")), 1):
             owner=getattr(parent,'part',d.part)
@@ -152,7 +160,7 @@ def parse_docx(path: Path, *, reader_version=CURRENT_SOURCE_READER) -> ParsedDoc
         # row.cells: a merged cell may otherwise duplicate an entire subtable.
         # Plain cell text already appears in a real data matrix; only layout
         # containers emit that text separately. Embedded images are retained.
-        if nested or any(el.iter(qn("a:blip"))):
+        if nested or has_picture(el):
             for r, row in enumerate(physical, 1):
                 for c, tc in enumerate(row, 1):
                     walk_cell(tc, t, f"{where}/行{r}/单元格{c}", emit_text=wrapper)
@@ -173,7 +181,7 @@ def parse_docx(path: Path, *, reader_version=CURRENT_SOURCE_READER) -> ParsedDoc
                 table(el,parent,loc,explicit_location=bool(original_locations.get(el) or not main))
         if strict:
             for node in root.iter(qn('w:p')):
-                if node not in seen_paragraphs and (any(t.text for t in node.iter(qn('w:t'))) or any(node.iter(qn('a:blip')))):
+                if node not in seen_paragraphs and (any(t.text for t in node.iter(qn('w:t'))) or has_picture(node)):
                     issue(node,'Word原件中存在未进入实际段落/表格目录的可见内容')
             for node in root.iter(qn('w:tbl')):
                 if node not in seen_tables:issue(node,'Word原件中存在尚未读取的实际表格')
