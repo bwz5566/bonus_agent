@@ -495,11 +495,22 @@ def describe_adaptive_failure(diagnostic):
         category='data';title='同一个查找条件得到多条记录，当前取数要求唯一值。'
         cause='当前定义把实际记录视为唯一对应，但同一关联键下有重复或不同数值。'
         if match:=_pairs(d.get('match_values')):facts.append('实际关联值：'+match+'。')
-        if d.get('rows'):facts.append('实际记录位置：'+'；'.join(map(str,d['rows'][:3]))+'。')
-        elif d.get('first') and d.get('second'):facts.append(f'实际重复位置：{d["first"]}；{d["second"]}。')
-        if d.get('values'):facts.append('实际取值：'+'、'.join(_show(v) for v in d['values'][:3])+'。')
+        if examples:=d.get('conflict_examples'):
+            facts.extend(f"《{item['source']}》的取值为{_show(item['value'])}。" for item in examples)
+            for rule in (d.get('reference_exclusion_evidence') or {}).get('possible_scope_rules', []):
+                facts.append('原文写着“'+rule['quote']+'”。')
+                for cell in rule['observations']:
+                    facts.append(f"同一行的{cell['cell']}（{rule['header']}）为{cell['value']}。")
+                facts.append(f"本次查到{rule['checked_rows']}行，其中{rule['zero_rows']}行的{rule['header']}为零。"
+                             f"另外{rule['nonzero_rows']}行的查询结果共有{rule['distinct_values_on_nonzero_rows']}种。")
+        else:
+            if d.get('rows'):facts.append('实际记录位置：'+'；'.join(map(str,d['rows'][:3]))+'。')
+            elif d.get('first') and d.get('second'):facts.append(f'实际重复位置：{d["first"]}；{d["second"]}。')
+            if d.get('values'):facts.append('实际取值：'+'、'.join(_show(v) for v in d['values'][:3])+'。')
         problem='这可能是合法的多笔明细，也可能是重复录入；不能直接选第一行或强制相加。'
         steps=['按原文核对每行代表的业务对象及完整关联键。','真实明细保留并按已明确口径汇总；实际唯一表存在冲突才核对具体原始行及财务依据。']
+        if d.get('reference_exclusion_evidence'):
+            steps.insert(0,'先核对原文中的零值排除规则是否也适用于这张表，再检查筛选后的全部记录是否仍有冲突。')
     elif code in ('negative_base_policy','tier_below_first'):
         category='program';title='实际数值超出了当前设置的阶梯处理方式，不代表原始数据一定有错。'
         cause='当前阶梯定义没有允许实际出现的负基数。' if code=='negative_base_policy' else '实际数值低于制度表当前已绑定的第一档。'
@@ -806,7 +817,7 @@ def semantic_failure_identity(diagnostic):
         if d.get('check_expression') is not None:keys['actual_check']=semantic_expr(d['check_expression'])
         else:keys.update(actual_check=diagnostic.get('identified'),metric=diagnostic.get('metric'))
     elif code in ('lookup_empty','lookup_duplicate','lookup_value_null','lookup_key_null'):
-        keys['observations']={k:d[k] for k in ('source_row_count','matched_before_filter','selected_row_count','usable_value_count','null_value_count','values') if k in d}
+        keys['observations']={k:d[k] for k in ('source_row_count','matched_before_filter','selected_row_count','usable_value_count','null_value_count','values','conflict_examples','reference_exclusion_evidence') if k in d}
     elif code=='review_disagreement':
         keys['counterexample']=d.get('counterexample')
     elif code in ('primary_grain_evidence','rule_assignment_protocol','group_aggregation_grain','relationship_scope','direct_primary_population','direct_primary_funding','endpoint_policy_conflict','endpoint_policy_binding'):

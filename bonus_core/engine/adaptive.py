@@ -749,6 +749,9 @@ class CalculationProgram:
             return value
         trace_start=len(ctx.trace) if ctx.trace is not None else 0
         name=q['dataset'];agg=q['aggregate'];rows=[];values=[];items=[];observation={};null_rows=[]
+        # A selected source can appear more than once. Exclude ignored values
+        # by position only when pairing unique-query errors with their sources.
+        ignored_positions = set() if agg == 'unique' else None
         used_fields=_field_refs(q.get('value'))|_field_refs(q.get('where'))|set(q['match'])
         # Keep precise locations of selected rows separate from rows inspected
         # for a predicate; they support count/duplicate/missing diagnostics.
@@ -758,7 +761,10 @@ class CalculationProgram:
                 value=self.eval(q['value'],rctx,exact=exact)
                 if value is None:
                     null_rows.append(row.source)
-                    if q['nulls']=='ignore':continue
+                    if q['nulls']=='ignore':
+                        if ignored_positions is not None:
+                            ignored_positions.add(len(rows) - 1)
+                        continue
                     raise ProgramError(f'{name}/{agg} 匹配到空值：{row.source}',dataset=name,location=row.source,kind='data',
                         details={**observation,'failure_code':'lookup_value_null','query':q,'rows_seen':len(rows),'null_policy':q['nulls'],
                                  'null_value_rows':null_rows[:20],'value_fields':sorted(_field_refs(q.get('value'))),
@@ -793,10 +799,35 @@ class CalculationProgram:
                 'selected_row_count':len(rows),'usable_value_count':len(values),'null_value_count':len(null_rows),
                 'null_value_rows':null_rows[:20],'empty_policy':q['empty'],'null_policy':q['nulls']})
         if agg=='unique':
-            if len(values)>1 and q['duplicates']=='error':
-                raise ProgramError(f'{name} 匹配到重复记录，未授权合并：{rows[:5]}',dataset=name,kind='duplicate',details={**observation,'failure_code':'lookup_duplicate','query':q,'rows':rows[:20],'values':list(map(str,values[:20]))})
-            if any(v!=values[0] or not (_number(v) and _number(values[0]) or type(v)==type(values[0])) for v in values[1:]):
-                raise ProgramError(f'{name} 预期唯一值却存在冲突：{list(zip(rows,values))[:5]}',dataset=name,kind='duplicate',details={**observation,'failure_code':'lookup_duplicate','query':q,'rows':rows[:20],'values':list(map(str,values[:20]))})
+            strict = len(values) > 1 and q['duplicates'] == 'error'
+            first = values[0]
+            conflict = None
+            if not strict:
+                for i in range(1, len(values)):
+                    v = values[i]
+                    if v != first or not (_number(v) and _number(first) or type(v) == type(first)):
+                        conflict = i
+                        break
+            if strict or conflict is not None:
+                sources = rows if not ignored_positions else [
+                    source for i, source in enumerate(rows) if i not in ignored_positions
+                ]
+                details = {**observation, 'failure_code':'lookup_duplicate', 'query':q,
+                           'rows':sources[:20], 'values':list(map(str, values[:20]))}
+                if strict:
+                    message = f'{name} 匹配到重复记录，未授权合并：{sources[:5]}'
+                else:
+                    examples = [{'source':sources[i], 'value':str(values[i])} for i in (0, conflict)]
+                    details['conflict_examples'] = examples
+                    message = f'{name} 预期唯一值却存在冲突：' + '，'.join(
+                        f"{entry['source']}={entry['value']}" for entry in examples
+                    )
+                error = ProgramError(message, dataset=name, kind='duplicate', details=details)
+                if conflict is not None:
+                    # Local review evidence only. Never put the entire row
+                    # group in a diagnostic, log or model-facing packet.
+                    error.unique_observations = tuple(zip(sources, values, strict=True))
+                raise error
             return finish(values[0])
         if agg=='count_distinct':return finish(_native(len(set(values)),exact))
         if agg in ('sum','avg'):

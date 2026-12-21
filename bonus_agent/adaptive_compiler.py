@@ -5796,7 +5796,17 @@ def validate_reference_contract(cat,inventory,rules,period,scope,v,*,authority_p
     # Compile the actual merged data now: all explicit foreign-key
     # targets and cardinalities must work before formula requests.
     if v['checks']:
-        probe=_empty_fragment();probe['checks']=v['checks'];compiled=_compile_prefix(cat,data,scope['population'],probe,period,owner='reference_mapping');inputs=compiled.inputs
+        probe=_empty_fragment();probe['checks']=v['checks']
+        try:
+            compiled=_compile_prefix(cat,data,scope['population'],probe,period,owner='reference_mapping')
+        except ProgramError as exc:
+            if exc.details.get('conflict_examples'):
+                from bonus_agent.reference_conflicts import exclusion_evidence
+                evidence=exclusion_evidence(cat,data,rules,exc)
+                if evidence:
+                    exc.details['reference_exclusion_evidence']=evidence
+            raise
+        inputs=compiled.inputs
     else:inputs=compile_inputs(cat,data,{}, {},period=period,owner='reference_mapping')
     v.pop('source_check_proofs',None)  # a proposed receipt is never authority
     v.pop('workflow_overview_proofs',None)
