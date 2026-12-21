@@ -151,6 +151,12 @@ def _thinking_reason(mode, name, packet, required):
     data = packet.get("input")
     if not isinstance(data, dict):
         return None
+    trial = data.get("answered_reference_trial")
+    if (name == "reference_mapping" and isinstance(trial, dict)
+            and trial.get("observations_only") is True and trial.get("current_answer_id")
+            and type(trial.get("objects")) is int and trial["objects"] > 0 and trial.get("checks")
+            and re.fullmatch(r"[0-9a-f]{64}", str(trial.get("prior_candidate_digest", "")))):
+        return "answered_lookup"
     if name in ("award/goal", "award/binding", "award/formula"):
         # The independent award planner sends a verified correction draft
         # inside this stage's input, not in the commission repair envelope.

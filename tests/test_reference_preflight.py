@@ -83,3 +83,75 @@ def test_reference_lookup_retry_requires_fresh_review(tmp_path, wrong_id, code, 
     details = event["result"]["diagnostic"]["details"]
     assert details["failure_code"] == code and details["reference_key_evidence"][0]["selected"] == "C"
     assert Decimal(state["basis_view"]["pool"]) == Decimal("108.80")
+
+
+def test_rehearsal_is_author_only_and_fresh_review_is_mandatory(tmp_path, monkeypatch):
+    """Exercise the full resume boundary with an identifiable observation as a spy."""
+    from bonus_agent import reference_trial
+
+    seen = []
+    observation = {"current_answer_id": "synthetic-sentinel", "prior_round": 1,
+                   "prior_candidate_digest": "b" * 64, "objects": 2, "checks": ["local_check"],
+                   "observations_only": True}
+
+    def observe(stored, state, catalog, reviewer, period):
+        assert stored["status"] == "NEEDS_CONFIRMATION"
+        assert not stored["questions"][0].get("answer") and state["questions"][0]["answer"]
+        assert reviewer == "fixture-pro" and state["period"] == period
+        assert state["specs"]["scope_mapping"] and catalog.sheets
+        seen.append("rehearsal")
+        return observation
+
+    # The proof and full query execution are covered separately using
+    # physical cells in test_reference_resume. This tests the caller.
+    monkeypatch.setattr(reference_trial, "answered_trial", observe)
+
+    class Resume(Contracts):
+        asked = False
+
+        def reply(self, msg):
+            packet = json.loads(msg[-1]["content"])
+            if packet["current_node"] == "reference_mapping":
+                assert packet["input"]["answered_reference_trial"] == observation
+                assert "candidate" not in packet
+                seen.append("author")
+            else:
+                assert "synthetic-sentinel" not in str(packet)
+            return super().reply(msg)
+
+        def reviewer(self, msg):
+            packet = json.loads(msg[-1]["content"])
+            assert "synthetic-sentinel" not in str(packet)
+            node = packet["current_node"]
+            if node.startswith("adaptive/source_obligation_audit/") and not self.asked:
+                for uid, unit in packet["input"]["units"].items():
+                    if unit["text"].startswith("未指定实名"):
+                        self.asked = True
+                        return json.dumps({"questions": [{
+                            "text": "未指定人的份额是否保留待分配？", "identified": "制度写明未指定实名份额",
+                            "missing": "是否沿用现有规则", "impact": "影响人员归属", "decision_type": "policy",
+                            "example": "未指定人的10元进入待分配", "options": ["确认", "另有规定"],
+                            "source": [{"id": uid, "quote": unit["text"]}]}]})
+            if node == "reference_mapping":
+                assert packet["candidate_validation"]["status"] == "PASS"
+                assert set(packet["candidate"]["datasets"]) == {"collection"}
+                seen.append("review")
+            return super().reviewer(msg)
+
+    contracts = Resume()
+    contracts.bad_gross = False
+    flash = FakeLLM(contracts.primary, name="fixture-flash")
+    flash.checker_llm = FakeLLM(contracts.reviewer, name="fixture-pro")
+    files = _write_sources(tmp_path / "materials")
+    out = tmp_path / "case"
+    options = dict(scenario=SimpleNamespace(execution=ADAPTIVE_MODE, files=[], rule_store=None),
+                   period="2027-01", max_steps=250)
+    first = run_agent(flash, files, out, **options)
+    assert first.status == "NEEDS_CONFIRMATION" and not seen, first.error
+    question, = commission_revision.state_of(cases.load_case(out))["questions"]
+    resumed = run_agent(flash, files, out, **options, answers=[{"id": question["id"], "answer": "确认"}])
+    assert resumed.status == "AWAITING_TOTAL_CONFIRMATION", resumed.error
+    assert seen == ["rehearsal", "author", "review"]
+    state = commission_revision.state_of(cases.load_case(out))
+    assert "synthetic-sentinel" not in str(state["specs"])
+    assert Decimal(state["basis_view"]["pool"]) == Decimal("108.80") and not state.get("approval")

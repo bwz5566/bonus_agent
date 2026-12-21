@@ -156,11 +156,15 @@ def _required_attributes(catalog, main, detail, pairs, obligations):
 
 
 def _nonzero(catalog, ds, spec, ids, rules, attributes, subject):
-    field = spec["field"]
+    return nonzero_condition(catalog, ds, spec["field"], _authority(spec, ids, rules), attributes, subject)
+
+
+def nonzero_condition(catalog, ds, field, statement, attributes, subject):
+    """Validate one complete statement against the real source and attribute set."""
     if (ds["fields"][field].get("kind") not in ("money", "number", "ratio")
             or ds["fields"][field].get("nullable") is not False):
         _invalid("排除零值必须指定实际、非空的数值字段，不能把空白当成零。")
-    quote = _authority(spec, ids, rules).translate(str.maketrans("（），：＝", "(),:="))
+    quote = statement.translate(str.maketrans("（），：＝", "(),:="))
     if re.search(r"例如|举例|示例|作废|草案|例外|除外|改为|不再|不为0|除非|如果|若|但|仅|或者|可能|不排除|暂不|待确认|并非|不是|否|反对|无需|错误|[?？。;；]", quote):
         _invalid("原文可能有其他适用条件，须按完整口径编制检查。")
     for source in ds["sources"]:

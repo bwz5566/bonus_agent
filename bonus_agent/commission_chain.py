@@ -1495,11 +1495,14 @@ def run_chain(llm,paths,out,*,scenario,period=None,answers=None,resume=True,max_
     # separately from that checkpoint. Do not recover evaluated amounts or
     # an approval; compare the exact current task's evidence before reuse.
     committed_drafts={}
+    answered_reference_checkpoint=None
     if adaptive and resume:
         committed_scope={'mode':mode,'files':hashes,'source_order':source_order,'period':label,'parent_period':parent_period,
                 'scheme':scheme,'route':route_profile,'revision_id':rv.active_id(ledger),'active_rules':current_rules,
                 'business_scope':business_scope,'award_target':award_target}
         reviewer=getattr(getattr(llm,'checker_llm',None),'name','')
+        if checkpoint_matches_source(stored,**committed_scope):
+            answered_reference_checkpoint=stored
         routes={}
         committed_drafts=previous_case_producer_drafts(out,old,reviewer,scope=committed_scope,route_records=routes)
         if routes:
@@ -2978,6 +2981,18 @@ def run_chain(llm,paths,out,*,scenario,period=None,answers=None,resume=True,max_
                     rejected=repairs.current_rejected_candidate(state,name) if adaptive and feedback else None
                     repair_base=rejected['candidate'] if rejected and len(dump(rejected['candidate']))<=16000 else None
                     author_data={**data,'scope_source_check':scope_lookup} if scope_lookup else data
+                    if name=='reference_mapping' and attempt==0 and not rejected and answered_reference_checkpoint:
+                        from bonus_agent.reference_trial import answered_trial
+                        trial=answered_trial(answered_reference_checkpoint,state,catalog,checker.name,label)
+                        if trial:
+                            # Only the author sees this observation. The reviewer must
+                            # derive evidence from the newly compiled candidate.
+                            author_data={**author_data,'answered_reference_trial':trial}
+                            event(name+'/answered_reference_trial',True,{
+                                'answer_id':trial['current_answer_id'],'old_round':trial['prior_round'],
+                                'prior_candidate_digest':trial['prior_candidate_digest'],
+                                'checked_objects':trial['objects'],'checks':trial['checks'],
+                                'action':'已用当前答复和原件做局部试算。完整取数方案仍需重新编制、核验和独立复核。'})
                     draft=ask(llm,name,author_data,instructions+('\n原材料仍需绑定；已授权结构化规则由程序覆盖明确字段，其他字段必须引用原件。' if rules else '')
                         + ('\n当前candidate是本任务真实未通过的合同，不是批准版本。使用具体反例局部纠正，保留其余实际有效组件，返回本任务完整合同；仍需独立复核。' if repair_base is not None else ''),candidate=repair_base,feedback=feedback,think=False,owner=owner,answer_ids=answer_ids)
                 rejected_raw_digest=fingerprint(draft) if adaptive else None
