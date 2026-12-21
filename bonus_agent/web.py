@@ -352,7 +352,8 @@ class Runner:
 
     def __init__(self, store: Store, llm_factory: Callable[[], object], max_parallel: int = 2, max_steps: int = DEFAULT_MODEL_STEPS,
                  max_tokens: int = 4_000_000, auto_continue: int = MAX_STEP_CONTINUATIONS, registry=None, *,
-                 unlimited_case_tokens: Iterable[str] = (),auto_timeout_recovery: bool=True,max_seconds: float=DEFAULT_JOB_SECONDS):
+                 unlimited_case_tokens: Iterable[str] = (), case_token_limits: Iterable[str] = (),
+                 auto_timeout_recovery: bool=True,max_seconds: float=DEFAULT_JOB_SECONDS):
         from bonus_agent.scenarios import Registry
         self.store, self.llm_factory = store, llm_factory
         self.registry = registry or Registry([store.root / "scenarios"])
@@ -371,8 +372,20 @@ class Runner:
         if any(not CID.fullmatch(cid) for cid in self.unlimited_case_tokens):
             raise ValueError("--unlimited-case-tokens 须填写 12 位案卷编号")
 
+        self.case_token_limits: dict[str, int] = {}
+        for entry in case_token_limits:
+            spec = re.fullmatch(r"([0-9a-f]{12})=([1-9][0-9]*)", entry.strip()) if isinstance(entry, str) else None
+            if not spec:
+                raise ValueError("单案额度请填写 12 位案卷编号=正整数，单位为 tokens。")
+            cid, limit = spec.groups()
+            if cid in self.case_token_limits or cid in self.unlimited_case_tokens:
+                raise ValueError(f"案卷 {cid} 有重复或冲突的额度设置，请只保留一个上限。")
+            self.case_token_limits[cid] = int(limit)
+
     def token_limit(self, cid: str) -> int | None:
-        return None if cid in self.unlimited_case_tokens else self.max_tokens
+        if cid in self.unlimited_case_tokens:
+            return None
+        return self.case_token_limits.get(cid, self.max_tokens)
 
     def period_report(self, cid: str, meta: dict) -> dict | None:
         from bonus_agent.scenarios import ScenarioError
@@ -1556,7 +1569,8 @@ def review_section(cid: str, out: Path, csrf: str, can_mark: bool) -> str:
 
 def create_app(root: str | Path, llm_factory: Callable[[], object], *, max_parallel: int = 2, model_name: str = "",
                max_steps: int = DEFAULT_MODEL_STEPS, max_tokens: int = 4_000_000, scenario_dirs: list[str | Path] | None = None,
-               unlimited_case_tokens: Iterable[str] = (),auto_timeout_recovery: bool=True,max_seconds: float=DEFAULT_JOB_SECONDS,
+               unlimited_case_tokens: Iterable[str] = (), case_token_limits: Iterable[str] = (),
+               auto_timeout_recovery: bool=True,max_seconds: float=DEFAULT_JOB_SECONDS,
                mcp_user: str | None = None, mcp_token: str | None = None,
                decision_token: str | None = None, decision_user: str | None = None):
     """scenario_dirs：另外的场景目录（如财务维护的共享目录）；数据目录下的 scenarios/ 总会用上，规则版本和记忆默认写在那里。"""
@@ -1568,7 +1582,8 @@ def create_app(root: str | Path, llm_factory: Callable[[], object], *, max_paral
     from bonus_agent.scenarios import releases as rl
     registry = Registry([store.root / "scenarios", *(scenario_dirs or [])])
     runner = Runner(store, llm_factory, max_parallel, max_steps, max_tokens, registry=registry,
-                    unlimited_case_tokens=unlimited_case_tokens,auto_timeout_recovery=auto_timeout_recovery,max_seconds=max_seconds)
+                    unlimited_case_tokens=unlimited_case_tokens, case_token_limits=case_token_limits,
+                    auto_timeout_recovery=auto_timeout_recovery,max_seconds=max_seconds)
     service = CaseService(store, runner, WEB_CASE_SCENARIOS)
     app = FastAPI(title="奖金计算", docs_url=None, redoc_url=None, openapi_url=None)
     app.state.store, app.state.runner, app.state.registry = store, runner, registry
@@ -1928,6 +1943,8 @@ def create_app(root: str | Path, llm_factory: Callable[[], object], *, max_paral
         if cid in runner.unlimited_case_tokens:
             info += ("<p class='mut'>核算服务当前不设累计 token 上限，用量继续记账。</p>" if external else
                      "<p class='mut'>本案卷当前不设累计 token 上限，用量继续记账。</p>")
+        elif cid in runner.case_token_limits:
+            info += f"<p class='mut'>本案卷单独设置了累计上限 {runner.token_limit(cid):,} tokens，保留历史用量。</p>"
         usage_title, usage_detail = _case_usage_notice(service, cid)
         if usage_title:
             info += f"<p><b>{e(usage_title)}</b> {e(usage_detail)}</p>"

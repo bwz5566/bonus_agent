@@ -148,6 +148,8 @@ def main(argv=None) -> int:
                    help="每个网页案卷的累计 token 上限，默认 800 万，跨续跑和服务重启保留用量")
     p.add_argument("--max-seconds", type=float, help="单案卷作业墙时上限；默认240分钟，显式0不设整案墙时，单请求仍有超时和有预算重试")
     p.add_argument("--no-timeout-recovery", action="store_true",help="关闭有预算的单请求中断自动恢复；默认仅确证的墙时超时或服务端断连可额外请求一次，原未知额度保留")
+    p.add_argument("--case-token-limit", action="append", default=[], metavar="CASE_ID=TOKENS",
+                   help="仅指定案卷使用此累计 token 上限，可重复指定不同案卷。环境变量 BONUS_CASE_TOKEN_LIMITS 可用逗号分隔。")
     p.add_argument("--unlimited-case-tokens", action="append", default=[], metavar="CASE_ID",
                    help="为指定案卷解除累计 token 上限，继续记账；可以重复传入案卷编号")
     p = sub.add_parser("user")
@@ -282,8 +284,11 @@ def main(argv=None) -> int:
         return 0 if all(r.blocked for r in res) else 3
     if a.cmd == "serve":
         from bonus_agent.web import serve
+        configured = os.environ.get("BONUS_CASE_TOKEN_LIMITS", "").strip()
+        limits = [*a.case_token_limit, *(configured.split(",") if configured else [])]
         serve(a.data, a.host, a.port, a.model, max_parallel=a.max_parallel, checker=a.checker,
               max_steps=a.max_steps, max_tokens=a.max_tokens, unlimited_case_tokens=a.unlimited_case_tokens,
+              **({"case_token_limits": limits} if limits else {}),
               **({'mcp_user':a.mcp_user} if a.mcp_user is not None else {}),
               auto_timeout_recovery=not a.no_timeout_recovery,
               **({'max_seconds':a.max_seconds} if a.max_seconds is not None else {}))
