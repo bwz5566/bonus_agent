@@ -492,6 +492,50 @@ def _physical_choice(options):
     return columns,targets.pop(),sheets
 
 
+def _verified_binding_cells(items):
+    if not items or not all(isinstance(e,dict) and e.get('ok') is True and e.get('kind')=='physical_cell'
+                            and e.get('file') and str(e.get('quote','')).strip() for e in items):return None
+    return sorted((e['file'],str(e['quote'])) for e in items)
+
+
+def repeated_binding_feedback(catalog,question,evidence,existing,*,scope,owner):
+    """An exact repeated decision can be checked against the current answer.
+
+    A free-text answer is never parsed as an option. Only present it to the
+    independent reviewer, without inferring its intent or changing the check.
+    """
+    if (owner not in ('scope_mapping','reference_mapping') or not scope
+            or getattr(catalog,'quality_scope',None)!=scope or question.get('decision_type')!='binding'
+            or not question.get('missing') or not question.get('text')):return None
+    cells=_verified_binding_cells(evidence)
+    options=question.get('options')
+    if not cells or not isinstance(options,list) or not all(isinstance(o,str) for o in options):return None
+    key=decision_identity(owner,scope,question,evidence)
+    matches=[]
+    for item in existing:
+        q=_question_dict(item)
+        if not q.get('withdrawn') and q.get('decision_key')==key and q.get('scope_fingerprint')==scope:
+            matches.append(q)
+    if len(matches)!=1:return None
+    prior=matches[0]
+    if ((prior.get('decision_owner') or prior.get('related'))!=owner or prior.get('decision_type')!='binding'
+            or prior.get('text')!=question['text'] or prior.get('diagnosis',{}).get('missing')!=question['missing']
+            or sorted(prior.get('options',[]))!=sorted(options) or _verified_binding_cells(prior.get('evidence'))!=cells):
+        return None
+    answer=str(prior.get('answer') or '').strip()
+    qid=prior.get('id')
+    block=catalog.blocks.get('Rans_'+str(qid),{})
+    auth=block.get('authority') or {}
+    if (not qid or not answer or block.get('superseded_entirely') or block.get('active_text',answer)!=answer
+            or block.get('text')!=answer or auth.get('kind')!='question_answer' or auth.get('id')!=qid
+            or auth.get('scope')!=scope or auth.get('owner')!=owner or auth.get('decision_key')!=key
+            or auth.get('value')!=answer or auth.get('question')!=prior['text']
+            or _verified_binding_cells(auth.get('evidence'))!=cells):return None
+    return {'prior_binding':{'id':qid,'question':prior['text'],'answer':answer},'source_cells':evidence,
+            'action':'本批同一原件和同一问题已有原答复。按完整原文核对候选是否执行该答复，错误时提出修正。'
+                     '若答复不足或存在新冲突，请具体说明新增证据及影响。仍须独立复核。'}
+
+
 def binding_answer_feedback(questions,citations,existing,*,scope,owner):
     """Give the reviewer one chance to reconcile a confirmed physical choice.
 
@@ -502,11 +546,7 @@ def binding_answer_feedback(questions,citations,existing,*,scope,owner):
     if owner not in phases or not scope or len(questions)!=1 or len(citations)!=1:return None
     question=questions[0];evidence=citations[0]
     if not isinstance(question,dict) or question.get('decision_type')!='binding':return None
-    def verified_cells(items):
-        if not items or not all(isinstance(e,dict) and e.get('ok') is True and e.get('kind')=='physical_cell'
-                                and e.get('file') and str(e.get('quote','')).strip() for e in items):return None
-        return sorted((e['file'],str(e['quote'])) for e in items)
-    cells=verified_cells(evidence)
+    cells=_verified_binding_cells(evidence)
     choice=_physical_choice(question.get('options'))
     if not cells or not choice:return None
     cols,target,sheets=choice
@@ -517,7 +557,7 @@ def binding_answer_feedback(questions,citations,existing,*,scope,owner):
         q=_question_dict(item)
         if (q.get('withdrawn') or not q.get('answer') or q.get('decision_type')!='binding'
                 or (q.get('decision_owner') or q.get('related')) not in phases
-                or q.get('scope_fingerprint')!=scope or verified_cells(q.get('evidence'))!=cells):continue
+                or q.get('scope_fingerprint')!=scope or _verified_binding_cells(q.get('evidence'))!=cells):continue
         old=_physical_choice(q.get('options'))
         if not old or old[1]!=target or set(old[0])!=set(cols):continue
         if sheets and old[2] and old[2]!=sheets:continue

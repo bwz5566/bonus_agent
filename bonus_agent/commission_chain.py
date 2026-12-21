@@ -1997,7 +1997,7 @@ def run_chain(llm,paths,out,*,scenario,period=None,answers=None,resume=True,max_
         return raw
 
     def ask_binding_review(model,task,data,instructions,**kwargs):
-        """Recheck a repeated column question once, using the original decision."""
+        """Recheck a repeated binding question once, using the original decision."""
         response=ask(model,task,data,instructions,**kwargs)
         owner=kwargs.get('owner')
         if not adaptive or owner not in ('scope_mapping','reference_mapping'):return response
@@ -2010,6 +2010,10 @@ def run_chain(llm,paths,out,*,scenario,period=None,answers=None,resume=True,max_
         citations=[verified_question_evidence(catalog,claims)]
         if len(citations[0])!=len(claims):return response
         record=binding_answer_feedback(inquiries,citations,ws.questions,scope=state.get('question_scope'),owner=owner)
+        if not record:
+            from bonus_agent.adaptive_questions import repeated_binding_feedback
+            record=repeated_binding_feedback(catalog,inquiries[0],citations[0],ws.questions,
+                                             scope=state.get('question_scope'),owner=owner)
         if not record:return response
         event(task+'/原答复核对',True,record)
         prior=kwargs.get('feedback') or ''
@@ -2019,11 +2023,14 @@ def run_chain(llm,paths,out,*,scenario,period=None,answers=None,resume=True,max_
     def reference_review_evidence(data,candidate):
         # A receipt is evidence only for the exact current validated mapping.
         # In particular, a facet patch can change the physical sources.
-        data={k:v for k,v in data.items() if k not in ('program_verified_reference_source_receipts','duplicate_key_observations')}
+        data={k:v for k,v in data.items() if k not in ('program_verified_reference_source_receipts','duplicate_key_observations','reference_key_evidence','reference_key_note')}
         if (source:=state.get('adaptive_reference_source_receipts')) and source.get('candidate_digest')==fingerprint(candidate):
             data['program_verified_reference_source_receipts']=source['receipts']
             if source.get('duplicate_key_observations'):
                 data['duplicate_key_observations']=source['duplicate_key_observations']
+            if source.get('reference_key_evidence'):
+                data['reference_key_evidence']=source['reference_key_evidence']
+                data['reference_key_note']='按当前查询实际有效明细逐个替换同名列，统计完整键的匹配、主表漏配、明细独有项目。以本批原文和有效答复确认列的含义。命中数不能授权换列，明细独有项目也不等于漏算。'
         return data
 
     def scope_review_evidence(data,candidate):
@@ -2951,9 +2958,11 @@ def run_chain(llm,paths,out,*,scenario,period=None,answers=None,resume=True,max_
         # They may continue within the actual job's resource budget. Failed
         # compilation has a separate wider, progress-aware allowance.
         from bonus_agent.adaptive_limits import STRUCTURAL_ATTEMPTS
+        from bonus_agent.reference_keys import actionable_lookup_evidence
         local_progress=repairs.LocalFailureProgress(extend_on_executable_progress=not structure_only) if adaptive else None
         scope_lookup=None
         required_cell_retried=False
+        reference_query_retried=False
         query_match_retried=False
         attempt=-1;initial_semantic_revisions=semantic_revisions
         while True:
@@ -3028,6 +3037,23 @@ def run_chain(llm,paths,out,*,scenario,period=None,answers=None,resume=True,max_
                     state.setdefault('feedback',{})[name]=feedback
                     event(name+'/query_match_preflight',False,{'diagnostic':validation_error.diagnostic(),
                         'action':'把具体字段和筛选语法交回编制方核对一次。原件范围和业务口径仍需独立复核。'})
+                    draft=None
+                    rejected_previous_review=None
+                    continue
+                if (adaptive and name=='reference_mapping' and not reference_query_retried and not locked_contract
+                        and validation_error is not None and not unresolved_questions(draft)
+                        and actionable_lookup_evidence(validation_error.details)
+                        and local_progress.can_attempt(local_attempt_index+1)):
+                    # Show the measured counterexample to the author once. This
+                    # never replaces independent review or answers for the user.
+                    reference_query_retried=True
+                    feedback=dump({**validation_error.diagnostic(),
+                        'author_check':'先按本批有效答复与原文核对完整键、同名物理列、筛选适用范围及核对属性。'
+                        '比较结果只供定位，不能按命中率换列、用单行代替整组条件或删除真实冲突。'
+                        '保留其余绑定，返回完整合同。无依据时提出具体业务疑义。'})
+                    state.setdefault('feedback',{})[name]=feedback
+                    event(name+'/reference_query_preflight',False,{'diagnostic':validation_error.diagnostic(),
+                        'action':'查到同名列或零值范围的原件证据，先交编制方对照当前答复修正一次，再完整校验和独立复核。'})
                     draft=None
                     rejected_previous_review=None
                     continue

@@ -756,6 +756,15 @@ def describe_adaptive_failure(diagnostic):
         category='program';title='程序的独立算术复核未通过，不能发布金额。'
         cause='同一实际计算在独立算术路径上未得到一致结论。';problem=text
         steps=['定位具体对象、计算表达式及中间值，查类型、单位、精度及舍入时点。','修正后重跑完整受影响计算，不用期望结果替代运算。']
+    if code in ('lookup_duplicate','lookup_empty') and d.get('reference_key_evidence'):
+        for e in d['reference_key_evidence'][:3]:
+            if not isinstance(e,dict) or not isinstance(e.get('columns'),dict):continue
+            counts='，'.join(f"{c}列对上{n.get('matched')}个、漏{n.get('missing')}个" for c,n in e['columns'].items() if isinstance(n,dict))
+            facts.append(f"{e.get('sheet')} 有同名列。当前用{e.get('selected')}列。按本次筛选的{e.get('selected_rows')}条明细核对{e.get('primary_keys')}个对象，{counts}。")
+            if e.get('examples'):
+                row=e['examples'][0]
+                facts.append(f"例如第{row.get('row')}行，{e.get('selected')}列和{row.get('other')}列的内容不同。")
+        steps.insert(0,'先查本批有效答复和原文指定了哪一列。对上更多对象只能帮助找问题，不能直接决定换列。')
     if code=='field_scope' and '聚合表达式 缺字段' in text and "'match'" in text:
         facts.append('本次具体反例：实际合计或查找表达式没有写明关联条件（哪些源表记录属于当前核算对象）；不是原始表缺列。')
     elif code in ('field_scope','parameter_source','unsupported_operator','formula_mismatch','review_protocol','rule_ownership') and text and text not in problem:
@@ -818,6 +827,10 @@ def semantic_failure_identity(diagnostic):
         else:keys.update(actual_check=diagnostic.get('identified'),metric=diagnostic.get('metric'))
     elif code in ('lookup_empty','lookup_duplicate','lookup_value_null','lookup_key_null'):
         keys['observations']={k:d[k] for k in ('source_row_count','matched_before_filter','selected_row_count','usable_value_count','null_value_count','values','conflict_examples','reference_exclusion_evidence') if k in d}
+        if d.get('reference_key_evidence'):
+            keys['observations']['reference_key_evidence']=[
+                {k:e[k] for k in ('sheet','selected','selected_rows','primary_keys','columns','matching_on_failed_object') if k in e}
+                for e in d['reference_key_evidence'] if isinstance(e,dict)]
     elif code=='review_disagreement':
         keys['counterexample']=d.get('counterexample')
     elif code in ('primary_grain_evidence','rule_assignment_protocol','group_aggregation_grain','relationship_scope','direct_primary_population','direct_primary_funding','endpoint_policy_conflict','endpoint_policy_binding'):

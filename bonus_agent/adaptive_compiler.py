@@ -5738,7 +5738,7 @@ def validate_scope_contract(cat,inventory,rules,period,v,*,parent_period=None,ev
     return p,scope_proofs
 
 
-def validate_reference_contract(cat,inventory,rules,period,scope,v,*,authority_proofs=None,event=None,parent_period=None,review_observations=None):
+def validate_reference_contract(cat,inventory,rules,period,scope,v,*,authority_proofs=None,event=None,parent_period=None,review_observations=None,review_key_observations=None):
     """Real reference binding gate, including executable source authority evidence."""
     event=event or (lambda *args,**kwargs:None);datasets=deepcopy(scope['datasets'])
     contract(v,required=('datasets','checks'),optional=('structural_checks','authority_proofs','history_contract','source_checks','source_check_proofs','workflow_overview_proofs'),label='参考源绑定',owner='reference_mapping')
@@ -5816,15 +5816,22 @@ def validate_reference_contract(cat,inventory,rules,period,scope,v,*,authority_p
     # targets and cardinalities must work before formula requests.
     if v['checks']:
         probe=_empty_fragment();probe['checks']=v['checks']
+        from bonus_agent.reference_keys import reference_key_evidence
+        compiled=_compile_prefix(cat,data,scope['population'],probe,period,calculate=False,owner='reference_mapping')
         try:
-            compiled=_compile_prefix(cat,data,scope['population'],probe,period,owner='reference_mapping')
+            compiled.basis()
         except ProgramError as exc:
+            if exc.details.get('failure_code') in ('lookup_empty','lookup_duplicate'):
+                if observed:=reference_key_evidence(cat,data,compiled,exc):
+                    exc.details['reference_key_evidence']=observed
             if exc.details.get('conflict_examples'):
                 from bonus_agent.reference_conflicts import exclusion_evidence
                 evidence=exclusion_evidence(cat,data,rules,exc)
                 if evidence:
                     exc.details['reference_exclusion_evidence']=evidence
             raise
+        if review_key_observations is not None:
+            review_key_observations.extend(reference_key_evidence(cat,data,compiled))
         inputs=compiled.inputs
     else:inputs=compile_inputs(cat,data,{}, {},period=period,owner='reference_mapping')
     v.pop('source_check_proofs',None)  # a proposed receipt is never authority
@@ -6627,10 +6634,10 @@ class AdaptiveCompiler:
         recipient_authorities=explicit_recipient_sources(cat,rules)
         historical_axes=history_axes(cat,scope,rules)
         def validate_ref(v):
-            observations=[]
-            receipts=validate_reference_contract(cat,inventory,rules,period,scope,v,authority_proofs=authority_proofs,event=self.event,parent_period=self.state.get('partition_parent_period'),review_observations=observations)
+            observations=[];reference_keys=[]
+            receipts=validate_reference_contract(cat,inventory,rules,period,scope,v,authority_proofs=authority_proofs,event=self.event,parent_period=self.state.get('partition_parent_period'),review_observations=observations,review_key_observations=reference_keys)
             self.state['adaptive_reference_source_receipts']={'candidate_digest':fingerprint(v),'receipts':deepcopy({rid:receipts[rid] for rid in owned_assertions if rid in receipts}),
-                'duplicate_key_observations':observations}
+                'duplicate_key_observations':observations,'reference_key_evidence':reference_keys}
         from bonus_agent.reference_comparison import comparison_help
         reference=self.ask('reference_mapping','reference_mapping',{'period':period,'physical_sheets':profiles,'rules':ref_rules,
                 **({'actual_object_plan':object_plan} if object_plan else {}),
