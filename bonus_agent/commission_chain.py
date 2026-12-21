@@ -1888,6 +1888,11 @@ def run_chain(llm,paths,out,*,scenario,period=None,answers=None,resume=True,max_
                 except (RunBudgetError,LLMError) as exc:
                     exc.request_task=node
                     raise
+                except (KeyError, IndexError, TypeError, AttributeError) as exc:
+                    # No candidate has reached validation. Repeating a broken
+                    # adapter as a formula repair would spend the retry budget
+                    # and can even send the case back to rule ownership.
+                    raise _ModelAdapterError(node, semantic_check, type(exc).__name__) from None
                 version_gate(node+' / 模型响应',full=False)
                 if semantic_check and getattr(target,'base_url',None) and (model.last_call.get('thinking') is not True or ('reasoning_effort' in thought_body and model.last_call.get('reasoning_effort')!='high')):
                     raise ProgramError('独立审核请求未实际启用思考；不能将当前回复当作通过回执',owner=owner,kind='contract',
@@ -4091,6 +4096,11 @@ def run_chain(llm,paths,out,*,scenario,period=None,answers=None,resume=True,max_
                     'impact':'例如某个界值正好100，低档系数1、高档系数1.2，归入高档时1000元变为1200元；归入低档时仍为1000元。分段累进金额连续也不能据此推断档位归属。',
                     'decision_type':'material','options':['我会提供更正后的当前制度及端点口径','我会说明原文冲突及适用表范围'],
                     'source':[{'id':r['unit'],'quote':r['quote']} for r in claimed]})
+        if adaptive and exc.details.get('failure_code')=='history_zero_months':
+            from bonus_agent.history_activity import question_for
+            rules=state.get('adaptive_rule_obligation_index',{})
+            if exc.rules and all(rid in rules for rid in exc.rules):
+                question('coefficient_policy',question_for(exc.details['activity_example'],rules,exc.rules))
         if adaptive and exc.details.get('actual_material_conflict') and exc.details.get('failure_code')=='source_history_coverage' and exc.details.get('confirmation_option'):
             d=exc.details;actual=d.get('actual_months',[]);missing=d.get('missing_months',[])
             rule=next((state.get('adaptive_rule_obligation_index',{}).get(r) for r in exc.rules if r in state.get('adaptive_rule_obligation_index',{})),None)
@@ -4104,8 +4114,9 @@ def run_chain(llm,paths,out,*,scenario,period=None,answers=None,resume=True,max_
         if adaptive and exc.details.get('failure_code')=='source_history_coverage' and exc.details.get('history_choice_options'):
             d=exc.details;rule=next((state.get('adaptive_rule_obligation_index',{}).get(r) for r in exc.rules if r in state.get('adaptive_rule_obligation_index',{})),None)
             if rule:
-                sample=d.get('history_choice_example') or {}
-                question('reference_mapping',{'text':d['history_choice_marker']+'：以下原件都能与本期实际销售逐组对上，但它们此前月份的金额或出货月份不同。请确认采用哪份实际历史出货资料。实际冲突例子：'+dump(sample),
+                from bonus_agent.history_activity import describe_difference
+                sample=describe_difference(d.get('history_choice_example'))
+                question('reference_mapping',{'text':d['history_choice_marker']+'。几份表都能对上本期销售，但历史数据不同。计算月均出货时用哪一份？\n'+sample,'example':sample,
                     'options':d['history_choice_options'],'identified':'已核对真实历史来源和当期销售，发现历史记录实际冲突','missing':'缺少本批历史来源的明确选择','impact':'不同历史出货会改变客户或主对象月平均分母，进而影响库存/逾期等系数和最终金额。','decision_type':'binding','source':[{'id':rule['unit'],'quote':rule['quote']}]},
                     observed_sources=[f'{catalog.sheet(s).file}/{catalog.sheet(s).name}' for s in d.get('actual_sources',[])])
         if adaptive and exc.details.get('actual_material_conflict') and exc.details.get('failure_code') in ('policy_source_index','recipient_source_authority'):
@@ -4728,6 +4739,17 @@ def run_chain(llm,paths,out,*,scenario,period=None,answers=None,resume=True,max_
                     'impact':'尚未完成的结果不予发布。累计 token、时间限制以及原业务反例的纠错次数均保留。',
                     'advice':'可以从同一个案卷继续。程序在共享费用和时间仍有余量时有限接续；如果相同反例没有变化，仍会停止。'}
             repairs.record_stop(state,epoch=source_binding_epoch(state),profile=ph,round_number=rnd['n'],category='budget' if isinstance(exc,RunBudgetError) else 'output_protocol' if getattr(exc,'protocol_details',None) else 'provider' if isinstance(exc,LLMError) else 'financial_revision',owner=active_node,message=error,details=details)
+    except _ModelAdapterError as exc:
+        error=str(exc)
+        state['technical_traceback']=traceback.format_exc()
+        execution_stop_context={'guidance_version':1,'category':'program','failure_code':'model_adapter_error',
+            'title':f'{exc.stage}接口出了程序错误，已停止重复调用。',
+            'item':exc.task,'identified':f'程序在{exc.stage}接口遇到了 {exc.kind}，没有拿到可检查的答复。',
+            'cause':'接口调用中断，还没到检查公式的步骤。继续要求模型改公式无法修复这个错误。',
+            'missing':f'需要检查{exc.stage}接口的请求和返回格式。','impact':'已通过的检查保留，这一步没有通过，未发布新结果。',
+            'advice':'请让维护人员查看这个步骤的技术记录，修复接口后从原案卷继续。无需重新解释业务规则。'}
+        if adaptive:repairs.record_stop(state,epoch=source_binding_epoch(state),profile=ph,round_number=rnd['n'],
+            category='system',owner=active_node,message=error,details={'exception_type':exc.kind,'task':exc.task})
     except Exception as exc:
         error=f'固定链路程序错误 {type(exc).__name__}: {exc}'
         state['technical_traceback']=traceback.format_exc()
@@ -4767,6 +4789,13 @@ def run_chain(llm,paths,out,*,scenario,period=None,answers=None,resume=True,max_
         rv.status_update(out,revision,state['status'],rnd['n'],basis_digest=state.get('basis_digest'),confirmation_token=rv.receipt_token(state),error=error)
     ar.outputs=outputs
     return ar
+
+
+class _ModelAdapterError(RuntimeError):
+    def __init__(self, task, review, kind):
+        self.task, self.kind = task, kind
+        self.stage = '独立复核' if review else '编制'
+        super().__init__(f'{self.stage}接口程序错误 {kind}（{task}），未取得可检查的答复，已停止重复调用。')
 
 
 class _Waiting(Exception):pass

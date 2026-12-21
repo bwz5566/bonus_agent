@@ -2011,9 +2011,8 @@ def source_reference_selection_checks(scope,datasets,obligations,metrics):
 
 
 def _year_to_object_average(quote):
-    return bool(re.search(r'月平均|月均',quote) and re.search(r'本年|当年',quote) and
-                re.search(r'1\s*月|一月',quote) and re.search(r'本月|(?:项目|订单|合同|对象)月|所属月份|所属月',quote) and
-                re.search(r'实际有出货.{0,20}月份数',quote))
+    from bonus_agent.history_window import definition
+    return definition(quote) is not None
 
 
 def _linked_history_window_constraints(obligations):
@@ -2035,8 +2034,8 @@ def _linked_history_window_constraints(obligations):
 
 
 def _history_window_prohibition(quote):
-    q=re.sub(r'^(?:[-*]|\d+[.、)])','',normalized(quote)).rstrip('。;；.')
-    return bool(re.fullmatch(r'(?:不得|不能|不允许|严禁)(?:用|以|采用)(?:整个(?:\d{4}年)?\d{1,2}(?:[-~至到]\d{1,2})?月|整段期间|全期|全年|整个核算期间)(?:月)?平均(?:出货|金额|值)?(?:替代|代替)(?:各)?(?:项目|订单|合同|主对象|对象)(?:所属)?(?:月份|月)(?:的?(?:月)?平均(?:出货|金额|值)?)?',q))
+    from bonus_agent.history_window import prohibition
+    return prohibition(quote)
 
 
 def _standalone_year_to_object_average(quote):
@@ -2049,94 +2048,76 @@ def _standalone_year_to_object_average(quote):
                 and all(_history_window_prohibition(x) for x in parts[1:]))
 
 
-def source_period_averages(catalog,scope,obligations,period,program,*,history_period=None,history_binding=None):
-    """Compile explicit year-to-object-month averages at the actual grain.
+def source_period_averages(catalog,scope,obligations,period,program,*,history_period=None,history_binding=None,
+                           use_window_policy=True):
+    """Compile one source-proven year-to-date sum and the stated divisor.
 
-    Only an original definition with a real distinct-activity-month
-    denominator, one unambiguous physical amount/group/month field and a
-    complete year-start scope can be materialized without a model formula.
-    Partial historical inputs or ambiguous dimensions stay on the normal
-    binding/clarification path.
+    A single selected month and a multi-month calculation share the same
+    policy. Only the physical source and its eligibility can differ.
     """
+    from bonus_agent.adaptive_history import history_axes,history_months
+    from bonus_agent.history_window import ACTIVE,CALENDAR,expression
+
+    axes=history_axes(catalog,scope,obligations)
+    if history_binding and (not axes or history_binding.get('axes')!=axes):
+        raise ProgramError('累计来源与当前条款的月份、分组、金额或分母不一致，需重新核对。',owner='reference_mapping',kind='binding',details={'failure_code':'source_history_coverage'})
+    if not axes or (axes.get('answer_binding') and not history_binding):
+        return {},set()
+    mode=axes.get('denominator',ACTIVE)
+    if mode==CALENDAR and not use_window_policy:
+        return {},set()
+    month,group,amount=axes['month'],axes['group'],axes['amount']
+    definitions=list(axes['definition_rules'])
+    pop=scope['population']
+    activity_choice=None
+    conditions=[{'op':'eq','args':[{'op':'year','args':[{'field':month}]},{'op':'year','args':[{'key':month}]}]},
+                {'op':'le','args':[{'field':month},{'key':month}]}]
     if history_binding:
-        from bonus_agent.adaptive_history import history_axes
-        axes=history_axes(catalog,scope,obligations)
-        if not axes or history_binding.get('axes')!=axes:
-            raise ProgramError('实际历史来源合同与当前原文月份、分组或销售金额字段不一致',owner='reference_mapping',kind='binding',details={'failure_code':'source_history_coverage'})
-        month,group,amount=axes['month'],axes['group'],axes['amount']
-        definitions={rid:obligations[rid] for rid in axes['definition_rules']}
-        conditions=[{'op':'eq','args':[{'op':'year','args':[{'field':month}]},{'op':'year','args':[{'key':month}]}]},
-                    {'op':'le','args':[{'field':month},{'key':month}]},
-                    {'op':'ne','args':[{'field':amount},0]}]
-        if history_binding['where'] is not True:conditions.insert(0,history_binding['where'])
-        shared={'dataset':history_binding['dataset'],'match':{group:{'key':group}},'where':{'op':'and','args':conditions},'empty':'zero','nulls':'error'}
-        expr={'op':'div','args':[{'query':{**shared,'aggregate':'sum','value':{'field':amount}}},
-                                {'query':{**shared,'aggregate':'count_distinct','value':{'field':month}}}]}
-        ident=f'source_period_average:{scope["population"]["dataset"]}:{group}:{month}:{amount}'
-        linked={rid for rid,definition in _linked_history_window_constraints(obligations).items() if definition in definitions and obligations[rid]['phase']=='coefficient_policy'}
-        pure={rid for rid,r in definitions.items() if any(re.match(r'^(?:\d+[.、]\s*)?月平均出货',text) for text in _explicit_rule_texts(r['quote'])) and not re.search(r'快照|暂扣|冻结',r['quote'])}
-        pure.update(rid for rid,r in definitions.items() if _standalone_year_to_object_average(r['quote']))
-        owner=axes.get('answer_binding',{}).get('owner','coefficient_policy')
-        if axes.get('answer_binding'):
-            pure.update(definitions)
-            linked={rid for rid in linked if obligations[rid]['phase']==owner}
-        return {ident:{'label':f'{group} 本年累计至对象月的实际出货月份平均金额','expr':expr,'type':'number','rules':list(definitions)+sorted(linked),'owner':owner}},pure|linked
-    window=Period.parse(history_period or period);pop=scope['population'];ds=scope['datasets'][pop['dataset']]
-    if window is None or (window.start.month,window.start.day)!=(1,1) or window.end.day!=monthrange(window.end.year,window.end.month)[1]:return {},set()
-    months=[k for k in pop['keys'] if ds['fields'][k]['kind']=='month']
-    if len(months)!=1:return {},set()
-    month=months[0]
-    observed={str(r.values[month]) for r in program.sales.rows if r.values.get(month) is not None}
-    expected={f'{y:04d}{m:02d}' for y in range(window.start.year,window.end.year+1) for m in range(1,13)
-              if (y,m)<=(window.end.year,window.end.month)}
-    if not expected<=observed:return {},set()
-    definitions={rid:r for rid,r in obligations.items() if r['phase']=='coefficient_policy' and _year_to_object_average(r['quote'])}
-    if not definitions:return {},set()
-    sums=source_aggregates(catalog,scope,obligations)
-    fields={x['expr']['query']['value']['field'] for x in sums.values()}
-    if len(fields)!=1:return {},set()
-    amount=next(iter(fields));aliases=defaultdict(set)
-    for src in ds['sources']:
-        sheet=catalog.sheet(src);head=[normalized(x) if x is not None else '' for x in sheet.header_values(src)]
-        for field in pop['keys']:
-            if field==month or field not in src['columns']:continue
-            col=src['columns'][field];col=col['column'] if isinstance(col,dict) else col;i=column_index_from_string(col)-1;label=head[i]
-            if label:aliases[field].add(label+str(head[:i+1].count(label)) if head.count(label)>1 else label)
-    groups={field for field,labels in aliases.items() if any(re.search(r'月平均|月均',r['quote']) and
-            any(label and label in normalized(r['quote']) for label in labels) for r in obligations.values() if r['phase']=='coefficient_policy')}
-    if len(groups)!=1:return {},set()
-    group=next(iter(groups));conditions=[
-        {'op':'eq','args':[{'op':'year','args':[{'field':month}]},{'op':'year','args':[{'key':month}]}]},
-        {'op':'le','args':[{'field':month},{'key':month}]}]
-    dataset='$population'
-    if history_period:
-        # An effective-rule segment is not the accounting history. Read the
-        # actual full raw relation with its same real eligibility exclusions,
-        # plus the rule's own year and cutoff at the object's month. The
-        # parent independently checks identical source/eligibility across all
-        # actual intervals before any aggregate can be approved.
-        own=Period.parse(period)
-        if own is None or not window.start<=own.start<=own.end<=window.end:return {},set()
-        from bonus_agent.commission_segments import partition_history_where
-        eligibility=partition_history_where(pop,ds['fields'],period)
-        if eligibility is None:return {},set()
-        if eligibility is not True:conditions.insert(0,eligibility)
-        dataset=pop['dataset']
-    where={'op':'and','args':conditions}
-    shared={'dataset':dataset,'match':{group:{'key':group}},'where':where,'empty':'zero','nulls':'error'}
-    expr={'op':'div','args':[{'query':{**shared,'aggregate':'sum','value':{'field':amount}}},
-                            {'query':{**shared,'aggregate':'count_distinct','value':{'field':month}}}]}
+        dataset=history_binding['dataset']
+        if history_binding['where'] is not True:
+            conditions.insert(0,history_binding['where'])
+    else:
+        window=Period.parse(history_period or period)
+        if window is None or (window.start.month,window.start.day)!=(1,1) or window.end.day!=monthrange(window.end.year,window.end.month)[1]:
+            return {},set()
+        observed={str(r.values[month]) for r in program.sales.rows if r.values.get(month) is not None}
+        if not history_months(history_period or period)<=observed:
+            return {},set()
+        dataset='$population'
+        if history_period:
+            # A change of rule versions is not a new accounting year. The
+            # parent verifies source identity and eligibility across segments.
+            own=Period.parse(period)
+            if own is None or not window.start<=own.start<=own.end<=window.end:
+                return {},set()
+            from bonus_agent.commission_segments import partition_history_where
+            eligibility=partition_history_where(pop,scope['datasets'][pop['dataset']]['fields'],period)
+            if eligibility is None:
+                return {},set()
+            if eligibility is not True:
+                conditions.insert(0,eligibility)
+            dataset=pop['dataset']
+    if use_window_policy and mode==ACTIVE and not axes.get('answer_binding'):
+        from bonus_agent.history_activity import activity_example,resolve_choice
+        example=activity_example(program,axes,pop,period,history_binding,history_period)
+        if example:
+            choice=resolve_choice(catalog,obligations,axes,example)
+            if choice is None:return {},set()
+            activity_choice,answered_ids=choice
+            definitions.extend(answered_ids)
+    if activity_choice is False or (history_binding and activity_choice is not True):
+        conditions.append({'op':'ne','args':[{'field':amount},0]})
+    shared={'dataset':dataset,'match':{group:{'key':group}},'where':{'op':'and','args':conditions},'empty':'zero','nulls':'error'}
+    expr=expression(shared,amount,month,mode)
     ident=f'source_period_average:{pop["dataset"]}:{group}:{month}:{amount}'
-    # Only after the complete actual history window and group are proven can
-    # the compiled as-of-object-month query satisfy the linked prohibition.
-    # Do not assert that two numerically equal averages must differ: at the
-    # final month (or with equal monthly amounts) that would reject valid data.
+    owner=axes.get('answer_binding',{}).get('owner','coefficient_policy')
     linked={rid for rid,definition in _linked_history_window_constraints(obligations).items()
-            if definition in definitions and obligations[rid]['phase']=='coefficient_policy'}
-    result={ident:{'label':f'{group} 本年累计至对象月的实际出货月份平均金额','expr':expr,'type':'number','rules':list(definitions)+sorted(linked),'owner':'coefficient_policy'}}
-    pure={rid for rid,r in definitions.items() if any(re.match(r'^(?:\d+[.、]\s*)?月平均出货',text) for text in _explicit_rule_texts(r['quote'])) and not re.search(r'快照|暂扣|冻结',r['quote'])}
-    pure.update(rid for rid,r in definitions.items() if _standalone_year_to_object_average(r['quote']))
-    return result,pure|linked
+            if definition in definitions and obligations[rid]['phase']==owner}
+    label='自然月平均金额' if mode==CALENDAR else '实际出货月份平均金额'
+    if activity_choice is not None:
+        label+='（计入仅零金额月份）' if activity_choice else '（不计仅零金额月份）'
+    metric={'label':f'{group} 本年累计至对象月的{label}','expr':expr,'type':'number','rules':definitions+sorted(linked),'owner':owner}
+    return {ident:metric},set(definitions)|linked
 
 
 def _group_budget_definition(quote):
@@ -5265,6 +5246,10 @@ def replay_basis(catalog,saved,period):
     partition_proof=validate_primary_source_month_partitions(catalog,rechecked,obligations)
     rechecked['population']['rules']=list(dict.fromkeys(rechecked['population']['rules']+primary_population_invariants(scope_rules)+list(partition_proof)))
     if rechecked!=scope:raise ProgramError('已保存主集合的物理筛选或真实来源字段/参考关联未满足当前明示原文，需要重新绑定',owner='scope_mapping',kind='coverage')
+    from bonus_agent.history_window import VERSION as history_version,verify_replayed_metrics
+    if saved.get('history_window_version') not in (None,history_version):
+        raise ProgramError('无法识别月均计算的期间口径版本，请重新核对原文。',owner='coefficient_policy',kind='coverage')
+    window_policy_enabled=saved.get('history_window_version')==history_version
     ref_rechecked=deepcopy(reference)
     from bonus_agent.adaptive_reference_evidence import prepare_authoritative_key_views,verify_policy_index_usage
     prepare_authoritative_key_views(catalog,scope,ref_rechecked,obligations)
@@ -5273,7 +5258,7 @@ def replay_basis(catalog,saved,period):
         if saved.get('answer_history_version') not in (None,'physical_nonzero_v1'):
             raise ProgramError('保存的历史出货答复版本无法识别，请重新核对来源。',owner='reference_mapping',kind='coverage')
         prepare_history_contract(catalog,saved['inventory'],obligations,period,scope,ref_rechecked,parent_period=saved.get('partition_parent_period'),
-            allow_answer_history=saved.get('answer_history_version')=='physical_nonzero_v1')
+            allow_answer_history=saved.get('answer_history_version')=='physical_nonzero_v1',use_window_policy=window_policy_enabled)
     reference_links=apply_actual_source_rule_links(catalog,scope,ref_rechecked['datasets'],obligations)
     normalize_reference_relationships(scope,ref_rechecked,obligations,catalog=catalog);normalize_unbacked_reference_domains(scope,ref_rechecked,obligations,catalog=catalog);normalize_unbacked_sign_checks(ref_rechecked,obligations);normalize_reference_checks(scope,ref_rechecked,obligations,catalog=catalog)
     apply_quality_contracts(catalog,ref_rechecked['datasets'],obligations,owner='reference_mapping')
@@ -5326,10 +5311,9 @@ def replay_basis(catalog,saved,period):
     expected_elapsed,_=literal_elapsed_categories(catalog,scope,datasets,obligations,attrs)
     if any(parts['project_policy']['metrics'].get(k)!=v for k,v in expected_elapsed.items()):
         raise ProgramError('已保存日期分类未采用当前真实唯一完整键、原文月差方向与阈值，需要在阶梯选择前重编译',owner='project_policy',kind='coverage')
-    expected_history,_=source_period_averages(catalog,scope,obligations,period,scope_probe,history_period=saved.get('partition_parent_period'),history_binding=reference.get('history_contract'))
-    for k,v in expected_history.items():
-        if parts[v['owner']]['metrics'].get(k)!=v:
-            raise ProgramError('已保存客户/主对象历史平均指标与实际原文明示窗口、金额及活动月份定义不一致',owner=v['owner'],kind='coverage')
+    expected_history,_=source_period_averages(catalog,scope,obligations,period,scope_probe,history_period=saved.get('partition_parent_period'),
+        history_binding=reference.get('history_contract'),use_window_policy=window_policy_enabled)
+    verify_replayed_metrics(parts,expected_history)
     budget_source_version=saved.get('group_budget_source_version')
     if budget_source_version not in (None,'actual_normalized_month_budget_v1','actual_pivot_sum_budget_v2'):
         raise ProgramError('已保存月度预算来源证据版本不可识别',owner='coefficient_policy',kind='coverage')
@@ -5840,7 +5824,7 @@ def validate_reference_contract(cat,inventory,rules,period,scope,v,*,authority_p
     from bonus_agent.adaptive_history import prepare_history_contract
     history_normalization={}
     if history:=prepare_history_contract(cat,inventory,rules,period,scope,v,parent_period=parent_period,normalized_projection=history_normalization):
-        event('reference_mapping/actual_history_coverage',True,{'proof':history,'action':'独立核对历史原件真实月份、当期分组销售和必要字段；后续按每个实际对象月执行累计与实际活动月份分母'})
+        event('reference_mapping/actual_history_coverage',True,{'proof':history,'action':'已核对历史原件覆盖月份和本期分组金额。后续累计至每个对象所属月，分母按已核实的月均规则计算。'})
     if history_normalization:event('reference_mapping/generated_history_projection_ownership',True,{'proof':history_normalization,
         'action':'实际累计历史为仅含月份、分组和金额的专用明细投影；重新从实际原件校验，不强加项目唯一性，不改变真实行或金额；其他规则所需字段另行绑定。'})
     links=apply_actual_source_rule_links(cat,scope,v['datasets'],rules)
@@ -6710,6 +6694,9 @@ class AdaptiveCompiler:
         from bonus_agent.adaptive_history import history_axes,history_months
         recipient_authorities=explicit_recipient_sources(cat,rules)
         historical_axes=history_axes(cat,scope,rules)
+        if historical_axes:
+            from bonus_agent.history_window import VERSION as history_version
+            semantic_meta['history_window_version']=history_version
         def validate_ref(v):
             observations=[];reference_keys=[]
             receipts=validate_reference_contract(cat,inventory,rules,period,scope,v,authority_proofs=authority_proofs,event=self.event,parent_period=self.state.get('partition_parent_period'),review_observations=observations,review_key_observations=reference_keys)
@@ -7090,8 +7077,13 @@ class AdaptiveCompiler:
             if history and phase==history_owner:
                 _merge_map(prepared['metrics'],history,'实际出货月均金额',phase);table_covered.update(history_covered)
                 task=f'adaptive/{phase}/source_period_average'
-                proof={'metrics':history,'covered_pure_definitions':sorted(history_covered)}
-                receipt={'status':'PASS','inputs':fingerprint({'scope':scope,'rules':{r:all_rules[r] for m in history.values() for r in m['rules']}}),'output':fingerprint(proof),'reviewer':'程序','review':'原文明确本年累计至对象月、按实际活动月份数平均；实际主集合全期物理月份覆盖、群组及金额字段已核验','confidence':'deterministic_source_period_average'}
+                calendar=next(iter(history.values()))['expr']['args'][1].get('op')=='month'
+                proof={'metrics':history,'covered_pure_definitions':sorted(history_covered),
+                       'denominator':'calendar' if calendar else 'active'}
+                summary=('分母按自然月计，从一月到本项目所属月，无出货月也计入。' if calendar else
+                         '分母按实际有出货的月份去重计数，同月多笔只算一次。')
+                receipt={'status':'PASS','inputs':fingerprint({'scope':scope,'rules':{r:all_rules[r] for m in history.values() for r in m['rules']}}),'output':fingerprint(proof),'reviewer':'程序',
+                         'review':'已核验原件的月份、分组和金额列。累计至对象所属月。'+summary,'confidence':'deterministic_source_period_average'}
                 self.state.setdefault('specs',{})[task]=deepcopy(proof);self.state.setdefault('receipts',{})[task]=receipt;self.state.setdefault('task_owners',{})[task]=phase
                 self.event(task,True,{'receipt':receipt,'proof':proof})
         if phase=='coefficient_policy':

@@ -5,6 +5,7 @@ import re
 import unicodedata
 
 from bonus_agent.explicit_source_binding import physical_answer_evidence
+from bonus_agent.history_window import CALENDAR, divisor
 
 
 def _text(s):
@@ -16,7 +17,7 @@ def _text(s):
 _WINDOW = re.compile(
     r"按(?P<group>\w{1,32})汇总(?:本年|当年)(?:1|一)月(?:至|到)(?:核算|本|所属|项目|订单)月"
     r"(?:\(含当月\))?的(?P<currency>本位币)?(?:实际)?(?P<amount>销售额|销售金额|出货额|出货金额)"
-    r",除以该(?P<subject>\w{1,24})实际有出货的不同月份数"
+    r",除以(?P<divisor>.+)"
 )
 
 
@@ -34,7 +35,7 @@ def _eligible(unit, source, rules, sentences):
 
 def answered_history_axes(cat, scope, rules):
     """Bind only the approved, named primary source. Leave all other cases to review."""
-    if not any(rid.startswith("Rans_") and "不同月份数" in r.get("quote", "") for rid, r in rules.items()):
+    if not any(rid.startswith("Rans_") and "除以" in r.get("quote", "") for rid, r in rules.items()):
         return None
     proofs = physical_answer_evidence(cat, scope, rules)
     pop = scope["population"]
@@ -63,9 +64,10 @@ def answered_history_axes(cat, scope, rules):
             continue
         rid, rule, match = windows[0]
         owner = rule["phase"]
-        if (owner not in ("project_policy", "coefficient_policy")
+        mode = divisor(match["divisor"], group=match["group"])
+        if (owner not in ("project_policy", "coefficient_policy") or not mode
                 or rule.get("operation") not in ("calculation", "adjustment")
-                or not re.fullmatch(re.escape(match["subject"]) + r"(?:(?:简称|名称|代码|编码|编号)\d*)?", match["group"])):
+                or (mode.denominator != CALENDAR and not match["divisor"].startswith("该"))):
             continue
         # Do not cherry-pick one operative sentence when the rest of the
         # same answer changes the denominator, source or eligibility.
@@ -95,5 +97,6 @@ def answered_history_axes(cat, scope, rules):
         # Only the mathematical definition is discharged here. The consumer
         # clauses (e.g. inventory and receivables) must still prove actual use.
         results.append({"month": month, "group": group, "amount": amount, "definition_rules": [rid],
+                        **({"denominator": CALENDAR} if mode.denominator == CALENDAR else {}),
                         "answer_binding": {"rule": binding, "exclude_zero": zeros[0], "owner": owner}})
     return results[0] if len(results) == 1 else None

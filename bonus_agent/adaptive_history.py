@@ -25,11 +25,20 @@ from bonus_core.engine.adaptive import ProgramError,Context
 
 
 def history_axes(catalog,scope,obligations):
-    from bonus_agent.adaptive_compiler import _year_to_object_average,source_aggregates
-    definitions={rid:r for rid,r in obligations.items() if r['phase']=='coefficient_policy' and _year_to_object_average(r['quote'])}
-    if not definitions:
-        from bonus_agent.answer_history import answered_history_axes
-        return answered_history_axes(catalog,scope,obligations)
+    from bonus_agent.adaptive_compiler import source_aggregates
+    from bonus_agent.history_window import CALENDAR, definition, resolve
+    from bonus_agent.answer_history import answered_history_axes
+    answer=answered_history_axes(catalog,scope,obligations)
+    if answer:
+        # No match and conflicting matches both yield None from resolve.
+        # Neither a single competing policy nor two contradicting ones may
+        # silently disappear behind the physical binding from an answer.
+        if any(definition(r['quote']) for r in obligations.values() if r.get('kind')!='output'):
+            return None
+        return answer
+    selection=resolve(obligations)
+    if not selection:return None
+    definitions,window=selection
     pop=scope['population'];ds=scope['datasets'][pop['dataset']]
     months=[k for k in pop['keys'] if ds['fields'][k]['kind']=='month']
     if len(months)!=1:return None
@@ -40,7 +49,12 @@ def history_axes(catalog,scope,obligations):
     groups={k for k in pop['keys'] if k!=month and any(re.search(r'月平均|月均',r['quote']) and
         any(c['heading'] and c['heading'] in normalized(r['quote']) for c in physical.get(k,[])) for r in obligations.values() if r['phase']=='coefficient_policy')}
     if len(groups)!=1:return None
-    return {'month':month,'group':next(iter(groups)),'amount':next(iter(amounts)),'definition_rules':list(definitions)}
+    group=next(iter(groups))
+    if window.subject and any(not re.fullmatch(re.escape(window.subject)+r'(?:(?:简称|名称|代码|编码|编号)\d*)?',c['heading'])
+                              for c in physical[group]):
+        return None
+    return {'month':month,'group':group,'amount':next(iter(amounts)),'definition_rules':definitions,
+            **({'denominator':CALENDAR} if window.denominator==CALENDAR else {})}
 
 
 def history_months(period):
@@ -149,7 +163,7 @@ def _same_generated_history_core(previous,spec):
     return all(fields[k]==spec['fields'][k] for k in core) and previous.get('rules')==spec['rules'] and previous.get('purpose')==spec['purpose']
 
 
-def prepare_history_contract(cat,inventory,rules,period,scope,reference,*,parent_period=None,normalized_projection=None,allow_answer_history=True):
+def prepare_history_contract(cat,inventory,rules,period,scope,reference,*,parent_period=None,normalized_projection=None,allow_answer_history=True,use_window_policy=True):
     """Bind an actual full history or surface a specific missing/conflict.
 
     Full-year selected inputs retain the existing native calculation. A
@@ -161,7 +175,8 @@ def prepare_history_contract(cat,inventory,rules,period,scope,reference,*,parent
     from bonus_agent.commission_segments import partition_history_where
     w=Period.parse(period);axes=history_axes(cat,scope,rules)
     answered=bool(axes and axes.get('answer_binding'))
-    if parent_period or not axes or w is None or (answered and not allow_answer_history):
+    if (parent_period or not axes or w is None or (answered and not allow_answer_history)
+            or (not use_window_policy and axes.get('denominator')=='calendar')):
         reference.pop('history_contract',None);return None
     main_id=scope['population']['dataset'];main=scope['datasets'][main_id];required=history_months(period)
     program=_compile_prefix(cat,scope['datasets'],scope['population'],_empty_fragment(),period,calculate=False,allow_unbound=True)
@@ -185,7 +200,8 @@ def prepare_history_contract(cat,inventory,rules,period,scope,reference,*,parent
         if _same_amounts(current,_current_totals(rows,axes,period)):
             # A month with only zero amounts proves source coverage but adds
             # no activity to any group's denominator.
-            observed_rows=program.sales.rows if answered else rows
+            nonzero={'op':'ne','args':[{'field':axes['amount']},0]}
+            observed_rows=program.sales.rows if answered or (use_window_policy and elig==nonzero) else rows
             actual_candidates.append({'dataset':main_id,'spec':None,'rows':rows,'where':elig,'months':_observed_months(observed_rows,axes)&required,'sources':main['sources']})
     # A previously program-generated projection is not a separate authority
     # and must be recomputed from the actual source rather than reused blindly.
@@ -217,16 +233,19 @@ def prepare_history_contract(cat,inventory,rules,period,scope,reference,*,parent
         named=[x for x in actual_candidates if all(normalized(cat.sheet(s).file) in declared for s in x['sources'])]
         if not named:raise ProgramError('原文明示的历史出货原件尚未与本期销售核对一致，不能用另一份历史金额代替',owner='reference_mapping',kind='binding',rules=axes['definition_rules'],details={'failure_code':'source_history_coverage','required_files':sorted(declared),'observed_alternatives':observed})
         actual_candidates=named;full=[x for x in named if required<=x['months']];primary=next((x for x in full if x['dataset']==main_id),None)
+    compare_zeros=use_window_policy and not axes.get('denominator') and elig!={'op':'ne','args':[{'field':axes['amount']},0]}
     chosen=primary or (full[0] if len(full)==1 else None);equivalent=[];answer=None
     if chosen is None and len(full)>1:
         def actual_history_signature(x):
-            totals=defaultdict(Decimal)
+            totals=defaultdict(Decimal);active=set()
             for row in x['rows']:
-                v=row.values;amount=v[axes['amount']]
-                if v[axes['month']] in required and amount:totals[(v[axes['month']],v[axes['group']])]+=amount
-            # Keys also preserve months with real nonzero activity whose
-            # signed entries net to zero; denominator and sums both matter.
-            return dict(totals)
+                v=row.values;amount=v[axes['amount']];key=(v[axes['month']],v[axes['group']])
+                if key[0] not in required or amount is None:continue
+                if amount:active.add(key)
+                if amount or compare_zeros:totals[key]+=amount
+            # A zero-only month, no record and offsetting transactions
+            # have equal sums but can differ under the two activity rules.
+            return {k:(v,k in active) for k,v in totals.items()}
         a=actual_history_signature(full[0])
         if all(actual_history_signature(x)==a for x in full[1:]):
             chosen=full[0];equivalent=[x['sources'] for x in full[1:]]
@@ -244,8 +263,10 @@ def prepare_history_contract(cat,inventory,rules,period,scope,reference,*,parent
             else:
                 signatures={opt:actual_history_signature(x) for opt,x in options.items()};example=None
                 for k in sorted(set().union(*(set(v) for v in signatures.values())),key=str):
-                    values={opt:{'has_activity':k in sig,'amount':str(sig[k]) if k in sig else None} for opt,sig in signatures.items()}
-                    if len({fingerprint(v) for v in values.values()})>1:example={'month':k[0],'group':k[1],'sources':values};break
+                    if len({sig.get(k) for sig in signatures.values()})==1:continue
+                    values={opt:{'has_activity':k in sig and sig[k][1],'amount':str(sig[k][0]) if k in sig else None}
+                            for opt,sig in signatures.items()}
+                    example={'month':k[0],'group':k[1],'sources':values,'compares_zero_rows':compare_zeros};break
                 raise ProgramError('找到多份都能对上本期销售的完整历史来源，但早期月份实际金额或活动月份不同；需要确认本批采用哪份原件',owner='reference_mapping',kind='material',rules=axes['definition_rules'],details={'failure_code':'source_history_coverage','actual_material_conflict':True,'history_choice_marker':marker,'history_choice_options':list(options),'history_choice_example':example,'actual_sources':[s for x in full for s in x['sources']]})
     if chosen is None and not full and actual_candidates:
         best=[x for x in actual_candidates if x['months']==set().union(*(y['months'] for y in actual_candidates))]
@@ -261,6 +282,12 @@ def prepare_history_contract(cat,inventory,rules,period,scope,reference,*,parent
         raise ProgramError('实际规则需要年初至各对象月的出货记录，但当前不能唯一证明哪份历史来源完整且与当期销售一致',owner='reference_mapping',kind='binding',rules=axes['definition_rules'],details={'failure_code':'source_history_coverage','required_months':sorted(required),'current_groups':len(current),'reconciling_sources':[{'sources':x['sources'],'months':sorted(x['months'])} for x in actual_candidates],'observed_alternatives':observed})
     result={'dataset':chosen['dataset'],'axes':axes,'where':deepcopy(chosen['where']),'sources':deepcopy(chosen['sources']),'generated':chosen['spec'] is not None,
             'actual_months':sorted(chosen['months']),'required_months':sorted(required),'current_groups_verified':len(current),'current_reconciliation_tolerance':str(TOLERANCE),'rules':[]}
+    if compare_zeros and chosen['spec']:
+        # The projected source may have earlier zero-only months not visible
+        # in the selected primary transactions.
+        from bonus_agent.history_activity import contrast
+        if sample:=contrast(chosen['rows'],current,axes):
+            result['activity_example']=sample
     if equivalent:result['exactly_equivalent_history_sources']=equivalent
     if answer:
         result['actual_financial_decision']={'id':answer['id'],'value':answer['value'],'scope':answer['scope']}

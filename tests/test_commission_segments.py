@@ -236,7 +236,8 @@ def test_formal_multiple_months_in_an_effective_rule_interval_all_enter_basis(tm
     assert len(basis['projects'])==4
 
 
-def test_formal_effective_rule_intervals_use_actual_whole_history_not_segment_average(tmp_path):
+@pytest.mark.parametrize("policy_mode", ["original", "active", "calendar"])
+def test_formal_effective_rule_intervals_use_actual_whole_history_not_segment_average(tmp_path, policy_mode):
     import json
     from types import SimpleNamespace
     from openpyxl import load_workbook
@@ -247,10 +248,14 @@ def test_formal_effective_rule_intervals_use_actual_whole_history_not_segment_av
     from test_adaptive_commission_workflow import Contracts,_write_sources
     paths=_write_sources(tmp_path/'materials');policy=paths[-1]
     csv=next(x for x in paths if x.name=='transactions.csv');csv.write_text(csv.read_text('utf8').replace('Office','客户').replace('Net','净收入'),encoding='utf8')
-    ledger=next(x for x in paths if x.name=='different.xlsx');wb=load_workbook(ledger);ws=wb.active;ws['A2']='净收入';ws['C2']='客户';ws['B4']='202703';ws.append([100,'202702','S','0008']);wb.save(ledger);wb.close()
+    ledger=next(x for x in paths if x.name=='different.xlsx');wb=load_workbook(ledger);ws=wb.active;ws['A2']='净收入';ws['C2']='客户';ws['B4']='202703';ws.append([100,'202702','S','0008'])
+    if policy_mode != "original":
+        ws.append([300, "202703", "N", "0007"])
+    wb.save(ledger);wb.close()
     base='奖金总额=净销售额×提成率×回款及时率系数';original=base+'×(月平均出货金额/1000)'
     raw=policy.read_text('utf8').replace('项目由办事处与合同编号组成','项目由月份、客户与合同编号组成').replace('本期交易的净收入求和','每个项目的净收入求和').replace(base,original)
-    policy.write_text(raw+'\n月平均出货：该客户本年1月到本月出货金额合计除以实际有出货的月份数。',encoding='utf8')
+    denominator = "自然月数，不按实际有出货的月份数" if policy_mode == "calendar" else "实际有出货的月份数"
+    policy.write_text(raw+f'\n月平均出货：该客户本年1月到本月出货金额合计除以{denominator}。',encoding='utf8')
     rule_store=tmp_path/'authorized_versions.json';rule_store.write_text(json.dumps({'versions':[{'id':'fictional-mar','field':'gross-formula','owner':'hold_policy','kind':'adaptive_clause',
         'label':'虚构3月规则','statement':original+'×0.5','value':original+'×0.5','original_quote':original,'original_unit_text':original,'from':'202703','to':'202703','by':'虚构测试财务'}]},ensure_ascii=False),encoding='utf8')
     class HistoryContracts(Contracts):
@@ -277,14 +282,22 @@ def test_formal_effective_rule_intervals_use_actual_whole_history_not_segment_av
     def run():return run_agent(primary,paths,out,scenario=scenario,period='2027-01~2027-03',max_steps=600)
     result=run()
     assert result.status=='AWAITING_TOTAL_CONFIRMATION',result.error
-    basis=rv.state_of(cs.load_case(out))['basis_view'];assert D(basis['pool'])==D('132.21')
+    basis=rv.state_of(cs.load_case(out))['basis_view']
     mid='source_period_average:orders:office:month:revenue'
-    assert {(p['key_values']['month'],p['key_values']['office']):D(p['metrics'][mid]) for p in basis['projects'].values()}=={('202701','N'):D(1200),('202701','S'):D(800),('202702','S'):D(450),('202703','S'):D(633)}
-    assert basis['full_history_proof']['source_rows']==5 and basis['full_history_proof']['parent_period']=='2027Q1'
+    expected={('202701','N'):D(1200),('202701','S'):D(800),('202702','S'):D(450),('202703','S'):D(633)}
+    extra = D(0)
+    if policy_mode != "original":
+        # N has no February shipments. The March policy halves that month's incentive.
+        average = D(1500) / (3 if policy_mode == "calendar" else 2)
+        expected['202703', 'N'] = average
+        extra = D(300) * D('0.1') * D('0.8') * average / 1000 * D('0.5') * D('0.8')
+    assert D(basis['pool']) == D('132.21') + extra
+    assert {(p['key_values']['month'],p['key_values']['office']):D(p['metrics'][mid]) for p in basis['projects'].values()} == expected
+    assert basis['full_history_proof']['source_rows']==len(expected)+1 and basis['full_history_proof']['parent_period']=='2027Q1'
     cs.confirm_totals(out,SCHEME,rv.receipt_token(rv.state_of(cs.load_case(out))),'虚构测试财务')
     final=run();assert final.status=='OK',final.error
     detail=json.loads((out/'commission_details.json').read_text('utf8'));s=detail['settlement']
-    assert {p['id']:D(p['amount']) for p in s['people'] if p['destination']=='person'}=={'A001':D('79.33'),'B001':D('36.86')}
+    assert {p['id']:D(p['amount']) for p in s['people'] if p['destination']=='person'}=={'A001':D('79.33')+extra*D('.6'),'B001':D('36.86')+extra*D('.4')}
     assert D(s['pending'])==D('16.02')
     from bonus_agent.commission_segments import replay_branch
     finished=rv.state_of(cs.load_case(out));branches=[(r,*replay_branch(out,r)) for r in finished['segment_records']]
