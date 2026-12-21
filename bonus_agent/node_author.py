@@ -16,7 +16,7 @@ from collections.abc import Awaitable, Callable
 
 from bonus_agent.adaptive_limits import next_output_floor, request_allowance
 from bonus_agent.agent_transport import TransportError
-from bonus_agent.llm import LLM, LLMError, NODE_REQUEST_LIMITS, RunBudgetError
+from bonus_agent.llm import LLM, LLMError, NODE_REQUEST_LIMITS, RunBudgetError, _remove_json_trailing_commas
 from bonus_agent.recovery import RunBudget
 from bonus_agent.source_address_hints import REFERENCE_ADVICE, SCOPE_ADVICE, addressed_rules, matched_addresses
 
@@ -192,21 +192,69 @@ def _json(data):
     return json.dumps(data, ensure_ascii=False, separators=(",", ":"), allow_nan=False)
 
 
+class _InvalidObject(ValueError):
+    """An actionable local diagnosis, never a raw provider response."""
+
+
+def _format_hint(node):
+    if node == "reference_mapping":
+        return (
+            "现在输出一个完整 JSON。若编制，顶层用 datasets 对象和 checks 数组，"
+            "按需增加 source_checks 对象。每个数据集、检查及条款键都只能出现一次。"
+            "按本次全部规则补齐真实绑定，不能用空对象代替。"
+        )
+    if node == "scope_mapping":
+        return "编制时顶层只用 datasets、population 两个键，值都是完整 JSON 对象。"
+    return "从左花括号开始，按本节点的必填字段直接输出一个完整的 JSON 对象。"
+
+
 def _unique(keys):
     obj = dict(keys)
     if len(obj) != len(keys):
-        raise ValueError("字段重名")
+        raise _InvalidObject("JSON 中有重复字段名。将同一对象的内容合并到唯一的键下。")
     return obj
 
 
-def _decode(text):
+def _one_object(text):
     try:
-        obj = json.loads(text, object_pairs_hook=_unique)
+        return json.loads(text, object_pairs_hook=_unique)
+    except json.JSONDecodeError:
+        # Correct a trailing comma only. Keep strict duplicate detection and
+        # require the entire response to parse (including any trailing data).
+        repaired, count = _remove_json_trailing_commas(text)
+        if not count:
+            raise
+        return json.loads(repaired, object_pairs_hook=_unique)
+
+
+def _decode(text):
+    if not isinstance(text, str) or not text.strip():
+        raise _InvalidObject("模型没有返回正文。")
+    try:
+        obj = _one_object(text)
         encoded = _json(obj)
+    except _InvalidObject:
+        raise
+    except json.JSONDecodeError as exc:
+        problem = {
+            "Expecting ',' delimiter": "检查逗号及括号层次。",
+            "Expecting ':' delimiter": "键后需要冒号。",
+            "Expecting property name enclosed in double quotes": "键名需要双引号。",
+            "Extra data": "对象结束后还有多余内容。",
+            "Unterminated string starting at": "字符串未结束。",
+            "Expecting value": "缺少有效值。",
+        }.get(exc.msg, "检查引号、转义与括号。")
+        raise _InvalidObject(
+            f"JSON 在第 {exc.lineno} 行第 {exc.colno} 列无法解析。全文 {len(text)} 字符，{problem}仅输出一个完整对象。"
+        ) from None
     except (TypeError, ValueError, RecursionError):
-        raise ValueError("上次 JSON 不能完整解析。仅写一个对象，不用代码围栏、重复键或非有限数。") from None
-    if not isinstance(obj, dict) or not obj or len(encoded) > 256000:
-        raise ValueError("须提供非空的完整节点对象，最多 256000 字符。")
+        raise _InvalidObject("JSON 含有不受支持的值或嵌套过深。") from None
+    if not isinstance(obj, dict):
+        raise _InvalidObject("JSON 最外层不是对象。")
+    if not obj:
+        raise _InvalidObject("模型返回了空对象，缺少全部必填字段。")
+    if len(encoded) > 256000:
+        raise _InvalidObject("输出超过 256000 字符，请精简重复说明，保留必填字段。")
     if (
         any(k.startswith("bonus_") for k in obj)
         or obj.keys() & {"tool_calls", "approve", "approved", "approval", "run_id", "case_id", "node_id"}
@@ -306,8 +354,8 @@ class CandidateError(LLMError):
             hint = "查表请求写法无效。请按原件目录核对表号、起始行和列号。"
         elif problem.startswith("只提交本节点"):
             hint = "模型越过编制范围，尝试独立审核、审批或其他工具操作。仅可提交本节点候选或问题。"
-        elif problem.startswith(("上次 JSON", "须提供非空")):
-            hint = "返回格式无效。请核对本节点要求的 JSON 对象，检查截断或字段重名。"
+        elif isinstance(cause, _InvalidObject):
+            hint = "最后一次的原因是" + problem
         elif problem.startswith(("本页已返回", "已达到本节点原件读取限额")):
             hint = "原件被重复读取或已达读取上限。请核对已读页能否支持当前字段。"
         super().__init__("编制模型连续三次未能提供有效候选。" + hint + "核对用量后接回原案卷。")
@@ -397,7 +445,7 @@ class NodeAuthor:
             physical = addressed_rules({rid: {"quote": quote} for rid, quote in required.items()})
             existing = matched_addresses(data.get("already_bound"), physical, prior=True)
             if existing:
-                messages.append({"role": "user", "content": REFERENCE_ADVICE + _json(existing)})
+                messages.append({"role": "user", "content": REFERENCE_ADVICE + _json(existing) + _format_hint(node["node"])})
         metric_group = _metric_group(node["node"])
         if metric_group and _needs_window_hint(packet):
             messages.append({"role": "user", "content": _QUERY_GUIDE + _WINDOW_GUIDE})
@@ -478,7 +526,18 @@ class NodeAuthor:
                 errors += 1
                 if errors >= 3:
                     raise CandidateError(exc) from None
-                messages.append({"role": "user", "content": str(exc)})
+                feedback = str(exc)
+                if isinstance(exc, _InvalidObject):
+                    # The parser coordinates refer to this response, not the
+                    # input packet. Return it to this same author only, never
+                    # to logs or the service, and keep the recovery bounded.
+                    if isinstance(text, str) and text.strip() and len(text) <= 8192:
+                        messages.append({"role": "assistant", "content": text})
+                        feedback += "仅将上一条模型输出作为待纠正的草稿。保留有依据的字段，从头完整重写，不要续写片段。"
+                    feedback += _format_hint(node["node"])
+                    if errors > 1:
+                        feedback += '如需核对材料，可先单独提交 {"read_source":{"source":""}} 查目录。已查过的页面不要重复查。'
+                messages.append({"role": "user", "content": feedback})
                 continue
             try:
                 result = await read_source(**args)

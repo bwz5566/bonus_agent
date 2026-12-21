@@ -405,3 +405,49 @@ def test_unrelated_source_failures_never_become_evidence(monkeypatch, message, r
         asyncio.run(author(dict(NODE, node="scope_mapping", source_profile=True), read))
     assert exc.value is failure
     assert len(calls) == len(charges) == 1
+
+
+@pytest.mark.parametrize(("reply", "why"), [
+    ("", "没有返回正文"),
+    ("   ", "没有返回正文"),
+    ("{}", "返回了空对象"),
+    ("[]", "最外层不是对象"),
+    ('{"a":1,"a":2}', "重复字段名"),
+    ('{"x":NaN}', "不受支持的值"),
+    ('{"x":', "第 1 行第 6 列"),
+])
+def test_invalid_candidate_never_submitted_and_retry_names_expected_fields(monkeypatch, reply, why):
+    author, calls, _, charges = make_author(monkeypatch, reply, '{"datasets":{},"checks":[]}')
+    result = asyncio.run(author(dict(NODE, node="reference_mapping"), no_read))
+    assert result == {"datasets": {}, "checks": []}
+    feedback = calls[1]["messages"][-1]["content"]
+    assert why in feedback and "datasets" in feedback and "checks" in feedback
+    assert charges == [49, 49]
+
+
+def test_failed_candidate_diagnostic_has_position_but_no_raw_values(monkeypatch):
+    author, calls, _, charges = make_author(monkeypatch, "", "{}", '{"private_data":')
+    with pytest.raises(LLMError) as exc:
+        asyncio.run(author(NODE, no_read))
+    assert "无法解析" in str(exc.value) and "private_data" not in str(exc.value)
+    assert "read_source" in calls[-1]["messages"][-1]["content"]
+    assert charges == [49, 49, 49]
+
+
+def test_author_one_trailing_comma_only_preserves_string_and_rejects_other_data(monkeypatch):
+    author, calls, _, _ = make_author(monkeypatch, '{"values":["x,}",2,],}')
+    assert asyncio.run(author(NODE, no_read)) == {"values": ["x,}", 2]}
+    assert len(calls) == 1
+    author, calls, _, _ = make_author(monkeypatch, '{"x":1,"x":2,}', '{"x":1,} {"x":2}', '{"ok":true}')
+    assert asyncio.run(author(NODE, no_read)) == {"ok": True}
+    assert len(calls) == 3
+
+
+def test_return_syntax_location_with_its_own_draft_once(monkeypatch):
+    invalid = '{"a":1 "b":2}'
+    author, calls, _, _ = make_author(monkeypatch, invalid, '{"a":1,"b":2}')
+    result = asyncio.run(author(NODE, no_read))
+    assert result == {"a": 1, "b": 2}
+    retry = calls[1]["messages"]
+    assert retry[-2] == {"role": "assistant", "content": invalid}
+    assert "检查逗号" in retry[-1]["content"] and "从头完整重写" in retry[-1]["content"]
