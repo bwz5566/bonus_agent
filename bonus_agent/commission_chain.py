@@ -44,19 +44,35 @@ CHECKPOINT='commission_checkpoint.json'
 NODE_ORDER=('scope_mapping','reference_mapping','project_policy','coefficient_policy','hold_policy','basis_review','roster','settlement_review')
 
 
-def _adaptive_profile_sources(root):
-    """All shipped executable modules and static policy/route manifests.
-
-    A new shared helper must not silently escape the calculation version
-    fingerprint simply because a manually maintained filename list omitted
-    it. Only the installed packages are included, never case files, user
-    memory, reference answers or the external secrets directory.
+def _adaptive_profile_entries(root):
+    """Discover the executable sources afresh. Use each directory record only
+    during this pass. It already contains Windows file metadata, so another
+    path lookup per file on both sides of every model request is unnecessary.
     """
-    agent=root/'bonus_agent';core=root/'bonus_core'
-    sources={p for package in (agent,core) for p in package.rglob('*.py') if p.is_file()}
-    sources.update(p for p in (agent/'scenarios'/'packs').rglob('*.yaml') if p.is_file())
-    sources.add(agent/'config'/'models.yaml')
-    return sorted(sources)
+    import os
+    from fnmatch import fnmatch
+
+    def scan(folder, pattern):
+        with os.scandir(folder) as entries:
+            for entry in entries:
+                if entry.is_dir(follow_symlinks=False):
+                    yield from scan(entry.path, pattern)
+                elif fnmatch(entry.name, pattern) and entry.is_file():
+                    yield Path(entry.path), entry
+
+    agent = root / 'bonus_agent'
+    sources = {}
+    for folder, pattern in ((agent, '*.py'), (root / 'bonus_core', '*.py'),
+                            (agent / 'scenarios' / 'packs', '*.yaml')):
+        if folder.is_dir():
+            sources.update(scan(folder, pattern))
+    models = agent / 'config' / 'models.yaml'
+    sources[models] = models
+    return sources
+
+
+def _adaptive_profile_sources(root):
+    return sorted(_adaptive_profile_entries(root))
 
 
 def _execution_profile_inputs(mode):
@@ -109,8 +125,13 @@ def model_route_profile(llm,seen=()):
 def execution_stamp(mode):
     # Early detection during model calls, only an optimization. Every money
     # admission/approval/publication gate recomputes the full byte fingerprint.
-    return tuple((str(p),s.st_size,s.st_mtime_ns,s.st_ctime_ns)
-                 for p in _execution_profile_inputs(mode) for s in (p.stat(),))
+    if mode == ADAPTIVE_MODE:
+        entries = _adaptive_profile_entries(Path(__file__).parent.parent)
+        pairs = ((path, entries[path]) for path in sorted(entries))
+    else:
+        pairs = ((path, path) for path in _execution_profile_inputs(mode))
+    return tuple((str(p), s.st_size, s.st_mtime_ns, s.st_ctime_ns)
+                 for p, entry in pairs for s in (entry.stat(),))
 
 
 def require_execution_version(mode,llm,profile,route,stage,*,stamp=None):
