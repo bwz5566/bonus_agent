@@ -27,7 +27,9 @@ from bonus_core.engine.adaptive import ProgramError,Context
 def history_axes(catalog,scope,obligations):
     from bonus_agent.adaptive_compiler import _year_to_object_average,source_aggregates
     definitions={rid:r for rid,r in obligations.items() if r['phase']=='coefficient_policy' and _year_to_object_average(r['quote'])}
-    if not definitions:return None
+    if not definitions:
+        from bonus_agent.answer_history import answered_history_axes
+        return answered_history_axes(catalog,scope,obligations)
     pop=scope['population'];ds=scope['datasets'][pop['dataset']]
     months=[k for k in pop['keys'] if ds['fields'][k]['kind']=='month']
     if len(months)!=1:return None
@@ -147,7 +149,7 @@ def _same_generated_history_core(previous,spec):
     return all(fields[k]==spec['fields'][k] for k in core) and previous.get('rules')==spec['rules'] and previous.get('purpose')==spec['purpose']
 
 
-def prepare_history_contract(cat,inventory,rules,period,scope,reference,*,parent_period=None,normalized_projection=None):
+def prepare_history_contract(cat,inventory,rules,period,scope,reference,*,parent_period=None,normalized_projection=None,allow_answer_history=True):
     """Bind an actual full history or surface a specific missing/conflict.
 
     Full-year selected inputs retain the existing native calculation. A
@@ -158,13 +160,14 @@ def prepare_history_contract(cat,inventory,rules,period,scope,reference,*,parent
     from bonus_agent.adaptive_compiler import _compile_prefix,_empty_fragment
     from bonus_agent.commission_segments import partition_history_where
     w=Period.parse(period);axes=history_axes(cat,scope,rules)
-    if parent_period or not axes or w is None:
+    answered=bool(axes and axes.get('answer_binding'))
+    if parent_period or not axes or w is None or (answered and not allow_answer_history):
         reference.pop('history_contract',None);return None
     main_id=scope['population']['dataset'];main=scope['datasets'][main_id];required=history_months(period)
     program=_compile_prefix(cat,scope['datasets'],scope['population'],_empty_fragment(),period,calculate=False,allow_unbound=True)
     groups,_=program.prepare_population();current=_current_totals([r for rs in groups.values() for r in rs],axes,period)
     if not current:return None  # real zero business is handled by the existing population contract
-    if (w.start.month,w.start.day)==(1,1) and required<=_observed_months(program.sales.rows,axes):
+    if not answered and (w.start.month,w.start.day)==(1,1) and required<=_observed_months(program.sales.rows,axes):
         # Complete ordinary full-window source: keep the existing exact
         # native $population calculation and its previously verified values.
         reference.pop('history_contract',None);return None
@@ -172,10 +175,18 @@ def prepare_history_contract(cat,inventory,rules,period,scope,reference,*,parent
     # If the primary itself contains the true history, preserve its actual
     # eligibility predicates (apart from the selected accounting-window guard).
     elig=partition_history_where(scope['population'],main['fields'],period)
+    if answered and elig!={'op':'ne','args':[{'field':axes['amount']},0]}:
+        # The answer names a particular nonzero population. Do not infer
+        # that another exclusion in the primary population applies to history.
+        reference.pop('history_contract',None)
+        return None
     if elig is not None:
         rows=[r for r in program.sales.rows if program._bool(program.eval(elig,Context(row=r)))]
         if _same_amounts(current,_current_totals(rows,axes,period)):
-            actual_candidates.append({'dataset':main_id,'spec':None,'rows':rows,'where':elig,'months':_observed_months(rows,axes)&required,'sources':main['sources']})
+            # A month with only zero amounts proves source coverage but adds
+            # no activity to any group's denominator.
+            observed_rows=program.sales.rows if answered else rows
+            actual_candidates.append({'dataset':main_id,'spec':None,'rows':rows,'where':elig,'months':_observed_months(observed_rows,axes)&required,'sources':main['sources']})
     # A previously program-generated projection is not a separate authority
     # and must be recomputed from the actual source rather than reused blindly.
     old=reference.pop('history_contract',None)
@@ -183,7 +194,10 @@ def prepare_history_contract(cat,inventory,rules,period,scope,reference,*,parent
         previous=reference['datasets'].get(old['dataset'])
         if previous and previous.get('label')=='真实年初累计出货历史' and old['dataset']=='source_history:'+fingerprint(previous.get('sources'))[:20] and set(previous.get('fields',{}))=={axes['month'],axes['group'],axes['amount']} and previous.get('rules')==axes['definition_rules']:
             reference['datasets'].pop(old['dataset'],None)
-    for spec,unresolved_cells,eligible_history in _candidate_projections(cat,inventory,scope,reference,axes,rules):
+    # An active answer naming the physical primary table cannot be
+    # satisfied by substituting another similarly shaped workbook.
+    projections=[] if answered else _candidate_projections(cat,inventory,scope,reference,axes,rules)
+    for spec,unresolved_cells,eligible_history in projections:
         if unresolved_cells:
             observed.append({'sources':spec['sources'],'error':'实际候选历史列含公式或错误值，须先明确该真实取数来源并核验公式','unresolved_cells':unresolved_cells[:8],'unresolved_count':len(unresolved_cells)})
             continue
