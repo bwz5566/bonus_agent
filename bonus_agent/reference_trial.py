@@ -208,5 +208,15 @@ def answered_trial(stored, state, catalog, reviewer, period):
     trial = lookup_trial(catalog, state.get("specs", {}).get("scope_mapping"),
                          state.get("adaptive_rule_obligation_index", {}), period, record)
     if trial:
+        from bonus_agent.reference_continuity import reference_continuity
+
+        sources = reference_continuity(stored, state, catalog, record)
+        if sources:
+            trial["sources_to_recheck"] = sources
+            trial["instruction"] += (
+                "另逐项核对 sources_to_recheck 中本轮草稿未覆盖的来源。"
+                "这些线索来自同案旧取数、同表规则或下游引用，只按当前条款和原件决定是否仍需使用。"
+                "不得直接照搬旧列、旧关系或重复添加已由其他来源满足的条款。"
+            )
         return {**trial, "prior_round": record["round"], "prior_candidate_digest": record["digest"]}
     return None

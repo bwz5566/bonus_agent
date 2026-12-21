@@ -2264,7 +2264,51 @@ def _wide_budget_month_fields(catalog,data,period):
     return {m:by_month[m] for m in sorted(required)} if required and required<=set(by_month) else {}
 
 
-def source_group_budget_coefficients(catalog,scope,datasets,units,obligations,attributes,schedules,period,program=None,*,wide=False,normalized_month_axis=True):
+def _pivot_sum_budget_field(catalog, data, requested):
+    """Prove a direct SUM numerator, without changing global field aliases.
+
+    Check unbound columns too. A second amount with a different currency or
+    scale makes the short name insufficient, even if only one was projected.
+    """
+    wanted = normalized(requested)
+    if not wanted or not data.get('sources'):
+        return None
+    evidence = []
+    amount = None
+    for src in data['sources']:
+        if src.get('unpivot') or src.get('constants'):
+            return None
+        sheet = catalog.sheet(src)
+        matches = []
+        for index, value in enumerate(sheet.header_values(src), 1):
+            label = normalized(value) if value is not None else ''
+            measure = re.sub(r'^求和[项項]:', '', label)
+            base = re.sub(r'\([^()]*\)$', '', measure)
+            if wanted in (measure, base, base.replace('金额', '额')):
+                matches.append((index, label, measure, base))
+        if len(matches) != 1:
+            return None
+        index, label, measure, base = matches[0]
+        if (measure == label or not base or measure not in (base, base + '(本位币)')
+                or normalized(sheet.header_label(src, index, verify=True)) != label):
+            return None
+        col = get_column_letter(index)
+        fields = [name for name, binding in src['columns'].items()
+                  if (binding.get('column') if isinstance(binding, dict) else binding) == col]
+        if len(fields) != 1 or (amount is not None and amount != fields[0]):
+            return None
+        amount = fields[0]
+        spec = data['fields'][amount]
+        if (src['columns'][amount] != col or spec['kind'] != 'money'
+                or spec.get('unit', 'raw') != 'raw'):
+            return None
+        evidence.append({'sheet': src['sheet'], 'column': col, 'label': label})
+    if len({item['label'] for item in evidence}) != 1:
+        return None
+    return amount, evidence
+
+
+def source_group_budget_coefficients(catalog,scope,datasets,units,obligations,attributes,schedules,period,program=None,*,wide=False,normalized_month_axis=True,pivot_sum_headers=True):
     """Compile an explicit grouped-actual / uniquely bound budget definition.
 
     This recognises a source grammar, not a business dataset or set of
@@ -2357,6 +2401,10 @@ def source_group_budget_coefficients(catalog,scope,datasets,units,obligations,at
     metrics={};compiled={};covered=set()
     for rid,m in definitions.items():
         amount=raw_field(m[2],money=True)
+        pivot_evidence=None
+        if pivot_sum_headers and not amount and not aliases.get(normalized(m[2])):
+            if pivot:=_pivot_sum_budget_field(catalog,ds,m[2]):
+                amount,pivot_evidence=pivot
         if not amount:continue
         source=units[obligations[rid]['unit']]['text'];subject=normalized(source.split('|',1)[0]);prefix=re.split(r'达成(?:率|比例)?',subject,maxsplit=1)[0]
         if not prefix or prefix==subject:continue
@@ -2407,6 +2455,7 @@ def source_group_budget_coefficients(catalog,scope,datasets,units,obligations,at
         metrics[ratio]=node(subject,operation('if',missing,None,operation('div',ref(total),ref(denom))),[rid,*zero])
         metrics[factor]=node(f'{prefix}达成系数',operation('if',operation('is_missing',ref(ratio)),{'num':str(fallback)},{'tier':{'schedule':sid,'value':ref(ratio),'output':'rate'}}),[rid,*zero,*schedules[sid].get('rules',[])])
         compiled[rid]={'prefix':prefix,'metrics':(total,denom,ratio,factor),'fallback':fallback,'schedule':sid,'dimensions':dims,'budget_dataset':name,'budget_match':original_match,'casefold_evidence':casefold_evidence,'amount_field':amount}
+        if pivot_evidence:compiled[rid]['pivot_sum_source']=pivot_evidence
         if month_fields:compiled[rid]['actual_wide_month_fields']=month_fields
         if relation.get('derived_from_explicit_dimensions'):compiled[rid]['derived_reference_relation']=relation
         covered.add(rid)
@@ -2433,7 +2482,7 @@ def source_group_budget_coefficients(catalog,scope,datasets,units,obligations,at
     return metrics,covered,{rid:{**v,'fallback':str(v['fallback'])} for rid,v in compiled.items()}
 
 
-def verify_explicit_group_scope(catalog,scope,obligations,metrics,financial_ids):
+def verify_explicit_group_scope(catalog,scope,obligations,metrics,financial_ids,*,pivot_sum_headers=True):
     """Reject a project-only total masquerading as a real group amount.
 
     Even when an ambiguous reference table prevents the deterministic
@@ -2455,6 +2504,8 @@ def verify_explicit_group_scope(catalog,scope,obligations,metrics,financial_ids)
         else:
             if set(dims)==set(pop['keys']):continue
             raw={f for f,names in physical.items() if main['fields'][f]['kind']=='money' and any(normalized(definition[2]) in (label,re.sub(r'\([^)]*\)$','',label),re.sub(r'\([^)]*\)$','',label).replace('金额','额')) for label in names)}
+            if pivot_sum_headers and not raw and (pivot:=_pivot_sum_budget_field(catalog,main,definition[2])):
+                raw.add(pivot[0])
             for mid,m in metrics.items():
                 q=m.get('expr',{}).get('query',{}) if isinstance(m.get('expr'),dict) else {}
                 if mid not in financial_ids or rid not in m.get('rules',[]) or q.get('dataset')!='$project' or q.get('aggregate')!='sum' or not isinstance(q.get('value'),dict) or q['value'].get('field') not in raw:continue
@@ -5263,9 +5314,9 @@ def replay_basis(catalog,saved,period):
     if any(parts['coefficient_policy']['metrics'].get(k)!=v for k,v in expected_history.items()):
         raise ProgramError('已保存客户/主对象历史平均指标与实际原文明示窗口、金额及活动月份定义不一致',owner='coefficient_policy',kind='coverage')
     budget_source_version=saved.get('group_budget_source_version')
-    if budget_source_version not in (None,'actual_normalized_month_budget_v1'):
+    if budget_source_version not in (None,'actual_normalized_month_budget_v1','actual_pivot_sum_budget_v2'):
         raise ProgramError('已保存月度预算来源证据版本不可识别',owner='coefficient_policy',kind='coverage')
-    grouped,_,grouped_proof=source_group_budget_coefficients(catalog,scope,datasets,units,obligations,attrs,parts['coefficient_policy']['schedules'],period,scope_probe,wide=saved.get('source_semantic_version') in ('actual_source_effects_v10','actual_source_effects_v11','actual_source_effects_v12','actual_source_effects_v13','actual_source_effects_v14','actual_source_effects_v15','actual_source_effects_v16','actual_source_effects_v17','actual_source_effects_v18'),normalized_month_axis=budget_source_version=='actual_normalized_month_budget_v1')
+    grouped,_,grouped_proof=source_group_budget_coefficients(catalog,scope,datasets,units,obligations,attrs,parts['coefficient_policy']['schedules'],period,scope_probe,wide=saved.get('source_semantic_version') in ('actual_source_effects_v10','actual_source_effects_v11','actual_source_effects_v12','actual_source_effects_v13','actual_source_effects_v14','actual_source_effects_v15','actual_source_effects_v16','actual_source_effects_v17','actual_source_effects_v18'),normalized_month_axis=budget_source_version is not None,pivot_sum_headers=budget_source_version=='actual_pivot_sum_budget_v2')
     if any(parts['coefficient_policy']['metrics'].get(k)!=v for k,v in grouped.items()):
         raise ProgramError('已保存分组销售及预算系数未使用实际原文分组和唯一参考关系',owner='coefficient_policy',kind='coverage')
     adjustments,_,_=source_reference_adjustments(catalog,scope,datasets,units,obligations,expected_history,parts['coefficient_policy']['schedules'],period=period,registered_list_membership=registered_list_enabled,distinct_detail_snapshots=amount_closure_enabled)
@@ -5347,7 +5398,7 @@ def replay_basis(catalog,saved,period):
     if missing_factors:
         raise ProgramError('参考比例已产生正确系数，但没有进入最终资金公式，不能用原始比例代替扣减系数。',owner='hold_policy',kind='coverage',rules=sorted(missing_factors),details={'failure_code':'reference_factor_unused','actual_factor_ids':missing_factors})
     if saved.get('source_semantic_version') in ('actual_source_effects_v10','actual_source_effects_v11','actual_source_effects_v12','actual_source_effects_v13','actual_source_effects_v14','actual_source_effects_v15','actual_source_effects_v16','actual_source_effects_v17','actual_source_effects_v18'):
-        verify_explicit_group_scope(catalog,scope,obligations,p.metrics,financial_ids)
+        verify_explicit_group_scope(catalog,scope,obligations,p.metrics,financial_ids,pivot_sum_headers=budget_source_version=='actual_pivot_sum_budget_v2')
     verify_progressive_amounts(p.metrics,fragment['schedules'],obligations,financial_ids=financial_ids,catalog=catalog)
     unused=[v['metrics'][3] for v in grouped_proof.values() if v['metrics'][3] not in financial_ids]
     if unused:raise ProgramError(f'原文明示的分组达成系数未进入实际资金计算：{unused}',owner='hold_policy',kind='coverage')
@@ -6767,6 +6818,12 @@ class AdaptiveCompiler:
             else:
                 if binding_only:self.event('adaptive/hold_policy/direct_funding_summary_requirements',True,{'actual_rules':{rid:phase_rules[rid]['quote'] for rid in binding_only},'action':'全批总额、资金闭合及明确唯一末端舍入由实际资金图和引擎验证，不在每名员工的计算组重复声明终点或整批合计'})
                 merged=self._compile_phase(phase,{rid:r for rid,r in phase_rules.items() if rid not in binding_only},rules,units,datasets,scope,aggregate)
+            if phase=='coefficient_policy':
+                # Keep unaffected and historical contracts on their original evidence rules.
+                budget=self.state.get('specs',{}).get('adaptive/coefficient_policy/source_group_budget',{})
+                if any(b.get('pivot_sum_source') and b['metrics'][0] in merged['metrics']
+                       for b in budget.get('bindings',{}).values()):
+                    semantic_meta['group_budget_source_version']='actual_pivot_sum_budget_v2'
             if phase=='hold_policy' and source_funding is None:
                 combined=deepcopy(aggregate);_merge_fragment(combined,merged,phase)
                 def complete_funding(v):
