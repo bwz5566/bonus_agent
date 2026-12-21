@@ -137,7 +137,8 @@ def test_agent_takes_over_real_server_when_chat_exits(tmp_path):
 
 
 @pytest.mark.parametrize(
-    "cause,reason", [("unknown", "usage_unknown"), ("limit", "budget"), ("model", "model")]
+    "cause,reason", [("unknown", "usage_unknown"), ("limit", "budget"), ("model", "model"),
+                     ("time", "window"), ("input", "context")]
 )
 def test_worker_notifies_only_its_pending_dispatch_node(tmp_path, cause, reason):
     from bonus_agent.llm import LLMError
@@ -163,6 +164,12 @@ def test_worker_notifies_only_its_pending_dispatch_node(tmp_path, cause, reason)
             journal.reserve(1050)
         elif cause == "unknown":
             journal.reserve(42)
+        elif cause == "time":
+            from bonus_agent.node_author import NodeWindowError
+            raise NodeWindowError("sensitive material")
+        elif cause == "input":
+            from bonus_agent.context import ContextBudgetError
+            raise ContextBudgetError("sensitive material")
         raise LLMError("sensitive material")
 
     with Journal(tmp_path, "x", 100) as journal:

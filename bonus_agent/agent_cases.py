@@ -464,17 +464,28 @@ class AgentCases:
             revision["id"] != fixed.get("revision_id") or revision.get("status") == "REVISION_PENDING"
         ):
             state = "REVISION_PENDING"
-        elif state in ("OK", "AWAITING_TOTAL_CONFIRMATION"):
+        elif state in ("OK", "AWAITING_TOTAL_CONFIRMATION", "APPROVED"):
             try:
                 cr.validate_current(out, obj, final=state == "OK")
             except cs.ConfirmError as err:
                 return dict(result, status="NEEDS_RECHECK", next_action=str(err))
-            if state == "AWAITING_TOTAL_CONFIRMATION":
+            # Approval is committed after the calculation round. A stop or
+            # restart in between leaves that immutable round at AWAITING.
+            if state != "OK" and fixed and (fixed.get("status") == "APPROVED" or state == "APPROVED"):
+                from bonus_agent.commission_chain import execution_profile, prior_approved_basis
+
+                if (fixed.get("status") != "APPROVED" or not last.get("source_inputs")
+                        or not cr.approval_matches(fixed) or not prior_approved_basis(fixed, obj)
+                        or fixed.get("profile") != execution_profile(fixed.get("mode", "sales_commission_v1"))):
+                    return dict(result, status="NEEDS_RECHECK",
+                                next_action="本版总额确认记录与当前程序或核算依据不一致，请先重新核验。")
+                state = "APPROVED"
+            elif state == "AWAITING_TOTAL_CONFIRMATION":
                 result.update(_pending_approval(obj))
         if waiting and state not in ("REVISION_PENDING", "OK", "AWAITING_TOTAL_CONFIRMATION"):
             state = "NEEDS_CONFIRMATION"
             result["pending"] = len(waiting)
-        elif task.get("status") == "interrupted" and state not in ("OK", "AWAITING_TOTAL_CONFIRMATION"):
+        elif task.get("status") == "interrupted" and state not in ("OK", "AWAITING_TOTAL_CONFIRMATION", "APPROVED"):
             state = "INTERRUPTED"
         elif state == "NEEDS_CONFIRMATION":
             state = "READY_TO_RESUME"
@@ -485,6 +496,7 @@ class AgentCases:
             "NEEDS_CONFIRMATION": "读取当前问题，请用户核对业务口径。",
             "READY_TO_RESUME": "已收到答复。用户要求继续时用当前版本调用 bonus_resume。",
             "AWAITING_TOTAL_CONFIRMATION": "请用户在网页核对并确认总额。",
+            "APPROVED": "本版总额已确认。用户要求继续时用当前版本调用 bonus_resume，无需重复确认。",
             "FAILED": "先查看诊断和证据，避免重复提交相同尝试。",
             "INTERRUPTED": "上次作业中断，可从已保存的检查点继续。",
         }.get(state, "从当前材料和已保存的节点开始或继续。")

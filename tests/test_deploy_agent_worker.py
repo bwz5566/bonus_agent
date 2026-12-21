@@ -79,6 +79,7 @@ def test_check_only_and_apply(site, monkeypatch, capsys):
         "User=ai" in service
         and "--watch" in service
         and "--author-limit 120000" in service
+        and "--author-thinking" not in service
     )
     assert "UnsetEnvironment=BONUS_DECISION_TOKEN BONUS_OPENWEBUI_USER_ID" in service
     assert "18081" not in service and "listen" not in service.lower()
@@ -123,7 +124,7 @@ def test_wrong_port_and_directory_fail_closed(site):
 
 def test_failure_restores_previous_unit_files(site, monkeypatch):
     _, units, _, _ = site
-    assert deploy.main(["--apply", "--author-limit", "300"]) == 0
+    assert deploy.main(["--apply", "--author-limit", "300", "--author-thinking", "repair"]) == 0
     before = {p: p.read_bytes() for p in units.rglob("*") if p.is_file()}
 
     def fail(service):
@@ -131,7 +132,7 @@ def test_failure_restores_previous_unit_files(site, monkeypatch):
             raise deploy.Blocked("worker unavailable")
 
     monkeypatch.setattr(deploy, "wait_ready", fail)
-    assert deploy.main(["--apply", "--author-limit", "400"]) != 0
+    assert deploy.main(["--apply", "--author-limit", "400", "--author-thinking", "adaptive"]) != 0
     assert {p: p.read_bytes() for p in units.rglob("*") if p.is_file()} == before
 
 
@@ -173,3 +174,64 @@ def test_explicit_limit_and_repeat_update(site):
     assert len([cmd for cmd in commands if cmd[0] == "install"]) == 3
     dispatch = units / (deploy.SERVER + ".d") / "worker-dispatch.env"
     assert "BONUS_AGENT_DISPATCH=1" in dispatch.read_text()
+
+
+@pytest.mark.parametrize("mode", ["repair", "adaptive"])
+def test_preserve_explicit_thinking_on_upgrade_until_disabled(site, mode, capsys):
+    data, units, _, commands = site
+    worker = units / deploy.WORKER
+    apply = ["--apply", "--author-limit", "300"]
+    assert deploy.main(["--author-thinking", mode]) == 0
+    assert not commands and not worker.exists()
+    assert deploy.main(apply + ["--author-thinking", mode]) == 0
+    first = worker.read_bytes()
+    assert f"--author-thinking {mode}".encode() in first
+    commands.clear()
+    capsys.readouterr()
+    assert deploy.main([]) == 0
+    assert not commands and mode in capsys.readouterr().out
+    assert deploy.main(apply) == 0
+    assert worker.read_bytes() == first
+    assert not any(c[0] == "install" for c in commands)
+    assert deploy.main(["--apply", "--author-limit", "600"]) == 0
+    assert worker.read_bytes() == first.replace(b"--author-limit 300", b"--author-limit 600")
+    assert deploy.main(apply + ["--author-thinking", "off"]) == 0
+    assert worker.read_text(encoding="utf8") == deploy.units("ai", data, 300)[worker]
+    assert deploy.main(apply) == 0
+    assert "--author-thinking" not in worker.read_text(encoding="utf8")
+
+
+def test_reject_unrecognized_thinking_and_edited_managed_unit(site, capsys):
+    data, units, _, commands = site
+    worker = units / deploy.WORKER
+    apply = ["--apply", "--author-limit", "300"]
+    with pytest.raises(SystemExit):
+        deploy.main(apply + ["--author-thinking", "always"])
+    with pytest.raises(deploy.Blocked):
+        deploy.units("ai", data, 300, "off\nExecStart=unexpected")
+    assert not commands and not worker.exists()
+    edited = deploy.units("ai", data, 300)[worker].replace(
+        "--watch", "--watch --author-thinking repair --author-thinking private"
+    )
+    worker.write_text(edited, encoding="utf8")
+    assert deploy.main(apply) == 1
+    assert not commands and worker.read_text(encoding="utf8") == edited
+    captured = capsys.readouterr()
+    assert "private" not in captured.err + captured.out
+
+
+def test_concurrent_thinking_change_during_sudo_is_not_overwritten(site, monkeypatch):
+    data, units, _, commands = site
+    worker = units / deploy.WORKER
+    apply = ["--apply", "--author-limit", "300"]
+    assert deploy.main(apply) == 0
+    commands.clear()
+    newer = deploy.units("ai", data, 300, "adaptive")[worker]
+
+    def authenticate(*args, **kwargs):
+        worker.write_text(newer, encoding="utf8")
+        return subprocess.CompletedProcess([], 0)
+
+    monkeypatch.setattr(subprocess, "run", authenticate)
+    assert deploy.main(apply) == 1
+    assert not commands and worker.read_text(encoding="utf8") == newer

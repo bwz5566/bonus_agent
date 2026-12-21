@@ -554,10 +554,16 @@ class Driver:
                         ):
                             raise
                     if self.worker_id and node.get("run_id") == run and node.get("node_id"):
+                        from bonus_agent.context import ContextBudgetError
                         from bonus_agent.llm import LLMError, RunBudgetError
+                        from bonus_agent.node_author import NodeWindowError
 
                         if self.log.data["reserved"]:
                             reason = "usage_unknown"
+                        elif isinstance(exc, NodeWindowError):
+                            reason = "window"
+                        elif isinstance(exc, ContextBudgetError):
+                            reason = "context"
                         elif isinstance(exc, (BudgetPause, RunBudgetError)):
                             reason = "budget"
                         elif isinstance(exc, DuplicatePause):
@@ -594,11 +600,29 @@ class Driver:
 
 
 def build_author(args, journal):
-    from bonus_agent.llm import LLM
+    from bonus_agent.llm import LLM, load_config
     from bonus_agent.node_author import NodeAuthor
 
+    mode = getattr(args, "author_thinking", "off")
+    config = load_config()
+    primary = LLM.from_config(args.model, config, _auxiliary=True)
+    reasoner = None
+    if mode != "off":
+        # Load just the approved author route. Do not import the server's
+        # reviewer, repair fallback or control flow into this process.
+        spec = config["models"][primary.name]
+        name = spec.get("think_model") or primary.name
+        target = config["models"].get(name)
+        if not target or target.get("provider") != spec["provider"]:
+            raise Pause("编制思考模型必须已配置，且与主模型使用同一供应商。")
+        reasoner = primary if name == primary.name else LLM.from_config(name, config, _auxiliary=True)
+        if not reasoner.can_think or reasoner.base_url != primary.base_url:
+            raise Pause("请为编制配置同一接口下可以开启思考的模型。")
+
     return NodeAuthor(
-        LLM.from_config(args.model, _auxiliary=True), reserve=journal.reserve, settle=journal.settle
+        primary, reserve=journal.reserve, settle=journal.settle,
+        thinking=mode, reasoner=reasoner,
+        report_route=lambda **info: event(case=journal.cid, status="AUTHOR_PLAN", **info),
     )
 
 
@@ -726,9 +750,10 @@ async def safe_session(args, cid, run_id=None):
             if isinstance(exc, (LLMError, RunBudgetError))
             else "请检查运行环境、网络与本案服务状态。"
         )
-        from bonus_agent.node_author import CandidateError
+        from bonus_agent.context import ContextBudgetError
+        from bonus_agent.node_author import CandidateError, NodeWindowError
 
-        if isinstance(exc, CandidateError):
+        if isinstance(exc, (CandidateError, NodeWindowError, ContextBudgetError)):
             reason = str(exc)
         event(case=cid, status="PAUSED", failure=type(exc).__name__, reason=reason)
     return "PAUSED"
@@ -748,6 +773,8 @@ def main():
         help="仅跟随本案已启动的外部任务，业务确认时只读等待，适用于未启用常驻派发的服务",
     )
     parser.add_argument("--model", default="deepseek-flash")
+    parser.add_argument("--author-thinking", choices=("off", "repair", "adaptive"), default="off",
+                        help="外部编制思考模式。repair 处理业务反例，adaptive 也处理复杂公式和答复绑定。")
     parser.add_argument("--author-limit", type=int, required=True, help="每案本地累计编制 token 额度")
     parser.add_argument("--state-dir", type=Path, default=Path.home() / ".bonus-agent" / "workers")
     parser.add_argument("--url", default="http://127.0.0.1:18080/mcp")

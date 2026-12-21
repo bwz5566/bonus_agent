@@ -16,11 +16,22 @@ from collections.abc import Awaitable, Callable
 
 from bonus_agent.adaptive_limits import next_output_floor, request_allowance
 from bonus_agent.agent_transport import TransportError
+from bonus_agent.context import ContextBudgetError
 from bonus_agent.llm import LLM, LLMError, NODE_REQUEST_LIMITS, RunBudgetError, _remove_json_trailing_commas
 from bonus_agent.recovery import RunBudget
 from bonus_agent.source_address_hints import (
     REFERENCE_ADVICE, REFERENCE_QUERY_HELP, SCOPE_ADVICE, addressed_rules, matched_addresses,
 )
+
+
+class NodeWindowError(RunBudgetError):
+    """An external node lacks time for this request, regardless of token balance."""
+
+
+# When the provider specifies no minimum, leave a practical response window
+# for thinking instead of starting a billable request in a node's last seconds.
+def _minimum_seconds(model, think):
+    return model.min_request_seconds or (60 if think else 0)
 
 
 class _DispatchBudget(RunBudget):
@@ -31,18 +42,26 @@ class _DispatchBudget(RunBudget):
         self._reserve = reserve
         self._settle = settle
         self.node_deadline = None
+        self.thinking = False
 
     def request_timeout(self, requested):
         seconds = super().request_timeout(requested)
         if self.node_deadline is not None:
             seconds = min(seconds, self.node_deadline - time.monotonic())
             if seconds <= 0:
-                raise RunBudgetError("节点已经到期，停止发送请求。")
+                raise NodeWindowError("节点已经到期，停止发送请求。")
         return seconds
+
+    def ensure_request_window(self, llm):
+        super().ensure_request_window(llm)
+        # This local budget has no job wall limit. The remote node does.
+        limits = NODE_REQUEST_LIMITS.get()
+        if limits and self.request_timeout(limits[0]) < _minimum_seconds(llm, self.thinking):
+            raise NodeWindowError("节点剩余时间不足以完成本次编制，未发送请求。")
 
     def reserve(self, llm, input_tokens, output_tokens):
         if self.node_deadline is not None and time.monotonic() >= self.node_deadline:
-            raise RunBudgetError("节点已经到期，未预留新请求。")
+            raise NodeWindowError("节点已经到期，未预留新请求。")
         seq = super().reserve(llm, input_tokens, output_tokens)
         try:
             self._reserve(input_tokens + output_tokens)
@@ -88,6 +107,82 @@ _WINDOW_GUIDE = (
 
 def _metric_group(name):
     return bool(re.fullmatch(r"adaptive/(?:project|coefficient|hold)_policy/group/[^/]+", name))
+
+
+def _current_failure(packet):
+    """Only read a server diagnostic. Source rows, quotes and prior plans are data."""
+    item = packet.get("specific_counterexample")
+    if isinstance(item, str):
+        try:
+            item = json.loads(item)
+        except (ValueError, RecursionError):
+            return {}
+    return item if isinstance(item, dict) else {}
+
+
+def _diagnostic_parts(name, packet):
+    owner = packet.get("responsible_phase", name)
+    plan = packet.get("repair_plan")
+    plan = plan if isinstance(plan, dict) and plan.get("responsible_phase") == owner else {}
+    failure = _current_failure(packet)
+    if failure.get("owner") != owner:
+        failure = {}
+    details = failure.get("details")
+    details = details if isinstance(details, dict) else {}
+    code = plan.get("failure_code") or details.get("failure_code")
+    return failure, details, code
+
+
+def _thinking_reason(mode, name, packet, required):
+    if mode == "off" or packet.get("current_node", name) != name:
+        return None
+    failure, details, code = _diagnostic_parts(name, packet)
+    # A larger reasoning model does not fix a rejected JSON envelope or a
+    # query operator spelling. Use the existing bounded syntax correction.
+    if (details.get("review_protocol") or details.get("query_match_comparison")
+            or code in ("review_protocol", "query_match_comparison", "operator_arity")):
+        return None
+    if (isinstance(code, str) and code not in ("", "other", "contract", "material_unreadable")
+            or failure.get("kind") in ("check", "coverage", "duplicate", "binding", "balance", "arithmetic", "data")
+            or {"target", "key", "actual_matches"} <= details.keys()
+            or {"first", "second", "key"} <= details.keys()
+            or any(details.get(key) for key in ("root_evidence", "prior_failed_round", "available_datasets"))):
+        return "counterexample"
+    data = packet.get("input")
+    if not isinstance(data, dict):
+        return None
+    if name in ("award/goal", "award/binding", "award/formula"):
+        # The independent award planner sends a verified correction draft
+        # inside this stage's input, not in the commission repair envelope.
+        repair = data.get("correct")
+        if (isinstance(repair, dict) and repair.get("evidence")
+                and type(repair.get("attempt")) is int and repair["attempt"] >= 1
+                and "previous" in repair and isinstance(repair.get("counterexample"), dict)
+                and repair["counterexample"]):
+            return "award_correction"
+        if (mode == "adaptive" and name == "award/formula"
+                and {"binding", "selected", "profile"} <= data.keys()):
+            return "award_formula"
+    if (re.fullmatch(r"adaptive/rule_ownership/[^/]+", name)
+            and {"failed_phase", "concrete_failure", "missing_rules", "phase_boundaries"} <= data.keys()):
+        return "rule_ownership"
+    if _metric_group(name):
+        replan = data.get("replan_evidence")
+        if isinstance(replan, dict) and replan.get("identified"):
+            return "formula_replan"
+        if mode == "adaptive" and {"group", "rules", "data_contracts", "project_keys"} <= data.keys():
+            return "formula"
+    if mode == "adaptive" and (
+        name == "adaptive/roster/person_plan"
+        and {"rules", "data_contracts", "approved_contribution_relation"} <= data.keys()
+        or re.fullmatch(r"adaptive/roster/role_group/[^/]+", name)
+        and {"group", "project_keys", "data_contracts", "metric_ids"} <= data.keys()
+    ):
+        return "allocation_formula"
+    if (mode == "adaptive" and name == "reference_mapping" and required
+            and "already_bound" in data and "population" in data):
+        return "answer_binding"
+    return None
 
 
 def _needs_window_hint(packet):
@@ -375,30 +470,62 @@ class NodeAuthor:
         max_reads: int = 6,
         max_output_tokens: int = 32768,
         timeout: float = 360,
+        thinking: str = "off",
+        reasoner: LLM | None = None,
+        report_route: Callable[..., None] | None = None,
     ):
         if max_reads < 0 or max_output_tokens < 1 or not math.isfinite(timeout) or timeout <= 0:
             raise ValueError("请检查 Agent 节点的原件读取次数、输出和超时设置。")
         if llm.run_budget is not None:
             raise ValueError("每个 Agent 须使用独立模型客户端，不能复用其他作业的预算。")
+        if thinking not in ("off", "repair", "adaptive"):
+            raise ValueError("未知的编制思考模式。")
+        if thinking != "off" and (
+            not reasoner or not reasoner.can_think or reasoner.base_url != llm.base_url
+            or reasoner.run_budget is not None or reasoner.think_llm is not None or llm.think_llm is not None
+        ):
+            raise ValueError("思考须使用独立、同接口、无二次转发的编制客户端。")
+        self.thinking, self.reasoner, self.report_route = thinking, reasoner, report_route
         self.llm = llm
         self.budget = _DispatchBudget(llm, reserve, settle).bind(llm)
+        if thinking != "off":
+            self.budget.bind(reasoner)
         self.max_reads = max_reads
         self.max_output_tokens = max_output_tokens
         self.timeout = timeout
 
-    def _generate(self, messages, output):
-        timeout = self.budget.request_timeout(self.timeout)
+    def _select(self, reason, primary_only):
+        if not reason:
+            return self.llm, False, "ordinary"
+        target = self.reasoner
+        if not primary_only:
+            window = self.budget.request_timeout(min(self.timeout, target.think_timeout))
+            if window >= _minimum_seconds(target, True):
+                return target, True, reason
+        # Decide before any provider call. Never change models after an
+        # uncertain charge, cancellation or transport failure.
+        window = self.budget.request_timeout(min(self.timeout, self.llm.think_timeout))
+        if (target is self.llm or not self.llm.can_think
+                or window < _minimum_seconds(self.llm, True)):
+            raise NodeWindowError("当前节点剩余时间不足以完成思考，未发送请求。")
+        return self.llm, True, "input_window" if primary_only else "short_window"
+
+    def _generate(self, messages, output, model, think):
+        requested = min(self.timeout, model.think_timeout) if think else self.timeout
+        timeout = self.budget.request_timeout(requested)
+        self.budget.thinking = think
         token = NODE_REQUEST_LIMITS.set((timeout, output, "adaptive_progress_window"))
         try:
-            return self.llm.chat(messages, json_out=True, max_tokens=output, think=False)
+            return model.chat(messages, json_out=True, max_tokens=output, think=think)
         finally:
             NODE_REQUEST_LIMITS.reset(token)
+            self.budget.thinking = False
 
-    async def _complete(self, messages, output):
+    async def _complete(self, messages, output, model, think):
         # Cancellation cannot stop an in-flight SDK request. Keep the journal
         # writer lock until the provider usage (or unknown charge) is recorded.
         # A raw executor future also survives shutdown cancelling other tasks.
-        future = asyncio.get_running_loop().run_in_executor(None, self._generate, list(messages), output)
+        future = asyncio.get_running_loop().run_in_executor(None, self._generate, list(messages), output, model, think)
         try:
             return await asyncio.shield(future)
         except asyncio.CancelledError:
@@ -455,31 +582,47 @@ class NodeAuthor:
         metric_group = _metric_group(node["node"])
         if metric_group and _needs_window_hint(packet):
             messages.append({"role": "user", "content": _QUERY_GUIDE + _WINDOW_GUIDE})
-        query_retry = metric_group and "query_match_comparison" not in messages[1]["content"]
+        query_retry = metric_group and _diagnostic_parts(node["node"], packet)[2] != "query_match_comparison"
         coverage_retry = False
         seen = set()
         floor = errors = 0
+        reason = _thinking_reason(self.thinking, node["node"], packet, required)
+        format_only = primary_only = False
         while True:
+            self.budget.node_deadline = await before_request() if before_request else None
+            model, think, route = self._select(None if format_only else reason, primary_only)
             _, output = request_allowance(
-                self.llm,
-                think=False,
+                model,
+                think=think,
                 semantic=False,
                 packet={"messages": messages},
                 length_floor=floor,
             )
             output = min(output, self.max_output_tokens)
-            self.budget.node_deadline = await before_request() if before_request else None
+            if self.report_route and self.thinking != "off":
+                self.report_route(node=node["node"], model=model.model, thinking=think,
+                                  route="format" if format_only else route, max_output=output)
             try:
-                text = await self._complete(messages, output)
+                text = await self._complete(messages, output, model, think)
+            except ContextBudgetError as exc:
+                # Additional source pages can fit the primary but exceed
+                # the reasoner's configured input cap. Keep every page. Only
+                # the local, pre-transport guard may trigger this handoff.
+                if (model is self.llm or not self.llm.can_think or primary_only
+                        or not exc.details.get("request_not_sent")
+                        or model.last_call.get("status") != "context_blocked"):
+                    raise
+                primary_only = True
+                continue
             except RunBudgetError:
                 raise
             except LLMError:
-                if self.llm.last_call.get("finish_reason") != "length" or output >= self.max_output_tokens:
+                if model.last_call.get("finish_reason") != "length" or output >= self.max_output_tokens:
                     raise
                 floor = next_output_floor(output)
                 _, larger = request_allowance(
-                    self.llm,
-                    think=False,
+                    model,
+                    think=think,
                     semantic=False,
                     packet={"messages": messages},
                     length_floor=floor,
@@ -493,11 +636,17 @@ class NodeAuthor:
                     }
                 )
                 continue
+            # An actual truncation keeps its larger ceiling through the
+            # retry only. Do not carry it to every subsequent source read.
+            if self.thinking != "off":
+                floor = 0
+            format_only = False
             try:
                 candidate = _decode(text)
                 if "read_source" not in candidate:
                     if query_retry and not candidate.get("questions") and _non_native_match(candidate.get("metrics")):
                         query_retry = False
+                        format_only = self.thinking != "off"
                         messages.extend([
                             {"role": "assistant", "content": text},
                             {"role": "user", "content": (
@@ -513,6 +662,8 @@ class NodeAuthor:
                         # One focused retry. The canonical server still gets
                         # the final candidate for full validation and review.
                         coverage_retry = True
+                        if self.thinking != "off":
+                            reason = "missing_binding"
                         messages.extend([
                             {"role": "assistant", "content": text},
                             {"role": "user", "content": (
@@ -538,6 +689,7 @@ class NodeAuthor:
                     # input packet. Return it to this same author only, never
                     # to logs or the service, and keep the recovery bounded.
                     if isinstance(text, str) and text.strip() and len(text) <= 8192:
+                        format_only = self.thinking != "off"
                         messages.append({"role": "assistant", "content": text})
                         feedback += "仅将上一条模型输出作为待纠正的草稿。保留有依据的字段，从头完整重写，不要续写片段。"
                     feedback += _format_hint(node["node"])
