@@ -206,9 +206,13 @@ def install(app, service, account, token):
         return await invoke(cases.status, case_id)
 
     @server.tool(structured_output=True)
-    async def bonus_inspect_materials(case_id: str) -> dict[str, Any]:
-        """查看已授权案卷的输入清单、大小和内容指纹，不读取参考答案。"""
-        return await invoke(cases.operate, case_id, "inspect")
+    async def bonus_inspect_materials(
+        case_id: str, version: str = "", previous_case_id: str = "", previous_version: str = ""
+    ) -> dict[str, Any]:
+        """查有效输入清单。用户指定对照案时传 previous_case_id 和双方版本，在计算前按内容比较改名、变化、重复和单方文件。previous_only 只提示核对，不自动套用历史口径。"""
+        if previous_case_id or previous_version:
+            return await invoke(cases.compare_inputs, case_id, version, previous_case_id, previous_version)
+        return await invoke(cases.operate, case_id, "inspect", version)
 
     @server.tool(structured_output=True)
     async def bonus_attach_materials(

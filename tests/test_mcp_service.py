@@ -622,3 +622,61 @@ def test_failure_proposal_needs_a_new_verified_round(pair, tmp_path):
         revision_id=pending["revision_id"],
     )
     assert review["verified"] and review["revision_status"] == "OK"
+
+
+def test_preflight_material_delta_does_not_finalize_or_reveal_answers(pair, monkeypatch):
+    peer, post, state = pair
+    previous = attach(peer, new(peer, "previous"))
+    current = new(peer, "current")
+    old = current["version"]
+    current = peer.call(
+        "bonus_attach_materials", case_id=current["case_id"], version=old,
+        name="renamed.md", content_base64=base64.b64encode(b"test").decode(),
+    )
+    previous = peer.call(
+        "bonus_attach_materials", case_id=previous["case_id"], version=previous["version"],
+        name="scope.md", content_base64=base64.b64encode(b"previous scope").decode(),
+    )
+    d = state.store.dir(previous["case_id"])
+    (d / "expected").mkdir(exist_ok=True)
+    (d / "expected" / "never-disclose.md").write_text("private-answer", encoding="utf8")
+    args = dict(case_id=current["case_id"], version=current["version"],
+                previous_case_id=previous["case_id"], previous_version=previous["version"])
+    tool = "bonus_inspect_materials"
+    result = peer.call(tool, **args)
+    assert result["comparison"]["renamed"] == [{"previous": "rules.md", "current": "renamed.md"}]
+    assert result["comparison"]["previous_only"] == ["scope.md"]
+    assert result["comparison"]["current_only"] == []
+    assert "never-disclose" not in str(result) and "private-answer" not in str(result)
+    for case in (previous, current):
+        st = peer.call("bonus_status", case_id=case["case_id"])
+        assert st["status"] == "NEEDS_MATERIAL_CONFIRMATION" and st["version"] == case["version"]
+        assert not state.service.task(case["case_id"])
+    for change in ({"version": old}, {"previous_version": ""}, {"previous_version": "old"}):
+        assert "版本" in peer.call(tool, **{**args, **change}, error=True)
+    with monkeypatch.context() as guard:
+        guard.setattr("bonus_agent.agent_cases.material_role_report",
+                      lambda directory: dict(reports=[], stale=True, errors=[]))
+        assert "用途" in peer.call(tool, **args, error=True)
+    assert post(previous["web_url"] + "/agent-access", grant=0).status_code == 303
+    denied = peer.call(tool, **args, error=True)
+    assert "权限" in denied and "scope.md" not in denied
+
+
+def test_material_delta_keeps_copy_counts_and_distinguishes_changed_files():
+    from bonus_agent.agent_cases import compare_input_lists
+
+    def row(name, digest):
+        return dict(name=name, sha256=digest * 64, bytes=123)
+
+    a = [row("rules", "a"), row("same", "b"), row("a2", "b"), row("v1", "c")]
+    b = [row("rules", "d"), row("same", "b"), row("new", "e"), row("v2", "c")]
+    result = compare_input_lists(a, b)
+    assert result["matching_content_count"] == 2
+    assert result["same_name_changed"] == ["rules"]
+    assert result["current_only"] == ["new"] and result["previous_only"] == []
+    assert result["renamed"] == [{"previous": "v1", "current": "v2"}]
+    assert result["duplicate_groups"] == [{"previous": ["a2", "same"], "current": ["same"]}]
+    assert result == compare_input_lists(a[::-1], b[::-1])
+    with pytest.raises(ValueError, match="重复路径"):
+        compare_input_lists(a + [a[0]], b)

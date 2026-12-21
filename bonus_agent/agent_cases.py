@@ -23,6 +23,42 @@ from bonus_agent.material_roles import material_role_report
 EXTERNAL_BUDGET_NOTE = "这里只显示核算服务的用量和额度，不含外部编制和聊天用量。"
 
 
+def compare_input_lists(previous, current):
+    """Compare the two active inventories as multisets. Never infer a rule."""
+    from collections import defaultdict
+
+    def group(files):
+        groups = defaultdict(list)
+        names = {}
+        for row in files:
+            name = row["name"]
+            key = (row["sha256"], row["bytes"])
+            if name in names:
+                raise ValueError("同一清单含重复路径，请先核对原件。")
+            groups[key].append(name)
+            names[name] = key
+        return groups, names
+
+    a, old = group(previous)
+    b, new = group(current)
+    same = 0
+    renamed, copies = [], []
+    for key in sorted(a.keys() | b.keys()):
+        x, y = sorted(a.get(key, ())), sorted(b.get(key, ()))
+        same += min(len(x), len(y))
+        if len(x) == len(y) == 1 and x != y:
+            renamed.append(dict(previous=x[0], current=y[0]))
+        if max(len(x), len(y)) > 1:
+            copies.append(dict(previous=x, current=y))
+    return dict(
+        previous_count=len(previous), current_count=len(current), matching_content_count=same,
+        renamed=renamed, duplicate_groups=copies,
+        same_name_changed=sorted(n for n in old.keys() & new.keys() if old[n] != new[n]),
+        previous_only=sorted(n for n in old.keys() - new.keys() if old[n] not in b),
+        current_only=sorted(n for n in new.keys() - old.keys() if new[n] not in a),
+    )
+
+
 def _page(items, offset, limit):
     if offset < 0 or not 1 <= limit <= 50:
         raise ValueError("起点不能为负，每次可读 1 到 50 项。")
@@ -687,6 +723,47 @@ class AgentCases:
                 if self.service.version(cid) != status["version"]:
                     raise ValueError("核算结果已更新，请重新查看。")
                 return self._result(operation, params, status, out, rnd, outputs)
+
+    def compare_inputs(self, cid, version, previous_id, previous_version):
+        """Check both grants before reading either inventory. No cross-case writes."""
+        from contextlib import ExitStack
+
+        if not previous_id or not previous_version or not version:
+            raise ValueError("比较材料需要指定对照案卷，并提供两个案卷的当前版本。")
+        if previous_id == cid:
+            raise ValueError("请指定两个不同的案卷进行材料比较。")
+        ids = sorted((cid, previous_id))
+        pinned = {cid: version, previous_id: previous_version}
+        with ExitStack() as locks:
+            for key in ids:
+                self._access(key)
+                locks.enter_context(self.service.gate(key))
+            for key in ids:
+                self.service.idle(key)
+                locks.enter_context(cs.case_lock(self.store.dir(key) / "out"))
+            meta = {key: self._access(key) for key in ids}
+            files = {}
+            for key in ids:
+                if self.service.version(key) != pinned[key]:
+                    raise ValueError("案卷版本已变化，请重新查询两个案卷的状态后再比较。")
+                directory = self.store.dir(key)
+                roles = material_role_report(directory)
+                if roles["reports"] or roles["stale"] or roles["errors"]:
+                    raise ValueError("材料用途尚未核实或已发生变化，请先在网页核对输入材料和参考答案。")
+                files[key] = material_inventory(directory)
+            for key in ids:
+                self._access(key)
+                if self.service.version(key) != pinned[key]:
+                    raise ValueError("比较期间案卷版本发生变化，请查最新状态后重试。")
+            scope = ("scenario", "organization_scope", "award_target", "period")
+            differences = [k for k in scope if meta[cid].get(k) != meta[previous_id].get(k)]
+            return dict(
+                case_id=cid, version=version, previous_case_id=previous_id,
+                previous_version=previous_version, different_scope_fields=differences,
+                comparison=compare_input_lists(files[previous_id], files[cid]),
+                note="只比对参与核算的原件内容。对照案有而本案未见的文件请核对本批是否适用。"
+                     "同内容多份不按名字猜对应关系。未核实材料齐全，未复制规则、答复或审批，未启动计算。",
+            )
 
     def compare(self, left, left_version, right, right_version):
         # Independent, version-pinned reads. Never use local reference files as model input.
