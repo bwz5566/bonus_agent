@@ -1741,7 +1741,7 @@ def run_chain(llm,paths,out,*,scenario,period=None,answers=None,resume=True,max_
                 question('coefficient_policy',decision)
 
     def ask(model,node,data,instructions,*,candidate=None,feedback='',review=False,think=False,owner=None,
-            candidate_validation=None,rejected_previous_review=None,review_facet=None,full_candidate=None,split_on_length=False,answer_ids=None,review_readonly_fields=None):
+            candidate_validation=None,rejected_previous_review=None,review_facet=None,full_candidate=None,split_on_length=False,answer_ids=None,review_readonly_fields=None,reference_slot=None):
         guard(task=node)
         owner=owner or node
         observation_mode=review_facet is not None
@@ -1763,6 +1763,12 @@ def run_chain(llm,paths,out,*,scenario,period=None,answers=None,resume=True,max_
                 program_answers.update(d['id'] for d in applied.values())
             program_answers.update(v['image_proof']['confirmed_by'] for v in catalog.blocks.values()
                                          if v.get('image_proof') and v['image_proof'].get('confirmed_by'))
+        if reference_slot is not None:
+            if review or node!='reference_mapping' or owner!=node:
+                raise ValueError('参考表局部修正只适用于当前编制节点')
+            from bonus_agent.reference_edit import EDIT_INSTRUCTIONS
+            instructions+='\n'+EDIT_INSTRUCTIONS
+            data={**data,'reference_edit':reference_slot.offer(show_full=candidate is not None)}
         payload={'current_node':node,'responsible_phase':owner,'input':data,'financial_answers':[{'question':q.text,'answer':q.answer} for q in ws.questions if question_owner(q)==owner and q.answer and not q.withdrawn and q.id not in program_answers and (answer_ids is None or q.id in answer_ids)]}
         if parent_period:
             payload['period_partition']={'parent_accounting_period':parent_period,'own_effective_rule_period':label,'instruction':'本节点只编制本段有效规则与真实月份对象。原文若要求跨期全集/人员层累计，必须保留真实依赖，不得改成仅本段分母或实发合计。'}
@@ -1993,6 +1999,19 @@ def run_chain(llm,paths,out,*,scenario,period=None,answers=None,resume=True,max_
                 if limits is not None:NODE_REQUEST_LIMITS.reset(limits)
         if not isinstance(raw,dict):raise ChainError(f'{node} 模型未返回JSON对象')
         request=dict(model.last_call)
+        if reference_slot is not None and 'reference_edit' in raw:
+            # The model cannot supply a path or edit anything outside this
+            # component. Keep its exact digest in the audit trail. Downstream
+            # processing always sees a full, still unvalidated candidate.
+            try:
+                proposal=reference_slot.apply(raw)
+            except ValueError as exc:
+                event(node+'/局部修改退回',False,{'reason':str(exc),'reply_digest':fingerprint(raw)},
+                      model=model,request=request,usage_delta=delta())
+                raise ProgramError(str(exc),owner=owner,kind='contract',details={'failure_code':'invalid_reference_edit'}) from exc
+            request['reference_edit']={'base_digest':reference_slot.digest,'path':list(reference_slot.path),
+                                       'reply_digest':fingerprint(raw),'expanded_digest':fingerprint(proposal)}
+            raw=proposal
         if semantic_check:request['semantic_review_policy']=AUDIT_VERSION
         if review_projection:request['actual_review_projection']=copy.deepcopy(review_projection)
         event(node+('/独立复核' if review else '/解析'),True,raw,model=model,request=request,usage_delta=delta(),
@@ -2081,6 +2100,9 @@ def run_chain(llm,paths,out,*,scenario,period=None,answers=None,resume=True,max_
                     data['program_verified_candidate_evidence']=proof
             facets=mapping_review_facets(data,work,field_chunk=chunk_size,rule_chunk=rule_chunk,actual_rule_catalogue=state.get('adaptive_rule_obligation_index',{}),actual_catalog=catalog,actual_period=label)
             if facets is None:return None
+            if name=='reference_mapping':
+                from bonus_agent.reference_dependencies import filter_reference_dependencies
+                facets=filter_reference_dependencies(facets,work,data)
             def facet_key(facet):
                 return fingerprint({'identity':identity,'reviewer':checker.name,'node':name,'facet':facet,
                                     'answers':[(q.id,q.answer) for q in ws.questions if question_owner(q)==owner and q.answer and not q.withdrawn]})
@@ -2966,6 +2988,8 @@ def run_chain(llm,paths,out,*,scenario,period=None,answers=None,resume=True,max_
         scope_lookup=None
         required_cell_retried=False
         reference_query_retried=False
+        reference_compile_retried=False
+        reference_slot=None
         query_match_retried=False
         attempt=-1;initial_semantic_revisions=semantic_revisions
         while True:
@@ -2980,6 +3004,12 @@ def run_chain(llm,paths,out,*,scenario,period=None,answers=None,resume=True,max_
                     rejected_previous_review=None
                     rejected=repairs.current_rejected_candidate(state,name) if adaptive and feedback else None
                     repair_base=rejected['candidate'] if rejected and len(dump(rejected['candidate']))<=16000 else None
+                    slot,reference_slot=reference_slot,None
+                    if slot:
+                        if not rejected or rejected.get('raw_candidate_digest')!=slot.digest:
+                            slot=None
+                        else:
+                            repair_base=slot.draft if len(dump(slot.draft))<=16000 else None
                     author_data={**data,'scope_source_check':scope_lookup} if scope_lookup else data
                     if name=='reference_mapping' and attempt==0 and not rejected and answered_reference_checkpoint:
                         from bonus_agent.reference_trial import answered_trial
@@ -2994,7 +3024,10 @@ def run_chain(llm,paths,out,*,scenario,period=None,answers=None,resume=True,max_
                                 'checked_objects':trial['objects'],'checks':trial['checks'],
                                 'action':'已用当前答复和原件做局部试算。完整取数方案仍需重新编制、核验和独立复核。'})
                     draft=ask(llm,name,author_data,instructions+('\n原材料仍需绑定；已授权结构化规则由程序覆盖明确字段，其他字段必须引用原件。' if rules else '')
-                        + ('\n当前candidate是本任务真实未通过的合同，不是批准版本。使用具体反例局部纠正，保留其余实际有效组件，返回本任务完整合同；仍需独立复核。' if repair_base is not None else ''),candidate=repair_base,feedback=feedback,think=False,owner=owner,answer_ids=answer_ids)
+                        + ('\n当前candidate是本任务真实未通过的合同，不是批准版本。使用具体反例局部纠正，保留其余实际有效组件，返回本任务完整合同；仍需独立复核。' if repair_base is not None and not slot else ''),candidate=repair_base,feedback=feedback,think=False,owner=owner,answer_ids=answer_ids,reference_slot=slot)
+                # Validation can normalize a draft in place. A one-component
+                # edit is always applied to the actual author's original.
+                original_reference=copy.deepcopy(draft) if adaptive and name=='reference_mapping' else None
                 rejected_raw_digest=fingerprint(draft) if adaptive else None
                 try:
                     validate_for_current_review(draft)
@@ -3055,6 +3088,24 @@ def run_chain(llm,paths,out,*,scenario,period=None,answers=None,resume=True,max_
                     draft=None
                     rejected_previous_review=None
                     continue
+                if (adaptive and name=='reference_mapping' and not reference_compile_retried and not locked_contract
+                        and validation_error is not None and not unresolved_questions(draft)
+                        and local_progress.can_attempt(local_attempt_index+1)):
+                    from bonus_agent.reference_preflight import reference_compile_issue
+                    issue=reference_compile_issue(draft,data.get('already_bound',{}),validation_error)
+                    if issue:
+                        # One local author retry, then the usual reviewer even
+                        # if the same structural problem is proposed again.
+                        from bonus_agent.reference_edit import reference_edit
+                        reference_compile_retried=True
+                        reference_slot=reference_edit(original_reference,validation_error,issue)
+                        feedback=dump({**validation_error.diagnostic(),'compile_issue':issue})
+                        state.setdefault('feedback',{})[name]=feedback
+                        event(name+'/reference_compile_preflight',False,{'diagnostic':validation_error.diagnostic(),
+                            'issue':issue,'action':'先修正已定位的编制错误，整体验证后仍需独立复核。'})
+                        draft=None
+                        rejected_previous_review=None
+                        continue
                 if (adaptive and name=='reference_mapping' and not reference_query_retried and not locked_contract
                         and validation_error is not None and not unresolved_questions(draft)
                         and actionable_lookup_evidence(validation_error.details)
@@ -3062,6 +3113,8 @@ def run_chain(llm,paths,out,*,scenario,period=None,answers=None,resume=True,max_
                     # Show the measured counterexample to the author once. This
                     # never replaces independent review or answers for the user.
                     reference_query_retried=True
+                    from bonus_agent.reference_edit import reference_edit
+                    reference_slot=reference_edit(original_reference,validation_error)
                     feedback=dump({**validation_error.diagnostic(),
                         'author_check':'先按本批有效答复与原文核对完整键、同名物理列、筛选适用范围及核对属性。'
                         '比较结果只供定位，不能按命中率换列、用单行代替整组条件或删除真实冲突。'
@@ -3082,6 +3135,9 @@ def run_chain(llm,paths,out,*,scenario,period=None,answers=None,resume=True,max_
                     # the author one correction before a costly full review.
                     # Even a repeated bad draft still reaches the normal reviewer.
                     required_cell_retried=True
+                    if name=='reference_mapping':
+                        from bonus_agent.reference_edit import reference_edit
+                        reference_slot=reference_edit(original_reference,validation_error)
                     feedback=dump({**validation_error.diagnostic(),
                         'author_check':'核对报错原件坐标、真实行范围及同类列。只按原文修正读取约束。'
                         '不得把空白当零、静默排除记录或放宽主键和金额规则。真实缺数影响计算时提出具体疑义。'})

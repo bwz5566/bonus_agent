@@ -884,6 +884,59 @@ def compact_reference_reviews(facets, candidate, *, retained=None):
             raise ValueError("different evidence")
         return left
 
+    def simple_month_axis(ds, source, group, sa, sb):
+        """A real, complete single-row header and its prior conversion must agree."""
+        from openpyxl.utils import column_index_from_string
+        from bonus_agent.source_months import month_heading
+        from bonus_agent.adaptive_rules import normalized
+
+        try:
+            spec, sid, row = source["unpivot"], source["sheet"], source["header_row"]
+            label, value, cols = spec["label"], spec["value"], spec["columns"]
+            direct = source["columns"]
+            if (spec.keys() - {"label", "value", "columns", "label_row", "rules"}
+                    or spec.get("label_row", row) != row or source.get("header_rows", [row]) != [row]
+                    or not isinstance(cols, list) or not 2 <= len(cols) <= 12
+                    or not direct or set(direct) != set(ds["fields"]) - {label, value}
+                    or label == value or ds["fields"][label]["kind"] != "month" or value not in ds["fields"]
+                    or source.get("constants") or source.get("absent_fields") or sa.get("actual_same_header_field_roles")):
+                return False
+            (axis,) = sa["actual_unpivot_label_values"]
+            if (sa["actual_unpivot_label_values"] != sb["actual_unpivot_label_values"]
+                    or axis["source_index"] != 0 or group["source_index"] != 0 or axis["sheet"] != sid
+                    or group["sheet"] != sid or axis["label_field"] != label or axis["value_field"] != value
+                    or axis["label_kind"] != "month" or axis["label_is_field_id_not_parser"] is not True
+                    or set(group["bindings"]) != set(direct)):
+                return False
+            (profile,) = [p for p in sa["physical_sheets"] if _profile_id(p) == sid]
+            if profile["file"] != group["file"] or profile.get("physical_sheet_name", profile.get("sheet")) != group["name"]:
+                return False
+            (headers,) = [h["cells"] for h in profile["header_candidates"] if h["row"] == row]
+            names = [normalized(h) for h in headers.values()]
+            bound = list(direct.values()) + cols
+            if (len(bound) != len(set(bound)) or any(not normalized(headers[c])
+                    or names.count(normalized(headers[c])) != 1 for c in bound)):
+                return False
+            for field, col in direct.items():
+                item = group["bindings"][field]
+                if item["column"] != col or item["header_cells"] != [f"{col}{row}"] or item["heading"] != headers[col]:
+                    return False
+            first = column_index_from_string(cols[0])
+            previous = None
+            for i, (col, item) in enumerate(zip(cols, axis["actual_columns"], strict=True)):
+                if (column_index_from_string(col) != first + i or item["column"] != col
+                        or item["header_source"] != f'{group["file"]}/{group["name"]}!{col}{row}'
+                        or item["actual_heading"] != headers[col]):
+                    return False
+                converted = month_heading(headers[col]).value(sa["period"])
+                month = int(converted[:4]) * 12 + int(converted[4:])
+                if converted != item["actual_converted_label"] or (previous is not None and month != previous + 1):
+                    return False
+                previous = month
+            return True
+        except (ValueError, LookupError, TypeError, AttributeError):
+            return False
+
     def pair(a, b):
         if a["kind"] != "structure" or b["kind"] != "fields" or a["global_scope"] or b["global_scope"]:
             return None
@@ -896,12 +949,14 @@ def compact_reference_reviews(facets, candidate, *, retained=None):
             return None
         source = ds["sources"][0]
         proof = sa.get("actual_structure_column_bindings")
-        if (not proof or proof["omitted"] or len(proof["sources"]) != 1
-                or set(source["columns"]) != set(ds["fields"]) or source.get("unpivot")):
+        if not proof or proof["omitted"] or len(proof["sources"]) != 1:
             return None
         bindings = proof["sources"][0]["bindings"]
-        if (set(bindings) != set(ds["fields"]) or
-                len({v["heading"].strip().casefold() for v in bindings.values()}) != len(bindings)):
+        if "unpivot" in source:
+            if not simple_month_axis(ds, source, proof["sources"][0], sa, sb):
+                return None
+        elif (set(source["columns"]) != set(ds["fields"]) or set(bindings) != set(ds["fields"]) or
+              len({v["heading"].strip().casefold() for v in bindings.values()}) != len(bindings)):
             return None
         if retained and (retained(a) or retained(b)):
             return None

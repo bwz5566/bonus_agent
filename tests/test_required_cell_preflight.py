@@ -37,12 +37,20 @@ def test_required_cell_failure_goes_to_author_once_and_cannot_approve_a_mapping(
             bound = candidate["datasets"]["collection"]
             bound["fields"]["memo"] = {"kind": "text", "nullable": bool(diagnostic) and not repeat}
             bound["sources"][0]["columns"]["memo"] = "C"
+            if diagnostic and not repeat:
+                slot = payload["input"]["reference_edit"]
+                assert slot["path"] == ["datasets", "collection"]
+                assert not payload["candidate"]["datasets"]["collection"]["fields"]["memo"]["nullable"]
+                return {"reference_edit": {"id": slot["id"], "replacement": bound}}
             return candidate
 
         def reviewer(self, msg):
             payload = json.loads(msg[-1]["content"])
             if payload["current_node"] == "reference_mapping":
+                assert "reference_edit" not in payload["input"]
                 passed = payload["candidate_validation"]["status"] == "PASS"
+                if passed:
+                    assert payload["candidate"]["datasets"]["collection"]["fields"]["memo"]["nullable"]
                 calls.append(("reviewer", passed))
                 if not passed:
                     draft = payload["candidate"]

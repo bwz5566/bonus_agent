@@ -226,7 +226,8 @@ def test_verified_dialog_changes_result(tmp_path, monkeypatch, choice, rate):
             asyncio.run(plugin._request(tool.valves, "owner", cid, "commit", receipt=card["receipt"]))
 
 
-def test_sales_adaptive_author_and_web_approval(tmp_path):
+@pytest.mark.parametrize("repair_reference", [False, True])
+def test_sales_adaptive_author_and_web_approval(tmp_path, repair_reference):
     from tests.test_adaptive_commission_workflow import _write_sources, Contracts, fixture
     from bonus_agent.web import pending_basis_confirmations
     from bonus_agent import case as cs
@@ -291,11 +292,22 @@ def test_sales_adaptive_author_and_web_approval(tmp_path):
                         for src in dataset["sources"]:
                             src["sheet"] = actual[original[src["sheet"]].file]
                 reply = contracts.reply([{"content": json.dumps(packet, ensure_ascii=False)}])
+                if repair_reference and packet["current_node"] == "reference_mapping":
+                    if seen.count("reference_mapping") == 1:
+                        reply["checks"] = [dict(id="by_contract", rules=[contracts.rid("ref")],
+                            expr={"op": "one_row", "args": [{"key": "agreement"}]}, message="合同须有一条回款记录")]
+                    else:
+                        from tests.test_adaptive_program import op, query, key as lookup
+                        edit = packet["input"]["reference_edit"]
+                        assert edit["path"] == ["checks", 0, "expr"]
+                        expr = op("eq", query("collection", "count", match={"agreement": lookup("agreement")}), 1)
+                        reply = {"reference_edit": {"id": edit["id"], "replacement": expr}}
                 peer.call("bonus_submit_node", **fields, response=reply)
             pytest.fail("did not finish adaptive calculation")
 
         st, nodes = advance(job, "AWAITING_TOTAL_CONFIRMATION")
         assert contracts.corrections == 1 and "scope_mapping" in nodes
+        assert nodes.count("reference_mapping") == (2 if repair_reference else 1)
         out = app.state.store.dir(cid) / "out"
         scheme, basis, digest = next(pending_basis_confirmations(cs.load_case(out), out))
         assert Decimal(basis["pool"]) == Decimal("108.80")
