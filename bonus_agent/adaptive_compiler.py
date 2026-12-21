@@ -6559,7 +6559,7 @@ class AdaptiveCompiler:
                 if profile.get('column_observations'):
                     profile['observation_note']='原件示例坐标，表头以下可能含合计或注释。按实际范围核验空值和混合类型，不擅自填零、改键或删行。'
                     break
-        from bonus_agent.source_address_hints import SCOPE_ADVICE, addressed_rules
+        from bonus_agent.source_address_hints import REFERENCE_QUERY_HELP, SCOPE_ADVICE, addressed_rules
         source_requirements={k:{'quote':v['quote'],'meaning':v['meaning']} for k,v in rules.items()
             if k not in authority_proofs and v['phase']=='reference_mapping' and (v['level']=='source' or re.search(r'物理|列取|匹配|关联|对应',v['quote']))}
         scope_help=SCOPE_ADVICE if addressed_rules(source_requirements) else ''
@@ -6618,7 +6618,7 @@ class AdaptiveCompiler:
             'program_owned_source_assertions列出的实际规则ID已分配给程序执行全量来源证明（包括实际参考键比较、实际制度索引、表清单、数量、布局、字段约束及纯流程性指标总说明）。纯流程总说明的具体指标仍按后续各真实原文执行并独立审核，不需制造额外检查。绑定所需真实数据集与字段即可，不为这些ID提交source_checks、恒真检查或伪造回执；独立复核读取program_verified_reference_source_receipts中的同一原文及实际证据。索引定位不代替后续资金公式。'
             '字段kind=ratio不等于0–100%或±100%的业务限值；原文规定保留空值、缺值兜底或按档位取值时，不添加未经授权的minimum/maximum或数值合理范围。唯一性和外键由grain/relationships执行，不需要重复count/distinct_count/unique/all检查。仅当原文存在尚未被上述真实合同实现的独立校验义务时才输出checks，否则明确checks=[]。'
             '\n独立的真实来源核对规则可提交source_checks（可选），不要求原文符合某种固定句式。键比较写 {"实际条款ID":{"kind":"key_coverage_comparison","quote":"该实际条款的完整原文","key_field":"已绑定主对象键字段","alternatives":{"候选名称":{"0":"实际备用列","1":"第二个真实主来源视图的备用列"}},"references":[{"dataset":"实际绑定参考表","key_map":{"主键字段":"参考字段"}}]}}。alternatives必须按实际主数据源顺序从0开始覆盖每个来源视图，key_map必须包含全部真实主键；程序重算每个候选真实匹配，不使用历史数量作目标。制度索引写 {"实际条款ID":{"kind":"policy_table_index","quote":"完整原文","entries":[{"table":"真实表ID","file":"实际文件名","label":"原文类别","page":实际页码,"sheet":实际工作表或null}],"usage":"tier或parameters"}}。页码/工作表必须与actual_policy_table_index一致；最终资金图必须真实使用这些表。仅对真实来源/绑定校验且无金额公式的条款采用这两种合同，不能代替其他规则。source_check_proofs由程序生成，独立复核必须核对该原文是否真的要求所提交的完整操作。'
-            '\n输出{"datasets":{...},"checks":[{"id":"检查ID","expr":真实布尔表达式JSON对象,"message":"不符时的具体含义","rules":[条款ID]}],"source_checks":{可选实际来源核对}}。已有关系完整且无新增需求时明确输出{"datasets":{},"checks":[]}。禁止将SQL/集合符号/自然语言/常量true当成可执行表达式；仅本层数据检查，依赖未来指标的检查留后续计算节点。',validate_ref,archive_epoch='physical-binding-evidence-v3')
+            '\n输出{"datasets":{...},"checks":[{"id":"检查ID","expr":真实布尔表达式JSON对象,"message":"不符时的具体含义","rules":[条款ID]}],"source_checks":{可选实际来源核对}}。已有关系完整且无新增需求时明确输出{"datasets":{},"checks":[]}。禁止将SQL/集合符号/自然语言/常量true当成可执行表达式；仅本层数据检查，依赖未来指标的检查留后续计算节点。'+REFERENCE_QUERY_HELP,validate_ref,archive_epoch='physical-binding-evidence-v3')
         parts['reference_mapping']=reference;_merge_map(datasets,reference['datasets'],'数据集','reference_mapping')
         aggregate=_empty_fragment();aggregate['checks']=deepcopy(reference['checks'])
         scope_probe=_compile_prefix(cat,scope['datasets'],scope['population'],_empty_fragment(),period,calculate=False,allow_unbound=True)

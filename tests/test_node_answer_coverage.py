@@ -164,5 +164,28 @@ def test_reference_sees_exact_existing_producer_but_cannot_approve_it(monkeypatc
     question = {"questions": [{"text": "与哪份原件核对？"}]}
     author, calls, _, _ = make_author(monkeypatch, json.dumps(question))
     assert asyncio.run(author(node, no_read)) == question
-    hint = calls[0]["messages"][-1]["content"]
+    hint = next(m["content"] for m in calls[0]["messages"] if "禁止再建" in m["content"])
     assert "禁止再建" in hint and '"AJ":"rate"' in hint and '"C":"unit"' in hint
+
+
+@pytest.mark.parametrize("backend_support", [False, True])
+def test_reference_checks_share_one_query_grammar(monkeypatch, backend_support):
+    from bonus_agent.source_address_hints import REFERENCE_QUERY_HELP
+    node = task(rules={})
+    if backend_support:
+        node["requirements"] += REFERENCE_QUERY_HELP
+    author, calls, _, _ = make_author(monkeypatch, '{"datasets":{},"checks":[]}')
+    asyncio.run(author(node, no_read))
+    assert sum(m["content"].count(REFERENCE_QUERY_HELP) for m in calls[0]["messages"]) == 1
+    expr, _ = json.JSONDecoder().raw_decode(REFERENCE_QUERY_HELP, REFERENCE_QUERY_HELP.index("{"))
+    left, right = expr["args"]
+    assert left["query"]["dataset"] == "$project" and left["query"]["match"] == {}
+    assert right["query"]["match"] == {"关联列": {"key": "主键"}}
+    assert all(q["query"]["duplicates"] == "identical" for q in expr["args"])
+
+
+def test_query_help_does_not_expand_other_nodes(monkeypatch):
+    from bonus_agent.source_address_hints import REFERENCE_QUERY_HELP
+    author, calls, _, _ = make_author(monkeypatch, '{"datasets":{},"population":{}}')
+    asyncio.run(author(task("scope_mapping", rules={}), no_read))
+    assert all(REFERENCE_QUERY_HELP not in msg["content"] for msg in calls[0]["messages"])

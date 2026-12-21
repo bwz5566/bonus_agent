@@ -760,6 +760,9 @@ def mapping_review_facets(data,candidate,*,field_chunk=DEFAULT_FIELD_CHUNK,rule_
     for key,val in data.items():
         if key not in {'period','physical_sheets','already_bound','population','actual_same_header_field_roles',*evidence}:
             global_context[key]=deepcopy(val)
+    if root_part.get('checks'):
+        from bonus_agent.source_address_hints import REFERENCE_QUERY_HELP
+        global_context['check_expression_protocol']=REFERENCE_QUERY_HELP
     # Carry only the primary-key groups across global rule chunks. Quotes stay
     # in their own packets. An observed historical column is not an approval.
     for group in primary_roles:

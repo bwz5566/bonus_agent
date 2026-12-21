@@ -18,7 +18,9 @@ from bonus_agent.adaptive_limits import next_output_floor, request_allowance
 from bonus_agent.agent_transport import TransportError
 from bonus_agent.llm import LLM, LLMError, NODE_REQUEST_LIMITS, RunBudgetError, _remove_json_trailing_commas
 from bonus_agent.recovery import RunBudget
-from bonus_agent.source_address_hints import REFERENCE_ADVICE, SCOPE_ADVICE, addressed_rules, matched_addresses
+from bonus_agent.source_address_hints import (
+    REFERENCE_ADVICE, REFERENCE_QUERY_HELP, SCOPE_ADVICE, addressed_rules, matched_addresses,
+)
 
 
 class _DispatchBudget(RunBudget):
@@ -446,6 +448,10 @@ class NodeAuthor:
             existing = matched_addresses(data.get("already_bound"), physical, prior=True)
             if existing:
                 messages.append({"role": "user", "content": REFERENCE_ADVICE + _json(existing) + _format_hint(node["node"])})
+        if node["node"] == "reference_mapping" and REFERENCE_QUERY_HELP not in requirements:
+            # Older MCP deployments specify the checks array but do not give
+            # the author any executable grammar for its expressions.
+            messages.append({"role": "user", "content": REFERENCE_QUERY_HELP})
         metric_group = _metric_group(node["node"])
         if metric_group and _needs_window_hint(packet):
             messages.append({"role": "user", "content": _QUERY_GUIDE + _WINDOW_GUIDE})

@@ -70,3 +70,17 @@ def matched_addresses(datasets, addresses, *, prior=False):
 
 def _cites(item, rid):
     return isinstance(item, dict) and isinstance(item.get("rules"), list) and rid in item["rules"]
+
+
+REFERENCE_QUERY_HELP = (
+    "仅在原文要求额外核对时写 checks。以下是引擎合法的单项属性相等检查示例，"
+    "query、empty、nulls 都是协议字段。请按实际原件替换示例名、对象键、有效行、空值和重复策略。"
+    '{"op":"eq","args":['
+    '{"query":{"dataset":"$project","match":{},"aggregate":"unique","value":{"field":"属性"},'
+    '"duplicates":"identical","empty":"error","nulls":"error"}},'
+    '{"query":{"dataset":"明细表","match":{"关联列":{"key":"主键"}},"aggregate":"unique",'
+    '"value":{"field":"明细属性"},"duplicates":"identical","empty":"error","nulls":"error"}}]}'
+    "实际为复合键时 match 须列出全部键，范围筛选用 where。每个属性用独立检查，禁止 tuple。"
+    "count/exists 是 aggregate 值，不取 value。其他聚合如 sum 必须取 value。"
+    "不得为让核对通过而改变原始列、添加未经明确的别名或忽略不匹配的对象。"
+)
