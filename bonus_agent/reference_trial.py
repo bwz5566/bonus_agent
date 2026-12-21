@@ -1,9 +1,10 @@
-"""Rehearse an answered lookup against real rows, solely for the next author.
+"""Rehearse an answered lookup on real rows for the next reference draft.
 
-A trial has no approval or contract-writing capability. Only a fresh check
-in a current complete binding can become executable. Never merge old drafts.
+This observation is not an approval. Only a fresh check in a complete
+current binding can become executable after validation and review.
 """
 from copy import deepcopy
+from decimal import Decimal
 import re
 
 from bonus_agent.adaptive_sources import compile_inputs
@@ -181,7 +182,9 @@ def _trial(catalog, scope, rules, period, record):
     if not count:
         return None
     proofs = reference_key_evidence(catalog, data, trial)
+    zero_cells = [cell["cell"] for cell in choice["observations"] if Decimal(cell["value"]) == 0]
     return {"observations_only": True, "current_answer_id": record["answer_id"], "sheet": sid,
+            "subject": subject, "zero_examples": zero_cells,
             "objects": count, "checks": [c["id"] for c in checks], "prior_check_rule": rule,
             "column_changes": changes, "columns": {k: cols[k] for k in [*by, *pairs.values(), field]},
             "by": by, "pairs": pairs, "nonzero_column": column, "nonzero_statement": quote,

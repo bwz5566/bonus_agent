@@ -1,8 +1,49 @@
-"""Read-only feedback for two compiler-proven mistakes in reference bindings."""
+"""Reference preflight for redundant scope declarations and invalid checks."""
 
 import re
 
 from bonus_core.engine.adaptive import OPERATORS, ProgramError
+
+
+def without_scope_echo(candidate, state, already_bound, reviewer, *, simulated=False):
+    """Remove only exact reprints of this run's accepted primary definitions.
+
+    Do not compare by sheet, name, subset of columns or loose Python equality.
+    The effective draft will still be compiled and independently reviewed.
+    """
+    from copy import deepcopy
+    from bonus_agent.adaptive_audit import deep_receipt
+    from bonus_agent.recovery import fingerprint
+
+    if (not isinstance(candidate, dict) or candidate.get("questions")
+            or not isinstance(candidate.get("datasets"), dict)
+            or not isinstance(candidate.get("checks"), list)
+            or not isinstance(already_bound, dict)):
+        return None
+    collisions = candidate["datasets"].keys() & already_bound.keys()
+    if not collisions:
+        return None
+    try:
+        scope = state["specs"]["scope_mapping"]
+        receipt = state["receipts"]["scope_mapping"]
+        if (not reviewer or not deep_receipt(receipt) or receipt["reviewer"] != reviewer
+                or bool(receipt["semantic_review"].get("simulated")) != simulated
+                or not receipt["inputs"] or receipt["inputs"] != state["task_inputs"]["scope_mapping"]
+                or receipt["output"] != fingerprint(scope)):
+            return None
+        from bonus_agent.adaptive_compiler import _schema_summary
+        if fingerprint(_schema_summary(scope["datasets"], physical=True)) != fingerprint(already_bound):
+            return None
+        for key in collisions:
+            if fingerprint(candidate["datasets"][key]) != fingerprint(scope["datasets"][key]):
+                return None
+        effective = deepcopy(candidate)
+        for key in collisions:
+            del effective["datasets"][key]
+        return effective, {"datasets": sorted(collisions), "scope_digest": receipt["output"],
+                           "submitted_digest": fingerprint(candidate), "effective_digest": fingerprint(effective)}
+    except (AttributeError, LookupError, ValueError, TypeError):
+        return None
 
 
 def _unsupported_path(expr, path):

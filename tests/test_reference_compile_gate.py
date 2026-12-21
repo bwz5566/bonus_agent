@@ -22,6 +22,63 @@ def rejected(*, duplicate=False, expr=None):
     return draft, _schema_summary(scope["datasets"], physical=True), caught.value
 
 
+def _current_scope():
+    from bonus_agent.adaptive_audit import VERSION
+    from bonus_agent.recovery import fingerprint
+    *_, scope, draft = packet()
+    draft["datasets"]["orders"] = deepcopy(scope["datasets"]["orders"])
+    receipt = {"status": "PASS", "inputs": "current", "output": fingerprint(scope), "reviewer": "independent",
+               "semantic_review": {"semantic_review_policy": VERSION, "thinking": True,
+                                   "response_digest": "verified", "decision": "PASS"}}
+    state = {"specs": {"scope_mapping": scope}, "receipts": {"scope_mapping": receipt},
+             "task_inputs": {"scope_mapping": "current"}}
+    return draft, state, _schema_summary(scope["datasets"], physical=True)
+
+
+def test_exact_scope_echo_preserves_all_checks_and_inputs():
+    from bonus_agent.reference_preflight import without_scope_echo
+    draft, state, bound = _current_scope()
+    before = deepcopy((draft, state, bound))
+    effective, proof = without_scope_echo(draft, state, bound, "independent")
+    assert (draft, state, bound) == before
+    assert set(effective["datasets"]) == {"shifts"} and proof["datasets"] == ["orders"]
+    assert effective["checks"] == draft["checks"]
+    assert proof["submitted_digest"] != proof["effective_digest"]
+    validate_reference_contract(*packet()[:-1], effective)
+
+
+@pytest.mark.parametrize("fault", ["unit", "rule", "question", "epoch", "unapproved", "simulation",
+                                   "projection", "receipt", "typed", "view", "name"])
+def test_similar_upstream_or_unverified_binding_is_not_removed(fault):
+    from bonus_agent.reference_preflight import without_scope_echo
+    draft, state, bound = _current_scope()
+    ds = draft["datasets"]["orders"]
+    receipt = state["receipts"]["scope_mapping"]
+    if fault == "unit":
+        ds["fields"]["rate"]["unit"] = "percent"
+    elif fault == "rule":
+        ds["rules"].append("additional:1")
+    elif fault == "question":
+        draft["questions"] = [{"text": "是否使用原表？"}]
+    elif fault == "epoch":
+        receipt["inputs"] = "previous"
+    elif fault == "unapproved":
+        receipt["status"] = "REVISE"
+    elif fault == "simulation":
+        receipt["semantic_review"]["simulated"] = True
+    elif fault == "projection":
+        bound["orders"]["physical_bindings"] = []
+    elif fault == "receipt":
+        state["specs"]["scope_mapping"]["population"]["where"] = False
+    elif fault == "typed":
+        ds["fields"]["group"]["nullable"] = 0
+    elif fault == "view":
+        ds["sources"][0]["columns"]["rate"] = "A"
+    elif fault == "name":
+        draft["datasets"]["other"] = draft["datasets"].pop("orders")
+    assert without_scope_echo(draft, state, bound, "independent") is None
+
+
 def test_exact_redeclaration_is_not_a_same_sheet_heuristic():
     draft, bound, error = rejected(duplicate=True)
     saved = deepcopy((draft, bound, error.diagnostic()))

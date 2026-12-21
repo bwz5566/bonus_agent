@@ -72,7 +72,7 @@ def test_stale_or_out_of_scope_edits_are_ineligible(failure):
     assert fingerprint(draft) == err.details["raw_candidate_digest"]
 
 
-@pytest.mark.parametrize("duplicate", [False, True])
+@pytest.mark.parametrize("duplicate", [False, True, "exact"])
 def test_compile_before_independent_review(tmp_path, duplicate):
     files = _write_sources(tmp_path / "inputs")
     calls = []
@@ -88,6 +88,8 @@ def test_compile_before_independent_review(tmp_path, duplicate):
             if not payload.get("specific_counterexample"):
                 if duplicate:
                     result["datasets"]["orders"] = deepcopy(self.ds["orders"])
+                    if duplicate == "exact":
+                        result["datasets"]["orders"]["rules"] = [self.rid("scope")]
                 else:
                     result["checks"] = [dict(id="by_contract", rules=[self.rid("ref")],
                         expr=op("one_row", key("agreement")), message="合同须有一条回款记录")]
@@ -121,10 +123,11 @@ def test_compile_before_independent_review(tmp_path, duplicate):
     run = run_agent(model, files, out, scenario=SimpleNamespace(
         id="fictional", execution=ADAPTIVE_MODE, files=[], rule_store=None), period="2027-01", max_steps=250)
     assert run.status == "AWAITING_TOTAL_CONFIRMATION", run.error
-    assert calls == ["author", "author", "review"]
+    assert calls == (["author", "review"] if duplicate == "exact" else ["author", "author", "review"])
     state = commission_revision.state_of(cases.load_case(out))
     assert Decimal(state["basis_view"]["pool"]) == Decimal("108.80")
-    assert sum(e["node"] == "reference_mapping/reference_compile_preflight" for e in state["events"]) == 1
+    assert sum(e["node"] == "reference_mapping/reference_compile_preflight" for e in state["events"]) == int(duplicate != "exact")
+    assert sum(e["node"] == "reference_mapping/unchanged_scope_echo" for e in state["events"]) == int(duplicate == "exact")
     if not duplicate:
         log, = [e for e in state["events"] if e["request"].get("reference_edit")]
         assert log["request"]["reference_edit"]["expanded_digest"] == fingerprint(log["result"])

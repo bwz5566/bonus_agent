@@ -85,9 +85,10 @@ def test_reference_lookup_retry_requires_fresh_review(tmp_path, wrong_id, code, 
     assert Decimal(state["basis_view"]["pool"]) == Decimal("108.80")
 
 
-def test_rehearsal_is_author_only_and_fresh_review_is_mandatory(tmp_path, monkeypatch):
+@pytest.mark.parametrize("path", ["observe", "prepared", "incomplete", "removed"])
+def test_rehearsal_is_author_only_and_fresh_review_is_mandatory(tmp_path, monkeypatch, path):
     """Exercise the full resume boundary with an identifiable observation as a spy."""
-    from bonus_agent import reference_trial
+    from bonus_agent import reference_trial, reference_rebind
 
     seen = []
     observation = {"current_answer_id": "synthetic-sentinel", "prior_round": 1,
@@ -105,6 +106,23 @@ def test_rehearsal_is_author_only_and_fresh_review_is_mandatory(tmp_path, monkey
     # The proof and full query execution are covered separately using
     # physical cells in test_reference_resume. This tests the caller.
     monkeypatch.setattr(reference_trial, "answered_trial", observe)
+
+    def prepare(stored, state, catalog, reviewer, period):
+        assert reviewer == "fixture-pro" and state["period"] == period
+        assert state["questions"][0]["answer"] and not stored["questions"][0].get("answer")
+        seen.append("binding")
+        candidate = Contracts.reply(contracts, [{"content": json.dumps({
+            "current_node": "reference_mapping", "input": {}})}])
+        if path == "incomplete":
+            candidate["datasets"]["collection"]["sources"][0]["columns"]["agreement"] = "ZZ"
+        candidate["checks"] = [{"id": "by_contract", "rules": [contracts.rid("ref")],
+            "expr": op("eq", query("collection", "count", match={"agreement": key("agreement")}), 1),
+            "message": "合同须有一条回款记录", "owner": "reference_mapping"}]
+        return candidate, {"requires_independent_review": True, "check": "by_contract",
+                           "note": "synthetic-sentinel", "dataset": "collection", "bound_fields": ["agreement"]}
+
+    if path != "observe":
+        monkeypatch.setattr(reference_rebind, "prepare_answered_binding", prepare)
 
     class Resume(Contracts):
         asked = False
@@ -136,6 +154,12 @@ def test_rehearsal_is_author_only_and_fresh_review_is_mandatory(tmp_path, monkey
                 assert packet["candidate_validation"]["status"] == "PASS"
                 assert set(packet["candidate"]["datasets"]) == {"collection"}
                 seen.append("review")
+                if path == "removed":
+                    assert packet["candidate"]["checks"]
+                    if seen.count("review") == 1:
+                        return json.dumps({"status": "REVISE", "reason": "错误地建议移除已确认的核对项",
+                            "patches": [{"op": "set", "path": ["checks"], "value": []}]})
+                    assert "answered_comparison_changed" in str(packet["rejected_previous_review"])
             return super().reviewer(msg)
 
     contracts = Resume()
@@ -151,7 +175,19 @@ def test_rehearsal_is_author_only_and_fresh_review_is_mandatory(tmp_path, monkey
     question, = commission_revision.state_of(cases.load_case(out))["questions"]
     resumed = run_agent(flash, files, out, **options, answers=[{"id": question["id"], "answer": "确认"}])
     assert resumed.status == "AWAITING_TOTAL_CONFIRMATION", resumed.error
-    assert seen == ["rehearsal", "author", "review"]
     state = commission_revision.state_of(cases.load_case(out))
+    events = [e for e in state["events"] if e["node"].startswith("reference_mapping/answered_binding_")]
+    if path in ("prepared", "removed"):
+        assert seen == ["binding", "review"] + (["review"] if path == "removed" else [])
+        assert state["specs"]["reference_mapping"]["checks"][0]["id"] == "by_contract"
+        event, = events
+        assert event["node"].endswith("_candidate") and event["result"]["review_status"] == "PENDING"
+        assert event["result"]["candidate_digest"] == state["receipts"]["reference_mapping"]["output"]
+    else:
+        assert seen == (["binding"] if path == "incomplete" else []) + ["rehearsal", "author", "review"]
+        if path == "incomplete":
+            assert len(events) == 1 and events[0]["node"].endswith("_rejected")
+        else:
+            assert not events
     assert "synthetic-sentinel" not in str(state["specs"])
     assert Decimal(state["basis_view"]["pool"]) == Decimal("108.80") and not state.get("approval")

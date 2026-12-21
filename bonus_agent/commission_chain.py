@@ -2629,6 +2629,10 @@ def run_chain(llm,paths,out,*,scenario,period=None,answers=None,resume=True,max_
                                 'action':'重新核对实际原文；旧审核留档，当前义务按有实际证据的新审核生效。修改后合同仍须独立复核。'})
                             break
         original_validator=validator
+        required_comparison=None
+        if adaptive and name=='reference_mapping':
+            from bonus_agent.reference_rebind import checked_obligation, require_obligation, resumed_obligation
+            required_comparison=resumed_obligation(state,inputs,source_binding_epoch(state))
         def validator(obj):
             if adaptive:
                 # A model may include an empty/nonempty questions envelope;
@@ -2639,6 +2643,7 @@ def run_chain(llm,paths,out,*,scenario,period=None,answers=None,resume=True,max_
                     original_candidate=copy.deepcopy(obj) if source_audit else None
                     try:
                         result=original_validator(obj)
+                        if required_comparison:require_obligation(obj,required_comparison)
                         if source_audit:validate_independent_obligations(audit_units,obj,source_audit)
                         return result
                     except ProgramError as exc:
@@ -3000,9 +3005,32 @@ def run_chain(llm,paths,out,*,scenario,period=None,answers=None,resume=True,max_
             if structure_only and local_attempt_index>=STRUCTURAL_ATTEMPTS:break
             reviewed_original=None;replacement_applied=False;invalid='';validation_error=None;review=None;rejected_raw_digest=None
             try:
+                prevalidated=False
+                rejected=repairs.current_rejected_candidate(state,name) if adaptive and feedback and draft is None else None
+                if (adaptive and name=='reference_mapping' and attempt==0 and draft is None
+                        and answered_reference_checkpoint and not rejected and not locked_contract
+                        and not structure_only and not pending_deep_review):
+                    # A verified answer can make the failed query executable.
+                    # Only the current compiler may qualify it for a new review.
+                    from bonus_agent.reference_rebind import prepare_answered_binding
+                    prepared=prepare_answered_binding(answered_reference_checkpoint,state,catalog,checker.name,label)
+                    if prepared:
+                        proposed,proof=prepared
+                        try:
+                            validator(proposed)
+                            obligation=checked_obligation(proposed,proof)
+                        except (ProgramError,ChainError,ValueError,TypeError,KeyError,IndexError) as exc:
+                            event(name+'/answered_binding_rejected',False,{'proof':proof,'reason':str(exc)[:600],
+                                'action':'局部试算通过，但整套参考表未通过校验。交给编制模型根据原件补全。'})
+                        else:
+                            draft=proposed
+                            required_comparison=obligation
+                            prevalidated=True
+                            event(name+'/answered_binding_candidate',True,{'proof':proof,'candidate_digest':fingerprint(draft),
+                                'inputs':inputs,'epoch':source_binding_epoch(state),'obligation':obligation,
+                                'review_status':'PENDING','action':'已按当前答复补全取数方案并核验全部参考表，仍须独立复核。'})
                 if draft is None:
                     rejected_previous_review=None
-                    rejected=repairs.current_rejected_candidate(state,name) if adaptive and feedback else None
                     repair_base=rejected['candidate'] if rejected and len(dump(rejected['candidate']))<=16000 else None
                     slot,reference_slot=reference_slot,None
                     if slot:
@@ -3025,12 +3053,21 @@ def run_chain(llm,paths,out,*,scenario,period=None,answers=None,resume=True,max_
                                 'action':'已用当前答复和原件做局部试算。完整取数方案仍需重新编制、核验和独立复核。'})
                     draft=ask(llm,name,author_data,instructions+('\n原材料仍需绑定；已授权结构化规则由程序覆盖明确字段，其他字段必须引用原件。' if rules else '')
                         + ('\n当前candidate是本任务真实未通过的合同，不是批准版本。使用具体反例局部纠正，保留其余实际有效组件，返回本任务完整合同；仍需独立复核。' if repair_base is not None and not slot else ''),candidate=repair_base,feedback=feedback,think=False,owner=owner,answer_ids=answer_ids,reference_slot=slot)
+                    if adaptive and name=='reference_mapping' and not slot and not locked_contract:
+                        from bonus_agent.llm import FakeLLM
+                        from bonus_agent.reference_preflight import without_scope_echo
+                        deduplicated=without_scope_echo(draft,state,data.get('already_bound'),checker.name,
+                                                        simulated=isinstance(checker,FakeLLM))
+                        if deduplicated:
+                            draft,proof=deduplicated
+                            event(name+'/unchanged_scope_echo',True,{**proof,
+                                'action':'编制方重复提交了与本版主表完全相同的定义。保留原主表和全部检查，完整核验后再独立复核。'})
                 # Validation can normalize a draft in place. A one-component
                 # edit is always applied to the actual author's original.
                 original_reference=copy.deepcopy(draft) if adaptive and name=='reference_mapping' else None
                 rejected_raw_digest=fingerprint(draft) if adaptive else None
                 try:
-                    validate_for_current_review(draft)
+                    if not prevalidated:validate_for_current_review(draft)
                     if unresolved_questions(draft):invalid='候选提出未决业务问题：'+dump(unresolved_questions(draft))
                     elif adaptive and isinstance(draft,dict):draft.pop('questions',None)
                 except HistoryCoverageError as exc:
