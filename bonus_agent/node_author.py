@@ -18,6 +18,7 @@ from bonus_agent.adaptive_limits import next_output_floor, request_allowance
 from bonus_agent.agent_transport import TransportError
 from bonus_agent.llm import LLM, LLMError, NODE_REQUEST_LIMITS, RunBudgetError
 from bonus_agent.recovery import RunBudget
+from bonus_agent.source_address_hints import REFERENCE_ADVICE, SCOPE_ADVICE, addressed_rules, matched_addresses
 
 
 class _DispatchBudget(RunBudget):
@@ -180,8 +181,7 @@ _BIND_SCOPE = (
 _BIND_CURRENT_ANSWERS = (
     "本节点还有本案答复的来源约束。提交前逐条核实下列实际 ID。"
     "already_bound 只读，已有字段不代表当前答复已被引用。以原件和答复为准。"
-    "若答复指定主表列用于分组或制度匹配，而原主表未引用答复，可在本节点绑定同表必要字段的只读投影，"
-    "保留本期真实列、实际行粒度及适用范围。它只用于核验，不能再计金额、重复声明主表或新增主对象。"
+    "确需不同粒度或原主表未提供的字段时，才绑定有独立用途的来源。保留原件范围，不重复计入金额。"
     "列和适用范围约束应在真正使用它的字段、数据集、关联或检查的 rules 内引用对应 ID。"
     "指定制度表时遵循本节点支持的来源核对合同，后续仍须用实际制度计算。"
     "严禁无关挂靠、恒真检查、在注释中填 ID 或编造缺失材料。真实冲突给出证据和问题。"
@@ -386,6 +386,18 @@ class NodeAuthor:
             # Full clauses are already in the packet. Avoid a second copy.
             guidance = _BIND_SCOPE if scope else _BIND_CURRENT_ANSWERS
             messages.append({"role": "user", "content": guidance + _json(list(required) if scope else required)})
+        data = packet.get("input")
+        data = data if isinstance(data, dict) else {}
+        addresses = {}
+        if node["node"] == "scope_mapping":
+            addresses = addressed_rules(data.get("source_binding_requirements"))
+            if addresses and SCOPE_ADVICE not in requirements:
+                messages.append({"role": "user", "content": SCOPE_ADVICE + _json(list(addresses))})
+        elif node["node"] == "reference_mapping" and required:
+            physical = addressed_rules({rid: {"quote": quote} for rid, quote in required.items()})
+            existing = matched_addresses(data.get("already_bound"), physical, prior=True)
+            if existing:
+                messages.append({"role": "user", "content": REFERENCE_ADVICE + _json(existing)})
         metric_group = _metric_group(node["node"])
         if metric_group and _needs_window_hint(packet):
             messages.append({"role": "user", "content": _QUERY_GUIDE + _WINDOW_GUIDE})
@@ -441,6 +453,8 @@ class NodeAuthor:
                         ])
                         continue
                     missing = _unbound_answers(candidate, required, scope=node["node"] == "scope_mapping")
+                    if addresses and not candidate.get("questions"):
+                        missing.update(matched_addresses(candidate.get("datasets"), addresses))
                     if missing and not coverage_retry:
                         # One focused retry. The canonical server still gets
                         # the final candidate for full validation and review.

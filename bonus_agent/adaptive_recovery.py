@@ -512,14 +512,24 @@ def root_diagnostic_packet(state,diagnostic,*,limit=8):
 
 def validate_root_selection(packet,response):
     if not isinstance(response,dict) or response.get('status')!='ROOT':return None
-    task=response.get('task');path=response.get('path');candidate=packet['actual_producers'].get(task)
-    if not candidate or not isinstance(path,list) or not path or not isinstance(response.get('reason'),str) or not response['reason'].strip():return None
-    # The model sees an actual_producers wrapper named 'contract'. Permit
-    # that exact, unambiguous JSON address without accepting an invented
-    # field or skipping any of the actual path/value/omission checks below.
-    if path[0]=='contract' and 'contract' not in candidate['contract']:
-        path=path[1:]
-        if not path:return None
+    task = response.get('task')
+    if not isinstance(task, str) or not task:
+        return None
+    path = response.get('path')
+    candidate = packet['actual_producers'].get(task)
+    if not candidate or not isinstance(path, list) or not path:
+        return None
+    if not isinstance(response.get('reason'), str) or not response['reason'].strip():
+        return None
+    # A reviewer may copy the full address from the evidence packet. Strip
+    # only the exact wrapper for this task, never a real contract key. All
+    # omissions and value checks below use the same contract-relative path.
+    if path[:3] == ['actual_producers', task, 'contract'] and 'actual_producers' not in candidate['contract']:
+        path = path[3:]
+    elif path[0] == 'contract' and 'contract' not in candidate['contract']:
+        path = path[1:]
+    if not path:
+        return None
     if any(path[:len(p)]==p or p[:len(path)]==path for p in candidate.get('omitted_paths',[])):return None
     value=candidate['contract']
     try:

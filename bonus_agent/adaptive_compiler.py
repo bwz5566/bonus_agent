@@ -6559,6 +6559,10 @@ class AdaptiveCompiler:
                 if profile.get('column_observations'):
                     profile['observation_note']='原件示例坐标，表头以下可能含合计或注释。按实际范围核验空值和混合类型，不擅自填零、改键或删行。'
                     break
+        from bonus_agent.source_address_hints import SCOPE_ADVICE, addressed_rules
+        source_requirements={k:{'quote':v['quote'],'meaning':v['meaning']} for k,v in rules.items()
+            if k not in authority_proofs and v['phase']=='reference_mapping' and (v['level']=='source' or re.search(r'物理|列取|匹配|关联|对应',v['quote']))}
+        scope_help=SCOPE_ADVICE if addressed_rules(source_requirements) else ''
         scope_rules=_clauses_for(rules,'scope_mapping')
         from bonus_agent.adaptive_object_plan import source_plan
         object_plan=source_plan(cat,inventory,rules)
@@ -6572,13 +6576,12 @@ class AdaptiveCompiler:
         scope=self.ask('scope_mapping','scope_mapping',{'period':period,'physical_sheets':profiles,'rules':scope_rules,
                 **({'actual_primary_grain':direct_grain} if direct_grain else {}),
                 **({'actual_object_plan':object_plan} if object_plan else {}),
-                'source_binding_requirements':{k:{'quote':v['quote'],'meaning':v['meaning']} for k,v in rules.items()
-                    if k not in authority_proofs and v['phase']=='reference_mapping' and (v['level']=='source' or re.search(r'物理|列取|匹配|关联|对应',v['quote']))}},
+                'source_binding_requirements':source_requirements},
             '只建立真实项目主集合和项目级原始数据绑定，不预制派生数据表。项目键由本次制度指定，不预设月份/客户/产品。项目主集合来自真实业务明细；参考表不擅自新增项目。暂扣、欠款清单冻结和不发放属于后续实际资金去向，绝不等同于删除业务项目；除非原文明示该记录不参与核算或应排除。主集合where为逐明细布尔筛选：例如原文明确仅排除零值，应使用字段!=0，不能使用字段!=abs(字段)或只保留正数。'
             '【跨节点的实际业务方向】actual_object_plan为本批原文顺序及物理来源证据，不是当前额外执行规则。先核对哪个对象独立计算，然后才建立population；最终输出粒度或辅助明细的过滤条件不能替代基础计算对象。exact_primary_object若存在须使用所证实物理表和原文唯一键。辅助明细上的审批、期间等条件若属于按对象求和，应留于该对象内部查询，不能用辅助明细作为population从而排除无匹配对象。独立审核也必须先核对本版完整对象方向。'
             +DATASET_HELP+'\n'+EXPRESSION_HELP+'\n输出{"datasets":{...},"population":{"dataset":"主数据集ID","keys":[由原文决定的任意组合键字段],"where":真实明细筛选表达式（无则true）, "rules":[条款ID]}}。'
             '程序会将主对象唯一的真实月份键限制在案卷所选核算期间；不要把历史月份纳入本期主集合，原始历史数据仍保留供累计/平均等指标按原文查询。'
-            '先覆盖范围、主对象属性和后续计算所需的真实主字段。真实原始记录可以有相同项目键，由引擎分组；不从同一原始明细另造只含项目键的project_master并声明原件唯一。where的所有字段来自实际population.dataset同一行。分类、档次、项目新老等不等于原始行排除。若actual_primary_grain明确本期人员全员（含0金额）均需保留，where不能用资格/是否有奖励记录筛掉在册员工，资格属于后续金额条件。参考/历史及其他粒度源可留给下一绑定节点；人员主表若是主对象外键目标、参数来源或全表校验对象，也必须在总额确认前绑定并核查实际数据。',validate_scope)
+            '先覆盖范围、主对象属性和后续计算所需的真实主字段。真实原始记录可以有相同项目键，由引擎分组；不从同一原始明细另造只含项目键的project_master并声明原件唯一。where的所有字段来自实际population.dataset同一行。分类、档次、项目新老等不等于原始行排除。若actual_primary_grain明确本期人员全员（含0金额）均需保留，where不能用资格/是否有奖励记录筛掉在册员工，资格属于后续金额条件。参考/历史及其他粒度源可留给下一绑定节点；人员主表若是主对象外键目标、参数来源或全表校验对象，也必须在总额确认前绑定并核查实际数据。'+scope_help,validate_scope)
         parts['scope_mapping']=scope;datasets=deepcopy(scope['datasets'])
         ref_rules=_clauses_for(rules,'reference_mapping')
         from bonus_agent.adaptive_source_assertions import EFFECTS as source_assertion_effects,processing_overview_rule

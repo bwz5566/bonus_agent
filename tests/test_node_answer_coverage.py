@@ -93,3 +93,76 @@ def test_scope_must_bind_real_population_including_document_scope(monkeypatch):
     submit(monkeypatch, node, first, good)
     submit(monkeypatch, node, good)
     submit(monkeypatch, node, {"questions": [{"text": "哪类门店属于直营？"}]})
+
+
+def source_candidate():
+    return {
+        "datasets": {"orders": {
+            "fields": {"rate": {}, "unit": {}},
+            "sources": [{"sheet": "S12", "columns": {"rate": "AJ", "unit": "C"}}],
+        }},
+        "population": {"dataset": "orders", "rules": ["R1:1"]},
+    }
+
+
+def binding_stage():
+    node = task("scope_mapping", rules={})
+    node["packet"]["input"]["source_binding_requirements"] = {
+        RID: {"quote": "按合同表（S12）AJ列汇率、C列结算币读取。"},
+    }
+    return node
+
+
+def test_scope_already_reads_answer_columns_without_source_ids(monkeypatch):
+    draft = source_candidate()
+    revised = deepcopy(draft)
+    revised["datasets"]["orders"]["rules"] = [RID]
+    submit(monkeypatch, binding_stage(), draft, revised)
+    submit(monkeypatch, binding_stage(), revised)
+    submit(monkeypatch, binding_stage(), draft, draft)  # bounded, the service still validates it
+    submit(monkeypatch, binding_stage(), {"questions": [{"text": "有两个币种，以哪个为准？"}]})
+
+
+def test_address_coverage_needs_an_actual_field_or_dataset(monkeypatch):
+    draft = source_candidate()
+    draft["population"]["rules"] = [RID]
+    draft["datasets"]["orders"]["fields"]["rate"]["rules"] = [RID]
+    full = deepcopy(draft)
+    full["datasets"]["orders"]["fields"]["unit"]["rules"] = [RID]
+    submit(monkeypatch, binding_stage(), draft, full)
+    submit(monkeypatch, binding_stage(), full)
+
+
+@pytest.mark.parametrize("quote", [
+    "币种按C列读取", "按S120表的AJ列和C列读取", "例如S12的AJ列，已作废",
+    "按S12的AJ列和S11的C列", "选S12的AJ列或C列", "S12的A至C列",
+])
+def test_no_explicit_single_binding_no_extra_spend(monkeypatch, quote):
+    node = binding_stage()
+    node["packet"]["input"]["source_binding_requirements"][RID]["quote"] = quote
+    submit(monkeypatch, node, source_candidate())
+
+
+def test_never_merge_source_parts_or_duplicate_headers(monkeypatch):
+    draft = source_candidate()
+    source = draft["datasets"]["orders"]["sources"][0]
+    source["columns"].pop("unit")
+    submit(monkeypatch, binding_stage(), draft)
+    draft["datasets"]["orders"]["sources"].append({"sheet": "S12", "columns": {"unit": "C"}})
+    submit(monkeypatch, binding_stage(), draft)
+    draft = source_candidate()
+    ds = draft["datasets"]["orders"]
+    ds["fields"]["alt"] = {}
+    ds["sources"][0]["columns"]["alt"] = "C"
+    submit(monkeypatch, binding_stage(), draft)
+
+
+def test_reference_sees_exact_existing_producer_but_cannot_approve_it(monkeypatch):
+    ds = source_candidate()["datasets"]["orders"]
+    ds["physical_bindings"] = ds.pop("sources")
+    node = task(bound={"orders": ds}, rules={RID: {**RULE, "quote": "合同表S12取AJ列及C列。"}})
+    question = {"questions": [{"text": "与哪份原件核对？"}]}
+    author, calls, _, _ = make_author(monkeypatch, json.dumps(question))
+    assert asyncio.run(author(node, no_read)) == question
+    hint = calls[0]["messages"][-1]["content"]
+    assert "禁止再建" in hint and '"AJ":"rate"' in hint and '"C":"unit"' in hint
