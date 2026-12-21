@@ -2941,6 +2941,7 @@ def run_chain(llm,paths,out,*,scenario,period=None,answers=None,resume=True,max_
         local_progress=repairs.LocalFailureProgress(extend_on_executable_progress=not structure_only) if adaptive else None
         scope_lookup=None
         required_cell_retried=False
+        query_match_retried=False
         attempt=-1;initial_semantic_revisions=semantic_revisions
         while True:
             attempt+=1
@@ -2987,6 +2988,20 @@ def run_chain(llm,paths,out,*,scenario,period=None,answers=None,resume=True,max_
                         exc.details={**exc.details,'early_ownership_review':True,'task':name};raise
                     validation_error=last_program_error=exc;invalid=dump(exc.diagnostic())
                 except (ChainError,KeyError,TypeError,ValueError,IndexError) as exc:invalid=str(exc)
+                if (adaptive and not query_match_retried and validation_error is not None
+                        and validation_error.details.get('failure_code') == 'query_match_comparison'
+                        and validation_error.metric and not locked_contract
+                        and local_progress.can_attempt(local_attempt_index+1)):
+                    # One author-side correction for a non-executable query.
+                    # The independent reviewer must still check a new draft.
+                    query_match_retried=True
+                    feedback=invalid
+                    state.setdefault('feedback',{})[name]=feedback
+                    event(name+'/query_match_preflight',False,{'diagnostic':validation_error.diagnostic(),
+                        'action':'把具体字段和筛选语法交回编制方核对一次。原件范围和业务口径仍需独立复核。'})
+                    draft=None
+                    rejected_previous_review=None
+                    continue
                 if (adaptive and not required_cell_retried and validation_error is not None
                         and name in ('scope_mapping','reference_mapping','adaptive/roster/mapping')
                         and validation_error.details.get('physical_required_value_missing') is True

@@ -69,6 +69,53 @@ source 照抄目录中的表或原文块编号（含 Rans_ 开头的本案答复
 """
 
 
+_QUERY_OPS = {"$gt", "$gte", "$lt", "$lte", "$eq", "$ne", "$in", "$and", "$or", "$not"}
+_QUERY_GUIDE = (
+    "query.match只接受等值键，不能写$gte、$lte、$ne或$and。"
+    '范围条件放入同一query的where，如{"op":"le","args":[{"field":"记录月份"},{"key":"对象月份"}]}。'
+    "多条件用op=and及args数组。保留原有筛选和真实分组，必须换成实际字段。"
+)
+_WINDOW_GUIDE = (
+    "跨月查询先核实历史来源。$project只有本项目，$population只有本期有效行。"
+    "若需超出本期，使用实际已绑定且包含历史月份的原始dataset ID。按规定分组，不把不同对象混在一起。"
+    "仅当原文明示年初至对象月时，where使用同年（两侧year相等）且记录月不晚于对象月，"
+    "不得把样例月份写死。若口径为实际有记录的月份，核对排除条件，sum与count_distinct以同一范围统计，后者value取月份。"
+)
+
+
+def _metric_group(name):
+    return bool(re.fullmatch(r"adaptive/(?:project|coefficient|hold)_policy/group/[^/]+", name))
+
+
+def _needs_window_hint(packet):
+    data = packet.get("input")
+    if not isinstance(data, dict):
+        return False
+    # Only this group's clauses can activate the hint. Other periods or
+    # historic examples in the source catalogue must not set a default.
+    rules = data.get("rules")
+    if not isinstance(rules, dict):
+        return False
+    return any(
+        re.search(r"(?:本年|年初|当年|年度累计|跨月|不同月份数|有出货的月份|[近前]\d+个月)", str(r.get("quote") or r.get("meaning", "")))
+        for r in rules.values() if isinstance(r, dict)
+    )
+
+
+def _non_native_match(value):
+    if isinstance(value, list):
+        return any(_non_native_match(v) for v in value)
+    if not isinstance(value, dict):
+        return False
+    query = value.get("query")
+    if isinstance(query, dict) and isinstance(match := query.get("match"), dict):
+        if _QUERY_OPS.intersection(match) or any(
+            isinstance(v, dict) and _QUERY_OPS.intersection(v) for v in match.values()
+        ):
+            return True
+    return any(_non_native_match(v) for v in value.values())
+
+
 def _source_rule_refs(value):
     """Mirror executable rule references, never count a label or note."""
     bound = set()
@@ -249,6 +296,23 @@ def _query_hint(exc: TransportError, args: dict) -> str | None:
     return None
 
 
+class CandidateError(LLMError):
+    """Only locally generated guidance, never provider output or document values."""
+
+    def __init__(self, cause):
+        hint = "核对节点需要的字段或查表请求。"
+        problem = str(cause)
+        if problem.startswith(("请照抄原件目录", "起始行和列", "列组合只支持", "read_source 只可含")):
+            hint = "查表请求写法无效。请按原件目录核对表号、起始行和列号。"
+        elif problem.startswith("只提交本节点"):
+            hint = "模型越过编制范围，尝试独立审核、审批或其他工具操作。仅可提交本节点候选或问题。"
+        elif problem.startswith(("上次 JSON", "须提供非空")):
+            hint = "返回格式无效。请核对本节点要求的 JSON 对象，检查截断或字段重名。"
+        elif problem.startswith(("本页已返回", "已达到本节点原件读取限额")):
+            hint = "原件被重复读取或已达读取上限。请核对已读页能否支持当前字段。"
+        super().__init__("编制模型连续三次未能提供有效候选。" + hint + "核对用量后接回原案卷。")
+
+
 class NodeAuthor:
     """Use a private LLM per worker. Budget callbacks run in its model thread."""
 
@@ -322,6 +386,10 @@ class NodeAuthor:
             # Full clauses are already in the packet. Avoid a second copy.
             guidance = _BIND_SCOPE if scope else _BIND_CURRENT_ANSWERS
             messages.append({"role": "user", "content": guidance + _json(list(required) if scope else required)})
+        metric_group = _metric_group(node["node"])
+        if metric_group and _needs_window_hint(packet):
+            messages.append({"role": "user", "content": _QUERY_GUIDE + _WINDOW_GUIDE})
+        query_retry = metric_group and "query_match_comparison" not in messages[1]["content"]
         coverage_retry = False
         seen = set()
         floor = errors = 0
@@ -362,6 +430,16 @@ class NodeAuthor:
             try:
                 candidate = _decode(text)
                 if "read_source" not in candidate:
+                    if query_retry and not candidate.get("questions") and _non_native_match(candidate.get("metrics")):
+                        query_retry = False
+                        messages.extend([
+                            {"role": "assistant", "content": text},
+                            {"role": "user", "content": (
+                                "上一候选的match包含非本引擎运算符。请按实际条款重写并提交完整候选。"
+                                + _QUERY_GUIDE
+                            )},
+                        ])
+                        continue
                     missing = _unbound_answers(candidate, required, scope=node["node"] == "scope_mapping")
                     if missing and not coverage_retry:
                         # One focused retry. The canonical server still gets
@@ -385,7 +463,7 @@ class NodeAuthor:
             except ValueError as exc:
                 errors += 1
                 if errors >= 3:
-                    raise LLMError(f"节点编制连续无法生成有效候选。{exc}") from None
+                    raise CandidateError(exc) from None
                 messages.append({"role": "user", "content": str(exc)})
                 continue
             try:

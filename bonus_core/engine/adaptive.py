@@ -40,6 +40,55 @@ class ProgramError(ValueError):
                 'details':self.details}
 
 
+_MATCH_COMPARISONS = {'$gt':'gt', '$gte':'ge', '$lt':'lt', '$lte':'le', '$ne':'ne', '$eq':'eq'}
+
+
+def _check_match_predicates(dataset, match, fields, owner):
+    """Reject foreign filter syntax before it obscures the actual failing field.
+
+    The optional example illustrates syntax only. It is never merged into a
+    plan or used to choose which dataset contains the required rows.
+    """
+    if not isinstance(match, dict):
+        return
+    logical = sorted(k for k in ('$and', '$or') if k in match and k not in fields)
+    comparisons = {
+        name: sorted(k for k in predicate if k in _MATCH_COMPARISONS)
+        for name, predicate in match.items()
+        if name in fields and isinstance(predicate, dict) and _MATCH_COMPARISONS.keys() & predicate.keys()
+    }
+    if not comparisons and not logical:
+        return
+    scope = {
+        '$project': '$project 只包含当前项目的入选明细。',
+        '$population': '$population 只包含当前入选记录。'
+    }.get(dataset, '当前数据集只包含已绑定来源范围内的行。')
+    scope += '筛选不能补出缺少的历史行。若规则要求累计，核实覆盖完整时间窗的已绑定原表、对象分组和所属月份。'
+    details = {
+        'failure_code':'query_match_comparison',
+        'comparison_fields':comparisons,
+        'logical_keys':logical,
+        'scope_warning':scope,
+        'action':('逐一检查本组所有聚合。query.match 只做等值关联，保留分组键。'
+                  '多条件写在 query.where 的 {"op":"and","args":[...]} 内，保留已有筛选，'
+                  '按原文核对条件组合、端点、空值和期间依据。示例仅说明比较写法，不是修订后的合同。'),
+    }
+    # Never suggest a partial conversion for nested, unknown, or unbounded
+    # predicates. Do not echo entire expressions, business rows or outputs.
+    if (not logical and set(match) <= set(fields) and sum(map(len, comparisons.values())) <= 8
+            and all(set(match[name]) == set(ops) for name, ops in comparisons.items())
+            and not any(isinstance(v, dict) and any(str(k).startswith('$') for k in v)
+                        for name, v in match.items() if name not in comparisons)):
+        terms = [{'op':_MATCH_COMPARISONS[op], 'args':[{'field':name}, match[name][op]]}
+                 for name, ops in comparisons.items() for op in ops]
+        if all(type(t['args'][1]) in (str, int) and len(str(t['args'][1])) <= 64 for t in terms):
+            details['where_example_only'] = terms[0] if len(terms) == 1 else {'op':'and', 'args':terms}
+    problem = '、'.join([*logical, *comparisons][:6])
+    raise ProgramError(f'{dataset} 的 query.match 中 {problem} 使用了筛选条件。'
+                       '这里仅支持等值关联，范围或不等条件应放在 query.where。' + scope,
+                       owner=owner, dataset=dataset, details=details)
+
+
 def contract(value, *, required=(), optional=(), label='合同', owner='project_policy'):
     if not isinstance(value,dict):raise ProgramError(f'{label} 必须是对象',owner=owner)
     missing=set(required)-set(value);extra=set(value)-set(required)-set(optional)
@@ -351,7 +400,14 @@ class CalculationProgram:
             owner=metric.get('owner','project_policy')
             if owner not in ('scope_mapping','reference_mapping','project_policy','coefficient_policy','hold_policy','roster'):
                 raise ProgramError(f'指标 {name} 无效责任节点 {owner}')
-            self.deps[name]=self._validate_expr(metric['expr'],set(self.metrics),set(self.keys),None,owner=owner)
+            try:
+                self.deps[name]=self._validate_expr(metric['expr'],set(self.metrics),set(self.keys),None,owner=owner)
+            except ProgramError as exc:
+                if exc.details.get('failure_code') == 'query_match_comparison':
+                    exc.metric = name
+                    if isinstance(metric['rules'], list):
+                        exc.rules = list(metric['rules'])
+                raise
         from graphlib import TopologicalSorter, CycleError
         try:self.order=list(TopologicalSorter(self.deps).static_order())
         except CycleError as exc:raise ProgramError(f'指标存在循环依赖：{exc.args[-1]}') from exc
@@ -495,6 +551,7 @@ class CalculationProgram:
                 raise ProgramError(f'{ds} 的唯一值查找必须明确重复行处理',owner=owner)
             if agg not in ('count','exists') and 'value' not in value:raise ProgramError(f'{ds}/{agg} 缺少求值表达式',owner=owner)
             match=value['match']
+            _check_match_predicates(ds, match, fields, owner)
             if not isinstance(match,dict) or not set(match)<=set(fields):raise ProgramError(f'{ds} 关联字段不在源表：{match}',owner=owner)
             deps=set().union(*(recurse(v) for v in match.values()))
             try:

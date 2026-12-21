@@ -676,6 +676,10 @@ async def safe_session(args, cid, run_id=None):
             if isinstance(exc, (LLMError, RunBudgetError))
             else "请检查运行环境、网络与本案服务状态。"
         )
+        from bonus_agent.node_author import CandidateError
+
+        if isinstance(exc, CandidateError):
+            reason = str(exc)
         event(case=cid, status="PAUSED", failure=type(exc).__name__, reason=reason)
     return "PAUSED"
 
