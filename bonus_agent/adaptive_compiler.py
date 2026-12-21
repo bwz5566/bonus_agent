@@ -5442,6 +5442,8 @@ def replay_basis(catalog,saved,period):
     for item in [*scope_links,*reference_links]:
         if item.get('physical_binding_evidence') and item['rule'] in proof:
             proof[item['rule']]['execution_evidence']=item['physical_binding_evidence']
+    from bonus_agent.withheld_branches import verify_withheld_branches
+    verify_withheld_branches(saved,fragment['metrics'],fragment['formula_bindings'],obligations,parts['hold_policy']['funding'])
     validate_funding_rounding(p,obligations,formula_bindings=fragment['formula_bindings'])
     from bonus_agent.adaptive_rounding_contract import validate_shared_rounding,shared_rounding_coverage
     shared_rounding=validate_shared_rounding(p,obligations,fragment['formula_bindings'])
@@ -6840,18 +6842,23 @@ class AdaptiveCompiler:
                     semantic_meta['group_budget_source_version']='actual_pivot_sum_budget_v2'
             if phase=='hold_policy' and source_funding is None:
                 combined=deepcopy(aggregate);_merge_fragment(combined,merged,phase)
+                from bonus_agent.withheld_branches import project_withheld_branches,witnessed_bindings
+                checked_bindings=witnessed_bindings(cat,scope,datasets,combined,rules,period)
                 def complete_funding(v):
                     part=deepcopy(merged);part['funding']=deepcopy(v);plan={'funding':part['funding'],'metrics':deepcopy(combined['metrics'])}
                     if binding_only and isinstance(part['funding'].get('rules'),list):
                         part['funding']['rules']=list(dict.fromkeys([*part['funding']['rules'],*(rid for rid in phase_rules if rid in binding_only)]))
                     witness=materialize_literal_single_offset(plan,combined['formula_bindings'],rules,phase=phase,local_metrics=part['metrics'])
-                    return part,witness
+                    branches=project_withheld_branches(plan,checked_bindings,rules,part['metrics']) if not witness else None
+                    return part,witness,branches
                 def valid_funding(v):
                     from bonus_agent.adaptive_funding_equivalence import normalize_equivalent_rounding_source
                     if equivalent:=normalize_equivalent_rounding_source(combined['metrics'],v):
                         self.event('adaptive/hold_policy/funding_equivalent_rounding_source',True,{'actual_proof':equivalent,'action':'按实际ROUND输入统一未舍入余额ID；所有布尔分支金额严格相等，其他原文保留为实际对账，不增加或删除金额'})
-                    part,_=complete_funding(v);probe_parts={**parts,phase:part}
-                    replay_basis(cat,{'inventory':inventory,'clause_proposals':proposals,'parts':probe_parts,**semantic_meta,**({'partition_parent_period':self.state['partition_parent_period']} if self.state.get('partition_parent_period') else {})},period)
+                    part,_,branches=complete_funding(v);probe_parts={**parts,phase:part}
+                    replay_basis(cat,{'inventory':inventory,'clause_proposals':proposals,'parts':probe_parts,**semantic_meta,
+                        **({'withheld_branch_projection':branches} if branches else {}),
+                        **({'partition_parent_period':self.state['partition_parent_period']} if self.state.get('partition_parent_period') else {})},period)
                 source_formulae={rid:{'quote':rules[rid]['quote'],'target':b['target'],'symbols':b['symbols']} for rid,b in combined['formula_bindings'].items() if rid in rules and rules[rid].get('formula')}
                 handoff={rid:{'quote':r['quote'],'meaning':r['meaning']} for rid,r in rules.items() if r['phase']=='roster' and (r.get('operation') in ('assignment','funding') or re.search(r'舍入|四舍五入|不设|不计算',r['quote']))}
                 # The legacy shortcut is a final-only (no other real funding
@@ -6872,6 +6879,7 @@ class AdaptiveCompiler:
                     funding=self.ask('adaptive/hold_policy/funding',phase,{'period':period,'rules':phase_rules,'metrics':_metric_summary(combined['metrics']),
                            'compiled_original_formulas':source_formulae,'actual_handoff_rules':handoff,
                            'actual_symbolic_funding_equivalences':equivalences,
+                           **({'source_withholding_instruction':'原文仅给出一个冻结金额时，destinations 只提交该完整条件金额。程序会按原文条件分别列示。另有明确分类或扣减顺序时按其依据办理。'} if checked_bindings is not combined['formula_bindings'] else {}),
                            **({'actual_funding_summary_requirements':{rid:phase_rules[rid]['quote'] for rid in binding_only}} if binding_only else {}),
                            **({'actual_primary_grain':direct_grain} if direct_grain else {}),
                            'stage_contract':{'scope':'primary objects before human total confirmation','allowed_metric_ids':list(combined['metrics']),'person_calculation_after_confirmation':not bool(direct_grain)},
@@ -6879,7 +6887,11 @@ class AdaptiveCompiler:
                         '只绑定总额确认前主对象层已经实际编译的资金指标，不再创造新公式。total/payable/alloc必须从stage_contract.allowed_metric_ids中选择。若actual_primary_grain明确员工本身就是计奖主对象，alloc就是已核算的个人最终实发；实际计奖总额、预发扣抵或其他明确资金去向、未舍入余额及舍入后的实发应按原文分别连接，不能因为没有共享奖金池而删除扣抵。若主对象非人员，则不得引用尚未编制的后置人员金额。核对compiled_original_formulas和actual_handoff_rules实际计算终点及归属方式。本阶段rules为空表示没有本阶段新增规则，不要求设置暂扣或奖励池；原文明确无主对象扣减时total/payable/alloc才可同指已计算金额。'
                         'actual_symbolic_funding_equivalences若证明原文另一个金额公式与某个已核验资金指标或多个实际去向之和在全部布尔分支严格相等，保留该原文义务，不能因为本资金映射不重复列出同一金额就删除它。程序在实际选中的资金图上重新证明并安装逐对象对账检查；不把等价原文另当一笔支付。payable应选alloc的实际ROUND未舍入输入；不同ID但分支恒等时程序统一到实际舍入输入，不应反复改写等价ID。不同或未知公式仍必须进入实际资金图。'
                         '输出{"total":"总额指标ID","payable":"未额外舍入的归属金额指标ID","alloc":"按本批舍入后的归属金额指标ID（若无项目舍入可同payable）","destinations":{"其他资金去向指标ID":"报表标签"},"labels":{"total":"总额名称","alloc":"实际归属金额名称"},"summary_digits":本批汇总位数,"rules":[实际条款ID]}。标签须唯一。每主对象总额=未额外舍入归属金额+所有暂扣/其他去向。确保所有影响金额的有效规则确实进入资金计算。',valid_funding)
-                merged,bridge=complete_funding(funding)
+                merged,bridge,branches=complete_funding(funding)
+                if branches:
+                    semantic_meta['withheld_branch_projection']=branches
+                    self.event('adaptive/hold_policy/withheld_branches',True,{'proof':branches,
+                        'action':'按原文两种互斥条件拆列已冻结金额。每个项目只列入实际命中的一类，不另扣或修改应发金额。'})
                 if bridge:self.event('adaptive/hold_policy/literal_single_offset',True,{'proof':bridge,'action':'仅依据实际原文的单一扣减和零保底公式登记真实资金差额；逐项目守恒与独立总额复核照常执行'})
             parts[phase]=merged;_merge_fragment(aggregate,merged,phase)
             self.state['specs'][phase]=deepcopy(merged)
