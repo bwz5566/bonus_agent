@@ -37,7 +37,7 @@ def setup_case(tmp_path, script, **opts):
     return app, key
 
 
-def start(peer, tmp_path, rule=None):
+def prepare_order(peer, tmp_path, rule=None):
     order = peer.call(
         "bonus_create_case",
         name="试制",
@@ -58,7 +58,12 @@ def start(peer, tmp_path, rule=None):
             name=p.name,
             content_base64=base64.b64encode(body).decode(),
         )
-    order = seal(peer, order)
+    return seal(peer, order)
+
+
+def start(peer, tmp_path, rule=None):
+    order = prepare_order(peer, tmp_path, rule)
+    cid = order["case_id"]
     result = peer.call("bonus_start", case_id=cid, version=order["version"])
     return dict(case_id=cid, run_id=result["run_id"])
 

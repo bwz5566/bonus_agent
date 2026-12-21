@@ -29,7 +29,7 @@ from tests.test_mcp_service import PW
 pytestmark = [pytest.mark.verify, pytest.mark.reread, pytest.mark.evidence]
 
 
-async def launch(url, inputs):
+async def launch(url, inputs, *, prepare_only=False):
     async with MCPTransport(url) as chat:
         st = await chat.call(
             "bonus_create_case",
@@ -55,6 +55,8 @@ async def launch(url, inputs):
         st = await chat.call(
             "bonus_finalize_materials", case_id=cid, version=st["version"], expected_files=manifest
         )
+        if prepare_only:
+            return cid, None
         job = await chat.call("bonus_start", case_id=cid, version=st["version"])
         return cid, job["run_id"]
 
@@ -72,8 +74,9 @@ async def approve_synthetic_preview(web, path):
     assert response.status_code == 303
 
 
-@pytest.mark.parametrize("dispatch", [True, False], ids=["daemon", "single-follow"])
-def test_watch_across_review_and_web_approval(tmp_path, monkeypatch, serve, dispatch):  # noqa: F811
+@pytest.mark.parametrize("mode", ["daemon", "single-follow", "start-and-stay"])
+def test_watch_across_review_and_web_approval(tmp_path, monkeypatch, serve, mode):  # noqa: F811
+    dispatch, stay = mode == "daemon", mode == "start-and-stay"
     monkeypatch.setenv("BONUS_AGENT_DISPATCH", "1" if dispatch else "0")
     # Keep the second run alive until the worker has independently discovered it.
     # The scripted reviewer otherwise finishes faster than the dispatch poll.
@@ -97,8 +100,9 @@ def test_watch_across_review_and_web_approval(tmp_path, monkeypatch, serve, disp
         author_limit=3000000,
         poll=0.1,
         watch=dispatch,
-        follow=not dispatch,
-        start=False,
+        follow=not dispatch and not stay,
+        start=stay,
+        stay=stay,
         resume=False,
     )
     events = []
@@ -140,7 +144,11 @@ def test_watch_across_review_and_web_approval(tmp_path, monkeypatch, serve, disp
     monkeypatch.setattr(LLM, "_client", local_client)
 
     async def run():
-        cid, run_id = await launch(url, sources(tmp_path))
+        cid, run_id = await launch(url, sources(tmp_path), prepare_only=stay)
+        args.case = cid
+        before = await agent_worker.check_case(args)
+        assert before["same_code"] is True and before["status"] in {"READY", "AWAITING_AGENT", "RUNNING"}
+        assert not args.state_dir.exists()
         worker = asyncio.create_task(agent_worker.watch(args) if dispatch else agent_worker.safe_session(args, cid))
 
         async def wait_status(client, target):
@@ -152,6 +160,9 @@ def test_watch_across_review_and_web_approval(tmp_path, monkeypatch, serve, disp
                     assert not dispatch and target == "OK" and worker.result() == "OK", events
                 st = await client.call("bonus_status", case_id=cid)
                 progress.check(st)
+                if stay and st["status"] == "READY" and target == "AWAITING_TOTAL_CONFIRMATION":
+                    await asyncio.sleep(0.05)
+                    continue
                 assert st["status"] in {"RUNNING", "AWAITING_AGENT", target}, st
                 if st["status"] == target:
                     return st
@@ -163,6 +174,9 @@ def test_watch_across_review_and_web_approval(tmp_path, monkeypatch, serve, disp
                 httpx2.AsyncClient(base_url=url.removesuffix("/mcp"), trust_env=False, timeout=45) as web,
             ):
                 preview = await wait_status(observer, "AWAITING_TOTAL_CONFIRMATION")
+                if stay:
+                    run_id = preview["task"]["run_id"]
+                    assert run_id
                 assert preview["task"]["run_id"] == run_id
                 assert any(Decimal(str(v)) == 9 for v in preview["preview_totals"].values())
                 assert not (app.state.store.dir(cid) / "out" / "result.xlsx").exists()
@@ -189,6 +203,9 @@ def test_watch_across_review_and_web_approval(tmp_path, monkeypatch, serve, disp
                         break
                     await asyncio.sleep(0.05)
                 assert exported and exported["status"] == "OK", events
+                after = await agent_worker.check_case(args)
+                assert after["same_code"] and after["synchronized"] and after["status"] == "OK"
+                assert after["combined_remaining"] == budget["combined"]["remaining"]
                 book = await web.get(exported["download_url"])
                 assert book.status_code == 200
                 assert hashlib.sha256(book.content).hexdigest() == exported["sha256"]

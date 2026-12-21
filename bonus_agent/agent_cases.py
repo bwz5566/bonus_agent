@@ -210,6 +210,8 @@ class AgentCases:
         self.store = service.store
         self.agent_dispatch = agent_dispatch
         self.actor()
+        from bonus_agent.commission_chain import source_release
+        self.source_release = source_release()
 
     def actor(self):
         info = self.store.users.load().get(self.account)
@@ -417,6 +419,7 @@ class AgentCases:
             case_id=cid,
             controller=meta.get("controller", "internal"),
             chat_decisions=getattr(self, "chat_decisions", False),
+            source_release=self.source_release,
             web_url=f"/cases/{cid}",
             task=task,
             budget=self.service.budget(cid),

@@ -81,19 +81,27 @@ class Journal:
             self.lock.close()
             raise Pause("已有 Agent 正在处理此案，或本地锁不可用。") from None
         try:
-            self.data = (
-                json.loads(self.file.read_text(encoding="utf-8"))
-                if self.file.exists()
-                else dict(used=0, reserved=0, submitted=0)
-            )
-            if any(
-                type(self.data[k]) is not int or self.data[k] < 0 for k in ("used", "reserved", "submitted")
-            ):
-                raise Pause("编制账本损坏，请核实历史用量。")
+            try:
+                self.data = self.read()
+            except FileNotFoundError:
+                self.data = dict(used=0, reserved=0, submitted=0)
         except BaseException:
             self.lock.close()
             raise
         return self
+
+    def read(self):
+        try:
+            data = json.loads(self.file.read_text(encoding="utf-8"))
+            if not isinstance(data, dict) or any(
+                type(data.get(k)) is not int or data[k] < 0 for k in ("used", "reserved", "submitted")
+            ):
+                raise ValueError
+            return data
+        except FileNotFoundError:
+            raise
+        except (OSError, ValueError, RecursionError):
+            raise Pause("编制账本无法读取，请保留原记录并核实历史用量。") from None
 
     def __exit__(self, *_):
         self.lock.close()
@@ -527,11 +535,14 @@ class Driver:
             submitted=self.log.data["submitted"] + 1,
         )
 
-    async def run(self, *, resume=False, start=False, expected_run=None, follow=False):
-        # On older servers there is no dispatch queue. Observe a single case
-        # across decisions, without ever starting a job or answering a question.
+    async def run(self, *, resume=False, start=False, expected_run=None, follow=False, stay=False):
+        # Follow alone never launches. Stay consumes the explicit initial action
+        # once, then observes jobs started by actual human decisions.
         if follow and (resume or start or expected_run):
             raise Pause("单案跟随只能接收已经启动的任务。")
+        if stay and (start == resume or follow or expected_run):
+            raise Pause("持续跟随需要指定单案启动或单案续算。")
+        follow = follow or stay
         self.follow = follow
         st = await self.request("bonus_status")
         if st.get("controller") != "external":
@@ -615,6 +626,11 @@ class Driver:
                 self.log.save(
                     status=state, run_id=run, node=st.get("node"), node_id=st.get("node_id"), **clear
                 )
+                waiting = {}
+                if follow and state in HUMAN:
+                    waiting["waiting_for"] = "等待本人答复或确认总额，编制进程将继续跟随。"
+                elif follow and state in {"READY_TO_RESUME", "APPROVED"}:
+                    waiting["waiting_for"] = "已保存。等待网页或聊天发起下一轮，当前进程不会再次启动任务。"
                 event(
                     case=self.cid,
                     status=state,
@@ -623,6 +639,7 @@ class Driver:
                     **self.log.snapshot(),
                     steps=task.get("steps"),
                     submitted=self.log.data["submitted"],
+                    **waiting,
                 )
             if state not in ACTIVE:
                 if follow and state in HUMAN | {"READY_TO_RESUME", "APPROVED"}:
@@ -757,6 +774,98 @@ def build_author(args, journal):
     )
 
 
+async def check_case(args):
+    """Read status and original local counters without loading a model or taking a writer lock."""
+    from bonus_agent.author_meter import view_meter
+    from bonus_agent.commission_chain import source_release
+
+    cid = args.case
+    async with MCPTransport(args.url, allow_lan=args.allow_lan) as client:
+        journal = Journal(Path(args.state_dir) / digest(client.url)[:24], cid, args.author_limit)
+        state = await client.call("bonus_status", case_id=cid)
+    if state.get("case_id") != cid:
+        raise Pause("服务返回的案号不一致，未读取其他案卷。")
+    budget = state.get("budget")
+    journal.observe_budget(budget)
+    local_code, remote_code = source_release(), state.get("source_release")
+    if not isinstance(remote_code, str) or not re.fullmatch("[0-9a-f]{64}", remote_code):
+        remote_code = None
+    report = dict(case=cid, status=state["status"], round=state.get("round"), controller=state.get("controller"),
+                  dispatch=bool(state.get("agent_dispatch")), server_limit=budget.get("limit"),
+                  server_used=journal.server_used, server_release=remote_code, worker_release=local_code,
+                  same_code=None if not remote_code or not local_code else local_code == remote_code)
+    notes = []
+    if report["same_code"] is None:
+        notes.append("未取得双方源码版本，无法确认部署一致。")
+    elif not report["same_code"]:
+        notes.append("核算服务和编制端的程序文件不同，请核实版本及重启时间。")
+    if state.get("controller") != "external":
+        notes.append("当前由网页独立编制，无需启动外部进程。")
+        return dict(report, notes=notes)
+    try:
+        journal.data = journal.read()
+    except FileNotFoundError:
+        if state["status"] != "READY" or budget.get("author_meter") or journal.server_used:
+            notes.append("未找到原编制账本，不能把已用额度当作零。请核对原服务地址和账本目录。")
+            return dict(report, notes=notes)
+        journal.data = dict(used=0, reserved=0, submitted=0)
+    saved = journal.data
+    report.update(author_used=saved["used"], author_reserved=saved["reserved"],
+                  submitted=saved["submitted"], author_limit=args.author_limit)
+    try:
+        local = view_meter(saved["meter"]) if saved.get("meter") else None
+    except (ValueError, LookupError, TypeError):
+        raise Pause("本地用量回执损坏，无法核对。") from None
+    if (local != budget.get("author_meter") or (local and
+            (local["used"], local["reserved"]) != (saved["used"], saved["reserved"]))
+            or saved.get("owe_settlement") or saved.get("preparing")):
+        notes.append("两端账本不一致或有未同步回执，不能确认可用余额。")
+        return dict(report, notes=notes)
+    if not local and saved["used"]:
+        notes.append("尚未同步外部用量。下列合计余额按原账本估算，未修改服务。")
+    server_reserved = journal.server_unconfirmed + budget.get("inflight_reserved_tokens", 0)
+    if saved["reserved"] or server_reserved:
+        notes.append("还有预留或未确认用量，请等回执或核对原账本。")
+    if (budget.get("scope", "server_only") != "server_only" or budget.get("includes_external_author")
+            or (not local and "combined" in budget)):
+        notes.append("无法确认服务端余额是否已经扣过编制用量，未推算余额。")
+        return dict(report, notes=notes)
+
+    # A sealed, never-started case has a configured limit but no usage file yet.
+    fresh = (state["status"] == "READY" and state.get("round") in (None, 0)
+             and not any(saved[k] for k in ("used", "reserved", "submitted"))
+             and not local and journal.server_used is None and not server_reserved
+             and "remaining" not in budget)
+    if "limit" not in budget or (journal.server_used is None and not fresh):
+        notes.append("核算服务没有提供可核对的完整额度，未推算余额。")
+        return dict(report, notes=notes)
+    limit = budget["limit"]
+    service_room = None if limit is None else max(0, limit - (journal.server_used or 0) - server_reserved)
+    if fresh:
+        report["server_used"] = 0
+    elif journal.available != service_room:
+        notes.append(f"核算服务的上限扣除已用和预留后应剩 {service_room}，实际返回 {journal.available}，未推算余额。")
+        return dict(report, notes=notes)
+    remaining = None if service_room is None else max(0, service_room - saved["used"] - saved["reserved"])
+    reserved = server_reserved + saved["reserved"]
+    combined = budget.get("combined")
+    if local and (not isinstance(combined, dict) or "remaining" not in combined
+                  or combined["remaining"] != remaining
+                  or combined.get("actual_used_tokens") != journal.server_used + saved["used"]
+                  or combined.get("reserved_tokens", reserved) != reserved):
+        notes.append("合计用量与双方账本对不上，未推算余额。")
+        return dict(report, notes=notes)
+    report.update(combined_used=report["server_used"] + saved["used"], combined_reserved=reserved)
+    if state["status"] == "READY_TO_RESUME":
+        notes.append("已保存答复，当前未运行。明确续算后才能进入下一轮。")
+    elif state["status"] in HUMAN:
+        notes.append("正在等待本人答复或确认总额。")
+    elif state["status"] in ACTIVE:
+        notes.append("当前任务已在运行，无需重复启动。")
+    return dict(report, synchronized=bool(local), combined_remaining=remaining,
+                author_remaining=journal.snapshot()["author_remaining"], notes=notes)
+
+
 async def sync_usage(args):
     """Migrate only the existing local counter, without loading a model."""
     from bonus_agent.author_meter import view_meter
@@ -791,24 +900,40 @@ async def client_session(args, cid, expected_run=None):
         # A successful status read resets intermittent status failures, but
         # must not mask repeated failures of a different RPC (e.g. submit).
         failures = {}
+        stay = getattr(args, "stay", False)
+        # Reconnecting replaces Driver, never the caller's launch authority.
+        # Consume it before sending, even if the response is lost. An earlier
+        # failed call might already have reached the server.
+        may_launch = args.start or args.resume
+        initial_version = None
         while True:
             rpc = "connect"
             try:
                 async with MCPTransport(args.url, allow_lan=args.allow_lan) as client:
 
                     async def call(name, **params):
-                        nonlocal rpc
+                        nonlocal rpc, may_launch, initial_version
                         rpc = name
+                        if name in ("bonus_start", "bonus_resume"):
+                            if not may_launch or not initial_version or params.get("version") != initial_version:
+                                raise Pause("案卷版本已改变。未对新版本重复启动，请先核实当前进度。")
+                            may_launch = False
                         result = await client.call(name, **params)
                         failures.pop(name, None)
+                        if name == "bonus_status" and may_launch:
+                            if result.get("status") in ACTIVE | HUMAN:
+                                may_launch = False
+                            elif initial_version is None:
+                                initial_version = result.get("version")
                         return result
 
                     agent = Driver(call, author, journal, poll=args.poll)
                     result = await agent.run(
-                        resume=args.resume,
-                        start=args.start,
+                        resume=args.resume and may_launch,
+                        start=args.start and may_launch,
                         expected_run=expected_run,
-                        follow=getattr(args, "follow", False),
+                        follow=getattr(args, "follow", False) or (stay and not may_launch),
+                        stay=stay and may_launch,
                     )
                     state = result["status"]
                     if state == "FAILED" and not result.get("error"):
@@ -922,6 +1047,7 @@ def main():
     which.add_argument("--case", help="单个已授权的外部案卷")
     which.add_argument("--watch", action="store_true", help="接收服务端明确派发的运行中任务")
     action = parser.add_mutually_exclusive_group()
+    action.add_argument("--check", action="store_true", help="只读核对部署版本、案卷和原账本，不加载模型、不启动任务")
     action.add_argument("--sync-usage", action="store_true", help="仅同步原编制账本到已停案卷，不加载模型或启动核算")
     action.add_argument("--resume", action="store_true", help="按已授权检查点恢复，拒绝盲重试")
     action.add_argument("--start", action="store_true", help="仅当 READY 时按当前版本启动一次")
@@ -930,6 +1056,8 @@ def main():
         action="store_true",
         help="仅跟随本案已启动的外部任务，业务确认时只读等待，适用于未启用常驻派发的服务",
     )
+    parser.add_argument("--stay", action="store_true",
+                        help="与单案 --start 或 --resume 配合。仅发起一次，之后等待用户确认并跟随服务端的新轮次。")
     parser.add_argument("--model", default="deepseek-flash")
     parser.add_argument("--author-thinking", choices=("off", "repair", "adaptive"), default="off",
                         help="外部编制思考模式。repair 处理业务反例，adaptive 也处理复杂公式和答复绑定。")
@@ -939,12 +1067,16 @@ def main():
     parser.add_argument("--allow-lan", action="store_true")
     parser.add_argument("--poll", type=int, default=3, choices=range(1, 61), metavar="1-60")
     args = parser.parse_args()
-    if args.author_limit <= 0 or (args.watch and (args.resume or args.start or args.follow or args.sync_usage)):
+    if args.author_limit <= 0 or (args.watch and (args.resume or args.start or args.follow or args.sync_usage or args.check)):
         parser.error("需要正数额度。常驻模式只领取已启动的任务。")
+    if args.stay and (not args.case or not (args.start or args.resume)):
+        parser.error("--stay 需要同时指定 --case 和 --start 或 --resume。")
     if args.case and not re.fullmatch("[a-f0-9]{12}", args.case):
         parser.error("请提供服务端返回的 12 位案卷编号。")
     try:
-        if args.sync_usage:
+        if args.check:
+            event(**asyncio.run(check_case(args)))
+        elif args.sync_usage:
             asyncio.run(sync_usage(args))
         elif args.watch:
             asyncio.run(watch(args))

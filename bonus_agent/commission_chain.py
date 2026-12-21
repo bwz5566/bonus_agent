@@ -72,6 +72,18 @@ def _execution_profile_inputs(mode):
     return profile_inputs
 
 
+def source_release(root=None):
+    """Portable startup label only. Never replaces the strict execution profile."""
+    root = root or Path(__file__).parent.parent
+    try:
+        return fingerprint({p.relative_to(root).as_posix():
+                            hashlib.sha256(p.read_bytes().replace(b'\r\n', b'\n')).hexdigest()
+                            for p in _adaptive_profile_sources(root)})
+    except OSError:
+        # A diagnostic identity must not weaken or replace execution checks.
+        return None
+
+
 def execution_profile(mode=MODE):
     """Local SHA256 of executable versions only; not a model material list."""
     profile_inputs=_execution_profile_inputs(mode)
