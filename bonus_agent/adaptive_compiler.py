@@ -3122,7 +3122,7 @@ def reference_amount_factor_outputs(requirement,metrics):
     return result
 
 
-def source_reference_adjustments(catalog,scope,datasets,units,obligations,history,schedules,*,period=None,registered_list_membership=False,distinct_detail_snapshots=False):
+def source_reference_adjustments(catalog,scope,datasets,units,obligations,history,schedules,*,period=None,registered_list_membership=False,distinct_detail_snapshots=False,reconcile_status=False):
     """Compile only complete literal source-ratio and list-membership rules.
 
     The current snapshot's additive monetary rows, original group column,
@@ -3219,6 +3219,15 @@ def source_reference_adjustments(catalog,scope,datasets,units,obligations,histor
                 op('gt',{'query':{'dataset':name,'aggregate':'count','match':match,'empty':'zero','nulls':'ignore'}},0),'bool',rs)
             covered.update(rid for rid in rs if obligations[rid]['phase']=='coefficient_policy')
             proof['membership']={'metric':mid,'dataset':name,'match':match,'rules':rs,'registered_list_membership':actual}
+    # A printed list by itself cannot prove the status of an absent object.
+    if (reconcile_status and period and not membership and not possible_exception and 'membership' not in proof
+            and any(r.get('paired_formula') and r.get('phase')=='hold_policy' for r in obligations.values())):
+        from bonus_agent.reconciled_status import reconciled_condition
+        probe=_compile_prefix(catalog,datasets,pop,_empty_fragment(),period,calculate=False,allow_unbound=True)
+        if confirmed:=reconciled_condition(catalog,scope,datasets,obligations,probe):
+            mid,flag,witness=confirmed
+            result[mid]=flag
+            proof['reconciled_order_status']=witness
     # Exact unique project ratio lookup is an upstream value, not yet the
     # complete categorized coefficient. Leave its rule live for factor selection.
     for rid,r in obligations.items():
@@ -5327,7 +5336,10 @@ def replay_basis(catalog,saved,period):
     grouped,_,grouped_proof=source_group_budget_coefficients(catalog,scope,datasets,units,obligations,attrs,parts['coefficient_policy']['schedules'],period,scope_probe,wide=saved.get('source_semantic_version') in ('actual_source_effects_v10','actual_source_effects_v11','actual_source_effects_v12','actual_source_effects_v13','actual_source_effects_v14','actual_source_effects_v15','actual_source_effects_v16','actual_source_effects_v17','actual_source_effects_v18'),normalized_month_axis=budget_source_version is not None,pivot_sum_headers=budget_source_version=='actual_pivot_sum_budget_v2')
     if any(parts['coefficient_policy']['metrics'].get(k)!=v for k,v in grouped.items()):
         raise ProgramError('已保存分组销售及预算系数未使用实际原文分组和唯一参考关系',owner='coefficient_policy',kind='coverage')
-    adjustments,_,_=source_reference_adjustments(catalog,scope,datasets,units,obligations,expected_history,parts['coefficient_policy']['schedules'],period=period,registered_list_membership=registered_list_enabled,distinct_detail_snapshots=amount_closure_enabled)
+    from bonus_agent.reconciled_status import verify_saved
+    adjustments,_,actual_adjustments=source_reference_adjustments(catalog,scope,datasets,units,obligations,expected_history,parts['coefficient_policy']['schedules'],period=period,registered_list_membership=registered_list_enabled,distinct_detail_snapshots=amount_closure_enabled,
+        reconcile_status='reconciled_order_status' in saved)
+    verify_saved(saved,parts['coefficient_policy']['metrics'],adjustments,actual_adjustments.get('reconciled_order_status'))
     if any(parts['coefficient_policy']['metrics'].get(k)!=v for k,v in adjustments.items()):
         raise ProgramError('已保存参考系数或冻结标记未执行真实原文匹配、当前快照金额及明确缺值口径，需要重新编译',owner='coefficient_policy',kind='coverage')
     if 'source_attributes' in parts and parts['source_attributes'].get('metrics')!=attrs:
@@ -6836,6 +6848,13 @@ class AdaptiveCompiler:
                 merged=self._compile_phase(phase,{rid:r for rid,r in phase_rules.items() if rid not in binding_only},rules,units,datasets,scope,aggregate)
             if phase=='coefficient_policy':
                 # Keep unaffected and historical contracts on their original evidence rules.
+                from bonus_agent.reconciled_status import PREFIX as status_prefix
+                if any(mid.startswith(status_prefix) for mid in merged['metrics']):
+                    source=self.state.get('specs',{}).get('adaptive/coefficient_policy/source_reference_adjustments',{})
+                    actual=source.get('actual_source_proof',{}).get('reconciled_order_status')
+                    if not actual:
+                        raise ProgramError('冻结标记缺少原单核对证据，请重新核对明细与清单。',owner=phase,kind='coverage')
+                    semantic_meta['reconciled_order_status']=deepcopy(actual)
                 budget=self.state.get('specs',{}).get('adaptive/coefficient_policy/source_group_budget',{})
                 if any(b.get('pivot_sum_source') and b['metrics'][0] in merged['metrics']
                        for b in budget.get('bindings',{}).values()):
@@ -6936,11 +6955,31 @@ class AdaptiveCompiler:
         self.state['adaptive_basis_contract']=saved
         return p,basis,obligations,ds,fragment
 
+    def _prepare_reference_adjustments(self,scope,datasets,units,all_rules,history,prepared,*,only_reconciled=False):
+        phase='coefficient_policy'
+        adjustments,adjusted_covered,adjustment_proof=source_reference_adjustments(self.catalog,scope,datasets,units,all_rules,history,prepared['schedules'],period=self.period,registered_list_membership=True,distinct_detail_snapshots=True,reconcile_status=True)
+        if only_reconciled and 'reconciled_order_status' not in adjustment_proof:
+            return set(),{}
+        if adjustments:
+            _merge_map(prepared['metrics'],adjustments,'真实参考金额及冻结标记',phase)
+            task='adaptive/coefficient_policy/source_reference_adjustments'
+            proof={'metrics':adjustments,'actual_source_proof':adjustment_proof,'covered_rules':sorted(adjusted_covered)}
+            receipt={'status':'PASS','inputs':fingerprint({'scope':scope,'datasets':datasets,'history':history,'schedules':prepared['schedules'],'period':self.period,'rules':all_rules}),
+                'output':fingerprint(proof),'reviewer':'程序','review':'原文明示参考源分组、完整项目键、实际快照金额、缺值及系数档位已经绑定；需要分类的参考比率保留后续实际系数任务',
+                'confidence':'deterministic_source_reference_adjustments'}
+            self.state.setdefault('specs',{})[task]=deepcopy(proof);self.state.setdefault('receipts',{})[task]=receipt;self.state.setdefault('task_owners',{})[task]=phase
+            self.event(task,True,{'receipt':receipt,'proof':proof})
+        return adjusted_covered,adjustment_proof
+
     def _compile_phase(self,phase,phase_rules,all_rules,units,datasets,scope,previous):
         # The lifecycle is fixed, the business stages are conditional. An
         # empty obligation set must not trigger an LLM to hallucinate rules
         # from other phases or invent a coefficient/deduction just to fill it.
-        if not phase_rules:return _empty_fragment()
+        if not phase_rules:
+            prepared=_empty_fragment()
+            if phase=='coefficient_policy' and any(r.get('paired_formula') and r.get('phase')=='hold_policy' for r in all_rules.values()):
+                self._prepare_reference_adjustments(scope,datasets,units,all_rules,{},prepared,only_reconciled=True)
+            return prepared
         provenance_requirements={rid:r for rid,r in phase_rules.items() if r.get('parameter_provenance')}
         phase_rules={rid:r for rid,r in phase_rules.items() if rid not in provenance_requirements}
         phase_pairs={rid:r['paired_formula'] for rid,r in phase_rules.items() if r.get('paired_formula')}
@@ -7064,16 +7103,8 @@ class AdaptiveCompiler:
                 receipt={'status':'PASS','inputs':fingerprint({'scope':scope,'datasets':datasets,'rules':{r:all_rules[r] for r in grouped_covered},'schedules':prepared['schedules']}),'output':fingerprint(proof),'reviewer':'程序','review':'按实际物理字段、已审核唯一预算关联、原文分组/缺值口径和真实系数轴编译','confidence':'deterministic_group_budget'}
                 self.state.setdefault('specs',{})[task]=deepcopy(proof);self.state.setdefault('receipts',{})[task]=receipt;self.state.setdefault('task_owners',{})[task]=phase
                 self.event(task,True,{'receipt':receipt,'proof':proof})
-            adjustments,adjusted_covered,adjustment_proof=source_reference_adjustments(self.catalog,scope,datasets,units,all_rules,history,prepared['schedules'],period=self.period,registered_list_membership=True,distinct_detail_snapshots=True)
-            if adjustments:
-                _merge_map(prepared['metrics'],adjustments,'真实参考金额及冻结标记',phase);table_covered.update(adjusted_covered)
-                task='adaptive/coefficient_policy/source_reference_adjustments'
-                proof={'metrics':adjustments,'actual_source_proof':adjustment_proof,'covered_rules':sorted(adjusted_covered)}
-                receipt={'status':'PASS','inputs':fingerprint({'scope':scope,'datasets':datasets,'history':history,'schedules':prepared['schedules']}),
-                    'output':fingerprint(proof),'reviewer':'程序','review':'原文明示参考源分组、完整项目键、实际快照金额、缺值及系数档位已经绑定；需要分类的参考比率保留后续实际系数任务',
-                    'confidence':'deterministic_source_reference_adjustments'}
-                self.state.setdefault('specs',{})[task]=deepcopy(proof);self.state.setdefault('receipts',{})[task]=receipt;self.state.setdefault('task_owners',{})[task]=phase
-                self.event(task,True,{'receipt':receipt,'proof':proof})
+            adjusted_covered,adjustment_proof=self._prepare_reference_adjustments(scope,datasets,units,all_rules,history,prepared)
+            table_covered.update(adjusted_covered)
             source_adjustment_families=reference_ratio_families(self.catalog,{rid:r for rid,r in phase_rules.items() if rid not in table_covered},
                                                                adjustment_proof,prepared['schedules'],datasets=datasets)
         phase_rules={rid:r for rid,r in phase_rules.items() if rid not in table_covered}

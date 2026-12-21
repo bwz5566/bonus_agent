@@ -211,6 +211,9 @@ def membership_pair_branches(definition,actual,metrics,proof):
         raise ProgramError('当前实际清单与原始状态存在未解决的覆盖或口径差异，不能直接采用其中一方的未列项目金额',kind='material',
             details={'failure_code':'paired_membership_conflict','actual_membership_evidence':proof})
     if found is None:
+        if proof.get('reconciled_detail'):
+            raise ProgramError('已逐项目核对明细状态与清单，请直接使用已生成的冻结判断，不要自行把空值当作已回款。',kind='coverage',
+                details={'failure_code':'paired_membership_authority','actual_membership_evidence':proof,'actual_predicate':predicate})
         if proof['source_status_objectwise_agrees'] is True:return None  # exact current physical-state equivalent may be proved separately
         raise ProgramError('原件已明确按实际清单冻结，当前完整项目键名单成员判断是金额条件；请使用已核验名单布尔指标，原始状态仅作交叉核对',kind='coverage',
             details={'failure_code':'paired_membership_authority','actual_membership_evidence':proof,'actual_predicate':predicate})
@@ -230,6 +233,11 @@ def membership_pair_branches(definition,actual,metrics,proof):
 def actual_paired_source_contracts(catalog,scope,datasets,metrics,pairs,obligations,program,*,include_linked_metric_authority=False,registered_list_membership=False):
     categories=actual_paired_category_contracts(catalog,scope,metrics,pairs,program)
     memberships=actual_paired_membership_contracts(catalog,scope,datasets,metrics,pairs,obligations,program,categories,include_linked_metric_authority=include_linked_metric_authority,registered_list_membership=registered_list_membership)
+    from bonus_agent.reconciled_status import paired_contract
+    reconciled=paired_contract(catalog,scope,datasets,metrics,obligations,program,pairs)
+    if set(reconciled) & (set(categories) | set(memberships)):
+        raise ProgramError('项目自身状态或另有明确清单口径，不能再用明细核对结果替换。',owner='reference_mapping',kind='coverage')
+    memberships.update(reconciled)
     return {rid:{**({'category':categories[rid]} if rid in categories else {}),**({'membership':memberships[rid]} if rid in memberships else {})}
             for rid in sorted(set(categories)|set(memberships))}
 
@@ -293,6 +301,6 @@ def reviewed_membership_projections(catalog,scope,datasets,metrics,pairs,obligat
     return {'metrics':accepted,'proofs':proofs}
 
 
-PAIRED_SOURCE_GUIDANCE=('原文互补双分支条件必须绑定完整IF及两个金额算式；actual_paired_source_contracts包含当前逐对象实际来源证明。membership.authority_proved=true表示原文已授权完整键名单成员判断，优先直接使用metric_candidates中的真实布尔指标（成员=true、非成员=false；也允许同一布尔指标明确true/false的两分支保护）。'
-    'source_status_objectwise_agrees=true证明本批明细状态与授权名单逐对象完全相同，不要凭假设另一批可能冲突就要求改变当前金额；两种实际条件确实等价才可按当前原件复核。原文优先名单；实际有冲突且未明确哪份优先须提问。'
+PAIRED_SOURCE_GUIDANCE=('原文互补双分支条件必须绑定完整IF及两个金额算式；actual_paired_source_contracts包含当前逐对象实际来源证明。membership.authority_proved=true表示当前批次的完整键成员判断已验证，直接使用metric_candidates中的真实布尔指标（成员=true、非成员=false；也允许同一布尔指标明确true/false的两分支保护）。'
+    '有reconciled_detail时，程序已逐项目核对原单和清单，只按本批相符的状态计算，不推断其他批次。另有明确清单规则时按其适用范围执行。若实际冲突且无优先顺序，列出差异项目提问。'
     'category.exhaustive=true且不存在冲突的名单授权时，可直接按物理状态与两类原文字面值比较，或同源第二类保护、未知分支null。nullable不代表本批实际有空白。actual_existing_formula_dependencies给出已编译金额的真实算式；结构完全相同的分支可以直接引用，不需重复展开。symbols只需绑定两条金额算式的实际因子，条件由IF独立验证；若明确绑定原文两个条件符号，只允许与实际谓词及其真实互补布尔指标一致。')
