@@ -91,6 +91,41 @@ def plan(expr='round(S1.A*S1.B,2)'):
                 metrics={'p':dict(label='金额',expr=expr,sources=['R1'])})
 
 
+@pytest.mark.parametrize('outer,inner,eligible',[
+    ('sum(bonus)','round(min(IF(net>=120, net*0.075, 0),36),2)',True),
+    ('SUM(bonus)','net',True),
+    ('avg(bonus)','net',False),('sum(bonus)*2','net',False),
+    ('sum(bonus * 2)','net',False),('sum(bonus)','avg(S1.B)',False),
+    ('sum(bonus)','net * S1.B',False),('sum(bonus)','net + avg(S1.B)',False),
+    ('sum(bonus)','net + unknown',False),('sum(bonus)','net + bonus',False),
+    ('sum(bonus)','net + p',False),
+])
+def test_nested_aggregate_stays_invalid_and_only_a_group_total_can_be_retried(outer,inner,eligible):
+    from bonus_agent.award_planner import _group_output_alias
+    data=material([('组','基数'),('X',130),('X',-10),('Y',119)],
+                  {'A':['组','text'],'B':['基数','number']})
+    goal=dict(grain='group',group_by=['组'],outputs=['金额'])
+    spec={**plan(outer),'keys':['A']}
+    def metric(expr):
+        return dict(label='中间值',expr=expr,sources=['R1'])
+    spec['metrics'].update(net=metric('sum(S1.B)'),bonus=metric(inner))
+    with pytest.raises(ProgramError) as err:
+        build(data,spec,'202612',{'R1','S1'})
+    exc=err.value
+    assert exc.metric=='p' and exc.details['failure_code']=='nested_group_aggregate'
+    assert _group_output_alias(goal,spec,exc)==('bonus' if eligible else None)
+    if not eligible:
+        return
+    assert spec['metrics']['p']['expr']==outer
+    for change in [dict(grain='row'),dict(group_by=[]),dict(outputs=['金额','补贴'])]:
+        assert _group_output_alias({**goal,**change},spec,exc) is None
+    for change in [dict(outputs=['net']),dict(outputs=['p','bonus']),dict(person='bonus'),dict(person='p'),
+                   dict(checks=[{'expr':'p>0'}]),dict(metrics={**spec['metrics'],'other':metric('p+1')}),
+                   dict(metrics={**spec['metrics'],'p':metric('sum(net)')})]:
+        assert _group_output_alias(goal,{**spec,**change},exc) is None
+    assert _group_output_alias(goal,spec,ProgramError(str(exc),metric='p')) is None
+
+
 def _direct(rows, *, group=False, digits=2, overrides=()):
     from bonus_agent.award_report import settle
     data=material([('单号','计奖额','归属人'),*rows],

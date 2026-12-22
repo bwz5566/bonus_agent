@@ -7,6 +7,7 @@ from __future__ import annotations
 
 from collections import Counter, defaultdict
 from decimal import Decimal, InvalidOperation
+import ast
 import json
 
 from bonus_agent.adaptive_audit import deep_receipt, review_evidence
@@ -80,6 +81,53 @@ def _output_keys(formula,expected):
         return None
     keys=[by_label[v][0] for v in outputs]
     return keys if formula.get('person') not in keys else None
+
+
+def _group_output_alias(goal,formula,error):
+    """Only remove a terminal sum of a pure group amount. Never infer row weights."""
+    code=error.details
+    output,alias=error.metric,code.get('alias')
+    metrics=formula.get('metrics')
+    if (code.get('failure_code')!='nested_group_aggregate' or code.get('aggregate')!='sum'
+            or goal.get('grain')!='group' or not goal.get('group_by') or len(goal.get('outputs',[]))!=1
+            or not isinstance(metrics,dict) or not isinstance(output,str) or not isinstance(alias,str)
+            or output not in metrics or alias not in metrics or output==alias
+            or formula.get('outputs')!=[output] or formula.get('person') in (output,alias)
+            or formula.get('checks',[])!=[]):
+        return None
+    # A row amount mixed with a group total may be a real per-row weight.
+    # Stop at sums, and reject free columns, unknowns and circular references.
+    grouped=set()
+    def group_only(n,path):
+        if isinstance(n,ast.Attribute):
+            return False
+        if isinstance(n,ast.Name):
+            if n.id in grouped:
+                return True
+            if n.id in path or n.id not in trees:
+                return False
+            if not group_only(trees[n.id],path|{n.id}):
+                return False
+            grouped.add(n.id)
+            return True
+        if isinstance(n,ast.Call):
+            if not isinstance(n.func,ast.Name) or n.keywords or n.func.id.lower()=='avg':
+                return False
+            return n.func.id.lower()=='sum' or all(group_only(a,path) for a in n.args)
+        return all(group_only(child,path) for child in ast.iter_child_nodes(n))
+    try:
+        trees={key:ast.parse(item['expr'].strip(),mode='eval').body for key,item in metrics.items()}
+        outer=trees[output]
+        if (metrics[output]['expr']!=code.get('expression') or not isinstance(outer,ast.Call)
+                or not isinstance(outer.func,ast.Name) or outer.func.id.lower()!='sum' or outer.keywords
+                or len(outer.args)!=1 or not isinstance(outer.args[0],ast.Name) or outer.args[0].id!=alias
+                or any(isinstance(n,ast.Name) and n.id==output for key,tree in trees.items()
+                       if key!=output for n in ast.walk(tree))
+                or not group_only(outer.args[0],{output})):
+            return None
+    except (SyntaxError,ValueError,RecursionError,OverflowError,KeyError,TypeError,AttributeError):
+        return None
+    return alias
 
 
 def _population_evidence(original, basis, examples):
@@ -544,6 +592,8 @@ class AwardPlanner:
                 else:
                     prompt+='\n本次逐行计奖。keys选能唯一标识原始明细的字段，人员汇总由后续处理。'
             if stage=='formula':
+                if data['goal'].get('grain')=='group':
+                    prompt+='\n每个输出指标表示一组应得金额，程序自动把各组相加。sum 只合计组内逐行值，不对已算好的组奖金再求和。'
                 prompt+='\n每个中间金额单列在metrics，后续按变量名引用。outputs只放最终相加的奖金，计提基数不重复加。每一层费率分别引用对应制度条款ID，仅引用数据表不能证明制度费率。'
                 prompt+='\n有门槛时核对计奖基数。仅对超出部分计奖要先减门槛，达标后按全额计奖则不减。条件判断本身不会扣除门槛。'
             # Cached proposals are always validated locally, including old
@@ -578,7 +628,17 @@ class AwardPlanner:
                         message='奖金项名称与计算指标逐项唯一对应，使用对应的变量名继续试算。',
                         mapping=dict(zip(result['outputs'],keys))))
                     result={**result,'outputs':keys}
-            validated=validate(result,fresh=True) if stage=='binding' and fresh else validate(result)
+            try:
+                validated=validate(result,fresh=True) if stage=='binding' and fresh else validate(result)
+            except ProgramError as exc:
+                if stage!='formula' or not fresh or not (alias:=_group_output_alias(data['goal'],result,exc)):
+                    raise
+                metrics=result['metrics']
+                before=metrics[exc.metric]
+                result={**result,'metrics':{**metrics,exc.metric:{**before,'expr':alias}}}
+                validated=validate(result)
+                self.event('award/formula/分组汇总',True,dict(metric=exc.metric,before=before['expr'],after=alias,
+                    message='组奖金已包含组内求和，程序会合计各组。移除输出项外层重复求和，全量试算通过，继续独立复核。'))
             if repair.get('evidence')==self.ev.key and repair.get('counterexample',{}).get('status')=='REVISE':
                 previous=repair.get('previous') or {}
                 if isinstance(previous,dict) and _decision_digest(previous)==_decision_digest(result):
@@ -625,6 +685,8 @@ class AwardPlanner:
             return
         expected_total=data['trial']['totals']['奖金合计'] if node=='basis_review' else None
         protocol=REVIEW
+        if node=='basis_review':
+            protocol+='\nformula.digits 仅指定汇总精度，不改变明细。请核对原文与实际表达式中的 round、试算原值和汇总结果。若明细舍入有误，指出具体表达式和受影响金额。'
         if node=='award/coverage':
             protocol+='\n原表取数有误才退回 binding，并在顶层给出 change 为 main、keys、add 或 type。add 和 type 要给出真实列 field 如 S1.B。程序生成的对账行不可当作原表列。'
         if data.get('addition_checks'):

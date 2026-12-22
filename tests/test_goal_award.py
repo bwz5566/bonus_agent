@@ -98,6 +98,51 @@ def test_unique_output_labels_are_bound_once_and_still_reviewed(tmp_path,mode):
     assert not [e for e in state['events'] if e['node'].endswith('/纠正')]
 
 
+@pytest.mark.parametrize('group_component',[True,False])
+def test_only_redundant_group_total_is_repaired_before_review(tmp_path,group_component):
+    class Grouped(Script):
+        def respond(self,node,data):
+            result=super().respond(node,data)
+            if node=='award/goal':
+                result.update(grain='group',group_by=['负责人'])
+            if node=='award/binding':
+                result['keys']=['C']
+            if node=='award/formula':
+                metrics={}
+                if group_component:
+                    metrics['net']=dict(label='本组计奖额',expr='sum(S1.B)',sources=['R1'])
+                metrics['component']=dict(label='计提金额',sources=['R1'],
+                    expr='round(net * 0.1,2)' if group_component else 'S1.B * 0.1')
+                metrics.update(result['metrics'])
+                metrics['award']['expr']='sum(component)'
+                result['metrics']=metrics
+            if node=='basis_review':
+                self.reviewed=data['formula']['metrics']['award']['expr']
+            return result
+    script=Grouped('direct')
+    run,out=launch(tmp_path,script)
+    rule='各负责人合计计奖额（含冲减）乘10%后到分' if group_component else '按每条计奖额（含冲减）乘10%后按负责人求和'
+    (tmp_path/'口径.txt').write_text('试制奖按负责人分组。'+rule+'，各组合计为总额，确认后列出每人金额。',encoding='utf8')
+    assert run().status=='AWAITING_TOTAL_CONFIRMATION'
+    assert script.calls==['award/goal','award/binding','award/formula','award/coverage','basis_review']
+    state=revision.state_of(cs.load_case(out))
+    expected='component' if group_component else 'sum(component)'
+    assert state['adaptive_basis_contract']['parts']['formula']['metrics']['award']['expr']==script.reviewed==expected
+    events=[e for e in state['events'] if e['node']=='award/formula/分组汇总']
+    assert len(events)==int(group_component)
+    if events:
+        assert events[0]['result']['before']=='sum(component)' and events[0]['result']['after']=='component'
+    cs.confirm_totals(out,'其他奖·试制奖',revision.receipt_token(state),'虚构验收')
+    assert run().status=='OK'
+    assert script.calls.count('award/formula')==script.calls.count('settlement_review')==1
+    book=load_workbook(out/'result.xlsx',data_only=True,read_only=True)
+    try:
+        assert {r[0]:r[3] for r in list(book['人员汇总'].values)[1:]}=={'甲':12,'乙':-3}
+        assert all(r[3]==0 for r in list(book['金额复算'].values)[1:])
+    finally:
+        book.close()
+
+
 def test_output_labels_require_a_complete_unambiguous_match():
     from bonus_agent.award_planner import _output_keys
     metrics={'a':{'label':'甲包'},'b':{'label':'乙包'},'pool':{'label':'基数'}}
@@ -390,6 +435,7 @@ def test_review_separates_bound_rows_from_previews_and_group_count(tmp_path):
                 self.formula_prompt=messages[0]['content']
             if obj['current_node']=='basis_review':
                 self.packet=obj['input']
+                self.review_prompt=messages[0]['content']
             return super().chat(messages)
 
         def respond(self,node,data):
@@ -412,6 +458,8 @@ def test_review_separates_bound_rows_from_previews_and_group_count(tmp_path):
     book.save(path)
     assert run().status=='AWAITING_TOTAL_CONFIRMATION'
     packet=script.packet
+    assert '程序自动把各组相加' in script.formula_prompt
+    assert 'formula.digits 仅指定汇总精度' in script.review_prompt
     assert 'selected' not in packet
     source=packet['main_input']
     assert source['complete'] and len(source['rows'])==source['count']==6
