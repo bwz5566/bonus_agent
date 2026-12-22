@@ -419,7 +419,7 @@ class AgentCases:
         last = (obj.get("rounds") or [{}])[-1]
         return d, obj, last
 
-    def _status(self, cid, meta):
+    def _status(self, cid, meta, *, check_delivery=True):
         task = self.service.task(cid)
         # The review can settle and publish a new author task during a read.
         # Sample the balance after observing that task, never before it.
@@ -574,7 +574,7 @@ class AgentCases:
         if state == "STOPPED":
             result["stop_reason"] = "user_request"
             next_action = "已按要求停止，进度已保存。只有用户明确要求继续时，才用当前版本调用 bonus_resume。"
-        if state == "OK":
+        if state == "OK" and check_delivery:
             result["delivery"] = self.service.delivery(cid, obj, version=result["version"])
             if result["delivery"]["status"] == "UNVERIFIED":
                 next_action = "核算已完成，交付文件暂不可用。" + result["delivery"]["message"]
@@ -600,7 +600,10 @@ class AgentCases:
                     raise ValueError("请提供正在运行的任务编号。")
                 return dict(stopping=self.service.stop(cid, user, params["run_id"]))
             self.service.idle(cid)
-            status = self._status(cid, meta)
+            # Result operations verify the complete group inside the case lock.
+            # Never read a large detail file first for status and then for use.
+            delivery_view = {"result": "amounts", "trace": "details", "export": "check"}.get(operation)
+            status = self._status(cid, meta, check_delivery=delivery_view is None)
             if version and version != status["version"]:
                 raise ValueError("任务或材料已变化，请重新查询状态后再操作。")
             requires_version = operation in {
@@ -819,19 +822,16 @@ class AgentCases:
                 )
             if status["status"] != "OK":
                 raise ValueError("本版尚无可交付结果。" + status["next_action"])
-            if status.get("delivery", {}).get("status") == "UNVERIFIED":
-                # The status check already retried file locks. Never return a
-                # result together with a stale archive link or duplicate waits.
-                raise ValueError(status["next_action"])
+            if delivery_view is None:
+                raise ValueError("未识别的核算操作。")
             with cs.case_lock(out):
-                if operation == "export":
-                    _, rnd, outputs = cs._checked_round(out, delivery_only=True)
-                    data = None
-                else:
-                    _, rnd, outputs = cs._load_verified_round(out, delivery_only=True)
-                    data = cs.read_checked_details(out, outputs, amounts_only=operation == "result")
+                try:
+                    rnd, outputs, data = cs.read_verified_delivery(out, delivery_view)
+                except cs.DeliveryError as exc:
+                    raise ValueError(f"核算已完成，交付文件暂不可用。{exc}请查询案卷状态查看详情。") from None
                 if self.service.version(cid) != status["version"]:
                     raise ValueError("核算结果已更新，请重新查看。")
+                status["delivery"] = {"status": "READABLE"}
                 return self._result(operation, params, status, data, rnd, outputs)
 
     def compare_inputs(self, cid, version, previous_id, previous_version):

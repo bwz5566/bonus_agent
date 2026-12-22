@@ -526,17 +526,11 @@ class DeliveryError(ConfirmError):
         super().__init__(text + "恢复后刷新案卷即可，无需重新核算或再次确认金额。")
 
 
-def _readable(path):
-    with path.open("rb") as stream:
-        stream.read(1)
-
-
-def check_output_files(out: Path, outputs: dict, *, preview: bool = False,
-                       capture: str | None = None) -> bytes | None:
-    """Status peeks at large logs. Only a full check can release verified bytes."""
+def check_output_files(out: Path, outputs: dict, *, capture: str | None = None) -> bytes | None:
+    """Verify the entire registered group. Retain bytes only for the requested file."""
     import re
     from bonus_agent.infra.atomic import output_reader
-    if not isinstance(outputs, dict) or not outputs or (capture is not None and preview):
+    if not isinstance(outputs, dict) or not outputs:
         raise DeliveryError("invalid_record")
     read = output_reader()
     payload = None
@@ -557,14 +551,11 @@ def check_output_files(out: Path, outputs: dict, *, preview: bool = False,
         try:
             if path.is_symlink() or path.resolve().parent != out.resolve() or path.is_dir():
                 raise DeliveryError("invalid_record")
-            if preview and path.suffix.lower() != ".xlsx":
-                _readable(path)
-                continue
             if capture == name:
                 payload = read(Path.read_bytes, path)
                 actual = hashlib.sha256(payload).hexdigest()
             else:
-                actual = sha256(path) if preview else read(sha256, path)
+                actual = read(sha256, path)
         except OSError as exc:
             code = getattr(exc, "winerror", None)
             reason = ("in_use" if code in (32, 33) else
@@ -573,8 +564,6 @@ def check_output_files(out: Path, outputs: dict, *, preview: bool = False,
             issue = dict(reason=reason, file=name)
             if type(code) is int:
                 issue["winerror"] = code
-            if preview:
-                raise DeliveryError(reason, name, issues=[issue]) from None
             issues.append(issue)
             continue
         if actual != digest:
@@ -591,19 +580,16 @@ def check_output_files(out: Path, outputs: dict, *, preview: bool = False,
 _UNAVAILABLE = {"missing", "access_denied", "in_use", "read_error"}
 
 
+def require_workbook_record(outputs: dict) -> None:
+    record = outputs.get("excel") if isinstance(outputs, dict) else None
+    if not isinstance(record, (tuple, list)) or len(record) != 2 or record[0] != "result.xlsx":
+        raise DeliveryError("invalid_record")
+
+
 def delivery_status(out: Path, outputs: dict) -> dict:
     try:
-        if (not isinstance(outputs,dict) or not isinstance(outputs.get("excel"), (tuple,list))
-                or len(outputs["excel"])!=2 or outputs["excel"][0]!="result.xlsx"):
-            raise DeliveryError("invalid_record")
-        try:
-            check_output_files(out, outputs, preview=True)
-        except DeliveryError as issue:
-            if issue.reason not in _UNAVAILABLE:
-                raise
-            # Retry only real sharing locks. Inspect every readable byte
-            # before offering an archive in the unavailable case.
-            check_output_files(out, outputs)
+        require_workbook_record(outputs)
+        check_output_files(out, outputs)
     except DeliveryError as exc:
         return dict(status="UNVERIFIED", reason=exc.reason, file=exc.name, message=str(exc),
                     issues=list(exc.issues))
@@ -616,8 +602,7 @@ def require_active_snapshot(out: Path, case: dict) -> None:
         raise ConfirmError("当前案卷记录缺失或损坏。请先核对并恢复本轮记录，旧备份不能作为本轮交付依据。")
 
 
-def _load_verified_round(out: Path, *, delivery_only=False) -> tuple[dict, dict, dict]:
-    case = load_case(out, lightweight=True) if delivery_only else load_case(out)
+def _require_approved_round(out: Path, case: dict) -> tuple[dict, dict]:
     require_active_snapshot(out, case)
     if not case.get("rounds"):
         raise ConfirmError("本案尚无核算轮次，无法交付或确认。")
@@ -625,14 +610,20 @@ def _load_verified_round(out: Path, *, delivery_only=False) -> tuple[dict, dict,
     if rnd.get("status") != "OK":
         raise ConfirmError(f"第 {rnd['n']} 轮状态是 {rnd.get('status')}，没有正式结果，不能确认"
                            + ("（还有问题等财务答复）" if rnd.get("pending") else ""))
-    if state := case.get('workspace',{}).get('workflow',{}).get('fixed_commission'):
-        if delivery_only:
-            from bonus_agent.commission_artifacts import verify_for_delivery
-            verify_for_delivery(out, state)
+    if case.get('workspace',{}).get('workflow',{}).get('fixed_commission'):
         from bonus_agent.commission_revision import validate_current
         validate_current(out,case,final=True)
-    outs = rnd.get("outputs") or {}
-    return case, rnd, outs
+    return rnd, rnd.get("outputs") or {}
+
+
+def _load_verified_round(out: Path, *, delivery_only=False) -> tuple[dict, dict, dict]:
+    case = load_case(out, lightweight=delivery_only)
+    rnd, outputs = _require_approved_round(out, case)
+    if delivery_only:
+        from bonus_agent.commission_artifacts import verify_for_delivery
+        from bonus_agent.commission_revision import state_of
+        verify_for_delivery(out, state_of(case))
+    return case, rnd, outputs
 
 
 def _checked_round(out: Path, *, delivery_only=False) -> tuple[dict, dict, dict]:
@@ -681,10 +672,30 @@ def read_checked_details(out: Path, outputs: dict, *, amounts_only: bool = False
     return data
 
 
+def read_verified_delivery(out: Path, view: str):
+    """Resolve one approved version, verifying project evidence and all output bytes."""
+    from bonus_agent.commission_artifacts import read_with_verified_evidence
+    from bonus_agent.commission_revision import state_of
+
+    case = load_case(out, lightweight=True)
+    rnd, outputs = _require_approved_round(out, case)
+    require_workbook_record(outputs)
+
+    def read_files():
+        if view in ("amounts", "details"):
+            return read_checked_details(out, outputs, amounts_only=view == "amounts")
+        if view == "workbook":
+            return check_output_files(out, outputs, capture="result.xlsx")
+        if view == "check":
+            return check_output_files(out, outputs)
+        raise ValueError("未识别的交付内容。")
+
+    return rnd, outputs, read_with_verified_evidence(out, state_of(case), read_files)
+
+
 def verified_workbook(out: Path, digest: str | None = None) -> bytes:
-    _, _, outputs = _load_verified_round(out, delivery_only=True)
-    payload = check_output_files(out, outputs, capture="result.xlsx")
-    if outputs.get("excel", [None])[0] != "result.xlsx" or payload is None:
+    _, outputs, payload = read_verified_delivery(out, "workbook")
+    if payload is None:
         raise DeliveryError("invalid_record")
     if digest is not None and outputs["excel"][1] != digest:
         raise ConfirmError("核算版本或文件已变化，请在原案卷重新获取本版报表。")

@@ -8,10 +8,12 @@ approval paths use full verified evidence. Old inline states remain readable.
 from __future__ import annotations
 
 from collections import deque
+from concurrent.futures import ThreadPoolExecutor, wait
 from threading import Lock
 import hashlib
 import json
 import re
+import stat
 from pathlib import Path
 
 from bonus_agent.infra.atomic import write_text
@@ -24,6 +26,10 @@ STORE='commission_artifacts'
 
 class ArtifactIntegrityError(ValueError):
     pass
+
+
+class ArtifactReadError(ArtifactIntegrityError):
+    """The service cannot access the evidence. No content mismatch was proven."""
 
 
 def _path(out,ref):
@@ -57,8 +63,16 @@ def _check_reference(out,state):
     path=_path(out,ref['digest']);preview=state.get(PREVIEW)
     if not isinstance(preview,dict) or fingerprint(preview)!=ref.get('preview_digest'):
         raise ArtifactIntegrityError('项目金额展示摘要损坏，与证据引用不匹配')
-    if not path.is_file() or path.stat().st_size!=ref.get('bytes'):
-        raise ArtifactIntegrityError(f'本版项目完整核算证据缺失或长度不一致：{path.name}；保留原审批，请恢复完整案卷证据后核验')
+    try:
+        info = path.stat()
+        if not stat.S_ISREG(info.st_mode):
+            raise ArtifactReadError('项目核算证据缺失，请恢复本版原件。')
+    except FileNotFoundError:
+        raise ArtifactReadError(f'本版项目完整核算证据缺失，请恢复本版文件 {path.name}。') from None
+    except OSError:
+        raise ArtifactReadError('核算服务无法检查本版项目核算证据。请核对存储位置及服务账号的读取权限。') from None
+    if info.st_size != ref.get('bytes'):
+        raise ArtifactIntegrityError(f'本版项目完整核算证据长度不一致。请恢复本版文件 {path.name}。')
     return path,ref
 
 
@@ -101,6 +115,8 @@ class StateProjection:
 # or approval decisions are stored. Workers always hash the entire file.
 _verified = deque(maxlen=128)
 _proof_lock = Lock()
+_PARALLEL_READ_BYTES = 8 * 1024 * 1024
+_verification_pool = ThreadPoolExecutor(max_workers=2, thread_name_prefix="bonus-evidence")
 
 # Read-only MCP amount pages. Each entry contains only a verified SHA-256
 # and the start/end offsets of a redundant evidence block, never its data.
@@ -173,10 +189,37 @@ def verify_for_delivery(out, state):
     path, ref = _check_reference(out, state)
     with _proof_lock:
         known = _proof(path, ref) in _verified
-    if not known:
-        hydrate_state(out, state)
-    elif _file_digest(path) != ref['digest']:
-        raise ArtifactIntegrityError(f'本版项目完整核算证据指纹不一致：{path.name}；不能交付本版结果')
+    try:
+        if not known:
+            hydrate_state(out, state)
+        elif _file_digest(path) != ref['digest']:
+            raise ArtifactIntegrityError(f'项目核算证据与审批时记录的内容指纹不一致。请恢复本版文件 {path.name}。')
+    except OSError:
+        raise ArtifactReadError('核算服务无法读取本版项目核算证据。请核对文件是否被占用、存储位置及服务账号的读取权限。') from None
+
+
+def read_with_verified_evidence(out, state, read_files):
+    """Only for side-effect-free reads. Never send any bytes until both checks finish."""
+    if not state or REF not in state:
+        return read_files()
+    path, ref = _check_reference(out, state)
+    # First reads can materialize large JSON trees. Keep those sequential.
+    with _proof_lock:
+        warm = _proof(path, ref) in _verified
+    if not warm or ref["bytes"] < _PARALLEL_READ_BYTES:
+        verify_for_delivery(out, state)
+        return read_files()
+    # Re-hash on every call. One bounded pool for the process, no cross-request
+    # reuse of either file contents or successful delivery decisions.
+    proof = _verification_pool.submit(verify_for_delivery, out, state)
+    try:
+        value = read_files()
+    except BaseException:
+        if not proof.cancel():
+            wait([proof])
+        raise
+    proof.result()
+    return value
 
 
 def hydrate_state(out,state,*,lightweight=False):

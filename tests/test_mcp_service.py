@@ -515,13 +515,35 @@ def test_new_agent_case_web_approval_mcp_delivery(pair, tmp_path, mode, monkeypa
     from pathlib import Path
     original_open = Path.open
     detail = out / "commission_details.json"
+    # A damaged detail file can keep the same length, first byte and mtime.
+    # Catch it at status time, while retaining the actual approval and version.
+    import os
+    before_details = detail.read_bytes()
+    before_stamp = detail.stat()
+    try:
+        detail.write_bytes(before_details[:-1] + bytes([before_details[-1] ^ 1]))
+        os.utime(detail, ns=(before_stamp.st_atime_ns, before_stamp.st_mtime_ns))
+        broken = peer.call("bonus_status", case_id=cid)
+        assert broken["status"] == "OK" and broken["version"] == final["version"]
+        assert broken["delivery"]["status"] == "UNVERIFIED"
+        assert broken["delivery"]["reason"] == "changed"
+        assert broken["delivery"]["file"] == detail.name and "archive" not in broken["delivery"]
+        html = peer.http.get(order["web_url"]).text
+        assert detail.name in html and "无需重新核算" in html and "下载正式结果（Excel）" not in html
+        assert "不一致" in peer.call("bonus_result", error=True, **kw)
+        assert "不一致" in peer.call("bonus_export", error=True, **kw)
+    finally:
+        detail.write_bytes(before_details)
+        os.utime(detail, ns=(before_stamp.st_atime_ns, before_stamp.st_mtime_ns))
+    healthy = peer.call("bonus_status", case_id=cid)
+    assert healthy["delivery"]["status"] == "READABLE" and healthy["version"] == final["version"]
     changed = json.loads(detail.read_bytes())
     changed["basis"]["pool"] = "-1234.00"
     opens = []
     def changing_file(path, mode="r", *args, **kwargs):
         if path == detail:
             opens.append(mode)
-            if len(opens)>2:
+            if len(opens)>1:
                 text = json.dumps(changed)
                 return io.BytesIO(text.encode()) if "b" in mode else io.StringIO(text)
         return original_open(path, mode, *args, **kwargs)
@@ -538,7 +560,7 @@ def test_new_agent_case_web_approval_mcp_delivery(pair, tmp_path, mode, monkeypa
     report_query = dict(version=view_version[1], query="总额是多少")
     report_reply = post(order["web_url"] + "/analysis", **report_query)
     assert report_reply.status_code == 200 and "9.00" in report_reply.json()["answer"]
-    assert len(opens) <= 2  # optional status peek, then verified bytes
+    assert opens == ["rb"]  # only the verified bytes, no additional open for a preview
     rows = peer.call("bonus_result", view="people", **kw)["items"]
     if mode == "direct":
         assert {p["name"]: Decimal(p["amount"]) for p in rows} == {"甲": 12, "乙": -3}

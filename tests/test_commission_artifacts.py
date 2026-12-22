@@ -92,6 +92,88 @@ def test_changed_basis_without_new_digest_cannot_be_persisted(tmp_path):
         StateProjection(tmp_path).project({'mode':'sales_commission_v2','basis_view':basis,'basis_digest':digest})
 
 
+def test_public_delivery_status_requires_the_full_evidence_even_after_a_good_read(tmp_path, monkeypatch):
+    import os
+    from pathlib import Path
+    from types import SimpleNamespace
+    from bonus_agent.case_service import CaseService
+
+    service = CaseService(SimpleNamespace(dir=lambda cid: tmp_path), SimpleNamespace(registry=None))
+    out = tmp_path / "out"
+    basis = fixture_basis()
+    state = {"mode": "sales_commission_v2", "status": "OK", "basis_view": basis,
+             "basis_digest": fingerprint(basis)}
+    projected = StateProjection(out).project(state)
+    evidence = out / STORE / (state["basis_digest"] + ".json")
+    book = out / "result.xlsx"
+    book.write_bytes(b"registered workbook")
+    last = dict(n=1, status="OK", outputs={"excel": [book.name, cs.sha256(book)]})
+    case = {"rounds": [last], "workspace": {"workflow": {"fixed_commission": projected}}}
+
+    def status():
+        return service.delivery("abc", case, version="v1")
+
+    assert status()["status"] == "READABLE"
+    original = evidence.read_bytes()
+    stamp = evidence.stat()
+    evidence.write_bytes(original.replace(b"100.00", b"200.00", 1))
+    os.utime(evidence, ns=(stamp.st_atime_ns, stamp.st_mtime_ns))
+    invalid = status()
+    assert invalid["status"] == "UNVERIFIED" and invalid["reason"] == "evidence_changed"
+    assert "archive" not in invalid and "核算证据" in invalid["message"]
+    assert "审批" in invalid["message"] and str(tmp_path) not in str(invalid)
+    evidence.write_bytes(original)
+    assert status()["status"] == "READABLE"
+    opened = Path.open
+
+    def restricted(path, *args, **kwargs):
+        if path == evidence:
+            raise PermissionError("private details")
+        return opened(path, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "open", restricted)
+    denied = status()
+    assert denied["status"] == "UNVERIFIED" and denied["reason"] == "evidence_unavailable"
+    assert "archive" not in denied and "private details" not in str(denied)
+
+
+@pytest.mark.parametrize("failure", ["none", "evidence", "outputs"])
+def test_concurrent_delivery_never_releases_unverified_data(tmp_path, monkeypatch, failure):
+    from threading import Event
+    from bonus_agent import commission_artifacts as artifacts
+
+    basis = fixture_basis()
+    state = {"mode": "sales_commission_v2", "basis_view": basis, "basis_digest": fingerprint(basis)}
+    projected = StateProjection(tmp_path).project(state)
+    monkeypatch.setattr(artifacts, "_PARALLEL_READ_BYTES", 1)
+    artifacts.verify_for_delivery(tmp_path, projected)
+    verifying, reading, done = Event(), Event(), Event()
+    digest = artifacts._file_digest
+
+    def check(path):
+        verifying.set()
+        try:
+            assert reading.wait(5)
+            return "0" * 64 if failure == "evidence" else digest(path)
+        finally:
+            done.set()
+
+    def read():
+        assert verifying.wait(5)
+        reading.set()
+        if failure == "outputs":
+            raise cs.DeliveryError("missing", "result.xlsx")
+        return b"verified"
+
+    monkeypatch.setattr(artifacts, "_file_digest", check)
+    if failure == "none":
+        assert artifacts.read_with_verified_evidence(tmp_path, projected, read) == b"verified"
+    else:
+        with pytest.raises(ArtifactIntegrityError if failure == "evidence" else cs.DeliveryError):
+            artifacts.read_with_verified_evidence(tmp_path, projected, read)
+    assert done.is_set()
+
+
 @pytest.fixture
 def page_files(tmp_path, monkeypatch):
     from collections import deque

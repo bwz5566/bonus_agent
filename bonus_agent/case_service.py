@@ -417,8 +417,18 @@ class CaseService:
 
     def delivery(self, cid, case, *, version=None):
         """Web and MCP must distinguish live release from optional historical review."""
+        from bonus_agent.commission_artifacts import ArtifactIntegrityError, ArtifactReadError, read_with_verified_evidence
+
         out = self.store.dir(cid) / "out"
-        result = cs.delivery_status(out, case["rounds"][-1].get("outputs"))
+        # The full project evidence is stored outside the list of published files.
+        # Without it, even a valid workbook cannot be delivered or used for review.
+        try:
+            result = read_with_verified_evidence(out, cr.state_of(case),
+                lambda: cs.delivery_status(out, case["rounds"][-1].get("outputs")))
+        except ArtifactIntegrityError as exc:
+            reason = "evidence_unavailable" if isinstance(exc, ArtifactReadError) else "evidence_changed"
+            return dict(status="UNVERIFIED", reason=reason,
+                        message=f"{exc} 原审批保留。恢复文件后刷新即可，无需重新核算。")
         if result["status"] == "UNVERIFIED":
             review = cs.review_copy_info(out, case, result)
             if review:

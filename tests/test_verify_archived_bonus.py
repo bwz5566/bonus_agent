@@ -73,17 +73,37 @@ def test_bad_records_never_offer_a_workbook(tmp_path, entry):
     assert audit.cs.delivery_status(tmp_path, {"excel": entry})["reason"] == "invalid_record"
 
 
-def test_lightweight_status_is_never_final_validation(tmp_path):
+@pytest.mark.parametrize("replacement", [b"first!", b"fIRST", b""])
+def test_status_detects_changed_details_and_download_still_rechecks(tmp_path, replacement):
+    import os
     cs = audit.cs
     report = tmp_path / "result.xlsx"
     report.write_bytes(b"verified")
     details = tmp_path / "details.json"
     details.write_bytes(b"first")
     files = {"excel": [report.name, cs.sha256(report)], "details": [details.name, cs.sha256(details)]}
-    details.write_bytes(b"second")
+    stat = details.stat()
     assert cs.delivery_status(tmp_path, files)["status"] == "READABLE"
+    details.write_bytes(replacement)
+    os.utime(details, ns=(stat.st_atime_ns, stat.st_mtime_ns))
+    info = cs.delivery_status(tmp_path, files)
+    assert (info["status"], info["reason"], info["file"]) == ("UNVERIFIED", "changed", details.name)
     with pytest.raises(cs.DeliveryError, match="不一致"):
         cs.check_output_files(tmp_path, files, capture=report.name)
+    details.write_bytes(b"first")
+    assert cs.delivery_status(tmp_path, files)["status"] == "READABLE"
+    details.write_bytes(b"later")
+    with pytest.raises(cs.DeliveryError, match="不一致"):
+        cs.check_output_files(tmp_path, files, capture=report.name)
+
+
+def test_status_does_not_hide_a_second_issue_behind_a_changed_workbook(tmp_path):
+    cs = audit.cs
+    files = {"excel": ["result.xlsx", "f" * 64], "details": ["commission_details.json", "1" * 64]}
+    (tmp_path / "result.xlsx").write_bytes(b"other")
+    info = cs.delivery_status(tmp_path, files)
+    assert info["reason"] == "changed"
+    assert [item["reason"] for item in info["issues"]] == ["changed", "missing"]
 
 
 

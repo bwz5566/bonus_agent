@@ -42,6 +42,7 @@ jobs:
           tests/test_worker_preflight.py tests/test_source_workbook.py
           tests/test_case_preflight.py tests/test_commission_artifacts.py
           tests/test_mcp_service.py::test_web_confirmation_and_mcp_rebind_when_same_size_inputs_change
+          tests/test_mcp_service.py::test_new_agent_case_web_approval_mcp_delivery
           tests/test_source_formula.py tests/test_source_material_contract.py
           tests/test_adaptive_population_closure.py
           tests/test_query_match_feedback.py tests/test_unique_query_evidence.py
