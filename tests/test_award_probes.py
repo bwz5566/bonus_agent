@@ -164,6 +164,20 @@ def test_terminal_error_is_reported_once_at_original_owner(planner, review):
     assert len([e for e in p.log if not e[1]])==1
 
 
+@pytest.mark.parametrize('delivery',[None,{}, {'personal':False}, {'personal':True}])
+def test_goal_field_check_is_local_to_direct_delivery(planner,delivery):
+    calls=[]
+    class PromptCaptured(Exception):pass
+    def ask(model,node,data,prompt,**kwargs):
+        calls.append(prompt)
+        raise PromptCaptured()
+    planner.ask=ask
+    with pytest.raises(PromptCaptured):
+        planner._review('award/coverage',{'actual_delivery':delivery},'','goal')
+    assert len(calls)==1
+    assert ('goal_field' in calls[0])==(delivery=={'personal':True})
+
+
 @pytest.mark.parametrize('request_body', [
     dict(reason='不支持组合键'), dict(reason='增加已存在的字段',change='add',field='S1.A'),
     dict(reason='需要不存在的拼接列',change='add',field='S1.X'),

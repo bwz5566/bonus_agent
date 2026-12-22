@@ -694,7 +694,10 @@ class AwardPlanner:
             return
         expected_total=data['trial']['totals']['奖金合计'] if node=='basis_review' else None
         protocol=REVIEW
-        if node=='award/coverage' and data['actual_delivery']['personal']:
+        delivery=data.get('actual_delivery')
+        direct_coverage=(node=='award/coverage' and isinstance(delivery,dict)
+                         and delivery.get('personal') is True)
+        if direct_coverage:
             protocol+='\n人员汇总的 source_population 是筛选后、修订前的对象和标识统计，only_zero_ids 指只有零金额对象的标识数。确认后再核对个人金额。若退回 goal，须用顶层 goal_field 指明要改的字段（mode、grain、group_by、outputs、rules 或 tables）和实际冲突。人员标识表达式或筛选错误退回 formula。'
         if node=='basis_review':
             protocol+='\nformula.digits 仅指定汇总精度，不改变明细。请核对原文与实际表达式中的 round、试算原值和汇总结果。若明细舍入有误，指出具体表达式和受影响金额。'
@@ -727,7 +730,7 @@ class AwardPlanner:
                     require(isinstance(target,str) and target in OWNER and target in self.cache,'请指出实际责任节点。')
                     if target=='binding':
                         self._binding_change(response,review=True)
-                    if target=='goal' and node=='award/coverage' and data['actual_delivery']['personal']:
+                    if target=='goal' and direct_coverage:
                         require(response.get('goal_field') in ('mode','grain','group_by','outputs','rules','tables'),
                                 '请核对本版人员汇总的实际范围和原文。确需改交付目标，请给出 goal_field 和具体反例。'
                                 '仅改目标说明不能改变人员表的输出行为。')
