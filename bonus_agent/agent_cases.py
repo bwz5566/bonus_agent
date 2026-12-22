@@ -381,7 +381,15 @@ class AgentCases:
                 raise ValueError("无效的编制用量操作。")
             # A provider may reply after cancellation or restart. Only a
             # matching durable reservation can be settled. No job is launched.
-            return self._record_meter(cid, run_id=run_id, node_id=node_id, stage=stage, **fields)
+            receipt = self._record_meter(cid, run_id=run_id, node_id=node_id, stage=stage, **fields)
+            if stage == "settle":
+                job = self.service.runner.jobs.get(cid)
+                pending = (job.external.wait_status() if job and job.run_id == run_id
+                           and job.status == "running" and job.external else None)
+                # Hints only. The regular submit path still checks ownership and expiry.
+                receipt["node_active"] = bool(pending and pending["node_id"] == node_id
+                                              and pending["node_claimed"] and pending["remaining_seconds"] > 0)
+            return receipt
 
     def _access(self, cid):
         self.actor()

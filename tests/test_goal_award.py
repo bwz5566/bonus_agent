@@ -118,6 +118,36 @@ def test_review_separates_bound_rows_from_previews_and_group_count(tmp_path):
     assert '"person":"owner"' in script.formula_prompt
 
 
+def test_large_review_contains_source_for_every_single_row_example(tmp_path):
+    class Capture(Script):
+        def respond(self,node,data):
+            if node=='basis_review':
+                self.packet=data
+            if node=='award/formula':
+                self.formula_preview=data['main_input']
+            return super().respond(node,data)
+
+    script=Capture('direct')
+    run,_=launch(tmp_path,script)
+    f=tmp_path/'明细.xlsx'
+    book=load_workbook(f)
+    for n in range(5,123):
+        book.active.append([f'D{n}',{31:-1000,59:1000}.get(n,0),'甲'])
+    book.save(f)
+    assert run().status=='AWAITING_TOTAL_CONFIRMATION'
+    packet=script.packet
+    assert packet['population']['objects']==121 and not packet['population']['all_objects_shown']
+    assert not {31,59}.intersection(int(row[0]) for row in script.formula_preview['rows'])
+    source=packet['main_input']
+    assert source['complete'] is False
+    assert source['groups'].keys()==packet['trial']['examples'].keys()
+    shown={int(r[0]): r[source['columns'].index('A')] for r in source['rows']}
+    assert {31,59} <= shown.keys()
+    for key,group in source['groups'].items():
+        assert group['complete'] and group['count']==1
+        assert [shown[int(group['shown_rows'][0])]]==json.loads(key)
+
+
 def test_goal_workbook_header_units_reach_the_formula_review_and_export(tmp_path):
     class HeaderSource(Script):
         def respond(self,node,data):

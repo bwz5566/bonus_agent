@@ -27,6 +27,40 @@ def main_input(ds, *, cell_budget=320, char_budget=6400):
     return dict(columns=columns, rows=rows, count=count, complete=len(rows) == count)
 
 
+def review_input(ds, basis, examples, *, cell_budget=320, char_budget=6400):
+    """For a sampled main table, show the records behind the reviewer's actual examples.
+
+    Use original locations, not project key strings. Spread the row budget across
+    groups so a large first group cannot consume all the slots. Keep exclusions
+    separate, including those removed before the final program was constructed.
+    """
+    columns = list(ds.fields)
+    limit = min(40, cell_budget // max(1, len(columns)))
+    groups = {key: basis['projects'][key]['sources'] for key in examples}
+    queues = {key: srcs[:limit] for key, srcs in groups.items()}
+    queues[None] = basis['checks']['excluded'][:2]
+    wanted = {source for queue in queues.values() for source in queue}
+    indexed = {row.source: row.values for row in ds.rows if row.source in wanted}
+    shown = {key: [] for key in queues}
+    rows = []
+    for offset in range(max(map(len, queues.values()))):
+        for key, queue in queues.items():
+            if offset >= len(queue) or len(rows) >= limit:
+                continue
+            record = indexed[queue[offset]]
+            values = [record[c] for c in columns]
+            size = sum(len(str(v)) for v in values)
+            if size > char_budget:
+                continue
+            char_budget -= size
+            shown[key].append(record['ROW'])
+            rows.append(values)
+    return dict(columns=columns, rows=rows, count=len(ds.rows), complete=len(rows)==len(ds.rows),
+                excluded_rows=shown[None],
+                groups={k:dict(count=len(srcs), shown_rows=shown[k], complete=len(srcs)==len(shown[k]))
+                        for k, srcs in groups.items()})
+
+
 def normalized_tables(inputs, main, *, budget=1200):
     """Show complete small reference tables; never imply a preview is complete."""
     result = {}

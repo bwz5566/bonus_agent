@@ -37,6 +37,34 @@ def test_main_input_samples_never_claim_full_coverage():
     assert not view['complete'] and view['rows']==[] and view['count']==1
 
 
+def test_review_samples_follow_project_sources_and_explicitly_mark_partial_groups():
+    from bonus_agent.award_probes import review_input
+    original=dataset(dict(ROW='number',N='number'),[(n+2,n) for n in range(121)])
+    basis={'projects':{'high':dict(sources=['57']), 'low':dict(sources=['29']),
+                       'group':dict(sources=[str(n) for n in range(60,120)])},
+           'checks':{'excluded':['34','37']}}
+    preview=review_input(original,basis,{'high':{},'low':{},'group':{}})
+    assert preview['count']==121 and not preview['complete']
+    assert len(preview['rows'])<=40
+    assert preview['groups']['high']==dict(count=1,shown_rows=[59],complete=True)
+    assert preview['groups']['low']==dict(count=1,shown_rows=[31],complete=True)
+    assert preview['groups']['group']['count']==60 and not preview['groups']['group']['complete']
+    assert preview['groups']['group']['shown_rows']
+    assert set(preview['excluded_rows'])=={36,39}
+    assert {r[0] for r in preview['rows']}==set(preview['excluded_rows']).union(
+        *(item['shown_rows'] for item in preview['groups'].values()))
+
+
+def test_review_input_obeys_budget_even_when_first_group_has_huge_values():
+    from bonus_agent.award_probes import review_input
+    original=dataset(dict(ROW='number',N='text'),[(3,'x'*9000),(7,'small')])
+    basis={'projects':{'a':dict(sources=['0']),'b':dict(sources=['1'])}, 'checks':{'excluded':[]}}
+    preview=review_input(original,basis,{'a':{},'b':{}})
+    assert preview['rows']==[[7,'small']] and not preview['complete']
+    assert preview['groups']['a']==dict(count=1,shown_rows=[],complete=False)
+    assert preview['groups']['b']['complete']
+
+
 def test_row_accounting_catches_one_duplicate_replacing_one_omission():
     from bonus_agent.award_planner import _population_evidence
     original=example().datasets['S1']

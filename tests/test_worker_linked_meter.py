@@ -75,6 +75,34 @@ def test_lost_receipt_replays_usage_not_the_model(tmp_path, monkeypatch, drop):
     assert read_meter(endpoint.path)["used"] == 950
 
 
+@pytest.mark.parametrize("legacy", [False, True])
+def test_cancellation_during_paid_response_closes_without_replaying(tmp_path, monkeypatch, legacy):
+    class Cancelled(Channel):
+        async def __call__(self,name,**args):
+            if name=="bonus_submit_node" and self.closed:
+                self.submits.append(args["response"])
+                raise TransportError("expired", tool_error=True)
+            result=await super().__call__(name,**args)
+            if name=="bonus_author_usage" and args["stage"]=="settle":
+                self.closed=True
+                if not legacy:
+                    result["node_active"]=False
+            if name=="bonus_status" and self.closed:
+                result["task"]["cancelled"]=True
+                result["status"]="FAILED"
+            return result
+
+    endpoint=Cancelled(tmp_path)
+    with Journal(tmp_path,"worker",90000) as journal:
+        author,calls,*_=make_author(monkeypatch,'{"units":[]}',reserve=journal.reserve,settle=journal.settle)
+        state=asyncio.run(Driver(endpoint,author,journal,poll=0).run())
+        assert state["task"]["cancelled"]
+        assert len(calls)==1 and len(endpoint.submits)==int(legacy)
+        assert not journal.data["candidate"] and not journal.data["owe_settlement"]
+        assert journal.data["used"]==read_meter(endpoint.path)["used"]==49
+        assert not journal.data["reserved"]
+
+
 def test_unconfirmed_usage_blocks_following_worker_and_review(tmp_path, monkeypatch):
     endpoint = Channel(tmp_path)
     with Journal(tmp_path, "worker", 90000) as journal:

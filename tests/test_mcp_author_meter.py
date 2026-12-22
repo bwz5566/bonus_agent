@@ -123,6 +123,7 @@ def test_claim_and_balance_gate_submission_until_exact_settlement(claimed):
         peer.call(TOOL, error=True, **dict(settle, **bad))
     assert peer.call("bonus_status", case_id=cid)["budget"] == budget
     settled = peer.call(TOOL, **settle)
+    assert settled["node_active"] is True
     assert settled["accepted"] and peer.call(TOOL, **settle) == settled
     peer.call(TOOL, error=True, **dict(settle, used=341))
     peer.call(TOOL, error=True, **reserve)
@@ -153,7 +154,9 @@ def test_late_settlement_only_clears_its_own_reservation_without_resuming(claime
     peer.call(TOOL, error=True, **dict(settle, case_id=other["case_id"]))
     assert not path.with_name("author.json").exists()
     assert peer.call("bonus_status", case_id=cid)["budget"]["combined"]["reserved_tokens"] == 2000
-    assert peer.call(TOOL, **settle)["accepted"] and peer.call(TOOL, **settle)["accepted"]
+    settled = peer.call(TOOL, **settle)
+    assert settled["accepted"] and settled["node_active"] is False
+    assert peer.call(TOOL, **settle) == settled
     after = peer.call("bonus_status", case_id=cid)
     assert after["status"] == stopped["status"] and after["task"]["run_id"] == keys["run_id"]
     assert state.runner.jobs[cid] is job and not job.thread.is_alive()

@@ -11,7 +11,7 @@ import json
 
 from bonus_agent.adaptive_audit import deep_receipt, review_evidence
 from bonus_agent.award_sources import Evidence, bind, binding_stats, attach_award_units
-from bonus_agent.award_probes import lookup_alternatives, lookup_probes, main_input, normalized_tables
+from bonus_agent.award_probes import lookup_alternatives, lookup_probes, main_input, normalized_tables, review_input
 from bonus_agent.commission_sources import ChainError
 from bonus_agent.recovery import fingerprint
 from bonus_core.engine.adaptive import ProgramError, contract
@@ -386,6 +386,8 @@ class AwardPlanner:
         protocol=REVIEW
         if expected_total is not None:
             protocol+='\n'+INPUT_SCOPE+' 全量行数以 population 为准。逐条检查原文要求的筛选及分组，纳入行数加排除行数应等于输入行数。按组计算时对象数可能少于纳入行数。仅在有实际错误证据时退回，并指出受影响的原始行、字段或公式。'
+            if 'groups' in data['main_input']:
+                protocol+='\nmain_input.groups 按 trial.examples 的对象键列出实际来源行号。仅对 complete=true 的组用所列行复算整组金额。部分组只核验可见行和规则。excluded_rows 是已排除的原表行号样本。'
             protocol+='\n本次是总金额审核，PASS 必须额外返回 checked_total 字段，值为已核对的奖金合计金额（仅十进制字符串，不含单位、千分位）。若你核对的合计与 trial.totals 的奖金合计不一致，必须退回并说明原因。'
         feedback={}
         for _ in range(3):
@@ -520,6 +522,8 @@ class AwardPlanner:
         self.formula=formula
         self.report=summary(basis)
         self.population=_population_evidence(original,basis,self.report['examples'])
+        if not self.packet['main_input']['complete']:
+            self.packet={**self.packet,'main_input':review_input(original,basis,self.report['examples'])}
         self.state['award_analysis']=json.loads(json.dumps(self.report,ensure_ascii=False,default=str))
         self.event('scope_mapping',True,{'mode':goal['mode'],'reason':goal['reason'],'outputs':goal['outputs']})
         self.event('reference_mapping',True,stats)

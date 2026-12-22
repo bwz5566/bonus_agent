@@ -58,6 +58,11 @@ jobs:
           tests/test_award_plan_properties.py
           tests/test_award_probes.py::test_main_input_samples_never_claim_full_coverage
           tests/test_award_probes.py::test_row_accounting_catches_one_duplicate_replacing_one_omission
+          tests/test_award_probes.py::test_review_samples_follow_project_sources_and_explicitly_mark_partial_groups
+          tests/test_award_probes.py::test_review_input_obeys_budget_even_when_first_group_has_huge_values
+          tests/test_goal_award.py::test_large_review_contains_source_for_every_single_row_example
+          tests/test_worker_linked_meter.py::test_cancellation_during_paid_response_closes_without_replaying
+          tests/test_mcp_author_meter.py::test_late_settlement_only_clears_its_own_reservation_without_resuming
           tests/test_goal_award.py::test_review_separates_bound_rows_from_previews_and_group_count
           tests/test_goal_award.py::test_goal_workbook_header_units_reach_the_formula_review_and_export
           tests/test_adaptive_unit_contracts.py::test_physical_column_units_apply_only_to_bare_values_in_the_current_draft

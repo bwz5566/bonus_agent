@@ -188,7 +188,7 @@ class LinkedMeter:
                 result = await self.request("bonus_author_usage", **entry, **extra)
                 if not result.get("accepted") or result.get("author_meter") != view_meter(entry):
                     raise Pause("编制用量回执与本机记录不同，请核对原案账本。")
-                return
+                return result
             except TransportError as exc:
                 if not exc.retryable or exc.tool_error or attempt == 2:
                     raise
@@ -231,8 +231,9 @@ class LinkedMeter:
 
     async def flush(self):
         if self.log.data.get("owe_settlement"):
-            await self.publish(self.log.data["meter"])
+            receipt = await self.publish(self.log.data["meter"])
             self.log.save(owe_settlement=False)
+            return receipt
 
     def reserve(self, estimate):
         # Invoked in NodeAuthor's SDK thread. A provider may retry within
@@ -289,8 +290,16 @@ class Driver:
         except TransportError as exc:
             # A human can complete a decision between two polls, even while
             # the previous next_node call is in flight. Never replay that call.
-            if self.follow and exc.tool_error and not exc.retryable and args.get("run_id"):
+            if (self.follow or name == "bonus_submit_node") and exc.tool_error and not exc.retryable and args.get("run_id"):
                 current = await self.request("bonus_status")
+                task = current.get("task") or {}
+                if not self.follow:
+                    # An older server may not advertise cancellation at settlement.
+                    # Never suppress a genuine rejection or submit on a replacement run.
+                    if task.get("run_id") == args["run_id"] and (task.get("cancelled") or task.get("canceled")):
+                        self.log.save(pending=None, candidate=None)
+                        raise _StatusChanged(current) from None
+                    raise
                 replaced = args.get("node_id") and (
                     current.get("status") == "RUNNING"
                     or current.get("node_id") not in (None, args["node_id"])
@@ -397,6 +406,20 @@ class Driver:
         keys = dict(run_id=run_id, node_id=node["node_id"])
         if self.log.link:
             self.log.link.keys = keys
+
+        async def settle_current():
+            if not self.log.link:
+                return
+            receipt = await self.log.link.flush()
+            if receipt and receipt.get("node_active") is False:
+                self.log.save(pending=None, candidate=None)
+                current = await self.request("bonus_status")
+                if (current.get("status") == "AWAITING_AGENT"
+                        and current.get("node_id") == keys["node_id"]
+                        and (current.get("task") or {}).get("run_id") == run_id):
+                    raise Pause("本次模型用量已结算，服务已停止接收该节点。没有再次提交。")
+                raise _StatusChanged(current)
+
         signature = digest([keys, node["requirements"], node["packet"]])
         saved = self.log.data
         if saved.get("ack") == signature:
@@ -488,8 +511,7 @@ class Driver:
 
             async def before_request():
                 nonlocal check
-                if self.log.link:
-                    await self.log.link.flush()
+                await settle_current()
                 if check:
                     await author_read()
                 check = True
@@ -499,8 +521,7 @@ class Driver:
 
             async def read_source(**params):
                 nonlocal check
-                if self.log.link:
-                    await self.log.link.flush()
+                await settle_current()
                 source = await author_read(params)
                 check = False
                 return source
@@ -522,8 +543,7 @@ class Driver:
             self.log.save(pending=signature, candidate=answer, pair=pair, repeats=repeats)
         if self.deadline is not None and time.monotonic() >= self.deadline:
             raise Pause("节点已到提交时限，停止提交。")
-        if self.log.link:
-            await self.log.link.flush()
+        await settle_current()
         reply = await self.request("bonus_submit_node", **keys, response=answer)
         if not reply.get("accepted") or any(reply.get(k) != v for k, v in keys.items()):
             raise Pause("未取得本节点接收回执。")
