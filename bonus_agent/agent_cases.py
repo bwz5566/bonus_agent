@@ -163,6 +163,67 @@ def _pending_approval(obj):
     return dict(preview_totals=NamedValues(item[1].get("totals", {})), approval="需要用户核对本版总额")
 
 
+def _upgrade_recheck(result, err, out, obj, meta, waiting):
+    """Offer one explicit revalidation of an *unapproved* preview, never an approval."""
+    from bonus_agent.adaptive_audit import deep_receipt
+    from bonus_agent.commission_artifacts import verify_for_delivery
+    from bonus_agent.commission_chain import ADAPTIVE_MODE
+    from bonus_agent.recovery import fingerprint
+
+    reply = dict(result, status="NEEDS_RECHECK", next_action=str(err))
+    task = result["task"]
+    fixed = cr.state_of(obj)
+    last = obj["rounds"][-1]
+    if result["controller"] != "external" or last.get("model") != "mcp-author":
+        return reply
+    if notice := pending_launch_notice(result["budget"], external=True):
+        return dict(reply, launch_blocked=True, launch_notice=notice, next_action=notice)
+    if result["budget"].get("combined", result["budget"]).get("remaining") == 0:
+        return dict(reply, launch_blocked=True, next_action="本案模型额度已用完，请先核对用量。")
+    if (waiting or task.get("cancelled") or task.get("canceled") or task.get("status") != "done"
+            or task.get("phase") != "calculation" or task.get("result") != "AWAITING_TOTAL_CONFIRMATION"
+            or last.get("status") != task["result"] or not task.get("run_id")
+            or fixed.get("attempt_run_id") != task["run_id"] or fixed.get("attempt_round") != last.get("n")
+            or fixed.get("mode") != ADAPTIVE_MODE or not last.get("source_inputs")
+            or not fixed.get("profile") or fixed["profile"] != last.get("execution_profile")
+            or fixed.get("approval") or any(a.get("round") == last["n"] for a in obj.get("total_confirmations", []))
+            or not deep_receipt(fixed.get("receipts", {}).get("basis_review")) or not _pending_approval(obj)):
+        return reply
+    try:
+        # Restrict the upgrade shortcut to the same sealed request. Cases
+        # revised since creation retain the existing manual recheck path.
+        # Store.create omits blank optional strings from meta.json.
+        keys = ("name", "scenario", "mode", "memory", "period", "execution", "controller")
+        request = {k: meta.get(k) for k in keys}
+        request.update(award_target=meta.get("award_target", ""), organization_scope=meta.get("organization_scope", ""))
+        if (fingerprint(request) != meta.get("creation_digest")
+                or norm_period(meta.get("period")) != norm_period(fixed.get("period"))
+                or (meta.get("award_target") or "") != (fixed.get("award_target") or "")
+                or (meta.get("organization_scope") or "") != (fixed.get("business_scope") or {}).get("organization", "")):
+            return dict(reply, next_action="无法核对原建案设置，请先检查期间、奖项、部门和编制方式。")
+        files = material_inventory(out.parent)
+        if (not files or fingerprint(files) != meta.get("agent_material_digest")
+                or len(files) != len(fixed.get("files", {}))
+                or any(fixed["files"].get(row["name"].split("/")[-1]) != row["sha256"] for row in files)):
+            return dict(reply, next_action="本次参与核算的材料与已确认清单不一致，请先核对文件名和内容。")
+        checkpoint = json.loads((out / "commission_checkpoint.json").read_text(encoding="utf8"))
+        if checkpoint != fixed:
+            return dict(reply, next_action="保存的进度与本轮预核算不一致，请先核对最近一轮的记录。")
+        outputs = last.get("outputs") or {}
+        cs.check_output_files(out, outputs)
+        if not outputs.get("basis") or outputs["basis"][0] != "总额预核算.xlsx":
+            return dict(reply, next_action="缺少本轮总额预核算文件记录，请先核对本轮底稿。")
+        verify_for_delivery(out, fixed)
+    except cs.ConfirmError as exc:
+        return dict(reply, next_action=str(exc))
+    except (OSError, ValueError):
+        return dict(reply, next_action="无法核实本轮保存的计算依据，请检查案卷文件是否完整、可读。")
+    # Case versions exclude the executable. Pin both across status and launch.
+    action = fingerprint([result["case_id"], result["version"], fixed["basis_digest"], err.profile])
+    return dict(reply, recheck=dict(kind="program_update", id=action),
+                next_action="程序已升级。明确要求续算后，按本版材料重新核验，必要时会使用模型额度。通过后仍需本人确认总额。")
+
+
 class NamedValues(dict):
     """Only mark maps keyed by business labels, never arbitrary metadata.
 
@@ -538,6 +599,8 @@ class AgentCases:
             try:
                 cs.require_active_snapshot(out, obj)
                 cr.validate_current(out, obj, final=state == "OK")
+            except cr.ExecutionProfileChanged as err:
+                return _upgrade_recheck(result, err, out, obj, meta, waiting)
             except cs.ConfirmError as err:
                 return dict(result, status="NEEDS_RECHECK", next_action=str(err))
             # Approval is committed after the calculation round. A stop or
@@ -622,6 +685,9 @@ class AgentCases:
             d, obj, last = self._context(cid)
             out = d / "out"
             if operation in ("start", "resume"):
+                if params.get("recheck_id") and (operation != "resume" or
+                        status.get("recheck") != {"kind": "program_update", "id": params["recheck_id"]}):
+                    raise ValueError("程序或本案核验条件已变化，请重新查询进度。本次未启动。")
                 allowed = (
                     {"READY"}
                     if operation == "start"

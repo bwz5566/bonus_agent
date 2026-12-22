@@ -112,6 +112,28 @@ def test_never_overrule_human_or_restart_failure(tmp_path, status):
     assert result["status"] == status
 
 
+@pytest.mark.parametrize("options,changes", [
+    ({}, {}), ({"start": True}, {}), ({"follow": True}, {}),
+    ({"resume": True}, {"version": ""}),
+    ({"resume": True}, {"task": {"cancelled": True}}),
+    ({"resume": True}, {"pending": 1}),
+    ({"resume": True}, {"launch_blocked": True}),
+    ({"resume": True}, {"recheck": {"kind": "program_update", "id": "bad"}}),
+    ({"resume": True}, {"recheck": {"kind": "missing_approval", "id": "b" * 64}}),
+])
+def test_recheck_requires_explicit_resume_and_current_server_action(tmp_path, options, changes):
+    async def call(name, **args):
+        assert name == "bonus_status"
+        status = dict(controller="external", status="NEEDS_RECHECK", version="v1",
+                      recheck={"kind": "program_update", "id": "a" * 64})
+        return {**status, **changes}
+
+    with Journal(tmp_path, "x", 100) as log:
+        result = asyncio.run(Driver(call, None, log).run(**options))
+        assert "launch" not in log.data
+    assert result["status"] == "NEEDS_RECHECK"
+
+
 def test_agent_takes_over_real_server_when_chat_exits(tmp_path):
     pytest.importorskip("mcp.server.mcpserver")
     from tests.test_mcp_author import setup_case, start, TestClient, Peer, Script

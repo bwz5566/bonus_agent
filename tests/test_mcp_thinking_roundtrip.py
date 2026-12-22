@@ -5,6 +5,7 @@ No business files, provider credentials or remote model requests are used.
 import asyncio
 import json
 from decimal import Decimal
+from pathlib import Path
 from types import SimpleNamespace as Obj
 
 import pytest
@@ -15,6 +16,65 @@ from bonus_agent.agent_worker import Driver, Journal
 from bonus_agent.llm import LLM
 from tests.test_author_thinking import provider
 from tests.test_mcp_author import Peer, Script, TestClient, setup_case, start
+
+
+def _check_program_upgrade(peer, call, author, log, out, previous, monkeypatch):
+    from bonus_agent import commission_chain as chain
+
+    cid = previous["case_id"]
+    frozen = cs.load_case(out)
+    state = revision.state_of(frozen)
+    last = frozen["rounds"][-1]
+    monkeypatch.setattr(chain, "execution_profile", lambda *_: "a" * 64)
+    changed = peer.call("bonus_status", case_id=cid)
+    assert changed["status"] == "NEEDS_RECHECK"
+    assert changed.get("recheck", {}).get("kind") == "program_update", changed["next_action"]
+    rid = changed["recheck"]["id"]
+    assert "approval" not in changed
+    # Same case version, different server release. Do not start a stale action.
+    with monkeypatch.context() as other:
+        other.setattr(chain, "execution_profile", lambda *_: "b" * 64)
+        assert peer.call("bonus_status", case_id=cid)["recheck"]["id"] != rid
+        peer.call("bonus_resume", case_id=cid, version=changed["version"], recheck_id=rid, error=True)
+    for item in (Path(last["source_inputs"][0]["path"]), out / "总额预核算.xlsx", out / "questions.yaml"):
+        raw = item.read_bytes()
+        item.write_bytes(raw + b" ")
+        damaged = peer.call("bonus_status", case_id=cid)
+        assert damaged["status"] == "NEEDS_RECHECK" and "recheck" not in damaged
+        assert "程序已更新" not in damaged["next_action"]
+        peer.call("bonus_resume", case_id=cid, version=damaged["version"], recheck_id=rid, error=True)
+        item.write_bytes(raw)
+    extra = out.parent / "materials" / "补充口径.txt"
+    extra.write_text("新材料", encoding="utf8")
+    assert "recheck" not in peer.call("bonus_status", case_id=cid)
+    extra.unlink()
+    for path, edit in (
+        (out / "commission_checkpoint.json", {"attempt_round": 99}),
+        # Independent awards always disable memory. Change an effective setting.
+        (out.parent / "meta.json", {"organization_scope": "另一部门"}),
+        (out.parent / ".model_budget" / "usage.json", {"unconfirmed_reserved_tokens": 500}),
+    ):
+        raw = path.read_bytes()
+        path.write_text(json.dumps({**json.loads(raw), **edit}), encoding="utf8")
+        paused = peer.call("bonus_status", case_id=cid)
+        assert paused["status"] == "NEEDS_RECHECK" and "recheck" not in paused, path.name
+        if path.name == "usage.json":
+            assert paused["launch_blocked"] and "500" in paused["next_action"]
+        peer.call("bonus_resume", case_id=cid, version=paused["version"], recheck_id=rid, error=True)
+        path.write_bytes(raw)
+    assert peer.call("bonus_status", case_id=cid)["round"] == previous["round"]
+    updated = asyncio.run(Driver(call, author, log, poll=0).run(resume=True))
+    assert updated["status"] == "AWAITING_TOTAL_CONFIRMATION", updated.get("error")
+    assert updated["round"] == previous["round"] + 1
+    assert updated["budget"]["combined"] == previous["budget"]["combined"]
+    current = cs.load_case(out)
+    latest = revision.state_of(current)
+    assert latest["profile"] == "a" * 64
+    assert latest["basis_digest"] == state["basis_digest"] and latest["receipts"] == state["receipts"]
+    assert not current.get("total_confirmations") and not latest.get("approval")
+    assert not (out / "result.xlsx").exists()
+    peer.call("bonus_resume", case_id=cid, version=updated["version"], recheck_id=rid, error=True)
+    return updated, latest
 
 
 @pytest.mark.parametrize("mode,formula_models", [
@@ -70,6 +130,8 @@ def test_worker_reacts_to_actual_award_counterexample_then_delivers(
             assert budget["combined"]["actual_used_tokens"] == budget["actual_used_tokens"] + 100
             assert budget["combined"]["reserved_tokens"] == 0
             assert not log.data["owe_settlement"]
+            if mode == "adaptive":
+                result, state = _check_program_upgrade(peer, call, author, log, out, result, monkeypatch)
             # A separate, synthetic user acts for this temporary test only.
             cs.confirm_totals(out, "其他奖·试制奖", revision.receipt_token(state), "虚构验收")
             confirmed = peer.call("bonus_status", case_id=cid)
@@ -82,10 +144,10 @@ def test_worker_reacts_to_actual_award_counterexample_then_delivers(
             invalid = json.loads(original)
             invalid["total_confirmations"] = []
             saved.write_text(json.dumps(invalid), encoding="utf8")
-            assert peer.call("bonus_status",case_id=cid)["status"] == "NEEDS_RECHECK"
+            damaged = peer.call("bonus_status",case_id=cid)
+            assert damaged["status"] == "NEEDS_RECHECK" and "recheck" not in damaged
             saved.write_bytes(original)
             source = next(iter(json.loads(original)["rounds"][-1]["source_inputs"]))
-            from pathlib import Path
             path = Path(source["path"])
             raw = path.read_bytes()
             path.write_bytes(raw + b" ")

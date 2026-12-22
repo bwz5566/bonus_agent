@@ -11,7 +11,8 @@ from bonus_agent.case_service import CaseService
 
 
 @pytest.mark.parametrize("held", ["inflight_reserved_tokens", "unconfirmed_reserved_tokens"])
-def test_restart_requires_usage_resolution_before_resume(tmp_path, held):
+@pytest.mark.parametrize("upgrade", [False, True])
+def test_restart_requires_usage_resolution_before_resume(tmp_path, held, upgrade):
     """A killed server only has the persisted task and budget, with no live job."""
     cid = "123456abcdef"
     (tmp_path / "task.json").write_text('{"status":"running","run_id":"old"}', encoding="utf8")
@@ -29,7 +30,10 @@ def test_restart_requires_usage_resolution_before_resume(tmp_path, held):
     async def call(name, **kw):
         calls.append(name)
         if name == "bonus_resume":
-            assert kw == {"case_id": cid, "version": "v1"}
+            expected = {"case_id": cid, "version": "v1"}
+            if upgrade:
+                expected["recheck_id"] = "a" * 64
+            assert kw == expected
             return dict(accepted=True, run_id="new")
         assert name == "bonus_status"
         if "bonus_resume" in calls:
@@ -38,7 +42,8 @@ def test_restart_requires_usage_resolution_before_resume(tmp_path, held):
         assert task["status"] == "interrupted"
         return dict(
             controller="external",
-            status="INTERRUPTED",
+            status="NEEDS_RECHECK" if upgrade else "INTERRUPTED",
+            recheck={"kind": "program_update", "id": "a" * 64} if upgrade else None,
             version="v1",
             task=task,
             budget=service.budget(cid),

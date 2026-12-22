@@ -253,9 +253,10 @@ def install(app, service, account, token):
         return await invoke(cases.operate, case_id, "start", version)
 
     @server.tool(structured_output=True)
-    async def bonus_resume(case_id: str, version: str) -> dict[str, Any]:
-        """从已保存节点续算，沿用本案预算。STOPPED 表示按要求停止，只有用户明确要求继续才可续算。不会代替用户回答或审批。"""
-        return await invoke(cases.operate, case_id, "resume", version)
+    async def bonus_resume(case_id: str, version: str, recheck_id: str = "") -> dict[str, Any]:
+        """用户明确要求时从已保存节点续算，沿用本案预算。若当前状态提供 recheck.kind=program_update，原样传回 recheck.id 到 recheck_id。STOPPED 不得自动重启。不会代替用户回答或审批。"""
+        options = {"recheck_id": recheck_id} if recheck_id else {}
+        return await invoke(cases.operate, case_id, "resume", version, **options)
 
     @server.tool(structured_output=True)
     async def bonus_stop(case_id: str, run_id: str) -> dict[str, Any]:

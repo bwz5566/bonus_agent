@@ -68,6 +68,7 @@ jobs:
           tests/test_worker_linked_meter.py::test_cancellation_during_paid_response_closes_without_replaying
           tests/test_worker_socket.py::test_watcher_recovers_usage_over_mcp_without_starting_a_stopped_case
           tests/test_mcp_thinking_roundtrip.py
+          tests/test_agent_worker.py::test_recheck_requires_explicit_resume_and_current_server_action
           tests/test_mcp_author_meter.py::test_late_settlement_only_clears_its_own_reservation_without_resuming
           tests/test_mcp_author_meter.py::test_review_without_receipt_cannot_spawn_a_doomed_external_run
           tests/test_mcp_author_meter.py::test_watch_reconciles_only_proven_receipts_after_a_stop

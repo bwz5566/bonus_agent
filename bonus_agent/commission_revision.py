@@ -763,15 +763,19 @@ def status_update(out, revision, status, round_number, **extra):
         'note':'仅 OK 状态为完成的新版本人员交付；待总额确认版本不包含本版正式人员结果。',**_plain(extra)})
 
 
+class ExecutionProfileChanged(cs.ConfirmError):
+    """The stored preview still needs a run under the current executable."""
+
+    def __init__(self, profile):
+        self.profile = profile
+        super().__init__('核算程序已更新，本版预核算需要从已保存节点重新核验后才能确认。')
+
+
 def validate_current(out, case, *, final=False):
     """Fail closed if a newer financial request or policy exists."""
     state = state_of(case)
     if not state:
         return
-    if state.get('status')=='AWAITING_TOTAL_CONFIRMATION':
-        from bonus_agent.commission_chain import execution_profile
-        if state.get('profile')!=execution_profile(state.get('mode','sales_commission_v1')):
-            raise cs.ConfirmError('核算程序已更新，本版预核算需要从已保存节点重新核验后才能确认。')
     ledger = load(out); rev = active(ledger)
     if rev and (state.get('revision_id') != rev['id'] or (final and rev['status'] != 'OK')
                 or (not final and rev['status'] not in ('AWAITING_TOTAL_CONFIRMATION', 'APPROVED', 'OK'))):
@@ -800,6 +804,12 @@ def validate_current(out, case, *, final=False):
         answers={q.get('id'):q.get('answer') for q in yaml.safe_load(qp.read_text(encoding='utf-8')) or [] if q.get('answer') and not q.get('withdrawn')}
         if any(q.get('id') in answers and q.get('answer')!=answers[q['id']] for q in state.get('questions', []) if not q.get('withdrawn')):
             raise cs.ConfirmError('存在尚未重新核验的财务答复，请运行下一轮。')
+    # An upgrade must not mask a change in financial evidence.
+    if state.get('status')=='AWAITING_TOTAL_CONFIRMATION':
+        from bonus_agent.commission_chain import execution_profile
+        profile = execution_profile(state.get('mode','sales_commission_v1'))
+        if state.get('profile') != profile:
+            raise ExecutionProfileChanged(profile)
 
 
 def edit_token(case, ledger):

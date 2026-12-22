@@ -579,9 +579,16 @@ class Driver:
         if expected_run and (run != expected_run or state not in ACTIVE):
             return st
         allowed = state == "READY" and start
+        options = {}
         if resume and not task.get("cancelled") and not task.get("canceled"):
             if state in {"READY_TO_RESUME", "APPROVED", "INTERRUPTED"}:
                 allowed = True
+            if state == "NEEDS_RECHECK" and not st.get("pending") and not st.get("launch_blocked"):
+                check = st.get("recheck")
+                if (isinstance(check, dict) and check.get("kind") == "program_update" and st.get("version")
+                        and isinstance(check.get("id"), str) and re.fullmatch(r"[0-9a-f]{64}", check["id"])):
+                    options["recheck_id"] = check["id"]
+                    allowed = True
             if state == "FAILED":
                 diag = await self.request("bonus_diagnose")
                 allowed = "未及时收到外部 Agent 的节点答复" in diag.get("error", "")
@@ -612,7 +619,7 @@ class Driver:
             if self.log.data.get("launch") != st["version"]:
                 self.log.save(launch=st["version"], recoveries=self.log.data.get("recoveries", 0) + 1)
             job = await self.request(
-                "bonus_start" if state == "READY" else "bonus_resume", version=st["version"]
+                "bonus_start" if state == "READY" else "bonus_resume", version=st["version"], **options
             )
             if not job.get("accepted") or not job.get("run_id"):
                 raise Pause("服务未返回运行编号。")
@@ -881,6 +888,8 @@ async def check_case(args):
     report.update(combined_used=report["server_used"] + saved["used"], combined_reserved=reserved)
     if state["status"] == "READY_TO_RESUME":
         notes.append("已保存答复，当前未运行。明确续算后才能进入下一轮。")
+    elif state["status"] == "NEEDS_RECHECK":
+        notes.append(state.get("next_action") or "先核对本案的重新核验原因。")
     elif state["status"] in HUMAN:
         notes.append("正在等待本人答复或确认总额。")
     elif state["status"] in ACTIVE:
