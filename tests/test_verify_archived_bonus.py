@@ -251,34 +251,44 @@ def test_changed_archive_detail_never_offers_unusable_link(tmp_path):
     assert cs.review_copy_info(out, case, issue) is None
 
 
-@pytest.mark.parametrize("bad", ["pool", "pending", "person", "version", "pages", "summary_only", None])
+@pytest.mark.parametrize("bad", [
+    "pool", "pending", "person", "version", "pages", "summary_only", "count", "misassigned", None])
 def test_mcp_transport_checked_against_verified_amounts_and_people(bad):
-    people = [dict(id=str(i), name=f"员工{i}", amount=str(i)) for i in range(52)]
+    individuals = [dict(id=str(i), name=f"员工{i}", amount=str(i), destination="person") for i in range(52)]
+    waiting = [dict(id="P", name="留存", amount="2", destination="pending")]
+    people = individuals[:3] + waiting + individuals[3:]
     basis = {"pool": "1328", "totals": {"入账": "1328"}, "projects": {"P": {}}}
     settlement = dict(people=people, allocated="1326", pending="2", residual="0")
     calls = []
 
     def read(tool, **params):
         assert tool == "bonus_result" and params["version"] == "v1"
-        calls.append(params.get("offset"))
-        if params["view"] == "summary":
+        view = params["view"]
+        calls.append((view, params.get("offset")))
+        if view == "summary":
             return dict(version="v1", pool="123" if bad == "pool" else "1328", projects=1,
-                        totals=basis["totals"], summary_only=bad == "summary_only", people_count=52,
+                        totals=basis["totals"], summary_only=bad == "summary_only",
+                        people_count=53 if bad == "count" else 52, pending_category_count=1, recipient_count=53,
                         settlement=dict(allocated="1326", pending="0" if bad == "pending" else "2", residual="0"))
         offset = params["offset"]
-        assert params["view"] == "people" and params["limit"] == 50
-        rows = [dict(p) for p in people[offset:offset+50]]
+        assert params["limit"] == 50
+        selected = {"people": people, "individuals": individuals, "pending": waiting}[view]
+        rows = [dict(p) for p in selected[offset:offset+50]]
         if bad == "person" and offset:
             rows[-1]["amount"] = "99"
-        return dict(version="v2" if bad == "version" else "v1", items=rows, count=len(people),
-                    offset=offset, next_offset=50 if not offset and bad != "pages" else None)
+        if bad == "misassigned" and view == "pending":
+            rows[0]["destination"] = "person"
+        return dict(version="v2" if bad == "version" else "v1", items=rows, count=len(selected),
+                    offset=offset, next_offset=50 if len(selected)>50 and not offset and bad != "pages" else None)
 
     if bad:
         with pytest.raises(ValueError, match="MCP"):
             audit._check_result_values(read, "v1", basis, settlement)
     else:
-        assert audit._check_result_values(read, "v1", basis, settlement)["mcp_people"] == 52
-        assert calls == [None, 0, 50]
+        result = audit._check_result_values(read, "v1", basis, settlement)
+        assert result["mcp_people"] == 52 and result["mcp_pending_categories"] == 1
+        assert calls == [("summary", None), ("people", 0), ("people", 50),
+                         ("individuals", 0), ("individuals", 50), ("pending", 0)]
 
 
 def _same_round(tmp_path):

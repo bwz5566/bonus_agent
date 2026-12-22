@@ -331,7 +331,16 @@ def test_sales_adaptive_author_and_web_approval(tmp_path, repair_reference):
         assert info["recorded_rounds"] == 2 and info["last_recorded_round"] == status["round"]
         assert info["source_units"] == info["formula_passed"] == 0
         assert info["description"] in http.get(st["web_url"]).text
-        rows = peer.call("bonus_result", case_id=cid, version=last["version"], view="people")["items"]
+        query = dict(case_id=cid, version=last["version"])
+        counts = peer.call("bonus_result", **query)
+        assert counts["people_count"] == 2 and counts["pending_category_count"] == 1
+        assert counts["recipient_count"] == 3
+        named = peer.call("bonus_result", **query, view="individuals")
+        waiting = peer.call("bonus_result", **query, view="pending")
+        assert named["count"] == 2 and {r["id"] for r in named["items"]} == {"A001", "B001"}
+        assert waiting["count"] == 1 and Decimal(waiting["items"][0]["amount"]) == Decimal("12.80")
+        assert waiting["items"][0]["destination"] == "pending"
+        rows = peer.call("bonus_result", **query, view="people")["items"]
         assert {r["id"]: Decimal(r["amount"]) for r in rows} == {
             "A001": Decimal("65.28"),
             "B001": Decimal("30.72"),

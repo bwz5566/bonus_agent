@@ -638,6 +638,20 @@ def _checked_round(out: Path) -> tuple[dict, dict, dict]:
     return case, rnd, outs
 
 
+def split_recipients(settlement: dict) -> tuple[list, list]:
+    """Partition by registered destination before counting or paginating. Never guess from a name."""
+    rows = settlement.get("people")
+    if not isinstance(rows, list):
+        raise ConfirmError("本轮缺少金额去向清单，请核对结算明细。")
+    people, pending = [], []
+    for i, row in enumerate(rows, 1):
+        kind = row.get("destination") if isinstance(row, dict) else None
+        if kind not in ("person", "pending"):
+            raise ConfirmError(f"结算明细第 {i} 项没有可识别的金额去向，无法区分实名人员和待分配类别。请核对本轮分配记录。")
+        (people if kind == "person" else pending).append(row)
+    return people, pending
+
+
 def verified_details(out: Path) -> tuple[dict, dict, dict, dict]:
     """Consume the exact registered bytes. Never reopen the path after verification."""
     case, rnd, outputs = _load_verified_round(out)

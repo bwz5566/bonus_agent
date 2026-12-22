@@ -962,7 +962,8 @@ async def client_session(args, cid, expected_run=None):
                             if result.get(key):
                                 report[key] = result[key]
                         if state == "OK":
-                            for key in ("projects", "people_count", "pool", "settlement", "totals"):
+                            for key in ("projects", "people_count", "pending_category_count", "recipient_count",
+                                        "pool", "settlement", "totals"):
                                 report[key] = result["summary"].get(key)
                     event(case=cid, **journal.snapshot(), **report)
                     return state

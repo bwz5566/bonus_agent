@@ -184,25 +184,32 @@ def _publish_drill_copy(target, last):
 
 
 def _check_result_values(call, version, basis, settlement):
-    """Check the actual Agent response against the verified snapshot, without logging names."""
-    people = settlement["people"]
+    """Verify every Agent view independently of the production grouping logic."""
+    all_rows = settlement["people"]
+    people = [row for row in all_rows if row.get("destination") == "person"]
+    pending = [row for row in all_rows if row.get("destination") == "pending"]
+    if len(people) + len(pending) != len(all_rows):
+        raise ValueError("MCP 核验遇到未知的金额去向。")
     totals = {k: settlement[k] for k in ("allocated", "pending", "residual", "components") if k in settlement}
     expected = dict(version=version, pool=basis["pool"], totals=basis["totals"],
-                    projects=len(basis["projects"]), settlement=totals,
-                    people_count=len(people), summary_only=settlement.get("summary_only", False))
+                    projects=len(basis["projects"]), settlement=totals, people_count=len(people),
+                    pending_category_count=len(pending), recipient_count=len(all_rows),
+                    summary_only=settlement.get("summary_only", False))
     summary = call("bonus_result", version=version, view="summary")
     if any(k not in summary or summary[k] != v for k, v in expected.items()):
         raise ValueError("MCP 汇总金额、去向、人数或版本与已核验明细不同。")
-    # Bound pagination by the verified row count. Always test the empty team-only case.
+    # Bound pagination by the verified row count. Always test empty views too.
     size = 50
-    for offset in range(0, max(1, len(people)), size):
-        page = call("bonus_result", version=version, view="people", offset=offset, limit=size)
-        end = offset + size
-        if (page.get("version") != version or page.get("offset") != offset
-                or page.get("count") != len(people) or page.get("items") != people[offset:end]
-                or page.get("next_offset") != (end if end < len(people) else None)):
-            raise ValueError("MCP 人员姓名、金额、去向、页码或版本与已核验明细不同。")
-    return dict(mcp_amounts="MATCH", mcp_projects=expected["projects"], mcp_people=len(people))
+    for view, rows in (("people", all_rows), ("individuals", people), ("pending", pending)):
+        for offset in range(0, max(1, len(rows)), size):
+            page = call("bonus_result", version=version, view=view, offset=offset, limit=size)
+            end = offset + size
+            if (page.get("version") != version or page.get("offset") != offset
+                    or page.get("count") != len(rows) or page.get("items") != rows[offset:end]
+                    or page.get("next_offset") != (end if end < len(rows) else None)):
+                raise ValueError(f"MCP {view} 的姓名、金额、去向、页码或版本与已核验明细不同。")
+    return dict(mcp_amounts="MATCH", mcp_projects=expected["projects"],
+                mcp_people=len(people), mcp_pending_categories=len(pending))
 
 
 def _drill_amounts(target):

@@ -144,7 +144,7 @@ async def submit_inputs(client, case_id, inputs):
 | 追问 | `bonus_questions`、`bonus_answer` | 仅接受当前问题的建议，不能自动写成用户答复 |
 | 排障 | `bonus_diagnose`、`bonus_propose_revision`、`bonus_validate_revision` | 技术复核限已失败的核算。保存 `revision_id`，续算完成后以同一修订号检查 `verified` |
 | 解释 | `bonus_list_rules`、`bonus_explain_formula`、`bonus_trace_amount` | 按现有节点取公式片段，按准确项目编号和可选指标查证据 |
-| 交付 | `bonus_result`、`bonus_compare`、`bonus_export` | 结果视图支持 `summary`、`projects`、`people`、`rows`，明细每页 1–50 项。比较只计算同口径同名汇总的后减前，重叠期间不能直接相加 |
+| 交付 | `bonus_result`、`bonus_compare`、`bonus_export` | `summary` 分列实名人数 `people_count`、待分配类别数 `pending_category_count` 和全部去向数 `recipient_count`。`individuals` 查个人，`pending` 查待分配，保留旧版 `people` 的混合行和分页顺序。`projects` 查项目，`rows` 查角色。每页 1–50 项。比较只计算同口径同名汇总的后减前，重叠期间不能直接相加 |
 | 独立试算 | `bonus_simulate`、`amount_reconcile` | 金额传十进制字符串，比例写成 `25%`。试算不写入案卷，也无法触发审批 |
 
 ## 维护边界

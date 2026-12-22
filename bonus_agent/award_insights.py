@@ -85,17 +85,25 @@ def answer(state,query,settlement=None):
         elif '零' in words or '为0' in words:rows=[p for p in rows if p[1]==0]
         rows.sort(key=lambda p:p[1],reverse=not ('最低' in words or '最少' in words))
         return f'符合条件的核算对象有 {len(rows)} 个，最多展示前 10 个。复制对象编号可追问计算依据。\n'+_report_rows(rows[:10])
-    people=(settlement or {}).get('people',[])
-    found=[r for r in people if _label(r['name']) in words or _label(r.get('id') or r['name'])==words]
+    people, pending = cs.split_recipients(settlement) if settlement is not None else ([], [])
+    if words in ('人员', '人员汇总', '个人金额', '待分配', '待分配汇总', '待分配金额'):
+        is_pending = words.startswith('待分配')
+        selected = pending if is_pending else people
+        if not selected:
+            return '当前版本没有待分配记录。' if is_pending else '当前版本没有个人分配结果。'
+        heading = f'待分配共 {len(pending)} 类，未分给个人。' if is_pending else f'实名人员共 {len(people)} 人。'
+        if len(selected) > 50:
+            heading += '这里只展示前 50 项，完整明细请查看报表。'
+        return heading + '\n' + _report_rows((p['name'], p['amount']) for p in selected[:50])
+    found=[r for r in people + pending if _label(r['name']) in words or _label(r.get('id') or r['name'])==words]
     if len(found)==1:
         person=found[0]
-        rows=[r for r in settlement.get('rows',[]) if r.get('person_id',r.get('name'))==person.get('id',person['name'])]
-        return f'{person["name"]} 的汇总原值为 {person["raw"]}，归属金额 {_number(person["amount"])} 元。明细最多显示 10 条。\n'+'\n'.join(
+        rows=[r for r in settlement.get('rows',[]) if r.get('destination') == person['destination']
+              and r.get('person_id',r.get('name'))==person.get('id',person['name'])]
+        kind = '待分配类别' if person['destination']=='pending' else '实名人员'
+        return f'{kind}「{person["name"]}」的汇总原值为 {person["raw"]}，归属金额 {_number(person["amount"])} 元。明细最多显示 10 条。\n'+'\n'.join(
             f'{r["project"]}  {r["role"]}  分配原值 {r["raw"]}' for r in rows[:10])
-    if len(found)>1:return '匹配到多名人员，请用完整员工编号查询。'
-    if words in ('人员','人员汇总','个人金额'):
-        if not people:return '当前版本没有个人分配结果。'
-        return _report_rows([(p['name'],p['amount']) for p in people][:50])
+    if len(found)>1:return '匹配到多项金额去向，请用完整人员编号或待分配类别名称查询。'
     if '公式' in words or '计算规则' in words:
         spec=parts.get('formula',{}).get('metrics',{})
         if spec:return '\n'.join(f'{v["label"]} ({k}) = {v["expr"]}  依据 {", ".join(v["sources"])}' for k,v in spec.items())

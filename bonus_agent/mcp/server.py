@@ -319,12 +319,12 @@ def install(app, service, account, token):
     @server.tool(structured_output=True)
     async def bonus_result(
         case_id: str,
-        view: Literal["summary", "projects", "people", "rows"] = "summary",
+        view: Literal["summary", "projects", "individuals", "pending", "people", "rows"] = "summary",
         offset: int = 0,
         limit: int = 20,
         version: str = "",
     ) -> dict[str, Any]:
-        """查验当前正式输出，分页时携带上页 version。summary_only 表示仅团队奖金包。"""
+        """查验本版正式金额。individuals 查实名个人，pending 查待分配类别。旧版 people 含两种去向，不能用其行数当人数。summary_only 表示只算团队奖金包。分页携带上页 version。"""
         return await invoke(
             cases.operate, case_id, "result", version, view=view, offset=offset, limit=limit
         )

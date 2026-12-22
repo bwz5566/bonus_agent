@@ -925,6 +925,9 @@ class AgentCases:
             return dict(project=public, **status)
         if operation == "result":
             view = params["view"]
+            people, pending = cs.split_recipients(settlement)
+            counts = dict(people_count=len(people), pending_category_count=len(pending),
+                          recipient_count=len(people) + len(pending))
             if view == "summary":
                 return dict(
                     totals=NamedValues(basis["totals"]),
@@ -936,15 +939,20 @@ class AgentCases:
                         for k in ("allocated", "pending", "residual", "components")
                         if k in settlement
                     },
-                    people_count=len(settlement["people"]),
+                    **counts,
                     confirmed=bool(rnd.get("confirmed")),
                     **status,
                 )
             if view == "projects":
                 rows = [dict(key=k, amount=x.get("alloc")) for k, x in basis["projects"].items()]
-            elif view in ("people", "rows"):
-                rows = settlement[view]
+            elif view in ("individuals", "pending", "people"):
+                # Keep legacy mixed rows and offsets intact for existing clients.
+                rows = {"individuals": people, "pending": pending, "people": settlement["people"]}[view]
+                info = {"scope_note": "此视图包含所有去向。查询个人金额用 individuals，待分配用 pending。"} if view == "people" else {}
+                return dict(view=view, **_page(rows, params["offset"], params["limit"]), **counts, **info, **status)
+            elif view == "rows":
+                rows = settlement["rows"]
             else:
-                raise ValueError("请选择汇总、项目、人员或角色明细。")
+                raise ValueError("请选择汇总、项目、实名人员、待分配、全部去向或角色明细。")
             return dict(view=view, **_page(rows, params["offset"], params["limit"]), **status)
         raise ValueError("本案不支持这项操作。")

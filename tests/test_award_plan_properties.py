@@ -116,6 +116,23 @@ def test_insights_use_actual_evidence():
     assert basis['pool']==25
 
 
+def test_recipient_labels_cannot_turn_an_unassigned_category_into_a_person():
+    from bonus_agent import case as cs
+    state = {"basis_view": {"projects": {}, "totals": {}}, "period": "202610"}
+    # Names are intentionally misleading. Only the explicit destination decides.
+    data = {"people": [
+        dict(name="甲（待分配组）", id="A", raw="11", amount="11", destination="person"),
+        dict(name="小林", id="B", raw="20", amount="20", destination="pending")]}
+    personal = answer(state, "人员汇总", data)
+    assert "甲（待分配组）" in personal and "11.00" in personal and "小林" not in personal
+    pending = answer(state, "待分配汇总", data)
+    assert "小林" in pending and "20.00" in pending and "甲（待分配组）" not in pending
+    assert "待分配类别" in answer(state, "小林", data)
+    data["people"][1].pop("destination")
+    with pytest.raises(cs.ConfirmError, match="去向"):
+        answer(state, "人员汇总", data)
+
+
 def test_member_formula_is_evaluated_before_group_sum_and_rounding():
     data=material([('工号','计件数','价值'),('AX',2,5.05),('AX',4,1.21),('BY',5,3.345)],
                   {'A':['工号','text'],'B':['计件数','number'],'C':['价值','number']})

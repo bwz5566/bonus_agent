@@ -715,7 +715,7 @@ def analysis_section(cid,state,csrf):
         return ''
     choices=['总额是多少','金额最高的明细','哪些明细为零','已确认口径']
     if state.get('award_analysis'):choices.extend(['计算公式','排除行'])
-    if state.get('status')=='OK' and not _team_only(state):choices.append('人员汇总')
+    if state.get('status')=='OK' and not _team_only(state):choices.extend(['人员汇总','待分配汇总'])
     examples=''.join(f'<button type="button" class="link" data-query="{e(x)}">{e(x)}</button> ' for x in choices)
     fields=(f'<input type="hidden" name="version" value="{e(state["basis_digest"])}">'
             '<input type="text" name="query" placeholder="输入对象编号、姓名或按字段汇总" maxlength="300" required>'
