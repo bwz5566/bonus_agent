@@ -377,6 +377,47 @@ def test_goal_workbook_header_units_reach_the_formula_review_and_export(tmp_path
     assert final.status=="OK" and (out/"result.xlsx").is_file()
 
 
+def test_extra_rate_requires_independent_review_of_the_actual_rule_and_replays(tmp_path):
+    rule='试制奖以计奖额乘个人份额，再按独立费率1%计奖，包含冲减，按分汇总。'
+    class ExtraRate(Script):
+        def respond(self,node,data):
+            if node=='award/binding':
+                answer=super().respond(node,data)
+                answer['bindings']['S1']['columns']['D']=['个人份额','number']
+                return answer
+            if node=='award/formula':
+                answer=super().respond(node,data)
+                answer['metrics']['award']['expr']='S1.B*S1.D*0.01'
+                return answer
+            verdict=super().respond(node,data)
+            if node=='basis_review':
+                assert data['rate_checks']['r1']['binding']=='S1.D'
+                n=self.calls.count(node)
+                if n>1:
+                    verdict['checked_rates']={'r1':{'source':'R1','quote':'另按1%计算' if n==2 else '再按独立费率1%计奖'}}
+            return verdict
+    script=ExtraRate()
+    run,out=launch(tmp_path,script)
+    (tmp_path/'口径.txt').write_text(rule,encoding='utf8')
+    path=tmp_path/'明细.xlsx'
+    workbook=load_workbook(path)
+    sh=workbook.active
+    sh['D1']='个人份额'
+    for n in range(2,5):
+        sh[f'B{n}']=sh[f'B{n}'].value*40
+        sh[f'D{n}']='25%'
+    workbook.save(path)
+    workbook.close()
+    result=run()
+    assert result.status=='AWAITING_TOTAL_CONFIRMATION',result.error
+    state=revision.state_of(cs.load_case(out))
+    assert script.calls.count('basis_review')==3 and script.calls.count('award/formula')==1
+    assert state['receipts']['basis_review']['checked_rates']['r1']['quote']=='再按独立费率1%计奖'
+    assert Decimal(state['basis_view']['pool'])==9
+    cs.confirm_totals(out,'其他奖·试制奖',revision.receipt_token(state),'虚构验收')
+    assert run().status=='OK' and script.calls.count('basis_review')==3
+
+
 @pytest.mark.parametrize('mode',['summary','direct'])
 def test_formal_goal_run(tmp_path,mode):
     script=Script(mode)

@@ -9,7 +9,7 @@ import ast
 from fractions import Fraction
 from collections import defaultdict
 
-from bonus_core.data.numeric import UNIT_SCALE
+from bonus_core.data.numeric import RATIO_UNITS, UNIT_SCALE, states_rate
 from bonus_core.engine.adaptive import (CalculationProgram, Inputs, OPERATORS, ProgramError,
                                         _decimal, _round, contract)
 
@@ -156,8 +156,9 @@ class Expression:
         return op(fn,*map(sub,n.args))
 
 
-def _check_unit_flow(program):
-    """Trace value units through the validated graph, never through keys or predicates."""
+def _check_unit_flow(program, evidence):
+    """Trace scaled fields and pending multipliers, never keys or predicates."""
+    program.rate_checks = {}
     scales = {}
     for sid, dataset in program.inputs.datasets.items():
         for col, field in dataset.fields.items():
@@ -171,20 +172,48 @@ def _check_unit_flow(program):
 
     main = program.population['dataset']
     origins = {}
+    factors = {factor for _, scale in scales.values() for factor in (scale, 1 / scale)}
 
-    def literal(expr):
-        expr = program.resolve_metric_alias(expr)
-        if isinstance(expr, dict) and 'num' in expr:
-            return Fraction(expr['num'])
+    def conflict(sid, col, mid, literal_owner, expr):
+        unit, _ = scales[sid, col]
+        field = program.inputs.datasets[sid].fields[col]
+        sample = field.get('unit_sample', {})
+        multiplier = UNIT_SCALE[unit]
+        if unit in RATIO_UNITS and isinstance(evidence, dict):
+            # A second business rate can be legitimate, even if it equals
+            # the unit scale. Require a cited rule and an independent review.
+            cited = {k for name in (mid, literal_owner) for k in program.metrics.get(name, {}).get('rules', [])}
+            matching = sorted(k for k in cited if states_rate(evidence.get(k), multiplier))
+            if matching:
+                checks = program.rate_checks
+                checks[f'r{len(checks)+1}'] = dict(metric=mid, binding=f'{sid}.{col}', factor=str(multiplier),
+                    sources=matching, sample=sample)
+                return
+        example = (f"例如 {sample['cell']} 的 {sample['raw']} 读入后为 {sample['normalized']}。"
+                   if sample else '')
+        message = (f"{sid}.{col}「{field['label']}」读入时已完成单位换算。{example}"
+                   f"指标「{mid}」又乘以 {multiplier}，可能重复换算。")
+        if unit in RATIO_UNITS:
+            message += ("若还有独立费率，请引用明确写出该费率的条款或直接读取费率列。"
+                        "若只是把百分数换成小数，请去掉重复换算。")
+        else:
+            message += "请用读入值直接计算，核对制度中的独立费率和门槛。"
+        raise ProgramError(message, metric=mid, dataset=sid, location=sample.get('cell'),
+            details=dict(stage='formula', failure_code='possible_double_scale', field='column_unit',
+                         binding=f'{sid}.{col}', table=sid, column=col, required_unit=unit,
+                         actual_heading=field['label'], actual_expr=expr, sample=sample))
 
     def trace(expr, table, mid):
         if not isinstance(expr, dict):
-            return set()
+            return set(), {}
         if 'ref' in expr:
             return origins[expr['ref']]
+        if 'num' in expr:
+            value = Fraction(expr['num'])
+            return set(), {value: mid} if value in factors else {}
         if 'field' in expr:
             key = table, expr['field']
-            return {key} if key in scales else set()
+            return ({key} if key in scales else set()), {}
         if 'query' in expr:
             q = expr['query']
             for key_expr in q['match'].values():
@@ -194,41 +223,37 @@ def _check_unit_flow(program):
         kind, args = expr.get('op'), expr.get('args', [])
         values = [trace(arg, table, mid) for arg in args]
         if kind == 'if':
-            return values[1] | values[2]
+            return values[1][0] | values[2][0], {}
         if kind in ('min', 'max', 'add', 'sub', 'coalesce'):
-            return set().union(*values)
+            return set().union(*(v[0] for v in values)), {}
         if kind in ('abs', 'neg', 'round'):
             return values[0]
-        if kind not in ('mul', 'div'):
-            return set()
-        # Only a literal scale applied to a single value preserves this proof.
-        # A ratio of amounts, a price times a rate, etc. has a new meaning.
-        factors = [literal(arg) for arg in args]
-        if factors.count(None) != 1 or (kind == 'div' and factors[0] is not None):
-            return set()
-        sources = values[factors.index(None)].copy()
-        for factor in factors:
-            if not factor:
-                continue
-            multiplier = 1 / factor if kind == 'div' else factor
-            for sid, col in sorted(sources):
-                unit, scale = scales[sid, col]
-                if multiplier == 1 / scale:
-                    sources.discard((sid, col))  # explicit conversion back to the source unit
-                elif multiplier == scale:
-                    field = program.inputs.datasets[sid].fields[col]
-                    sample = field.get('unit_sample', {})
-                    example = (f"例如 {sample['cell']} 的 {sample['raw']} 读入后为 {sample['normalized']}。"
-                               if sample else '')
-                    message = (f"{sid}.{col}「{field['label']}」读入时已完成单位换算。{example}"
-                               f"指标「{mid}」又乘以 {UNIT_SCALE[unit]}，可能重复换算。"
-                               "请用读入值直接计算，核对制度中的独立费率和门槛。")
-                    raise ProgramError(message, metric=mid, dataset=sid, location=sample.get('cell'),
-                        details=dict(stage='formula', failure_code='possible_double_scale',
-                                     field='column_unit', binding=f'{sid}.{col}', table=sid, column=col,
-                                     required_unit=unit, actual_heading=field['label'], actual_expr=expr,
-                                     sample=sample))
-        return sources
+        if kind == 'div':
+            divisor = program.resolve_metric_alias(args[1])
+            if not isinstance(divisor, dict) or 'num' not in divisor:
+                return set(), {}  # a ratio of two data-dependent quantities
+            factor = Fraction(divisor['num'])
+            values[1] = set(), {1 / factor: mid} if factor in factors else {}
+        elif kind != 'mul':
+            return set(), {}
+        # A*share/100, A*(share/100) and (A/100)*share have the same risk.
+        # Retain only known scale constants, not arbitrary expression trees.
+        sources = set().union(*(v[0] for v in values))
+        pending = {}
+        for _, multipliers in values:
+            for factor, owner in multipliers.items():
+                consumed = False
+                for sid, col in sorted(sources):
+                    _, scale = scales[sid, col]
+                    if factor == 1 / scale:
+                        sources.discard((sid, col))
+                        consumed = True
+                    elif factor == scale:
+                        conflict(sid, col, mid, owner, expr)
+                        consumed = True
+                if not consumed:
+                    pending[factor] = owner
+        return sources, pending
 
     trace(program.population['where'], main, 'where')
     for mid in program.order:
@@ -318,7 +343,7 @@ def build(inputs, plan, period, evidence):
     require(not unused,f'指标 {sorted(unused)} 未进入金额、归属或核验，检查是否漏接。')
     final={k:m for k,m in metrics.items() if k in needed or k=='_sum'}
     program=CalculationProgram(inputs,dict(population=pop,metrics=final,funding=funds,checks=checks),period)
-    _check_unit_flow(program)
+    _check_unit_flow(program,evidence)
     return program
 
 

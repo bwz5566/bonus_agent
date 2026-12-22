@@ -10,7 +10,7 @@ from openpyxl.utils import column_index_from_string as index, get_column_letter 
 from bonus_agent.recovery import fingerprint
 from bonus_agent.commission_sources import ChainError
 from bonus_core.data.table import to_date
-from bonus_core.data.numeric import normalize_number, scale_decimal
+from bonus_core.data.numeric import UNIT_SUFFIX, normalize_number, scale_decimal
 from bonus_core.engine.adaptive import Dataset, Inputs, ProgramError, Record, contract
 from bonus_core.engine.award_plan import require
 
@@ -142,6 +142,9 @@ def bind(catalog, bindings):
             elif kind in ('number','mixed','percent') and heading not in (None,'raw'):
                 fields[col]['unverified_unit']=heading
         records=[]
+        # A number or mixed binding can still receive percentages from the
+        # original display or text. Infer no column unit from bare magnitudes.
+        marked={}
         for n in range(h+1,len(src.rows)+1):
             if all(x is None or x=='' for x in src.rows[n-1]):
                 continue
@@ -159,10 +162,15 @@ def bind(catalog, bindings):
                     values[col]=_scalar(v,kind,col_def.get('unit'))
                     # Keep a single actual source -> formula example, including
                     # cell-level overrides. Never reverse-engineer the raw cell.
-                    if (('unit' in col_def or kind in ('percent','percent_points'))
-                            and isinstance(values[col],Decimal) and values[col]
-                            and 'unit_sample' not in col_def and len(str(v))<=100):
-                        col_def['unit_sample']=dict(cell=loc,raw=str(v),normalized=str(values[col]))
+                    if isinstance(values[col],Decimal) and values[col]:
+                        if kind in ('number','mixed') and 'unit' not in col_def:
+                            suffix=str(v).strip()[-1:].replace('％','%')
+                            unit=UNIT_SUFFIX.get(suffix) if suffix in ('%', '‰') else None
+                            if marked.setdefault(col,unit)!=unit:
+                                marked[col]=None
+                        if (('unit' in col_def or kind in ('percent','percent_points') or marked.get(col))
+                                and 'unit_sample' not in col_def and len(str(v))<=100):
+                            col_def['unit_sample']=dict(cell=loc,raw=str(v),normalized=str(values[col]))
                     if old:=col_def.get('unverified_unit'):
                         expected=_scalar(v,kind,old)
                         require(expected==values[col],
@@ -174,6 +182,11 @@ def bind(catalog, bindings):
                                        details={'column':col,'value':str(v)[:60]}) from exc
                 cells[col]=loc
             records.append(Record(values,_location(src,n),cells))
+        for col,unit in marked.items():
+            if unit:
+                fields[col]['unit']=unit
+            else:
+                fields[col].pop('unit_sample',None)
         data[sid]=Dataset(fields,tuple(records))
         diagnostics[sid]=dict(count=len(records),columns={c:{'blank':sum(r.values[c] is None for r in records),
             'distinct':len({r.values[c] for r in records if r.values[c] is not None})} for c in cols})

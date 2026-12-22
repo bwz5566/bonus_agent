@@ -51,10 +51,63 @@ def test_repeated_unit_conversion_identifies_exact_formula_and_physical_column(e
     'IF(sum(S1.A) < 10000, 0, 1)*10000','min(sum(S1.A),10000)',
     'S1.B*10000+S1.A*.01','get(S2.A,B=S1.A)*10000',
     'count_by(S1.A,B=S1.B)*10000','(sum(S1.A)/10000)*10000',
-    'S1.C*100/100','S1.A/S1.A*10000','S1.A*S1.C*.01',
+    'S1.C*100/100','S1.A/S1.A*10000','S1.A*S1.C*.02',
 ])
 def test_normalized_units_do_not_taint_unrelated_quantities(expr):
     build(scaled_sources(),plan(expr),'202702',{'R1'})
+
+
+@pytest.mark.parametrize('expr', [
+    'S1.A*S1.B/100', 'S1.A*(S1.B/100)', 'sum(S1.A*S1.B)/100',
+    'sum(S1.A/100*S1.B)', 'S1.A*S1.B*.01', '.01*S1.A*S1.B', 'S1.B*0.01*S1.A',
+])
+@pytest.mark.parametrize('value,kind,fmt', [
+    ('25%', 'mixed', None), ('25%', 'number', None),
+    (D('.25'), 'number', {(2,2): '0.0%'}), (25, 'percent_points', None),
+])
+def test_normalized_share_is_checked_on_either_side_of_the_price(expr,value,kind,fmt):
+    data=material([('基数','份额'),(10000,value)],{'A':['基数','number'],'B':['份额',kind]},fmt)
+    assert data.datasets['S1'].rows[0].values['B']==D('.25')
+    with pytest.raises(ProgramError) as caught:
+        build(data, plan(expr), '202702', {'R1':'按已核定的份额计算。另一个奖的费率为11%。'})
+    assert caught.value.details['binding']=='S1.B' and caught.value.metric=='p'
+    assert caught.value.details['sample']['cell'].endswith('B2')
+
+
+@pytest.mark.parametrize('expr',['S1.A*S1.C*.01', 'S1.A*(S1.C/100)', '.01*S1.A*S1.C'])
+def test_extra_rate_matches_a_cited_independent_rule(expr):
+    data=scaled_sources()
+    rule={'R1':'奖金为余额乘分成比例后，另按 1.00％ 计提。'}
+    spec=plan(expr)
+    program=build(data,spec,'202702',rule)
+    assert calculate(program,spec)['pool']==30
+    assert program.rate_checks['r1']['sources']==['R1']
+    assert program.rate_checks['r1']['binding']=='S1.C'
+    with pytest.raises(ProgramError):
+        build(data,spec,'202702',{'R1':'比例为 0.1%，不超过 11%。','R2':rule['R1']})
+
+
+def test_a_bare_number_or_one_formatted_cell_does_not_turn_the_column_into_a_ratio():
+    for vals in [(25,40),('25%',40),(D('.25'),D('.4'))]:
+        data=material([('分值',), (vals[0],), (vals[1],)],{'A':['分值','number']})
+        build(data,plan('S1.A / 100'),'202702',{'R1'})
+    data=material([('费率',),('6‰',)],{'A':['费率','number']})
+    with pytest.raises(ProgramError):
+        build(data,plan('S1.A / 1000'),'202702',{'R1':'抽取份额1%。'})
+
+
+def test_extra_rate_review_cannot_clip_a_different_rate_or_quote_a_question():
+    from bonus_agent.award_planner import _rates_verified
+    from bonus_core.data.numeric import states_rate
+    rule='销售另按1%，采购按11%提取。'
+    assert states_rate(rule,D('.01'),quote='销售另按1%')
+    assert not states_rate(rule,D('.01'),quote='1%提取')
+    assert states_rate('额外费率，1.0％适用于本组。',D('.01'))
+    assert states_rate('本次另计千分之一',D('.001'))
+    assert not states_rate('百分之一十、11%、0.1%、-1%、1‰',D('.01'))
+    data={'rate_checks':{'r1':dict(sources=['q1'],factor='0.01')},'rules':{},
+          'answers':{'q1':dict(question='另按1%吗？',answer='仅按名单分配')}}
+    assert not _rates_verified(data,{'checked_rates':{'r1':dict(source='q1',quote='另按1%')}})
 
 
 def test_normalized_source_is_traced_through_grouped_and_constant_metrics():

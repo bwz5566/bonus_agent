@@ -22,6 +22,30 @@ UNIT_SUFFIX = MappingProxyType({'万元': 'wan', '亿元': 'yi', '%': 'percent',
 UNITS = frozenset(UNIT_SCALE)
 RATIO_UNITS = frozenset(('percent', 'permille'))
 
+_STATED_RATE = re.compile(r'(?<![\d.+\-−负])(?<!\d,)([0-9]{1,30}(?:\.[0-9]{1,30})?|\.[0-9]{1,30})\s*([%‰])(?![%‰])')
+
+
+def states_rate(text: str, rate: Decimal, *, quote: str | None = None) -> bool:
+    """Find an explicit rate in a cited span, using boundaries from the whole source."""
+    if not isinstance(text, str) or (quote is not None and (not quote or quote not in text)):
+        return False
+    text = unicodedata.normalize('NFKC', text)
+    excerpt = unicodedata.normalize('NFKC', quote) if quote else None
+
+    def covered(match):
+        if excerpt is None:
+            return True
+        start = max(0, match.end() - len(excerpt))
+        return text.find(excerpt, start, match.start() + len(excerpt)) >= 0
+
+    for match in _STATED_RATE.finditer(text):
+        number, suffix = match.groups()
+        if covered(match) and scale_decimal(Decimal(number), UNIT_SUFFIX[suffix]) == rate:
+            return True
+    word = {UNIT_SCALE['percent']: '百分之一', UNIT_SCALE['permille']: '千分之一'}.get(rate)
+    return bool(word and any(covered(m) for m in re.finditer(
+        r'(?<![负千百十万])' + word + r'(?![零一二三四五六七八九十百千万点])', text)))
+
 _NUMBER = re.compile(r'[+-]?(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)(?:[eE][+-]?[0-9]+)?\Z')
 _GROUPED = re.compile(r'[+-]?[0-9]{1,3}(?:,[0-9]{3})+(?:\.[0-9]*)?(?:[eE][+-]?[0-9]+)?\Z')
 

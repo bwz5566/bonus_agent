@@ -212,7 +212,7 @@ def grid_quality(catalog, monthly, basis, *, state=None, saved=None):
 
 
 def award_quality(catalog, parts, inputs, program, basis, *, state=None, saved=None):
-    from bonus_agent.award_planner import _trial
+    from bonus_agent.award_planner import _trial, rate_sources
     binding = parts['binding']
     main = binding['main']
     def trial(excluded):
@@ -221,7 +221,7 @@ def award_quality(catalog, parts, inputs, program, basis, *, state=None, saved=N
         if len(ds.rows)-len(filtered.rows) != len(excluded):
             raise ValueError('无法将排除记录逐一对应到主表。')
         reduced = replace(inputs, datasets={**inputs.datasets, main: filtered})
-        p, b = _trial(reduced, binding, parts['goal'], parts['formula'], parts['period'], set(parts['refs']))
+        p, b = _trial(reduced, binding, parts['goal'], parts['formula'], parts['period'], rate_sources(catalog,parts['refs']))
         b['checks']['excluded'].extend(sorted(excluded))
         return p, b
     rows = _program_lines(catalog, program, binding['bindings'][main]['header'])

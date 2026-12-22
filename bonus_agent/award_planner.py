@@ -14,6 +14,7 @@ from bonus_agent.award_sources import Evidence, bind, binding_stats, attach_awar
 from bonus_agent.award_probes import lookup_alternatives, lookup_probes, main_input, normalized_tables, review_input
 from bonus_agent.commission_sources import ChainError
 from bonus_agent.recovery import fingerprint
+from bonus_core.data.numeric import states_rate
 from bonus_core.engine.adaptive import ProgramError, contract
 from bonus_core.engine.award_plan import build, calculate, require
 
@@ -107,6 +108,42 @@ def _validate_goal(ev, goal):
     require(all(k in ev.sheets or k in ev.tables for k in goal['tables']),'数据表须引用 S 或 T 编号。')
 
 
+def rate_sources(catalog, refs):
+    """Use the same source blocks on first compile, filtered retry and replay."""
+    blocks = getattr(catalog, 'blocks', {})
+    cited = {}
+    for key in refs:
+        block = blocks.get(key) or blocks.get('Rans_'+key) or {}
+        authority = block.get('authority') or {}
+        if authority.get('kind') == 'question_answer':
+            cited[key] = authority.get('value') if authority.get('id') == key else None
+        else:
+            cited[key] = block.get('text')
+    return cited
+
+
+def _rates_verified(data, response):
+    checks = data.get('rate_checks') or {}
+    if not checks:
+        return True
+    reviewed = response.get('checked_rates')
+    if not isinstance(reviewed, dict) or set(reviewed) != set(checks):
+        return False
+    for key, check in checks.items():
+        item = reviewed[key]
+        if not isinstance(item, dict) or item.get('source') not in check['sources']:
+            return False
+        source = item['source']
+        text = data['rules'].get(source) or data['answers'].get(source)
+        if isinstance(text, dict):
+            text = text.get('answer')
+        quote = item.get('quote')
+        if not (isinstance(quote, str) and any(ch.isalpha() for ch in quote)
+                and states_rate(text, Decimal(check['factor']), quote=quote)):
+            return False
+    return True
+
+
 def _trial(inputs, binding, goal, result, period, refs):
     contract(result,required=('where','sources','metrics','outputs','digits'),optional=('person','checks'),label='计算步骤')
     plan=dict(result,main=binding['main'],keys=binding['keys'])
@@ -142,7 +179,7 @@ def replay_basis(catalog,saved,period):
     require(parts['version']==VERSION and parts['period']==period,'核算版本或期间改变，请按原件重新计算。')
     binding=parts['binding']
     inputs=bind(catalog,binding['bindings'])
-    program,basis=_trial(inputs,binding,parts['goal'],parts['formula'],period,set(parts['refs']))
+    program,basis=_trial(inputs,binding,parts['goal'],parts['formula'],period,rate_sources(catalog,parts['refs']))
     if 'source_quality' in parts:
         from bonus_agent.source_quality import award_quality
         (program,basis),_=award_quality(catalog,parts,inputs,program,basis,saved=parts['source_quality'])
@@ -383,13 +420,15 @@ class AwardPlanner:
         receipts=self.state['receipts']
         receipt=receipts.get(node) or self._previous_reviews.pop(node,{})
         if (receipt.get('inputs')==digest and receipt.get('reviewer')==self.checker.name
-                and deep_receipt(receipt)):
+                and deep_receipt(receipt) and _rates_verified(data,receipt)):
             receipts[node]=receipt
             self.event(node,True,{'inputs':digest,'message':'输入与已独立复核版本完全一致，复用原审核。'})
             return
         expected_total=data['trial']['totals']['奖金合计'] if node=='basis_review' else None
         protocol=REVIEW
         if expected_total is not None:
+            if data.get('rate_checks'):
+                protocol+='\nrate_checks 中每个 factor 和原列换算倍数相同。仅在原文明确另有此项独立费率且适用于本指标时通过，否则退回 formula。PASS 须逐项返回 checked_rates，例如 {"r1":{"source":"R1","quote":"包含额外费率及用途的连续原话"}}。source 必须属于对应的 sources。'
             if data.get('normalized_units'):
                 protocol+='\n从 normalized_units 的原格 raw 独立换算，核对 normalized 和公式使用的单位。按原格复算，发现重复换算退回 formula。'
             protocol+='\n'+INPUT_SCOPE+' 全量行数以 population 为准。逐条检查原文要求的筛选及分组，纳入行数加排除行数应等于输入行数。按组计算时对象数可能少于纳入行数。仅在有实际错误证据时退回，并指出受影响的原始行、字段或公式。'
@@ -412,6 +451,8 @@ class AwardPlanner:
                 require(response.get('status')=='PASS' and not any(response.get(k) for k in
                         ('redo','patches','repair_advice','replacement','findings')),'有异议应退回纠正，只有全部核对无误才能通过。')
                 if expected_total is not None:
+                    require(_rates_verified(data,response),
+                            '请逐项核实额外费率。checked_rates 需引用原文中的完整费率和用途，若无独立依据请退回公式。')
                     try:actual=Decimal(str(response.get('checked_total','')))
                     except InvalidOperation:actual=None
                     require(actual is not None and actual.is_finite() and actual==expected_total,
@@ -421,6 +462,7 @@ class AwardPlanner:
                              semantic_review=review_evidence(self.state['events'],node,response))
                 if not deep_receipt(receipt):raise ChainError('没有取得有效的独立深度复核回执。')
                 if expected_total is not None:receipt['verified_total']=str(expected_total)
+                if data.get('rate_checks'):receipt['checked_rates']=response['checked_rates']
                 receipts[node]=receipt
                 self.event(node,True,receipt)
                 return
@@ -509,13 +551,15 @@ class AwardPlanner:
         else:
             brief+='\n如果原文要求按员工分别汇总个人金额，当前目标不匹配，返回redo为goal并说明原文。'
         formula,(program,basis)=self._propose('formula',packet,brief+'\n'+LANGUAGE,
-              lambda f:_trial(inputs,binding,goal,f,ev.period,set(refs)))
+              lambda f:_trial(inputs,binding,goal,f,ev.period,rate_sources(ev.catalog,refs)))
         if units:=normalized_units(inputs):
             packet['normalized_units']=units
         parts=dict(version=VERSION,period=ev.period,goal=goal,binding=binding,formula=formula,refs=refs,evidence=ev.key)
         from bonus_agent.source_quality import award_quality,decision_summary
         original=inputs.datasets[binding['main']]
         (program,basis),proof=award_quality(ev.catalog,parts,inputs,program,basis,state=self.state)
+        if program.rate_checks:
+            packet['rate_checks']=program.rate_checks
         if proof:
             parts['source_quality']=proof
             packet['confirmed_source_choices']=decision_summary(proof)
