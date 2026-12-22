@@ -601,11 +601,13 @@ def test_extra_rate_requires_independent_review_of_the_actual_rule_and_replays(t
     assert run().status=='OK' and script.calls.count('basis_review')==3
 
 
-@pytest.mark.parametrize('both',[False,True])
-def test_dependent_awards_need_positive_source_evidence_before_adding_both(tmp_path,both):
+@pytest.mark.parametrize('both,extra',[(False,False),(True,False),(False,True)])
+def test_dependent_awards_need_positive_source_evidence_before_adding_both(tmp_path,both,extra):
     payable='基本奖和增量奖分别计入应发，两项相加'
     text='按计奖额的10%计算基本奖，按基本奖的20%计算增量奖。'
     text+=payable if both else '基本奖仅单列展示，最终只计增量奖'
+    if extra:
+        text+='\n本期只出汇总和明细，保留未发放的基本奖作为计算依据。'
     class Dependent(Script):
         def respond(self,node,data):
             if node=='award/goal':
@@ -614,8 +616,17 @@ def test_dependent_awards_need_positive_source_evidence_before_adding_both(tmp_p
                 if 'correct' in data:
                     assert not both and '基本奖' in str(data['correct'])
                     g['outputs']=['增量奖']
+                    if extra:g['rules'].append('R2')
                 return g
             if node=='award/formula':
+                if self.calls.count(node)>1:
+                    assert extra
+                    repair=data['correct']
+                    assert repair['previous']['outputs']==['base','award']
+                    assert repair['previous']['metrics']['award']['expr']=='round(base*.2,2)'
+                    assert repair['counterexample']['added_rules']==['R2']
+                    assert repair['counterexample']['removed']==['基本奖']
+                    assert repair['evidence'] and repair['attempt']>=1
                 result=super().respond(node,data)
                 result['metrics']={'base':dict(label='基本奖',expr='S1.B*.1',sources=['R1']),
                                    'award':dict(label='增量奖',expr='round(base*.2,2)',sources=['R1'])}
@@ -641,10 +652,10 @@ def test_dependent_awards_need_positive_source_evidence_before_adding_both(tmp_p
     state=revision.state_of(cs.load_case(out))
     assert Decimal(state['basis_view']['pool'])==Decimal('10.80' if both else '1.80')
     assert script.calls.count('award/goal')==(1 if both else 2)
-    assert script.calls.count('award/binding')==script.calls.count('award/formula')==1
+    assert script.calls.count('award/binding')==script.calls.count('award/formula')==(2 if extra else 1)
     assert script.calls.count('award/coverage')==(1 if both else 2)
     assert [e['result']['removed'] for e in state['events']
-            if e['node']=='award/formula/调整合计']==([] if both else [['基本奖']])
+            if e['node']=='award/formula/调整合计']==([] if both or extra else [['基本奖']])
     assert script.calls.count('basis_review')==1
     coverage=state['receipts']['award/coverage']
     if both:assert coverage['checked_additions']['a1']['quote']==payable

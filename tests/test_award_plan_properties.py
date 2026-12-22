@@ -60,6 +60,27 @@ def test_reduced_sum_must_keep_every_independent_award_and_the_same_scope():
     assert graph['outputs']==['base','pay','other']
 
 
+def test_recompile_context_requires_the_same_columns_and_active_rules():
+    from bonus_agent.award_planner import _formula_recheck, _reduced_sum
+    original=dict(mode='summary',grain='group',group_by=['门店','品类'],rules=['R1'],
+                  tables=['S1'],outputs=['收入','奖金'])
+    revised={**original,'group_by':['门店'],'rules':['R1','R2'],'outputs':['奖金']}
+    columns=dict(main='S1',keys=['A','B'],bindings={'S1':{'header':2}})
+    current={**columns,'keys':['A']}
+    formula=dict(outputs=['base','bonus'],metrics={'base':dict(label='收入'),'bonus':dict(label='奖金')})
+    deps=[('base','bonus')]
+    assert not _reduced_sum(original,revised,formula,deps)
+    def check(goal=revised,mapping=current):
+        return _formula_recheck(original,goal,columns,mapping,formula,deps)
+    hint=check()
+    assert hint['added_rules']==['R2'] and hint['removed']==['收入']
+    assert hint['previous_keys']==['A','B'] and hint['current_keys']==['A']
+    for delta in [dict(mode='direct'),dict(rules=['R2']),dict(tables=['S2']),dict(outputs=['收入'])]:
+        assert not check({**revised,**delta})
+    assert not check(mapping={**current,'bindings':{'S1':{'header':3}}})
+    assert not check(mapping={**current,'main':'S2'})
+
+
 def material(rows,columns,formats=None):
     sheet=Sheet('S1','f.xlsx','测试',rows,formats=formats)
     return bind(SimpleNamespace(sheets={'S1':sheet},tables={}),{'S1':dict(header=1,columns=columns)})
