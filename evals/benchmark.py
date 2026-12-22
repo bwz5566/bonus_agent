@@ -208,15 +208,35 @@ def replay_case(spec):
 
 
 def historical(out):
-    ledger = json.loads((out.parent / ".model_budget" / "usage.json").read_bytes())
+    """Use the same cumulative receipts as MCP, without modifying either ledger."""
+    from bonus_agent.case_service import read_case_budget
+
+    ledger = read_case_budget(out.parent, limit=None)
+    if "actual_used_tokens" not in ledger:
+        raise ValueError("Missing historical service meter")
     case = json.loads((out / "case.json").read_bytes())
-    vals = [ledger[k] for k in ("actual_used_tokens", "unconfirmed_reserved_tokens",
-                                 "inflight_reserved_tokens")]
-    secs = [r["usage"]["secs"] for r in case["rounds"]]
-    if any(type(v) is not int or v < 0 for v in vals) or any(
-            type(v) not in (int, float) or not 0 <= v < float("inf") for v in secs):
-        raise ValueError("Invalid historical meter")
-    return dict(confirmed_tokens=vals[0], reserved_tokens=vals[1] + vals[2], round_seconds=sum(secs))
+    author = ledger.get("author_meter")
+    seconds = 0
+    for row in case["rounds"]:
+        usage = row["usage"]
+        elapsed = usage["secs"]
+        if type(elapsed) not in (int, float) or not 0 <= elapsed < float("inf"):
+            raise ValueError("Invalid historical duration")
+        seconds += elapsed
+        # Round snapshots are cumulative. A later settlement may increase usage
+        # or clear a reservation. Never add snapshots or infer a missing receipt.
+        budget = usage.get("budget") or {}
+        if "author_used_tokens" in budget or "author_reserved_tokens" in budget:
+            seen = budget.get("author_used_tokens")
+            if not author or type(seen) is not int or not 0 <= seen <= author["used"]:
+                raise ValueError("Cannot reconcile historical author usage")
+    if author:
+        total = ledger["combined"]
+        return dict(confirmed_tokens=total["actual_used_tokens"], reserved_tokens=total["reserved_tokens"],
+                    round_seconds=seconds,
+                    author=dict(confirmed_tokens=author["used"], reserved_tokens=author["reserved"]))
+    return dict(confirmed_tokens=ledger["actual_used_tokens"], round_seconds=seconds,
+                reserved_tokens=ledger["unconfirmed_reserved_tokens"] + ledger["inflight_reserved_tokens"])
 
 
 def validate_manifest(items):

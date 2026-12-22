@@ -4,7 +4,78 @@ import json
 
 import pytest
 
-from evals.benchmark import score, snapshot, run_suite, read_locked, validate_manifest
+from evals.benchmark import historical, score, snapshot, run_suite, read_locked, validate_manifest
+
+
+def _meter_case(tmp_path, author_used=None):
+    out = tmp_path / "out"
+    out.mkdir()
+    meter = tmp_path / ".model_budget"
+    meter.mkdir()
+    service = dict(version=1, actual_used_tokens=80, unconfirmed_reserved_tokens=11,
+                   inflight_reserved_tokens=4)
+    (meter / "usage.json").write_text(json.dumps(service), encoding="utf8")
+    budget = {} if author_used is None else {"author_used_tokens": author_used}
+    rounds = [{"usage": {"secs": secs, "budget": budget}} for secs in (10, 0.5)]
+    (out / "case.json").write_text(json.dumps({"rounds": rounds}), encoding="utf8")
+    return out, meter
+
+
+def test_historical_usage_matches_mcp_without_double_counting_snapshots(tmp_path):
+    from bonus_agent.author_meter import update_meter
+    from bonus_agent.case_service import read_case_budget
+    out, meter = _meter_case(tmp_path, 20)
+    args = dict(path=meter / "author.json", ledger_id="a" * 32, remaining=100)
+    update_meter(**args, sequence=0, stage="sync", used=20, reserved=0, run_id="", node_id="")
+    args.update(sequence=1, run_id="run", node_id="step")
+    update_meter(**args, stage="reserve", used=20, reserved=7)
+    for stage, used, held in (("reserve", 20, 7), ("settle", 26, 0)):
+        if stage == "settle":
+            update_meter(**args, stage=stage, used=used, reserved=held)
+        before = {f: f.read_bytes() for f in meter.iterdir()}
+        live = read_case_budget(tmp_path, None)["combined"]
+        row = historical(out)
+        assert row["confirmed_tokens"] == live["actual_used_tokens"] == 80 + used
+        assert row["reserved_tokens"] == live["reserved_tokens"] == 15 + held
+        assert row["round_seconds"] == 10.5
+        assert row["author"] == dict(confirmed_tokens=used, reserved_tokens=held)
+        assert {f: f.read_bytes() for f in meter.iterdir()} == before
+
+
+def test_historical_usage_preserves_service_only_archives(tmp_path):
+    out, meter = _meter_case(tmp_path)
+    assert historical(out) == dict(confirmed_tokens=80, reserved_tokens=15, round_seconds=10.5)
+    assert not (meter / "author.json").exists()
+
+
+@pytest.mark.parametrize("problem", ["missing", "bad_version", "negative_tokens", "bad_seconds"])
+def test_historical_usage_rejects_an_invalid_service_archive(tmp_path, problem):
+    out, meter = _meter_case(tmp_path)
+    path = meter / "usage.json"
+    if problem == "missing":
+        path.unlink()
+    elif problem == "bad_seconds":
+        (out / "case.json").write_text('{"rounds":[{"usage":{"secs":false}}]}', encoding="utf8")
+    else:
+        record = json.loads(path.read_bytes())
+        record["version" if problem == "bad_version" else "actual_used_tokens"] = -1
+        path.write_text(json.dumps(record), encoding="utf8")
+    with pytest.raises(ValueError):
+        historical(out)
+
+
+@pytest.mark.parametrize("problem", ["missing", "corrupt", "regressed", "invalid_counter"])
+def test_historical_usage_rejects_unverifiable_author_totals(tmp_path, problem):
+    from bonus_agent.author_meter import update_meter
+    out, meter = _meter_case(tmp_path, True if problem == "invalid_counter" else 20)
+    path = meter / "author.json"
+    if problem == "corrupt":
+        path.write_text("{}", encoding="utf8")
+    if problem in ("regressed", "invalid_counter"):
+        update_meter(path, ledger_id="a" * 32, remaining=100, sequence=0, stage="sync",
+                     used=19, reserved=0, run_id="", node_id="")
+    with pytest.raises(ValueError):
+        historical(out)
 
 
 def sample():
