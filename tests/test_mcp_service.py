@@ -555,9 +555,18 @@ def test_new_agent_case_web_approval_mcp_delivery(pair, tmp_path, mode, monkeypa
     peer.call("bonus_validate_revision", error=True, revision_id="bogus", **kw)
     assert peer.call("bonus_list_rules", case_id=cid)["sections"]
     assert peer.call("bonus_explain_formula", case_id=cid, section="formula")["json_fragment"]
-    items = peer.call("bonus_result", view="projects", offset=0, limit=1, **kw)
-    assert items["next_offset"] == 1
-    peer.call("bonus_trace_amount", project=items["items"][0]["key"], **kw)
+    checked, reads = cs.read_checked_details, []
+
+    def observe_read(*args, **kwargs):
+        reads.append(kwargs.get("amounts_only", False))
+        return checked(*args, **kwargs)
+
+    with monkeypatch.context() as change:
+        change.setattr(cs, "read_checked_details", observe_read)
+        items = peer.call("bonus_result", view="projects", offset=0, limit=1, **kw)
+        assert items["next_offset"] == 1
+        peer.call("bonus_trace_amount", project=items["items"][0]["key"], **kw)
+    assert reads == [True, False]
     assert summary["budget"]["limit"] == state.runner.max_tokens
     output = peer.call("bonus_export", **kw)
     link = output["download_url"]

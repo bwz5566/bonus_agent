@@ -102,6 +102,61 @@ class StateProjection:
 _verified = deque(maxlen=128)
 _proof_lock = Lock()
 
+# Read-only MCP amount pages. Each entry contains only a verified SHA-256
+# and the start/end offsets of a redundant evidence block, never its data.
+_proofs_for_pages = deque(maxlen=128)
+_MIN_TRACE_BYTES = 8 * 1024 * 1024
+
+
+def decode_amount_page(raw: bytes, verified_digest: str):
+    """Called only with the exact bytes just checked by check_output_files.
+
+    Decode the full document first. A subsequent request can skip constructing
+    the shared trace tree only if removing one byte range produces exactly the
+    canonical JSON of the full document with that tree emptied. No offsets
+    supplied by the file, model or client are trusted.
+    """
+    with _proof_lock:
+        span = next(((a, b) for digest, a, b in _proofs_for_pages if digest == verified_digest), None)
+    if span:
+        left, right = span
+        data = json.loads(raw[:left] + raw[right:])
+    else:
+        data = json.loads(raw)
+    basis = data.get('basis') if isinstance(data, dict) else None
+    if isinstance(basis, dict):
+        if not span and isinstance(basis.get('trace_pool'), dict) and len(raw) >= _MIN_TRACE_BYTES:
+            basis['trace_pool'] = {}
+            _prove_page_range(raw, verified_digest, data)
+        basis.pop('trace_pool', None)
+    return data
+
+
+def _prove_page_range(raw, digest, data):
+    # These delimiters only propose a range. Old or non-canonical encodings
+    # retain full decoding. Bound extra work for unusually large projections.
+    marker = b'\n    "trace_pool": {'
+    start = raw.find(marker)
+    if start < 0:
+        return
+    left = start + len(marker)
+    end = raw.find(b'\n    }', left)
+    if end < 0:
+        return
+    right = end + len(b'\n    ')
+    if right - left < _MIN_TRACE_BYTES or len(raw) - (right - left) > 48 * 1024 * 1024:
+        return
+    try:
+        expected = json.dumps(data, ensure_ascii=False, indent=2).encode('utf-8')
+    except (UnicodeError, ValueError, RecursionError):
+        return
+    if raw[:left] + raw[right:] != expected:
+        return
+    with _proof_lock:
+        proof = (digest, left, right)
+        if proof not in _proofs_for_pages:
+            _proofs_for_pages.append(proof)
+
 
 def _proof(path, ref):
     return (path, ref['digest'], ref['preview_digest'])

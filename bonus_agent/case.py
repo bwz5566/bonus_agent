@@ -661,14 +661,19 @@ def verified_details(out: Path) -> tuple[dict, dict, dict, dict]:
     return case, rnd, outputs, read_checked_details(out, outputs)
 
 
-def read_checked_details(out: Path, outputs: dict) -> dict:
-    """Read a validated round's output group and decode the exact checked bytes."""
+def read_checked_details(out: Path, outputs: dict, *, amounts_only: bool = False) -> dict:
+    """Verify every output. Only amount pages may omit basis.trace_pool."""
     record = outputs.get("details") if isinstance(outputs, dict) else None
     if (not isinstance(record, (list, tuple)) or len(record) != 2
             or record[0] != "commission_details.json"):
         raise ConfirmError("本版没有可核验的结构化明细，请从网页查看原件。")
     try:
-        data = json.loads(check_output_files(out, outputs, capture=record[0]))
+        payload = check_output_files(out, outputs, capture=record[0])
+        if amounts_only:
+            from bonus_agent.commission_artifacts import decode_amount_page
+            data = decode_amount_page(payload, record[1])
+        else:
+            data = json.loads(payload)
     except (json.JSONDecodeError, UnicodeError):
         raise ConfirmError("本轮核算明细无法解析，请核对同轮留档。") from None
     if not isinstance(data, dict) or any(not isinstance(data.get(key), dict) for key in ("basis","settlement")):

@@ -827,7 +827,7 @@ class AgentCases:
                     data = None
                 else:
                     _, rnd, outputs = cs._load_verified_round(out, delivery_only=True)
-                    data = cs.read_checked_details(out, outputs)
+                    data = cs.read_checked_details(out, outputs, amounts_only=operation == "result")
                 if self.service.version(cid) != status["version"]:
                     raise ValueError("核算结果已更新，请重新查看。")
                 return self._result(operation, params, status, data, rnd, outputs)
