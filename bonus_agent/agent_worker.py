@@ -11,10 +11,10 @@ import os
 from pathlib import Path
 import re
 import secrets
-import tempfile
 import time
 
 from bonus_agent.agent_transport import MCPTransport, TransportError
+from bonus_agent.infra.atomic import write_text
 
 ACTIVE = {"RUNNING", "AWAITING_AGENT"}
 HUMAN = {"NEEDS_CONFIRMATION", "AWAITING_TOTAL_CONFIRMATION"}
@@ -108,11 +108,13 @@ class Journal:
 
     def save(self, **fields):
         data = dict(self.data, **fields)
-        with tempfile.NamedTemporaryFile(dir=self.root, mode="w", delete=False, encoding="utf-8") as tmp:
-            json.dump(data, tmp, ensure_ascii=False, allow_nan=False)
-            tmp.flush()
-            os.fsync(tmp.fileno())
-        os.replace(tmp.name, self.file)
+        # Reuse the service's durable writer. Only replacement of the already
+        # flushed file may retry, never a reservation, a provider call or an ACK.
+        try:
+            write_text(self.file, json.dumps(data, ensure_ascii=False, allow_nan=False))
+        except OSError as exc:
+            raise Pause("编制账本未能保存，已暂停。请检查文件占用、写入权限和磁盘空间。"
+                        "保留原账本，先核对本次用量和预留，再继续核算。") from exc
         self.data = data
 
     def observe_budget(self, budget):

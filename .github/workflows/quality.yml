@@ -66,6 +66,8 @@ jobs:
           tests/test_goal_award.py::test_changed_award_formula_or_cache_prevents_publication
           tests/test_goal_award.py::test_award_formulas_preserve_precision_dates_identities_and_group_sums
           tests/test_worker_linked_meter.py::test_cancellation_during_paid_response_closes_without_replaying
+          tests/test_worker_linked_meter.py::test_journal_retries_only_the_flushed_file_not_the_paid_step
+          tests/test_worker_linked_meter.py::test_journal_write_failure_keeps_last_reservation_across_restart
           tests/test_worker_socket.py::test_watcher_recovers_usage_over_mcp_without_starting_a_stopped_case
           tests/test_mcp_thinking_roundtrip.py
           tests/test_agent_worker.py::test_recheck_requires_explicit_resume_and_current_server_action
@@ -106,6 +108,7 @@ jobs:
       - name: Verify Windows publication, rollback and authenticated downloads
         run: >-
           python -m pytest -q tests/test_execution_publication_integrity.py tests/test_execution_route_profile.py
+          tests/test_worker_linked_meter.py::test_windows_journal_settles_once_after_reader_closes
           tests/test_web.py::test_candidate_and_temporary_reports_are_never_downloads
           tests/test_web.py::test_replacing_material_during_period_check_shows_an_actionable_conflict
           tests/test_commission_artifacts.py tests/test_mcp_service.py::test_web_confirmation_and_mcp_rebind_when_same_size_inputs_change

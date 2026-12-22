@@ -1,6 +1,9 @@
 """Reconnect without losing usage, charging twice or sending an unreserved request."""
 import asyncio
 from copy import deepcopy
+import json
+import os
+from pathlib import Path
 
 import pytest
 
@@ -48,6 +51,89 @@ class Channel:
         self.submits.append(args["response"])
         self.closed = True
         return dict(accepted=True, run_id=args["run_id"], node_id=args["node_id"])
+
+
+def _deny_replace(code):
+    error = PermissionError("test file unavailable")
+    error.winerror = code
+    raise error
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows denies replacing an open ledger")
+def test_windows_journal_settles_once_after_reader_closes(tmp_path, monkeypatch):
+    replace = os.replace
+    denials = []
+    with Journal(tmp_path, "abc", 90000) as journal:
+        journal.reserve(500)
+        with journal.file.open("rb") as reader:
+            def release_on_denial(source, target):
+                try:
+                    return replace(source, target)
+                except PermissionError as exc:
+                    denials.append(exc.winerror)
+                    assert journal.data["reserved"] == 500
+                    reader.close()
+                    raise
+
+            monkeypatch.setattr(os, "replace", release_on_denial)
+            journal.settle(80)
+        assert denials and set(denials) <= {5, 32, 33}
+        assert journal.read() == journal.data == dict(used=80, reserved=0, submitted=0)
+
+
+@pytest.mark.parametrize("code", [5, 32, 33])
+def test_journal_retries_only_the_flushed_file_not_the_paid_step(tmp_path, monkeypatch, code):
+    endpoint = Channel(tmp_path)
+    replace = os.replace
+    seen = {}
+
+    def temporary_denial(source, target):
+        if Path(target) == journal.file:
+            body = Path(source).read_bytes()
+            entry = json.loads(body)
+            if entry.get("preparing") or entry.get("owe_settlement"):
+                copies = seen.setdefault(Path(source), [])
+                copies.append(body)
+                if len(copies) == 1:
+                    _deny_replace(code)
+        return replace(source, target)
+
+    monkeypatch.setattr(os, "replace", temporary_denial)
+    with Journal(tmp_path / "worker", "abc", 90000) as journal:
+        author, calls, *_ = make_author(monkeypatch, '{"units":[]}', reserve=journal.reserve, settle=journal.settle)
+        assert asyncio.run(Driver(endpoint, author, journal, poll=0).run())["status"] == "STOPPED"
+        assert journal.read() == journal.data and not journal.data["reserved"]
+        assert journal.data["used"] == read_meter(endpoint.path)["used"] == 49
+    assert len(seen) >= 2 and all(len(v) == 2 and v[0] == v[1] for v in seen.values())
+    assert [m["stage"] for m in endpoint.messages] == ["reserve", "settle"]
+    assert len(calls) == 1 and endpoint.submits == [{"units": []}]
+
+
+@pytest.mark.parametrize("code", [5, 112])
+def test_journal_write_failure_keeps_last_reservation_across_restart(tmp_path, monkeypatch, code):
+    from bonus_agent.infra import atomic
+
+    attempted = []
+
+    def unavailable(source, target):
+        attempted.append(source)
+        _deny_replace(code)
+
+    with Journal(tmp_path, "abc", 90000) as journal:
+        journal.reserve(500)
+        saved = journal.file.read_bytes()
+        with monkeypatch.context() as patch:
+            patch.setattr(atomic, "_BACKOFF", (0, 0))
+            patch.setattr(os, "replace", unavailable)
+            with pytest.raises(Pause, match="编制账本"):
+                journal.settle(80)
+        assert len(attempted) == (3 if code == 5 else 1)
+        assert journal.file.read_bytes() == saved and journal.read() == journal.data
+        assert set(tmp_path.iterdir()) == {journal.file, journal.file.with_suffix(".lock")}
+    with Journal(tmp_path, "abc", 90000) as reopened:
+        assert reopened.data["used"] == 0 and reopened.data["reserved"] == 500
+        with pytest.raises(Pause, match="预留"):
+            reopened.reserve(500)
 
 
 @pytest.mark.parametrize("drop", ["before_reserve", "reserve", "before_settle", "settle"])
@@ -132,7 +218,6 @@ def test_request_for_source_has_its_own_receipt_and_charge(tmp_path, monkeypatch
 
 
 def test_migrate_existing_usage_without_start_or_model_access(tmp_path, monkeypatch, capsys):
-    import json
     from types import SimpleNamespace
     from bonus_agent import agent_worker as worker
     from tests.test_mcp_author import Peer, Script, TestClient, setup_case
