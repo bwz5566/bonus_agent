@@ -23,8 +23,8 @@ VERSION='award_plan_v1'
 OWNER={'goal':'scope_mapping','binding':'reference_mapping','formula':'project_policy'}
 LABEL={'goal':'核对本次要交付的结果','binding':'核对原表、字段和明细粒度','formula':'编制公式并用全部明细试算'}
 GOAL="""只规划本次要求交付什么。outputs只列可相加的独立组成项，程序自动计算合计及总和，禁止把总和再次作为一项。例如甲包、乙包及合计只填甲包和乙包。返回对象字段 mode、grain、outputs、rules、tables、reason。mode 必须且只能是 summary、direct、distribution 之一。outputs为独立奖金项名称数组，rules和tables均为真实编号数组，reason简述原文依据。先判断是否需要给出个人金额，其次判断在哪一层计算。
-grain为row逐笔核算，或group按同一对象多行归集计算。direct=按人员编号或姓名核算个人金额，按人汇总也必须用direct，即使没有再分配步骤。summary仅在完全不要求个人金额时使用。
-若grain=group，还要给group_by，逐项列出原文要求的分组字段在主表的真实表头。比如按学员编号汇总多笔、按学员分别出金额，选择direct和group，group_by只列学员编号，不加明细流水号。
+mode决定交付给谁。每笔或每组奖金直接归属一个人，需列个人金额时用direct，程序会另按人汇总。仅算总额或奖金包用summary。
+grain决定在哪一层首次计奖。逐笔计奖再按人加总用row，保留逐笔金额。先汇总基数再按组计奖用group，group_by只列分组依据在主表的真实表头。两种都可按人交付。reason要指出原文要求的计算先后顺序。
 distribution=涉及奖金再分配、角色拆分、多重扣留去向、定制报表或复杂人员层计算，交给分配引擎。按本次明确范围决定，制度同时提到其他奖或更远的流程不代表本次都要做。
 rules列出必须给公式节点的原文ID，包括适用条件、排除、例外、计算、口径、舍入及实际勾选。简短的答复必须同时列出它所回答的问题、适用对象和条件。tables列出所需的所有原始数据表和原生费率表ID。
 本批经核实的答复将自动传给后续节点。空白模板、未勾选选项和问题描述不属于生效规则。具体费率表行、数据匹配和计算留给下游。"""
@@ -455,6 +455,11 @@ class AwardPlanner:
             if stage=='goal':
                 prompt+='\n先用原文确定“本次合计等于哪些钱相加”。要求单列展示的中间金额由明细呈现，不加入outputs。若从甲中提取乙，只计乙；除非原文明示甲和乙各自计奖并累加。'
                 prompt+='\n限制用途、交付范围或核算阶段的条款也要保留在rules。不要将这些限制改成费率或扣款。'
+            if stage=='binding':
+                if data['goal'].get('grain')=='group':
+                    prompt+='\n本次先归集再计奖。keys只使用group_by对应的列，其他取数列仍放在columns中。'
+                else:
+                    prompt+='\n本次逐行计奖。keys选能唯一标识原始明细的字段，人员汇总由后续处理。'
             if stage=='formula':
                 prompt+='\n每个中间金额单列在metrics，后续按变量名引用。outputs只放最终相加的奖金，计提基数不重复加。每一层费率分别引用对应制度条款ID，仅引用数据表不能证明制度费率。'
             # Cached proposals are always validated locally, including old
@@ -674,7 +679,11 @@ class AwardPlanner:
         if form_context:
             brief+='\nquestion_context 把短答复与同一原件中的原题放在一起。按问题限定的对象、条件、奖金项处理，不能只在 sources 引用结论。未勾选和占位项不生效。对例外用 checks 检验触发条件下的实际金额或比例。'
         if goal['mode']=='direct':
-            brief+='\n当前需要每人的金额。person与outputs同级，必须引用独立的文本型人员标识指标。按人员分组后到分可用round(sum(逐行原值),2)。每笔一条时保留实际精度，程序会按人累计再按digits舍入。'
+            brief+='\n当前需要每人的金额。person与outputs同级，必须引用独立的文本型人员标识指标。'
+            if goal.get('grain')=='group':
+                brief+='\n按分组键归集后应用该组的计奖条件。只有制度要求逐组舍入时才对组金额使用round。'
+            else:
+                brief+='\n每笔一条。若原文要求汇总后舍入，保留逐笔原值，程序会按人累计后按digits舍入。'
         else:
             brief+='\n如果原文要求按员工分别汇总个人金额，当前目标不匹配，返回redo为goal并说明原文。'
         formula,(program,basis)=self._propose('formula',packet,brief+'\n'+LANGUAGE,

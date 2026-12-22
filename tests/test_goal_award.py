@@ -748,6 +748,49 @@ def test_unchanged_rejection_goes_to_repair_instead_of_repeating_coverage(tmp_pa
     assert state['adaptive_basis_contract']['parts']['goal']['mode']=='direct'
 
 
+@pytest.mark.parametrize('grain,total,count',[('row','12.00',3),('group','9.00',2)])
+def test_personal_summary_keeps_the_calculation_grain(tmp_path,grain,total,count):
+    class SameRows(Script):
+        def chat(self,messages):
+            node=json.loads(messages[-1]['content'])['current_node']
+            prompts[node]=messages[0]['content']
+            return super().chat(messages)
+
+        def respond(self,node,data):
+            result=super().respond(node,data)
+            if node=='award/goal':
+                result['grain']=grain
+                if grain=='group':
+                    result['group_by']=['负责人']
+            if node=='award/binding' and grain=='group':
+                result['keys']=['C']
+            if node=='award/formula':
+                base='S1.B' if grain=='row' else 'sum(S1.B)'
+                result['metrics']['award']['expr']=f'max({base},0) * 0.1'
+            if node=='basis_review':
+                result['checked_total']=total
+            return result
+    prompts={}
+    script=SameRows('direct')
+    run,out=launch(tmp_path,script)
+    # One recipient has a positive and negative order, another has one order.
+    path=tmp_path/'明细.xlsx'
+    book=load_workbook(path)
+    book.active['C3'],book.active['C4']='甲','乙'
+    book.save(path)
+    rule='每笔单独计奖并保留明细' if grain=='row' else '先按负责人合并全部计奖额，每人只计一次'
+    (tmp_path/'口径.txt').write_text(f'{rule}，负基数取零，按10%计奖。列出个人金额与合计，到分。',encoding='utf8')
+    result=run()
+    assert result.status=='AWAITING_TOTAL_CONFIRMATION',result.error
+    basis=revision.state_of(cs.load_case(out))['basis_view']
+    assert Decimal(basis['pool'])==Decimal(total)
+    assert len(basis['projects'])==count and basis['checks']['population_rows']==3
+    assert '逐笔计奖' in prompts['award/goal'] and '先汇总基数' in prompts['award/goal']
+    assert ('只使用group_by' in prompts['award/binding'])==(grain=='group')
+    assert ('保留逐笔原值' in prompts['award/formula'])==(grain=='row')
+    assert script.calls==['award/goal','award/binding','award/formula','award/coverage','basis_review']
+
+
 def test_employee_grouping_repairs_an_extra_batch_key(tmp_path):
     class SplitGroups(Script):
         def respond(self,node,data):
