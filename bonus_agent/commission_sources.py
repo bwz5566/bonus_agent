@@ -81,8 +81,8 @@ class Sheet:
         return self.rows[row-1][col-1]
 
     def _display(self, value, row, col, display, *, preview=False):
-        if display and isinstance(value,(int,float,Decimal)) and not isinstance(value,bool):
-            fmt=(self.formats or {}).get((row,col),'')
+        if display and self.formats and isinstance(value,(int,float,Decimal)) and not isinstance(value,bool):
+            fmt=self.formats.get((row,col),'')
             if fmt:
                 try:
                     rate = rate_literal(value, fmt)
@@ -99,7 +99,7 @@ class Sheet:
                                  'actual_raw':str(value),'demanded_cell':loc}) from exc
                 if rate is not None:
                     return rate
-            if re.fullmatch(r'0{2,}',fmt) and Decimal(str(value))==int(value):
+            if fmt and re.fullmatch(r'0{2,}',fmt) and Decimal(str(value))==int(value):
                 return str(int(value)).zfill(len(fmt))
         return value
 

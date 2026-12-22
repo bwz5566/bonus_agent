@@ -792,25 +792,45 @@ def read_datasets(catalog: Catalog, specs: dict, *, period, owner='scope_mapping
                 projected_by_sheet[sheet.id].update(span)
                 prefix=f'{sheet.file}/{sheet.name}!'
                 count=0;dupes=0;empty_rows=0;inheritance=[];scope_excluded=0
-                unit_checks={}
+                bound = [*indices, *([u['label'], u['value']] if u else [])]
+                constrained = [f for f in (*constant_values, *bound)
+                               if fields[f].keys() & {'minimum', 'maximum', 'allowed'}]
+                # Plan each physical column once per source. Never reuse the
+                # literal, cell address or format of a previous observation.
+                prefixes = {i: prefix + get_column_letter(i) for i in used_columns}
+                displayed = {f for f in bound if fields[f]['kind'] in ('id','ratio','number','money')}
+                inherited_fields = {f for f in indices if fields[f]['kind'] in ('text','id','month','date')} if sheet.merges else set()
+                units_by_field = {f: units.get(f) or fields[f].get('unit','raw') for f in bound}
+                months = {f: {} for f in bound if fields[f]['kind'] == 'month'}
+                unit_checks = {}
                 def raw_field(n,raw,f,pivot):
                     if f in constant_values:return constant_values[f],constant_locations[f],None
                     if u and f==u['label']:return pivot['label'],pivot['header_source'],None
-                    i=pivot['index'] if u and f==u['value'] else indices[f]
-                    merge='group' if fields[f]['kind'] in ('text','id','month','date') and f not in generated else None
-                    ar,ac=sheet.merge_anchor(n,i,group_only=True) if merge and i<=len(raw) else (n,i)
-                    # Group inheritance is only to existing actual vertical
-                    # merge members, not arbitrary empty fields.
-                    loc=prefix+get_column_letter(ac)+str(ar)
-                    display=fields[f]['kind'] in ('id','ratio','number','money')
+                    is_pivot = u and f == u['value']
+                    i = pivot['index'] if is_pivot else indices[f]
+                    ar,ac = sheet.merge_anchor(n,i,group_only=True) if f in inherited_fields and i<=len(raw) else (n,i)
+                    # Group merges are vertical, so ac is the original column.
+                    loc = prefixes[ac] + str(ar)
                     try:
-                        cell=sheet.literal(n,i,display=display,merge=merge) if i<=len(raw) else None
-                        unit=(pivot['unit'] if u and f==u['value'] else units.get(f)) or fields[f].get('unit','raw')
+                        cell = sheet.literal(ar, ac, display=f in displayed) if i<=len(raw) else None
+                        unit = (pivot['unit'] if is_pivot else None) or units_by_field[f]
                         if i not in unit_checks:
                             unit_checks[i]=_column_evidence(sheet,src,i,fields[f],unit)
                         if unit_checks[i]:
                             _check_column_evidence(unit_checks[i],cell,loc,owner)
-                        val=convert_value(cell,fields[f],location=loc,unit=unit)
+                        # Month conversion is pure for a fixed field. Cache
+                        # only successes for simple typed literals in this view.
+                        if f in months and type(cell) in (str, int):
+                            memo = months[f]
+                            token = (type(cell), cell)
+                            if token in memo:
+                                val = memo[token]
+                            else:
+                                val = convert_value(cell,fields[f],location=loc,unit=unit)
+                                if len(memo) < 128:
+                                    memo[token] = val
+                        else:
+                            val = convert_value(cell,fields[f],location=loc,unit=unit)
                     except ProgramError as exc:
                         exc.owner=owner;exc.dataset=name
                         exc.details={**exc.details,'source_view':source_number,'source_sheet':sheet.id,'physical_row':n,
@@ -850,11 +870,11 @@ def read_datasets(catalog: Catalog, specs: dict, *, period, owner='scope_mapping
                             raise ProgramError(f'{name} {label}被多次导入：{where}',owner=owner,kind='duplicate',location=where)
                         seen_physical.add(physical);seen_row_modes[row_id]=mode
                         vals=dict(constant_values);locations=dict(constant_locations)
-                        for f in [*indices,*([u['label'],u['value']] if u else [])]:
+                        for f in bound:
                             v,loc,inh=preliminary[f] if f in preliminary else raw_field(n,raw,f,pivot)
                             vals[f]=v;locations[f]=loc
                             if inh:inheritance.append(inh)
-                        for f,v in vals.items():_check_value(v,fields[f],locations[f],owner)
+                        for f in constrained:_check_value(vals[f],fields[f],locations[f],owner)
                         if keys:
                             key=tuple(vals[k] for k in keys)
                             if any(v is None or v=='' for v in key):raise ProgramError(f'{name} 数据粒度键存在空值 {key}：{where}',owner=owner,kind='data',location=where)
@@ -1361,8 +1381,14 @@ def check_relationships(datasets,specs,*,period=None,allow_unbound=False,owner='
                 if allow_unbound:continue
                 raise ProgramError(f'{name} 关联目标 {target} 尚未绑定',owner=owner,dataset=target,kind='binding')
             if not set(target_keys)<=set(datasets[target].fields):raise ProgramError(f'{target} 缺少实际关联目标字段',owner=owner,dataset=target,kind='binding')
+            # Each column has one declared kind after conversion. A boolean
+            # column can only match another boolean, just as in query.eq.
+            compatible = all((datasets[name].fields[a].get('kind') == 'bool') ==
+                             (datasets[target].fields[b].get('kind') == 'bool')
+                             for a, b in zip(keys, target_keys))
             index=defaultdict(list)
-            for row in datasets[target].rows:index[tuple(row.values[k] for k in target_keys)].append(row.source)
+            if compatible:
+                for row in datasets[target].rows:index[tuple(row.values[k] for k in target_keys)].append(row.source)
             matched=0;optional_missing=0;outside=0;window=None;scope=rel.get('scope')
             if scope is not None:
                 from bonus_core.data.period import Period

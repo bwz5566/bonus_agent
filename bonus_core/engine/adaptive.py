@@ -154,6 +154,8 @@ def _decimal(x):
 
 
 def _native(x,exact=False):
+    if type(x) is D:return F(x) if exact else x
+    if x is None or type(x) in (str, bool, date):return x
     if _number(x):
         return (x if isinstance(x,F) else F(_decimal(x))) if exact else _decimal(x)
     return x
@@ -219,19 +221,30 @@ def _predicate_fields(expr):
     return tuple(sorted(fields)) if visit(expr) else ()
 
 
+def _cache_atom(value):
+    """Keep the spelling used by concat as well as the type used by eq."""
+    kind = type(value)
+    if kind in (str, int, bool, date, type(None)):
+        return kind, value
+    if kind in (D, F, float):
+        return kind, repr(value)
+    return None
+
+
 def _predicate_key(row, fields):
     key = []
     for name in fields:
-        value = row.values.get(name, ...)
-        kind = type(value)
-        if kind in (D, F, float):
-            # Equality alone conflates signed zero and decimal scale. Both
-            # are observable through string operations in a predicate.
-            value = repr(value)
-        elif kind not in (str, int, bool, date, type(None)):
+        atom = _cache_atom(row.values.get(name, ...))
+        if atom is None:
             return None
-        key.append((kind, value))
+        key.append(atom)
     return tuple(key)
+
+
+def _join_value(value):
+    # As in DSL eq, Decimal/Fraction/int keys compare numerically. A boolean
+    # flag, however, must not match the amount 0 or 1 through Python equality.
+    return (bool, value) if type(value) is bool else value
 
 
 def _metric_confidence(metric,traces,dependencies):
@@ -474,8 +487,18 @@ class CalculationProgram:
             contract(check,required=('id','expr','message','rules'),optional=('owner',),label='核验公式')
             self._validate_expr(check['expr'],set(self.metrics),set(self.keys),None,owner=check.get('owner','project_policy'))
         self._population_rows=()
-        self._index={}
-        self._query_cache={}
+
+    @property
+    def inputs(self):
+        return self._inputs
+
+    @inputs.setter
+    def inputs(self, inputs):
+        # Roster binding extends an already approved project population.
+        # Keep those project contexts, but never reuse the old lookup tables.
+        self._inputs = inputs
+        self._index = {}
+        self._query_cache = {}
 
     def resolve_metric_alias(self,expr):
         """Dereference root metric aliases without changing row/query scope."""
@@ -618,9 +641,9 @@ class CalculationProgram:
         return v
 
     def eval(self,expr,ctx: Context,*,exact=False):
-        val=lambda e:self.eval(e,ctx,exact=exact)
-        if _scalar(expr):return _native(expr,exact)
+        if type(expr) is not dict and _scalar(expr):return _native(expr,exact)
         if 'op' in expr:
+            val=lambda e:self.eval(e,ctx,exact=exact)
             op,args=expr['op'],expr['args']
             # Lazy branches are mandatory: a zero denominator or unmatched
             # reference in an inapplicable branch must not execute.
@@ -695,6 +718,7 @@ class CalculationProgram:
         if kind=='period':return _native(self._period(x),exact)
         if kind=='query':return self.query(x,ctx,exact=exact)
         if kind=='tier':
+            val=lambda e:self.eval(e,ctx,exact=exact)
             if 'schedule' in x:sid=x['schedule']
             else:
                 actual=[val(s) for s in x['selectors']];identity=tuple(_category_value(v) for v in actual)
@@ -742,15 +766,18 @@ class CalculationProgram:
         if observation is not None:observation.update(source_row_count=len(rows),match_values=dict(zip(fields,values)))
         if any(x is None for x in values):raise ProgramError(f'{name} 关联键含空值 {values}',dataset=name,kind='data',
             details={'failure_code':'lookup_key_null','source_row_count':len(rows),'match_values':dict(zip(fields,values)),'match':q['match']})
-        if fields and name=='$project':
-            rows=[r for r in rows if tuple(r.values[f] for f in fields)==values]
-        elif fields:
-            cachekey=(name,fields)
-            if cachekey not in self._index:
-                ix=defaultdict(list)
-                for r in rows:ix[tuple(r.values[f] for f in fields)].append(r)
-                self._index[cachekey]=ix
-            rows=self._index[cachekey].get(values,[])
+        if fields:
+            lookup = tuple(_join_value(v) for v in values)
+            if name == '$project':
+                rows = [r for r in rows if tuple(_join_value(r.values[f]) for f in fields) == lookup]
+            else:
+                cachekey = (name, fields)
+                if cachekey not in self._index:
+                    ix = defaultdict(list)
+                    for r in rows:
+                        ix[tuple(_join_value(r.values[f]) for f in fields)].append(r)
+                    self._index[cachekey] = ix
+                rows = self._index[cachekey].get(lookup, [])
         if observation is not None:
             observation['matched_before_filter']=len(rows)
             observation['matched_example_rows']=[r.source for r in rows[:5]]
@@ -773,25 +800,35 @@ class CalculationProgram:
             rctx.trace=ctx.trace
             yield row,rctx
 
-    def _query_cache_key(self,q,ctx,exact):
-        """Cache only immutable non-project queries with exact context deps."""
-        if q['dataset']=='$project' or ctx.row is not None:return None
-        refs={'key':set(),'ref':set()}
+    def _query_cache_key(self, q, ctx, exact):
+        """Use typed literals and only the referenced context, in expression order."""
+        if q['dataset'] == '$project' or ctx.row is not None:
+            return None
+
+        def atom(value):
+            key = _cache_atom(value)
+            if key is None:
+                raise TypeError  # unrecognized value: run without memoization
+            return key
+
         def visit(x):
-            if isinstance(x,dict):
-                if 'query' in x:return False  # nested query may depend on project rows
-                for kind in refs:
-                    if set(x)=={kind}:refs[kind].add(x[kind]);return True
-                return all(visit(v) for v in x.values())
-            if isinstance(x,list):return all(visit(v) for v in x)
-            return True
-        if not visit(q):return None
+            if type(x) is dict:
+                if 'query' in x:
+                    raise TypeError  # nested queries can depend on project rows
+                if len(x) == 1:
+                    if 'key' in x:
+                        return 'key', x['key'], atom(ctx.keys[x['key']])
+                    if 'ref' in x:
+                        return 'ref', x['ref'], atom(ctx.metrics[x['ref']])
+                return dict, tuple((k, visit(v)) for k, v in x.items())
+            if type(x) is list:
+                return list, tuple(visit(v) for v in x)
+            return atom(x)
+
         try:
-            deps=tuple((kind,k,type((ctx.keys if kind=='key' else ctx.metrics)[k]).__name__,(ctx.keys if kind=='key' else ctx.metrics)[k])
-                       for kind,ids in refs.items() for k in sorted(ids))
-            cachekey=(json.dumps(q,sort_keys=True,ensure_ascii=False,default=str,separators=(',',':')),deps,exact,ctx.trace is not None)
-            hash(cachekey);return cachekey
-        except (KeyError,TypeError):return None
+            return visit(q), exact, ctx.trace is not None
+        except (KeyError, TypeError):
+            return None
 
     def query(self,q,ctx,*,exact=False):
         cachekey=self._query_cache_key(q,ctx,exact)

@@ -5208,7 +5208,6 @@ def replay_settlement(catalog,saved,roster,period,*,basis=None,overrides=(),attr
     # The approved basis snapshot must stay unchanged when roster inputs are
     # added. The calculation program's original basis contexts are preserved.
     p.inputs=compile_inputs(catalog,datasets,parameters,schedules,period=period,owner='roster')
-    p._index.clear();p._query_cache.clear()
     unit_proofs={}
     if not historical_units:
         from bonus_agent.adaptive_role_units import verify_role_unit_consumers
@@ -7581,7 +7580,6 @@ class AdaptiveCompiler:
         all_params=deepcopy(fragment['parameters']);_merge_map(all_params,params,'制度角色参数','roster')
         probe,_,_,_,_=prepared if prepared is not None else replay_basis(cat,saved,self.period)
         probe.inputs=compile_inputs(cat,datasets,all_params,fragment['schedules'],period=self.period,owner='roster')
-        probe._index.clear();probe._query_cache.clear()
         profiles={}
         for dsid,ds in probe.inputs.datasets.items():
             if not set(basis['key_fields'])<=set(ds.fields):continue
@@ -7691,7 +7689,6 @@ class AdaptiveCompiler:
                     _merge_map(old,combined[k] if k!='roles' else {},k,'roster');_merge_map(old,v[k],k,'roster')
                 program,_,_,_,_=prepared if prepared is not None else replay_basis(cat,saved,self.period)
                 program.inputs=compile_inputs(cat,datasets,params,schedules,period=self.period,owner='roster')
-                program._index.clear();program._query_cache.clear()
                 program.validate_roster({'roles':roles,'rounding':{'when':'none','digits':2,'rules':[]},'rules':[]})
                 # Validate actual identities and shares before moving to a
                 # different role. Do not demand the partial role group total

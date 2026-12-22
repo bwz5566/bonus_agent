@@ -16,6 +16,43 @@ from bonus_agent.commission_sources import Catalog, ParameterTable
 from bonus_core.engine.adaptive import ProgramError
 
 
+def test_binding_reuses_only_typed_month_literals_and_validates_all_rows(monkeypatch):
+    from bonus_agent import adaptive_sources
+    from bonus_agent.adaptive_sources import read_datasets
+    from test_adaptive_program import fixture
+    c, ds, _, _, _ = fixture()
+    source = c.sheets['S1']
+    source.rows[1:] = [
+        (7, 'N', '202701', 0), (8, None, '202701', 10),
+        (9, 'S', 202701, 15), (10, 'S', '202701', 20),
+    ]
+    source.formats = {(2, 1): '0000', (5, 1): '000'}
+    source.merges = ((2, 2, 2, 3),)
+    ds['orders']['sources'] = ds['orders']['sources'][:1]
+    ds['orders']['fields']['revenue']['maximum'] = 20
+    calls = []
+    real_month = adaptive_sources.month
+    def observe(value, loc):
+        calls.append((value, loc))
+        return real_month(value, loc)
+    monkeypatch.setattr(adaptive_sources, 'month', observe)
+    data, _ = read_datasets(c, ds, period='2027-01')
+    rows = data['orders'].rows
+    assert [r.values['month'] for r in rows] == ['202701'] * 4
+    assert [r.values['agreement'] for r in rows] == ['0007', '8', '9', '010']
+    assert rows[1].values['office'] == 'N' and rows[1].cells['office'].endswith('!B2')
+    assert rows[0].values['revenue'] == 0 and rows[3].cells['month'].endswith('!C5')
+    assert [v for v, loc in calls] == ['202701', 202701]
+    source.rows[4] = (10, 'S', '202701', 21)
+    with pytest.raises(ProgramError) as err:
+        read_datasets(c, ds, period='2027-01')
+    assert err.value.location.endswith('!D5') and 'maximum' in str(err.value)
+    source.rows[4] = (10, 'S', '202713', 20)
+    with pytest.raises(ProgramError) as err:
+        read_datasets(c, ds, period='2027-01')
+    assert err.value.location.endswith('!C5')
+
+
 def proposal(quotes, level='primary', operation='adjustment'):
     return {'disposition':'operative','reason':'原文','clauses':[
         {'quote':q,'meaning':q,'kind':'policy','level':level,'operation':operation} for q in quotes]}
