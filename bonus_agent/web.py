@@ -39,7 +39,7 @@ import yaml
 
 from bonus_agent import case as cs
 from bonus_agent.agent_cases import EXTERNAL_BUDGET_NOTE
-from bonus_agent.infra.atomic import is_pending_artifact
+from bonus_agent.infra.atomic import is_pending_artifact, read_state_text
 from bonus_agent import review as rv
 from bonus_agent import commission_revision as cr
 from bonus_agent.failure import diagnosis_items, explain as explain_failure, retryable, to_text
@@ -103,7 +103,10 @@ class Users:
         self.path = Path(path)
 
     def load(self) -> dict:
-        return (yaml.safe_load(self.path.read_text(encoding="utf-8")) or {}) if self.path.exists() else {}
+        try:
+            return yaml.safe_load(read_state_text(self.path)) or {}
+        except FileNotFoundError:
+            return {}
 
     def _save(self, users: dict) -> None:
         from bonus_agent.infra.atomic import write_text
@@ -198,7 +201,7 @@ class Store:
         write_text(self.dir(cid)/"meta.json",json.dumps(meta,ensure_ascii=False))
 
     def meta(self, cid: str) -> dict:
-        return effective_settings(json.loads((self.dir(cid)/"meta.json").read_text(encoding="utf-8")))
+        return effective_settings(json.loads(read_state_text(self.dir(cid)/"meta.json")))
 
     def _case_overview(self, d: Path) -> dict | None:
         """Display-only status, never used for approval or a calculation."""

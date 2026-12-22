@@ -72,6 +72,18 @@ def output_reader():
     return read
 
 
+def read_state_text(path):
+    """Retry a confirmed sharing conflict on the read alone, never the RPC."""
+    return output_reader()(lambda file: file.read_text(encoding="utf-8"), path)
+
+
+def storage_denial(error):
+    """Distinguish OS file errors from an explicit application permission check."""
+    return isinstance(error, PermissionError) and (
+        error.errno is not None or error.filename is not None or getattr(error, "winerror", None) is not None
+    )
+
+
 def _replace(source, target):
     _retry(os.replace, source, target)
 

@@ -14,7 +14,7 @@ import secrets
 import time
 
 from bonus_agent.agent_transport import MCPTransport, TransportError
-from bonus_agent.infra.atomic import write_text
+from bonus_agent.infra.atomic import read_state_text, write_text
 
 ACTIVE = {"RUNNING", "AWAITING_AGENT"}
 HUMAN = {"NEEDS_CONFIRMATION", "AWAITING_TOTAL_CONFIRMATION"}
@@ -92,7 +92,7 @@ class Journal:
 
     def read(self):
         try:
-            data = json.loads(self.file.read_text(encoding="utf-8"))
+            data = json.loads(read_state_text(self.file))
             if not isinstance(data, dict) or any(
                 type(data.get(k)) is not int or data[k] < 0 for k in ("used", "reserved", "submitted")
             ):
@@ -1073,6 +1073,7 @@ async def watch(args):
     """One task per live case. Human actions stay on the server and issue a new run id."""
     workers = {}
     delayed = 0
+    incomplete = False
     folder, sweep = None, None
     finished, settling = set(), set()
     try:
@@ -1085,6 +1086,9 @@ async def watch(args):
                 if asyncio.current_task().cancelling():
                     break
                 jobs = {r["case_id"]: r["run_id"] for r in queue["cases"]}
+                if queue.get("incomplete") and not incomplete:
+                    event(action="有任务的设置文件暂时无法读取。继续处理已核实的任务，下一次查询再核对其余任务。")
+                incomplete = bool(queue.get("incomplete"))
                 delayed = 0
             except TransportError as exc:
                 if not exc.retryable:
@@ -1098,6 +1102,8 @@ async def watch(args):
                 # One startup scan, then only revisit just-retired cases.
                 finished.update(path.stem for path in folder.glob("*.json"))
             for cid, (run_id, task) in list(workers.items()):
+                if incomplete and cid not in jobs:
+                    continue
                 # A new id is authoritative. An empty queue by itself can
                 # also mean successful completion while export is in flight.
                 # Keep the slot until the old writer settles its last call.
@@ -1112,7 +1118,7 @@ async def watch(args):
                 if cid not in workers and cid not in settling:
                     task = asyncio.create_task(safe_session(args, cid, run_id))
                     workers[cid] = (run_id, task)
-            if finished and folder is not None and (sweep is None or sweep.done()):
+            if not incomplete and finished and folder is not None and (sweep is None or sweep.done()):
                 idle = finished.difference(jobs, workers)
                 finished.clear()
                 if idle:

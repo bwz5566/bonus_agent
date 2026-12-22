@@ -263,7 +263,8 @@ def test_watcher_does_not_lose_a_new_run_while_returning_a_receipt(tmp_path, mon
     assert actions == ["settling", "settled", "attached"]
 
 
-def test_watch_rediscovers_disconnected_but_not_declined_job(monkeypatch):
+@pytest.mark.parametrize("incomplete", [False, True])
+def test_watch_rediscovers_disconnected_but_not_declined_job(monkeypatch, incomplete):
     from bonus_agent import agent_worker as mod
     from types import SimpleNamespace
     from collections import Counter
@@ -290,6 +291,10 @@ def test_watch_rediscovers_disconnected_but_not_declined_job(monkeypatch):
             ListJobs.cycles += 1
             if ListJobs.cycles > 4:
                 raise End
+            if incomplete and ListJobs.cycles == 2:
+                # A missing file cannot count as withdrawal of this run,
+                # otherwise the paused job is launched again on the next poll.
+                return {"cases": [], "incomplete": True}
             return {"cases": [{"case_id": cid, "run_id": "r"} for cid in ("lost", "stopped")]}
 
     async def session(args, cid, run_id):

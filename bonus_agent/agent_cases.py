@@ -19,7 +19,7 @@ from bonus_agent.case_service import (
     pending_materials,
     stopped_round,
 )
-from bonus_agent.infra.atomic import write_text
+from bonus_agent.infra.atomic import storage_denial, write_text
 from bonus_agent.material_roles import material_role_report
 
 
@@ -379,17 +379,22 @@ class AgentCases:
         # Never hold the runner lock while acquiring a case gate. start() uses
         # the other order. A replacement may have arrived since the snapshot.
         cases = []
+        incomplete = False
         for cid, job in sorted(candidates):
             with self.service.gate(cid):
                 if runner.jobs.get(cid) is not job or job.status != "running" or job.cancel:
                     continue
                 try:
                     meta = self._access(cid)
-                except PermissionError:
+                    shared = meta.get("controller") == "external" and self.can_share(meta, user)
+                except PermissionError as exc:
+                    # Omit the inaccessible case either way. Only a storage
+                    # failure means the queue cannot prove a run has retired.
+                    incomplete |= storage_denial(exc)
                     continue
-                if meta.get("controller") == "external" and self.can_share(meta, user):
+                if shared:
                     cases.append(dict(case_id=cid, run_id=job.run_id))
-        return {"cases": cases}
+        return {"cases": cases, "incomplete": True} if incomplete else {"cases": cases}
 
     def node(self, cid, run_id, operation, *, worker_id='', **fields):
         import time

@@ -14,7 +14,7 @@ from pathlib import Path
 import yaml
 
 from bonus_agent import case as cs, commission_revision as cr, review as rv
-from bonus_agent.infra.atomic import write_text
+from bonus_agent.infra.atomic import read_state_text, write_text
 from bonus_agent.parsing.docs import PARSERS
 from bonus_agent.recovery import fingerprint
 from bonus_agent.scenarios import releases as rl
@@ -118,7 +118,7 @@ def read_job(store, cid):
     path = _receipt_path(store, cid)
     if not path.is_file():
         return {}
-    saved = json.loads(path.read_text(encoding="utf8"))
+    saved = json.loads(read_state_text(path))
     if saved.get("status") == "running":
         return dict(saved, status="interrupted")
     return saved
@@ -173,7 +173,7 @@ def read_case_budget(directory: Path, limit):
     path = directory / ".model_budget" / "usage.json"
     report = dict(limit=limit)
     if path.is_file():
-        values = json.loads(path.read_text(encoding="utf8"))
+        values = json.loads(read_state_text(path))
         keys = ("actual_used_tokens", "unconfirmed_reserved_tokens", "inflight_reserved_tokens")
         if not isinstance(values, dict) or type(values.get("version")) is not int or values["version"] != 1 or any(
             type(values.get(k)) is not int or values[k] < 0 for k in keys

@@ -4,6 +4,7 @@ import base64
 import json
 import secrets
 import threading
+from pathlib import Path
 
 import pytest
 
@@ -311,6 +312,66 @@ def test_opt_in_and_auth(tmp_path, pair):
         == "250.00"
     )
     peer.call("bonus_simulate", error=True, amount="1000", rates={"A": "25"}, digits=2)
+
+
+def _deny_reads(monkeypatch, target, code, *, once=False):
+    original=Path.read_text
+    hits=[]
+    def read(path,*args,**kwargs):
+        if path==target and (not once or not hits):
+            hits.append(path)
+            error=PermissionError(13,'private-server-detail',str(path))
+            error.winerror=code
+            raise error
+        return original(path,*args,**kwargs)
+    monkeypatch.setattr(Path,'read_text',read)
+    return hits
+
+
+@pytest.mark.parametrize('filename',['meta.json','task.json','usage.json','users'])
+def test_mcp_temporary_storage_conflict_reads_current_state_once_available(pair,monkeypatch,filename):
+    peer,_,state=pair
+    cid=new(peer)['case_id']
+    case=state.store.dir(cid)
+    usage=case/'.model_budget'/'usage.json'
+    usage.parent.mkdir(exist_ok=True)
+    usage.write_text(json.dumps(dict(version=1,actual_used_tokens=250,unconfirmed_reserved_tokens=55,
+                                     inflight_reserved_tokens=0)),encoding='utf8')
+    (case/'task.json').write_text('{}',encoding='utf8')
+    path={'usage.json':usage,'users':state.store.users.path}.get(filename,case/filename)
+    hits=_deny_reads(monkeypatch,path,32,once=True)
+    info=peer.call('bonus_status',case_id=cid)
+    assert hits==[path] and info['status']=='NEEDS_MATERIALS'
+    assert info['budget']['actual_used_tokens']==250 and info['budget']['unconfirmed_reserved_tokens']==55
+    assert cid not in state.runner.jobs
+
+
+@pytest.mark.parametrize('code,count,reason',[(5,1,'拒绝'),(33,5,'占用')])
+def test_mcp_node_distinguishes_storage_from_a_revoked_grant(pair,monkeypatch,code,count,reason):
+    peer,post,state=pair
+    cid=new(peer)['case_id']
+    path=state.store.dir(cid)/'meta.json'
+    with monkeypatch.context() as patch:
+        hits=_deny_reads(patch,path,code)
+        msg=peer.call('bonus_next_node',case_id=cid,run_id='inactive',error=True)
+        assert reason in msg and '案卷设置' in msg and 'bonus_status' in msg
+        assert '未获本案访问权限' not in msg and 'private-server-detail' not in msg and str(path.parent) not in msg
+        assert len(hits)==count
+    assert post('/cases/'+cid+'/agent-access',grant=0).status_code==303
+    with monkeypatch.context() as patch:
+        hits=_deny_reads(patch,path,32,once=True)
+        message=peer.call('bonus_next_node',case_id=cid,run_id='inactive',error=True)
+        assert '未获本案访问权限' in message and '案卷设置' not in message and hits==[path]
+    assert cid not in state.runner.jobs
+
+
+def test_mcp_unreadable_user_store_does_not_look_like_an_invalid_token(pair,monkeypatch):
+    peer,_,state=pair
+    cid=new(peer)['case_id']
+    hits=_deny_reads(monkeypatch,state.store.users.path,5)
+    resp=peer.http.post('/mcp',headers=peer.headers,json={'jsonrpc':'2.0','id':1,'method':'tools/list'})
+    assert resp.status_code==503 and 'private-server-detail' not in resp.text and len(hits)==1
+    assert cid not in state.runner.jobs
 
 
 def test_web_grant_and_revoke_and_idempotent_create(pair):

@@ -122,6 +122,27 @@ def test_discovery_filters_unshared_internal_and_finished_runs(tmp_path, monkeyp
         assert peer.call("bonus_worker_jobs") == {"cases": []}
 
 
+def test_incomplete_worker_queue_omits_unreadable_job_and_keeps_the_other(tmp_path, monkeypatch):
+    from tests.test_mcp_service import _deny_reads
+    monkeypatch.setenv("BONUS_AGENT_DISPATCH", "1")
+    app, token = setup_case(tmp_path, Script("direct"))
+    runs = []
+    with TestClient(app, base_url="http://127.0.0.1:8080") as http:
+        peer = Peer(http, token)
+        for request in ("first", "next"):
+            meta = peer.call("bonus_create_case", name=request, scenario="sales_commission",
+                             period="2026-09", request_id=request, controller="external")
+            cid = meta["case_id"]
+            job = Job(cid, "test")
+            job.external = object()
+            app.state.runner.jobs[cid] = job
+            runs.append(dict(case_id=cid, run_id=job.run_id))
+        with monkeypatch.context() as patch:
+            _deny_reads(patch, app.state.store.dir(runs[0]['case_id'])/'meta.json', 5)
+            assert peer.call("bonus_worker_jobs") == {"cases": runs[1:], "incomplete": True}
+        assert peer.call("bonus_worker_jobs") == {"cases": sorted(runs, key=lambda r:r["case_id"])}
+
+
 def test_dispatch_timeout_keeps_resume_signal_and_reports_actual_handoff():
     from types import SimpleNamespace
     from threading import BoundedSemaphore

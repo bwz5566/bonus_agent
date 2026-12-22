@@ -12,6 +12,7 @@ from starlette.responses import JSONResponse
 
 from bonus_agent import case as cs, commission_revision as cr
 from bonus_agent.agent_cases import _waiting, _question_details
+from bonus_agent.infra.atomic import storage_denial
 from bonus_agent.recovery import fingerprint
 
 
@@ -296,7 +297,11 @@ def install_decisions(app, cases, secret, user_id, mcp_token):
                 raise PermissionError
             result = await run_in_threadpool(decide, cases, data, hashlib.sha256(body).hexdigest())
             response = JSONResponse(result)
-        except PermissionError:
+        except PermissionError as exc:
+            if storage_denial(exc):
+                # The failure could follow a write. The trusted client checks
+                # this request's outcome instead of submitting the decision again.
+                return JSONResponse({"error": "case_storage_unavailable"}, 503)
             return JSONResponse({}, 403)
         except _NotApplied as exc:
             response = JSONResponse(dict(case_id=data["case_id"], request_effect="not_applied",

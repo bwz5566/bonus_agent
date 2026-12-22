@@ -18,6 +18,7 @@ from starlette.routing import Route
 from bonus_agent.agent_cases import AgentCases, NamedValues, _clean
 from bonus_agent.case import CaseBusyError, ConfirmError
 from bonus_agent.commission_revision import RevisionError
+from bonus_agent.infra.atomic import storage_denial
 from bonus_agent.mcp.links import add_case_links, public_origin
 from bonus_agent.scenarios import ScenarioError
 
@@ -50,6 +51,21 @@ def _simulate(amount, rates, digits):
         {name: {"rate": row["rate"], "amount": row["amount"]} for name, row in rows.items()}
     )
     return trial
+
+
+def _storage_message(exc):
+    # Do not expose raw paths, account names or exception messages to the model.
+    filename = str(exc.filename or '').replace('\\', '/').rsplit('/', 1)[-1]
+    subject = {
+        'meta.json': '案卷设置', 'users.yaml': '账号配置', 'task.json': '任务记录',
+        'usage.json': '用量账本', 'author.json': '编制账本', 'case.json': '核算记录',
+        'commission_checkpoint.json': '核算进度',
+    }.get(filename, '案卷文件')
+    if getattr(exc, 'winerror', None) in (32, 33):
+        reason = f'{subject}仍被其他程序占用。请在占用解除后查询进度。'
+    else:
+        reason = f'系统拒绝访问{subject}。请检查核算服务对该文件的读写权限。'
+    return reason + '后台进度尚未核实，请先用 bonus_status 查询，不要重复启动、提交或确认。'
 
 
 def install(app, service, account, token):
@@ -99,7 +115,9 @@ def install(app, service, account, token):
             if len(json.dumps(result, ensure_ascii=False, default=str)) > 64000:
                 raise ValueError("明细过多，请缩小分页范围或在网页查看完整底稿。")
             return result
-        except PermissionError:
+        except PermissionError as exc:
+            if storage_denial(exc):
+                raise ToolError(_storage_message(exc)) from None
             raise ToolError("未获本案访问权限。请在案卷页面确认授权。") from None
         except (
             ValueError,
@@ -383,7 +401,9 @@ def install(app, service, account, token):
                 )(scope, receive, send)
             try:
                 cases.actor()
-            except PermissionError:
+            except PermissionError as exc:
+                if storage_denial(exc):
+                    return await JSONResponse({"error": "account_store_unavailable"}, 503)(scope, receive, send)
                 return await JSONResponse({"error": "forbidden"}, 403)(scope, receive, send)
             await transport(scope, receive, send)
 

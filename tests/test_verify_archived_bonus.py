@@ -224,7 +224,7 @@ def test_many_locked_exports_share_one_small_wait_budget(tmp_path,monkeypatch):
 
 
 @pytest.mark.skipif(sys.platform != "win32", reason="Windows shared file handles")
-@pytest.mark.parametrize("operation", ["download", "publication", "registration", "archive"])
+@pytest.mark.parametrize("operation", ["download", "publication", "registration", "archive", "state"])
 def test_windows_real_lock_and_release(tmp_path, monkeypatch, operation):
     from ctypes import WinDLL, get_last_error
     from ctypes.wintypes import BOOL, DWORD, HANDLE, LPCWSTR, LPVOID
@@ -255,7 +255,9 @@ def test_windows_real_lock_and_release(tmp_path, monkeypatch, operation):
         assert info["reason"] == "in_use" and info["issues"][0]["winerror"] == 32
         assert waits == list(atomic._BACKOFF)
         monkeypatch.setattr(atomic.time, "sleep", release)
-        if operation == "download":
+        if operation == "state":
+            assert atomic.read_state_text(file) == "example"
+        elif operation == "download":
             assert audit.cs.check_output_files(tmp_path, files, capture=file.name) == b"example"
         elif operation == "registration":
             assert audit.cs.output_manifest({"excel": file}, {}) == files

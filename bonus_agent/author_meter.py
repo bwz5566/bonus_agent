@@ -13,7 +13,7 @@ import re
 import stat
 import threading
 
-from bonus_agent.infra.atomic import write_text
+from bonus_agent.infra.atomic import output_reader, write_text
 
 
 _FIELDS = {"ledger_id", "sequence", "stage", "used", "reserved", "run_id", "node_id"}
@@ -74,9 +74,11 @@ def _unique_fields(pairs):
 
 
 def _read(path):
-    try:
+    def bounded_read(path):
         with path.open("rb") as stream:
-            raw = stream.read(_MAX_BYTES + 1)
+            return stream.read(_MAX_BYTES + 1)
+    try:
+        raw = output_reader()(bounded_read, path)
         if len(raw) > _MAX_BYTES:
             raise ValueError
         return _validate(json.loads(raw.decode("utf-8"), object_pairs_hook=_unique_fields))

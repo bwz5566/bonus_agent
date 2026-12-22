@@ -383,6 +383,18 @@ def test_only_current_shared_case_first_question_and_current_version(bridge):
     assert revoked.value.response.status_code == 403
 
 
+def test_decision_storage_error_is_not_reported_as_a_revoked_grant(bridge,monkeypatch):
+    from tests.test_mcp_service import _deny_reads
+    path=bridge.root/'meta.json'
+    with monkeypatch.context() as patch:
+        hits=_deny_reads(patch,path,5)
+        with pytest.raises(httpx.HTTPStatusError) as unavailable:
+            bridge.preview()
+        assert unavailable.value.response.status_code==503 and hits==[path]
+        assert 'private-server-detail' not in unavailable.value.response.text
+    assert bridge.preview()['kind']=='answer'
+
+
 def test_bad_or_oversized_advisory_never_blocks_the_real_question(bridge):
     card = bridge.preview()
     path = bridge.root / "agent_suggestion.json"
