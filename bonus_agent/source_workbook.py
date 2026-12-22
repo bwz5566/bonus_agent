@@ -463,15 +463,9 @@ def _literal_sheet(archive, ws, remaining):
     return (len(rows), width, merges, 0, parser.occupied), rows, formats
 
 
-def _read_physical_workbook(path, evidence,*,annotations=None,issues=None):
-    """Yield physical sheets with unresolved formula/error markers.
-
-    Formula-mode values are authoritative for literal cells. The data-only
-    view is optional comparison evidence and is never written into a raw row
-    for a formula. Formula evaluation uses the original local file later.
-    """
+def open_bounded_workbook(path):
+    """Open formula-mode worksheets for readers that supply explicit row and column bounds."""
     import openpyxl
-    resolver = FormulaResolver(path, evidence)
     # This adapter uses the 3.1 reader protocol. Keep the original path
     # for other library versions and never alter shared reader classes.
     streaming = openpyxl.__version__.startswith('3.1.')
@@ -482,6 +476,18 @@ def _read_physical_workbook(path, evidence,*,annotations=None,issues=None):
             streaming = False
     if not streaming:
         raw = load_workbook(path, read_only=True, data_only=False, keep_links=False)
+    return raw, streaming
+
+
+def _read_physical_workbook(path, evidence,*,annotations=None,issues=None):
+    """Yield physical sheets with unresolved formula/error markers.
+
+    Formula-mode values are authoritative for literal cells. The data-only
+    view is optional comparison evidence and is never written into a raw row
+    for a formula. Formula evaluation uses the original local file later.
+    """
+    resolver = FormulaResolver(path, evidence)
+    raw, streaming = open_bounded_workbook(path)
     cached = None
     try:
         resolver.require_same_source()

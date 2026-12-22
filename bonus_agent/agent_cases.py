@@ -800,10 +800,11 @@ class AgentCases:
                 raise ValueError(status["next_action"])
             with cs.case_lock(out):
                 if operation == "export":
-                    _, rnd, outputs = cs._checked_round(out)
+                    _, rnd, outputs = cs._checked_round(out, delivery_only=True)
                     data = None
                 else:
-                    _, rnd, outputs, data = cs.verified_details(out)
+                    _, rnd, outputs = cs._load_verified_round(out, delivery_only=True)
+                    data = cs.read_checked_details(out, outputs)
                 if self.service.version(cid) != status["version"]:
                     raise ValueError("核算结果已更新，请重新查看。")
                 return self._result(operation, params, status, data, rnd, outputs)

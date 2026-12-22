@@ -102,7 +102,7 @@ def test_matching_history_is_independent_of_current_delivery_and_never_substitut
     state = {"period": "P", "adaptive_report_validation": receipt}
     monkeypatch.setattr(audit, "replay", lambda _: (state, rnd, receipt, {"pool": 0, "projects": {}},
                                                      {"summary_only": True}, None, None))
-    monkeypatch.setattr(cs, "_load_verified_round", lambda _: ({}, rnd, outputs))
+    (out / cs.CASE_FILE).write_text(json.dumps({"rounds": [rnd]}), encoding="utf-8")
     monkeypatch.setattr(audit.rv, "state_of", lambda _: state)
     result = audit.verify(out)
     assert result["delivery_issue"] == "missing" and result["delivery"] == "UNVERIFIED"

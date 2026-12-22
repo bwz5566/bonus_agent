@@ -616,8 +616,8 @@ def require_active_snapshot(out: Path, case: dict) -> None:
         raise ConfirmError("当前案卷记录缺失或损坏。请先核对并恢复本轮记录，旧备份不能作为本轮交付依据。")
 
 
-def _load_verified_round(out: Path) -> tuple[dict, dict, dict]:
-    case = load_case(out)
+def _load_verified_round(out: Path, *, delivery_only=False) -> tuple[dict, dict, dict]:
+    case = load_case(out, lightweight=True) if delivery_only else load_case(out)
     require_active_snapshot(out, case)
     if not case.get("rounds"):
         raise ConfirmError("本案尚无核算轮次，无法交付或确认。")
@@ -625,15 +625,18 @@ def _load_verified_round(out: Path) -> tuple[dict, dict, dict]:
     if rnd.get("status") != "OK":
         raise ConfirmError(f"第 {rnd['n']} 轮状态是 {rnd.get('status')}，没有正式结果，不能确认"
                            + ("（还有问题等财务答复）" if rnd.get("pending") else ""))
-    if case.get('workspace',{}).get('workflow',{}).get('fixed_commission'):
+    if state := case.get('workspace',{}).get('workflow',{}).get('fixed_commission'):
+        if delivery_only:
+            from bonus_agent.commission_artifacts import verify_for_delivery
+            verify_for_delivery(out, state)
         from bonus_agent.commission_revision import validate_current
         validate_current(out,case,final=True)
     outs = rnd.get("outputs") or {}
     return case, rnd, outs
 
 
-def _checked_round(out: Path) -> tuple[dict, dict, dict]:
-    case, rnd, outs = _load_verified_round(out)
+def _checked_round(out: Path, *, delivery_only=False) -> tuple[dict, dict, dict]:
+    case, rnd, outs = _load_verified_round(out, delivery_only=delivery_only)
     check_output_files(out, outs)
     return case, rnd, outs
 
@@ -674,7 +677,7 @@ def read_checked_details(out: Path, outputs: dict) -> dict:
 
 
 def verified_workbook(out: Path, digest: str | None = None) -> bytes:
-    _, _, outputs = _load_verified_round(out)
+    _, _, outputs = _load_verified_round(out, delivery_only=True)
     payload = check_output_files(out, outputs, capture="result.xlsx")
     if outputs.get("excel", [None])[0] != "result.xlsx" or payload is None:
         raise DeliveryError("invalid_record")
@@ -733,7 +736,7 @@ def review_copy_info(out, case, issue):
 
 def verified_review_copy(out: Path, number: int, digest: str) -> bytes:
     """Return only the bytes checked under the caller's case lock, never restore files."""
-    case, last, outputs = _load_verified_round(out)
+    case, last, outputs = _load_verified_round(out, delivery_only=True)
     _require_review_round(out, case, last, delivery_status(out, outputs))
     if (type(number) is not int or last.get("n") != number
             or not isinstance(outputs.get("excel"), (tuple, list))

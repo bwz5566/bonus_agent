@@ -71,6 +71,129 @@ def test_conflicting_material_declarations_keep_both_actual_locations_and_rebind
     assert report['signature'] != check_period_settings(tmp_path, meta)['signature']
 
 
+def test_same_size_and_timestamp_do_not_authorize_an_old_period(tmp_path):
+    import os
+    path = tmp_path / '说明.md'
+    meta = {'period': '2026-09'}
+    path.write_text('核算期间：2026-09。', encoding='utf8')
+    marker = path.stat()
+    assert check_period_settings(tmp_path, meta) is None
+    path.write_text('核算期间：2026-08。', encoding='utf8')
+    os.utime(path, ns=(marker.st_atime_ns, marker.st_mtime_ns))
+    assert (path.stat().st_size, path.stat().st_mtime_ns) == (marker.st_size, marker.st_mtime_ns)
+    report = check_period_settings(tmp_path, meta)
+    assert report and report['declared'] == ['2026-08']
+    assert '2026-08' in report['sources'][0]['quote']
+
+
+def test_cached_period_evidence_is_isolated_and_transient_errors_do_not_stick(tmp_path, monkeypatch):
+    from bonus_agent import case_preflight as pf
+    path = tmp_path / '指引.md'
+    path.write_text('核算期间：2026-08。', encoding='utf8')
+    real = pf.parse_any
+    calls = []
+
+    def read(p):
+        calls.append(p)
+        if len(calls) == 1:
+            raise PermissionError('temporary')
+        return real(p)
+
+    monkeypatch.setattr(pf, 'parse_any', read)
+    meta = {'period': '2026-09'}
+    assert check_period_settings(tmp_path, meta) is None
+    report = check_period_settings(tmp_path, meta)
+    assert report and report['declared'] == ['2026-08']
+    report['sources'][0]['period'] = '2026-09'
+    assert check_period_settings(tmp_path, meta)['declared'] == ['2026-08']
+    assert len(calls) == 2
+
+
+def test_replaced_material_cannot_poison_its_previous_declaration(tmp_path, monkeypatch):
+    from bonus_agent import case_preflight as pf
+    path = tmp_path / '口径.md'
+    path.write_text('核算期间：2026-08。', encoding='utf8')
+    meta = {'period': '2026-09'}
+    real = pf.parse_any
+    calls = []
+
+    def read(p):
+        calls.append(p)
+        doc = real(p)
+        if len(calls) == 1:
+            p.write_text('核算期间：2026-07。', encoding='utf8')
+        return doc
+
+    monkeypatch.setattr(pf, 'parse_any', read)
+    assert check_period_settings(tmp_path, meta)['declared'] == ['2026-07']
+    assert len(calls) == 2
+    path.write_text('核算期间：2026-08。', encoding='utf8')
+    assert check_period_settings(tmp_path, meta)['declared'] == ['2026-08']
+
+
+def test_period_cannot_reference_different_caller_supplied_inputs(tmp_path):
+    import pytest
+    from bonus_agent import case_preflight as pf
+    path = tmp_path / '制度.md'
+    path.write_text('核算期间：2026-08。', encoding='utf8')
+    with pytest.raises(ValueError, match='原件记录不一致'):
+        pf.check_period_files([path], {'period': '2026-09'}, hashes={path.name: '0' * 64})
+    missing = tmp_path / '另一个文件.md'
+    with pytest.raises(pf.PeriodMaterialChanged, match='已不在原位置'):
+        pf.check_period_files([missing], {'period': '2026-09'}, hashes={missing.name: '0' * 64})
+
+
+def test_bounded_period_reader_ignores_bad_dimensions_and_cached_formulas(tmp_path, monkeypatch):
+    from zipfile import ZipFile
+    from openpyxl import Workbook
+    from bonus_agent import source_workbook as sw
+    from bonus_agent.case_preflight import check_period_files
+    original = tmp_path / '说明.xlsx'
+    book = Workbook()
+    sheet = book.active
+    sheet.title = '口径'
+    sheet['A1'] = '销售明细'
+    sheet['B2'], sheet['C2'] = '核算期间', '2028-02'
+    sheet['D2'], sheet['E2'] = '核算期间', '="2028-05"'
+    sheet['AN8'] = '本批计算期间为2028-03。'
+    sheet['AO8'], sheet['A9'] = '结算期间为2028-04。', '核算期间为2028-06。'
+    book.save(original)
+    bad = tmp_path / '错标范围.xlsx'
+    with ZipFile(original) as src, ZipFile(bad, 'w') as dst:
+        for name in src.namelist():
+            data = src.read(name)
+            if name == 'xl/worksheets/sheet1.xml':
+                assert b'A1:AO9' in data
+                data = data.replace(b'A1:AO9', b'A1:A1').replace(b'</f><v></v>', b'</f><v>202805</v>')
+            dst.writestr(name, data)
+    meta = {'period':'2028-01'}
+    monkeypatch.setattr(sw, '_LITERAL_MIN_BYTES', 1)
+    found = check_period_files([bad], meta)
+    assert found['declared'] == ['2028-02', '2028-03']
+    assert [r['where'] for r in found['sources']] == ['口径!B2:C2', '口径!AN8']
+    def unsupported(_):
+        raise AttributeError('old reader')
+    monkeypatch.setattr(sw, '_physical_book', unsupported)
+    assert check_period_files([original], meta)['declared'] == found['declared']
+
+
+def test_continuous_changes_never_get_a_period_confirmation(tmp_path, monkeypatch):
+    import pytest
+    from bonus_agent import case_preflight as pf
+    source = tmp_path / "规则.md"
+    source.write_text("核算期间：2028-03。", encoding="utf8")
+    reader = pf.parse_any
+    def changing(path):
+        doc = reader(path)
+        with path.open('a', encoding='utf8') as f:
+            f.write(' ')
+        return doc
+    monkeypatch.setattr(pf, "parse_any", changing)
+    with pytest.raises(pf.PeriodMaterialChanged, match="文件保存完成") as problem:
+        check_period_settings(tmp_path, {"period": "2028-01"})
+    assert problem.value.owner == "scope_mapping"
+
+
 def test_unreadable_files_do_not_create_an_invented_period_conflict(tmp_path):
     (tmp_path / '旧损坏.xlsx').write_bytes(b'not a workbook')
     assert check_period_settings(tmp_path, {'period': '2028-01'}) is None

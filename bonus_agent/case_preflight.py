@@ -14,6 +14,7 @@ import re
 
 from bonus_core.data.period import Period, parse_declared_period
 from bonus_agent.recovery import fingerprint
+from bonus_agent.commission_sources import ChainError
 from bonus_agent.parsing.docs import parse_any
 
 
@@ -28,53 +29,75 @@ def _line_declarations(text):
                 yield period.label, part.strip().strip('-* ')
 
 
+class PeriodMaterialChanged(ChainError):
+    """Do not cache declarations under the fingerprint of a different file."""
+    def __init__(self, message):
+        super().__init__(message, owner="scope_mapping", finance=True)
+
+
 @lru_cache(maxsize=128)
-def _declared_periods(path: Path, size: int, modified_ns: int):
-    """Small metadata scan, not a second full data inventory or model call."""
+def _declared_periods(path: Path, digest: str):
+    """Cache only successful scans and only under a verified content identity."""
+    from bonus_agent.case import sha256
     result = []
-    try:
-        if path.suffix.lower() in ('.xlsx', '.xlsm'):
-            # Only explicit metadata in the header area, never date data rows.
-            from openpyxl import load_workbook
-            wb = load_workbook(path, read_only=True, data_only=False, keep_links=False)
-            try:
-                for sheet in wb:
-                    for row in sheet.iter_rows(min_row=1, max_row=8, max_col=min(sheet.max_column or 40, 40)):
-                        for i, cell in enumerate(row):
-                            if cell.data_type == 'f' or not isinstance(cell.value, str):
-                                continue
-                            label = cell.value.strip()
-                            where, original = f'{sheet.title}!{cell.coordinate}', None
-                            if label in ('核算期间', '计算期间', '结算期间') and i + 1 < len(row):
-                                other = row[i + 1]
-                                if other.data_type != 'f' and other.value not in (None, ''):
-                                    where += ':' + other.coordinate
-                                    original = f'{cell.value} | {other.value}'
-                                    label += '：' + str(other.value)
-                            for period, quote in _line_declarations(label):
-                                result.append({'file': path.name, 'where': where, 'period': period, 'quote': original or quote})
-            finally:
-                wb.close()
-        elif path.suffix.lower() in ('.md', '.txt', '.docx', '.pptx', '.pdf'):
-            doc = parse_any(path)
-            for index, block in enumerate(doc.blocks, 1):
-                if block.kind not in ('text', 'table'):
-                    continue
-                lines = block.text.splitlines() if block.kind == 'text' else [': '.join(str(c or '') for c in row).rstrip(': ') for row in (block.cells or [])]
-                for line, content in enumerate(lines, 1):
-                    if path.suffix.lower() in ('.md', '.txt'):
-                        where = f'第{line}行'
-                    elif block.page:
-                        where = f'第{block.page}页，第{line}行'
-                    else:
-                        where = f'内容第{index}段，第{line}行'
-                    for period, quote in _line_declarations(content):
-                        result.append({'file': path.name, 'where': where, 'period': period, 'quote': quote})
-    except Exception as exc:
-        # The real material reader owns parse errors. A best-effort settings
-        # check must not manufacture a period discrepancy from an unreadable file.
-        logging.getLogger(__name__).warning('期间设置预检未能读取 %s: %s', path.name, type(exc).__name__)
+    if path.suffix.lower() in ('.xlsx', '.xlsm'):
+        # Only explicit metadata in the header area, never date data rows.
+        from bonus_agent.source_workbook import open_bounded_workbook
+        wb, _ = open_bounded_workbook(path)
+        try:
+            for sheet in wb:
+                for row in sheet.iter_rows(min_row=1, max_row=8, max_col=40):
+                    for i, cell in enumerate(row):
+                        if cell.data_type == 'f' or not isinstance(cell.value, str):
+                            continue
+                        label = cell.value.strip()
+                        where, original = f'{sheet.title}!{cell.coordinate}', None
+                        if label in ('核算期间', '计算期间', '结算期间') and i + 1 < len(row):
+                            other = row[i + 1]
+                            if other.data_type != 'f' and other.value not in (None, ''):
+                                where += ':' + other.coordinate
+                                original = f'{cell.value} | {other.value}'
+                                label += '：' + str(other.value)
+                        for period, quote in _line_declarations(label):
+                            result.append({'file': path.name, 'where': where, 'period': period, 'quote': original or quote})
+        finally:
+            wb.close()
+    elif path.suffix.lower() in ('.md', '.txt', '.docx', '.pptx', '.pdf'):
+        doc = parse_any(path)
+        for index, block in enumerate(doc.blocks, 1):
+            if block.kind not in ('text', 'table'):
+                continue
+            lines = block.text.splitlines() if block.kind == 'text' else [': '.join(str(c or '') for c in row).rstrip(': ') for row in (block.cells or [])]
+            for line, content in enumerate(lines, 1):
+                if path.suffix.lower() in ('.md', '.txt'):
+                    where = f'第{line}行'
+                elif block.page:
+                    where = f'第{block.page}页，第{line}行'
+                else:
+                    where = f'内容第{index}段，第{line}行'
+                for period, quote in _line_declarations(content):
+                    result.append({'file': path.name, 'where': where, 'period': period, 'quote': quote})
+    if sha256(path) != digest:
+        raise PeriodMaterialChanged(f'《{path.name}》在核对期间时被替换，请等文件保存完成后再继续。')
     return tuple(result)
+
+
+def _read_periods(path):
+    from bonus_agent.case import sha256
+    for attempt in range(2):
+        digest = None
+        try:
+            digest = sha256(path)
+            # Return fresh evidence. A caller may edit the displayed report.
+            return digest, [dict(item) for item in _declared_periods(path, digest)]
+        except PeriodMaterialChanged:
+            if attempt:
+                raise
+        except Exception as exc:
+            # Best-effort discovery cannot infer a period from an unreadable
+            # file. Leave the normal reader to report the material error.
+            logging.getLogger(__name__).warning('期间设置预检未能读取 %s: %s', path.name, type(exc).__name__)
+            return digest, []
 
 
 def material_digest(materials: Path) -> str:
@@ -95,11 +118,19 @@ def check_period_files(files, meta: dict, *, require_period=False, hashes=None) 
         return None
     selected = Period.parse(meta.get('period'))
     sources = []
+    observed = {}
     files=sorted((Path(p) for p in files),key=lambda p:(p.name,str(p)))
     for path in files:
-        if path.is_file():
-            stat = path.stat()
-            sources.extend(_declared_periods(path, stat.st_size, stat.st_mtime_ns))
+        if not path.is_file():
+            if hashes is not None:
+                raise PeriodMaterialChanged(f'《{path.name}》已不在原位置，请检查本批上传材料。')
+            continue
+        digest, evidence = _read_periods(path)
+        if digest is not None:
+            observed[path.name] = digest
+        if hashes is not None and (not digest or hashes.get(path.name) != digest):
+            raise PeriodMaterialChanged(f'《{path.name}》无法读取或与本轮原件记录不一致，请重新核对本批材料。')
+        sources.extend(evidence)
     if not sources and (selected or not require_period):
         return None
     declared = sorted({s['period'] for s in sources})
@@ -108,6 +139,9 @@ def check_period_files(files, meta: dict, *, require_period=False, hashes=None) 
     if hashes is None:
         from bonus_agent.case import fingerprint as file_fingerprint
         hashes=file_fingerprint([p for p in files if p.is_file()])
+        for name, digest in observed.items():
+            if hashes.get(name) != digest:
+                raise PeriodMaterialChanged(f'《{name}》在核对期间时发生变化。请等文件保存完成后刷新，重新核对本批材料。')
     report = {'selected': selected.label if selected else '', 'declared': declared, 'sources': sources,
               'memory': bool(meta.get('scenario') and meta.get('memory', True)), 'materials_digest': fingerprint(hashes)}
     report['signature'] = fingerprint(report)

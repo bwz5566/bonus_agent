@@ -903,6 +903,31 @@ def test_material_period_mismatch_pauses_before_model_and_can_confirm_scope(env)
     assert len(scripts) == 0
 
 
+def test_replacing_material_during_period_check_shows_an_actionable_conflict(env, monkeypatch):
+    from bonus_agent import case_preflight as pf
+    app, store, scripts, c, _ = env
+    cid = store.create('期间变更', '张会计', period='2027-03')
+    path = store.dir(cid) / "materials" / "月份说明.md"
+    path.write_text("核算期间：2027-04。", encoding="utf-8")
+    as_(c, "alice")
+    original = pf.parse_any
+    def rewrite(p):
+        doc = original(p)
+        with p.open("a", encoding="utf-8") as f:
+            f.write(" ")
+        return doc
+
+    with monkeypatch.context() as change:
+        change.setattr(pf, "parse_any", rewrite)
+        response = c.get(f"/cases/{cid}")
+        assert response.status_code == 409
+        assert "月份说明.md" in response.text and "文件保存完成" in response.text
+        assert "确认按当前期间" not in response.text and str(path.parent) not in response.text
+    page = c.get(f"/cases/{cid}")
+    assert page.status_code == 200 and "2027-04" in page.text and "确认按当前期间核算" in page.text
+    assert not scripts and not app.state.runner.jobs
+
+
 def test_historical_material_is_not_a_period_setting_conflict(env):
     app, store, scripts, c, _ = env
     cid = store.create('单月核算', '张会计', period='2027-03')

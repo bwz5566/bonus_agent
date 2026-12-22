@@ -47,7 +47,7 @@ from bonus_agent.case_service import (
     CaseService, effective_settings, save_job, WEB_CASE_SCENARIOS,
     safe_name, norm_period, load_questions, _waiting_questions, inactive_question, pending_materials,
 )
-from bonus_agent.case_preflight import check_period_files, settings_explanation
+from bonus_agent.case_preflight import PeriodMaterialChanged, check_period_files, settings_explanation
 from bonus_agent.material_roles import (active_material_paths, material_role_report, reference_explanation,
     isolate_reference_material, confirm_changed_input, reference_file_report, role_source_digest)
 from bonus_agent.recovery import fingerprint as evidence_hash
@@ -295,6 +295,11 @@ def create_app(root: str | Path, llm_factory: Callable[[], object], *, max_paral
                     auto_timeout_recovery=auto_timeout_recovery,max_seconds=max_seconds)
     service = CaseService(store, runner, WEB_CASE_SCENARIOS)
     app = FastAPI(title="奖金计算", docs_url=None, redoc_url=None, openapi_url=None)
+
+    @app.exception_handler(PeriodMaterialChanged)
+    async def unstable_material(request, exc):
+        return Response(str(exc), status_code=409, media_type="text/plain")
+
     app.state.store, app.state.runner, app.state.registry = store, runner, registry
     app.state.service = service
     sessions: dict[str, tuple[str, float]] = {}            # 会话号 -> (用户名, 到期时间)；服务重启后要重新登录

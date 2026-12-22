@@ -213,6 +213,44 @@ def test_agent_upload_requires_exact_manifest_before_start(pair):
     assert not state.service.task(cid)
 
 
+def test_web_confirmation_and_mcp_rebind_when_same_size_inputs_change(pair):
+    import os
+    import re
+
+    peer, post, state = pair
+    initial = new(peer, "material-change")
+    cid = initial["case_id"]
+    url = initial["web_url"]
+    data = "本批核算期间为2026-08。".encode()
+    added = peer.call("bonus_attach_materials", case_id=cid, version=initial["version"],
+                      name="rules.md", content_base64=base64.b64encode(data).decode())
+    first = seal(peer, added)
+    assert first["status"] == "NEEDS_SETTINGS" and first["declared"] == ["2026-08"]
+
+    def rendered_confirmation():
+        return re.search(r"name='confirm_period' value='([^']+)'", peer.http.get(url).text)[1]
+
+    old = rendered_confirmation()
+    path = state.store.dir(cid) / "materials" / "rules.md"
+    before = path.stat()
+
+    def replace(month):
+        path.write_bytes(data.replace(b"08", month))
+        os.utime(path, ns=(before.st_atime_ns, before.st_mtime_ns))
+        assert path.stat().st_size == before.st_size and path.stat().st_mtime_ns == before.st_mtime_ns
+        waiting = peer.call("bonus_status", case_id=cid)
+        assert waiting["status"] == "NEEDS_MATERIAL_CONFIRMATION"
+        return seal(peer, waiting)
+
+    changed = replace(b"07")
+    assert changed["status"] == "NEEDS_SETTINGS" and changed["declared"] == ["2026-07"]
+    assert rendered_confirmation() != old
+    assert post(url + "/run", confirm_period=old).status_code == 303
+    assert not state.store.meta(cid).get("period_confirmation") and not state.service.task(cid)
+    assert replace(b"09")["status"] == "READY"
+    assert not state.service.task(cid) and "确认按当前期间核算" not in peer.http.get(url).text
+
+
 def test_web_and_agent_share_the_same_material_gate(pair):
     import re
     from bonus_agent.recovery import fingerprint

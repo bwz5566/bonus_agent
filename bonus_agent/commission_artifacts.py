@@ -7,6 +7,8 @@ approval paths use full verified evidence. Old inline states remain readable.
 """
 from __future__ import annotations
 
+from collections import deque
+from threading import Lock
 import hashlib
 import json
 import re
@@ -95,6 +97,33 @@ class StateProjection:
         return result
 
 
+# Only successful equality proofs live here. No JSON, amounts, permissions
+# or approval decisions are stored. Workers always hash the entire file.
+_verified = deque(maxlen=128)
+_proof_lock = Lock()
+
+
+def _proof(path, ref):
+    return (path, ref['digest'], ref['preview_digest'])
+
+
+def verify_for_delivery(out, state):
+    """Require the same evidence as hydrate_state without constructing a second tree.
+
+    This applies only to read-only delivery. A changed preview, an evicted
+    proof or a cold process must go through the complete comparison first.
+    """
+    if not state or REF not in state:
+        return
+    path, ref = _check_reference(out, state)
+    with _proof_lock:
+        known = _proof(path, ref) in _verified
+    if not known:
+        hydrate_state(out, state)
+    elif _file_digest(path) != ref['digest']:
+        raise ArtifactIntegrityError(f'本版项目完整核算证据指纹不一致：{path.name}；不能交付本版结果')
+
+
 def hydrate_state(out,state,*,lightweight=False):
     if not state or REF not in state:return state
     path,ref=_check_reference(out,state)
@@ -110,6 +139,10 @@ def hydrate_state(out,state,*,lightweight=False):
     if isinstance(basis['objects'],dict) and isinstance(ids,list) and all(isinstance(k,str) for k in ids):
         preview={**preview,'objects':sorted(ids)}
     if _preview(basis)!=preview:raise ArtifactIntegrityError('项目摘要与完整证据不一致')
+    with _proof_lock:
+        key = _proof(path, ref)
+        if key not in _verified:
+            _verified.append(key)
     return {**{k:v for k,v in state.items() if k not in (REF,PREVIEW)},'basis_view':basis}
 
 
