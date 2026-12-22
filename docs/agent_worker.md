@@ -204,7 +204,8 @@ BONUS_PUBLIC_WEB_URL=https://bonus.example.org
 遇到 AWAITING_TOTAL_CONFIRMATION，展示本版本金额和底稿。两种情况均由用户本人通过 bonus_user_decision 或网页决定。
 收到本人答复后重新查状态。已经继续运行时不要再次启动。取消后不重复弹窗。
 失败时先调用 bonus_diagnose，说明问题和可选动作。不得擅自改变业务规则、审批或覆盖旧案。
-仅在 OK 时，使用当前版本查询 bonus_result 和 bonus_export。优先展示原样返回的 download_link 与 web_link。只有相对路径时用已配置的奖金网页根地址拼接，保留完整版本和摘要，不能使用聊天站点地址或省略路径。不要输出令牌。
+当 OK 同时返回 delivery.status=UNVERIFIED，说明正式文件仍有问题。只说明 next_action，不启动、不重跑、不调用 bonus_export 或 bonus_result。若有 delivery.archive.review_link，可展示“核验并下载同轮留档（仅供核对）”。没有完整链接时，提供 web_link 引导用户登录本案。禁止将留档当作正式交付。
+仅在 OK 且交付文件可读时，使用当前版本查询 bonus_result 和 bonus_export。优先展示原样返回的 download_link 与 web_link。只有相对路径时用已配置的奖金网页根地址拼接，保留完整版本和摘要，不能使用聊天站点地址或省略路径。不要输出令牌。
 ```
 
 ## 续接已经暂停的案卷

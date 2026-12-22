@@ -17,6 +17,23 @@ PW = "password-123"
 
 
 
+def test_unreadable_comparison_does_not_hide_case_actions(env, monkeypatch):
+    _, store, _, client, _ = env
+    cid = store.create("核对附件", "alice")
+    login(client, "alice")
+    path = store.dir(cid) / "out" / "expected_check.txt"
+    path.write_text("fictional data", encoding="utf8")
+    original = Path.open
+    def busy(p, *args, **kwargs):
+        if p == path:
+            raise PermissionError("private location")
+        return original(p, *args, **kwargs)
+    monkeypatch.setattr(Path, "open", busy)
+    page = client.get(f"/cases/{cid}")
+    assert page.status_code == 200 and "暂时无法读取" in page.text
+    assert "private location" not in page.text and "fictional data" not in page.text
+
+
 def test_candidate_and_temporary_reports_are_never_downloads(env):
     _, store, _, client, _ = env
     cid = store.create("交付核对", "alice")

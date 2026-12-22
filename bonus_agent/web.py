@@ -664,8 +664,15 @@ def create_app(root: str | Path, llm_factory: Callable[[], object], *, max_paral
         elif external:
             info += f"<p class='mut'>{EXTERNAL_BUDGET_NOTE}</p>"
         check = out / "expected_check.txt"
-        if check.exists() and not busy and not current_issue:
-            info += f"<p class='mut'>与期望结果核对：</p><pre>{e(check.read_text(encoding='utf-8'))}</pre>"
+        if not busy and not current_issue:
+            try:
+                comparison = check.read_text(encoding='utf-8')
+            except FileNotFoundError:
+                pass
+            except (OSError, UnicodeError):
+                info += "<p class='warn'>暂时无法读取对照说明（expected_check.txt）。请检查文件是否被占用、权限和文本编码，恢复后刷新本页。</p>"
+            else:
+                info += f"<p class='mut'>与期望结果核对：</p><pre>{e(comparison)}</pre>"
         if job:
             cls = "warn" if job.status == "running" else "bad" if job.status == "failed" else STATUS.get(job.result, ("", "mut"))[1]
             head = ("正在运行……" if job.status == "running" else
@@ -684,9 +691,10 @@ def create_app(root: str | Path, llm_factory: Callable[[], object], *, max_paral
                 if q['id'] in withdrawn:q['withdrawn']=withdrawn[q['id']]
         workflow = (case or {}).get('workspace', {}).get('workflow', {})
         waiting_questions = _waiting_questions(qs, case, m.get('period'))
-        delivery_issue = ""
+        delivery_issue, review_copy = "", None
         if fixed_saved and not current_issue and not busy and last.get("status") == "OK":
-            delivery_issue = cs.delivery_status(out, last.get("outputs")).get("message", "")
+            delivery = service.delivery(cid, case)
+            delivery_issue, review_copy = delivery.get("message", ""), delivery.get("archive")
         reports=[];preferred_report=None
         if fixed_saved:
             from bonus_agent.commission_report import reports_for_case
@@ -755,6 +763,9 @@ def create_app(root: str | Path, llm_factory: Callable[[], object], *, max_paral
                 and last.get('status')=='OK' and fixed_saved.get('status')=='OK'):
             if delivery_issue:
                 action = f"<p class='warn'>核算已完成，交付文件暂不可用。{e(delivery_issue)}</p>"
+                if review_copy:
+                    action += (f"<a class='download-result' href='{e(review_copy['review_url'])}'>"
+                               f"核验并下载第 {review_copy['round']} 轮留档（仅供核对）</a>")
             else:
                 path=preferred_report['relative'] if preferred_report else 'result.xlsx'
                 link=f"<a class='download-result' href='/cases/{cid}/dl/out/{e(path)}'>下载正式结果（Excel）</a>"
@@ -1641,7 +1652,16 @@ def create_app(root: str | Path, llm_factory: Callable[[], object], *, max_paral
 
     @app.get("/cases/{cid}/exports/{version}/{digest}/result.xlsx")
     def download_verified_result(cid: str, version: str, digest: str, u: dict = Depends(user)):
-        """Serve the exact workbook identified by the Agent, including after login."""
+        return pinned_workbook(cid, version, digest, u)
+
+    @app.get("/cases/{cid}/archives/{version}/{number}/{digest}/result.xlsx")
+    def download_review_copy(cid: str, version: str, number: str, digest: str, u: dict = Depends(user)):
+        if not re.fullmatch("[1-9][0-9]{0,15}", number):
+            raise HTTPException(404, "留档轮次不完整。")
+        return pinned_workbook(cid, version, digest, u, int(number))
+
+    def pinned_workbook(cid, version, digest, u, number=None):
+        """Both downloads require login and the current case, but use distinct sources."""
         if not all(re.fullmatch(r"[0-9a-f]{64}", value) for value in (version, digest)):
             raise HTTPException(404, "下载链接不完整，请在原案卷重新获取结果。")
         out = case_dir(cid) / "out"
@@ -1652,18 +1672,29 @@ def create_app(root: str | Path, llm_factory: Callable[[], object], *, max_paral
                 with cs.case_lock(out):
                     if service.version(cid) != version:
                         raise HTTPException(409, stale)
-                    payload = cs.verified_workbook(out, digest)
+                    if number is None:
+                        payload = cs.verified_workbook(out, digest)
+                    else:
+                        payload = cs.verified_review_copy(out, number, digest)
         except cs.DeliveryError as err:
             raise HTTPException(409, str(err)) from None
         except cs.CaseBusyError:
             raise HTTPException(409, "案卷正在计算或确认，请待本轮结束后再获取报表。") from None
-        except (OSError, ValueError, KeyError):
+        except (OSError, ValueError, KeyError, TypeError, IndexError):
+            if number is not None:
+                raise HTTPException(409, "本轮文件状态、留档或核算版本未通过核对。请刷新案卷后检查本轮记录。") from None
             raise HTTPException(409, stale) from None
-        store.audit(cid, u["display"], "下载", file="out/result.xlsx", version=version, sha256=digest)
+        if number is None:
+            disposition = 'attachment; filename="result.xlsx"'
+            store.audit(cid, u["display"], "下载", file="out/result.xlsx", version=version, sha256=digest)
+        else:
+            disposition = "attachment; filename*=UTF-8''" + quote(f"第{number}轮留档-仅供核对.xlsx")
+            store.audit(cid, u["display"], "下载留档核对", file=f"out/history/第{number}轮/result.xlsx",
+                        version=version, sha256=digest)
         return Response(
             content=payload,
             media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-            headers={"Content-Disposition": 'attachment; filename="result.xlsx"'},
+            headers={"Content-Disposition": disposition},
         )
 
     @app.get("/cases/{cid}/dl/{area}/{rel:path}")
@@ -1689,6 +1720,7 @@ def create_app(root: str | Path, llm_factory: Callable[[], object], *, max_paral
             elif area == "out" and p.name == "result.xlsx" and p.parent.parent == out / "history":
                 # History is read-only evidence, never a substitute for a current release.
                 obj = cs.load_case(out) or {}
+                cs.require_active_snapshot(out, obj)
                 rounds = [r for r in obj.get("rounds", []) if f"第{r.get('n')}轮" == p.parent.name]
                 if len(rounds) != 1 or rounds[0].get("status") != "OK":
                     raise cs.ConfirmError("该历史报表没有唯一对应的核验轮次。")

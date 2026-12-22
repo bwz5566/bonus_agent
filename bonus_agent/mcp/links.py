@@ -46,6 +46,22 @@ def add_case_links(result: dict, origin: str, cid: str, export_version: str = ""
     path = f"/cases/{cid}"
     if result.get("web_url") in (path, path + "#questions"):
         result["web_link"] = origin + result["web_url"]
+    # A review copy is never a release link. Rebuild the path solely from
+    # this case and version and require an exact match after redaction.
+    delivery = result.get("delivery")
+    if (result.get("status") == "OK" and isinstance(delivery, dict)
+            and delivery.get("status") == "UNVERIFIED"
+            and delivery.get("reason") in ("missing", "read_error", "access_denied")
+            and isinstance(delivery.get("archive"), dict)):
+        review = delivery["archive"]
+        n, digest, version = review.get("round"), review.get("sha256"), result.get("version")
+        if (type(n) is int and n > 0 and n == result.get("round")
+                and all(isinstance(v, str) and re.fullmatch("[a-f0-9]{64}", v) for v in (version, digest))):
+            link = f"{path}/archives/{version}/{n}/{digest}/result.xlsx"
+            if review.get("review_url") == link:
+                review["review_link"] = origin + link
+    if isinstance(delivery, dict) and delivery.get("status") == "UNVERIFIED":
+        return
     if not export_version or result.get("version") != export_version or result.get("status") != "OK":
         return
     digest = result.get("sha256")

@@ -557,7 +557,7 @@ class AgentCases:
             "INTERRUPTED": "上次作业中断，可从已保存的检查点继续。",
         }.get(state, "从当前材料和已保存的节点开始或继续。")
         if state == "OK":
-            result["delivery"] = cs.delivery_status(out, last.get("outputs"))
+            result["delivery"] = self.service.delivery(cid, obj, version=result["version"])
             if result["delivery"]["status"] == "UNVERIFIED":
                 next_action = "核算已完成，交付文件暂不可用。" + result["delivery"]["message"]
         if result["chat_decisions"] and state in ("NEEDS_CONFIRMATION", "AWAITING_TOTAL_CONFIRMATION"):

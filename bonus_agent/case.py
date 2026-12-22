@@ -517,6 +517,7 @@ def check_output_files(out: Path, outputs: dict, *, preview: bool = False,
     if not isinstance(outputs, dict) or not outputs or (capture is not None and preview):
         raise DeliveryError("invalid_record")
     payload = None
+    unavailable = None
     for entry in outputs.values():
         if not isinstance(entry, (list, tuple)) or len(entry) != 2:
             raise DeliveryError("invalid_record")
@@ -538,22 +539,37 @@ def check_output_files(out: Path, outputs: dict, *, preview: bool = False,
                 actual = hashlib.sha256(payload).hexdigest()
             else:
                 actual = sha256(path)
-        except FileNotFoundError:
-            raise DeliveryError("missing", name) from None
-        except PermissionError:
-            raise DeliveryError("access_denied", name) from None
-        except OSError:
-            raise DeliveryError("read_error", name) from None
+        except OSError as exc:
+            reason = ("missing" if isinstance(exc, FileNotFoundError) else
+                      "access_denied" if isinstance(exc, PermissionError) else "read_error")
+            if preview:
+                raise DeliveryError(reason, name) from None
+            # A missing file must not hide a different file with changed
+            # contents. Never return bytes from an incomplete set.
+            unavailable = unavailable or DeliveryError(reason, name)
+            continue
         if actual != digest:
             raise DeliveryError("changed", name)
+    if unavailable is not None:
+        raise unavailable
     if capture is not None and payload is None:
         raise DeliveryError("invalid_record")
     return payload
 
 
+_UNAVAILABLE = {"missing", "access_denied", "read_error"}
+
+
 def delivery_status(out: Path, outputs: dict) -> dict:
     try:
-        check_output_files(out, outputs, preview=True)
+        try:
+            check_output_files(out, outputs, preview=True)
+        except DeliveryError as issue:
+            if issue.reason not in _UNAVAILABLE:
+                raise
+            # Only a degraded delivery needs the expensive second pass.
+            # Compare every readable byte before offering archival review.
+            check_output_files(out, outputs)
         if outputs.get("excel", [None])[0] != "result.xlsx":
             raise DeliveryError("invalid_record")
     except DeliveryError as exc:
@@ -597,6 +613,66 @@ def verified_workbook(out: Path, digest: str | None = None) -> bytes:
     if digest is not None and outputs["excel"][1] != digest:
         raise ConfirmError("核算版本或文件已变化，请在原案卷重新获取本版报表。")
     return payload
+
+
+def check_round_archive(out: Path, rnd: dict, *, preview=False, capture=False):
+    """Check a separate historical copy against the exact registered round.
+
+    Both the offline audit and the user-facing review action use this check.
+    It does not determine whether current files are ready for release.
+    """
+    try:
+        n = rnd["n"]
+        if type(n) is not int or n <= 0 or rnd["status"] != "OK":
+            raise ValueError
+        folder = out / "history" / f"第{n}轮"
+        path = folder / CASE_FILE
+        if (folder.is_symlink() or folder.parent.is_symlink() or path.is_symlink()
+                or path.resolve(strict=True) != out.resolve() / "history" / folder.name / CASE_FILE):
+            raise ValueError
+        saved = json.loads(path.read_bytes())
+        rounds = saved["rounds"]
+        if (saved.get("_recovery") or not isinstance(rounds, list) or rounds[-1] != rnd
+                or sum(r["n"] == n for r in rounds) != 1):
+            raise ValueError
+        outputs = rnd["outputs"]
+        data = check_output_files(folder, outputs, preview=preview,
+                                  capture="result.xlsx" if capture else None)
+        if outputs["excel"][0] != "result.xlsx":
+            raise ValueError
+        return data
+    except (DeliveryError, OSError, ValueError, KeyError, TypeError, IndexError, RuntimeError):
+        raise ConfirmError("这轮留档缺少文件、无法读取或与原核验记录不一致。请核对同轮备份，暂时不能下载。") from None
+
+
+def _require_review_round(out, case, last, issue):
+    require_active_snapshot(out, case)
+    if (issue.get("reason") not in _UNAVAILABLE
+            or sum(r.get("n") == last.get("n") for r in case["rounds"]) != 1):
+        raise ConfirmError("当前文件状态或轮次已变化，请刷新案卷。")
+
+
+def review_copy_info(out, case, issue):
+    """Offer a separate, authenticated check only for unavailable live files."""
+    try:
+        last = case["rounds"][-1]
+        _require_review_round(out, case, last, issue)
+        check_round_archive(out, last, preview=True)
+        return dict(round=last["n"], sha256=last["outputs"]["excel"][1],
+                    requires_web_login=True, evidence_only=True)
+    except (ConfirmError, TypeError, KeyError, IndexError, AttributeError):
+        return None
+
+
+def verified_review_copy(out: Path, number: int, digest: str) -> bytes:
+    """Return only the bytes checked under the caller's case lock, never restore files."""
+    case, last, outputs = _load_verified_round(out)
+    _require_review_round(out, case, last, delivery_status(out, outputs))
+    if (type(number) is not int or last.get("n") != number
+            or not isinstance(outputs.get("excel"), (tuple, list))
+            or len(outputs["excel"]) != 2 or outputs["excel"][1] != digest):
+        raise ConfirmError("留档链接不对应本轮的核验记录，请刷新案卷。")
+    return check_round_archive(out, last, capture=True)
 
 
 def _template_plan(out: Path, rnd: dict, outs: dict, data: list[Path] | None,

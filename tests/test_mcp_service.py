@@ -508,6 +508,7 @@ def test_new_agent_case_web_approval_mcp_delivery(pair, tmp_path, mode, monkeypa
         drill = rehearse_delivery(out, scratch=scratch)
         assert drill["status"] == drill["web"] == drill["mcp"] == "MATCH"
         assert drill["tokens"] == 0 and drill["files"] > 1 and not list(scratch.iterdir())
+        assert drill["archive_review"] == "MATCH" and drill["unavailable_export"] == drill["restored_review"] == "BLOCKED"
         assert cs.sha256(out / cs.CASE_FILE) == before
     direct = f"/cases/{cid}/dl/out/result.xlsx"
     # A server-side permission failure is not an Agent grant failure or a
@@ -532,12 +533,51 @@ def test_new_agent_case_web_approval_mcp_delivery(pair, tmp_path, mode, monkeypa
         page = peer.http.get(order["web_url"])
         assert page.status_code == 200 and "无法读取" in page.text
         assert "下载正式结果（Excel）" not in page.text and "按当前已核验结果重新导出" not in page.text
+        evidence = paused["delivery"]["archive"]
+        assert evidence["round"] == paused["round"] and evidence["sha256"] == output["sha256"]
+        check_link = evidence["review_url"]
+        assert check_link == f"/cases/{cid}/archives/{final['version']}/{paused['round']}/{output['sha256']}/result.xlsx"
+        assert "仅供核对" in paused["next_action"] and "download_url" not in paused
+        assert check_link in page.text and "仅供核对" in page.text
+        proof = peer.http.get(check_link)
+        assert proof.status_code == 200 and proof.content == old.content
+        from urllib.parse import unquote
+        assert "留档" in unquote(proof.headers["content-disposition"])
+        assert "no-store" in proof.headers["cache-control"]
+        old_cookies = dict(peer.http.cookies)
+        peer.http.cookies.clear()
+        try:
+            from urllib.parse import parse_qs, urlparse
+            redirect = peer.http.get(check_link, follow_redirects=False)
+            assert redirect.status_code == 303
+            assert parse_qs(urlparse(redirect.headers["location"]).query)["next"] == [check_link]
+        finally:
+            peer.http.cookies.update(old_cookies)
+        assert peer.http.get(check_link.replace(final["version"],"f"*64)).status_code == 409
+        assert peer.http.get(check_link.replace(output["sha256"],"f"*64)).status_code == 409
+        assert peer.http.get(check_link.replace(f"/{paused['round']}/", "/998/")).status_code == 409
+        with cs.case_lock(out):
+            assert peer.http.get(check_link).status_code == 409
+        before = cs.sha256(out / cs.CASE_FILE)
+        recorded = cs.load_case(out)["rounds"][-1]
+        saved = out / "history" / f"第{recorded['n']}轮"
+        extra = next(saved/name for name, _ in recorded["outputs"].values() if not name.endswith(".xlsx"))
+        saved_bytes = extra.read_bytes()
+        try:
+            extra.write_bytes(b"changed")
+            assert peer.http.get(check_link).status_code == 409
+        finally:
+            extra.write_bytes(saved_bytes)
+        assert cs.sha256(out / cs.CASE_FILE) == before
+        assert peer.call("bonus_status", case_id=cid)["version"] == final["version"]
+        peer.call("bonus_resume", error=True, **kw)
         for url in (link, direct):
             blocked = peer.http.get(url)
             assert blocked.status_code == 409 and "无法读取" in blocked.text
             assert "private storage" not in blocked.text and str(out) not in blocked.text
     restored = peer.call("bonus_status", case_id=cid)
     assert restored["version"] == final["version"] and restored["delivery"]["status"] == "READABLE"
+    assert "archive" not in restored["delivery"] and peer.http.get(check_link).status_code == 409
     assert "下载正式结果（Excel）" in peer.http.get(order["web_url"]).text
     assert peer.http.get(direct).content == old.content
     # The login page preserves the pinned path, even for a fresh session.
@@ -579,6 +619,7 @@ def test_new_agent_case_web_approval_mcp_delivery(pair, tmp_path, mode, monkeypa
         assert resp.status_code == 409 or (resp.status_code == 200 and resp.content == old.content)
     assert (out / "result.xlsx").read_bytes() == b"unverified"
     assert peer.call("bonus_status", case_id=cid)["delivery"]["reason"] == "changed"
+    assert "archive" not in peer.call("bonus_status", case_id=cid)["delivery"]
     assert "下载正式结果（Excel）" not in peer.http.get(order["web_url"]).text
     assert peer.http.get(direct).status_code == 409
     assert peer.http.get(link).status_code == 409

@@ -368,6 +368,20 @@ class CaseService:
             )
         return report
 
+    def delivery(self, cid, case, *, version=None):
+        """Web and MCP must distinguish live release from optional historical review."""
+        out = self.store.dir(cid) / "out"
+        result = cs.delivery_status(out, case["rounds"][-1].get("outputs"))
+        if result["status"] == "UNVERIFIED":
+            review = cs.review_copy_info(out, case, result)
+            if review:
+                version = version or self.version(cid)
+                n, digest = review["round"], review["sha256"]
+                review["review_url"] = f"/cases/{cid}/archives/{version}/{n}/{digest}/result.xlsx"
+                result["archive"] = review
+                result["message"] += f"可登录查看第 {n} 轮留档。下载前会核对这轮的全部登记文件，留档仅供核对。"
+        return result
+
     def version(self, cid):
         d = self.store.dir(cid)
         out = d / "out"

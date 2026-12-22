@@ -55,7 +55,7 @@ try {
 3. 传齐后调用 `bonus_finalize_materials` 核对计划清单，也可由用户在网页确认材料。每次写入都使用最新的 `version`。
 4. 用户要求核算且状态为 `READY` 时调用一次 `bonus_start`。保存 `run_id`，收到 `accepted` 只表示已接单。运行期间按需查看状态，避免重复启动。请求超时先查状态。需要停止时用该任务的 `run_id` 调用 `bonus_stop`。
 5. 按下表处理停顿。需要用户判断时，展示具体冲突、来源、示例和影响，附上案卷网页链接。用户答复后重新查状态，只有仍需继续时才使用新版本调用 `bonus_resume`。服务重启不会自动发起付费请求。
-6. `OK` 后取结果，并用同一版本分页读取。若版本变化，丢弃旧分页后重新查询。用户登录网页下载 `bonus_export` 给出的本版本文件，核对 SHA-256。配置 [BONUS_PUBLIC_WEB_URL](agent_worker.md#聊天里的报表链接) 后可直接展示 `download_link` 和 `web_link`。相对字段 `download_url` 和 `web_url` 仍保留。下载路径中的版本和文件摘要必须完整保留。若网页返回 409，等待在途任务完成后重新查询状态和本版下载信息。
+6. `OK` 且 `delivery.status=READABLE` 时取结果，并用同一版本分页读取。若版本变化，丢弃旧分页后重新查询。用户登录网页下载 `bonus_export` 给出的本版本文件，核对 SHA-256。配置 [BONUS_PUBLIC_WEB_URL](agent_worker.md#聊天里的报表链接) 后可直接展示 `download_link` 和 `web_link`。相对字段 `download_url` 和 `web_url` 仍保留。下载路径中的版本和文件摘要必须完整保留。若网页返回 409，等待在途任务完成后重新查询状态和本版下载信息。
 
 | 状态 | 该怎么做 |
 | --- | --- |
@@ -69,7 +69,10 @@ try {
 | `AWAITING_TOTAL_CONFIRMATION` | 展示本版预核算，让用户核对总额。总额有误时从网页登记修订 |
 | `FAILED` | 先看诊断。有具体证据才登记技术复核。相同错误反复出现时停止自动重试 |
 | `INTERRUPTED`、`REVISION_PENDING`、`NEEDS_RECHECK` | 查看中断原因、修订范围和预算，从现有检查点续算 |
-| `OK` | 可读取本版结果。只核算奖金包时，人员清单可以为空 |
+| `OK` 且文件可读 | 可读取本版结果。只核算奖金包时，人员清单可以为空 |
+| `OK` 且 `delivery.status=UNVERIFIED` | 当 OK 同时返回 delivery.status=UNVERIFIED，说明正式文件仍有问题。只说明 next_action，不启动、不重跑、不调用 bonus_export 或 bonus_result。若有 delivery.archive.review_link，可展示“核验并下载同轮留档（仅供核对）”。没有完整链接时，提供 web_link 引导用户登录本案。禁止将留档当作正式交付。 |
+
+留档链接使用独立的 `/cases/{case_id}/archives/{version}/{round}/{sha256}/result.xlsx` 路径，需要网页登录。配置奖金网页公开地址时才有 `delivery.archive.review_link`。相对路径 `delivery.archive.review_url` 只能配合已配置的奖金网页根地址使用。用户点击后重新检查案卷版本、审批、原件及同轮文件。正式文件恢复、链接过期或留档被修改时，请刷新案卷。
 
 ## 更新客户端和已有案卷
 

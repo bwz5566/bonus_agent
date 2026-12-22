@@ -85,7 +85,8 @@ RUNNING 时等待，避免连续重启。AWAITING_AGENT 时继续编制，重连
 NEEDS_CONFIRMATION 时先解释冲突、举例和影响，调用 bonus_user_decision。AWAITING_TOTAL_CONFIRMATION 时先展示总额和版本，再请本人核对。
 取消后停止。没有弹窗工具时引导本人在同一案卷网页处理。bonus_answer 只保存建议。
 用户提交后检查新状态和 run_id。READY_TO_RESUME 且用户要求继续时才调用 bonus_resume。
-FAILED 时先读取 bonus_diagnose，查具体原因，不盲目重试。OK 后用同一 version 查询汇总、人员和导出信息。
+FAILED 时先读取 bonus_diagnose，查具体原因，不盲目重试。OK 且交付文件可读时，用同一 version 查询汇总、人员和导出信息。
+当 OK 同时返回 delivery.status=UNVERIFIED，说明正式文件仍有问题。只说明 next_action，不启动、不重跑、不调用 bonus_export 或 bonus_result。若有 delivery.archive.review_link，可展示“核验并下载同轮留档（仅供核对）”。没有完整链接时，提供 web_link 引导用户登录本案。禁止将留档当作正式交付。
 ```
 
 ## 第一次联调

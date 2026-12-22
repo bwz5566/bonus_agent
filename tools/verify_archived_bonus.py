@@ -89,24 +89,12 @@ def rebuild(out: Path, directory: Path) -> dict:
 
 
 def _archive_receipt(out, last):
-    """Independently verify a complete saved round. Never repair or replace active files."""
-    n = last.get("n")
-    if type(n) is not int or n <= 0:
-        return 0
-    folder = out / "history" / f"第{n}轮"
+    """The same receipt is checked again when a user opens a review copy."""
     try:
-        if folder.resolve() != out.resolve() / "history" / folder.name:
-            return 0
-        recorded = json.loads((folder / cs.CASE_FILE).read_bytes())
-        if recorded["rounds"][-1] != last:
-            return 0
-        outputs = last["outputs"]
-        cs.check_output_files(folder, outputs)
-        if outputs.get("excel", [None])[0] == "result.xlsx":
-            return len(outputs)
-    except (OSError, ValueError, TypeError, KeyError, IndexError):
+        cs.check_round_archive(out, last)
+    except cs.ConfirmError:
         return 0
-    return 0
+    return len(last["outputs"])
 
 
 def verify(out: Path, *, observe=None) -> dict:
@@ -138,9 +126,7 @@ def verify(out: Path, *, observe=None) -> dict:
 def _copy_round_for_drill(out, destination, last):
     """Copy verified bytes and evidence only. Never synthesize a financial approval."""
     import shutil
-    import tempfile
     from bonus_agent.commission_artifacts import REF, STORE, _path
-    from bonus_agent.infra.atomic import publish_staged
 
     case_dir = out.parent
     archive = out / "history" / f"第{last['n']}轮"
@@ -169,6 +155,21 @@ def _copy_round_for_drill(out, destination, last):
                                      for p in roles.rglob("*")):
             raise ValueError("材料用途存档引用了外部路径。")
         shutil.copytree(roles, destination / roles.name)
+    # Rehearse an unavailable live workbook first. Only the actual history
+    # registered in this round is supplied to the temporary test case.
+    evidence = target / "history" / archive.name
+    evidence.mkdir(parents=True)
+    for name in [cs.CASE_FILE, *(value[0] for value in last["outputs"].values())]:
+        shutil.copyfile(archive / name, evidence / name)
+    cs.check_round_archive(target, last)
+
+
+def _publish_drill_copy(target, last):
+    import shutil
+    import tempfile
+    from bonus_agent.infra.atomic import publish_staged
+
+    archive = target / "history" / f"第{last['n']}轮"
     with tempfile.TemporaryDirectory(dir=target, prefix=".result_candidate_") as folder:
         staged = Path(folder).resolve()
         if staged.parent != target:
@@ -182,7 +183,7 @@ def _copy_round_for_drill(out, destination, last):
     cs.check_output_files(target, last["outputs"])
 
 
-def _check_downloads(client, token, cid, expected):
+def _check_downloads(client, token, cid, expected, *, last=None):
     """Exercise real in-process HTTP routes, including the authenticated MCP export."""
     import hashlib
     headers = {"Accept": "application/json, text/event-stream", "Authorization": "Bearer " + token}
@@ -199,7 +200,26 @@ def _check_downloads(client, token, cid, expected):
         return rpc.get("structuredContent") or json.loads(rpc["content"][0]["text"])
 
     status = call("bonus_status")
-    if status.get("status") != "OK" or status.get("delivery", {}).get("status") != "READABLE":
+    if last is not None:
+        n = last["n"]
+        archive = status.get("delivery", {}).get("archive") or {}
+        route = f"/cases/{cid}/archives/{status['version']}/{n}/{expected}/result.xlsx"
+        if (status.get("status") != "OK" or status["delivery"]["status"] != "UNVERIFIED"
+                or status["delivery"]["reason"] != "missing" or archive.get("review_url") != route
+                or not archive.get("evidence_only") or not archive.get("requires_web_login")):
+            raise ValueError("缺件时没有明确区分同轮留档和正式文件。")
+        page = client.get(f"/cases/{cid}", follow_redirects=False)
+        if (page.status_code != 200 or route not in page.text or "仅供核对" not in page.text
+                or "下载正式结果（Excel）" in page.text):
+            raise ValueError("网页没有明确区分留档与正式下载。")
+        reply = client.get(route, follow_redirects=False)
+        if reply.status_code != 200 or hashlib.sha256(reply.content).hexdigest() != expected:
+            raise ValueError("同轮留档下载与已核验的工作簿不符。")
+        if client.get(f"/cases/{cid}/exports/{status['version']}/{expected}/result.xlsx").status_code != 409:
+            raise ValueError("留档被误当作正式交付。")
+        return route
+    if (status.get("status") != "OK" or status.get("delivery", {}).get("status") != "READABLE"
+            or "archive" in status["delivery"]):
         raise ValueError("隔离案卷不是可读取的核验版本。")
     result = call("bonus_export", version=status["version"])
     pinned = f"/cases/{cid}/exports/{status['version']}/{expected}/result.xlsx"
@@ -262,10 +282,15 @@ def rehearse_delivery(out, *, scratch=None):
                                     follow_redirects=False)
                 if login.status_code != 303:
                     raise ValueError("本地演练登录失败。")
+                review_link = _check_downloads(client, token, cid, digest, last=last)
+                _publish_drill_copy(store.dir(cid) / "out", last)
                 _check_downloads(client, token, cid, digest)
+                if client.get(review_link).status_code != 409:
+                    raise ValueError("恢复正式文件后，旧核对入口仍然生效。")
             if cs._load_verified_round(out)[1] != last:
                 raise ValueError("演练期间原案版本已改变。")
-    return dict(status="MATCH", files=count, web="MATCH", mcp="MATCH", tokens=0)
+    return dict(status="MATCH", files=count, web="MATCH", mcp="MATCH", tokens=0,
+                archive_review="MATCH", unavailable_export="BLOCKED", restored_review="BLOCKED")
 
 
 def main(argv=None):
