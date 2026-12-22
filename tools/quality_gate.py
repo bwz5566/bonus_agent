@@ -3,6 +3,8 @@ from __future__ import annotations
 
 import argparse
 import ast
+import builtins
+import symtable
 import json
 from pathlib import Path
 import re
@@ -22,7 +24,35 @@ SPECIAL = re.compile(
 MODULE = re.compile(r"(?:^|_)(?:t\d{2,}|20\d{4}|[a-f0-9]{12})(?:_|$)", re.I)
 
 
+def undefined_globals(path, text):
+    """Catch missing names in rarely executed diagnostics, including callbacks.
+
+    Use Python's scope analysis so closures, imports and builtins do not
+    require a hand-maintained list of application identifiers.
+    """
+    table = symtable.symtable(text, path, "exec")
+    known = set(vars(builtins)) | {
+        "__file__", "__name__", "__loader__", "__spec__", "__package__",
+        "__cached__", "__builtins__", "__path__", "__annotations__",
+    }
+    known.update(s.get_name() for s in table.get_symbols()
+                 if s.is_imported() or s.is_assigned() or s.is_namespace())
+    pending = [table]
+    while pending:
+        scope = pending.pop()
+        pending.extend(scope.get_children())
+        for symbol in scope.get_symbols():
+            name = symbol.get_name()
+            if not symbol.is_global() or not symbol.is_referenced() or name in known:
+                continue
+            # Some Python versions synthesize annotation helper variables.
+            if name.startswith("__") and name not in text:
+                continue
+            yield f"{path}:{max(scope.get_lineno(), 1)} {scope.get_name()} uses undefined global {name}"
+
+
 def audit_file(path, text, previous=None):
+    yield from undefined_globals(path, text)
     count = len(text.splitlines())
     limit = LEGACY.get(path, 2000)
     if previous is not None:

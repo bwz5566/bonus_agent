@@ -14,6 +14,20 @@ def test_ratchet_and_suspect_case_literals():
     assert list(audit_file("bonus_agent/rules.py", "if title == 'T60-1': pass"))
 
 
+def test_unbound_global_in_error_path_is_detected_before_a_live_request():
+    snippet = """import math
+def build(owner):
+    def verify(foreign):
+        if foreign:
+            return dict(owner=owner, rules=missing_ownership)
+        return math.floor(2.5)
+    return verify
+"""
+    errors = list(audit_file("bonus_agent/verify.py", snippet))
+    assert len(errors) == 1 and "verify uses undefined global missing_ownership" in errors[0]
+    assert not list(audit_file("bonus_agent/verify.py", "missing_ownership = {}\n" + snippet))
+
+
 def test_report_is_aggregate_only_and_bound_to_a_revision():
     sha = "a"*40
     metric = {"matched": 1, "total": 1}

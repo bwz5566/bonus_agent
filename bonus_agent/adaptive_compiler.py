@@ -21,6 +21,11 @@ from bonus_agent.adaptive_rules import (PHASES,LEVELS,OPERATIONS,coverage,rule_u
     explicit_closed_debt_membership,explicit_primary_reference_authority,explicit_reference_coefficient_selection,explicit_primary_month_partitions,
     conditional_literal_definition,compile_conditional_literal,conditional_binding_symbols,annotate_named_formula_dependencies,explicit_eligibility_zero_definition,
     explicit_named_report_output,explicit_person_award_action)
+from bonus_agent.adaptive_scope import (
+    apply_literal_source_exclusions, validate_primary_source_month_partitions,
+    normalize_full_period_population, validate_explicit_zero_exclusion,
+    normalize_primary_key_occurrences, _validate_data_use, _validate_global_bindings,
+    normalize_primary_projection, normalize_exact_numeric_predicates)
 from bonus_agent.adaptive_sources import compile_inputs,read_datasets,read_parameters,read_schedules,convert_value,normalize_dataset_source_identities
 from bonus_agent.adaptive_funding import recognize_residual_funding,build_residual_funding,replay_residual_funding,recognize_project_rounding,validate_funding_rounding,materialize_literal_single_offset
 from bonus_agent.adaptive_role_matrix import (recognize_role_matrix,category_domains,compile_matrix_binding,
@@ -4342,226 +4347,6 @@ def _compile_prefix(catalog,datasets,population,fragment,period,*,calculate=True
     return program
 
 
-def apply_literal_source_exclusions(catalog,scope,rules):
-    """Compile explicit quoted column/value exclusions from actual rules.
-
-    The scope compiler owns physical row selection; a model cannot turn an
-    exact text marker into an inferred numeric status or omit a confirmed
-    exclusion on one of several sources.
-    """
-    pop=scope['population'];ds=scope['datasets'].get(pop['dataset'],{})
-    applied=[]
-    pattern=r'「([^」]+)」列(?:值)?(?:为|等于|标记为)「([^」]+)」[^。；;]{0,80}?(?:不参与(?:核算|计算|统计)|不纳入(?:核算|计算|统计)|均排除|全部排除)'
-    for rid,rule in rules.items():
-        quote=rule['quote']
-        if rule.get('phase')!='scope_mapping' or re.search(r'例如|示例|是否|待确认',quote):continue
-        for m in re.finditer(pattern,quote):
-            heading,value=m[1].strip(),m[2].strip();found=[]
-            for src in ds.get('sources',[]):
-                sheet=catalog.sheet(src);h=src['header_row']
-                if type(h) is not int or not 1<=h<=len(sheet.rows):continue
-                cols=[get_column_letter(i) for i,v in enumerate(sheet.header_values(src),1) if v is not None and normalized(v)==normalized(heading)]
-                for col in cols:
-                    found.append(f'{sheet.id}!{col}{h}')
-                    skips=src.setdefault('skip',[])
-                    old=next((item for item in skips if item.get('column')==col and value in item.get('values',[])),None)
-                    if old is None:skips.append({'column':col,'values':[value],'reason':quote,'rules':[rid]})
-                    else:old['rules']=list(dict.fromkeys(old.get('rules',[])+[rid]))
-            if not found:raise ProgramError(f'原文明确要求按「{heading}」列的「{value}」标记排除，但主数据源没有实际同名物理列',owner='scope_mapping',kind='binding',rules=[rid],details={'actual_rule':quote})
-            applied.append(rid)
-    pop['rules']=list(dict.fromkeys(pop['rules']+applied))
-    return applied
-
-
-def validate_primary_source_month_partitions(catalog,scope,obligations):
-    """Check literal source-file month partitions on all actual physical rows.
-
-    The check is on source provenance, not a project-level field expression.
-    Legitimate population markers still exclude rows later; those raw rows
-    also participate in checking the original files' declared month ranges.
-    """
-    rules={rid:p for rid,r in obligations.items() if (p:=explicit_primary_month_partitions(r['quote'])) and not r.get('formula')}
-    if not rules:return {}
-    pop=scope['population'];name=pop['dataset'];ds=scope['datasets'][name]
-    months=[k for k in pop.get('keys',[]) if ds['fields'].get(k,{}).get('kind')=='month']
-    if not months:months=[k for k,v in ds['fields'].items() if v.get('kind')=='month']
-    if len(months)!=1:raise ProgramError('原文明确文件月段互斥，需要一个实际物理月份字段；不能用项目金额或文件名代替',owner='scope_mapping',kind='binding',rules=list(rules))
-    field=months[0];by_sheet=defaultdict(list)
-    for src in ds['sources']:by_sheet[src['sheet']].append(src)
-    files=defaultdict(lambda:{'months':set(),'rows':0,'sheets':[]})
-    for sid,sources in by_sheet.items():
-        sheet=catalog.sheets[sid];columns={v if isinstance(v,str) else v.get('column') if isinstance(v,dict) else None for src in sources for v in [src.get('columns',{}).get(field)]}
-        if len(columns)!=1 or None in columns:raise ProgramError(f'{sheet.file}/{sheet.name} 的实际月份列未唯一绑定，无法验证明示的文件月段',owner='scope_mapping',kind='binding',dataset=name,rules=list(rules))
-        col=column_index_from_string(next(iter(columns)));headers={src['header_row'] for src in sources};actual=files[sheet.file];actual['sheets'].append(sid)
-        for n in range(min(headers)+1,len(sheet.rows)+1):
-            if n in headers or all(v in (None,'') for v in sheet.rows[n-1]):continue
-            where=f'{sheet.file}/{sheet.name}!{get_column_letter(col)}{n}'
-            value=convert_value(sheet.literal(n,col),ds['fields'][field],location=where)
-            if not isinstance(value,str) or not re.fullmatch(r'\d{4}(?:0[1-9]|1[0-2])',value):raise ProgramError('文件月段检查需要真实年月值',owner='scope_mapping',kind='data',location=where,rules=list(rules))
-            actual['months'].add(value);actual['rows']+=1
-    result={}
-    for rid,declared in rules.items():
-        assignments={};observed={};used=set()
-        for file,actual in files.items():
-            values=actual['months'];numbers={int(v[-2:]) for v in values};matches=[i for i,p in enumerate(declared) if numbers and numbers<=set(p)]
-            overlaps={v:observed[v] for v in values if v in observed}
-            if len(matches)!=1 or matches[0] in used or overlaps:
-                raise ProgramError(f'{file} 实际月份 {sorted(values)} 不满足原文明示互斥文件月段 {declared}',owner='scope_mapping',kind='data',dataset=name,rules=[rid],details={'file':file,'actual_months':sorted(values),'matching_partitions':matches,'actual_overlaps':overlaps,'declared_partitions':declared})
-            used.add(matches[0]);observed.update({v:file for v in values});assignments[file]={'months':sorted(values),'raw_rows':actual['rows'],'sheets':actual['sheets'],'declared_months':declared[matches[0]]}
-        if len(used)!=len(declared):raise ProgramError('原文明示的文件月段没有全部物理来源对应',owner='scope_mapping',kind='coverage',dataset=name,rules=[rid],details={'declared_partitions':declared,'actual_files':assignments})
-        result[rid]={'field':field,'dataset':name,'declared_partitions':declared,'actual_files':assignments,'quote':obligations[rid]['quote']}
-    return result
-
-
-def normalize_full_period_population(scope,rules,period):
-    """A selected multi-month period is not an alias for its final month.
-
-    Repair only the exact wrong relative-month comparison on the physical
-    primary month, with an actual full-period source witness. Never widen a
-    real 'last month only' business filter or guess a missing time policy.
-    """
-    window=Period.parse(period);population=scope['population']
-    if window is None or window.months<=1:return []
-    if not isinstance(population,dict) or 'where' not in population or not isinstance(population.get('keys'),list):return []
-    fields=scope['datasets'].get(population.get('dataset'),{}).get('fields',{})
-    month_keys=[k for k in population['keys'] if fields.get(k,{}).get('kind')=='month']
-    if len(month_keys)!=1:return []
-    field=month_keys[0];old={'op':'eq','args':[{'field':field},{'period':'month'}]};guard={'op':'in_period','args':[{'field':field}]}
-    reverse={'op':'eq','args':list(reversed(old['args']))}
-    def wrong_terms(node):
-        if node==old or node==reverse:return True
-        return isinstance(node,dict) and node.get('op')=='and' and isinstance(node.get('args'),list) and any(wrong_terms(x) for x in node['args'])
-    if not wrong_terms(population['where']):return []
-    full={};last={}
-    for rid,r in rules.items():
-        quote=r.get('quote','');q=normalized(quote)
-        if (re.search(r'(?:仅|只)(?:在)?(?:本|本次|当前|所选|整个)核算(?:期间|期)(?:内|的)?[^。；;]{0,25}(?:交易|订单|项目|记录|明细|业务)[^。；;]{0,20}(?:参与|纳入|计入|核算)',q)
-                or re.search(r'(?:本次|整个|所选|完整)核算(?:期间|期)(?:内|的)?(?:全部|所有|全量)[^。；;]{0,22}(?:交易|订单|项目|记录|明细|业务)',q)):
-            full[rid]=quote
-        if re.search(r'(?:仅|只)(?:计入|核算|纳入|保留|计算|取)?(?:核算期间的?|本期的?)?(?:最后(?:一个)?月|末月|期末月份|核算期末月)',q):last[rid]=quote
-    if last and not full:return []
-    if not full or last:
-        raise ProgramError(f'本案实际选择多个核算月份 {window.label}，但主集合按最后一个月 {window.end:%Y%m} 过滤，其他月份会被遗漏。需要用实际制度确认是完整所选期间还是明确只计算末月。',owner='scope_mapping',kind='coverage',rules=list(full)+list(last),
-            details={'failure_code':'population_period_scope','actual_period':window.label,'last_month':window.end.strftime('%Y%m'),'actual_expression':population['where'],
-                     'required_full_period_witness':full,'explicit_last_month_witness':last,'month_field':field})
-    def replace(node):
-        if node==old or node==reverse:return deepcopy(guard)
-        if isinstance(node,dict) and node.get('op')=='and' and isinstance(node.get('args'),list):
-            args=[]
-            for v in node['args']:
-                item=replace(v)
-                if item not in args:args.append(item)
-            return args[0] if len(args)==1 else {'op':'and','args':args}
-        return node
-    population['where']=replace(population['where'])
-    population['rules']=list(dict.fromkeys(population['rules']+list(full)))
-    return [{'actual_period':window.label,'old_predicate':old,'correct_predicate':guard,'source_rules':full}]
-
-
-def validate_explicit_zero_exclusion(catalog,scope,rules,program):
-    """Check explicit zero-only exclusions using source labels and actual DSL.
-
-    A sign-sensitive expression (e.g. x != abs(x)) is not equivalent to the
-    literal instruction x != 0. Other actual source restrictions remain
-    permitted; only isolated predicates on the stated field are probed.
-    """
-    pop=scope['population'];ds=scope['datasets'][pop['dataset']]
-    labels=defaultdict(set)
-    for src in ds['sources']:
-        sheet=catalog.sheet(src);h=src['header_row']
-        for field,binding in src['columns'].items():
-            if ds['fields'][field]['kind'] not in ('number','money','ratio'):continue
-            col=binding['column'] if isinstance(binding,dict) else binding
-            heading=normalized(sheet.header_label(src,column_index_from_string(col),verify=True))
-            labels[field].update([heading,re.sub(r'\([^)]*\)$','',heading)])
-    def field_refs(expr):
-        if isinstance(expr,dict):
-            if set(expr)=={'field'}:return {expr['field']}
-            return set().union(*(field_refs(x) for x in expr.values()))
-        if isinstance(expr,list):return set().union(*(field_refs(x) for x in expr))
-        return set()
-    def conjuncts(expr):
-        if isinstance(expr,dict) and expr.get('op')=='and':return [x for a in expr.get('args',[]) for x in conjuncts(a)]
-        return [expr]
-    for field,headings in labels.items():
-        zero_rules=[]
-        for rid,r in rules.items():
-            raw=normalized(r['quote'])
-            if any(h and re.search(re.escape(h)+r'(?:为|等于|=)0(?:元)?[^。；;]{0,80}(?:不计算|不参与|不计入|不纳入|排除|剔除)',raw) for h in headings):zero_rules.append(rid)
-        if not zero_rules:continue
-        selected=program._population_rows
-        bad=next((row for row in selected if row.values.get(field)==0),None)
-        if bad:raise ProgramError(f'原文明确零值不参与，但实际主集合保留 {field}=0',owner='scope_mapping',kind='coverage',location=bad.source,rules=zero_rules)
-        # If another original rule explicitly restricts the same amount's
-        # sign or threshold, do not equate the entire amount filter to !=0.
-        more=any(any(h and h in normalized(r['quote']) for h in headings) and re.search(r'大于|小于|超过|少于|正数|负数|正值|负值|为正|为负|[<>≥≤]',r['quote']) and re.search(r'只|仅|排除|不参与|不计算|剔除',r['quote']) for r in rules.values())
-        isolated=[x for x in conjuncts(pop['where']) if field_refs(x)=={field}]
-        if not isolated or more:continue
-        probes=[-1,0,1]
-        for value in probes:
-            actual=all(program._bool(program.eval(x,Context(row=Record({field:to_decimal(value)},'原文零值规则反例')))) for x in isolated)
-            if actual!=(value!=0):
-                raise ProgramError(f'原文该字段仅明确排除0，但当前独立字段筛选在 {field}={value} 时结果为 {actual}，不等价于非零；其他条件应按各自真实条款另行筛选',owner='scope_mapping',kind='coverage',rules=zero_rules,details={'field':field,'test_value':value,'expected':value!=0,'actual':actual,'actual_predicates':isolated})
-
-
-def normalize_primary_key_occurrences(catalog,scope,obligations):
-    """Apply an explicit source declaration of which repeated header is used.
-
-    A numbered business alias alone does NOT authorize a physical occurrence.
-    Require both the actual primary-key rule and an unambiguous original
-    declaration of its first/last/nth column. Preserve the other physical
-    column rather than letting a review silently exchange its meaning.
-    """
-    pop=scope.get('population',{});data=scope.get('datasets',{}).get(pop.get('dataset'),{});keys=pop.get('keys',[])
-    fields=data.get('fields',{});changes=[]
-    if not isinstance(keys,list) or not isinstance(fields,dict) or not isinstance(data.get('sources'),list):return changes
-    key_rules={rid:normalized(r['quote']) for rid,r in obligations.items() if r['phase'] in PHASES[:2] and
-               re.search(r'主键|唯一键|组合键|项目编号|组合绑定|归类项目|归为(?:一个|同一)(?:项目|订单|合同|对象)|(?:字段|列)条件相同.{0,15}项目',r['quote'])}
-    if not key_rules:return changes
-    quotes={rid:normalized(r['quote']) for rid,r in obligations.items() if r.get('kind')!='output'}
-    def column(binding):return binding.get('column') if isinstance(binding,dict) else binding
-    def replace(binding,physical):return {**binding,'column':physical} if isinstance(binding,dict) else physical
-    for src in data.get('sources',[]):
-        if not isinstance(src,dict) or not isinstance(src.get('columns'),dict):continue
-        sheet=catalog.sheet(src);h=src.get('header_row')
-        if type(h) is not int or not 1<=h<=len(sheet.rows):continue
-        head=[normalized(x) if x is not None else '' for x in sheet.header_values(src)]
-        for label in sorted(set(head)-{''}):
-            actual=[get_column_letter(i+1) for i,x in enumerate(head) if x==label]
-            if len(actual)<2:continue
-            declared=[]
-            for no in range(1,len(actual)+1):
-                alias=label+str(no);key_ids=[rid for rid,q in key_rules.items() if re.search(re.escape(alias)+r'(?!\d)',q)]
-                if not key_ids:continue
-                positions=defaultdict(list)
-                for rid,q in quotes.items():
-                    for segment in re.split(r'[。；;,，]',q):
-                        if re.search(r'示例|例如|假设|不得|不应|未确认',segment):continue
-                        m=re.search(re.escape(alias)+r'[」”"』]?(?:对应|指|取|采用|使用)(后一个|最后一个|前一个|第([1-9]\d*|[一二三四五六七八九])个?)[^。；;,，]{0,18}列',segment)
-                        if not m:continue
-                        ordinal=m[1];pos=None
-                        if ordinal=='最后一个' or ordinal=='后一个' and len(actual)==2:pos=len(actual)
-                        elif ordinal=='前一个' and len(actual)==2:pos=1
-                        elif m[2]:pos=int(m[2]) if m[2].isdigit() else '一二三四五六七八九'.index(m[2])+1
-                        if pos is not None:positions[pos].append(rid)
-                if len(positions)==1:
-                    pos,ids=next(iter(positions.items()))
-                    if 1<=pos<=len(actual):declared.append((alias,actual[pos-1],key_ids+ids))
-            if len(declared)!=1:continue  # Multiple key occurrences need explicit separate semantic bindings.
-            alias,expected,rids=declared[0];cols=src['columns']
-            targets=[f for f in keys if f in cols and column(cols[f]) in actual]
-            if len(targets)!=1:continue
-            target=targets[0];old=column(cols[target])
-            if old==expected:continue
-            other=[f for f,v in cols.items() if f not in keys and column(v)==expected]
-            location=f'{sheet.file}/{sheet.name}!{expected}{h}'
-            if len(other)!=1 or fields.get(target,{}).get('kind') not in ('text','id') or fields.get(other[0],{}).get('kind') not in ('text','id'):
-                raise ProgramError(f'原文明确主键「{alias}」应对应实际 {expected} 列，而当前用了 {old} 列；须按原文绑定并保留两列实际内容',owner='scope_mapping',kind='binding',location=location,rules=list(dict.fromkeys(rids)))
-            spare=other[0];cols[target]=replace(cols[target],expected);cols[spare]=replace(cols[spare],old)
-            changes.append({'field':target,'preserved_field':spare,'old_column':old,'new_column':expected,'location':location,'rules':list(dict.fromkeys(rids))})
-    return changes
-
-
 def explicit_reference_pairs(catalog,scope,reference,obligations):
     """Resolve literal A-with-B joins against actual physical header aliases.
 
@@ -4908,65 +4693,6 @@ def _financial_metrics(program):
     return found
 
 
-def _validate_data_use(inventory,datasets,*,complete=False,context_sources=()):
-    used={s['sheet'] for d in datasets.values() for s in d['sources']}
-    for dataset,d in datasets.items():
-        for source in d['sources']:
-            sid=source['sheet'];kind=inventory['sheets'].get(sid,{}).get('kind')
-            if sid not in inventory['sheets']:
-                raise ProgramError(f'{dataset} 的source.sheet={sid!r} 不是实际S编号。必须保留physical_sheets中的真实ID，不能改用工作表名称或猜测位置。',owner='scope_mapping',kind='binding',dataset=dataset,details={'invalid_sheet_id':sid,'actual_sheet_ids':list(inventory['sheets'])})
-            if kind not in ('data','mixed') and not (kind=='rule' and d.get('purpose')=='lookup'):
-                raise ProgramError(f'数据集错误使用非数据材料 {sid}；制度表仅可明示为lookup参数关联源',owner='scope_mapping',kind='coverage')
-    if complete:
-        missing={sid for sid,v in inventory['sheets'].items() if v['kind'] in ('data','mixed')}-used-set(context_sources)
-        if missing:raise ProgramError(f'已识别业务数据表尚未绑定：{sorted(missing)}；需核对是否遗漏指标/人员，或提交有原文及实际生产者证明的辅助材料用途供独立复核',owner='reference_mapping',kind='coverage',details={'failure_code':'source_disposition','missing_sheets':sorted(missing),'actual_bound_sheets':sorted(used)})
-
-
-def _validate_global_bindings(catalog,inventory,obligations,datasets,*,owner,complete=False):
-    """Global physical directives must hold on actual source contracts.
-
-    When the source explicitly governs all input tables, binding the personnel
-    master before approval is a data-quality check, not calculating any person's
-    payout. Existing datasets can be reused by the later attribution program.
-    """
-    from bonus_agent.adaptive_sources import validate_row_scope_authority
-    validate_row_scope_authority(datasets,obligations,owner=owner)
-    requirements=[(rid,a) for rid,c in obligations.items() for a in c.get('binding_assertions',[])]
-    if not requirements:return {}
-    receipts=defaultdict(lambda:{'paths':[],'verified':[]})
-    if complete:_validate_data_use(inventory,datasets,complete=True)
-    for name,ds in datasets.items():
-        for source_index,src in enumerate(ds['sources']):
-            sheet=catalog.sheets[src['sheet']]
-            if inventory['sheets'][sheet.id]['kind']=='rule':continue
-            location=f'{sheet.file}/{sheet.name}'
-            for rid,a in requirements:
-                kind=a['kind'];expected=a['value'];h=src['header_row']
-                if kind in ('header_row','data_start'):
-                    actual=h if kind=='header_row' else src.get('start_row',h+1)
-                    if actual!=expected:
-                        raise ProgramError(f'{location} 实际绑定第{actual}行与制度物理绑定「{a["source"]}」不符',owner=owner,kind='binding',dataset=name,location=location,rules=[rid],details={'expected':expected,'candidate':actual})
-                    receipts[rid]['paths'].append(['datasets',name,'sources',source_index,'header_row' if kind=='header_row' or 'start_row' not in src else 'start_row'])
-                    receipts[rid]['verified'].append({'file':location,'kind':kind,'actual':actual,'expected':expected})
-                elif kind=='money_unit':
-                    bindings=[(f,c,['columns',f]) for f,c in src['columns'].items()]
-                    if u:=src.get('unpivot'):
-                        bindings.extend((u['value'],c,['unpivot','columns',i]) for i,c in enumerate(u['columns']))
-                    for f,column,field_path in bindings:
-                        field=ds['fields'][f];col=column['column'] if isinstance(column,dict) else column
-                        unit=column.get('unit',field.get('unit','raw')) if isinstance(column,dict) else field.get('unit','raw')
-                        header=sheet.header_label(src,column_index_from_string(col),verify=True)
-                        # A generic number field with a monetary source label
-                        # also cannot bypass an explicit amount-unit rule.
-                        money=field['kind']=='money' or field['kind']=='number' and bool(re.search(r'(?:金额|额|amount)(?:\s*[（(][^）)]*[）)])?$',str(header),re.I))
-                        if money and unit!=expected:
-                            where=f'{location}!{col}{h}';label=field.get('label',f)
-                            raise ProgramError(f'{where} 金额字段「{label}」单位 {unit} 与制度金额单位「{a["source"]}」不符',owner=owner,kind='binding',dataset=name,metric=f,location=where,rules=[rid],details={'candidate_unit':unit,'expected_unit':expected})
-                        if money:
-                            receipts[rid]['paths'].append(['datasets',name,'sources',source_index,*field_path]);receipts[rid]['verified'].append({'file':location,'column':col,'heading':str(header),'kind':kind,'actual':unit,'expected':expected})
-    return dict(receipts)
-
-
 def prepared_rule_units(catalog,inventory,period,*,registration_proofs=None,semantic_version=None):
     """One current-source context for initial proofs and exact resume proofs.
 
@@ -5228,13 +4954,12 @@ def replay_basis(catalog,saved,period):
     for phase in ('project_policy','coefficient_policy','hold_policy'):
         verify_native_factor_schedule_units(catalog,units,obligations,parts.get(phase,{}).get('schedules',{}),owner=phase)
     scope_rules=_clauses_for(obligations,'scope_mapping');rechecked=deepcopy(scope)
-    from bonus_agent.adaptive_scope import normalize_primary_projection,normalize_exact_numeric_predicates
     normalize_primary_projection(rechecked,obligations)
     from bonus_agent.adaptive_rules import attach_empty_population_policy
     attach_empty_population_policy(rechecked['population'],scope_rules)
     normalize_primary_key_occurrences(catalog,rechecked,obligations)
     normalize_full_period_population(rechecked,scope_rules,period)
-    apply_literal_source_exclusions(catalog,rechecked,scope_rules)
+    apply_literal_source_exclusions(catalog,rechecked,scope_rules,period=period)
     p=rechecked['population'];p['where'],_=normalize_exact_numeric_predicates(p['where'],rechecked['datasets'][p['dataset']]['fields'])
     from bonus_agent.explicit_source_binding import verify_physical_answer_evidence
     verify_physical_answer_evidence(catalog,rechecked,obligations,saved)
@@ -5719,7 +5444,6 @@ def validate_scope_contract(cat,inventory,rules,period,v,*,parent_period=None,ev
         proof={'kind':'physical_sheet_identities','resolved_sources':identities,'reason':'真实来源ID与工作簿名、表名及物理列位置唯一对应；未修改任何列映射、规则或金额。'}
         scope_proofs.append(proof);event('scope_mapping/physical_sheet_identities',True,proof)
     canonical_program(v,period)
-    from bonus_agent.adaptive_scope import normalize_primary_projection,normalize_exact_numeric_predicates
     if projection:=normalize_primary_projection(v,rules):
         scope_proofs.append(projection);event('scope_mapping/physical_primary_projection',True,projection)
     if changes:=normalize_primary_key_occurrences(cat,v,rules):
@@ -5750,7 +5474,11 @@ def validate_scope_contract(cat,inventory,rules,period,v,*,parent_period=None,ev
     if parent_period:
         from bonus_agent.commission_segments import validate_segment_metrics
         validate_segment_metrics(v,period,{},owner='scope_mapping')
-    apply_literal_source_exclusions(cat,v,scope_rules)
+    changes=[]
+    apply_literal_source_exclusions(cat,v,scope_rules,period=period,changes=changes)
+    for proof in changes:
+        scope_proofs.append(proof)
+        event('scope_mapping/literal_exclusion_binding',True,proof)
     v['population']['where'],equivalence=normalize_exact_numeric_predicates(v['population']['where'],main.get('fields',{}))
     if equivalence:scope_proofs.append(equivalence);event('scope_mapping/exact_predicate_normalization',True,equivalence)
     from bonus_agent.adaptive_rules import attach_empty_population_policy
@@ -6184,7 +5912,8 @@ class AdaptiveCompiler:
                         'method_rules':method_rules,'endpoint_rules':endpoints.get(name,{}).get('rules',[]),
                         'actual_quotes':{rid:phase_rules[rid]['quote'] for rid in prefix},
                         'meaning':'本表实际原生行和明确影响执行口径的原文均为必需证据；同一混合规则还可在后续指标计算实施缺失值兜底。后续不因同一ID已作本表证据而省略其实际义务。'}})
-            def validate(v,forms=forms,rids=rids,known_fields=known_fields,required_rule_prefixes=required_rule_prefixes,physical_boundary_proofs=physical_boundary_proofs,floor_proofs=floor_proofs):
+            def validate(v,forms=forms,rids=rids,known_fields=known_fields,required_rule_prefixes=required_rule_prefixes,
+                         physical_boundary_proofs=physical_boundary_proofs,floor_proofs=floor_proofs,physical_form_rules=physical_form_rules):
                 contract(v,required=('schedules',),label='独立物理阶梯表元数据',owner=phase)
                 if not isinstance(v['schedules'],dict) or set(v['schedules'])!=set(forms):
                     raise ProgramError(f'必须为每个实际费率轴提供独立阶梯元数据，实际需要 {sorted(forms)}',owner=phase,kind='coverage')
@@ -6220,8 +5949,17 @@ class AdaptiveCompiler:
                     selected=names(s.get('rules',[]),f'{name} 规则证据',phase,nonempty=False)
                     if not set(selected)<=set(phase_rules):raise ProgramError(f'{name} 阶梯元数据引用非本阶段规则',owner=phase,kind='coverage')
                     foreign=[rid for rid in selected if units[phase_rules[rid]['unit']].get('table') and units[phase_rules[rid]['unit']].get('table')!=form['layout']['table']]
-                    if foreign:raise ProgramError('该费率轴引用了其他实际制度表的原生行，不能用别表费率原文证明本表数值；分类派发在后续实际指标绑定',owner=phase,kind='coverage',metric=name,rules=foreign,
-                        details={'failure_code':'native_form_rule_ownership','actual_layout':form['layout'],'actual_form_rules':own})
+                    if foreign:
+                        tables_used={rid:units[phase_rules[rid]['unit']]['table'] for rid in foreign}
+                        current=form['layout']['table']
+                        actual=list(physical_form_rules[name])
+                        raise ProgramError(
+                            f"正在绑定 {current} 表的「{form['rate_label']}」，却引用了 {'、'.join(sorted(set(tables_used.values())))} 表的行。"
+                            "请按本表的区间和费率列重新引用，保留适用的计算方式和端点条款。",
+                            owner=phase,kind='coverage',metric=name,rules=foreign,
+                            details={'failure_code':'native_form_rule_ownership','actual_layout':form['layout'],
+                                     'foreign_tables':tables_used,'actual_form_rules':actual,
+                                     'required_rule_prefix':list(required_rule_prefixes[name])})
                     nonnative=[rid for rid in selected if rid not in rids]
                     s['rules']=list(dict.fromkeys([*required_rule_prefixes[name],*nonnative]))
                     if endpoint:enforce_endpoint_schedule(s,endpoint,owner=phase,schedule_id=name)

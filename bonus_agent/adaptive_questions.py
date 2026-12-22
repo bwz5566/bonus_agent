@@ -105,19 +105,22 @@ def confirmed_marker_evidence(units,period):
     statement for this exact period can resolve a tentative marker note.
     All business values are literal in the supplied original evidence.
     """
+    from bonus_agent.rule_routing import literal_marker_groups
     authority=current_authority_documents(units,period);markers=[]
     if not authority:return markers
-    pattern=r'「([^」]+)」列(?:值)?(?:为|等于|标记为)「([^」]+)」[^。；;]{0,80}?(?:不参与(?:核算|计算|统计)|不纳入(?:核算|计算|统计)|均排除|全部排除)'
     for uid,u in units.items():
         text=u.get('active_text',u.get('text',''));q=normalized(text)
         if u.get('file') not in authority or u.get('superseded_entirely') or re.search(r'例如|示例|是否|待确认|例外|豁免|除外',q):continue
-        for m in re.finditer(pattern,text):
-            heading,value=m[1].strip(),m[2].strip()
+        for tests,excerpt in literal_marker_groups(text,period=period):
+            if len(tests)!=1:continue
+            heading,value=tests[0]
             # A different explicit authoritative directive about the same
             # marker must be resolved by finance, not this normalizer.
-            contradiction=any(v.get('file') in authority and normalized(heading) in normalized(v.get('text','')) and normalized(value) in normalized(v.get('text',''))
-                and re.search(r'仍参与|仍纳入|仍计算|不排除|不剔除|不得排除|不得剔除|不采用.{0,18}标记|例外|豁免',normalized(v.get('text',''))) for v in units.values())
-            if not contradiction:markers.append({'unit':uid,'file':u['file'],'where':u['where'],'quote':m.group(0),'heading':heading,'value':value,'authority':authority[u['file']]})
+            contradiction=any(normalized(heading) in other and normalized(value) in other
+                and re.search(r'仍参与|仍纳入|仍计算|不排除|不剔除|不得排除|不得剔除|不采用.{0,18}标记|例外|豁免|除外',other)
+                for v in units.values() if v.get('file') in authority and not v.get('superseded_entirely')
+                for other in [normalized(v.get('active_text',v.get('text','')))])
+            if not contradiction:markers.append({'unit':uid,'file':u['file'],'where':u['where'],'quote':excerpt,'heading':heading,'value':value,'authority':authority[u['file']]})
     return markers
 
 

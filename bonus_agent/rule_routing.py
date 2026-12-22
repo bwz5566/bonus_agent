@@ -1055,12 +1055,68 @@ def standalone_reference_population_boundary(text):
     return bool(_reference_only_excluded(q) and re.fullmatch(pattern,q))
 
 
+# The same complete clause must drive routing, source filters and confirmation.
+# Never infer the end of a predicate by searching ahead for an exclusion verb.
+_MARKER_ATOM = re.compile(r'「([^「」]+)」\s*列\s*(?:值\s*)?(?:为|等于|标记为)\s*「([^「」]+)」')
+_MARKER_END = re.compile(r'(?:的)?(?:行|记录|明细)?(?:不参与(?:核算|计算|统计)|不纳入(?:核算|计算|统计)|均排除|全部排除)')
+_MARKER_SUBJECT = re.compile(
+    r'(?:(?:本批|本期|本次)?(?P<window>[0-9年月日季Qq~～至到./\-]*)(?:(?:销售|业务|订单|交易|出货)(?:明细|数据)|销售单|主数据|主表|原始业务明细)(?:中|里))?'
+)
+
+
+def literal_marker_groups(quote, *, period=None):
+    """Read *complete* quoted conditions as alternative groups of required pairs.
+
+    Each outer entry is an alternative and all of its tests must hold on
+    the same physical row. Preserve original literals and the exact excerpt.
+    Unknown qualifiers, mixed connectives and exceptions stay with the
+    ordinary scope compiler. They must not be turned into a global skip.
+    """
+    if not isinstance(quote, str) or '「' not in quote:
+        return []
+    raw = re.sub(r'^\s*(?:[-*]|\d+[.、)])\s*', '', quote).strip()
+    result = []
+    for chunk in re.split(r'[。;；\n]', raw):
+        if not chunk.strip():
+            continue
+        q = normalized(chunk)
+        if result and (re.fullmatch(r'即使[^;。「」,]{1,40}(?:不为0|非零)也排除', q)
+                       or re.fullmatch(r'[^;。「」,]{1,36}列中的数值本身不是[^;。「」,]{1,36}标记', q)):
+            continue
+        atoms = list(_MARKER_ATOM.finditer(chunk))
+        subject=_MARKER_SUBJECT.fullmatch(normalized(chunk[:atoms[0].start()])) if atoms else None
+        if not subject:
+            return []
+        if subject['window']:
+            from bonus_core.data.period import parse_declared_period
+            window=parse_declared_period(subject['window'])
+            if not window or (period is not None and window!=parse_declared_period(period)):
+                return []
+        suffix = chunk[atoms[-1].end():]
+        if not _MARKER_END.fullmatch(normalized(suffix)):
+            return []
+        tests = tuple((m[1].strip(), m[2].strip()) for m in atoms)
+        if not all(h and value for h, value in tests):
+            return []
+        joins = {normalized(chunk[a.end():b.start()]) for a,b in zip(atoms, atoms[1:])}
+        excerpt = chunk[atoms[0].start():].strip()
+        if joins <= {'且', '并且'}:
+            if len({normalized(h) for h,_ in tests}) != len(tests):
+                return []
+            result.append((tests, excerpt))
+        elif joins <= {'或', '或者'}:
+            result.extend(((pair,), excerpt) for pair in tests)
+        else:
+            return []
+    return result
+
+
 def explicit_primary_marker_exclusion(quote,source_text=''):
     """Exact source column/value filters belong to the primary population."""
     q=normalized(quote);source=normalized(source_text or quote)
     if not re.search(r'销售明细|销售单|订单明细|交易明细|主数据|主表|原始业务明细',source):return False
     if re.search(r'例如|示例|是否|待确认|(?:人员|员工|个人|分配)(?:名单|名册)',q):return False
-    return bool(re.search(r'「[^」]+」列(?:值)?(?:为|等于|标记为)「[^」]+」[^。；;]{0,80}?(?:不参与(?:核算|计算|统计)|不纳入(?:核算|计算|统计)|均排除|全部排除)',q))
+    return bool(literal_marker_groups(quote))
 
 
 def explicit_primary_month_partitions(quote):

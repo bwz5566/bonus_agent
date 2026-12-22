@@ -16,14 +16,12 @@ import re
 from openpyxl.utils import column_index_from_string,get_column_letter
 from bonus_agent.adaptive_rules import normalized,primary_population_invariants
 from bonus_agent.adaptive_sources import convert_value
-from bonus_agent.adaptive_scope import expression_fields,_local_predicate
+from bonus_agent.adaptive_scope import expression_fields,_local_predicate,_zero,_clean
+from bonus_agent.rule_routing import literal_marker_groups
 from bonus_agent.commission_sources import string
 from bonus_agent.recovery import fingerprint
 from bonus_core.data.period import Period,parse_declared_period
 from bonus_core.engine.adaptive import Context,ProgramError
-
-
-def _clean(quote):return re.sub(r'^(?:[-*]|\d+[.、)])','',normalized(quote)).strip('。.;；')
 
 
 def _declared_period(quote):
@@ -35,31 +33,6 @@ def _declared_period(quote):
         # eligibility restriction. Never absorb arbitrary companion rules.
         if not re.fullmatch(r'(?:本|该)(?:目录|文件夹|材料包)(?:仅|只)?包含[^。；;]{1,100}',part) or re.search(r'(?:仅|只)(?:核算|计算|计入|参与|纳入)|排除|剔除|资格|方可|才(?:计算|参与|核算)|不参与',part):return None
     return result[0] if len(result)==1 else None
-
-
-def _marker(quote):
-    q=_clean(quote);parts=q.split(';')
-    if len(parts)>2:return None
-    m=re.fullmatch(r'(?:本(?:批|期)[^|;。]{0,45}?(?:销售|业务|订单|交易|出货)(?:明细|数据)(?:中|里))?「([^」]+)」列(?:值)?(?:为|等于|标记为)「([^」]+)」(?:的)?(?:行|记录|明细)?(?:不参与(?:核算|计算|统计)|不纳入(?:核算|计算|统计)|均排除|全部排除)',parts[0])
-    if not m or len(parts)==2 and not re.fullmatch(r'即使[^;。]{1,40}(?:不为0|非零)也排除',parts[1]):return None
-    # The physical marker is taken from actual quoted text, not a lexical
-    # similarity or a numeric value inferred from the candidate.
-    raw=re.search(r'「([^」]+)」列(?:值)?(?:为|等于|标记为)「([^」]+)」',quote)
-    return (normalized(raw[1]),raw[2].strip()) if raw else None
-
-
-def _zero(quote,markers):
-    q=_clean(quote)
-    if '|' in q:
-        parts=q.split('|')
-        if len(parts)!=2 or not re.fullmatch(r'(?:筛选|过滤|排除)(?:原始)?(?:数据|明细|记录)',parts[0]):return None
-        q=parts[1]
-    m=re.fullmatch(r'(?P<heading>[^|,;:。()]{1,36}?)(?:为|等于|=)0(?:元)?(?:的(?:行|记录|明细))?(?:\((?P<extra>[^()]*)\))?[,]?(?:不计算|不参与(?:核算|计算|统计)|不计入(?:核算|计算|统计)|排除|剔除)(?:[,]?(?:也)?不算作有出货的月份)?',q)
-    if not m:return None
-    if m['extra']:
-        extra=re.fullmatch(r'包括([^"“「]+)为["“「]([^"”」]+)["”」]的(?:行|记录)',m['extra'])
-        if not extra or (normalized(extra[1]),extra[2]) not in markers:return None
-    return m['heading']
 
 
 def _grouping(quote):
@@ -84,8 +57,11 @@ def _source_expected(catalog,scope,rules,period,partitions):
     month_field=next(iter(fields));srcs=ds['sources']
     if ds['grain']['kind']!='detail' or ds['grain'].get('keys') or len({s['sheet'] for s in srcs})!=len(srcs) or any(s.get('unpivot') or month_field not in s['columns'] for s in srcs):return None
     claimed=set(declarations)|set(partitions)|set(primary_population_invariants(actual_scope))
-    marker_rules={rid:m for rid,r in actual_scope.items() if (m:=_marker(r['quote']))};claimed.update(marker_rules)
-    marks=set(marker_rules.values());zero_rules={rid:z for rid,r in actual_scope.items() if (z:=_zero(r['quote'],marks))};claimed.update(zero_rules)
+    marker_rules={rid:m for rid,r in actual_scope.items() if (m:=literal_marker_groups(r['quote'],period=period))}
+    claimed.update(marker_rules)
+    marks={tuple((normalized(h),val) for h,val in tests) for groups in marker_rules.values() for tests,_ in groups}
+    singles={tests[0] for tests in marks if len(tests)==1}
+    zero_rules={rid:z for rid,r in actual_scope.items() if (z:=_zero(r['quote'],singles))};claimed.update(zero_rules)
     # Claim no full membership if a genuine remaining population restriction
     # is outside this exact grammar. In particular no proposed additional
     # exclusion is discarded merely because it contains a month field.
@@ -98,10 +74,17 @@ def _source_expected(catalog,scope,rules,period,partitions):
     for src in srcs:
         s=catalog.sheet(src);header=s.header_values(src);month=src['columns'][month_field];month=month['column'] if isinstance(month,dict) else month;mc=column_index_from_string(month)
         markers=[];zeros=[]
-        for h,value in sorted(marks):
-            cols=[i for i,v in enumerate(header,1) if v is not None and normalized(v)==h]
-            if len(cols)>1:return None
-            if cols:markers.append((cols[0],h,value));seen_marks.add((h,value))
+        for group in sorted(marks):
+            # Reconstruct the expected raw row membership independently of
+            # the actual bound skip list, including the complete conjunction.
+            tests=[]
+            for h,value in group:
+                cols=[i for i,v in enumerate(header,1) if v is not None and normalized(v)==h]
+                if len(cols)>1:return None
+                if cols:tests.append((cols[0],h,value))
+            if tests:
+                if len(tests)!=len(group):return None
+                markers.append(tests);seen_marks.add(group)
         for h in set(zero_rules.values()):
             # A literal zero is unit-invariant. A unique actual header
             # such as "amount (base currency)" can implement the original
@@ -118,7 +101,8 @@ def _source_expected(catalog,scope,rules,period,partitions):
             raw_counts[mv]+=1;inside=selected.contains(mv)
             if inside is None:raise ProgramError('实际物理月份不能确定本期成员资格',owner='scope_mapping',kind='data',location=loc,details={'actual_value':mv,'period':str(period)})
             if not inside:excluded['outside_period']+=1;continue
-            if hit:=next(((h,value) for c,h,value in markers if string(s.literal(n,c,merge='group'))==value),None):excluded['literal_marker:'+hit[0]+'='+hit[1]]+=1;continue
+            if hit:=next((tests for tests in markers if all(string(s.literal(n,c,merge='group'))==v for c,_,v in tests)),None):
+                excluded['literal_marker:'+' & '.join(h+'='+v for _,h,v in hit)]+=1;continue
             if hit:=next((h for c,h in zeros if convert_value(s.literal(n,c,display=True),{'kind':'number','unit':'raw','nullable':False},location=loc+' '+get_column_letter(c))==0),None):excluded['literal_zero:'+hit]+=1;continue
             if loc in expected:return None
             expected[loc]=mv;eligible_counts[mv]+=1

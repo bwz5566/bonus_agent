@@ -576,13 +576,11 @@ def mapping_relationship_context(datasets,external,catalogue,catalog=None):
                 start=src.get('start_row',h+1);end=min(src.get('end_row',len(sheet.rows)),len(sheet.rows))
                 # Values are physical examples, not a new full join/selection
                 # or cardinality calculation. Ignore any declared excluded row.
-                skip=[]
-                for item in src.get('skip',[]):
-                    if isinstance(item,dict) and isinstance(item.get('column'),str):
-                        skip.append((column_index_from_string(item['column']),{str(v).strip() for v in item.get('values',[])}))
+                from bonus_agent.adaptive_sources import physical_skip_filters,physical_skip_reason
+                skip=physical_skip_filters(sheet,src,owner='reference_mapping')
                 for ri in range(start,end+1):
                     raw=sheet.rows[ri-1]
-                    if any(a<=len(raw) and str(raw[a-1]).strip() in vals for a,vals in skip):continue
+                    if skip and physical_skip_reason(sheet,ri,skip):continue
                     if ci>len(raw) or raw[ci-1] in (None,''):continue
                     val=raw[ci-1];normalized=str(val).strip().casefold()
                     if normalized and normalized not in rows:rows[normalized]={'cell':loc+str(ri),'raw':str(val)}

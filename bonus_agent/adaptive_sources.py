@@ -452,6 +452,57 @@ def validate_dataset_container_shapes(specs,*,owner='scope_mapping'):
     return specs
 
 
+def physical_skip_filters(sheet,source,*,owner='scope_mapping'):
+    """One OR of physical row predicates for execution and review examples."""
+    filters=[]
+    for item in source.get('skip',[]):
+        compound=isinstance(item,dict) and 'all_of' in item
+        keys=('all_of','reason','rules') if compound else ('column','values','reason','rules')
+        contract(item,required=keys,label=f'{sheet.file}/{sheet.name} 排除行',owner=owner)
+        if not isinstance(item['reason'],str) or not item['reason'].strip():
+            raise ProgramError(f'{sheet.file}/{sheet.name} 排除行缺少依据',owner=owner,kind='binding')
+        names(item['rules'],'排除行的原文引用',owner,nonempty=compound)
+        parts=item['all_of'] if compound else [item]
+        if compound and (not isinstance(parts,list) or len(parts)<2):
+            raise ProgramError('组合排除条件至少需要两个原文条件',owner=owner,kind='binding')
+        conditions=[]
+        for part in parts:
+            if compound:
+                contract(part,required=('column','values'),label='组合排除条件',owner=owner)
+            column,values=part['column'],part['values']
+            if (not isinstance(column,str) or not re.fullmatch('[A-Za-z]{1,3}',column)
+                    or column_index_from_string(column)>len(sheet.rows[source['header_row']-1])
+                    or not isinstance(values,list) or any(isinstance(v,(dict,list)) for v in values)):
+                raise ProgramError(f'{sheet.file}/{sheet.name} 排除列或条件无效',owner=owner,kind='binding')
+            conditions.append((column_index_from_string(column),{string(x) for x in values}))
+        if compound:
+            # A stored or model-edited object cannot smuggle in a second
+            # predicate without an exact source instruction and real columns.
+            from bonus_agent.rule_routing import literal_marker_groups
+            headers=sheet.header_values(source)
+            labels=[normalized(h) if h is not None else '' for h in headers]
+            def matches(tests):
+                return len(tests)==len(conditions) and all(
+                    n<=len(labels) and labels[n-1]==normalized(h) and labels.count(normalized(h))==1 and vals=={v}
+                    for (h,v),(n,vals) in zip(tests,conditions))
+            if not any(matches(tests) for tests,_ in literal_marker_groups(item['reason'])):
+                raise ProgramError(f'{sheet.file}/{sheet.name} 组合排除条件与实际表头或原文不一致',
+                                   owner=owner,kind='binding',rules=item['rules'])
+        filters.append((conditions,item['reason']))
+    return filters
+
+
+def physical_skip_reason(sheet,n,filters):
+    """Read the same row, including vertical merges and missing tail cells."""
+    width=len(sheet.rows[n-1])
+    for tests,reason in filters:
+        for index,values in tests:
+            cell=sheet.literal(n,index,merge='group') if index<=width else None
+            if string(cell) not in values:break
+        else:return reason
+    return None
+
+
 def read_datasets(catalog: Catalog, specs: dict, *, period, owner='scope_mapping'):
     """Build source-backed logical views, retaining actual physical evidence.
 
@@ -587,14 +638,8 @@ def read_datasets(catalog: Catalog, specs: dict, *, period, owner='scope_mapping
                     if type(a) is not int or type(b) is not int or not 1<=a<=b<=len(sheet.rows) or not section['reason']:
                         raise ProgramError(f'{name}/{sheet.id} 排除范围无效',owner=owner)
                     outside_by_sheet[sheet.id].append((a,b,section['reason'],source_number))
-                skip=[]
-                for filter_spec in src.get('skip',[]):
-                    contract(filter_spec,required=('column','values','reason','rules'),label=f'{name} 排除行',owner=owner)
-                    index=column_index_from_string(filter_spec['column'])
-                    if index>len(sheet.rows[h-1]) or not isinstance(filter_spec['values'],list) or not filter_spec['reason']:
-                        raise ProgramError(f'{name} 排除列/条件无实际依据',owner=owner)
-                    skip.append((index,{string(x) for x in filter_spec['values']},filter_spec['reason']))
-                used_columns=set(indices.values())|{v['index'] for v in pivots}|{i for i,_,_ in skip}
+                skip=physical_skip_filters(sheet,src,owner=owner)
+                used_columns=set(indices.values())|{v['index'] for v in pivots}|{i for tests,_ in skip for i,_ in tests}
                 # The physical table rectangle includes intervening columns,
                 # so incomplete real rows within the table are not silently
                 # lost because a key/amount is blank.
@@ -629,7 +674,7 @@ def read_datasets(catalog: Catalog, specs: dict, *, period, owner='scope_mapping
                     if all(v in (None,'') for v in raw):empty_rows+=1;continue
                     if span and not any(i<=len(raw) and raw[i-1] not in (None,'') for i in span):
                         unrelated[row_where]={'where':row_where,'reason':'所绑定的真实表列范围内没有数据；表外其他原件内容仍保留'};continue
-                    reason=next((reason for i,values,reason in skip if string(sheet.literal(n,i,merge='group') if i<=len(raw) else None) in values),None)
+                    reason=physical_skip_reason(sheet,n,skip) if skip else None
                     for pivot in pivots or [None]:
                         physical_column=pivot['column'] if pivot else projection
                         where=prefix+(physical_column+str(n) if physical_column else str(n))

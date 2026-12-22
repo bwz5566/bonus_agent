@@ -551,3 +551,41 @@ def test_native_factor_floor_protects_actual_mixed_fallback_clause_without_maski
     raw,_=read_schedules(cat,f['schedules']);a,b=raw.values()
     assert bracket(D('-.01'),a.steps)[1]==D('.7') and bracket(D(0),b.steps)[1]==D('.8')
     assert bracket(D('.05'),a.steps)[1]==D('.9') and bracket(D('.05'),b.steps)[1]==D(1)
+
+def test_wrong_physical_table_returns_reusable_feedback_for_this_rate_axis():
+    from bonus_agent.adaptive_compiler import AdaptiveCompiler
+    from bonus_agent.adaptive_sources import read_schedules
+
+    cat=Catalog([])
+    units={}
+    rules={}
+    for i,amount in [(1,'1.2'),(2,'1.8')]:
+        tid=f'T{i}'
+        cat.tables[tid]=ParameterTable(tid,'factors.docx',None,i,'检测系数按完整精度判档',
+            [['检测分数','检测系数'],['X≥95',amount],['80≤X<95','1.0'],['X<80','0.5']])
+        units[tid]={'table':tid,'row':2,'text':'X≥95 | '+amount}
+        rules['r'+str(i)]={'unit':tid,'quote':units[tid]['text'],'meaning':'系数','kind':'table','phase':'project_policy'}
+    attempts=[]
+    def request(task,data,prompt,validate,**kwargs):
+        sid,=data['required_schedule_ids']
+        table=data['actual_table']['table']
+        other='r2' if table=='T1' else 'r1'
+        reply={'schedules':{sid:{'bound_unit':'raw','rate_unit':'raw','method':'whole','negative':'error',
+                                 'below':'first','includes':[True,True,True],'rules':[other]}}}
+        with pytest.raises(ProgramError) as exc:validate(deepcopy(reply))
+        d=exc.value.diagnostic()
+        assert d['rules']==[other] and d['metric']==sid and d['owner']=='project_policy'
+        feedback=d['details']
+        assert feedback['failure_code']=='native_form_rule_ownership'
+        assert feedback['actual_layout']['table']==table
+        assert feedback['foreign_tables']=={other:rules[other]['unit']}
+        assert feedback['actual_form_rules']==data['program_contract']['actual_form_rule_ownership'][sid]
+        attempts.append(table)
+        reply['schedules'][sid]['rules']=feedback['actual_form_rules']
+        validate(reply)
+        return reply
+    compiled,covered=AdaptiveCompiler(cat,'2027-01',request,lambda *a:None,{})._compile_native_schedules('project_policy',rules,units)
+    assert set(attempts)=={'T1','T2'} and covered=={'r1','r2'}
+    schedules,_=read_schedules(cat,compiled['schedules'])
+    assert schedules['interval_T1_c2'].steps[-1][1]==D('1.2')
+    assert schedules['interval_T2_c2'].steps[-1][1]==D('1.8')

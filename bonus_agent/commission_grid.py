@@ -252,12 +252,63 @@ def monthly_scopes(catalog, index, policy):
     return scopes
 
 
+def grid_filter_values(catalog,index,quote,zero_quote):
+    """Use the one-column monthly operator only after proving equivalence.
+
+    A note about flags among zero-value sales does not license filtering
+    nonzero sales. A conjunction or sheet-dependent marker needs the full
+    source compiler, including when a previously accepted plan is replayed.
+    """
+    from openpyxl.utils import column_index_from_string
+    from bonus_agent.commission_sources import number
+    from bonus_agent.rule_routing import literal_marker_groups,normalized
+    from bonus_agent.adaptive_scope import _zero
+
+    require(_zero(zero_quote,set())=='销售金额','销售金额的筛选条件不等价于只排除零值，需要按原文编制')
+    periods=sorted(index['periods'])
+    selected=periods[0]+'~'+periods[-1]
+    groups=literal_marker_groups(quote,period=selected)
+    # A second instruction can narrow or expand an earlier one. This
+    # operator has only one value list, so never silently discard it.
+    for block in catalog.blocks.values():
+        text=block.get('active_text',block['text'])
+        if block.get('superseded_entirely') or text==quote:continue
+        if re.search(r'「[^」]+」列(?:值)?(?:为|等于|标记为)「',normalized(text)) and re.search(
+                r'不参与|不纳入|排除|例外|豁免|除外',text):
+            raise SourceOutsideGrid('还有另一条原文涉及标记筛选，需要逐条核对适用范围和组合条件。')
+    by_heading=defaultdict(set)
+    for tests,_ in groups:
+        require(len(tests)==1,'按月筛选无法表达必须同时满足的多列条件，需要按原文编制')
+        heading,value=tests[0]
+        by_heading[normalized(heading)].add(value)
+    zero_example=not groups
+    if zero_example:
+        example=re.search(r'包括([^"“「()]+)为["“「]([^"”」]+)["”」]的(?:行|记录)',normalized(quote))
+        require(example and _zero(quote,{(example[1],example[2])})=='销售金额',
+                '销售筛选含有附加条件或例外，不能只按一个标记排除')
+        by_heading[example[1]].add(example[2])
+    values=set().union(*by_heading.values())
+    require(len(values)>0,'销售筛选没有明确的标记')
+    for spec in index['source']['sales']:
+        sheet=catalog.sheet(spec)
+        col=column_index_from_string(spec['columns']['exclude'])
+        heading=normalized(sheet.header_label(spec,col,verify=True))
+        require(by_heading.get(heading)==values,
+                f'{sheet.file}/{sheet.name} 的「{heading}」与筛选原文所指的列或标记不一致，须分别绑定')
+        if zero_example:
+            for row,where,_ in sheet.records(spec,('month','amount','exclude')):
+                if (string(row.get('exclude')) in values and not pivot_label(row['month'])
+                        and month(row['month'],where) in index['periods']):
+                    require(number(row['amount'],where)==0,
+                            f'{where} 金额不为零。原文只在零金额行中提到该标记，不能直接按标记筛选。')
+    return values
+
+
 def signals(catalog, index):
     # Filter and FX/tenure are source-checked again after the model's proposal.
     filter_rule=rule(catalog,'剔除.*不参与核算','不参与核算.*剔除')
     amounts=rule(catalog,'销售金额为\\s*0.*不计算')
-    marks=set(re.findall(r'(?:判断为|列值为)[「“"]([^"”」]+)[」”"]',filter_rule['quote']))
-    require(marks, '销售排除标志未明确')
+    marks=grid_filter_values(catalog,index,filter_rule['quote'],amounts['quote'])
     evidence={'filter':filter_rule,'zero':amounts}
     policy={'filter':{'exclude_zero':True,'exclude_values':sorted(marks)}}
     scopes=monthly_scopes(catalog,index,policy)

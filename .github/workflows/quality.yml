@@ -40,6 +40,8 @@ jobs:
           tests/test_openwebui_uploader.py tests/test_openwebui_suggestion.py tests/test_deploy_agent_worker.py
           tests/test_execution_publication_integrity.py tests/test_source_workbook.py
           tests/test_source_formula.py tests/test_source_material_contract.py
+          tests/test_adaptive_population_closure.py
+          tests/test_adaptive_unit_contracts.py::test_wrong_physical_table_returns_reusable_feedback_for_this_rate_axis
   windows-publication:
     if: github.event_name == 'pull_request' || github.event_name == 'workflow_dispatch' || github.event_name == 'schedule'
     runs-on: windows-latest
