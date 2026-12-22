@@ -18,6 +18,7 @@ from openpyxl.utils import get_column_letter
 from bonus_core.engine.run import Result,NodeResult,ENGINE_VERSION
 from bonus_core.engine.commission import ZERO,rounded
 from bonus_agent.recovery import fingerprint
+from bonus_core.report.xlcalc import decimal_range_formula
 from bonus_agent.scenarios.identity import scheme_name
 from bonus_agent.commission_report_sources import build_report_sources, inline_role_slots, REFERENCE_LABELS, REFERENCE_KINDS
 
@@ -26,7 +27,8 @@ REPORT_FORMAT_VERSION='commission-workpaper-v2'
 
 
 def report_profile():
-    paths=(Path(__file__),Path(__file__).with_name('commission_report_sources.py'))
+    paths=(Path(__file__),Path(__file__).with_name('commission_report_sources.py'),
+           Path(__file__).parent.parent/'bonus_core'/'report'/'xlcalc.py')
     return hashlib.sha256(b''.join(p.read_bytes() for p in paths)).hexdigest()
 
 
@@ -230,6 +232,22 @@ def write_workbook(path,basis,settlement,specs,state,*,catalog,report_metadata=N
             sales_range=f"'提成奖核算底稿'!$L$2:$L${row_end}"
             header(reference_data,['指标类型','匹配对象','核算月份','原始金额/比例','原文状态','实际来源位置'],[20,55,16,23,35,85])
             ref_r=1;ref_ranges={}
+            aggregate_modes = defaultdict(int)
+            def combined(span, values, *masks):
+                expr, mode = decimal_range_formula(span,values,criteria=masks)
+                aggregate_modes[mode] += 1
+                return expr
+
+            # Keep the actual formula selection (region, period, customer).
+            # Only the choice of decimal scale comes from these input groups.
+            sales = defaultdict(list)
+            actuals = defaultdict(list)
+            measure = 'sales' if specs['coefficient_policy']['achievement_amount']=='actual' else 'base'
+            for key, obj in basis['projects'].items():
+                customer = report_inputs['projects'][key]['customer_key']
+                sales[customer].append(obj['sales'])
+                actuals['customer',customer].append(obj[measure])
+                actuals['region',obj['month'] if monthly else None,obj['region']].append(obj[measure])
             def write_reference_group(group,kind,entity,records):
                 nonlocal ref_r
                 if not records:return
@@ -252,7 +270,9 @@ def write_workbook(path,basis,settlement,specs,state,*,catalog,report_metadata=N
                 group=(kind,entity)
                 if group not in ref_ranges:return '=""'
                 rng=ref_range(group)
-                if report_inputs['policies'][kind]=='sum':return f'=IF(COUNT({rng})=0,"",SUM({rng}))'
+                if report_inputs['policies'][kind]=='sum':
+                    expr = combined(rng,(rec.get('amount') for rec in report_inputs['groups'][group]))
+                    return f'=IF(COUNT({rng})=0,"",{expr})'
                 # The verified unique budget/margin can have identical duplicate
                 # records. Display all; conflicting edits must not average them.
                 return f'=IF(COUNT({rng})=0,"",IF(MIN({rng})=MAX({rng}),MAX({rng}),NA()))'
@@ -268,16 +288,21 @@ def write_workbook(path,basis,settlement,specs,state,*,catalog,report_metadata=N
                 return f'=IF({test},"欠款","正常")'
             header(history_months,['客户归一键','实际出货月份','实际销售额','有效出货月份标志','来源/范围'],[28,18,23,20,75])
             hist_r=1;hist_ranges={}
+            shipped = defaultdict(list)
             for customer in report_inputs['customers']:
                 start=hist_r+1
                 for when,records in sorted(report_inputs['history'].get(customer,{}).items()):
                     n=hist_r+1;rng=ref_range(('history',customer,when))
                     history_months.write_row(hist_r,0,[customer,when])
-                    formula(history_months,hist_r,2,f'=SUM({rng})',sum((r['amount'] for r in records),ZERO),fmt_prec)
+                    amounts = [rec['amount'] for rec in records]
+                    shipped[customer].append(sum(amounts,ZERO))
+                    formula(history_months,hist_r,2,'='+combined(rng,amounts),shipped[customer][-1],fmt_prec)
                     formula(history_months,hist_r,3,f'=--(SUMPRODUCT(--ISNUMBER({rng}),--({rng}<>0))>0)',1)
                     value(history_months,hist_r,4,rng);hist_r+=1
                 n=hist_r+1;history_months.write_row(hist_r,0,[customer,customer[:6] if monthly else state['period']])
-                formula(history_months,hist_r,2,f'=SUMPRODUCT(--EXACT({customer_keys},A{n}),{sales_range})',report_inputs['current_sales'][customer],fmt_prec)
+                shipped[customer].append(report_inputs['current_sales'][customer])
+                expr = combined(sales_range,sales[customer],f'--EXACT({customer_keys},A{n})')
+                formula(history_months,hist_r,2,'='+expr,shipped[customer][-1],fmt_prec)
                 formula(history_months,hist_r,3,f'=--(SUMPRODUCT(--EXACT({customer_keys},A{n}))>0)',1)
                 value(history_months,hist_r,4,'当期实际销售：按项目来源客户与主表销售金额重新汇总');hist_r+=1
                 hist_ranges[customer]=(start,hist_r)
@@ -311,14 +336,19 @@ def write_workbook(path,basis,settlement,specs,state,*,catalog,report_metadata=N
                 formula(project,i,14,f'=IF(M{n}=0,"",N{n}/M{n})',row['tier']/row['base'] if row['base'] else None,fmt_rate)
                 customer=report_inputs['projects'][key]['customer_key'];sales_col='L' if specs['coefficient_policy']['achievement_amount']=='actual' else 'M'
                 amount_range=f'${sales_col}$2:${sales_col}${row_end}'
-                month_filter=f'--($B$2:$B${row_end}=B{n}),' if monthly else ''
-                formula(project,i,15,f'=SUMPRODUCT(--EXACT({region_keys},I{n}),{month_filter}{amount_range})',row['region_actual'],fmt_money)
-                formula(project,i,19,f"=SUMPRODUCT(--EXACT({customer_keys},'项目来源'!D{n}),{amount_range})",row['customer_actual'],fmt_money)
+                masks = [f'--EXACT({region_keys},I{n})']
+                if monthly:
+                    masks.append(f'--($B$2:$B${row_end}=B{n})')
+                region_values = actuals['region',row['month'] if monthly else None,row['region']]
+                formula(project,i,15,'='+combined(amount_range,region_values,*masks),row['region_actual'],fmt_money)
+                expr = combined(amount_range,actuals['customer',customer],f"--EXACT({customer_keys},'项目来源'!D{n})")
+                formula(project,i,19,'='+expr,row['customer_actual'],fmt_money)
                 region=(row['month']+'|' if monthly else '')+row['region']
                 for c,k,entity in [(16,'region_budget',region),(20,'customer_budget',customer),(23,'gross',key),(28,'stock',customer),(31,'overdue',customer)]:
                     formula(project,i,c,reference_formula(k,entity),row[k],fmt_rate if k=='gross' else fmt_money)
                 hs,he=hist_ranges[customer]
-                formula(project,i,25,f"=SUM('历史出货月汇总'!$C${hs}:$C${he})",row['history_sum'],fmt_money)
+                span = f"'历史出货月汇总'!$C${hs}:$C${he}"
+                formula(project,i,25,'='+combined(span,shipped[customer]),row['history_sum'],fmt_money)
                 hist_count=f"=SUM('历史出货月汇总'!$D${hs}:$D${he})" if specs['coefficient_policy']['history_months']=='nonzero' else f'=VALUE(RIGHT(B{n},2))'
                 formula(project,i,26,hist_count,row['history_months'])
                 for c,expr,k in [(17,f'IF(OR(NOT(ISNUMBER(Q{n})),Q{n}=0),"",P{n}/Q{n})','region_ratio'),(21,f'IF(OR(NOT(ISNUMBER(U{n})),U{n}=0),"",T{n}/U{n})','customer_ratio'),
@@ -518,6 +548,7 @@ def write_workbook(path,basis,settlement,specs,state,*,catalog,report_metadata=N
                 if formulas['角色分配']['H2'].data_type!='f':raise ValueError('Excel 角色明细缺公式')
         finally:formulas.close()
         target.replace(path)
-        return {'format':REPORT_FORMAT_VERSION,'export_profile':report_profile(),'verified_formulas':sum(map(len,formula_cells.values())),'project_columns':len(headers),'role_slots':len(slots),'reference_records':ref_r-1,'history_month_rows':hist_r-1,'people':len(settlement['people']) if settlement else 0}
+        return {'format':REPORT_FORMAT_VERSION,'export_profile':report_profile(),'verified_formulas':sum(map(len,formula_cells.values())),
+                'decimal_aggregates':aggregate_modes['scaled'],'split_aggregates':aggregate_modes['split'],'project_columns':len(headers),'role_slots':len(slots),'reference_records':ref_r-1,'history_month_rows':hist_r-1,'people':len(settlement['people']) if settlement else 0}
     finally:
         target.unlink(missing_ok=True)

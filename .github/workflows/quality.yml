@@ -45,6 +45,13 @@ jobs:
           tests/test_source_formula.py tests/test_source_material_contract.py
           tests/test_adaptive_population_closure.py
           tests/test_query_match_feedback.py tests/test_unique_query_evidence.py
+          tests/test_commission_formula_readback.py
+          tests/test_adaptive_report_contracts.py::test_exported_amounts_recompute_at_true_decimal_boundaries
+          tests/test_adaptive_report_contracts.py::test_exported_equality_obeys_case_and_value_kind
+          tests/test_adaptive_report_contracts.py::test_report_formula_does_not_execute_an_inapplicable_branch
+          tests/test_adaptive_report_contracts.py::test_export_refuses_a_changed_formula_even_with_a_correct_cache
+          tests/test_adaptive_report_contracts.py::test_range_math_preserves_refunds_precision_and_free_edits
+          tests/test_adaptive_report_contracts.py::test_new_report_builder_cannot_reuse_a_receipt_with_stale_formula_rules
           tests/test_adaptive_unit_contracts.py::test_binding_reuses_only_typed_month_literals_and_validates_all_rows
           tests/test_award_plan_properties.py
           tests/test_goal_award.py::test_goal_workbook_header_units_reach_the_formula_review_and_export

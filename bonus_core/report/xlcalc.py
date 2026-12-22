@@ -167,6 +167,58 @@ def _num(v) -> float:
     raise XlErr("#VALUE!")
 
 
+def decimal_range_formula(span, values, *, average=False, criteria=()):
+    """Preserve the units of an Excel range, including refunds and mixed scales.
+
+    The input values only establish scale and capacity. The result always
+    comes from workbook cells, never a stored total. Criteria are existing
+    Excel array masks which must also be applied to the precision check.
+    """
+    if average and criteria:
+        raise ValueError("An average requires its actual unfiltered range")
+    prefix = ''.join(f'{mask},' for mask in criteria)
+    def total(term):
+        return f'SUMPRODUCT({prefix}{term})'
+
+    ordinary = total(span) if criteria else f'{"AVERAGE" if average else "SUM"}({span})'
+    places = count = 0
+    magnitude = Decimal(0)
+    for value in values:
+        if value is None:
+            continue
+        amount = value if isinstance(value, Decimal) else Decimal(str(value))
+        if not amount.is_finite():
+            raise ValueError("合计中出现非有限数字，请核实原始金额")
+        count += 1
+        if not amount:
+            continue
+        _, digits, exponent = amount.as_tuple()
+        # normalize() would round the value under the ambient context.
+        last = len(digits)
+        while exponent < 0 and not digits[last-1]:
+            exponent += 1
+            last -= 1
+        places = max(places, -exponent)
+        magnitude += amount.copy_abs()
+    if count < 2 or not places:
+        return ordinary, 'ordinary'
+    divisor = f'/COUNT({span})' if average else ''
+    if places > 15 or magnitude.scaleb(places) >= 10**15:
+        # Scaling the full range to integers would exceed the significant
+        # digits available in Excel. Retain live formulas and sum small
+        # remainders separately instead of discarding them or the formulas.
+        units = f'TRUNC({span})'
+        fractions = total(f'{span}-{units}')
+        return f'({total(units)}+{fractions}){divisor}', 'split'
+
+    factor = 10 ** places
+    whole = total(f'ROUND({span}*{factor},0)')
+    # Do not apply an old precision policy to later manual edits with extra
+    # fractional digits. Such edits still need a new program review.
+    changed = total(f'ABS({span}-ROUND({span},{places}))')
+    return f'IF({changed}>0,{ordinary},{whole}/{factor}{divisor})', 'scaled'
+
+
 def _round(x: float, n: int) -> float:
     q = Decimal(1).scaleb(-n)
     return float(Decimal(format(x, ".15g")).quantize(q, ROUND_HALF_UP))   # Excel 按 15 位有效数字四舍五入（远离 0）

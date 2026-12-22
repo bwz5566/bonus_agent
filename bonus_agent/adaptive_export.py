@@ -23,6 +23,7 @@ from openpyxl.utils import get_column_letter
 from openpyxl.utils.datetime import to_excel
 
 from bonus_agent.recovery import fingerprint
+from bonus_core.report.xlcalc import decimal_range_formula
 from bonus_core.data.period import Period
 from bonus_core.engine.adaptive import ProgramError,contract,names
 from bonus_agent.adaptive_report_layout import validate_display_expr,display_value,normalize_field_source,norm as report_norm
@@ -152,11 +153,20 @@ def _basis_format(state):
     return FORMAT
 
 
+def _formula_profile(state):
+    if _basis_format(state) == FORMAT:
+        from bonus_agent.commission_report import adaptive_report_profile
+        return adaptive_report_profile()
+    from bonus_agent.commission_export import report_profile
+    return report_profile()
+
+
 def basis_report_receipt(path,state,proof):
     """Record a successfully read-back preapproval workpaper, not an approval."""
     from bonus_agent import case as cs
     if proof.get('format')!=_basis_format(state) or proof.get('people')!=0:raise ProgramError('预核算报表回读凭据不完整',owner='export')
-    return {'version':1,**_basis_report_version(state),'sha256':cs.sha256(path),'readback':proof}
+    return {'version':1,**_basis_report_version(state),'sha256':cs.sha256(path),
+            'readback':proof,'formula_profile':_formula_profile(state)}
 
 
 def can_reuse_basis_report(path,state):
@@ -172,7 +182,8 @@ def can_reuse_basis_report(path,state):
         proof=receipt.get('readback') or {}
         return (receipt.get('version')==1 and state.get('receipts',{}).get('basis_review',{}).get('status')=='PASS'
                 and all(receipt.get(k)==v for k,v in _basis_report_version(state).items())
-            and proof.get('format')==_basis_format(state) and proof.get('people')==0
+                and proof.get('format')==_basis_format(state) and proof.get('people')==0
+                and receipt.get('formula_profile') == _formula_profile(state)
                 and Path(path).is_file() and cs.sha256(path)==receipt.get('sha256'))
     except (KeyError,TypeError,ValueError,OSError):return False
 
@@ -261,6 +272,24 @@ def _excel_category(x,value):
     return f'AND(ISTEXT({x}),EXACT({x},{v}))'
 
 
+def _excel_equal(left, right):
+    # Excel '=' alone compares text without regard to case. It also treats
+    # a reference to an empty cell as the number zero.
+    return (f'AND(ISBLANK({left})=ISBLANK({right}),TYPE({left})=TYPE({right}),'
+            f'IF(ISTEXT({left}),EXACT({left},{right}),{left}={right}))')
+
+
+def _conditional(op, args):
+    # A balanced tree still evaluates left to right, without requiring a
+    # separate level of nested IF for every guarded condition.
+    if len(args) == 1:
+        return args[0]
+    middle = len(args)//2
+    left = _conditional(op,args[:middle])
+    right = _conditional(op,args[middle:])
+    return f'IF({left},{right},FALSE)' if op=='and' else f'IF({left},TRUE,{right})'
+
+
 def _excel_schedule(v,schedule,output):
     bands=schedule['bands'];method=schedule['method'];rate=bands[0][1]
     for low,r,inc in bands[1:]:rate=f'IF({v}{">=" if inc else ">"}{low},{r},{rate})'
@@ -290,13 +319,23 @@ def excel_expr(expr,refs,params,schedules,queries,period,fields=None):
         # Calendar-month keys are written as YYYYMM text; Excel's YEAR or
         # MONTH on that text is not the same as the engine's date parser.
         def calendar(x):return f'IF(AND(ISTEXT({x}),LEN({x})=6),DATE(VALUE(LEFT({x},4)),VALUE(RIGHT({x},2)),1),{x})'
-        binary={'add':'+','sub':'-','mul':'*','div':'/','eq':'=','ne':'<>','lt':'<','le':'<=','gt':'>','ge':'>='}
+        if op in ('eq','ne'):
+            if any(x is None for x in expr['args']):
+                test = f'({a[1] if expr["args"][0] is None else a[0]}="")'
+            else:
+                test = _excel_equal(*a)
+            return test if op == 'eq' else f'NOT({test})'
+        if op in ('and','or'):
+            # AND and OR in Excel evaluate every argument, even the ones
+            # protected by an earlier denominator or null guard in the DSL.
+            return _conditional(op,a)
+        binary={'add':'+','sub':'-','mul':'*','div':'/','lt':'<','le':'<=','gt':'>','ge':'>='}
         if op in binary:return '('+binary[op].join(a)+')'
         if op=='date':
             from bonus_core.engine.adaptive import iso_date_literal
             return literal(iso_date_literal(expr['args'][0]))
         if op=='neg':return '(-'+a[0]+')'
-        if op in ('abs','min','max','round','if','and','or','not'):return op.upper()+'('+','.join(a)+')'
+        if op in ('abs','min','max','round','if','not'):return op.upper()+'('+','.join(a)+')'
         if op in ('year','month'):return op.upper()+'('+calendar(a[0])+')'
         if op=='year_month':return f'TEXT({calendar(a[0])},"yyyymm")'
         if op=='coalesce':
@@ -306,7 +345,7 @@ def excel_expr(expr,refs,params,schedules,queries,period,fields=None):
         if op=='is_missing':return f'({a[0]}="")'
         if op=='in':
             if len(a)==1:return 'FALSE'
-            return 'OR('+','.join(f'AND(TYPE({a[0]})=TYPE({x}),IF(ISTEXT({a[0]}),EXACT({a[0]},{x}),{a[0]}={x}))' for x in a[1:])+')'
+            return 'OR('+','.join(_excel_equal(a[0],x) for x in a[1:])+')'
         if op=='months_between':
             start,end=map(calendar,a)
             return f'((YEAR({end})-YEAR({start}))*12+MONTH({end})-MONTH({start}))'
@@ -465,7 +504,10 @@ def write_adaptive_workbook(path,basis,settlement,state,*,layout=None,record_det
             count=max((len(role_groups[(k,rid)]) for k in order),default=0)
             slots.extend((rid,i,r['label']+(str(i+1) if count>1 else '')) for i in range(count))
     if 1+len(cols)+2*len(slots)+bool(settlement)>16384:raise ProgramError('报表列数超出Excel容量，不截断数据',owner='export')
-    formula_expected=[];required_formula_cells={};project_rows={};person_rows=[];fallbacks=[];summary_checks={};inline_checks={};group_checks=[]
+    formula_expected = defaultdict(dict)
+    mandatory_count = decimal_aggregates = 0
+    split_totals = []
+    project_rows={};person_rows=[];fallbacks=[];summary_checks={};inline_checks={};group_checks=[]
     mandatory_scalar_checks=0;monthly_checks={};month_project_rows=[];month_role_rows=[];audit_rows=[];review_mode_rows=[]
     try:
         # Trace sheets can contain hundreds of thousands of physical rows.
@@ -518,8 +560,13 @@ def write_adaptive_workbook(path,basis,settlement,state,*,layout=None,record_det
                 elif isinstance(v,date):cache=to_excel(v);fmt=datefmt
                 elif v is None:cache=''
                 else:cache=v
-                ws.write_formula(r,c,'='+expr,fmt,cache);formula_expected.append((ws.name,r,c))
-                if mandatory:required_formula_cells[(ws.name,r,c)]='='+expr
+                nonlocal mandatory_count
+                planned = formula_expected[ws.name]
+                if (r,c) in planned:
+                    raise ProgramError(f'Excel {ws.name}!{get_column_letter(c+1)}{r+1} 重复写入公式',owner='export',kind='check')
+                planned[r,c] = '=' + expr
+                mandatory_count += int(mandatory)
+                ws.write_formula(r,c,planned[r,c],fmt,cache)
             def metric_value(ws,r,c,expr,raw,loc,fmt=None,*,requirement=None,leaves=None,money_digits=None):
                 nonlocal mandatory_scalar_checks
                 try:
@@ -581,7 +628,7 @@ def write_adaptive_workbook(path,basis,settlement,state,*,layout=None,record_det
             for ri,key in enumerate(order,1):project_rows[key]=ri
             contribution_refs={}
             def render_queries(key,p,refs,pool,leaves=None):
-                nonlocal qr,queries
+                nonlocal qr,queries,decimal_aggregates
                 qs={}
                 for name,traces in p['traces'].items():
                     for t in traces:
@@ -618,8 +665,15 @@ def write_adaptive_workbook(path,basis,settlement,state,*,layout=None,record_det
                             elif agg=='count':e=f'COUNT({span})'
                             elif agg=='count_distinct':e=f'SUM({_range(queries.name,first,qr-1,4)})'
                             elif agg=='unique':e=_ref(queries.name,first,3)
-                            else:e=f'{agg.upper() if agg!="avg" else "AVERAGE"}({span})'
-                        formula(queries,qr,3,e,result);qs[fingerprint(q)]=_ref(queries.name,qr,3)
+                            elif agg in ('sum','avg'):
+                                e, mode = decimal_range_formula(span,(v['value'] for v in t['items']),average=agg=='avg')
+                                decimal_aggregates += int(mode == 'scaled')
+                                if mode == 'split':
+                                    split_totals.append(f'{queries.name}!D{qr+1}')
+                                    value(queries,qr,5,f'匹配 {t["selected"]} 行。原值小数位多，按整数和小数部分别求和，保留明细公式。')
+                            else:e=f'{agg.upper()}({span})'
+                        formula(queries,qr,3,e,result)
+                        qs[fingerprint(q)]=_ref(queries.name,qr,3)
                         if leaves is not None:leaves[qs[fingerprint(q)]]=result
                         if shared:shared_query_refs[query_sig]=qs[fingerprint(q)]
                         qr+=1
@@ -990,30 +1044,39 @@ def write_adaptive_workbook(path,basis,settlement,state,*,layout=None,record_det
         finally:cached.close()
         formulas=load_workbook(target,read_only=True,data_only=False)
         try:
-            # Scan each sheet once rather than quadratic per-cell streaming.
-            required=defaultdict(set)
-            for s,r,c in formula_expected:required[s].add((r,c))
-            for name,required_cells in required.items():
-                seen=set()
-                for ri,row in enumerate(formulas[name].iter_rows()):
-                    for ci,cell in enumerate(row):
-                        if (ri,ci) in required_cells and cell.data_type=='f':
-                            seen.add((ri,ci))
-                            expected=required_formula_cells.get((name,ri,ci))
-                            if expected is not None and cell.value!=expected:
-                                raise ProgramError(f'Excel {name}!{cell.coordinate} 的实际公式与已验证公式不同',owner='export',kind='check',
-                                    details={'failure_code':'report_formula_mismatch','actual':cell.value,'expected':expected})
-                if seen!=required_cells:raise ProgramError(f'Excel {name} 实际公式缺失',owner='export')
+            # Compare the actual expressions, including optional calculations
+            # and source queries. A plausible cached amount cannot prove that
+            # Excel will use the intended formula or reference.
+            formula_count = sum(map(len, formula_expected.values()))
+            checked = 0
+            for name, planned in formula_expected.items():
+                for ri, row in enumerate(formulas[name].iter_rows()):
+                    for ci, cell in enumerate(row):
+                        expected = planned.pop((ri,ci), None)
+                        actual = cell.value if cell.data_type == 'f' else None
+                        if actual != expected:
+                            loc = f'{name}!{get_column_letter(ci+1)}{ri+1}'
+                            raise ProgramError(f'Excel {loc} 的公式或引用位置与核验计划不一致，已停止替换原报表。',
+                                owner='export',kind='check',location=loc,
+                                details={'failure_code':'report_formula_mismatch','actual':actual,'expected':expected})
+                        checked += int(expected is not None)
+                if planned:
+                    ri,ci = min(planned)
+                    loc = f'{name}!{get_column_letter(ci+1)}{ri+1}'
+                    raise ProgramError(f'Excel {loc} 缺少已计划的公式，已停止替换原报表。',owner='export',kind='check',
+                        location=loc,details={'failure_code':'report_formula_mismatch','expected':planned[ri,ci]})
         finally:formulas.close()
         target.replace(path)
-        return {'format':FORMAT,'formula_count':len(formula_expected),'program_value_count':len(fallbacks),'projects':len(order),'people':len(person_rows),
+        return {'format':FORMAT,'formula_count':formula_count,'formula_readback':checked,
+                'decimal_aggregates':decimal_aggregates,'split_aggregates':len(split_totals),
+                'split_examples':split_totals[:10],'program_value_count':len(fallbacks),'projects':len(order),'people':len(person_rows),
                 'audit_receipt_rows':len(review_mode_rows),'repair_plan_rows':len(audit_rows),
                 **({'report_contract_version':REPORT_CONTRACT_VERSION,'report_contract_digest':fingerprint(requirements),
                     'semantic_bindings_checked':len(requirements['bindings'])+len(source_projections),
                     **({'raw_source_projection_columns':len(source_projections),'raw_source_projection_cells':len(source_projections)*len(order),
                         'raw_source_projection_traces':len(projection_trace),'raw_source_projection_readback':'PASS'} if source_projections else {}),
                     'mandatory_formula_checks':mandatory_scalar_checks,
-                    'mandatory_formula_readback':len(required_formula_cells),'monthly_blocks':len(monthly),
+                    'mandatory_formula_readback':mandatory_count,'monthly_blocks':len(monthly),
                     'monthly_project_rows':len(month_project_rows),'monthly_role_rows':len(month_role_rows),
                     'report_corrections':report_changes} if requirements is not None else {})}
     finally:target.unlink(missing_ok=True)

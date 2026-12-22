@@ -321,6 +321,202 @@ def test_month_groups_partition_actual_contributions_without_changing_final_pers
     assert fingerprint((b,s))==before
 
 
+def export_edge_cases(path):
+    series = {
+        "tenths": ["0.1"] * 1000,
+        "cents": ["0.01"] * 10000,
+        "below": ["99.9999999999"],
+        "above": ["100.0000000001"],
+        "mixed": ["5000000000.2", "99.9", "-5000000000.1"],
+        "refund": ["-1.25", "101.25"],
+        "precise": ["12345678.9012345", "-12345678.9012345", "99.999999999", "0.000000001"],
+    }
+    fields = {"contract": {"kind": "id"}, "amount": {"kind": "money"}}
+    records = tuple(Record({"contract": code, "amount": D(x)}, f"list/{code}!{i}")
+                    for code, items in series.items() for i, x in enumerate(items, 2))
+    tables = {tag: Schedule(((D(0), D('0.1'), True), (D(100), D('0.2'), inc)),
+                           method='whole', negative='signed', below='first')
+              for tag, inc in [('lower', True), ('upper', False)]}
+    proofs = {tag: {'kind':'schedule', 'method': t.method, 'negative':t.negative, 'below':t.below, 'rules':[],
+                    'bands':[{'label':str(lo),'lower':lo,'rate':rate,'inclusive':inc,
+                              'band_source':f'policy!A{i}','rate_source':f'policy!B{i}', 'rules':[]}
+                             for i,(lo,rate,inc) in enumerate(t.steps,2)]}
+              for tag,t in tables.items()}
+    metrics = {
+        'sum':metric('原始销售额', {'query': {'dataset':'$project','aggregate':'sum','match':{},
+                      'value':{'field':'amount'},'empty':'error','nulls':'error'}}),
+        'incl':metric('含下限的档位',{'tier':{'schedule':'lower','value':ref('sum'),'output':'rate'}}),
+        'excl':metric('不含下限的档位',{'tier':{'schedule':'upper','value':ref('sum'),'output':'rate'}}),
+        'case':metric('区分大小写',op('if',op('eq',{'key':'contract'},'TENTHS'),99,0)),
+        'guard':metric('零分母保护',op('if',op('and',op('ne',ref('sum'),100),
+                       op('gt',op('div',1,op('sub',ref('sum'),100)),1)),1,0)),
+        'gross':metric('合计',op('add',op('mul',ref('incl'),1000),ref('case'))),
+        'alloc':metric('可分配',op('round',ref('gross'),2)),
+    }
+    pop={'dataset':'lines','keys':['contract'],'where':True,'rules':[]}
+    funding={'total':'gross','payable':'gross','alloc':'alloc','destinations':{},
+             'labels':{'total':'合计','alloc':'可分配'},'summary_digits':2,'rules':[]}
+    inputs=Inputs({'lines':Dataset(fields,records)},schedules=tables,parameter_evidence=proofs)
+    program=CalculationProgram(inputs,{'population':pop,'metrics':metrics,'funding':funding},'2027-01')
+    basis=program.basis()
+    state={'adaptive_basis_contract':{'parts':{'scope_mapping':{'population':pop,'datasets':{'lines':{'fields':fields}}},
+           'project_policy':{'metrics':metrics}},'clause_proposals':{}},
+           'period':'2027-01','profile':'fixture','identity':'fixture','receipts':{},'specs':{},
+           'basis_digest':fingerprint(basis)}
+    proof=write_adaptive_workbook(path,basis,None,state)
+    return proof, basis
+
+
+def test_exported_amounts_recompute_at_true_decimal_boundaries(tmp_path):
+    path = tmp_path / 'thresholds.xlsx'
+    proof, basis = export_edge_cases(path)
+    assert proof['program_value_count'] == 0
+    # Replay from the actual formulas and their physical sources, without caches.
+    wb = load_workbook(path, data_only=False)
+    try:
+        sheet = wb.worksheets[0]
+        engine = Book(wb)
+        for row in range(2, 2 + len(basis['projects'])):
+            actual = [engine.value(sheet.title, f'{col}{row}') for col in 'CDEFGHI']
+            expected = basis['projects'][sheet[f'A{row}'].value]['metrics']
+            assert actual == [float(expected[key]) for key in ('sum','incl','excl','case','guard','gross','alloc')]
+        # Recent Python releases compensate float sums, some supported Excel
+        # releases do not. Check that the safe aggregation actually reached disk.
+        assert proof['decimal_aggregates'] >= 3
+        assert proof['split_aggregates'] == 1
+        assert proof['formula_readback'] == proof['formula_count']
+    finally:
+        wb.close()
+
+
+@pytest.mark.parametrize('letter', ['eq', 'ne', 'in'])
+@pytest.mark.parametrize('left,right', [('Aa', 'aa'), ('aa', 'aa'), ('1', 1), (True, 1), (1, 1.0), (False, False)])
+def test_exported_equality_obeys_case_and_value_kind(letter, left, right):
+    w=Workbook()
+    try:
+        sh=w.active
+        sh['A1']=left
+        sh['B1']=right
+        expr=op(letter,ref('a'),ref('b'))
+        sh['C1']='='+excel_expr(expr,{('ref','a'):'A1',('ref','b'):'B1'},{},{},{},'2027-01')
+        expected=type(left) is type(right) and left==right or type(left) is int and type(right) is float and left==right
+        assert Book(w).value(sh.title,'C1') is (not expected if letter=='ne' else expected)
+    finally:
+        w.close()
+
+
+@pytest.mark.parametrize('name,first', [('and',False),('or',True)])
+def test_report_formula_does_not_execute_an_inapplicable_branch(name,first):
+    expr=op(name,first,op('gt',op('div',1,0),0))
+    w=Workbook()
+    try:
+        sh=w.active
+        sh['A1']='='+excel_expr(expr,{},{},{},{},'2027-01')
+        assert Book(w).value(sh.title,'A1') is first
+    finally:
+        w.close()
+
+
+@pytest.mark.parametrize('target', ['核算汇总','计算查询'])
+def test_export_refuses_a_changed_formula_even_with_a_correct_cache(tmp_path,monkeypatch,target):
+    from xlsxwriter.worksheet import Worksheet
+    write=Worksheet.write_formula
+    changed=[]
+    def inject(self,row,col,expr,*args,**kwargs):
+        if self.name==target and not changed:
+            changed.append((row,col))
+            expr='=13+42'
+        return write(self,row,col,expr,*args,**kwargs)
+    monkeypatch.setattr(Worksheet,'write_formula',inject)
+    basis,_,state,_=example_report()
+    output=tmp_path/'previous.xlsx'
+    output.write_bytes(b'previous approved file')
+    with pytest.raises(ProgramError) as caught:
+        write_adaptive_workbook(output,basis,None,state)
+    assert changed and caught.value.owner=='export'
+    assert caught.value.details['failure_code']=='report_formula_mismatch'
+    assert target in str(caught.value)
+    assert output.read_bytes()==b'previous approved file'
+
+
+@pytest.mark.parametrize('average', [False, True])
+@pytest.mark.parametrize('numbers,method', [
+    (['0.0100', '99.99', '-10.2'], 'scaled'),
+    (['7', '8.00', '-4'], 'ordinary'),
+    (['12345678.9012345', '-12345678.9', '4.123456789'], 'split'),
+    (['0.000000000000000123', '0.000000000000000321'], 'split'),
+])
+def test_range_math_preserves_refunds_precision_and_free_edits(numbers, method, average):
+    from bonus_core.report.xlcalc import decimal_range_formula
+    amounts=list(map(D,numbers))
+    formula,mode=decimal_range_formula(f'A1:A{len(amounts)}', amounts, average=average)
+    assert mode==method
+    wb=Workbook()
+    try:
+        sh=wb.active
+        for i,value in enumerate(amounts,1):
+            sh[f'A{i}']=float(value)
+        sh['B1']='='+formula
+        for edit in [False,True]:
+            if edit:
+                amounts[0]=D('0.0123456')
+                sh['A1']=float(amounts[0])
+            got=Book(wb).value(sh.title,'B1')
+            expected=float(sum(amounts)/(len(amounts) if average else 1))
+            assert got==pytest.approx(expected,rel=1e-13,abs=2e-9 if abs(expected)>1 else 1e-24)
+    finally:
+        wb.close()
+
+
+def test_new_report_builder_cannot_reuse_a_receipt_with_stale_formula_rules(tmp_path,monkeypatch):
+    from bonus_agent import adaptive_export as export
+    _,_,state,_=example_report()
+    from bonus_agent.commission_chain import ADAPTIVE_MODE
+    state.update(files={'orders.xlsx':fingerprint('source')}, mode=ADAPTIVE_MODE)
+    state['receipts']['basis_review']={'status':'PASS'}
+    path=tmp_path/'basis.xlsx'
+    path.write_bytes(b'same bytes')
+    proof={'format':export.FORMAT,'people':0}
+    monkeypatch.setattr(export,'_formula_profile',lambda state:'first')
+    state['basis_report_receipt']=export.basis_report_receipt(path,state,proof)
+    assert export.can_reuse_basis_report(path,state)
+    monkeypatch.setattr(export,'_formula_profile',lambda state:'second')
+    assert not export.can_reuse_basis_report(path,state)
+    state['basis_report_receipt'].pop('formula_profile')
+    assert not export.can_reuse_basis_report(path,state)
+
+
+def test_native_excel_recomputes_the_decimal_boundary_fixture(tmp_path):
+    """Opt in on Windows with local Excel and pywin32. Never open a live case."""
+    import os
+    if os.environ.get('BONUS_TEST_EXCEL')!='1':
+        pytest.skip('Set BONUS_TEST_EXCEL=1 for a separate local Excel instance')
+    import win32com.client
+    path=tmp_path/'synthetic.xlsx'
+    _,basis=export_edge_cases(path)
+    excel=win32com.client.DispatchEx('Excel.Application')
+    try:
+        excel.Visible=False
+        excel.AutomationSecurity=3
+        excel.DisplayAlerts=False
+        excel.EnableEvents=False
+        assert excel.Workbooks.Count==0
+        w=excel.Workbooks.Open(str(path.resolve()),UpdateLinks=0,ReadOnly=True,AddToMru=False)
+        try:
+            assert w.ReadOnly and not w.LinkSources(1) and not w.Connections.Count
+            excel.CalculateFullRebuild()
+            assert excel.CalculationState==0
+            data=w.Worksheets(1).Range(f"A2:I{1+len(basis['projects'])}").Value2
+            assert len(data)==len(basis['projects'])
+            for identity,_,*values in data:
+                source=basis['projects'][identity]['metrics']
+                assert values==[float(source[k]) for k in ('sum','incl','excl','case','guard','gross','alloc')]
+        finally:
+            w.Close(SaveChanges=False)
+    finally:
+        excel.Quit()
+
+
 def test_unmatched_excel_route_is_error_not_default_schedule():
     from bonus_core.report.xlcalc import XlErr
     formula=excel_expr({'tier':{'selectors':[ref('category')],'cases':[{'values':['known'],'schedule':'A'}],
