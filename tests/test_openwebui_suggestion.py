@@ -243,7 +243,8 @@ def test_restart_after_recording_chat_approval_can_revalidate_once(tmp_path, mon
         assert peer.call("bonus_export", case_id=cid, version=final["version"])["sha256"] == cs.sha256(out / "result.xlsx")
 
 
-def test_upgraded_preview_then_lost_total_reply_never_creates_a_second_run(tmp_path, monkeypatch):
+@pytest.mark.parametrize("version_only", [False, True])
+def test_upgraded_preview_then_lost_total_reply_never_creates_a_second_run(tmp_path, monkeypatch, version_only):
     from bonus_agent import commission_chain, commission_revision
     from tests.test_mcp_author import setup_case, start, drive, Script
 
@@ -286,7 +287,8 @@ def test_upgraded_preview_then_lost_total_reply_never_creates_a_second_run(tmp_p
         assert not cs.load_case(out).get("total_confirmations")
         current = peer.call("bonus_status", case_id=cid)
         assert current["version"] == first["version"] and current["recheck"]["kind"] == "program_update"
-        job = peer.call("bonus_resume", case_id=cid, version=current["version"], recheck_id=current["recheck"]["id"])
+        options = {} if version_only else {"recheck_id": current["recheck"]["id"]}
+        job = peer.call("bonus_resume", case_id=cid, version=current["version"], **options)
         next_status, _ = drive(peer, app.state, dict(case_id=cid, run_id=job["run_id"]), Script("direct"))
         assert next_status["status"] == "AWAITING_TOTAL_CONFIRMATION" and next_status["round"] == 2
         assert next_status["preview_totals"] == first["preview_totals"]

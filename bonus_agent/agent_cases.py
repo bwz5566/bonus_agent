@@ -725,9 +725,17 @@ class AgentCases:
             if operation in ("start", "resume"):
                 requested = params.get("recheck_id")
                 check = status.get("recheck")
-                if (requested or check) and (operation != "resume" or not requested
-                        or check != {"kind": "program_update", "id": requested}):
+                if requested and (operation != "resume" or check != {"kind": "program_update", "id": requested}):
                     raise ValueError("程序或本案核验条件已变化，请重新查询进度。本次未启动。")
+                if check and not requested:
+                    # Older callers explicitly resume using only the case version.
+                    # Keep that path for a sealed, never-approved preview only.
+                    fixed = cr.state_of(obj) or {}
+                    if (operation != "resume" or check.get("kind") != "program_update"
+                            or fixed.get("status") != "AWAITING_TOTAL_CONFIRMATION"
+                            or fixed.get("approval") or fixed.get("prior_approved_basis")
+                            or obj.get("total_confirmations")):
+                        raise ValueError("本案已有确认记录。请查询最新进度，将 recheck.id 作为 recheck_id 一并提交。本次未启动。")
                 if (status["status"] == "NEEDS_RECHECK" and not check and last.get("model") == "mcp-author"
                         and (cr.state_of(obj) or {}).get("status") == "APPROVED"):
                     # A bare resume must not carry an unverified approval into
