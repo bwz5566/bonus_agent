@@ -275,6 +275,95 @@ def repair_authorized_source_window(catalog,candidate,error,obligations,*,period
     return None
 
 
+def _repair_column(catalog, candidate, error):
+    """Propose a per-source override only for an exact, re-observed discrepancy."""
+    from copy import deepcopy
+    d = error.details
+    if d.get('conflicting_headings') or d.get('incompatible_field'):
+        return None
+    try:
+        name, view, field, column = error.dataset, d['source_view'], d['field'], d['physical_column']
+        ds = candidate['datasets'][name]
+        source, spec = ds['sources'][view], ds['fields'][field]
+        sheet = catalog.sheet(source)
+        if sheet.id != d['source_sheet']:
+            return None
+        target = deepcopy(candidate)
+        patch = target['datasets'][name]['sources'][view]
+        if field in source['columns']:
+            bindings, key = patch['columns'], field
+        elif field == source.get('unpivot', {}).get('value'):
+            bindings = patch['unpivot']['columns']
+            key = source_unpivot_columns(source).index(column)
+        else:
+            return None
+        before = bindings[key]
+        physical = before['column'] if isinstance(before, dict) else before
+        unit = before['unit'] if isinstance(before, dict) else spec.get('unit', 'raw')
+        if physical != column:
+            return None
+        index = column_index_from_string(column)
+        evidence = _column_evidence(sheet, source, index, spec, unit)
+        row = d['physical_row']
+        if (not evidence or any(d.get(k) != v for k, v in evidence.items())
+                or error.location != f'{sheet.file}/{sheet.name}!{column}{row}'
+                or string(sheet.literal(row,index,display=True)) != d['actual_raw']):
+            return None
+        population = candidate.get('population') or {}
+        if population.get('dataset') == name:
+            limit = dict(field='column_unit', column_field=field, before=unit, after=evidence['required_unit'],
+                         source=error.location, evidence=evidence)
+            guard_repeated_unit_conversion([limit], {'population': dict(
+                expr=population.get('where'), label='主表筛选条件')}, owner=error.owner)
+        change = dict(column=column, unit=evidence['required_unit'])
+        bindings[key] = change
+        return target, dict(dataset=name, source_view=view, field=field, column=column,
+                            source=error.location, before=before, after=change, **evidence)
+    except ProgramError as exc:
+        if exc.details.get('failure_code') == 'possible_double_scale':
+            raise
+        return None
+    except (ChainError, KeyError, ValueError, TypeError, IndexError, AttributeError):
+        return None
+
+
+def validate_source_draft(catalog, obj, validator, *, stage, period, obligations, event, locked=False):
+    """For the current independent review only. Archive validation stays strict."""
+    fixed, pending = set(), []
+    working = obj
+    while True:
+        try:
+            result = validator(working)
+        except ProgramError as exc:
+            if exc.details.get('failure_code') == 'physical_column_unit':
+                if locked:
+                    raise
+                proof = _repair_column(catalog, working, exc)
+                label = 'actual_column_unit_repair'
+                action = '只更正原表明示单位的这一列，其他来源不变。整份候选重新校验并提交独立复核。'
+            else:
+                proof = repair_authorized_source_window(catalog, working, exc, obligations, period=period)
+                label = 'actual_source_window_repair'
+                action = '仅按本批原文明示范围修复不属于本期的原始行读取，完整合同重验后仍进入独立复核。'
+            if not proof:
+                raise
+            repaired, evidence = proof
+            identity = (evidence['dataset'], evidence['source_view'], evidence.get('column'))
+            if identity in fixed:
+                raise
+            fixed.add(identity)
+            working = repaired
+            pending.append((stage+'/'+label, dict(actual_counterexample=exc.diagnostic(),
+                            actual_authorization=evidence, action=action)))
+        else:
+            if working is not obj:
+                obj.clear()
+                obj.update(working)
+            for key, payload in pending:
+                event(key, True, payload)
+            return result
+
+
 def _unpivot_shape(source,owner):
     if 'unpivot' not in source:return None,[]
     u=contract(source['unpivot'],required=('columns','label','value'),optional=('label_row','rules'),label='宽表展开',owner=owner)
@@ -503,6 +592,62 @@ def physical_skip_reason(sheet,n,filters):
     return None
 
 
+def _column_evidence(sheet, source, index, field, unit):
+    """Only the column's own headers can declare units for bare values."""
+    from bonus_agent.adaptive_interval_evidence import physical_heading_unit
+    from bonus_agent.adaptive_role_units import heading_unit
+    if field['kind'] not in ('number', 'money', 'ratio'):
+        return None
+    headings = []
+    for row in sheet.header_indices(source):
+        if index > len(sheet.rows[row-1]):
+            continue
+        r, c = sheet.merge_anchor(row, index)
+        if row != source['header_row'] and any(
+                r == r1 and c == c1 and c1 != c2 for c1, r1, c2, _ in sheet.merges):
+            continue  # A whole group caption can span amounts, rates and counts.
+        text = string(sheet.literal(r, c, display=True))
+        if not (declared := physical_heading_unit(text)):
+            continue
+        dimension = 'ratio' if heading_unit(text) else 'money'
+        label = f'{get_column_letter(c)}{r}「{text}」'
+        if (label, declared, dimension) not in headings:
+            headings.append((label, declared, dimension))
+    if not headings:
+        return None
+    declared, dimension = headings[-1][1:]
+    conflict = len({h[1:] for h in headings}) > 1
+    wrong_field = field['kind'] not in ('number', dimension)
+    if not conflict and not wrong_field and unit == declared:
+        return None
+    return dict(required_unit=declared, actual_unit=unit, conflicting_headings=conflict,
+                incompatible_field=wrong_field, actual_heading='、'.join(h[0] for h in headings))
+
+
+def _check_column_evidence(evidence, cell, location, owner):
+    if cell is None or cell == '':
+        return
+    try:
+        actual = normalize_number(cell, unit=evidence['actual_unit'])
+    except (ValueError, TypeError, ArithmeticError):
+        return  # Standard typed conversion reports malformed data.
+    if actual.explicit_unit:
+        return  # The declared scale only applies to bare values.
+    header = evidence['actual_heading']
+    expected = normalize_number(cell, unit=evidence['required_unit']).value
+    if evidence['conflicting_headings']:
+        reason = '这列的表头给出了不同单位，请先核对原表。'
+    elif evidence['incompatible_field']:
+        reason = '这一列的金额与比例类型不匹配，请检查所选列和字段用途。'
+    elif expected == actual.value:
+        return
+    else:
+        reason = f'按表头应读为 {expected}，当前方案读成了 {actual.value}。请仅调整这张表的这一列。'
+    raise ProgramError(f'{location} 原值为 {cell}，对应 {header}。{reason}', owner=owner,
+        kind='binding', location=location, details=dict(evidence, failure_code='physical_column_unit',
+            actual_raw=string(cell), actual_value=str(actual.value), required_value=str(expected)))
+
+
 def read_datasets(catalog: Catalog, specs: dict, *, period, owner='scope_mapping'):
     """Build source-backed logical views, retaining actual physical evidence.
 
@@ -647,6 +792,7 @@ def read_datasets(catalog: Catalog, specs: dict, *, period, owner='scope_mapping
                 projected_by_sheet[sheet.id].update(span)
                 prefix=f'{sheet.file}/{sheet.name}!'
                 count=0;dupes=0;empty_rows=0;inheritance=[];scope_excluded=0
+                unit_checks={}
                 def raw_field(n,raw,f,pivot):
                     if f in constant_values:return constant_values[f],constant_locations[f],None
                     if u and f==u['label']:return pivot['label'],pivot['header_source'],None
@@ -659,7 +805,12 @@ def read_datasets(catalog: Catalog, specs: dict, *, period, owner='scope_mapping
                     display=fields[f]['kind'] in ('id','ratio','number','money')
                     try:
                         cell=sheet.literal(n,i,display=display,merge=merge) if i<=len(raw) else None
-                        val=convert_value(cell,fields[f],location=loc,unit=pivot['unit'] if u and f==u['value'] else units.get(f))
+                        unit=(pivot['unit'] if u and f==u['value'] else units.get(f)) or fields[f].get('unit','raw')
+                        if i not in unit_checks:
+                            unit_checks[i]=_column_evidence(sheet,src,i,fields[f],unit)
+                        if unit_checks[i]:
+                            _check_column_evidence(unit_checks[i],cell,loc,owner)
+                        val=convert_value(cell,fields[f],location=loc,unit=unit)
                     except ProgramError as exc:
                         exc.owner=owner;exc.dataset=name
                         exc.details={**exc.details,'source_view':source_number,'source_sheet':sheet.id,'physical_row':n,
@@ -899,6 +1050,8 @@ def guard_repeated_unit_conversion(changes, candidates, *, owner, available=None
                 stack.append(metrics[ref].get("expr"))
 
     def literal(value):
+        if isinstance(value, dict) and set(value) == {'num'}:
+            value = value['num']
         if isinstance(value, (int, float, str, D)) and not isinstance(value, bool):
             try:
                 return finite_decimal(value)
@@ -917,12 +1070,14 @@ def guard_repeated_unit_conversion(changes, candidates, *, owner, available=None
 
     for change in changes:
         field = change["field"]
-        if field not in ("unit", "rate_unit", "bound_unit"):
+        if field not in ("unit", "rate_unit", "bound_unit", "column_unit"):
             continue
         ratio = UNIT_SCALE[change["after"]] / UNIT_SCALE[change["before"]]
-        key = change.get("parameter") or change.get("schedule")
+        key = change.get("parameter") or change.get("schedule") or change.get("column_field")
 
         def uses(node):
+            if field == "column_unit":
+                return node.get("field") == key
             if field == "unit":
                 return node.get("param") == key
             tier = node.get("tier")

@@ -10,7 +10,7 @@ from decimal import Decimal, InvalidOperation
 import json
 
 from bonus_agent.adaptive_audit import deep_receipt, review_evidence
-from bonus_agent.award_sources import Evidence, bind, binding_stats
+from bonus_agent.award_sources import Evidence, bind, binding_stats, attach_award_units
 from bonus_agent.award_probes import lookup_alternatives, lookup_probes, normalized_tables
 from bonus_agent.commission_sources import ChainError
 from bonus_agent.recovery import fingerprint
@@ -29,7 +29,7 @@ rules列出必须给公式节点的原文ID，包括适用条件、排除、例�
 本批经核实的答复将自动传给后续节点。空白模板、未勾选选项和问题描述不属于生效规则。具体费率表行、数据匹配和计算留给下游。"""
 BIND="""只选择实际消耗的物理字段及明细粒度。返回 {"main":"S1","keys":["A","B"],"bindings":{"S1":{"header":1,"columns":{"A":["原表头","text"],"B":["日期","date"],"C":["金额","number"]}}}}。
 head按列列出前4行，rows为原表行，header从1计数。逐行可用技术键ROW，其他键会按相同键聚合。区分真实单据和重复明细，不得靠去重抹平冲突。
-row粒度下避免选择非唯一的组合，重复记录会造成冲突或遗漏。text保留格式及前导零，date用于日期，number保留原数值，带%文本自动转比例，小数百分比原值不再缩放。percent专用于全列已经有百分号或真实Excel百分比格式。percent_points仅用于已知裸百分数如25代表25%。同列混合数值及不计奖文字用mixed。
+row粒度下避免选择非唯一的组合，重复记录会造成冲突或遗漏。text保留格式及前导零，date用于日期，number按明确表头单位取数，格内单位优先。带%文本自动转比例，小数百分比原值不再缩放。percent专用于全列已经有百分号或真实Excel百分比格式。percent_points仅用于已知裸百分数如25代表25%。同列混合数值及不计奖文字用mixed。
 连接键类型须一致，核对原表同名列，实际映射表优先，不要猜测同名或别名。原生T表也用列字母，逐列查看末尾是否有特殊文字。percent_with_text 指出了同时包含百分比和文字的物理列，保留两种原值用 mixed。仅把数据源编号放在bindings内，不得在最外层重复。不要绑定无关公式列。缺表请返回 {"redo":"goal","reason":"原文及缺表编号"}。"""
 LANGUAGE="""用简短表达式，数字用普通十进制，文本用单引号，布尔值True/False。先定义可复用中间指标，再引用变量。主表 S1.C 指本组唯一值。sum(S1.C)、avg(S1.C)、sum(S1.C*S1.D) 和 sum(逐行变量) 在本组聚合。不能嵌套汇总。in_period(S1.D) 只传一列实际日期，程序自动使用当前期间；year_month返回YYYYMM。
 get(S2.D,A=S1.B,C=level) 同时按A、C两列精确匹配，条件可以更多，不需要拼接列。允许重复且结果相同，找不到会报错。每张表有数字列ROW代表真实行号。sum_by(S1.C,B=S1.B) 跨全部筛选后主表按字段匹配汇总，其他表按全表；min_by/max_by/count_by/avg_by/has同样写法。匹配条件左边仅列字母，右边要类型一致。
@@ -37,7 +37,7 @@ get(S2.D,A=S1.B,C=level) 同时按A、C两列精确匹配，条件可以更多�
 FORMULA="""仅编制可执行的计算图，不填实算金额。返回 {"where":"in_period(S1.B)","sources":["R1"],"metrics":{"amount":{"label":"奖项名称","expr":"round(S1.C*0.01,2)","sources":["R1"]}},"outputs":["amount"],"digits":2,"checks":[{"expr":"...","message":"具体检查不成立","sources":["R1"]}]}。
 where为行级布尔表达式，只用主表字段，明确期间和剔除规则。只按照明确排除条款筛选，对照表中的编号本身不代表排除，不要枚举样本名单。sources对应本案真实原文、表或答复ID。outputs是可相加的奖金项变量，label依次严格等于目标名称，不要重复加入总计。digits是汇总精度，明细舍入仅按原文显式round。direct另写person为归属姓名/唯一标识的指标名。checks可为空，每条应是有真实依据的恒成立关系。
 费率尽量按条件从实际表格读取。凡有例外都需要落到分支，不能复制样例金额、把缺失当零或把技术问题推给用户。关联时优先按真实对照表查找，禁止自行猜测编码转换。先引用已定义的指标，不要将其表达式展开重写，孤立指标会被拒绝。
-normalized 为小表全部绑定值，按此精确匹配，mixed 中百分比已转为数值，特殊文字须按规则分支。大表只展示样本，不代表只有这些值。lookup_tests 是程序对未筛选主表所做的查表试验，usable 为能取得唯一非空值的明细数。核对键的业务含义后可使用相应表达式，不代表必须采用。派生等级、分组统计应编制指标，不要求原表有现成列。
+列绑定第三项若有单位，金额已换算为元、比例已换算为小数，公式不重复换算。normalized 为小表全部绑定值，按此精确匹配，mixed 中百分比已转为数值，特殊文字须按规则分支。大表只展示样本，不代表只有这些值。lookup_tests 是程序对未筛选主表所做的查表试验，usable 为能取得唯一非空值的明细数。核对键的业务含义后可使用相应表达式，不代表必须采用。派生等级、分组统计应编制指标，不要求原表有现成列。
 若绑定真的需要修改，返回 {"redo":"binding","change":"add","field":"S1.D","reason":"原文及需要的表头"}。change 可选 add 增加实际列、type 更正列类型、main 改主表、keys 改分组键（后两项不用field）。用错表或查表条件时先改公式。目标错误用goal。"""
 REVIEW="""只独立复核当前给出的部分。按真实的本次要求、已确认答复和实际生效条款判断。未选项、未填写备选栏不生效。无需用户回答已明确、可从原表算出、或本批数据未触发的假设。
 通过返回 {"status":"PASS","reason":"核验依据和结论"}。错误返回 {"status":"REVISE","redo":"goal或binding或formula","reason":"实际反例及影响","repair_advice":{"cause":"原因","change":"纠正办法","checks":["复验条件"]}}。
@@ -299,6 +299,8 @@ class AwardPlanner:
                 raise ProgramError(str(result['reason']))
             if stage=='binding':
                 result=self._local_columns(result)
+                if record.get('input')!=digest or record.get('result') is None:
+                    result=attach_award_units(result)
             validated=validate(result)
             if repair.get('evidence')==self.ev.key and repair.get('counterexample',{}).get('status')=='REVISE':
                 previous=repair.get('previous') or {}

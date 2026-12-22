@@ -8,6 +8,10 @@ resolves the cell and its local dependency chain, or reports its origin.
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+from decimal import Decimal, localcontext
+from functools import lru_cache
+import operator
+import re
 from pathlib import Path
 from xml.etree.ElementTree import iterparse, ParseError, fromstring
 from zipfile import ZipFile, BadZipFile
@@ -45,6 +49,94 @@ class ExcelErrorCell:
 
     def __str__(self):
         return f'【Excel错误值：{self.error}】'
+
+
+# A number format may contain separate numeric and text sections. Never
+# evaluate the visible (possibly rounded) rendering as the physical number.
+_FORMAT_TOKENS = re.compile(r'"[^"]*"|\\.|_.|\*.|\[[^\]]*\]|General|.', re.I | re.S)
+_CONDITION = re.compile(r'\[(<>|<=|>=|<|>|=)\s*([+-]?(?:\d+\.?\d*|\.\d+)(?:[Ee][+-]?\d+)?)\]')
+_COMPARISONS = {'<':operator.lt, '<=':operator.le, '=':operator.eq,
+                '<>':operator.ne, '>=':operator.ge, '>':operator.gt}
+
+
+def _source_format(fmt):
+    return fmt if fmt and (fmt.startswith('0') or '%' in fmt or '％' in fmt or '‰' in fmt) else None
+
+
+@lru_cache(maxsize=512)
+def _numeric_sections(fmt):
+    """Split on active semicolons only. Do not execute arbitrary format expressions."""
+    parts = [[]]
+    for token in _FORMAT_TOKENS.findall(fmt):
+        if token == ';':
+            if len(parts) == 3:
+                break  # the fourth part applies only to text
+            parts.append([])
+        else:
+            parts[-1].append(token)
+    sections = []
+    for tokens in parts:
+        comparisons = [t for t in tokens if t.startswith(('[<', '[>', '[='))]
+        condition = _CONDITION.fullmatch(comparisons[0]) if len(comparisons) == 1 else None
+        if comparisons and not condition:
+            raise ValueError('条件格式的区间不明确')
+        test = (_COMPARISONS[condition[1]], Decimal(condition[2])) if condition else None
+        marks = []
+        adjacent = False
+        numeric = []
+        for t in tokens:
+            if t.startswith(('[', '_', '*')):
+                continue  # colour, condition, alignment, filler
+            if t == '%':
+                marks.append('native')
+                continue
+            if t.startswith(('"', '\\')) or t in ('‰', '％'):
+                label = (t[1:-1] if t.startswith('"') else t[1:] if t.startswith('\\') else t).strip()
+                if adjacent and label in ('%', '％', '‰'):
+                    marks.append('‰' if label == '‰' else '%')
+                elif label:
+                    adjacent = False  # literal prose such as "已达100%"
+                continue
+            if t.isspace():
+                continue
+            numeric.append(t)
+            adjacent = t in ('#','0','?',',','.') or t.lower() == 'general'
+        # A grouping comma between figures is not a scaling comma.
+        scale = re.search(r',+(?:\.|$)', ''.join(numeric).rstrip(')'))
+        sections.append((test, tuple(marks), bool(scale)))
+    return tuple(sections)
+
+
+def _active_format(sections, value):
+    if any(test for test, *_ in sections):
+        for i, (test, marks, scale) in enumerate(sections):
+            if test is None and any(t for t, *_ in sections[i+1:]):
+                raise ValueError('条件和默认数字格式的先后顺序不明确')
+            if test is None or test[0](value, test[1]):
+                return marks, scale
+        raise ValueError('数值不在任何格式区间内')
+    choice = 2 if len(sections) == 3 and value == 0 else int(len(sections) > 1 and value < 0)
+    return sections[choice][1:]
+
+
+def rate_literal(value, fmt):
+    """Return a lossless explicit unit for a numeric cell, or None for ordinary numbers."""
+    if not fmt or not ('%' in fmt or '％' in fmt or '‰' in fmt):
+        return None
+    if len(fmt) > 1024:
+        raise ValueError('数字格式过长')
+    number = Decimal(str(value))
+    marks, scale = _active_format(_numeric_sections(fmt), number)
+    if not marks:
+        return None
+    if len(marks) != 1 or scale:
+        raise ValueError('同一格包含多个单位或同时设置了缩放')
+    if marks[0] == 'native':
+        # Preserve the previous string precision for ordinary Excel rates.
+        with localcontext() as ctx:
+            ctx.prec = max(ctx.prec, len(number.as_tuple().digits) + 3)
+            return format(number * 100, 'f') + '%'
+    return format(number, 'f') + marks[0]
 
 
 def unresolved(value):
@@ -329,7 +421,7 @@ def _literal_sheet(archive, ws, remaining):
                     raise _NeedsLayout
                 if style not in styles:
                     fmt = ReadOnlyCell(ws, r, col, value, style_id=style).number_format
-                    styles[style] = fmt if fmt and ('%' in fmt or fmt.startswith('0')) else None
+                    styles[style] = _source_format(fmt)
                 if styles[style]:
                     formats[r, col] = styles[style]
                 # An explicitly styled blank may be an interior cell or
@@ -443,8 +535,8 @@ def _read_physical_workbook(path, evidence,*,annotations=None,issues=None):
                         value = ExcelErrorCell(cell.coordinate, str(value))
                     values.append(value)
                     fmt = getattr(cell, 'number_format', None)
-                    if fmt and ('%' in fmt or fmt.startswith('0')):
-                        formats[r, j] = fmt
+                    if kept := _source_format(fmt):
+                        formats[r, j] = kept
                 rows.append(tuple(values))
             resolver.require_same_source()
             yield ws.title, rows, formats, merges, resolver

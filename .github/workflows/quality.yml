@@ -42,6 +42,12 @@ jobs:
           tests/test_worker_preflight.py tests/test_source_workbook.py
           tests/test_source_formula.py tests/test_source_material_contract.py
           tests/test_adaptive_population_closure.py
+          tests/test_award_plan_properties.py
+          tests/test_goal_award.py::test_goal_workbook_header_units_reach_the_formula_review_and_export
+          tests/test_adaptive_unit_contracts.py::test_physical_column_units_apply_only_to_bare_values_in_the_current_draft
+          tests/test_adaptive_unit_contracts.py::test_wide_units_follow_the_leaf_column_and_repairs_are_atomic
+          tests/test_adaptive_unit_contracts.py::test_column_units_do_not_mask_ambiguous_headers_incompatible_kinds_or_repeated_scale
+          tests/test_adaptive_commission_workflow.py::test_rebind_three_real_data_columns_only_before_review
           tests/test_adaptive_unit_contracts.py::test_wrong_physical_table_returns_reusable_feedback_for_this_rate_axis
           tests/test_adaptive_unit_contracts.py::test_tier_units_are_checked_for_each_source_representation
           tests/test_adaptive_unit_contracts.py::test_group_reuse_cannot_grant_prior_review_to_a_changed_schedule

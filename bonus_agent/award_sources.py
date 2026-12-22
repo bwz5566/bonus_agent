@@ -10,6 +10,7 @@ from openpyxl.utils import column_index_from_string as index, get_column_letter 
 from bonus_agent.recovery import fingerprint
 from bonus_agent.commission_sources import ChainError
 from bonus_core.data.table import to_date
+from bonus_core.data.numeric import normalize_number, scale_decimal
 from bonus_core.engine.adaptive import Dataset, Inputs, ProgramError, Record, contract
 from bonus_core.engine.award_plan import require
 
@@ -40,14 +41,14 @@ def _location(src, row, col=None):
     return src.location(row,col or 1)
 
 
-def _scalar(value, kind):
+def _scalar(value, kind, unit=None):
     if value is None or (isinstance(value,str) and not value.strip()):
         return None
     if kind=='text':
         return clean(str(value))
     if kind=='mixed':
         try:
-            return _scalar(value,'number')
+            return _scalar(value,'number',unit)
         except (InvalidOperation,ValueError):
             return clean(value)
     if kind=='date':
@@ -55,22 +56,52 @@ def _scalar(value, kind):
     if isinstance(value,(bool,date)):
         raise ValueError('不是数字')
     raw=str(value).strip().replace('％','%')
-    pct=raw.endswith('%')
+    pct=raw.endswith(('%', '‰'))
+    if unit and kind in ('mixed','number','percent'):
+        if kind=='percent' and (unit!='percent' or raw.endswith('‰')):
+            raise ValueError('只有百分比字段可按 percent 绑定')
+        resolved=normalize_number(value,kind='ratio' if unit in ('percent','permille') else 'money',
+                                  unit=unit,quotient_representation=True)
+        if abs(resolved.value.adjusted())>100:
+            raise ValueError('数值超界')
+        return resolved.value
     if ',' in raw:
-        if not re.fullmatch(r'[+-]?\d{1,3}(,\d{3})+(\.\d+)?%?',raw):
+        if not re.fullmatch(r'[+-]?\d{1,3}(,\d{3})+(\.\d+)?[%‰]?',raw):
             raise ValueError('千分位格式无效')
         raw=raw.replace(',','')
     number=Decimal(raw[:-1] if pct else raw)
     if not number.is_finite() or abs(number.adjusted())>100:
         raise ValueError('数值超界')
-    if kind=='percent':
-        if not pct:
-            raise ValueError('percent 需要原表百分号或百分比格式，裸数请查证单位后选 number 或 percent_points')
-        return number/100
-    if kind=='percent_points':
-        if pct: raise ValueError('字段已带百分号，不能再次除以 100')
-        return number/100
-    return number/100 if pct else number
+    if kind=='percent' and not raw.endswith('%'):
+        raise ValueError('percent 需要原表百分号或百分比格式，裸数请查证单位后选 number 或 percent_points')
+    if kind=='percent_points' and pct:
+        raise ValueError('字段已带比例单位，不能再次除以 100')
+    if pct or kind=='percent_points':
+        return scale_decimal(number,'permille' if raw.endswith('‰') else 'percent',quotient_representation=True)
+    return number
+
+
+def _binding_unit(heading, kind):
+    from bonus_agent.adaptive_interval_evidence import physical_heading_unit
+    if kind in ('text','date') or len(heading)>=140:
+        return None  # a preview can end in the middle of a longer heading
+    return physical_heading_unit(heading)
+
+
+def attach_award_units(record):
+    """Record source units on fresh drafts. The strict reader verifies each header."""
+    from copy import deepcopy
+    record=deepcopy(record)
+    bindings=record.get('bindings')
+    for spec in bindings.values() if isinstance(bindings,dict) else ():
+        cols=spec.get('columns') if isinstance(spec,dict) else None
+        for entry in cols.values() if isinstance(cols,dict) else ():
+            if (isinstance(entry,list) and len(entry)==2 and isinstance(entry[0],str)
+                    and entry[1] in ('number','mixed','percent')):
+                unit=_binding_unit(clean(entry[0]),entry[1])
+                if unit and unit!='raw':
+                    entry.append(unit)
+    return record
 
 
 def bind(catalog, bindings):
@@ -89,7 +120,7 @@ def bind(catalog, bindings):
         fields={'ROW':dict(kind='number',label='原始行号')}
         for col,binding in cols.items():
             require(isinstance(col,str) and re.fullmatch('[A-Z]{1,3}',col) and col!='ROW'
-                    and isinstance(binding,list) and len(binding)==2 and isinstance(binding[0],str)
+                    and isinstance(binding,list) and len(binding) in (2,3) and isinstance(binding[0],str)
                     and binding[1] in ('text','date','number','percent','percent_points','mixed'),
                     f'{sid}.{col} 需要 [原表头, text/date/number/percent/percent_points/mixed]。',owner='scope_mapping',table=sid,column=col)
             num=index(col)
@@ -97,7 +128,19 @@ def bind(catalog, bindings):
             require(actual and clean(binding[0])==actual,
                     f'{sid} 的 {col}{h} 实际表头为“{actual}”，与绑定的“{binding[0]}”不一致。',
                     owner='scope_mapping',column=col,actual=actual,table=sid)
-            fields[col]=dict(label=actual,kind=binding[1],index=num)
+            kind=binding[1]
+            heading=_binding_unit(actual,kind)
+            recorded=binding[2] if len(binding)==3 else None
+            require((len(binding)==2 or (kind in ('number','mixed','percent')
+                    and heading not in (None,'raw') and recorded==heading))
+                    and (kind not in ('percent_points','percent') or heading in (None,'percent')),
+                    f'{sid}.{col} 表头「{actual}」与选择的单位不符，请按原表核对类型。',
+                    owner='scope_mapping',table=sid,column=col)
+            fields[col]=dict(label=actual,kind=kind,index=num)
+            if recorded:
+                fields[col]['unit']=recorded
+            elif kind in ('number','mixed','percent') and heading not in (None,'raw'):
+                fields[col]['unverified_unit']=heading
         records=[]
         for n in range(h+1,len(src.rows)+1):
             if all(x is None or x=='' for x in src.rows[n-1]):
@@ -108,16 +151,17 @@ def bind(catalog, bindings):
                 col_def=fields[col]
                 j=col_def['index']
                 loc=_location(src,n,j)
-                v=_read(src,n,j,display=col_def['kind']=='text')
-                fmt=(getattr(src,'formats',None) or {}).get((n,j),'')
-                percent_format='%' in re.sub(r'"[^"]*"|\\.', '', fmt or '')
-                if col_def['kind']=='percent_points' and percent_format:
-                    raise ProgramError(f'{loc} 有百分比格式，读取原值即可，不能再除以 100。',owner='scope_mapping',location=loc)
+                # Use the same active numeric section and lossless unit as
+                # parameter and dataset binding. Text never acquires a style's unit.
+                kind=col_def['kind']
+                v=_read(src,n,j,display=kind!='date')
                 try:
-                    kind=col_def['kind']
-                    if kind=='percent' and percent_format and not isinstance(v,str):
-                        kind='number'
-                    values[col]=_scalar(v,kind)
+                    values[col]=_scalar(v,kind,col_def.get('unit'))
+                    if old:=col_def.get('unverified_unit'):
+                        expected=_scalar(v,kind,old)
+                        require(expected==values[col],
+                                f'{loc} 的表头「{col_def["label"]}」明确了单位，旧方案读为 {values[col]}，按表头应为 {expected}。请重新绑定并复核。',
+                                table=sid,column=col,owner='scope_mapping')
                 except (InvalidOperation,ValueError,TypeError,OverflowError) as exc:
                     raise ProgramError(f'{loc}「{col_def["label"]}」的值 {str(v)[:60]!r} 不能按 {col_def["kind"]} 读取。{str(exc)[:120]}',
                                        dataset=sid,location=loc,owner='scope_mapping',kind='data',
@@ -200,7 +244,7 @@ class Evidence:
             mixed=[]
             for j,col in enumerate(table['columns']):
                 values=[r[j] for r in table['rows'][1:] if j<len(r) and r[j]]
-                if (any(v.endswith(('%','％')) and isinstance(_scalar(v,'mixed'),Decimal) for v in values)
+                if (any(v.endswith(('%','％','‰')) and isinstance(_scalar(v,'mixed'),Decimal) for v in values)
                         and any(isinstance(_scalar(v,'mixed'),str) for v in values)):
                     mixed.append(col)
             if mixed:

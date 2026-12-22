@@ -244,6 +244,83 @@ def test_adaptive_formal_entry_full_cold_run_with_local_repair(tmp_path):
     finally:wb.close()
 
 
+def test_rebind_three_real_data_columns_only_before_review(tmp_path):
+    # Change only physical representations. The simulated author keeps the
+    # old bindings, including one field spanning a CSV in yuan and XLSX in 万元.
+    paths = _write_sources(tmp_path / "materials")
+    for filename, cells in {
+        "different.xlsx": {"A2":"净收入（万元）", "A3":.02, "A4":.0999},
+        "quality.xlsx": {"B1":"回款及时率（%）", "B2":80, "B3":"50%"},
+        "people.xlsx": {"E1":"个人比例（‰）", "E2":1000, "E3":100, "E4":"=10/10"},
+    }.items():
+        path = next(p for p in paths if p.name == filename)
+        book = load_workbook(path)
+        for cell, value in cells.items():
+            book.active[cell] = value
+        if filename == "people.xlsx":
+            book.active["E3"].number_format = '0"%"'
+            book.active["E4"].number_format = "0.00%"
+        book.save(path)
+        book.close()
+
+    positions = {"scope_mapping": ("orders",1,"revenue","A","wan"),
+                 "reference_mapping": ("collection",0,"ratio","B","percent"),
+                 "adaptive/roster/mapping": ("staff",0,"share","E","permille")}
+    offered, reviewed = [], []
+
+    class ChangedForms(Contracts):
+        def primary(self, msg):
+            node = json.loads(msg[-1]["content"])["current_node"]
+            result = super().primary(msg)
+            if node in positions:
+                name, view, field, column, _ = positions[node]
+                assert json.loads(result)["datasets"][name]["sources"][view]["columns"][field] == column
+                offered.append(node)
+            return result
+
+        def reviewer(self, msg):
+            body = json.loads(msg[-1]["content"])
+            node, draft = body["current_node"], body.get("candidate", {})
+            if node in positions and "datasets" in draft:
+                name, view, field, column, unit = positions[node]
+                dataset = draft["datasets"][name]
+                assert dataset["sources"][view]["columns"][field] == dict(column=column, unit=unit)
+                if name == "orders":
+                    assert dataset["sources"][0]["columns"]["revenue"] == "D"
+                reviewed.append(node)
+            return super().reviewer(msg)
+
+    script = ChangedForms()
+    script.bad_gross = False
+    out = tmp_path / "out"
+    model = FakeLLM(script.primary, name="fixture-author")
+    model.checker_llm = FakeLLM(script.reviewer, name="fixture-checker")
+    scenario = SimpleNamespace(execution=ADAPTIVE_MODE, files=[], rule_store=None)
+    def run():
+        return run_agent(model, paths, out, scenario=scenario, period="2027-01", max_steps=250)
+
+    first = run()
+    assert first.status == "AWAITING_TOTAL_CONFIRMATION", first.error
+    state = rv.state_of(cs.load_case(out))
+    assert D(state["basis_view"]["pool"]) == D("108.80")
+    assert not (out / "result.xlsx").exists()
+    cs.confirm_totals(out, SCHEME, rv.receipt_token(state), "虚构测试确认")
+    final = run()
+    assert final.status == "OK", final.error
+    state = rv.state_of(cs.load_case(out))
+    assert offered == list(positions) and set(reviewed) == set(positions)
+    repairs = [e["node"] for e in state["events"] if e["node"].endswith("/actual_column_unit_repair")]
+    assert repairs == [n+"/actual_column_unit_repair" for n in positions]
+    cs._checked_round(out)
+    book = load_workbook(out / "result.xlsx", read_only=True, data_only=True)
+    try:
+        paid = {recipient:D(str(value)) for _,value,recipient,kind in book["核算汇总"].values
+                if kind in ("person","pending")}
+        assert paid == {"A001":D("65.28"),"B001":D("30.72"),"售后服务待分配":D("12.80")}
+    finally:
+        book.close()
+
+
 def test_real_sheet_bare_rate_is_rebound_before_review_and_rechecked_after_approval(tmp_path):
     # The author proposes 'raw' for an unformatted 10 in a column labelled %.
     # The reviewer receives the exact repaired candidate before the simulated approval.

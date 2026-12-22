@@ -47,6 +47,32 @@ def test_percent_points_and_percent_refuse_double_scale_and_ambiguous_numerics()
     assert data.datasets['S1'].rows[0].values['A']==25
 
 
+def test_independent_award_requires_recorded_units_for_changed_numeric_inputs():
+    from bonus_agent.award_sources import attach_award_units
+
+    for header, kind, value, target in [
+            ("提成率（%）","number",5,D(".05")), ("提成率（%）","number","5%",D(".05")),
+            ("份额（‰）","mixed",5,D(".005")), ("份额（‰）","mixed","不计奖","不计奖"),
+            ("金额（万元）","number",5,D(50000)), ("金额（万元）","number","5元",D(5))]:
+        src=Sheet("S1","source.xlsx","明细",[(header,),(value,)])
+        cat=SimpleNamespace(sheets={"S1":src},tables={})
+        before={"bindings":{"S1":dict(header=1,columns={"A":[header,kind]})}}
+        draft=attach_award_units(before)
+        assert draft==attach_award_units(draft)
+        assert len(before["bindings"]["S1"]["columns"]["A"])==2
+        result=bind(cat,draft["bindings"])
+        assert result.datasets["S1"].rows[0].values["A"]==target
+        if value==5:
+            with pytest.raises(ProgramError, match="旧方案"):
+                bind(cat,before["bindings"])
+        draft["bindings"]["S1"]["columns"]["A"][2]="yi"
+        with pytest.raises(ProgramError, match="表头"):
+            bind(cat,draft["bindings"])
+    for heading in ("结算金额（元）","参与份额（‰）"):
+        with pytest.raises(ProgramError, match="表头"):
+            material([(heading,),(5,)],{"A":[heading,"percent_points"]})
+
+
 def test_reject_recounted_subtotals_before_running():
     data=material([('数据',),(25,)],{'A':['数据','number']})
     p=plan('S1.A')

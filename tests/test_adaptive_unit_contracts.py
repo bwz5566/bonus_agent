@@ -877,6 +877,100 @@ def test_native_factor_floor_protects_actual_mixed_fallback_clause_without_maski
     assert bracket(D('-.01'),a.steps)[1]==D('.7') and bracket(D(0),b.steps)[1]==D('.8')
     assert bracket(D('.05'),a.steps)[1]==D('.9') and bracket(D('.05'),b.steps)[1]==D(1)
 
+def _column_example(title, raw, kind="number", unit="raw"):
+    from bonus_agent.commission_sources import Sheet
+    cat = Catalog([])
+    cat.sheets["S"] = Sheet("S", "ledger.xlsx", "项目", [("类别",title),("a",raw)])
+    view = dict(sheet="S", header_row=1, columns=dict(amount="B"))
+    ds = dict(label="明细", rules=["r"], fields=dict(amount=dict(kind=kind,unit=unit,nullable=False)),
+              sources=[view], grain=dict(kind="detail",keys=[],duplicates="error"))
+    return cat, dict(datasets={"items":ds})
+
+
+def _draft_read(cat, obj, events, locked=False):
+    from bonus_agent.adaptive_sources import validate_source_draft, read_datasets
+    def read(draft):
+        values, _ = read_datasets(cat, draft["datasets"], period="2027-03")
+        return [r.values["amount"] for r in values["items"].rows]
+    return validate_source_draft(cat, obj, read, stage="scope_mapping", period="2027-03",
+                                 event=lambda *args:events.append(args), obligations={}, locked=locked)
+
+
+@pytest.mark.parametrize("title,raw,unit,expected,override", [
+    ("奖金（万元）",5,"raw","50000","wan"), ("销量（亿）",5,"raw","500000000","yi"),
+    ("奖金（元）",5,"percent","5","raw"), ("权重（‰）",5,"raw",".005","permille"),
+    ("费率（%）",-5,"raw","-.05","percent"), ("比例（小数）",.05,"percent",".05","raw"),
+    ("费率（%）","5‰","raw",".005",None), ("费率（%）",.05,"percent",".0005",None),
+    ("需达成100%",5,"raw","5",None), ("销量（台）",5,"raw","5",None),
+    ("未声明单位",5,"percent",".05",None), ("比例",5,"raw","5",None),
+    ("金额（万元）","5元","raw","5",None), ("奖励金额",5,"wan","50000",None)
+])
+def test_physical_column_units_apply_only_to_bare_values_in_the_current_draft(title,raw,unit,expected,override):
+    from bonus_agent.adaptive_sources import read_datasets
+    from bonus_agent.adaptive_diagnostics import describe_adaptive_failure
+    cat, draft = _column_example(title,raw,unit=unit)
+    original, events = deepcopy(draft), []
+    if override:
+        with pytest.raises(ProgramError) as ex:
+            read_datasets(cat,draft["datasets"],period="2027-03")
+        assert ex.value.details["required_unit"] == override
+        assert D(ex.value.details["required_value"]) == D(expected)
+        assert ex.value.location == "ledger.xlsx/项目!B2"
+        assert title in str(describe_adaptive_failure(ex.value.diagnostic())["facts"])
+        with pytest.raises(ProgramError):
+            _draft_read(cat,draft,events,locked=True)
+        assert draft == original and not events
+    assert _draft_read(cat,draft,events) == [D(expected)]
+    assert _draft_read(cat,draft,events) == [D(expected)]
+    if override:
+        original["datasets"]["items"]["sources"][0]["columns"]["amount"] = dict(column="B",unit=override)
+    assert draft == original
+    assert len(events) == int(bool(override))
+
+
+def test_wide_units_follow_the_leaf_column_and_repairs_are_atomic():
+    cat, draft = _column_example("一季度（万元）", 4)
+    sheet = cat.sheets["S"]
+    sheet.rows = [("对象","一季度（万元）","二季度（元）","三季度（亿）"),("甲",4,5,.06)]
+    ds = draft["datasets"]["items"]
+    ds["fields"].update(period=dict(kind="text",nullable=False))
+    view = ds["sources"][0]
+    view["columns"] = {}
+    view["unpivot"] = dict(columns=["B","C","D"],label="period",value="amount")
+    original, events = deepcopy(draft), []
+    assert _draft_read(cat,draft,events) == [D(40000),D(5),D(6000000)]
+    columns = draft["datasets"]["items"]["sources"][0]["unpivot"]["columns"]
+    assert columns == [dict(column="B",unit="wan"),"C",dict(column="D",unit="yi")]
+    assert [e[-1]["actual_authorization"]["column"] for e in events] == ["B","D"]
+    sheet.rows[1] = ("甲",4,5,"不清楚")
+    bad, events = deepcopy(original), []
+    with pytest.raises(ProgramError, match="!D2"):
+        _draft_read(cat,bad,events)
+    assert original == bad and not events
+
+
+def test_column_units_do_not_mask_ambiguous_headers_incompatible_kinds_or_repeated_scale():
+    for label, kind in [("金额（元）","ratio"),("份额（%）","money")]:
+        cat, draft = _column_example(label, 5, kind=kind)
+        with pytest.raises(ProgramError) as ex:
+            _draft_read(cat,draft,[])
+        assert ex.value.details["incompatible_field"]
+    cat, draft = _column_example("费率（%）", 5)
+    cat.sheets["S"].rows.insert(0, ("身份","比例（‰）"))
+    draft["datasets"]["items"]["sources"][0].update(header_row=2, header_rows=[1,2])
+    with pytest.raises(ProgramError) as ex:
+        _draft_read(cat,draft,[])
+    assert ex.value.details["conflicting_headings"]
+    assert all(s in str(ex.value) for s in ("B1","B2","B3"))
+    cat, draft = _column_example("比例（%）",5)
+    draft["population"] = dict(dataset="items",where={"op":"div","args":[{"field":"amount"},{"num":"100"}]})
+    original = deepcopy(draft)
+    with pytest.raises(ProgramError) as ex:
+        _draft_read(cat,draft,[])
+    assert ex.value.details["failure_code"] == "possible_double_scale"
+    assert draft == original
+
+
 def test_wrong_physical_table_returns_reusable_feedback_for_this_rate_axis():
     from bonus_agent.adaptive_compiler import AdaptiveCompiler
     from bonus_agent.adaptive_sources import read_schedules

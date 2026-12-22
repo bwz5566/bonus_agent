@@ -74,6 +74,36 @@ def launch(tmp_path,script):
     return run,out
 
 
+def test_goal_workbook_header_units_reach_the_formula_review_and_export(tmp_path):
+    class HeaderSource(Script):
+        def respond(self,node,data):
+            if node=='award/binding':
+                answer=super().respond(node,data)
+                answer['bindings']['S1']['columns']['B'][0]='计奖额（万元）'
+                return answer
+            if node=='award/formula':
+                assert data['binding']['bindings']['S1']['columns']['B']==['计奖额（万元）','number','wan']
+            return super().respond(node,data)
+
+    script=HeaderSource()
+    run,out=launch(tmp_path,script)
+    path=next(tmp_path.glob("*.xlsx"))
+    wb=load_workbook(path)
+    wb.active["B1"]="计奖额（万元）"
+    wb.active["B2"]=.01
+    wb.active["B3"]=-.003
+    wb.active["B4"]="20元"
+    wb.save(path)
+    wb.close()
+    first=run()
+    assert first.status=="AWAITING_TOTAL_CONFIRMATION", first.error
+    state=revision.state_of(cs.load_case(out))
+    assert Decimal(state['basis_view']['pool'])==9 and script.calls.count("award/binding")==1
+    cs.confirm_totals(out,'其他奖·试制奖',revision.receipt_token(state),'虚构验收')
+    final=run()
+    assert final.status=="OK" and (out/"result.xlsx").is_file()
+
+
 @pytest.mark.parametrize('mode',['summary','direct'])
 def test_formal_goal_run(tmp_path,mode):
     script=Script(mode)

@@ -242,3 +242,113 @@ def test_many_small_sheets_still_share_the_rectangle_limit(tmp_path, monkeypatch
     with pytest.raises(ProgramError) as ex:
         _read(p)
     assert ex.value.details['workbook_rectangular_cells'] == 55
+
+
+def _rate_book(tmp_path, observations):
+    from bonus_agent.commission_sources import Catalog
+    path = tmp_path / '样例.xlsx'
+    book = openpyxl.Workbook()
+    tab = book.active
+    tab.title = '取值'
+    tab.append(['基数', '数据'])
+    for index, (value, fmt) in enumerate(observations, 2):
+        tab.append([1000, value])
+        tab[f'B{index}'].number_format = fmt
+    book.save(path)
+    catalog = Catalog([path])
+    return catalog, next(iter(catalog.sheets.values()))
+
+
+def _read_as_column(catalog, sheet, kind='number', default='raw'):
+    from bonus_agent.adaptive_sources import read_datasets
+    ds = dict(label='明细', rules=['r'], fields=dict(v=dict(kind=kind, nullable=False, unit=default)),
+              grain=dict(kind='detail', keys=[], duplicates='error'),
+              sources=[dict(sheet=sheet.id, header_row=1, columns={'v':'B'})])
+    datasets, _ = read_datasets(catalog, dict(items=ds), period='2027-03')
+    return [r.values['v'] for r in datasets['items'].rows]
+
+
+def _read_as_award(catalog, sheet, kind):
+    from bonus_agent.award_sources import bind
+    data = bind(catalog, {sheet.id:dict(header=1, columns={'B':['数据', kind]})})
+    return [r.values['B'] for r in data.datasets[sheet.id].rows]
+
+
+@pytest.mark.parametrize('formulas', [True, False])
+def test_formats_read_same_rate_across_real_sources(tmp_path, monkeypatch, formulas):
+    from decimal import Decimal as D
+    from bonus_agent.adaptive_sources import read_parameters
+
+    rows = [(.05,'0.00%'), (5,'0"%"'), (5,r'0\%'), ('5%','0%'), (5,'#,##0.0" ％"'),
+            (.05,'[Red]0.0%'), (5,'0"%"_);(0"%")'), (5,'0"%"'), (.05,'0%')]
+    if formulas:
+        rows += [('=A2/200','0"%"'), ('=A2/20000','0.00%')]
+    monkeypatch.setattr(sw, '_LITERAL_MIN_BYTES', 0)
+    cat, sh = _rate_book(tmp_path, rows)
+    # Formatting never changes the underlying number used by formula dependencies.
+    assert sh.literal(3, 2) == 5 and sh.literal(2, 2) == .05
+    assert sh.preview_cell(3, 2) == '5%'
+    if formulas:
+        assert '待核验' in sh.preview_cell(len(rows)+1, 2)
+    target = [D('.05')] * len(rows)
+    for unit in ('percent', 'raw'):
+        params = {f'p{i}':dict(kind='ratio', unit=unit, rules=['r'],
+                               source=dict(sheet=sh.id, row=i, column='B'))
+                  for i in range(2,len(rows)+2)}
+        values, proof = read_parameters(cat, params)
+        assert proof['p3']['raw'] == '5%' and proof['p3']['source'].endswith('!B3')
+        assert list(values.values()) == target
+        assert _read_as_column(cat, sh, 'ratio', unit) == target
+    for kind in ('percent', 'number', 'mixed'):
+        assert _read_as_award(cat, sh, kind) == target
+    with pytest.raises(ProgramError, match='100'):
+        _read_as_award(cat, sh, 'percent_points')
+    with pytest.raises(ProgramError, match='!B2'):
+        _read_as_column(cat, sh, 'money')
+
+
+@pytest.mark.parametrize('value,fmt,expected', [
+    (5, '0"（已达100%）"', '5'), (5, '0"不含税;折扣10%"', '5'), (5, '0_%;[Red]0%', '5'),
+    (5, '0*%', '5'), (5, '0;0%;0;@"%"', '5'), (5, r'0\;0;0%', '5'),
+    (-5, '0.00%;[Red](0)', '-5'), (-5,'0;[Red](0"%")', '-.05'),
+    (.05,'[<1]0.0%;0"%"', '.05'), (5,'[<1]0.0%;0"%"', '.05'),
+    (5,'[Blue][>=10]0%;[Red][<0]0;0"%"', '.05'),
+    (.05, '0%"（目标100%）"', '.05'), (50,'#,##0"‰"', '.05'),
+    (50,r'#,##0\‰', '.05'), (50,'0‰', '.05'), ('5', '0.00%', '5'),
+    ('5％', '0.00%', '.05'), (5, 'General', '5')
+])
+def test_numeric_format_respects_active_section_and_ignores_descriptions(tmp_path, value, fmt, expected):
+    from decimal import Decimal as D
+    cat, sh = _rate_book(tmp_path, [(value,fmt)])
+    assert _read_as_column(cat, sh) == [D(expected)]
+    assert _read_as_award(cat, sh, 'number') == [D(expected)]
+    if expected in ('-5','5') and not isinstance(value, str):
+        assert _read_as_column(cat, sh, 'money') == [D(expected)]
+
+
+def test_number_format_preserves_units_and_raw_formula_dependencies(tmp_path):
+    from decimal import Decimal as D, localcontext
+    from bonus_agent.commission_sources import Sheet
+    cat, sh = _rate_book(tmp_path, [(5,'0"%"'),('=B2*2','General'),('=B2/100','0.0%')])
+    assert _read_as_column(cat, sh) == [D('.05'), D(10), D('.05')]
+    # A three-digit context and two displayed decimals cannot change the basis.
+    with localcontext() as ctx:
+        ctx.prec = 3
+        rate = D('.123456789012345678901234567890123')
+        sh = Sheet('S','f','s',[(rate,)],{(1,1):'0.00%'})
+        assert sh.literal(1,1,display=True) == '12.345678901234567890123456789012300%'
+
+
+@pytest.mark.parametrize('fmt', ['0%%', '0.0%"%"', '0,%"税"', '0"‰"%'])
+def test_unclear_format_blocks_only_demanded_cell_with_actionable_location(tmp_path, fmt):
+    cat, sh = _rate_book(tmp_path, [(5,fmt)])
+    sh.profile()
+    assert sh.literal(2,2) == 5
+    assert '待核验' in sh.preview_cell(2,2)
+    for read in (_read_as_column, lambda c,s:_read_as_award(c,s,'number')):
+        with pytest.raises(ProgramError) as ex:
+            read(cat,sh)
+        assert ex.value.location.endswith('取值!B2')
+        assert ex.value.details['failure_code'] == 'source_number_format'
+        assert ex.value.details['actual_format'] == fmt
+        assert '5%' in str(ex.value)

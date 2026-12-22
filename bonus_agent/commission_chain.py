@@ -3050,23 +3050,11 @@ def run_chain(llm,paths,out,*,scenario,period=None,answers=None,resume=True,max_
                 event(name+'/经验候选重验',False,{'identified':'历史候选不满足本期真实合同，重新编制','reason':feedback})
         rejected_previous_review=None;fresh_review_used=False
         def validate_for_current_review(obj):
-            # A local repair here deliberately does not run during archive
-            # receipt recovery. A changed material binding must receive a new
-            # independent review, even when the fix is deterministic.
-            fixed=set()
-            while True:
-                try:return validator(obj)
-                except ProgramError as exc:
-                    if not adaptive or name not in ('scope_mapping','reference_mapping','adaptive/roster/mapping'):raise
-                    from bonus_agent.adaptive_sources import repair_authorized_source_window
-                    proof=repair_authorized_source_window(catalog,obj,exc,state.get('adaptive_rule_obligation_index',{}),period=label)
-                    if not proof:raise
-                    repaired,evidence=proof;identity=(evidence['dataset'],evidence['source_view'])
-                    if identity in fixed:raise
-                    fixed.add(identity)
-                    original=exc.diagnostic();obj.clear();obj.update(repaired)
-                    event(name+'/actual_source_window_repair',True,{'actual_counterexample':original,'actual_authorization':evidence,
-                        'action':'仅按本批真实原文明示范围修复不属于本期的原始行读取；完整合同重验后仍进入独立复核'})
+            if not adaptive or name not in ('scope_mapping','reference_mapping','adaptive/roster/mapping'):
+                return validator(obj)
+            from bonus_agent.adaptive_sources import validate_source_draft
+            return validate_source_draft(catalog,obj,validator,stage=name,period=label,event=event,
+                obligations=state.get('adaptive_rule_obligation_index',{}),locked=locked_contract)
         # Valid, genuinely new reviewer corrections are not local failures.
         # They may continue within the actual job's resource budget. Failed
         # compilation has a separate wider, progress-aware allowance.

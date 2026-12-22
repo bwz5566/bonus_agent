@@ -26,7 +26,7 @@ from openpyxl.utils import get_column_letter, column_index_from_string
 from bonus_core.data.table import convert, to_date
 from bonus_core.dsl.models import FieldDef
 from bonus_agent.source_workbook import (FormulaCell, ExcelErrorCell, unresolved,
-                                      read_physical_workbook)
+                                      read_physical_workbook, rate_literal)
 
 
 class ChainError(ValueError):
@@ -80,11 +80,25 @@ class Sheet:
             raise ChainError(f'{self.file}/{self.name}：不存在的单元格 R{row}C{col}')
         return self.rows[row-1][col-1]
 
-    def _display(self, value, row, col, display):
+    def _display(self, value, row, col, display, *, preview=False):
         if display and isinstance(value,(int,float,Decimal)) and not isinstance(value,bool):
             fmt=(self.formats or {}).get((row,col),'')
-            if '%' in fmt:
-                return format(Decimal(str(value))*100,'f')+'%'
+            if fmt:
+                try:
+                    rate = rate_literal(value, fmt)
+                except (ValueError, ArithmeticError) as exc:
+                    if preview:
+                        return '【数字格式待核验】'
+                    from bonus_core.engine.adaptive import ProgramError
+                    loc = f'{self.file}/{self.name}!{get_column_letter(col)}{row}'
+                    raise ProgramError(
+                        f'{loc} 存的是 {value}，数字格式是「{fmt[:120]}」。{exc}，无法确定用哪个比例。'
+                        '请在原表核对这格，若应为 5%，可直接输入 5% 并使用普通百分比格式。',
+                        owner='scope_mapping', kind='material', location=loc,
+                        details={'failure_code':'source_number_format','actual_format':fmt,
+                                 'actual_raw':str(value),'demanded_cell':loc}) from exc
+                if rate is not None:
+                    return rate
             if re.fullmatch(r'0{2,}',fmt) and Decimal(str(value))==int(value):
                 return str(int(value)).zfill(len(fmt))
         return value
@@ -104,7 +118,7 @@ class Sheet:
         """Discovery is structural: show formulas/errors, never their caches."""
         if merge:row,col=self.merge_anchor(row,col,group_only=merge=='group')
         value=self._physical(row,col)
-        return str(value) if unresolved(value) else self._display(value,row,col,display)
+        return str(value) if unresolved(value) else self._display(value,row,col,display,preview=True)
 
     def literal(self, row, col, *, display=False, merge=None):
         """Read a real coordinate. Preserve styled IDs and percentage units.

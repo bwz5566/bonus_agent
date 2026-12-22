@@ -322,6 +322,21 @@ def describe_adaptive_failure(diagnostic):
         problem='需要区分原表与规则说明真的不一致，还是程序漏绑定/漏执行了原文对全部表的检查；不能凑数量或填默认值。'
         example='例如说明写6笔订单，原表实际上7笔；程序不得为了匹配说明而删掉第7笔。如果规定所有费率在0至1，则每张费率表都要执行检查，而不是只检查其中一列。'
         steps=['若原件数量、工作表或版本确实不一致，确认哪份材料正确并补正，保留真实记录。' if d.get('actual_material_conflict') else '程序按实际文件、字段、关联及真实规则重新校验源绑定；正确的已有约束共用真实执行凭证，不构造空检查。','只有全量输入和实际约束通过才能提交总额。']
+    elif code=='source_number_format':
+        category='data';title='这格的数字格式有歧义。';cause=text
+        facts.append(f"单元格存的数是 {d.get('actual_raw')}，它的显示格式为「{d.get('actual_format')}」。")
+        problem='同一个数字可能被放大或缩小，确认前先保留原表。'
+        example='例如 5% 和 500% 对 1,000 元算出的金额分别是 50 元和 5,000 元。'
+        steps=['核对出错位置，用明确的数字或百分比重新填写该格，再上传更正后的材料。']
+    elif code=='physical_column_unit':
+        category='data' if d.get('conflicting_headings') else 'program'
+        title='明细列的单位需要核对。';cause=text
+        facts.append(f"原值为 {d.get('actual_raw')}，对应表头为 {d.get('actual_heading')}。")
+        problem=('同一列的不同表头说明互相冲突。' if d.get('conflicting_headings') else
+                 '金额列和比例列的用途不同。' if d.get('incompatible_field') else
+                 f"按表头应读成 {d.get('required_value')}，当前读成了 {d.get('actual_value')}。")
+        example='例如表头写“奖金（万元）”，格子里写 5，金额是 50,000 元。换成“奖金（元）”，同一个 5 就是 5 元。'
+        steps=['先对照原表核对单位和字段用途。只更正受影响的列，再复核引用这列的计算。']
     elif code=='physical_parameter_unit':
         category='program';title='参数的单位需要重新核对。';cause=text
         facts.append(f"原值为 {d.get('actual_raw')}，对应的表头为 {d.get('actual_heading')}。")
@@ -330,7 +345,8 @@ def describe_adaptive_failure(diagnostic):
         steps=['先核对具体的表格和单元格，再检查原文是否写明单位。无法消除的冲突需要确认。','更正后重新核对使用这个参数的公式。']
     elif code=='possible_double_scale':
         category='program';title='参数和公式可能重复换算单位。';cause=text
-        facts.append(f"参数或档位 {d.get('binding')} 的原表标题为 {d.get('actual_heading')}。")
+        if d.get('field')=='column_unit':title='明细列和筛选条件可能重复换算单位。'
+        facts.append(f"取数项 {d.get('binding')} 的原表标题为 {d.get('actual_heading')}。")
         problem='原表要求改变读取单位，公式里又有相应的乘除，需要一起核对。'
         example='例如 5% 已读成 0.05，再除以 100 会变成 0.0005，1,000 元的提成会从 50 元变成 0.50 元。'
         steps=[d['action'] if d.get('action') else '核对原文和实际公式，检查单位换算次数。']
