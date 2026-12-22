@@ -9,6 +9,7 @@ import ast
 from fractions import Fraction
 from collections import defaultdict
 
+from bonus_core.data.numeric import UNIT_SCALE
 from bonus_core.engine.adaptive import (CalculationProgram, Inputs, OPERATORS, ProgramError,
                                         _decimal, _round, contract)
 
@@ -155,6 +156,87 @@ class Expression:
         return op(fn,*map(sub,n.args))
 
 
+def _check_unit_flow(program):
+    """Trace value units through the validated graph, never through keys or predicates."""
+    scales = {}
+    for sid, dataset in program.inputs.datasets.items():
+        for col, field in dataset.fields.items():
+            unit = field.get('unit')
+            if not unit and field.get('kind') in ('percent', 'percent_points'):
+                unit = 'percent'
+            if unit in UNIT_SCALE and unit != 'raw':
+                scales[sid, col] = unit, Fraction(UNIT_SCALE[unit])
+    if not scales:
+        return
+
+    main = program.population['dataset']
+    origins = {}
+
+    def literal(expr):
+        expr = program.resolve_metric_alias(expr)
+        if isinstance(expr, dict) and 'num' in expr:
+            return Fraction(expr['num'])
+
+    def trace(expr, table, mid):
+        if not isinstance(expr, dict):
+            return set()
+        if 'ref' in expr:
+            return origins[expr['ref']]
+        if 'field' in expr:
+            key = table, expr['field']
+            return {key} if key in scales else set()
+        if 'query' in expr:
+            q = expr['query']
+            for key_expr in q['match'].values():
+                trace(key_expr, table, mid)
+            target = main if q['dataset'] in ('$project', '$population') else q['dataset']
+            return trace(q.get('value'), target, mid)
+        kind, args = expr.get('op'), expr.get('args', [])
+        values = [trace(arg, table, mid) for arg in args]
+        if kind == 'if':
+            return values[1] | values[2]
+        if kind in ('min', 'max', 'add', 'sub', 'coalesce'):
+            return set().union(*values)
+        if kind in ('abs', 'neg', 'round'):
+            return values[0]
+        if kind not in ('mul', 'div'):
+            return set()
+        # Only a literal scale applied to a single value preserves this proof.
+        # A ratio of amounts, a price times a rate, etc. has a new meaning.
+        factors = [literal(arg) for arg in args]
+        if factors.count(None) != 1 or (kind == 'div' and factors[0] is not None):
+            return set()
+        sources = values[factors.index(None)].copy()
+        for factor in factors:
+            if not factor:
+                continue
+            multiplier = 1 / factor if kind == 'div' else factor
+            for sid, col in sorted(sources):
+                unit, scale = scales[sid, col]
+                if multiplier == 1 / scale:
+                    sources.discard((sid, col))  # explicit conversion back to the source unit
+                elif multiplier == scale:
+                    field = program.inputs.datasets[sid].fields[col]
+                    sample = field.get('unit_sample', {})
+                    example = (f"例如 {sample['cell']} 的 {sample['raw']} 读入后为 {sample['normalized']}。"
+                               if sample else '')
+                    message = (f"{sid}.{col}「{field['label']}」读入时已完成单位换算。{example}"
+                               f"指标「{mid}」又乘以 {UNIT_SCALE[unit]}，可能重复换算。"
+                               "请用读入值直接计算，核对制度中的独立费率和门槛。")
+                    raise ProgramError(message, metric=mid, dataset=sid, location=sample.get('cell'),
+                        details=dict(stage='formula', failure_code='possible_double_scale',
+                                     field='column_unit', binding=f'{sid}.{col}', table=sid, column=col,
+                                     required_unit=unit, actual_heading=field['label'], actual_expr=expr,
+                                     sample=sample))
+        return sources
+
+    trace(program.population['where'], main, 'where')
+    for mid in program.order:
+        origins[mid] = trace(program.metrics[mid]['expr'], main, mid)
+    for check in program.checks:
+        trace(check['expr'], main, check['id'])
+
+
 def build(inputs, plan, period, evidence):
     """Validate the entire graph before evaluating it on any material rows."""
     contract(plan,required=('main','keys','where','metrics','outputs','digits','sources'),
@@ -235,7 +317,9 @@ def build(inputs, plan, period, evidence):
     unused=set(metrics)-needed-inline-{'_sum'}
     require(not unused,f'指标 {sorted(unused)} 未进入金额、归属或核验，检查是否漏接。')
     final={k:m for k,m in metrics.items() if k in needed or k=='_sum'}
-    return CalculationProgram(inputs,dict(population=pop,metrics=final,funding=funds,checks=checks),period)
+    program=CalculationProgram(inputs,dict(population=pop,metrics=final,funding=funds,checks=checks),period)
+    _check_unit_flow(program)
+    return program
 
 
 def calculate(program, plan):

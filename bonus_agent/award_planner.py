@@ -10,7 +10,7 @@ from decimal import Decimal, InvalidOperation
 import json
 
 from bonus_agent.adaptive_audit import deep_receipt, review_evidence
-from bonus_agent.award_sources import Evidence, bind, binding_stats, attach_award_units
+from bonus_agent.award_sources import Evidence, bind, binding_stats, attach_award_units, normalized_units
 from bonus_agent.award_probes import lookup_alternatives, lookup_probes, main_input, normalized_tables, review_input
 from bonus_agent.commission_sources import ChainError
 from bonus_agent.recovery import fingerprint
@@ -317,6 +317,11 @@ class AwardPlanner:
             self.event('award/'+stage+'/开始',True,{'message':LABEL[stage]})
             repair=self.drafts.get(stage,{})
             payload=dict(data)
+            # Cached proposals are always validated locally, including old
+            # ones. Add the source example only when actually asking an author.
+            if stage=='formula' and self._bound and (units:=normalized_units(self._bound[1][0])):
+                payload['normalized_units']=units
+                prompt+='\nnormalized_units 给出原格 raw 和公式实际读到的 normalized。按 formula_unit 直接计算，表头单位已经换算。'
             if repair.get('evidence')==self.ev.key:
                 payload['correct']=repair
                 prompt+='\n纠正实际反例，保留已经核对的其他规则，交回当前节点修正后的完整对象。'
@@ -385,6 +390,8 @@ class AwardPlanner:
         expected_total=data['trial']['totals']['奖金合计'] if node=='basis_review' else None
         protocol=REVIEW
         if expected_total is not None:
+            if data.get('normalized_units'):
+                protocol+='\n从 normalized_units 的原格 raw 独立换算，核对 normalized 和公式使用的单位。按原格复算，发现重复换算退回 formula。'
             protocol+='\n'+INPUT_SCOPE+' 全量行数以 population 为准。逐条检查原文要求的筛选及分组，纳入行数加排除行数应等于输入行数。按组计算时对象数可能少于纳入行数。仅在有实际错误证据时退回，并指出受影响的原始行、字段或公式。'
             if 'groups' in data['main_input']:
                 protocol+='\nmain_input.groups 按 trial.examples 的对象键列出实际来源行号。仅对 complete=true 的组用所列行复算整组金额。部分组只核验可见行和规则。excluded_rows 是已排除的原表行号样本。'
@@ -503,6 +510,8 @@ class AwardPlanner:
             brief+='\n如果原文要求按员工分别汇总个人金额，当前目标不匹配，返回redo为goal并说明原文。'
         formula,(program,basis)=self._propose('formula',packet,brief+'\n'+LANGUAGE,
               lambda f:_trial(inputs,binding,goal,f,ev.period,set(refs)))
+        if units:=normalized_units(inputs):
+            packet['normalized_units']=units
         parts=dict(version=VERSION,period=ev.period,goal=goal,binding=binding,formula=formula,refs=refs,evidence=ev.key)
         from bonus_agent.source_quality import award_quality,decision_summary
         original=inputs.datasets[binding['main']]

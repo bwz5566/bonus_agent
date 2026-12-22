@@ -157,6 +157,12 @@ def bind(catalog, bindings):
                 v=_read(src,n,j,display=kind!='date')
                 try:
                     values[col]=_scalar(v,kind,col_def.get('unit'))
+                    # Keep a single actual source -> formula example, including
+                    # cell-level overrides. Never reverse-engineer the raw cell.
+                    if (('unit' in col_def or kind in ('percent','percent_points'))
+                            and isinstance(values[col],Decimal) and values[col]
+                            and 'unit_sample' not in col_def and len(str(v))<=100):
+                        col_def['unit_sample']=dict(cell=loc,raw=str(v),normalized=str(values[col]))
                     if old:=col_def.get('unverified_unit'):
                         expected=_scalar(v,kind,old)
                         require(expected==values[col],
@@ -172,6 +178,15 @@ def bind(catalog, bindings):
         diagnostics[sid]=dict(count=len(records),columns={c:{'blank':sum(r.values[c] is None for r in records),
             'distinct':len({r.values[c] for r in records if r.values[c] is not None})} for c in cols})
     return Inputs(data,diagnostics=diagnostics)
+
+
+def normalized_units(inputs):
+    """Column headings may describe the original unit, not the value in main_input."""
+    return {f'{sid}.{col}':dict(header=field['label'],source_unit=field['unit'],
+                formula_unit='元' if field['unit'] in ('wan','yi') else '小数比例',
+                **field.get('unit_sample',{}))
+            for sid,dataset in inputs.datasets.items()
+            for col,field in dataset.fields.items() if 'unit' in field}
 
 
 def binding_stats(inputs,main,keys):

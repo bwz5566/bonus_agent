@@ -342,6 +342,19 @@ def test_goal_workbook_header_units_reach_the_formula_review_and_export(tmp_path
                 return answer
             if node=='award/formula':
                 assert data['binding']['bindings']['S1']['columns']['B']==['计奖额（万元）','number','wan']
+                result=super().respond(node,data)
+                if 'correct' not in data:
+                    result['metrics']['award']['expr']='sum(S1.B)*10000*0.1'
+                else:
+                    issue=data['correct']['counterexample']
+                    assert issue['details']['failure_code']=='possible_double_scale'
+                    assert issue['details']['binding']=='S1.B' and 'B2' in issue['location']
+                self.unit=data['normalized_units']['S1.B']
+                assert self.unit['raw']=='0.01' and Decimal(self.unit['normalized'])==100
+                return result
+            if node=='basis_review':
+                assert data['normalized_units']['S1.B']==self.unit
+                assert '10000' not in data['formula']['metrics']['award']['expr']
             return super().respond(node,data)
 
     script=HeaderSource()
@@ -358,6 +371,7 @@ def test_goal_workbook_header_units_reach_the_formula_review_and_export(tmp_path
     assert first.status=="AWAITING_TOTAL_CONFIRMATION", first.error
     state=revision.state_of(cs.load_case(out))
     assert Decimal(state['basis_view']['pool'])==9 and script.calls.count("award/binding")==1
+    assert script.calls.count('award/formula')==2 and script.calls.count('basis_review')==1
     cs.confirm_totals(out,'其他奖·试制奖',revision.receipt_token(state),'虚构验收')
     final=run()
     assert final.status=="OK" and (out/"result.xlsx").is_file()

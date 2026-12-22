@@ -22,6 +22,50 @@ def plan(expr='round(S1.A*S1.B,2)'):
                 metrics={'p':dict(label='金额',expr=expr,sources=['R1'])})
 
 
+def scaled_sources():
+    sheets={'S1':Sheet('S1','a.xlsx','销售',[('余额（万元）','件数','分成比例'),(2,3,15)]),
+            'S2':Sheet('S2','b.xlsx','对照',[('原值','对应金额（亿元）','费率（‰）'),(7,2,5)])}
+    return bind(SimpleNamespace(sheets=sheets,tables={}),{
+        'S1':dict(header=1,columns={'A':['余额（万元）','number','wan'],'B':['件数','number'],
+                                    'C':['分成比例','percent_points']}),
+        'S2':dict(header=1,columns={'A':['原值','number'],'B':['对应金额（亿元）','number','yi'],
+                                    'C':['费率（‰）','number','permille']})})
+
+
+@pytest.mark.parametrize('expr,source',[
+    ('sum(S1.A)*10000','S1.A'),('sum(10000*S1.A)','S1.A'),
+    ('IF(S1.A/0.0001 > 1000, 1, 0)','S1.A'),('round(abs(S1.A),2)*10000','S1.A'),
+    ('get(S2.B,A=S1.B)*100000000','S2.B'),('S1.C/100','S1.C'),
+    ('sum_by(S2.C,A=S1.B)*.001','S2.C'),('sum_by(S1.A,B=S1.B)*10000','S1.A'),
+])
+def test_repeated_unit_conversion_identifies_exact_formula_and_physical_column(expr,source):
+    with pytest.raises(ProgramError) as caught:
+        build(scaled_sources(),plan(expr),'202702',{'R1'})
+    error=caught.value
+    assert error.metric=='p' and error.owner=='project_policy'
+    assert error.details['failure_code']=='possible_double_scale'
+    assert error.details['binding']==source and error.details['stage']=='formula'
+
+
+@pytest.mark.parametrize('expr',[
+    'IF(sum(S1.A) < 10000, 0, 1)*10000','min(sum(S1.A),10000)',
+    'S1.B*10000+S1.A*.01','get(S2.A,B=S1.A)*10000',
+    'count_by(S1.A,B=S1.B)*10000','(sum(S1.A)/10000)*10000',
+    'S1.C*100/100','S1.A/S1.A*10000','S1.A*S1.C*.01',
+])
+def test_normalized_units_do_not_taint_unrelated_quantities(expr):
+    build(scaled_sources(),plan(expr),'202702',{'R1'})
+
+
+def test_normalized_source_is_traced_through_grouped_and_constant_metrics():
+    spec=plan('round(converted*0.025,2)')
+    for name,expr in [('converted','net*factor'),('net','sum(S1.A)'),('factor','10000')]:
+        spec['metrics'][name]=dict(label=name,expr=expr,sources=['R1'])
+    with pytest.raises(ProgramError) as caught:
+        build(scaled_sources(),spec,'202702',{'R1'})
+    assert caught.value.metric=='converted' and caught.value.details['binding']=='S1.A'
+
+
 @settings(max_examples=45,deadline=None)
 @given(st.integers(-100000,100000),st.integers(0,100),st.booleans(),
        st.sampled_from(['本币净额','Base','合格产值']),st.sampled_from(['text','format','points']))
