@@ -377,14 +377,19 @@ def test_goal_workbook_header_units_reach_the_formula_review_and_export(tmp_path
     assert final.status=="OK" and (out/"result.xlsx").is_file()
 
 
-def test_extra_rate_requires_independent_review_of_the_actual_rule_and_replays(tmp_path):
+@pytest.mark.parametrize('encoding',['number','percent','percent_points'])
+def test_extra_rate_requires_independent_review_of_the_actual_rule_and_replays(tmp_path,encoding):
     rule='试制奖以计奖额乘个人份额，再按独立费率1%计奖，包含冲减，按分汇总。'
     class ExtraRate(Script):
         def respond(self,node,data):
             if node=='award/binding':
                 answer=super().respond(node,data)
-                answer['bindings']['S1']['columns']['D']=['个人份额','number']
+                answer['bindings']['S1']['columns']['D']=['个人份额',encoding]
                 return answer
+            if node in ('award/formula','basis_review'):
+                unit=data['normalized_units']['S1.D']
+                assert unit['raw']==('25' if encoding=='percent_points' else '25%')
+                assert Decimal(unit['normalized'])==Decimal('0.25')
             if node=='award/formula':
                 answer=super().respond(node,data)
                 answer['metrics']['award']['expr']='S1.B*S1.D*0.01'
@@ -405,7 +410,7 @@ def test_extra_rate_requires_independent_review_of_the_actual_rule_and_replays(t
     sh['D1']='个人份额'
     for n in range(2,5):
         sh[f'B{n}']=sh[f'B{n}'].value*40
-        sh[f'D{n}']='25%'
+        sh[f'D{n}']=25 if encoding=='percent_points' else '25%'
     workbook.save(path)
     workbook.close()
     result=run()

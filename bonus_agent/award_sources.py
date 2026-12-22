@@ -10,7 +10,7 @@ from openpyxl.utils import column_index_from_string as index, get_column_letter 
 from bonus_agent.recovery import fingerprint
 from bonus_agent.commission_sources import ChainError
 from bonus_core.data.table import to_date
-from bonus_core.data.numeric import UNIT_SUFFIX, normalize_number, scale_decimal
+from bonus_core.data.numeric import UNIT_SUFFIX, normalize_number, normalized_field_unit, scale_decimal
 from bonus_core.engine.adaptive import Dataset, Inputs, ProgramError, Record, contract
 from bonus_core.engine.award_plan import require
 
@@ -195,11 +195,11 @@ def bind(catalog, bindings):
 
 def normalized_units(inputs):
     """Column headings may describe the original unit, not the value in main_input."""
-    return {f'{sid}.{col}':dict(header=field['label'],source_unit=field['unit'],
-                formula_unit='元' if field['unit'] in ('wan','yi') else '小数比例',
+    return {f'{sid}.{col}':dict(header=field['label'],source_unit=unit,
+                formula_unit='元' if unit in ('wan','yi') else '小数比例',
                 **field.get('unit_sample',{}))
             for sid,dataset in inputs.datasets.items()
-            for col,field in dataset.fields.items() if 'unit' in field}
+            for col,field in dataset.fields.items() if (unit:=normalized_field_unit(field)) not in (None,'raw')}
 
 
 def binding_stats(inputs,main,keys):

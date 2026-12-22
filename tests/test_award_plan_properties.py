@@ -110,6 +110,92 @@ def test_extra_rate_review_cannot_clip_a_different_rate_or_quote_a_question():
     assert not _rates_verified(data,{'checked_rates':{'r1':dict(source='q1',quote='另按1%')}})
 
 
+@pytest.mark.parametrize('raw,kind,fmt',[
+    ('25%', 'percent', None), (D('.25'), 'percent', {(2,1):'0.00%'}),
+    (25, 'percent_points', None), ('25%', 'mixed', None),
+])
+def test_normalized_units_explain_every_explicit_share_binding(raw,kind,fmt):
+    from bonus_agent.award_sources import normalized_units
+    data=material([('份额','评分'),(raw,25)],{'A':['份额',kind],'B':['评分','number']},fmt)
+    units=normalized_units(data)
+    assert list(units)==['S1.A']
+    assert units['S1.A']['source_unit']=='percent' and units['S1.A']['formula_unit']=='小数比例'
+    assert D(units['S1.A']['normalized'])==D('.25') and units['S1.A']['cell'].endswith('A2')
+    assert units['S1.A']['raw'].endswith('%') == (kind!='percent_points')
+
+
+@pytest.mark.parametrize('text,quote',[
+    ('扣减金额按 - 1%计算','1%计算'), ('比例为负 1%计提','1%计提'),
+    ('实际比例为−\u00a0１％计提','１％计提'), ('额外按负 百分之一计提','百分之一计提'),
+    ('年费率 1e1%提取','1%提取'), ('月度按 0. 1%计算','1%计算'),
+    ('只取 1 1%作为分配基数','1%作为分配基数'),
+])
+def test_quote_does_not_lose_the_sign_or_first_part_of_a_rate(text,quote):
+    from bonus_agent.award_planner import _rates_verified
+    from bonus_core.data.numeric import states_rate
+    packet={'rate_checks':{'r1':dict(sources=['R1'],factor='0.01')},'rules':{'R1':text}}
+    assert not states_rate(text,D('.01'))
+    assert not _rates_verified(packet,{'checked_rates':{'r1':dict(source='R1',quote=quote)}})
+    assert states_rate(text+'。另按 1% 计提。',D('.01'),quote='另按 1% 计提')
+
+
+@pytest.mark.parametrize('expr,col',[
+    ('S1.A*S1.C/(10*10)','S1.C'),('S1.A*S1.C/(99+1)','S1.C'),
+    ('S1.A*S1.C/10/10','S1.C'),('S1.A/10*(S1.C/10)','S1.C'),
+    ('sum(S1.A*S1.C/(200/2))','S1.C'),('abs(S1.C/(-100))','S1.C'),
+    ('S1.A*S1.C*((1+1)/200)','S1.C'),('S1.A*S1.C*IF(S1.B>0,.01,.01)','S1.C'),
+    ('sum(S1.A)*(100*100)','S1.A'),('100*sum(S1.A)*100','S1.A'),
+    ('sum(S1.A)*100*100','S1.A'),('sum(S1.A)*100/(1/100)','S1.A'),
+    ('S1.A*S1.C*0.1*0.1','S1.C'),('S1.A*(S1.C*(0.1*0.1))','S1.C'),
+    ('S1.C*(.01*.1)','S1.C'), ('S1.C*(.1*.01)','S1.C'),
+])
+def test_split_scale_still_identifies_the_original_field(expr,col):
+    with pytest.raises(ProgramError) as caught:
+        build(scaled_sources(),plan(expr),'202702',{'R1':'余额按份额分配，勿重复换算。'})
+    assert caught.value.details['failure_code']=='possible_double_scale'
+    assert caught.value.details['binding']==col
+
+
+def test_constant_expression_proof_is_local_to_the_cited_metrics():
+    spec=plan('sum(S1.A)*S1.C/den')
+    spec['metrics']['den']=dict(label='费率分母',expr='10 * 10',sources=['R2'])
+    with pytest.raises(ProgramError):
+        build(scaled_sources(),spec,'202702',{'R1':'按份额结算。','R2':'百分数除以100。'})
+    p=build(scaled_sources(),spec,'202702',{'R1':'按份额结算。','R2':'另收服务费1%。'})
+    assert p.rate_checks['r1']['sources']==['R2'] and calculate(p,spec)['pool']==30
+
+
+@pytest.mark.parametrize('expr',[
+    'sum(S1.A)/(100*100)*10000', 'S1.A*S1.C/(S1.B+97)',
+    'S1.A/(S1.A/S1.B)*10000', 'S1.C*10*10/100', 'S1.C*100/(10*10)',
+    'S1.A*S1.C*0.1*0.2', 'sum(S1.B*100*100)', 'sum(S1.A)*IF(S1.B>0,10,100)*10',
+    'S1.A*S1.C*round(0.01,0)', 'S1.A*S1.C*0.1/0.1',
+    'S1.A*(100*0.01)*100', 'S1.A*100*0.01*100', 'S1.A*100*(0.01*100)',
+    'S1.C*0.1*10*0.1', 'S1.C*0.1*2*0.1', 'S1.A*100*2*100',
+    'S1.A*100*.25*100', 'S1.A*(10000*.0001)', '(S1.C*.1/.1)*.1', 'S1.A*sum(10000)',
+])
+def test_dynamic_ratios_unrelated_fields_and_reversed_conversions_are_not_double_scales(expr):
+    p=build(scaled_sources(),plan(expr),'202702',{'R1'})
+    assert not p.rate_checks
+
+
+def test_two_distinct_fee_terms_can_make_one_percent_without_reusing_one_rate():
+    from bonus_agent.award_planner import _rates_verified
+    rules={'R1':'先按10%计算渠道份额，再按10%计提奖金。'}
+    for expr in ['S1.A*S1.C*.1*.1','S1.A*S1.C*(.1*.1)']:
+        with pytest.raises(ProgramError,match='一处原文'):
+            build(scaled_sources(),plan(expr),'202702',{'R1':'先按10%计算渠道份额。'})
+        p=build(scaled_sources(),plan(expr),'202702',rules)
+        assert len(p.rate_checks)==2 and calculate(p,plan(expr))['pool']==30
+        packet={'rules':rules,'rate_checks':p.rate_checks}
+        a,b='按10%计算渠道份额','再按10%计提奖金'
+        def proof(first,second):
+            return {'checked_rates':{'r1':dict(source='R1',quote=first),'r2':dict(source='R1',quote=second)}}
+        assert _rates_verified(packet,proof(a,b))
+        assert not _rates_verified(packet,proof(a,a))
+        assert not _rates_verified(packet,proof(a,'先'+a))
+
+
 def test_normalized_source_is_traced_through_grouped_and_constant_metrics():
     spec=plan('round(converted*0.025,2)')
     for name,expr in [('converted','net*factor'),('net','sum(S1.A)'),('factor','10000')]:

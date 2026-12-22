@@ -25,14 +25,41 @@ RATIO_UNITS = frozenset(('percent', 'permille'))
 _STATED_RATE = re.compile(r'(?<![\d.+\-−负])(?<!\d,)([0-9]{1,30}(?:\.[0-9]{1,30})?|\.[0-9]{1,30})\s*([%‰])(?![%‰])')
 
 
+def normalized_field_unit(field: dict) -> str | None:
+    """The unit applied by an award binding, independent of the cell's magnitude."""
+    if field.get('unit'):
+        return field['unit']
+    if field.get('kind') in ('percent', 'percent_points'):
+        return 'percent'
+    return None
+
+
 def states_rate(text: str, rate: Decimal, *, quote: str | None = None) -> bool:
     """Find an explicit rate in a cited span, using boundaries from the whole source."""
+    return next(rate_spans(text, rate, quote=quote), None) is not None
+
+
+def rate_spans(text: str, rate: Decimal, *, quote: str | None = None):
+    """Identify physical occurrences so two fees cannot cite one figure twice."""
     if not isinstance(text, str) or (quote is not None and (not quote or quote not in text)):
-        return False
+        return
     text = unicodedata.normalize('NFKC', text)
     excerpt = unicodedata.normalize('NFKC', quote) if quote else None
 
     def covered(match):
+        # A PDF/slide extraction can separate a sign or part of the number by
+        # spaces. Check the original line before testing the reviewer's excerpt.
+        pos = match.start()
+        while pos and text[pos-1] in ' \t':
+            pos -= 1
+        if pos and text[pos-1] in '+-−负':
+            return False
+        if pos and (text[match.start()].isdigit() or text[match.start()] == '.'):
+            if text[pos-1].isdigit() and pos != match.start() and (
+                    pos == 1 or not text[pos-2].isalnum() or text[pos-2].isdigit()):
+                return False
+            if pos > 1 and text[pos-2].isdigit() and text[pos-1] in '.eE':
+                return False
         if excerpt is None:
             return True
         start = max(0, match.end() - len(excerpt))
@@ -41,10 +68,12 @@ def states_rate(text: str, rate: Decimal, *, quote: str | None = None) -> bool:
     for match in _STATED_RATE.finditer(text):
         number, suffix = match.groups()
         if covered(match) and scale_decimal(Decimal(number), UNIT_SUFFIX[suffix]) == rate:
-            return True
+            yield match.span()
     word = {UNIT_SCALE['percent']: '百分之一', UNIT_SCALE['permille']: '千分之一'}.get(rate)
-    return bool(word and any(covered(m) for m in re.finditer(
-        r'(?<![负千百十万])' + word + r'(?![零一二三四五六七八九十百千万点])', text)))
+    if word:
+        for match in re.finditer(r'(?<![负千百十万])' + word + r'(?![零一二三四五六七八九十百千万点])', text):
+            if covered(match):
+                yield match.span()
 
 _NUMBER = re.compile(r'[+-]?(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)(?:[eE][+-]?[0-9]+)?\Z')
 _GROUPED = re.compile(r'[+-]?[0-9]{1,3}(?:,[0-9]{3})+(?:\.[0-9]*)?(?:[eE][+-]?[0-9]+)?\Z')

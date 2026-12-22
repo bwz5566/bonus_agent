@@ -14,7 +14,7 @@ from bonus_agent.award_sources import Evidence, bind, binding_stats, attach_awar
 from bonus_agent.award_probes import lookup_alternatives, lookup_probes, main_input, normalized_tables, review_input
 from bonus_agent.commission_sources import ChainError
 from bonus_agent.recovery import fingerprint
-from bonus_core.data.numeric import states_rate
+from bonus_core.data.numeric import rate_spans
 from bonus_core.engine.adaptive import ProgramError, contract
 from bonus_core.engine.award_plan import build, calculate, require
 
@@ -129,6 +129,7 @@ def _rates_verified(data, response):
     reviewed = response.get('checked_rates')
     if not isinstance(reviewed, dict) or set(reviewed) != set(checks):
         return False
+    used = set()
     for key, check in checks.items():
         item = reviewed[key]
         if not isinstance(item, dict) or item.get('source') not in check['sources']:
@@ -138,9 +139,17 @@ def _rates_verified(data, response):
         if isinstance(text, dict):
             text = text.get('answer')
         quote = item.get('quote')
-        if not (isinstance(quote, str) and any(ch.isalpha() for ch in quote)
-                and states_rate(text, Decimal(check['factor']), quote=quote)):
+        if not (isinstance(quote, str) and any(ch.isalpha() for ch in quote)):
             return False
+        spans = rate_spans(text, Decimal(check['factor']), quote=quote)
+        first = next(spans, None)
+        if first is None:
+            return False
+        if 'product' in check:
+            position = check['product'], source, first
+            if position in used or next(spans, None) is not None:
+                return False
+            used.add(position)
     return True
 
 
@@ -428,7 +437,9 @@ class AwardPlanner:
         protocol=REVIEW
         if expected_total is not None:
             if data.get('rate_checks'):
-                protocol+='\nrate_checks 中每个 factor 和原列换算倍数相同。仅在原文明确另有此项独立费率且适用于本指标时通过，否则退回 formula。PASS 须逐项返回 checked_rates，例如 {"r1":{"source":"R1","quote":"包含额外费率及用途的连续原话"}}。source 必须属于对应的 sources。'
+                protocol+='\nrate_checks 中单个费率或多个费率的乘积和原列换算倍数相同。仅在原文明确另有此项独立费率且适用于本指标时通过，否则退回 formula。PASS 须逐项返回 checked_rates，例如 {"r1":{"source":"R1","quote":"包含额外费率及用途的连续原话"}}。source 必须属于对应的 sources。'
+                if any('product' in check for check in data['rate_checks'].values()):
+                    protocol+='\n同组 product 里的费率会连续相乘。每一项引用须唯一定位到原文的不同位置，不能重复引用同一个费率。'
             if data.get('normalized_units'):
                 protocol+='\n从 normalized_units 的原格 raw 独立换算，核对 normalized 和公式使用的单位。按原格复算，发现重复换算退回 formula。'
             protocol+='\n'+INPUT_SCOPE+' 全量行数以 population 为准。逐条检查原文要求的筛选及分组，纳入行数加排除行数应等于输入行数。按组计算时对象数可能少于纳入行数。仅在有实际错误证据时退回，并指出受影响的原始行、字段或公式。'

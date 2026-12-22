@@ -6,10 +6,11 @@ or names from a model are evaluated. Cells are bound by the source adapter.
 from __future__ import annotations
 
 import ast
+from dataclasses import dataclass, field
 from fractions import Fraction
-from collections import defaultdict
+from collections import Counter, defaultdict
 
-from bonus_core.data.numeric import RATIO_UNITS, UNIT_SCALE, states_rate
+from bonus_core.data.numeric import RATIO_UNITS, UNIT_SCALE, normalized_field_unit, rate_spans, states_rate
 from bonus_core.engine.adaptive import (CalculationProgram, Inputs, OPERATORS, ProgramError,
                                         _decimal, _round, contract)
 
@@ -156,15 +157,56 @@ class Expression:
         return op(fn,*map(sub,n.args))
 
 
+@dataclass
+class _UnitTrace:
+    columns: set = field(default_factory=set)
+    shifts: dict = field(default_factory=dict)
+    constant: Fraction | None = None
+
+
+def _fixed_number(kind, values):
+    """Evaluate only constant arithmetic in the audit, never a row or lookup."""
+    nums = [v.constant for v in values]
+    if kind == 'if':
+        return nums[1] if nums[1] == nums[2] else None
+    if not nums or None in nums:
+        return None
+    if kind == 'abs':
+        return abs(nums[0])
+    if kind == 'neg':
+        return -nums[0]
+    if kind == 'round':
+        return _round(nums[0], nums[1], True) if nums[1].denominator == 1 and 0 <= nums[1] <= 8 else None
+    if kind in ('min', 'max'):
+        return (min if kind == 'min' else max)(nums)
+    if kind not in ('add', 'sub', 'mul', 'div'):
+        return None
+    result = nums[0]
+    for operand in nums[1:]:
+        if kind == 'add':
+            result += operand
+        elif kind == 'sub':
+            result -= operand
+        elif kind == 'mul':
+            result *= operand
+        elif operand:
+            result /= operand
+        else:
+            return None  # leave division by zero to the normal, branch-aware evaluator
+        # A chain of constant-only metric aliases can repeatedly square a
+        # number. Do not expand it indefinitely for an optional static check.
+        if max(result.numerator.bit_length(), result.denominator.bit_length()) > 512:
+            return None
+    return result
+
+
 def _check_unit_flow(program, evidence):
     """Trace scaled fields and pending multipliers, never keys or predicates."""
     program.rate_checks = {}
     scales = {}
     for sid, dataset in program.inputs.datasets.items():
         for col, field in dataset.fields.items():
-            unit = field.get('unit')
-            if not unit and field.get('kind') in ('percent', 'percent_points'):
-                unit = 'percent'
+            unit = normalized_field_unit(field)
             if unit in UNIT_SCALE and unit != 'raw':
                 scales[sid, col] = unit, Fraction(UNIT_SCALE[unit])
     if not scales:
@@ -172,9 +214,41 @@ def _check_unit_flow(program, evidence):
 
     main = program.population['dataset']
     origins = {}
-    factors = {factor for _, scale in scales.values() for factor in (scale, 1 / scale)}
+    # Track only decimal shifts up to the largest supported unit. Ordinary
+    # prices, ratios involving fields and predicate constants are not units.
+    limit = max(len(str(max(s.numerator, s.denominator))) - 1 for _, s in scales.values())
+    shifts = {Fraction(10) ** n for n in range(-limit, limit + 1) if n}
+    full = {s for _, s in scales.values()}
 
-    def conflict(sid, col, mid, literal_owner, expr):
+    def literal(value, mid):
+        key = abs(value)
+        return _UnitTrace(shifts={key: ((mid, key),)} if key in shifts else {}, constant=value)
+
+    def combine(pending, value, mid):
+        """Combine contiguous decimal shifts only. Never pick a subset of a product."""
+        if not value.shifts and value.constant not in (None, 1, -1):
+            # A different literal, such as a price of 2, ends the sequence.
+            # Preserve complete unit conversions waiting for a source.
+            return {key: v for key, v in pending.items() if key in full}
+        if len(pending) == len(value.shifts) == 1:
+            left, right = next(iter(pending)), next(iter(value.shifts))
+            product = left * right
+            if product == 1:
+                return {}
+            if product in shifts:
+                if (left > 1) != (right > 1):
+                    return {product: ((mid, product),)}
+                # If one whole conversion is already present it must still
+                # be checked (e.g. 0.01 followed by a second 0.01).
+                if product in full or not {left, right} & full:
+                    result = {product: pending[left] + value.shifts[right]}
+                    for key, parts in (pending | value.shifts).items():
+                        if key in full:
+                            result[key] = parts
+                    return result
+        return {**pending, **value.shifts}
+
+    def conflict(sid, col, mid, parts, expr):
         unit, _ = scales[sid, col]
         field = program.inputs.datasets[sid].fields[col]
         sample = field.get('unit_sample', {})
@@ -182,19 +256,33 @@ def _check_unit_flow(program, evidence):
         if unit in RATIO_UNITS and isinstance(evidence, dict):
             # A second business rate can be legitimate, even if it equals
             # the unit scale. Require a cited rule and an independent review.
-            cited = {k for name in (mid, literal_owner) for k in program.metrics.get(name, {}).get('rules', [])}
-            matching = sorted(k for k in cited if states_rate(evidence.get(k), multiplier))
-            if matching:
-                checks = program.rate_checks
-                checks[f'r{len(checks)+1}'] = dict(metric=mid, binding=f'{sid}.{col}', factor=str(multiplier),
-                    sources=matching, sample=sample)
+            def matches(names, amount):
+                cited = {k for name in names for k in program.metrics.get(name, {}).get('rules', [])}
+                return sorted(k for k in cited if states_rate(evidence.get(k), amount))
+            matching = matches([mid] + [name for name, _ in parts], multiplier)
+            rates = [(multiplier, matching)]
+            if not matching and len(parts) > 1:
+                # Two independent rates can legitimately multiply to 1%.
+                rates = [(_decimal(v), matches((mid, owner), _decimal(v))) for owner, v in parts]
+                for amount, needed in Counter(rate for rate, _ in rates).items():
+                    candidates = {s for factor, names in rates if amount == factor for s in names}
+                    if sum(1 for s in candidates for _ in rate_spans(evidence[s], amount)) < needed:
+                        rates = []
+                        break
+            if rates and all(sources for _, sources in rates):
+                group = len(program.rate_checks) + 1
+                for amount, sources in rates:
+                    checks = program.rate_checks
+                    checks[f'r{len(checks)+1}'] = dict(metric=mid, binding=f'{sid}.{col}', factor=str(amount),
+                        sources=sources, sample=sample, **({'product': group} if len(rates)>1 else {}))
                 return
         example = (f"例如 {sample['cell']} 的 {sample['raw']} 读入后为 {sample['normalized']}。"
                    if sample else '')
         message = (f"{sid}.{col}「{field['label']}」读入时已完成单位换算。{example}"
                    f"指标「{mid}」又乘以 {multiplier}，可能重复换算。")
         if unit in RATIO_UNITS:
-            message += ("若还有独立费率，请引用明确写出该费率的条款或直接读取费率列。"
+            message += ("若还有独立费率，请分别引用写出各项费率和用途的条款或直接读取费率列。"
+                        "同一个费率不能用一处原文反复计提。"
                         "若只是把百分数换成小数，请去掉重复换算。")
         else:
             message += "请用读入值直接计算，核对制度中的独立费率和门槛。"
@@ -205,55 +293,62 @@ def _check_unit_flow(program, evidence):
 
     def trace(expr, table, mid):
         if not isinstance(expr, dict):
-            return set(), {}
+            return _UnitTrace()
         if 'ref' in expr:
             return origins[expr['ref']]
         if 'num' in expr:
-            value = Fraction(expr['num'])
-            return set(), {value: mid} if value in factors else {}
+            return literal(Fraction(expr['num']), mid)
         if 'field' in expr:
             key = table, expr['field']
-            return ({key} if key in scales else set()), {}
+            return _UnitTrace({key} if key in scales else set())
         if 'query' in expr:
             q = expr['query']
             for key_expr in q['match'].values():
                 trace(key_expr, table, mid)
             target = main if q['dataset'] in ('$project', '$population') else q['dataset']
-            return trace(q.get('value'), target, mid)
+            value = trace(q.get('value'), target, mid)
+            # Even sum(10) depends on how many rows qualified.
+            if value.constant is not None and q['aggregate'] == 'sum':
+                return _UnitTrace()
+            return _UnitTrace(value.columns, value.shifts)
         kind, args = expr.get('op'), expr.get('args', [])
         values = [trace(arg, table, mid) for arg in args]
+        fixed = _fixed_number(kind, values)
+        if fixed is not None and (kind != 'mul' or abs(fixed) in (0, 1)):
+            return literal(fixed, mid)
         if kind == 'if':
-            return values[1][0] | values[2][0], {}
+            return _UnitTrace(values[1].columns | values[2].columns)
         if kind in ('min', 'max', 'add', 'sub', 'coalesce'):
-            return set().union(*(v[0] for v in values)), {}
+            return _UnitTrace(set().union(*(v.columns for v in values)))
         if kind in ('abs', 'neg', 'round'):
             return values[0]
         if kind == 'div':
-            divisor = program.resolve_metric_alias(args[1])
-            if not isinstance(divisor, dict) or 'num' not in divisor:
-                return set(), {}  # a ratio of two data-dependent quantities
-            factor = Fraction(divisor['num'])
-            values[1] = set(), {1 / factor: mid} if factor in factors else {}
+            divisor = values[1].constant
+            if not divisor:
+                return _UnitTrace()  # never infer a rate from a live denominator
+            owner = args[1].get('ref', mid)
+            values[1] = literal(1 / divisor, owner)
         elif kind != 'mul':
-            return set(), {}
+            return _UnitTrace()
         # A*share/100, A*(share/100) and (A/100)*share have the same risk.
         # Retain only known scale constants, not arbitrary expression trees.
-        sources = set().union(*(v[0] for v in values))
+        sources = set().union(*(v.columns for v in values))
         pending = {}
-        for _, multipliers in values:
-            for factor, owner in multipliers.items():
-                consumed = False
-                for sid, col in sorted(sources):
-                    _, scale = scales[sid, col]
-                    if factor == 1 / scale:
-                        sources.discard((sid, col))
-                        consumed = True
-                    elif factor == scale:
-                        conflict(sid, col, mid, owner, expr)
-                        consumed = True
-                if not consumed:
-                    pending[factor] = owner
-        return sources, pending
+        for value in values:
+            pending = combine(pending, value, mid)
+        if fixed is not None and abs(fixed) in shifts:
+            pending.setdefault(abs(fixed), ((mid, abs(fixed)),))
+        for factor, parts in list(pending.items()):
+            for sid, col in sorted(sources):
+                _, scale = scales[sid, col]
+                if factor == 1 / scale:
+                    sources.discard((sid, col))
+                elif factor == scale:
+                    conflict(sid, col, mid, parts, expr)
+                else:
+                    continue
+                pending.pop(factor, None)
+        return _UnitTrace(sources, pending, fixed)
 
     trace(program.population['where'], main, 'where')
     for mid in program.order:
