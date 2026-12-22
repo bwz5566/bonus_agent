@@ -143,6 +143,67 @@ def test_only_redundant_group_total_is_repaired_before_review(tmp_path,group_com
         book.close()
 
 
+def test_group_columns_are_visible_in_review_preview_and_delivery(tmp_path):
+    from bonus_agent.award_report import _verify_projection
+    from bonus_agent.award_planner import replay_basis
+    from bonus_agent.commission_sources import Catalog
+    from bonus_core.engine.adaptive import ProgramError
+    class Grouped(Script):
+        def respond(self,node,data):
+            result=super().respond(node,data)
+            if node=='award/goal':
+                result.update(grain='group',group_by=['S1.A','S1.C'])
+            if node=='award/binding':
+                result['keys']=['负责人','单号']
+            if node=='award/formula':
+                result['metrics']['award']['expr']='round(sum(S1.B)*0.1,2)'
+            if node in ('award/coverage','basis_review','settlement_review'):
+                reviewed[node]=data['actual_delivery']['details']
+            return result
+    reviewed={}
+    script=Grouped('direct')
+    run,out=launch(tmp_path,script)
+    (tmp_path/'口径.txt').write_text('试制奖按单号及负责人分组，计奖额含冲减。各组合计乘10%后到分，确认后给出每人合计。',encoding='utf8')
+    path=tmp_path/'明细.xlsx'
+    book=load_workbook(path)
+    book.active['C2'],book.active['C3'],book.active['C4']='001','01','001'
+    book.active.append(['C',0,'001'])
+    book.active.append(['D',0,'01'])
+    book.save(path)
+    assert run().status=='AWAITING_TOTAL_CONFIRMATION'
+    state=revision.state_of(cs.load_case(out))
+    assert state['adaptive_basis_contract']['parts']['binding']['keys']==['C','A']
+    assert script.calls.count('award/binding')==1
+    assert [e['result']['original'] for e in state['events']
+            if e['node']=='award/binding/分组列名']==[['负责人','单号']]
+    cs.confirm_totals(out,'其他奖·试制奖',revision.receipt_token(state),'虚构验收')
+    assert run().status=='OK'
+    assert set(reviewed)=={'award/coverage','basis_review','settlement_review'}
+    for filename in ('总额预核算.xlsx','result.xlsx'):
+        w=load_workbook(out/filename,read_only=True,data_only=True)
+        try:
+            header,*rows=list(w['计算明细'].values)
+            assert all(h==list(header) for h in reviewed.values())
+            assert header[2:4]==('负责人 (S1.C)','单号 (S1.A)')
+            assert len(rows)==4 and {(r[2],r[3]):r[-1] for r in rows}=={
+                ('001','A'):10,('001','C'):2,('01','B'):-3,('01','D'):0}
+            if filename=='总额预核算.xlsx':
+                # A changed group must be rejected even when every amount matches.
+                catalog=Catalog.for_saved_contract([tmp_path/name for name in state['source_order']],state)
+                basis=replay_basis(catalog,state['adaptive_basis_contract'],state['period'])[1]
+                data={'计算明细':[list(header),*[list(r) for r in rows]]}
+                parts=state['adaptive_basis_contract']['parts']
+                _verify_projection(data,basis,None,parts=parts)
+                data['计算明细'][1][2]='001' if rows[0][2]=='01' else '01'
+                with pytest.raises(ProgramError,match='分组'):
+                    _verify_projection(data,basis,None,parts=parts)
+            if '人员汇总' in w.sheetnames:
+                assert {r[0]:r[3] for r in list(w['人员汇总'].values)[1:]}=={'001':12,'01':-3}
+        finally:
+            w.close()
+    assert script.calls.count('award/goal')==1
+
+
 def test_output_labels_require_a_complete_unambiguous_match():
     from bonus_agent.award_planner import _output_keys
     metrics={'a':{'label':'甲包'},'b':{'label':'乙包'},'pool':{'label':'基数'}}

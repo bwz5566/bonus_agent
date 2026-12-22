@@ -12,7 +12,7 @@ import json
 
 from bonus_agent.adaptive_audit import deep_receipt, review_evidence
 from bonus_agent.award_sources import (Evidence, bind, binding_stats, attach_award_units, normalized_units,
-                                       delivery_evidence, grouping_columns, grouping_fields)
+                                       delivery_evidence, group_key_aliases, grouping_columns, grouping_fields)
 from bonus_agent.award_probes import lookup_alternatives, lookup_probes, main_input, normalized_tables, review_input
 from bonus_agent.commission_sources import ChainError
 from bonus_agent.recovery import fingerprint
@@ -588,11 +588,11 @@ class AwardPlanner:
                 prompt+='\n限制用途、交付范围或核算阶段的条款也要保留在rules。不要将这些限制改成费率或扣款。'
             if stage=='binding':
                 if data['goal'].get('grain')=='group':
-                    prompt+='\n本次先归集再计奖。keys只使用group_by对应的列，其他取数列仍放在columns中。'
+                    prompt+='\n本次先归集再计奖。keys只使用group_by对应的列字母。每个分组列和其他取数列都要放在columns中。'
                 else:
                     prompt+='\n本次逐行计奖。keys选能唯一标识原始明细的字段，人员汇总由后续处理。'
             if stage=='formula':
-                if data['goal'].get('grain')=='group':
+                if data.get('goal',{}).get('grain')=='group':
                     prompt+='\n每个输出指标表示一组应得金额，程序自动把各组相加。sum 只合计组内逐行值，不对已算好的组奖金再求和。'
                 prompt+='\n每个中间金额单列在metrics，后续按变量名引用。outputs只放最终相加的奖金，计提基数不重复加。每一层费率分别引用对应制度条款ID，仅引用数据表不能证明制度费率。'
                 prompt+='\n有门槛时核对计奖基数。仅对超出部分计奖要先减门槛，达标后按全额计奖则不减。条件判断本身不会扣除门槛。'
@@ -631,7 +631,7 @@ class AwardPlanner:
             try:
                 validated=validate(result,fresh=True) if stage=='binding' and fresh else validate(result)
             except ProgramError as exc:
-                if stage!='formula' or not fresh or not (alias:=_group_output_alias(data['goal'],result,exc)):
+                if stage!='formula' or not fresh or not (alias:=_group_output_alias(data.get('goal',{}),result,exc)):
                     raise
                 metrics=result['metrics']
                 before=metrics[exc.metric]
@@ -783,7 +783,16 @@ class AwardPlanner:
         except ChainError as exc:
             raise ProgramError(str(exc),owner='scope_mapping',kind='binding') from exc
         if self.goal.get('grain')=='group':
-            grouping=grouping_columns(self.ev.catalog,self.goal,record,allow_extra=fresh)
+            aliases=group_key_aliases(self.ev.catalog,record) if fresh else None
+            if aliases:
+                original=record['keys']
+                grouping=grouping_columns(self.ev.catalog,self.goal,{**record,'keys':aliases})
+                record['keys']=aliases
+                stamp=fingerprint([record,self.goal.get('grain'),self.goal.get('group_by')])
+                self.event('award/binding/分组列名',True,dict(message='分组表头与原表列和计奖依据都能逐一对应，沿用原分组。',
+                    original=original,keys=aliases,grouping=grouping))
+            else:
+                grouping=grouping_columns(self.ev.catalog,self.goal,record,allow_extra=fresh)
             if len(grouping)<len(record['keys']):
                 # Only the new draft can be repaired. Keep all source columns.
                 original=record['keys']
@@ -893,11 +902,11 @@ class AwardPlanner:
         self.event('project_policy',True,{'metrics':basis['metric_fields'],'arithmetic_checks':basis['checks']['arithmetic_checks']})
         self.event('coefficient_policy',True,{'outputs':formula['outputs'],'evidence':refs,'digits':formula['digits']})
         self.event('hold_policy',True,{'mode':goal['mode'],'funding_checks':basis['checks']['funding_checks']})
+        from bonus_agent.award_report import COMPONENT_ROUNDING,detail_columns,direct_delivery
         self.delivery={'key_columns':binding['keys'],'key_labels':[inputs.datasets[binding['main']].fields[k]['label'] for k in binding['keys']],
             'components':list(basis['components']),'workbook_totals':list(basis['totals']),
-            'separate_grand_total':'奖金合计','details':[v for k,v in basis['metric_fields'].items() if k!='_sum']+['本行合计'],
+            'separate_grand_total':'奖金合计','details':detail_columns(parts,basis)[0],
             'personal':goal['mode']=='direct','detail_sheet':'计算明细','detail_grain':goal.get('grain','row')}
-        from bonus_agent.award_report import COMPONENT_ROUNDING,direct_delivery
         if 'grouping' in parts:
             self.delivery['grouping']=parts['grouping']
         if self.delivery['personal'] or len(basis['components'])>1:

@@ -66,6 +66,8 @@ jobs:
           tests/test_award_probes.py::test_review_samples_follow_project_sources_and_explicitly_mark_partial_groups
           tests/test_award_probes.py::test_review_input_obeys_budget_even_when_first_group_has_huge_values
           tests/test_award_probes.py::test_smaller_sum_rejects_stale_formula_source_or_context
+          tests/test_award_probes.py::test_terminal_error_is_reported_once_at_original_owner
+          tests/test_award_probes.py::test_unverified_binding_redo_stays_with_formula_author
           tests/test_goal_award.py::test_large_review_contains_source_for_every_single_row_example
           tests/test_goal_award.py::test_award_financial_formulas_follow_exact_rows_and_keep_the_approved_snapshot
           tests/test_goal_award.py::test_direct_half_cent_recovers_export_with_same_people_and_approval
@@ -78,6 +80,7 @@ jobs:
           tests/test_goal_award.py::test_group_scope_repaired_before_binding_and_proved_on_replay
           tests/test_goal_award.py::test_check_final_delivery_before_approving_the_right_total
           tests/test_goal_award.py::test_only_redundant_group_total_is_repaired_before_review
+          tests/test_goal_award.py::test_group_columns_are_visible_in_review_preview_and_delivery
           tests/test_goal_award.py::test_changed_award_formula_or_cache_prevents_publication
           tests/test_goal_award.py::test_award_formulas_preserve_precision_dates_identities_and_group_sums
           tests/test_worker_linked_meter.py::test_cancellation_during_paid_response_closes_without_replaying

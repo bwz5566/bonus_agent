@@ -144,7 +144,7 @@ class Expression:
         require(not n.keywords,f'{fn} 不接受带名称的参数。')
         if fn in ('sum','avg'):
             if row=='member' and self.stack and len(n.args)==1:
-                raise ProgramError(f'指标 {self.stack[0]} 已包含组内 {fn}，不能再把它当成逐行值汇总。',
+                raise ProgramError(f'不能嵌套汇总。指标 {self.stack[0]} 已包含组内 {fn}，不能再把它当成逐行值汇总。',
                                    kind='contract',details=dict(failure_code='nested_group_aggregate',
                                                                 alias=self.stack[0],aggregate=fn))
             require(not row and len(n.args)==1, f'{fn} 需要一条主表逐行表达式，不能嵌套汇总。')

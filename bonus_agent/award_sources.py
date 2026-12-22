@@ -262,6 +262,28 @@ def grouping_fields(goal):
     return by
 
 
+def _group_headers(catalog,main,h):
+    source=catalog.sheets.get(main) or catalog.tables[main]
+    return {letter(j):_preview(source,h,j) for j in range(1,len(source.rows[h-1])+1)}
+
+
+def group_key_aliases(catalog,binding):
+    """Translate a complete list of literal headers only after validating column bindings."""
+    main,keys=binding['main'],binding['keys']
+    if (not isinstance(main,str) or main not in binding['bindings'] or not isinstance(keys,list) or not keys
+            or not all(isinstance(k,str) and k.strip() and not re.fullmatch('[A-Z]{1,3}',k) for k in keys)):
+        return None
+    table=binding['bindings'][main]
+    headers=_group_headers(catalog,main,table['header'])
+    resolved=[]
+    for key in keys:
+        matches=[col for col,label in headers.items() if key in (label,main+'.'+col)]
+        if len(matches)!=1 or matches[0] not in table['columns'] or matches[0] in resolved:
+            return None
+        resolved.append(matches[0])
+    return resolved
+
+
 def grouping_columns(catalog,goal,binding,*,allow_extra=False):
     """Resolve against the whole header, including columns omitted by the author."""
     by=grouping_fields(goal)
@@ -270,10 +292,9 @@ def grouping_columns(catalog,goal,binding,*,allow_extra=False):
     require(isinstance(main,str) and main in selected and isinstance(keys,list) and keys and
             all(isinstance(k,str) and (k in selected[main]['columns'] or k=='ROW') for k in keys)
             and len(set(keys))==len(keys),
-            '分组列必须是已绑定的主表列，且不能重复。',stage='binding')
-    source=catalog.sheets.get(main) or catalog.tables[main]
+            '分组列必须是已绑定的主表列，且不能重复。keys 只填列字母，保留每个分组字段在 columns 中的绑定。',stage='binding')
     h=selected[main]['header']
-    headers={letter(j):_preview(source,h,j) for j in range(1,len(source.rows[h-1])+1)}
+    headers=_group_headers(catalog,main,h)
     expected={}
     for name in by:
         matches=[col for col,label in headers.items() if label==clean(name)]

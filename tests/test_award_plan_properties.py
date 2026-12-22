@@ -563,7 +563,7 @@ def test_row_and_group_are_not_interchangeable():
 @settings(max_examples=18,deadline=None)
 @given(st.permutations(['区域','批次','负责人工号','金额']))
 def test_grouping_checks_the_whole_physical_header_in_any_order(headings):
-    from bonus_agent.award_sources import grouping_columns
+    from bonus_agent.award_sources import grouping_columns,group_key_aliases
     positions={label:col for label,col in zip(headings,'ABCD')}
     columns={col:[label,'text'] for label,col in positions.items()}
     sheet=Sheet('S1','f.xlsx','清单',[('说明',),tuple(headings),('a','b','c','d')])
@@ -574,6 +574,13 @@ def test_grouping_checks_the_whole_physical_header_in_any_order(headings):
     goal=dict(grain='group',group_by=group)
     expected={f'S1.{positions[k]}':k for k in group}
     assert grouping_columns(catalog,goal,record)==expected
+    assert group_key_aliases(catalog,{**record,'keys':group})==keys
+    assert group_key_aliases(catalog,{**record,'keys':list(expected)[::-1]})==keys[::-1]
+    assert group_key_aliases(catalog,record) is None
+    with pytest.raises(ProgramError):
+        grouping_columns(catalog,goal,{**record,'keys':group})
+    for labels in [['区域','地区'],['区域','区域'],['S2.B'],['ROW','负责人工号'],['A','区域']]:
+        assert group_key_aliases(catalog,{**record,'keys':labels}) is None
     assert grouping_columns(catalog,goal,{**record,'keys':keys[::-1]})==expected
     extra={**record,'keys':[*keys,positions['批次']]}
     assert grouping_columns(catalog,goal,extra,allow_extra=True)==expected
@@ -585,11 +592,15 @@ def test_grouping_checks_the_whole_physical_header_in_any_order(headings):
 
 
 def test_grouping_cannot_hide_another_identically_named_header():
-    from bonus_agent.award_sources import grouping_columns
+    from bonus_agent.award_sources import grouping_columns,group_key_aliases
     sheet=Sheet('S1','f.xlsx','清单',[('负责人','金额','负责人'),('A',100,'B')])
     catalog=SimpleNamespace(sheets={'S1':sheet},tables={})
     # C was not bound. Its presence still makes a bare label ambiguous.
     record=dict(main='S1',keys=['A'],bindings={'S1':dict(header=1,columns={'A':['负责人','text']})})
+    assert group_key_aliases(catalog,{**record,'keys':['负责人']}) is None
+    assert group_key_aliases(catalog,{**record,'keys':['金额']}) is None
+    assert group_key_aliases(catalog,{**record,'keys':['S1.C']}) is None
+    assert group_key_aliases(catalog,{**record,'keys':['S1.A']})==['A']
     for fields in [None,[],['负责人'],['S1.C'],['S1.A','S1.A'],['S2.A'],['负责'],['原始行号']]:
         with pytest.raises(ProgramError,match='分组'):
             grouping_columns(catalog,dict(group_by=fields),record,allow_extra=True)

@@ -248,6 +248,23 @@ def _display_source(item,references,basis):
     return item['source']
 
 
+def detail_columns(parts,basis):
+    """Project the same ordered columns for review, preview and final export."""
+    keys=[]
+    labels=[]
+    if 'grouping' in parts:
+        binding=parts['binding']
+        keys=list(basis['key_fields'])
+        physical=[binding['main']+'.'+k for k in keys]
+        grouping=parts['grouping']
+        require(keys==binding['keys'] and set(physical)==set(grouping),
+                '计算明细的分组列与已核对的分组依据不一致。',owner='export')
+        labels=[grouping[col]+' ('+col+')' for col in physical]
+    fields=[k for k in basis['metric_fields'] if k!='_sum']
+    metrics=[basis['metric_fields'][k]+' ('+k+')' for k in fields]
+    return ['核算对象','主表来源',*labels,*metrics,'本行合计'],keys,fields
+
+
 def tables(ev,state,basis,settlement):
     parts=state['adaptive_basis_contract']['parts']
     plan=parts['formula']
@@ -264,12 +281,13 @@ def tables(ev,state,basis,settlement):
     report.extend([['如何复算','在“金额复算”查看差额。浅绿色为公式，核算记录保留原值。'],
                    ['复算范围','原件匹配、筛选和人员去向保持不变。材料或规则改变后，请重新核算。']])
     yield '核算汇总',report,digits
-    fields=[k for k in basis['metric_fields'] if k!='_sum']
+    header,keys,fields=detail_columns(parts,basis)
     references,index=_source_index(basis)
-    detail=[['核算对象','主表来源',*[basis['metric_fields'][k]+' ('+k+')' for k in fields],'本行合计']]
+    detail=[header]
     for key,row in basis['projects'].items():
         source=references[key] if key in references else '\n'.join(row['sources'])
-        detail.append([key,source,*[row['metrics'][k] for k in fields],row['alloc']])
+        detail.append([key,source,*[row['key_values'][k] for k in keys],
+                       *[row['metrics'][k] for k in fields],row['alloc']])
     yield '计算明细',detail,None
     if references:
         yield '来源清单',index,None
@@ -327,17 +345,21 @@ def _verify_summary_sheet(sheet,expected,digits):
     require(not missing,'汇总表缺少已确认金额：'+'、'.join(sorted(missing)),owner='export')
 
 
-def _verify_projection(data,basis,settlement):
+def _verify_projection(data,basis,settlement,*,parts=None):
     """The workbook writer and readback must not agree on a silently shortened table."""
     references,index=_source_index(basis)
     require(data.get('来源清单')==(index if references else None),
             '来源清单与本版逐笔原件位置不一致。',owner='export')
     detail=data.get('计算明细',[])
     require(len(detail)==len(basis['projects'])+1,'计算明细没有列出所有核算对象。',owner='export')
+    header,keys,fields=detail_columns(parts or {},basis)
+    require(detail[0]==header,'计算明细表头与本次复核的明细列不一致。',owner='export')
     for n,(key,project) in enumerate(basis['projects'].items(),1):
         source=references[key] if key in references else '\n'.join(project['sources'])
-        require(detail[n][:2]==[key,source] and detail[n][-1]==_cell(project['alloc']),
-                f'计算明细第{n+1}行核算对象、来源或金额不一致。',owner='export')
+        group=[_cell(project['key_values'][k]) for k in keys]
+        amounts=[_cell(project['metrics'][k]) for k in fields]
+        require(detail[n]==[key,source,*group,*amounts,_cell(project['alloc'])],
+                f'计算明细第{n+1}行核算对象、分组、来源或指标不一致。',owner='export')
     if settlement is None or settlement.get('summary_only'):
         return
     for sheet,items,fields in (
@@ -734,7 +756,7 @@ def workbook(path,ev,state,basis,settlement,*,program):
         digits=plan['digits']
         expected=amount_text(basis['totals'],digits)
         display={**expected,**amount_text({COMPONENT_ROUNDING:basis['checks']['component_rounding']},digits)}
-        _verify_projection(data,basis,settlement)
+        _verify_projection(data,basis,settlement,parts=state['adaptive_basis_contract']['parts'])
         if settlement is not None:
             receipt=state['receipts'].get('settlement_review',{})
             if state['adaptive_basis_contract']['parts']['goal']['mode']=='summary':
