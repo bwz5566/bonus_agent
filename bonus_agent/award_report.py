@@ -3,7 +3,8 @@ from __future__ import annotations
 
 from collections import defaultdict
 from datetime import date
-from decimal import Decimal, InvalidOperation
+from decimal import Decimal, InvalidOperation, localcontext
+from fractions import Fraction
 import json
 import re
 
@@ -33,40 +34,50 @@ def amount_text(values, digits):
     return result
 
 
-def reconcile_summary(state,basis,settlement):
-    """No new allocation exists. Compare the actual delivery to the signed calculation."""
-    from fractions import Fraction
+def _checked(ok,reason):
+    require(ok,'奖金核对失败。'+reason+' 已暂停输出，请核查本版明细和汇总。',owner='settlement_review')
+
+
+def _approved_totals(state,basis):
+    """Both award modes must refer to the independently reviewed, signed basis."""
     from bonus_agent.adaptive_audit import deep_receipt
     from bonus_agent.commission_revision import approval_matches
-    from bonus_agent.recovery import fingerprint
-
-    def check(ok,reason):
-        require(ok,'奖金汇总核对失败。'+reason+' 已暂停输出，请核查本版明细和汇总。',owner='settlement_review')
-
     parts=state['adaptive_basis_contract']['parts']
     plan=parts['formula']
     review=state['receipts'].get('basis_review',{})
-    check(parts['goal']['mode']=='summary' and not plan.get('person') and settlement.get('summary_only') is True,
-          '本次交付范围与汇总方式不符。')
-    check(deep_receipt(review) and deep_receipt(state['receipts'].get('award/coverage'))
+    _checked(deep_receipt(review) and deep_receipt(state['receipts'].get('award/coverage'))
           and approval_matches(state) and state['basis_digest']==fingerprint(basis),
           '缺少匹配的独立复核或审批，或审批后明细有变动。')
     labels=[plan['metrics'][k]['label'] for k in plan['outputs']]
     totals=basis['totals']
-    check(list(totals)==labels+['奖金合计'] and len(set(labels))==len(labels),
+    _checked(list(totals)==labels+['奖金合计'] and len(set(labels))==len(labels),
           '奖金组成项有重复、遗漏或缺少单独的合计。')
     components={k:totals[k] for k in labels}
-    check(components==basis.get('components')==settlement.get('components'),
+    _checked(components==basis.get('components'),
           '报表分项与确认金额不一致。')
     verified=amount_text(totals,plan['digits'])
     grand=totals['奖金合计']
     try:reviewed=Decimal(str(review.get('verified_total','')))
     except InvalidOperation:reviewed=None
-    check(reviewed is not None and reviewed.is_finite() and reviewed==grand,'合计与独立核算回执不同。')
+    _checked(reviewed is not None and reviewed.is_finite() and reviewed==grand==basis['pool'],
+             '奖金池、合计与独立核算回执没有对齐。')
     difference=Fraction(grand)-sum(map(Fraction,components.values()))
-    check(difference==basis['checks']['component_rounding']==settlement.get('residual'),
+    _checked(difference==basis['checks']['component_rounding'],
           '合计与分项之和的差额不符合本次舍入规则。')
-    check(settlement.get('allocated')==settlement.get('pending')==0
+    return verified
+
+
+def reconcile_summary(state,basis,settlement):
+    """No new allocation exists. Compare the actual delivery to the signed calculation."""
+    verified=_approved_totals(state,basis)
+    parts=state['adaptive_basis_contract']['parts']
+    review=state['receipts']['basis_review']
+    _checked(parts['goal']['mode']=='summary' and not parts['formula'].get('person')
+          and settlement.get('summary_only') is True,'本次交付范围与汇总方式不符。')
+    _checked(basis['components']==settlement.get('components')
+          and basis['checks']['component_rounding']==settlement.get('residual'),
+          '报表分项或舍入差额与确认金额不一致。')
+    _checked(settlement.get('allocated')==settlement.get('pending')==0
           and settlement.get('rows')==settlement.get('people')==[]
           and settlement.get('checks')==dict(projects=len(basis['projects']),people=0,role_rows=0),
           '只应交付汇总，但出现了人员分配或核算对象数量不一致。')
@@ -74,6 +85,84 @@ def reconcile_summary(state,basis,settlement):
                 review='仅交付汇总。已核对独立复核回执、审批版本、明细、各奖金包、单独合计及舍入差额。',
                 inputs=fingerprint([state['basis_digest'],review,settlement]),
                 verified_totals=verified,component_rounding=str(settlement['residual']))
+
+
+def check_direct_allocations(program,basis,formula,settlement,overrides):
+    """Trace every recipient to an approved object or a specific finance revision.
+
+    Rebuild from the rational execution, without using the allocation lookup,
+    the suggested recipients, or their rounded amounts as an answer key.
+    """
+    from bonus_core.engine.adaptive import exact_contribution, _round
+    digits=formula['digits']
+    rules=settlement.get('rounding',{})
+    _checked(formula.get('person') and not settlement.get('summary_only')
+             and rules.get('when')=='after_sum' and rules.get('digits')==digits,
+             '本次直接归属应先按人累计原值，再按规定精度舍入。')
+    changes=program.recipient_revisions(basis,{'direct':{'label':'直接归属'}},overrides)
+    expected={}
+    owners={}
+    gross=defaultdict(Fraction)
+    exact_pool=Fraction(0)
+    for (key,project),base in zip(basis['projects'].items(),program.exact_allocations(basis),strict=True):
+        owner=project['metrics'][formula['person']]
+        default=[(owner,owner,1,'person','\n'.join(project['sources']))]
+        assignments=changes.get((key,'direct'),default)
+        exact_pool+=base
+        for pid,name,share,destination,source in assignments:
+            ident=destination,pid
+            raw=base*Fraction(share)
+            _checked(owners.setdefault(ident,name)==name and (key,ident) not in expected,
+                     f'对象 {key} 的人员标识 {pid} 重复或对应多个姓名。')
+            expected[key,ident]=(name,share,source,raw)
+            gross[ident]+=raw
+    _checked(sum(gross.values())==exact_pool and _round(exact_pool,digits,True)==basis['pool'],
+             '逐笔归属原值汇总与本版奖金总额不符。')
+    for row in settlement['rows']:
+        key=row['project']
+        ident=row['destination'],row['person_id']
+        expected_row=expected.pop((key,ident),None)
+        _checked(expected_row is not None and row['role_id']=='direct' and row['role']=='直接归属' and row['role_rate']==1,
+                 f'对象 {key} 的人员 {ident[1]} 重复或与原件、财务修订不符。')
+        name,share,source,raw=expected_row
+        _checked((row['name'],row['share'],row['source'])==(name,share,source)
+                 and row.get('exact_raw') is not None and exact_contribution(row)==raw,
+                 f'对象 {key} 的 {name} 应按 {source[:180]} 归属，当前姓名、份额、金额或来源不符。')
+    if expected:
+        key,(_,pid)=next(iter(expected))
+        _checked(False,f'对象 {key} 缺少 {pid} 的逐笔归属。')
+    amounts={'person':Fraction(0),'pending':Fraction(0)}
+    with localcontext() as ctx:
+        ctx.prec=40
+        for item in settlement['people']:
+            dest,pid=ident=item['destination'],item['id']
+            value=gross.pop(ident,None)
+            _checked(value is not None and item['name']==owners[ident],
+                     f'人员汇总中的 {pid} 重复或与逐笔归属不符。')
+            amount=_round(value,digits,True)
+            _checked(item['amount']==amount and item['raw']==Decimal(value.numerator)/value.denominator,
+                     f'{pid} 的累计原值或舍入金额不符合逐笔归属。')
+            amounts[dest]+=amount
+    if gross:
+        _,missing=next(iter(gross))
+        _checked(False,f'人员汇总缺少逐笔明细中已有的人员或待分配项 {missing}。')
+    _checked(amounts['person']==settlement['allocated'] and amounts['pending']==settlement['pending']
+             and Fraction(basis['pool'])-sum(amounts.values())==settlement['residual'],
+             '个人合计、待分配和未转加尾差与已确认总额不符。')
+    counts=dict(projects=len(basis['projects']),role_rows=len(settlement['rows']),
+                people=sum(d=='person' for d,_ in owners),pending_categories=sum(d=='pending' for d,_ in owners))
+    _checked(settlement.get('checks')==counts,'核算对象数、人员数或待分配类别数与归属明细不符。')
+    return dict(checked_objects=counts['projects'],checked_recipients=len(owners),
+                checked_rows=counts['role_rows'],revised_objects=len(changes),
+                settlement_digest=fingerprint(settlement))
+
+
+def reconcile_direct(state,program,basis,settlement):
+    verified=_approved_totals(state,basis)
+    parts=state['adaptive_basis_contract']['parts']
+    _checked(parts['goal']['mode']=='direct','本次核算范围没有要求直接归属人员。')
+    proof=check_direct_allocations(program,basis,parts['formula'],settlement,state.get('recipient_overrides',()))
+    return dict(**proof,verified_totals=verified)
 
 
 def settle(program,basis,formula,overrides):
@@ -85,18 +174,50 @@ def settle(program,basis,formula,overrides):
                     checks={'projects':len(basis['projects']),'people':0,'role_rows':0})
     rules=formula['metrics'][person]['sources']
     # Reuse the existing exact roster engine and recipient revision ledger.
-    people={}
+    # A recipient may occur in many objects. Keying the lookup by name
+    # alone used to replace every source with their last matching row.
+    records=[]
     for row in basis['projects'].values():
-        name=row['metrics'][person]
-        people[name]=Record({'recipient':name},row['sources'][0],{'recipient':row['sources'][0]})
-    program.inputs.datasets['$direct']=Dataset({'recipient':{'label':'直接归属人','kind':'text'}},tuple(people.values()))
-    spec=dict(kind='rows',dataset='$direct',match={'recipient':{'ref':person}},
+        source='\n'.join(row['sources'])
+        records.append(Record({**row['key_values'],'recipient':row['metrics'][person]},source,{'recipient':source}))
+    fields={k:program.sales.fields[k] for k in program.keys}
+    fields['recipient']={'label':'直接归属人','kind':'text'}
+    program.inputs.datasets['$direct']=Dataset(fields,tuple(records))
+    spec=dict(kind='rows',dataset='$direct',match={k:{'key':k} for k in program.keys},
               pairs=[{'name':'recipient'}],missing_share='single',default_share=1,missing='error',
               duplicates='error',rules=rules)
     role=dict(label='直接归属',rate=1,recipients=spec,rules=rules)
     rounding=dict(when='after_sum',digits=formula['digits'],rules=formula['sources'])
-    return program.settlement(dict(roles={'direct':role},rounding=rounding,rules=rules),
+    result=program.settlement(dict(roles={'direct':role},rounding=rounding,rules=rules),
                               basis=basis,overrides=overrides,exact_records=True)
+    # Each recipient was rounded once from exact contributions. A difference
+    # against the approved total stays separate and is never spread around.
+    with localcontext() as ctx:
+        ctx.prec=40
+        result['residual']=basis['pool']-result['allocated']-result['pending']
+    return result
+
+
+def _source_index(basis):
+    """Keep long groups readable and preserve every location beyond a cell's limits."""
+    index=[['核算对象','组内序号','原件位置']]
+    references={}
+    for key,row in basis['projects'].items():
+        sources=row['sources']
+        if len(sources)<=8 and len('\n'.join(sources))<=512:
+            continue
+        start=len(index)+1
+        index.extend([key,i,source] for i,source in enumerate(sources,1))
+        references[key]=f'共 {len(sources)} 行，见“来源清单”第 {start}–{len(index)} 行'
+    return references,index
+
+
+def _display_source(item,references,basis):
+    key=item['project']
+    if key in references and item['source']=='\n'.join(basis['projects'][key]['sources']):
+        return references[key]
+    # An explicit correction has its own evidence, even for a large group.
+    return item['source']
 
 
 def tables(ev,state,basis,settlement):
@@ -116,15 +237,20 @@ def tables(ev,state,basis,settlement):
                    ['复算范围','原件匹配、筛选和人员去向保持不变。材料或规则改变后，请重新核算。']])
     yield '核算汇总',report,digits
     fields=[k for k in basis['metric_fields'] if k!='_sum']
+    references,index=_source_index(basis)
     detail=[['核算对象','主表来源',*[basis['metric_fields'][k]+' ('+k+')' for k in fields],'本行合计']]
     for key,row in basis['projects'].items():
-        detail.append([key,'\n'.join(row['sources']),*[row['metrics'][k] for k in fields],row['alloc']])
+        source=references[key] if key in references else '\n'.join(row['sources'])
+        detail.append([key,source,*[row['metrics'][k] for k in fields],row['alloc']])
     yield '计算明细',detail,None
+    if references:
+        yield '来源清单',index,None
     if settlement and not settlement.get('summary_only'):
         yield '人员汇总',[['人员标识','姓名','累计原值','归属金额','去向'],
             *[[p['id'],p['name'],p['raw'],p['amount'],p['destination']] for p in settlement['people']]],digits
         yield '逐笔归属',[['核算对象','人员标识','姓名','份额','原值','依据'],
-            *[[r[k] for k in ('project','person_id','name','share','raw','source')] for r in settlement['rows']]],None
+            *[[r['project'],r['person_id'],r['name'],r['share'],r['raw'],_display_source(r,references,basis)]
+              for r in settlement['rows']]],None
     yield '规则和公式',[['编号','名称','表达式','依据编号'],['where','纳入条件',plan['where'],', '.join(plan['sources'])],
         *[[k,v['label'],v['expr'],', '.join(v['sources'])] for k,v in plan['metrics'].items()],
         *[['check',v['message'],v['expr'],', '.join(v['sources'])] for v in plan.get('checks',[])]],None
@@ -171,6 +297,30 @@ def _verify_summary_sheet(sheet,expected,digits):
         seen.add(label)
     missing=set(expected)-seen
     require(not missing,'汇总表缺少已确认金额：'+'、'.join(sorted(missing)),owner='export')
+
+
+def _verify_projection(data,basis,settlement):
+    """The workbook writer and readback must not agree on a silently shortened table."""
+    references,index=_source_index(basis)
+    require(data.get('来源清单')==(index if references else None),
+            '来源清单与本版逐笔原件位置不一致。',owner='export')
+    detail=data.get('计算明细',[])
+    require(len(detail)==len(basis['projects'])+1,'计算明细没有列出所有核算对象。',owner='export')
+    for n,(key,project) in enumerate(basis['projects'].items(),1):
+        source=references[key] if key in references else '\n'.join(project['sources'])
+        require(detail[n][:2]==[key,source] and detail[n][-1]==_cell(project['alloc']),
+                f'计算明细第{n+1}行核算对象、来源或金额不一致。',owner='export')
+    if settlement is None or settlement.get('summary_only'):
+        return
+    for sheet,items,fields in (
+        ('人员汇总',settlement['people'],('id','name','raw','amount','destination')),
+        ('逐笔归属',settlement['rows'],('project','person_id','name','share','raw','source')),
+    ):
+        records=data.get(sheet,[])
+        require(len(records)==len(items)+1,f'{sheet}的行数与已复核人员明细不一致。',owner='export')
+        for n,item in enumerate(items,1):
+            require(records[n]==[_display_source(item,references,basis) if k=='source' else _cell(item[k]) for k in fields],
+                    f'{sheet}第{n+1}行与已核对的人员、来源或金额不一致。',owner='export')
 
 
 def _date_cell(value):
@@ -503,6 +653,8 @@ def workbook(path,ev,state,basis,settlement,*,program):
             sheet.set_column(0,len(rows[0])-1,23)
             sheet.set_column(0,0,32)
             if title in ('核算汇总','计算明细','原文和字段','规则和公式','排除明细'):sheet.set_column(1,1,56)
+            if title=='来源清单':sheet.set_column(2,2,82)
+            if title=='逐笔归属':sheet.set_column(5,5,56)
             if title in ('原文和字段','规则和公式'):sheet.set_column(2,2,88)
             if title in ('金额复算','归属复算','指标复算','复算取数'):
                 sheet.set_column(len(rows[0])-1,len(rows[0])-1,48)
@@ -522,6 +674,12 @@ def workbook(path,ev,state,basis,settlement,*,program):
                 data[title].append(actual)
                 for j,value in enumerate(actual):
                     style=head if i==0 else fmt if isinstance(row[j],Decimal) else None
+                    if i and title=='人员汇总' and j==2:
+                        style=None  # Show the unrounded amount before the rounded payment.
+                    if (i and (title,j) in (('计算明细',1),('逐笔归属',5)) and isinstance(value,str)):
+                        style=note
+                        lines=sum(max(1,(len(part)+25)//26) for part in value.splitlines())
+                        sheet.set_row(i,min(395,17*max(1,lines)))
                     if i and j==len(row)-1 and isinstance(value,str) and (
                         title in ('金额复算','指标复算','复算取数','归属复算') or
                         title=='核算汇总' and row[0] in ('如何复算','复算范围')):
@@ -545,14 +703,18 @@ def workbook(path,ev,state,basis,settlement,*,program):
     cells=0
     try:
         require(book.sheetnames==list(data),'报表页签与实际交付清单不符。',owner='export')
-        if (state['adaptive_basis_contract']['parts']['goal']['mode']=='summary'):
-            digits=state['adaptive_basis_contract']['parts']['formula']['digits']
-            expected=amount_text(basis['totals'],digits)
-            if settlement is not None:
-                receipt=state['receipts'].get('settlement_review',{})
+        digits=plan['digits']
+        expected=amount_text(basis['totals'],digits)
+        _verify_projection(data,basis,settlement)
+        if settlement is not None:
+            receipt=state['receipts'].get('settlement_review',{})
+            if state['adaptive_basis_contract']['parts']['goal']['mode']=='summary':
                 require(receipt.get('verified_totals')==expected,'汇总金额与交付核对记录不一致。',owner='export')
-            require('核算汇总' in book.sheetnames,'缺少核算汇总页。',owner='export')
-            _verify_summary_sheet(book['核算汇总'],expected,digits)
+            else:
+                expected.update(amount_text({'个人归属合计':settlement['allocated'],'待分配':settlement['pending'],
+                                             '未转加尾差':settlement['residual']},digits))
+        require('核算汇总' in book.sheetnames,'缺少核算汇总页。',owner='export')
+        _verify_summary_sheet(book['核算汇总'],expected,digits)
         for title,rows in data.items():
             sheet=book[title]
             require((sheet.max_row,sheet.max_column)==(len(rows),len(rows[0])),title+' 回读行列数不一致。',owner='export')

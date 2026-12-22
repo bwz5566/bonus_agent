@@ -515,5 +515,9 @@ def calculate(program, plan):
         parts[plan['metrics'][k]['label']]=_decimal(_round(exact,plan['digits'],True))
     basis['components']=parts
     basis['totals']={**parts,'奖金合计':basis['totals']['奖金合计']}
+    # The approval card, MCP, workbook and the published result must use the
+    # same payable precision. Keep unrounded contributions in projects/sums.
+    if basis['pool'] != basis['totals']['奖金合计']:
+        basis['pool']=basis['totals']['奖金合计']
     basis['checks']['component_rounding']=basis['totals']['奖金合计']-sum(parts.values())
     return basis

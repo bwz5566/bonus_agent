@@ -242,7 +242,7 @@ def replay_basis(catalog,saved,period):
 
 def replay_settlement(catalog,saved,roster,period,*,basis=None,overrides=()):
     """Recompute the original independent award, including direct attribution if present."""
-    from bonus_agent.award_report import settle
+    from bonus_agent.award_report import check_direct_allocations, settle
     program,current,obligations,_,_=replay_basis(catalog,saved,period)
     parts=saved['parts']
     formula=parts['formula']
@@ -251,7 +251,30 @@ def replay_settlement(catalog,saved,roster,period,*,basis=None,overrides=()):
             '本案的奖金汇总或人员归属方式与已核验版本不同，无法按原结果导出。',owner='roster')
     require(basis is None or fingerprint(basis)==fingerprint(current),
             '本次复算的明细与已核验金额不符。',owner='roster')
-    return program,current,settle(program,current,formula,overrides),obligations
+    settlement=settle(program,current,formula,overrides)
+    if parts['goal']['mode']=='direct':
+        check_direct_allocations(program,current,formula,settlement,overrides)
+    return program,current,settlement,obligations
+
+
+def _direct_review_data(settlement,overrides):
+    """Bound the semantic review. Exact reconciliation always covers every row."""
+    result={k:v for k,v in settlement.items() if k not in ('rows','people','parameter_evidence')}
+    people=settlement['people']
+    changes={r['project'] for r in overrides}
+    examples={}
+    for row in settlement['rows']:
+        dest,pid=row['destination'],row['person_id']
+        kind='revision' if row['project'] in changes else 'original'
+        key=kind,dest,(row['raw']>0)-(row['raw']<0)
+        if key in examples:continue
+        examples[key]=dict(project=row['project'],person_id=pid,name=row['name'],destination=dest,
+                           raw=row['raw'],share=row['share'],source=row['source'][:240])
+    selected={(r['destination'],r['person_id']) for r in examples.values()}
+    sample=[p for p in people if (p['destination'],p['id']) in selected]
+    sample.extend(p for p in people if (p['destination'],p['id']) not in selected)
+    return dict(**result,people=sample[:24],complete_people=len(people)<=24,
+                row_examples=list(examples.values()))
 
 
 def summary(basis):
@@ -531,6 +554,8 @@ class AwardPlanner:
                              semantic_review=review_evidence(self.state['events'],node,response))
                 if not deep_receipt(receipt):raise ChainError('没有取得有效的独立深度复核回执。')
                 if expected_total is not None:receipt['verified_total']=str(expected_total)
+                if node=='settlement_review' and 'reconciliation' in data:
+                    receipt['direct_reconciliation']=data['reconciliation']
                 if data.get('rate_checks'):receipt['checked_rates']=response['checked_rates']
                 if data.get('addition_checks'):receipt['checked_additions']=response['checked_additions']
                 receipts[node]=receipt
@@ -694,11 +719,14 @@ class AwardPlanner:
                 self.state['receipts'][node]=receipt
                 self.event(node,True,receipt)
             else:
-                from bonus_agent.award_report import amount_text
+                from bonus_agent.award_report import reconcile_direct
+                checked=reconcile_direct(self.state,self.program,basis,settlement)
                 data={'goal':self.goal,'period':self.ev.period,'answers':self.ev.answers,'rules':self.packet['rules'],'actual_delivery':self.delivery,
-                      'formula':self.formula,'confirmed':amount_text(self.report['totals'],self.formula['digits']),
-                      'result':{k:v for k,v in settlement.items() if k not in ('rows','parameter_evidence')}}
-                self._review(node,data,'只复核已确认金额与实际人员归属、舍入及对账。confirmed 含分项及单独合计，result 是人员归属明细，合计不再分配。数值相等时末尾零不影响金额。不要重新编制已确认的公式。','formula')
+                      'formula':self.formula,'confirmed':checked['verified_totals'],'reconciliation':checked,
+                      'result':_direct_review_data(settlement,self.state.get('recipient_overrides',()))}
+                self._review(node,data,'只复核已确认金额与人员归属、舍入及对账。confirmed 含分项和单独合计，合计不再分配。'
+                    '程序已逐笔核对原件、人员修订和精确金额。row_examples 为抽样，complete_people=false 时 people 也仅为抽样，不可用样本加总。'
+                    '核对全量 allocated + pending + residual 是否等于已确认合计。按人累计原值后再舍入，尾差不转加个人。不要重新编制已确认的公式。','formula')
         except Replan:
             return 'project_policy'
         return None
@@ -713,4 +741,10 @@ class AwardPlanner:
 
     def workbook(self,path,basis,settlement):
         from bonus_agent.award_report import workbook
+        if settlement is not None and self.goal['mode']=='direct':
+            receipt=self.state['receipts'].get('settlement_review',{})
+            proof=receipt.get('direct_reconciliation',{})
+            require(deep_receipt(receipt) and proof.get('settlement_digest')==fingerprint(settlement)
+                    and self.state['basis_digest']==fingerprint(basis),
+                    '人员核对后金额或归属已改变。请重新核对本版金额，未发布报表。',owner='export')
         return workbook(path,self.ev,self.state,basis,settlement,program=self.program)

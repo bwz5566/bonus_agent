@@ -1177,12 +1177,9 @@ class CalculationProgram:
             result.append((spec['pending_label'],spec['pending_label'],one-used,'pending','明确的角色剩余/缺名单政策'))
         return result
 
-    def settlement(self,plan,basis=None,*,overrides=(),exact_records=False):
-        self.validate_roster(plan)
-        if not hasattr(self,'_basis') or basis is not None and basis!=self._basis:
-            current=self.basis()
-            if basis is not None and current!=basis:raise ProgramError('人员分配所用项目金额不等于当前原件复算',owner='roster')
-        basis=self._basis;roles=plan['roles'];rounding=plan['rounding'];digits=rounding['digits'];per=rounding['when']=='per_record'
+    @staticmethod
+    def recipient_revisions(basis,roles,overrides):
+        """Resolve only recorded changes, including any unassigned remainder."""
         override_map={}
         for item in overrides:
             key,role=item.get('project'),item.get('role')
@@ -1198,6 +1195,15 @@ class CalculationProgram:
             if not rows or total>D(1):raise ProgramError('人员修订没有合法份额或超过100%',owner='roster')
             if total<D(1):rows.append((role+'未分配',role+'未分配',D(1)-total,'pending','财务修订剩余份额'))
             override_map[(key,role)]=rows
+        return override_map
+
+    def settlement(self,plan,basis=None,*,overrides=(),exact_records=False):
+        self.validate_roster(plan)
+        if not hasattr(self,'_basis') or basis is not None and basis!=self._basis:
+            current=self.basis()
+            if basis is not None and current!=basis:raise ProgramError('人员分配所用项目金额不等于当前原件复算',owner='roster')
+        basis=self._basis;roles=plan['roles'];rounding=plan['rounding'];digits=rounding['digits'];per=rounding['when']=='per_record'
+        override_map=self.recipient_revisions(basis,roles,overrides)
         with localcontext() as arithmetic:
             arithmetic.prec=40
             all_rows=[];people=defaultdict(lambda:F(0));identity_names={};raw_people=defaultdict(lambda:F(0))

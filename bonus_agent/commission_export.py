@@ -48,7 +48,7 @@ def result_object(basis,settlement,state):
     if adaptive:revision_contract.update(basis=state.get('adaptive_basis_contract'),roster=state.get('adaptive_roster_contract'))
     totals=[(k,str(v)) for k,v in basis['totals'].items()]
     if personal:=settlement.get('person_basis'):totals.extend(('人员层：'+k,str(v)) for k,v in personal['totals'].items())
-    reconciliation={'name':'人员与待分配舍入对账','total':str(basis['sums']['alloc']),'allocated':str(settlement['allocated']),
+    reconciliation={'name':'人员与待分配舍入对账','total':str(basis['pool'] if 'components' in basis else basis['sums']['alloc']),'allocated':str(settlement['allocated']),
                               'pending':str(settlement['pending']),'residual':str(settlement['residual'])}
     if settlement.get('summary_only'):
         components=jsonable_metrics(basis['components'])

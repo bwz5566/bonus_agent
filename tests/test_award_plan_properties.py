@@ -22,6 +22,108 @@ def plan(expr='round(S1.A*S1.B,2)'):
                 metrics={'p':dict(label='金额',expr=expr,sources=['R1'])})
 
 
+def _direct(rows, *, group=False, digits=2, overrides=()):
+    from bonus_agent.award_report import settle
+    data=material([('单号','计奖额','归属人'),*rows],
+                  {'A':['单号','text'],'B':['计奖额','number'],'C':['归属人','text']})
+    spec=plan('sum(S1.B)/1000' if group else 'S1.B/1000')
+    spec.update(person='owner',keys=['A'] if group else ['ROW'],digits=digits)
+    spec['metrics']['owner']=dict(label='归属人',expr='S1.C',sources=['S1'])
+    program=build(data,spec,'202612',{'R1','S1'})
+    basis=calculate(program,spec)
+    return program,basis,settle(program,basis,spec,overrides),spec
+
+
+@settings(max_examples=32,deadline=None)
+@given(st.lists(st.tuples(st.integers(-5000,5000),st.sampled_from(['001','002','A-3'])),min_size=1,max_size=14),
+       st.integers(0,3))
+def test_direct_totals_use_display_precision_without_rounding_each_contribution(items,digits):
+    from collections import defaultdict
+    rows=[(str(i),n,pid) for i,(n,pid) in enumerate(items)]
+    _,basis,result,_=_direct(rows,digits=digits)
+    amounts=defaultdict(lambda:D(0))
+    for n,pid in items:amounts[pid]+=D(n)/1000
+    def rounded(value):return value.quantize(D(1).scaleb(-digits),rounding=ROUND_HALF_UP)
+    expected={pid:rounded(value) for pid,value in amounts.items()}
+    assert {x['id']:x['amount'] for x in result['people']}==expected
+    assert basis['sums']['alloc']==sum(amounts.values())
+    assert basis['pool']==basis['totals']['奖金合计']==rounded(sum(amounts.values()))
+    assert result['allocated']==sum(expected.values())
+    assert result['allocated']+result['pending']+result['residual']==basis['pool']
+    for row in result['rows']:
+        assert row['source']=='\n'.join(basis['projects'][row['project']]['sources'])
+
+
+@pytest.mark.parametrize('parts,expected,tail',[
+    ([5],'.01','0'),([-5],'-.01','0'),([5,5],'.01','-.01'),([-5,-5],'-.01','.01'),
+    ([5,-5],'0','0'),([4,4],'.01','.01'),([-4,-4],'-.01','-.01')])
+def test_direct_residual_is_not_the_rounding_of_the_unrounded_pool(parts,expected,tail):
+    _,basis,result,_=_direct([(str(i),n,'职员'+str(i)) for i,n in enumerate(parts)])
+    assert basis['totals']['奖金合计']==basis['pool']==D(expected)
+    assert result['residual']==D(tail)
+
+
+def test_direct_sources_follow_each_object_including_a_group_and_authorized_split():
+    from bonus_agent.award_report import check_direct_allocations
+    rows=[('A',100,'甲'),('B',-50,'甲'),('A',20,'甲'),('C',5,'甲')]
+    change=dict(id='edit-1',project='["C"]',role='直接归属',
+                shares=[dict(id='002',name='乙',share='0.40')])
+    program,basis,result,spec=_direct(rows,group=True,overrides=[change])
+    a,b,c,remainder=result['rows']
+    assert a['source']=='\n'.join(basis['projects']['["A"]']['sources'])
+    assert b['source']=='\n'.join(basis['projects']['["B"]']['sources'])
+    assert a['source']!=b['source']
+    assert (c['person_id'],c['share'],c['source'])==('002',D('.4'),'财务修订/edit-1')
+    assert remainder['destination']=='pending' and remainder['share']==D('.6')
+    assert result['residual']==D('.01')
+    assert check_direct_allocations(program,basis,spec,result,[change])['revised_objects']==1
+    with pytest.raises(ProgramError,match='人员'):
+        check_direct_allocations(program,basis,spec,result,[])
+
+
+def test_direct_review_samples_do_not_replace_full_coverage():
+    from bonus_agent.award_report import check_direct_allocations
+    from bonus_agent.award_planner import _direct_review_data
+    rows=[(str(i),i-2,f'{i:04}') for i in range(200)]
+    program,basis,result,spec=_direct(rows)
+    proof=check_direct_allocations(program,basis,spec,result,[])
+    packet=_direct_review_data(result,[])
+    assert not packet['complete_people'] and len(packet['people'])==24
+    assert proof['checked_recipients']==proof['checked_objects']==proof['checked_rows']==200
+    assert len(packet['row_examples'])==3 and 'rows' not in packet
+    assert result['people'][-1] not in packet['people']
+    result['people'][-1]['amount']+=D('.01')
+    with pytest.raises(ProgramError,match='0199'):
+        check_direct_allocations(program,basis,spec,result,[])
+
+
+def test_large_group_preserves_all_locations_in_excel_and_separate_revisions(tmp_path):
+    from openpyxl import load_workbook
+    from bonus_agent.award_report import workbook,_verify_projection
+    from bonus_agent.recovery import fingerprint
+    rows=[('A',1,'甲')]*2400+[('B',2,'乙')]*12
+    change=dict(id='rec-9',project='["B"]',role='direct',shares=[dict(id='019',name='丙',share='1')])
+    p,basis,result,spec=_direct(rows,group=True,overrides=[change])
+    assert len(result['rows'][0]['source'])>32767
+    ev=SimpleNamespace(period='202612',target='示例')
+    state={'adaptive_basis_contract':{'parts':{'goal':{'mode':'direct','reason':'虚构试算'},
+           'formula':spec,'refs':[]}},'basis_digest':fingerprint(basis),'receipts':{}}
+    candidate=tmp_path/'local.xlsx'
+    workbook(candidate,ev,state,basis,result,program=p)
+    w=load_workbook(candidate,read_only=True,data_only=True)
+    try:
+        data={sheet.title:[list(r) for r in sheet.values] for sheet in w}
+    finally:w.close()
+    assert data['来源清单'][1:]==[[k,i,loc] for k,row in basis['projects'].items()
+                                 for i,loc in enumerate(row['sources'],1)]
+    assert data['计算明细'][1][1]==data['逐笔归属'][1][-1]=='共 2400 行，见“来源清单”第 2–2401 行'
+    assert data['逐笔归属'][2][-1]=='财务修订/rec-9'
+    for title in ('逐笔归属','来源清单','计算明细','人员汇总'):
+        missing={**data,title:data[title][:-1]}
+        with pytest.raises(ProgramError,match=title):
+            _verify_projection(missing,basis,result)
+
+
 def scaled_sources():
     sheets={'S1':Sheet('S1','a.xlsx','销售',[('余额（万元）','件数','分成比例'),(2,3,15)]),
             'S2':Sheet('S2','b.xlsx','对照',[('原值','对应金额（亿元）','费率（‰）'),(7,2,5)])}

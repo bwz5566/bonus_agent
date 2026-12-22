@@ -126,6 +126,88 @@ def test_award_financial_formulas_follow_exact_rows_and_keep_the_approved_snapsh
     assert proof['verified_formulas']>=17 and proof['frozen_metrics']==0
 
 
+def test_direct_half_cent_recovers_export_with_same_people_and_approval(tmp_path,monkeypatch):
+    from bonus_agent import award_report
+
+    class HalfCent(Script):
+        def respond(self,node,data):
+            result=super().respond(node,data)
+            if node=='basis_review':result['checked_total']='9.01'
+            if node=='settlement_review':self.proof=data.get('reconciliation')
+            return result
+
+    script=HalfCent('direct')
+    run,out=launch(tmp_path,script)
+    source=tmp_path/'明细.xlsx'
+    book=load_workbook(source)
+    book.active['B4']=20.05
+    book.save(source)
+    book.close()
+    assert run().status=='AWAITING_TOTAL_CONFIRMATION'
+    state=revision.state_of(cs.load_case(out))
+    assert Decimal(state['basis_view']['pool'])==Decimal('9.01')
+    cs.confirm_totals(out,'其他奖·试制奖',revision.receipt_token(state),'虚构验收')
+    original=award_report.tables
+    def damaged(*args):
+        for name,rows,digits in original(*args):
+            if name=='核算汇总':rows=[r for r in rows if r[0]!='未转加尾差']
+            yield name,rows,digits
+    with monkeypatch.context() as bad:
+        bad.setattr(award_report,'tables',damaged)
+        error=run()
+        assert error.status=='FAILED' and '未转加尾差' in error.error
+        assert not (out/'result.xlsx').exists()
+    calls=len(script.calls)
+    assert run().status=='OK'
+    assert script.calls.count('settlement_review')==1 and len(script.calls)==calls
+    assert script.proof['checked_objects']==3
+    assert script.proof['checked_recipients']==2
+    assert len(cs.load_case(out)['total_confirmations'])==1
+    engine=json.loads((out/'engine_results.json').read_bytes())['其他奖·试制奖']['R0']
+    assert Decimal(engine['pool_exact'])==Decimal('9.005')
+    assert Decimal(engine['pool'])==Decimal(engine['rounding'][0]['total'])==Decimal('9.01')
+    assert Decimal(engine['rounding'][0]['residual'])==0
+    w=load_workbook(out/'result.xlsx',read_only=True,data_only=True)
+    try:
+        summary=dict(w['核算汇总'].values)
+        assert summary['奖金合计']==summary['个人归属合计']==9.01
+        assert summary['未转加尾差']==0
+        assert [row[-1].split('!')[-1] for row in list(w['逐笔归属'].values)[1:]]==['2','3','4']
+        assert [(r[0],r[3]) for r in list(w['人员汇总'].values)[1:]]==[('乙',-3),('甲',12.01)]
+    finally:w.close()
+
+
+@pytest.mark.parametrize('issue',['swapped','source','drop_row','tail','precision','allocated','pending','wrong_total'])
+def test_direct_prevents_balanced_wrong_recipients_before_paid_review(tmp_path,monkeypatch,issue):
+    from bonus_agent import award_report
+    original=award_report.settle
+    def altered(program,basis,formula,overrides):
+        data=original(program,basis,formula,overrides)
+        if issue=='swapped':
+            for row in data['rows']+data['people']:
+                row['name']='乙' if row['name']=='甲' else '甲'
+                row['person_id' if 'person_id' in row else 'id']=row['name']
+        if issue=='source':data['rows'][0]['source']='其他文件.xlsx/表!7'
+        if issue=='drop_row':data['rows'].pop()
+        if issue=='tail':data['residual']+=Decimal('.01')
+        if issue=='precision':data['people'][0]['raw']+=Decimal('.00001')
+        if issue=='allocated':data['allocated']+=Decimal('.01')
+        if issue=='pending':data['pending']+=Decimal('.01')
+        if issue=='wrong_total':basis['totals']['奖金合计']=Decimal('9.01')
+        return data
+    script=Script('direct')
+    run,out=launch(tmp_path,script)
+    assert run().status=='AWAITING_TOTAL_CONFIRMATION'
+    state=revision.state_of(cs.load_case(out))
+    cs.confirm_totals(out,'其他奖·试制奖',revision.receipt_token(state),'虚构验收')
+    before=len(script.calls)
+    monkeypatch.setattr(award_report,'settle',altered)
+    result=run()
+    assert result.status=='FAILED' and not (out/'result.xlsx').exists()
+    assert not script.calls[before:]
+    assert '核对' in result.error or '核验' in result.error
+
+
 @pytest.mark.parametrize('change',['formula','cache'])
 def test_changed_award_formula_or_cache_prevents_publication(tmp_path,monkeypatch,change):
     import xlsxwriter
