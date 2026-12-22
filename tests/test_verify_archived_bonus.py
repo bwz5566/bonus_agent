@@ -224,7 +224,8 @@ def test_many_locked_exports_share_one_small_wait_budget(tmp_path,monkeypatch):
 
 
 @pytest.mark.skipif(sys.platform != "win32", reason="Windows shared file handles")
-def test_windows_real_lock_and_release(tmp_path, monkeypatch):
+@pytest.mark.parametrize("operation", ["download", "publication", "registration", "archive"])
+def test_windows_real_lock_and_release(tmp_path, monkeypatch, operation):
     from ctypes import WinDLL, get_last_error
     from ctypes.wintypes import BOOL, DWORD, HANDLE, LPCWSTR, LPVOID
     from bonus_agent.infra import atomic
@@ -254,7 +255,22 @@ def test_windows_real_lock_and_release(tmp_path, monkeypatch):
         assert info["reason"] == "in_use" and info["issues"][0]["winerror"] == 32
         assert waits == list(atomic._BACKOFF)
         monkeypatch.setattr(atomic.time, "sleep", release)
-        assert audit.cs.check_output_files(tmp_path, files, capture=file.name) == b"example"
+        if operation == "download":
+            assert audit.cs.check_output_files(tmp_path, files, capture=file.name) == b"example"
+        elif operation == "registration":
+            assert audit.cs.output_manifest({"excel": file}, {}) == files
+        elif operation == "archive":
+            folder = audit.cs.archive(tmp_path, 1, {"excel":file}, registered=files)
+            assert (folder / file.name).read_bytes() == b"example"
+        else:
+            stage = tmp_path / "stage"
+            stage.mkdir()
+            new = stage / file.name
+            new.write_bytes(b"updated")
+            verified = {}
+            outputs = atomic.publish_staged(stage, tmp_path, {"excel":new}, lambda: None, verified=verified)
+            files = audit.cs.output_manifest(outputs, verified)
+            assert file.read_bytes() == b"updated"
         assert handle is None and audit.cs.delivery_status(tmp_path, files)["status"] == "READABLE"
     finally:
         if handle:

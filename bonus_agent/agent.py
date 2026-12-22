@@ -5290,7 +5290,7 @@ def _run_agent(llm: LLM, paths: list[str | Path], out_dir: str | Path | None = N
     case = cs.load_case(out) if out is not None else None      # --new 也保留历次记录，只是不接着上一轮的工作区
     resumed = bool(case and resume and case.get("workspace"))
     prints = cs.fingerprint(files)
-    rnd = cs.new_round(case, prints)
+    rnd = cs.new_round(case, prints, out=out)
     ws.round = rnd["n"]
     if period_obj is None and case and case.get("rounds"):
         period_obj = Period.parse(case["rounds"][-1].get("period"))
@@ -6925,16 +6925,17 @@ def _run_agent(llm: LLM, paths: list[str | Path], out_dir: str | Path | None = N
         h, t, _ = check_quotes(rs, ws.inv.docs)
         ar.quote_hits, ar.quote_total = ar.quote_hits + h, ar.quote_total + t
     if out is not None:
+        verified_files = {}
         try:
-            ar.outputs = write_agent_outputs(ar, out, answers)
+            ar.outputs = write_agent_outputs(ar, out, answers, verified=verified_files)
         except Exception as e:      # 写输出文件出错：本轮的工作区和财务答复照样存下，下一轮接着做，不能整轮白做
             ar.outputs = {}
             error = ar.error = (ar.error + "；" if ar.error else "") + f"写输出文件出错（{type(e).__name__}: {str(e)[:300]}）"
         rnd["inputs"] = [str(f) for f in ws.data_files]
         rnd['source_inputs'] = [{'name':f.name,'path':str(f),'hash':cs.sha256(f)} for f in ws.inv.files]
-        rnd["outputs"] = {k: [p.name, cs.sha256(p)] for k, p in ar.outputs.items()
+        rnd["outputs"] = cs.output_manifest({k: p for k, p in ar.outputs.items()
                           if k in ("mapping", "rules", "review", "excel", "results", "engine_results")
-                          or k.startswith(("rules:", "adjust:", "excel:"))}
+                          or k.startswith(("rules:", "adjust:", "excel:"))}, verified_files)
         if message:
             rnd["message"] = {"by": ws.chat_by, "text": message}
         rnd.update(status=ar.status, error=error, usage=ar.usage, pending=[q.id for q in ws.pending], summary=ws.summary,
@@ -6957,8 +6958,7 @@ def _run_agent(llm: LLM, paths: list[str | Path], out_dir: str | Path | None = N
         if error:
             ar.failure_context = failure.stop_diagnosis(error, case['workspace'], focus)
             rnd['failure_context'] = ar.failure_context
-        ar.outputs["case"] = cs.save_case(out, case)
-        cs.archive(out, rnd["n"], ar.outputs)
+        cs.save_round(out, case, ar.outputs)
     return ar
 
 
@@ -7560,7 +7560,7 @@ def _lessons(error: str) -> list[str]:
 
 
 # ---------------- 输出 ----------------
-def write_agent_outputs(ar: AgentResult, out: Path, answers: list[dict] | None = None) -> dict[str, Path]:
+def write_agent_outputs(ar: AgentResult, out: Path, answers: list[dict] | None = None, *, verified=None) -> dict[str, Path]:
     out.mkdir(parents=True, exist_ok=True)
     from bonus_agent import review as rv
     for old in [*out.glob("result*.xlsx"), *out.glob("草稿结果*.xlsx"), *out.glob("rules*.yaml"), *out.glob("adjust_*.yaml"),
@@ -7665,7 +7665,7 @@ def write_agent_outputs(ar: AgentResult, out: Path, answers: list[dict] | None =
         paths['review'] = rv.write(ws, out, ar.results)
         # _recheck and _write_amount_files have already validated these reports.
         from bonus_agent.infra.atomic import publish_staged
-        paths.update(publish_staged(Path(pending), out, prepared, lambda: None))
+        paths.update(publish_staged(Path(pending), out, prepared, lambda: None, verified=verified))
     return paths
 
 

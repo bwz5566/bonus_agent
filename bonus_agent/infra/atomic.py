@@ -93,7 +93,7 @@ def write_text(path: Path, text: str):
             os.unlink(temp)
 
 
-_PENDING = (".basis_candidate_", ".result_candidate_", ".results-", ".bonus-publish-", ".bonus-rollback-")
+_PENDING = (".basis_candidate_", ".result_candidate_", ".results-", ".bonus-publish-", ".bonus-rollback-", ".bonus-archive-")
 
 
 def is_pending_artifact(relative):
@@ -106,8 +106,13 @@ def _digest(path):
         return hashlib.file_digest(stream, "sha256").digest()
 
 
+def _probe_existing(path):
+    with path.open("rb") as stream:
+        stream.read(1)
+
+
 @contextmanager
-def _candidate(source, target):
+def _candidate(source, target, read):
     """Keep private generation isolated until the files are ready for promotion.
 
     A same-volume rename on Windows carries the ACL of the private staging
@@ -115,14 +120,14 @@ def _candidate(source, target):
     ACLs or asking for additional permissions.
     """
     if os.name != "nt":
-        yield source, _digest(source)
+        yield source, read(_digest, source)
         return
 
     fd, filename = tempfile.mkstemp(prefix=".bonus-publish-", suffix=".tmp", dir=target.parent)
     sibling = Path(filename)
     try:
         expected = hashlib.sha256()
-        with os.fdopen(fd, "wb") as dest, source.open("rb") as stream:
+        with os.fdopen(fd, "wb") as dest, read(lambda p: p.open("rb"), source) as stream:
             for block in iter(lambda: stream.read(1024 * 1024), b""):
                 expected.update(block)
                 dest.write(block)
@@ -159,11 +164,13 @@ def _promote(source, target, backup):
         _retry(_preserve_destination, source, target, backup)
 
 
-def publish_staged(staging, target_dir, artifacts, verify):
+def publish_staged(staging, target_dir, artifacts, verify, *, verified=None):
     """Publish a validated group under the caller's exclusive case lock.
 
     Keep backups separate from the candidates. Verify the promoted bytes
-    before returning a generation for registration in the case record.
+    before returning a generation for registration in the case record. Keep
+    the verified identities until registration so a later read cannot bless
+    a file that was changed after publication.
     """
     staging, target_dir = Path(staging), Path(target_dir)
     sources = {k: Path(p) for k, p in artifacts.items()}
@@ -173,10 +180,20 @@ def publish_staged(staging, target_dir, artifacts, verify):
             or any(p.parent != staging or p.is_symlink() or not p.is_file() for p in sources.values())
             or any(p.is_symlink() or (p.exists() and not p.is_file()) for p in targets.values())):
         raise ValueError("候选报表不完整、重名或不在独立的发布目录。")
-    existing = {k for k, p in targets.items() if p.exists()}
+    read = output_reader()
+    existing = set()
+    for key, path in targets.items():
+        if path.exists():
+            try:
+                read(_probe_existing, path)
+            except PermissionError as exc:
+                hint = ("请关闭占用文件的程序后重试。" if getattr(exc, "winerror", None) in (32, 33)
+                        else "请检查核算服务对这个文件的读取权限。")
+                raise PermissionError(f"无法读取旧版《{path.name}》，本组文件均未替换。{hint}") from exc
+            existing.add(key)
     verify()
     with ExitStack() as cleanup:
-        prepared = {k: cleanup.enter_context(_candidate(src, targets[k])) for k, src in sources.items()}
+        prepared = {k: cleanup.enter_context(_candidate(src, targets[k], read)) for k, src in sources.items()}
         # Do not place recovery copies under the caller's TemporaryDirectory.
         # If rollback itself fails they must survive its cleanup.
         folder = Path(tempfile.mkdtemp(prefix=".bonus-rollback-", dir=target_dir)) if existing else None
@@ -197,7 +214,7 @@ def publish_staged(staging, target_dir, artifacts, verify):
                 promoted.append(key)
             verify()
             for key, (_, expected) in prepared.items():
-                if _digest(targets[key]) != expected:
+                if read(_digest, targets[key]) != expected:
                     raise ValueError(f"《{targets[key].name}》发布后的内容与已核对文件不一致。")
         except BaseException as failure:
             failed = []
@@ -219,4 +236,6 @@ def publish_staged(staging, target_dir, artifacts, verify):
                 for backup in backups.values():
                     backup.unlink(missing_ok=True)
                 folder.rmdir()
+    if verified is not None:
+        verified.update({key: (targets[key].name, digest.hex()) for key, (_, digest) in prepared.items()})
     return targets

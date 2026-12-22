@@ -1424,7 +1424,7 @@ def run_chain(llm,paths,out,*,scenario,period=None,answers=None,resume=True,max_
         ledger=rv.register_detected_change(out,old,ledger,hashes=hashes,period=label,current_rules=current_rules,source_order=source_order,by=by)
         old=cs.load_case(out)
     revision=rv.active(ledger);overrides=rv.recipient_overrides(ledger,label)
-    rnd=cs.new_round(old,hashes);start=time.monotonic();u0=vars(llm.usage).copy()
+    rnd=cs.new_round(old,hashes,out=out);start=time.monotonic();u0=vars(llm.usage).copy()
     budget=run_budget or RunBudget(llm.usage.prompt_tokens+llm.usage.completion_tokens,max_tokens)
     budget.tighten(max_tokens);budget.bind(llm)
     if adaptive:budget.start_model_step_window(max_steps)
@@ -1620,7 +1620,7 @@ def run_chain(llm,paths,out,*,scenario,period=None,answers=None,resume=True,max_
     if state.get('approval') and not state['approval'].get('contract'):
         state['approval']['contract']=basis_contract_digest(state)
     state['questions']=[q.model_dump(mode='json') for q in ws.questions]
-    steps=[]; outputs={};results={}; error='';basis=None;settlement=None;execution_stop_context={}
+    steps=[]; outputs={};verified_files={};results={}; error='';basis=None;settlement=None;execution_stop_context={}
     active_node='scope_mapping'
     checker=getattr(llm,'checker_llm',None)
     catalog=None
@@ -4572,31 +4572,30 @@ def run_chain(llm,paths,out,*,scenario,period=None,answers=None,resume=True,max_
                     if not rv.approval_matches(state):state.pop('approval',None);state['confirmation_version']=2
                     version_gate('总额审批版本')
                     if out:
+                        import tempfile
+                        from bonus_agent.infra.atomic import publish_staged
                         basis_path=out/'总额预核算.xlsx'
                         if adaptive:
                             from bonus_agent.adaptive_export import can_reuse_basis_report,basis_report_receipt
                             if can_reuse_basis_report(basis_path,state):
+                                verified_files['basis']=(basis_path.name,state['basis_report_receipt']['sha256'])
                                 event('basis_workbook/reuse',True,{'message':'本版合同、逐项目金额、原件和已回读报表文件指纹均相同，保留实际预核算文件，不重复生成。','provider_calls':0})
                             else:
                                 active_node='export'
                                 event('basis_workbook/local_start',True,{'status':'RUNNING','message':'项目资金已通过审核，正在本地生成预核算底稿及完整追溯、逐项回读；此处不调用模型。','provider_calls':0})
-                                import tempfile
-                                from bonus_agent.infra.atomic import publish_staged
                                 began=time.monotonic()
                                 with tempfile.TemporaryDirectory(prefix='.basis_candidate_',dir=out) as directory:
                                     staged=Path(directory);candidate=staged/basis_path.name
                                     proof=(planner.workbook(candidate,basis,None) if planner else write_workbook(candidate,basis,None,specs,state,catalog=catalog)
                                            if grid_compiler else write_adaptive_workbook(candidate,basis,None,state))
-                                    publish_staged(staged,out,{'basis':candidate},lambda:publication_gate('总额报表发布'))
-                                state['basis_report_receipt']=basis_report_receipt(basis_path,state,proof)
+                                    publish_staged(staged,out,{'basis':candidate},lambda:publication_gate('总额报表发布'),verified=verified_files)
+                                state['basis_report_receipt']=basis_report_receipt(basis_path,state,proof,verified=verified_files['basis'][1])
                                 event('basis_workbook/readback',True,{'message':'预核算工作簿实际生成并完整回读通过','local_seconds':round(time.monotonic()-began,2),'proof':proof})
                         else:
-                            import tempfile
-                            from bonus_agent.infra.atomic import publish_staged
                             with tempfile.TemporaryDirectory(prefix='.basis_candidate_',dir=out) as directory:
                                 staged=Path(directory);candidate=staged/basis_path.name
                                 write_workbook(candidate,basis,None,specs,state,catalog=catalog)
-                                publish_staged(staged,out,{'basis':candidate},lambda:publication_gate('总额报表发布'))
+                                publish_staged(staged,out,{'basis':candidate},lambda:publication_gate('总额报表发布'),verified=verified_files)
                         outputs['basis']=basis_path
                     version_gate('进入总额确认')
                     if not rv.approval_matches(state):
@@ -4692,7 +4691,7 @@ def run_chain(llm,paths,out,*,scenario,period=None,answers=None,resume=True,max_
                         if adaptive:
                             repairs.resolve_runtime(state,('export',),epoch=source_binding_epoch(state),profile=ph,round_number=rnd['n'],proof={'layout':fingerprint(layout),'verified_rule_ids':sorted(verified_coverage),'verified_coverage':verified_coverage,'workbook_readback':'PASS','report_validation':state.get('adaptive_report_validation')})
                             require_repair_closure(('export',))
-                        outputs.update(publish_staged(staged,out,candidate,lambda:publication_gate('正式金额及人员报表发布')))
+                        outputs.update(publish_staged(staged,out,candidate,lambda:publication_gate('正式金额及人员报表发布'),verified=verified_files))
                 else:
                     version_gate('正式结果')
                     if adaptive:
@@ -4827,11 +4826,11 @@ def run_chain(llm,paths,out,*,scenario,period=None,answers=None,resume=True,max_
         outputs['validation']=out/'validation.json';save_json(outputs['validation'],{'status':state['status'],'receipts':state['receipts'],'failure':error,'diagnostic':state.get('adaptive_diagnostic'),'failure_context':failure_context})
         rnd.update(period=Period.parse(label).label,model=llm.name,code=_code_version(),execution_profile=ph,status=state['status'],error=error,usage=usage,failure_context=failure_context,
                    pending=[q['id'] for q in ar.pending],summary=ws.summary,source_inputs=[{'name':p.name,'path':str(p),'hash':hashes[p.name]} for p in files],
-                   inputs=[str(p) for p in files],outputs={k:[p.name,cs.sha256(p)] for k,p in outputs.items()},drafts={},
+                   inputs=[str(p) for p in files],outputs=cs.output_manifest(outputs,verified_files),drafts={},
                    digest=cs.digest(results) if results else None,financial_digest=cs.financial_digest(results) if results else None,
                    last_request=dict(llm.last_call),last_checker_request=dict(getattr(checker,'last_call',{}) or {}),revision_id=rv.active_id(ledger))
         record=old or {'created':rnd['at'],'rounds':[]};record['rounds'].append(rnd);record['workspace']=cs.snapshot(ws,fixed_projection=projected_state())
-        outputs['case']=cs.save_case(out,record);cs.archive(out,rnd['n'],outputs)
+        cs.save_round(out,record,outputs)
         rv.status_update(out,revision,state['status'],rnd['n'],basis_digest=state.get('basis_digest'),confirmation_token=rv.receipt_token(state),error=error)
     ar.outputs=outputs
     return ar

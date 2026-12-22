@@ -15,6 +15,176 @@ from bonus_agent.recovery import fingerprint
 from test_adaptive_commission_workflow import Contracts, _write_sources
 
 
+def _deny(code):
+    error = PermissionError("simulated output read")
+    error.winerror = code
+    raise error
+
+
+def test_publication_retries_only_the_locked_read_not_promotion_or_review(tmp_path, monkeypatch):
+    from bonus_agent.infra import atomic
+    pending = tmp_path / "stage"
+    pending.mkdir()
+    source = pending / "result.xlsx"
+    source.write_bytes(b"original")
+    target = tmp_path / source.name
+    visits, reads, waits = [], [], []
+    real_digest = atomic._digest
+
+    def read(path):
+        if path == target:
+            reads.append(path)
+            if len(reads) == 1:
+                _deny(32)
+        return real_digest(path)
+
+    monkeypatch.setattr(atomic, "_digest", read)
+    monkeypatch.setattr(atomic.time, "sleep", waits.append)
+    publish_staged(pending, tmp_path, {"book": source}, lambda: visits.append(target.exists()))
+    assert target.read_bytes() == b"original"
+    assert visits == [False, True] and len(reads) == 2 and waits == [atomic._BACKOFF[0]]
+
+
+def test_unreadable_existing_destination_cannot_replace_any_member(tmp_path, monkeypatch):
+    from bonus_agent.infra import atomic
+    stage = tmp_path / "stage"
+    stage.mkdir()
+    files = {k:stage / k for k in ("book", "detail")}
+    for src in files.values():
+        src.write_bytes(b"new")
+        (tmp_path / src.name).write_bytes(b"old")
+    real_open = Path.open
+    promotions, waits = [], []
+    def guard(path, *args, **kwargs):
+        if path == tmp_path / "detail":
+            _deny(5)
+        return real_open(path, *args, **kwargs)
+    with monkeypatch.context() as patch:
+        patch.setattr(Path, "open", guard)
+        patch.setattr(atomic.time, "sleep", waits.append)
+        patch.setattr(atomic, "_promote", lambda *args: promotions.append(args))
+        with pytest.raises(PermissionError, match="detail"):
+            publish_staged(stage, tmp_path, files, lambda: None)
+    assert not waits and not promotions
+    assert all((tmp_path / k).read_bytes() == b"old" for k in files)
+
+
+def test_changed_workpaper_after_successful_readback_cannot_be_registered(tmp_path, monkeypatch):
+    from bonus_agent.infra import atomic
+    out = tmp_path / "out"
+    paths = _write_sources(tmp_path / "materials")
+    fixture = Contracts()
+    fixture.bad_gross = False
+    llm = FakeLLM(fixture.primary, name="fixture-flash")
+    llm.checker_llm = FakeLLM(fixture.reviewer, name="fixture-pro")
+    sc = SimpleNamespace(execution=chain.ADAPTIVE_MODE, files=[], rule_store=None)
+    real_publish = atomic.publish_staged
+    edits = []
+    def replace_after_publication(*args, **kwargs):
+        result = real_publish(*args, **kwargs)
+        if "basis" in result:
+            edits.append(result["basis"])
+            result["basis"].write_bytes(b"modified after the successful readback")
+        return result
+    monkeypatch.setattr(atomic, "publish_staged", replace_after_publication)
+    with pytest.raises(ValueError, match="总额预核算.xlsx.*变"):
+        run_agent(llm, paths, out, scenario=sc, period="2027-01", max_steps=250)
+    assert edits == [out / "总额预核算.xlsx"]
+    assert not (out / cs.CASE_FILE).exists()
+
+
+def test_round_copy_retries_transient_read_and_never_overwrites_history(tmp_path, monkeypatch):
+    from bonus_agent.infra import atomic
+    import shutil
+    item = tmp_path / "result.xlsx"
+    item.write_bytes(b"confirmed")
+    copy = shutil.copy2
+    waits = []
+    def copy_locked(source, target):
+        if not waits:
+            _deny(33)
+        return copy(source, target)
+    monkeypatch.setattr(shutil, "copy2", copy_locked)
+    monkeypatch.setattr(atomic.time, "sleep", waits.append)
+    saved = cs.archive(tmp_path, 2, {"book": item})
+    assert waits == [atomic._BACKOFF[0]]
+    item.write_bytes(b"replacement")
+    with pytest.raises(ValueError, match="第2轮"):
+        cs.archive(tmp_path, 2, {"book": item})
+    assert (saved / item.name).read_bytes() == b"confirmed"
+
+
+def test_permanent_denial_does_not_publish_a_partial_archive(tmp_path, monkeypatch):
+    from bonus_agent.infra import atomic
+    import shutil
+    a, b = tmp_path / "one", tmp_path / "two"
+    for item in (a, b):
+        item.write_bytes(b"original")
+    copy = shutil.copy2
+    waits = []
+    def copy_blocked(source, target):
+        if source == b:
+            _deny(5)
+        return copy(source, target)
+    monkeypatch.setattr(shutil, "copy2", copy_blocked)
+    monkeypatch.setattr(atomic.time, "sleep", waits.append)
+    with pytest.raises(PermissionError):
+        cs.archive(tmp_path, 2, {"a":a, "b":b})
+    assert waits == []
+    assert not (tmp_path / "history" / "第2轮").exists()
+    assert a.read_bytes() == b.read_bytes() == b"original"
+
+
+def test_round_number_collision_is_detected_before_model_calls(tmp_path):
+    out = tmp_path / "out"
+    previous = out / "history" / "第1轮" / "result.xlsx"
+    previous.parent.mkdir(parents=True)
+    previous.write_bytes(b"keep")
+    primary = FakeLLM([], name="fixture-flash")
+    primary.checker_llm = FakeLLM([], name="fixture-pro")
+    sc = SimpleNamespace(execution=chain.ADAPTIVE_MODE, files=[], rule_store=None)
+    paths = _write_sources(tmp_path / "materials")
+    with pytest.raises(ValueError, match="第1轮已有留档"):
+        run_agent(primary, paths, out, scenario=sc, period="2027-01", max_steps=250)
+    assert primary.usage.calls == primary.checker_llm.usage.calls == 0
+    assert previous.read_bytes() == b"keep"
+
+
+def test_corrupt_copy_has_no_archive_link_and_preserves_the_model_checkpoint(tmp_path, monkeypatch):
+    from bonus_agent.infra.atomic import is_pending_artifact
+    import shutil
+    item = tmp_path / "result.xlsx"
+    item.write_bytes(b"original")
+    outputs = {"excel": item}
+    rnd = {"n": 1, "status": "OK", "outputs": cs.output_manifest(outputs, {})}
+    copy = shutil.copy2
+    def change_copy(source, dest):
+        assert is_pending_artifact(dest.relative_to(tmp_path))
+        copy(source, dest)
+        if source == item:
+            dest.write_bytes(b"other bytes")
+    monkeypatch.setattr(shutil, "copy2", change_copy)
+    with pytest.raises(ValueError, match="第1轮.*result.xlsx"):
+        cs.save_round(tmp_path, {"rounds": [rnd]}, outputs)
+    assert cs.load_case(tmp_path)["rounds"][-1] == rnd
+    assert not list((tmp_path / "history").iterdir())
+    assert item.read_bytes() == b"original"
+
+
+def test_newly_published_group_cannot_change_between_readback_and_registration(tmp_path):
+    staging = tmp_path / "stage"
+    staging.mkdir()
+    verified = {}
+    files = {key: staging / name for key, name in (("excel", "book.xlsx"), ("rows", "rows.json"))}
+    for p in files.values():
+        p.write_bytes(b"before")
+    paths = publish_staged(staging, tmp_path, files, lambda: None, verified=verified)
+    assert set(cs.output_manifest(paths, verified)) == set(files)
+    paths["rows"].write_bytes(b"during")
+    with pytest.raises(ValueError, match="rows.json.*变化"):
+        cs.output_manifest(paths, verified)
+
+
 @pytest.mark.parametrize('changed_at',['settlement_review','workbook','model_route'])
 def test_formal_route_stops_if_execution_version_changes_after_approval(tmp_path,monkeypatch,changed_at):
     out=tmp_path/'out';paths=_write_sources(tmp_path/'materials')

@@ -401,22 +401,74 @@ def _strip(v):
     return v
 
 
-def archive(out: Path, n: int, paths: dict[str, Path]) -> Path:
-    """把本轮输出复制到 history/第N轮/。"""
-    d = Path(out) / "history" / f"第{n}轮"
-    d.mkdir(parents=True, exist_ok=True)
-    for p in paths.values():
-        if p.exists() and p.is_file():
-            shutil.copy2(p, d / p.name)
-    return d
+def output_manifest(paths, verified):
+    """Bind each staged output to its original successful readback."""
+    from bonus_agent.infra.atomic import output_reader
+    read = output_reader()
+    manifest = {}
+    for key, path in paths.items():
+        if path.is_symlink() or path.resolve().parent != path.parent.resolve():
+            raise ValueError(f"《{path.name}》的位置已变，不能登记为本轮结果。")
+        digest = read(sha256, path)
+        if key in verified and verified[key] != (path.name, digest):
+            raise ValueError(f"《{path.name}》在核对后发生变化，未登记为本轮结果。请关闭可能改写文件的程序后重试。")
+        manifest[key] = [path.name, digest]
+    return manifest
 
 
-def new_round(case: dict | None, files: dict[str, str]) -> dict:
+def _archive_target(out, n):
+    history = Path(out) / "history"
+    target = history / f"第{n}轮"
+    if history.is_symlink() or history.resolve() != Path(out).resolve() / "history":
+        raise ValueError("留档目录指向了其他位置，请先检查案卷目录。")
+    if target.is_symlink() or target.exists():
+        raise ValueError(f"第{n}轮已有留档，已停止写入。请核对案卷记录与留档的轮次，保留已有文件。")
+    return target
+
+
+def archive(out: Path, n: int, paths: dict[str, Path], *, registered=None) -> Path:
+    """Make the whole round visible together, under the caller's case lock."""
+    from uuid import uuid4
+    from bonus_agent.infra.atomic import output_reader
+    target = _archive_target(out, n)
+    # A normal child inherits the history directory policy on Windows.
+    pending = target.parent / (".bonus-archive-" + uuid4().hex)
+    pending.mkdir(parents=True)
+    read = output_reader()
+    try:
+        for p in paths.values():
+            if p.is_symlink() or p.resolve().parent != Path(out).resolve():
+                raise ValueError(f"《{p.name}》不在本轮输出目录，已停止留档。")
+            read(lambda source: shutil.copy2(source, pending / source.name), p)
+        if registered:
+            try:
+                check_output_files(pending, registered)
+            except DeliveryError as exc:
+                raise ValueError(f"第{n}轮留档未通过原件核对，已停止发布留档。请检查《{exc.name}》。") from exc
+        pending.rename(_archive_target(out, n))
+    finally:
+        if pending.exists() and pending.resolve() == Path(out).resolve() / "history" / pending.name:
+            shutil.rmtree(pending, ignore_errors=True)
+    return target
+
+
+def save_round(out, case, outputs):
+    """Keep the model checkpoint even when the history disk subsequently fails."""
+    rnd = case["rounds"][-1]
+    _archive_target(out, rnd["n"])
+    outputs["case"] = save_case(out, case)
+    archive(out, rnd["n"], outputs, registered=rnd["outputs"])
+
+
+def new_round(case: dict | None, files: dict[str, str], *, out=None) -> dict:
     rounds = (case or {}).get("rounds", [])
     # A restored/archived history need not start at round 1. Never overwrite
     # a real earlier round or its question/approval evidence by using length.
     previous=max((r.get('n',0) for r in rounds if type(r.get('n')) is int),default=0)
-    return {"n": max(len(rounds),previous) + 1, "at": datetime.now().isoformat(timespec="seconds"), "files": files}
+    n = max(len(rounds), previous) + 1
+    if out is not None:
+        _archive_target(out, n)
+    return {"n": n, "at": datetime.now().isoformat(timespec="seconds"), "files": files}
 
 
 def sha256(p: Path) -> str:

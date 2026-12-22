@@ -632,8 +632,8 @@ def run_segmented(llm,files,material_files,out,*,scenario,period,segments,ledger
         raise ProgramError('分段核算的所属组织或奖项已变化，请新建案卷，不能覆盖原有规则和审批。',owner='scope_mapping',kind='contract')
     if business_scope:scheme_identity['business_scope']=deepcopy(business_scope)
     identity=fingerprint({'files':hashes,'period':period,'segments':segments,'profile':profile,'model':model_route_profile(llm),'revision':rv.active_id(ledger),**scheme_identity})
-    revision=rv.active(ledger);rnd=cs.new_round(old,hashes);budget=run_budget or RunBudget(llm.usage.prompt_tokens+llm.usage.completion_tokens,max_tokens)
-    budget.tighten(max_tokens);budget.bind(llm);started=time.monotonic();u0=vars(llm.usage).copy();steps=[];outputs={};results={};error='';diagnosis={}
+    revision=rv.active(ledger);rnd=cs.new_round(old,hashes,out=out);budget=run_budget or RunBudget(llm.usage.prompt_tokens+llm.usage.completion_tokens,max_tokens)
+    budget.tighten(max_tokens);budget.bind(llm);started=time.monotonic();u0=vars(llm.usage).copy();steps=[];outputs={};verified_files={};results={};error='';diagnosis={}
     if resume and previous.get('identity')==identity and previous.get('segment_plan')==segments:state=deepcopy(previous)
     else:
         state={'mode':ADAPTIVE_MODE,'profile':profile,'identity':identity,'period':period,'files':hashes,'source_order':[p.name for p in files],
@@ -706,7 +706,7 @@ def run_segmented(llm,files,material_files,out,*,scenario,period,segments,ledger
                  'semantic_review':combined_deep_evidence([(r['period'],s['receipts']['basis_review']) for r,s,_,_ in branches],owner='basis_review')}
             with TemporaryDirectory(prefix='.basis_candidate_',dir=out) as directory:
                 staged=Path(directory);path=staged/'总额预核算.xlsx';write_combined(path,basis)
-                outputs.update(publish_staged(staged,out,{'basis':path},lambda:verify_publication('跨期总额发布')))
+                outputs.update(publish_staged(staged,out,{'basis':path},lambda:verify_publication('跨期总额发布'),verified=verified_files))
             if not approved:state['status']='AWAITING_TOTAL_CONFIRMATION';ws.done=True
             else:
                 settled=[];person_inputs={}
@@ -739,7 +739,7 @@ def run_segmented(llm,files,material_files,out,*,scenario,period,segments,ledger
                         write_text(candidate['details'],json.dumps({'basis':basis,'settlement':settlement},ensure_ascii=False,default=str,separators=(',',':')))
                         for name,obj in [('engine_results',{scheme_name(state):{'R0':final.to_dict()}}),('results',cs.digest(candidate_results))]:
                             candidate[name]=staged/(name+'.json');write_text(candidate[name],json.dumps(obj,ensure_ascii=False,default=str))
-                        outputs.update(publish_staged(staged,out,candidate,lambda:verify_publication('跨期人员及最终报表发布')))
+                        outputs.update(publish_staged(staged,out,candidate,lambda:verify_publication('跨期人员及最终报表发布'),verified=verified_files))
                     results=candidate_results
                     state['status']='OK';ws.done=True
     except CalculationStopped:
@@ -767,8 +767,8 @@ def run_segmented(llm,files,material_files,out,*,scenario,period,segments,ledger
     outputs['questions']=out/'questions.yaml';write_text(outputs['questions'],yaml.safe_dump(state['questions'],allow_unicode=True,sort_keys=False))
     rnd.update(period=period,model=llm.name,code=_code_version(),execution_profile=profile,status=state['status'],error=error,usage=usage,failure_context=diagnosis,summary=ws.summary,
                pending=[q['id'] for q in pending],source_inputs=[{'name':p.name,'path':str(p),'hash':hashes[p.name]} for p in files],inputs=[str(p) for p in files],
-               outputs={k:[p.name,cs.sha256(p)] for k,p in outputs.items()},drafts={},digest=cs.digest(results) if results else None,financial_digest=cs.financial_digest(results) if results else None,revision_id=rv.active_id(ledger))
-    record=old or {'created':rnd['at'],'rounds':[]};record['rounds'].append(rnd);record['workspace']=cs.snapshot(ws,fixed_projection=parent_projection.project(state));outputs['case']=cs.save_case(out,record);cs.archive(out,rnd['n'],outputs)
+               outputs=cs.output_manifest(outputs,verified_files),drafts={},digest=cs.digest(results) if results else None,financial_digest=cs.financial_digest(results) if results else None,revision_id=rv.active_id(ledger))
+    record=old or {'created':rnd['at'],'rounds':[]};record['rounds'].append(rnd);record['workspace']=cs.snapshot(ws,fixed_projection=parent_projection.project(state));cs.save_round(out,record,outputs)
     rv.status_update(out,revision,state['status'],rnd['n'],basis_digest=state.get('basis_digest'),confirmation_token=rv.receipt_token(state),error=error)
     ar=AgentResult(ws,steps,None,next(iter(results.values()))['R0'] if results else None,error,results=results,outputs=outputs,round=rnd['n'],usage=usage,pending=pending,failure_context=diagnosis)
     return ar

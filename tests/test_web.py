@@ -40,6 +40,7 @@ def test_candidate_and_temporary_reports_are_never_downloads(env):
     out = store.dir(cid) / "out"
     login(client, "alice")
     for rel in (".bonus-publish-test.tmp", ".basis_candidate_test/book.xlsx",
+                "history/.bonus-archive-test/result.xlsx",
                 ".result_candidate_tmp/details.json", ".results-temp/results.json"):
         path = out / rel
         path.parent.mkdir(exist_ok=True, parents=True)

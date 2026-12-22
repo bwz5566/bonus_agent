@@ -162,11 +162,11 @@ def _formula_profile(state):
     return report_profile()
 
 
-def basis_report_receipt(path,state,proof):
+def basis_report_receipt(path,state,proof,*,verified=None):
     """Record a successfully read-back preapproval workpaper, not an approval."""
     from bonus_agent import case as cs
     if proof.get('format')!=_basis_format(state) or proof.get('people')!=0:raise ProgramError('预核算报表回读凭据不完整',owner='export')
-    return {'version':1,**_basis_report_version(state),'sha256':cs.sha256(path),
+    return {'version':1,**_basis_report_version(state),'sha256':verified if verified is not None else cs.sha256(path),
             'readback':proof,'formula_profile':_formula_profile(state)}
 
 
@@ -178,6 +178,7 @@ def can_reuse_basis_report(path,state):
     workpaper and approval ledger carry the later true approval.
     """
     from bonus_agent import case as cs
+    from bonus_agent.infra.atomic import output_reader
     receipt=state.get('basis_report_receipt') or {}
     try:
         proof=receipt.get('readback') or {}
@@ -185,7 +186,7 @@ def can_reuse_basis_report(path,state):
                 and all(receipt.get(k)==v for k,v in _basis_report_version(state).items())
                 and proof.get('format')==_basis_format(state) and proof.get('people')==0
                 and receipt.get('formula_profile') == _formula_profile(state)
-                and Path(path).is_file() and cs.sha256(path)==receipt.get('sha256'))
+                and Path(path).is_file() and output_reader()(cs.sha256,path)==receipt.get('sha256'))
     except (KeyError,TypeError,ValueError,OSError):return False
 
 
