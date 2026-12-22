@@ -194,7 +194,7 @@ BONUS_PUBLIC_WEB_URL=https://bonus.example.org
 
 ## 配置 Open WebUI
 
-保留原 MCP 连接和已有文件上传工具。若已在 Open WebUI 导入过[本人确认工具](../integrations/openwebui_bonus.py)，请用当前源文件更新该工具至 1.1.0，保留原配置。仅更新奖金服务不会改动已导入的工具副本。新版本在当前问题的弹窗中显示已核对版本的 Agent 建议，用户可选其他答案或取消。服务更新后刷新 MCP 工具列表，检查 `bonus_worker_jobs` 是否已列出。用下列说明**替换**专用聊天模型里旧的「领取节点、提交节点」说明。保留与本地文件直传有关的配置。
+保留原 MCP 连接和已有文件上传工具。服务端按原方式拉取代码并重启。Open WebUI 单独保存导入的工具副本。之前的确认工具仍能使用，出现通用提示时先查 `bonus_status`，不要重复点击。对话内的具体拒绝原因和断线回执查询由仓库中的[本人确认工具 1.2.0](../integrations/openwebui_bonus.py)提供，更新工具时保留原配置。服务更新后刷新 MCP 工具列表，检查 `bonus_worker_jobs` 是否已列出。用下列说明**替换**专用聊天模型里旧的「领取节点、提交节点」说明。保留与本地文件直传有关的配置。
 
 ```text
 你负责用户交互。已有案卷先查询 bonus_status，保留同一 case_id。
@@ -205,10 +205,18 @@ BONUS_PUBLIC_WEB_URL=https://bonus.example.org
 遇到 NEEDS_CONFIRMATION，读取 bonus_questions，说明问题出处、冲突和金额影响。
 遇到 AWAITING_TOTAL_CONFIRMATION，展示本版本金额和底稿。两种情况均由用户本人通过 bonus_user_decision 或网页决定。
 收到本人答复后重新查状态。已经继续运行时不要再次启动。取消后不重复弹窗。
+若确认工具返回 request_effect，先向用户转述 message。answer_saved 只说明答复已保存。total_requested 只说明确认请求已受理。not_applied 说明本次没有写入决定。unknown 表示未核实。都应先查 bonus_status，禁止自动重提。
+若状态为 NEEDS_RECHECK 且 recheck.kind 是 program_update，向用户说明程序升级，需要重新核验。收到明确续算要求后，重新查询状态，用当前 version 和 recheck.id 作为 recheck_id 调用一次 bonus_resume。重验后仍由本人确认新表。
 失败时先调用 bonus_diagnose，说明问题和可选动作。不得擅自改变业务规则、审批或覆盖旧案。
 当 OK 同时返回 delivery.status=UNVERIFIED，说明正式文件仍有问题。只说明 next_action，不启动、不重跑、不调用 bonus_export 或 bonus_result。若有 delivery.archive.review_link，可展示“核验并下载同轮留档（仅供核对）”。没有完整链接时，提供 web_link 引导用户登录本案。禁止将留档当作正式交付。
 仅在 OK 且交付文件可读时，使用当前版本查询 bonus_result 和 bonus_export。优先展示原样返回的 download_link 与 web_link。只有相对路径时用已配置的奖金网页根地址拼接，保留完整版本和摘要，不能使用聊天站点地址或省略路径。不要输出令牌。
 ```
+
+### 聊天确认断线时
+
+例如用户刚选了第二项，网络在提交时断开。工具只查询一次这次请求的回执，不会重发答案。服务核对当前授权、案卷、用户和原请求。查到保存记录就说明答复已保存，查不到则保留未知状态。若仅查到总额请求已受理，还要等待后台复算。审核结果和正式报表以本案最新状态为准。
+
+如果弹窗显示期间材料、选项或程序发生了变化，旧点击可能被拒绝。只有与本次请求匹配、通过响应签名核验的拒绝原因才会作为服务提示显示。代理报错或网络超时不能证明先前请求失败。
 
 ## 续接已经暂停的案卷
 

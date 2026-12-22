@@ -1,7 +1,7 @@
 """
 title: 奖金核算用户确认
 description: 从奖金服务获取当前问题或总额，只提交聊天用户亲自核对的决定。
-version: 1.1.1
+version: 1.2.0
 requirements: httpx
 """
 
@@ -15,6 +15,10 @@ from typing import Callable
 
 import httpx
 from pydantic import BaseModel, Field
+
+
+class _NotApplied(httpx.HTTPStatusError):
+    """A signed refusal before the service changed the case."""
 
 
 async def _request(valves, user_id, case_id, action, **fields):
@@ -31,13 +35,23 @@ async def _request(valves, user_id, case_id, action, **fields):
     signature = hmac.new(key, b"request:" + raw, hashlib.sha256).hexdigest()
     path = "/decision" if getattr(valves, "restricted_proxy", False) else "/integrations/openwebui/decision"
     url = valves.server_url.rstrip("/") + path
-    async with httpx.AsyncClient(timeout=55, follow_redirects=False, trust_env=False) as client:
-        response = await client.post(
-            url,
-            content=raw,
-            headers={"Content-Type": "application/json", "X-Bonus-Signature": signature},
-        )
-    response.raise_for_status()
+    try:
+        async with httpx.AsyncClient(timeout=55, follow_redirects=False, trust_env=False) as client:
+            response = await client.post(
+                url,
+                content=raw,
+                headers={"Content-Type": "application/json", "X-Bonus-Signature": signature},
+            )
+    except httpx.TransportError:
+        if action != "commit":
+            raise
+        response = None
+    if action == "commit" and (response is None or response.status_code >= 500):
+        # A proxy timeout does not tell us whether the original POST arrived.
+        # One read-only lookup, never send the decision or user's answer again.
+        return await _request(valves, user_id, case_id, "outcome", request_id=hashlib.sha256(raw).hexdigest())
+    if response.status_code != 409 or not response.headers.get("x-bonus-signature"):
+        response.raise_for_status()
     expected = hmac.digest(
         key, b"response:" + signature.encode() + b":" + response.content, "sha256"
     ).hex()
@@ -48,6 +62,10 @@ async def _request(valves, user_id, case_id, action, **fields):
     result = response.json()
     if result.get("case_id") != case_id:
         raise ValueError("wrong case")
+    if response.status_code == 409:
+        if result.get("request_effect") == "not_applied":
+            raise _NotApplied("decision changed", request=response.request, response=response)
+        response.raise_for_status()
     return result
 
 
@@ -235,7 +253,11 @@ class Tools:
             submitted = True
             reply = await _request(self.valves, uid, case_id, "commit", **commit)
             return json.dumps(reply, ensure_ascii=False)
+        except _NotApplied as exc:
+            return json.dumps(exc.response.json(), ensure_ascii=False)
         except Exception:
             if submitted:
-                return "提交状态尚未核实。先用 bonus_status 核对最新进度，不要重复提交。"
+                return json.dumps(dict(case_id=case_id, request_effect="unknown",
+                                       message="提交状态尚未核实。先用 bonus_status 核对最新进度，不要重复提交。"),
+                                  ensure_ascii=False)
             return "未提交。请核对选项、实时会话、绑定账号、服务配置与案卷当前状态。"

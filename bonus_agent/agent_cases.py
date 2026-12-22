@@ -520,6 +520,9 @@ class AgentCases:
             if job.cancel:
                 return dict(result, status="RUNNING", progress="正在停止，等待当前步骤结束。",
                             next_action="已收到停止请求，请等待保存完成。不要再领取或提交节点。")
+            if task.get("phase") == "approval" and not pending:
+                return dict(result, status="RUNNING", progress=job.message,
+                            next_action="已受理总额确认请求，正在复算。请等待本次核验结果，不要重复确认。")
             if pending:
                 return dict(
                     result,

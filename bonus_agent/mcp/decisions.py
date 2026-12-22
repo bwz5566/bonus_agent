@@ -1,5 +1,6 @@
 """Optional trusted human interaction channel, separate from the model's MCP tools."""
 
+import hashlib
 import hmac
 import json
 import re
@@ -14,6 +15,35 @@ from bonus_agent.agent_cases import _waiting, _question_details
 from bonus_agent.recovery import fingerprint
 
 
+class _NotApplied(ValueError):
+    """Only raise before writing an answer or requesting approval."""
+
+    def __init__(self, reason, message):
+        super().__init__(message)
+        self.reason = reason
+
+
+def _outcome(cases, cid, roles, ref):
+    """Look up this exact signed POST. Later progress cannot prove who submitted it."""
+    for entry in reversed(cases.store.audit_log(cid)):
+        if entry.get("decision_ref") != ref or entry.get("user") != "Open WebUI · " + cases.account:
+            continue
+        if entry.get("action") == "答复问题":
+            return dict(case_id=cid, request_effect="answer_saved",
+                        message="已核实这次答复已保存。请查看最新进度，无需重复填写。")
+        if entry.get("action") == "受理聊天总额确认":
+            if "approver" not in roles:
+                raise PermissionError
+            result = dict(case_id=cid, request_effect="total_requested",
+                          message="已核实服务受理了这次总额确认请求。是否复算通过请查看最新进度，不要重复提交。")
+            run = entry.get("run_id")
+            if run and cases.service.task(cid).get("run_id") == run:
+                result["run_id"] = run
+            return result
+    return dict(case_id=cid, request_effect="unknown",
+                message="暂未查到这次提交的回执，无法确定是否生效。请先查询最新进度，不要重复提交。")
+
+
 def _current(cases, cid, meta, roles):
     from bonus_agent.web import (
         pending_basis_confirmations,
@@ -22,11 +52,24 @@ def _current(cases, cid, meta, roles):
         _team_only,
     )
 
-    status = cases._status(cid, meta)
+    status = cases._status(cid, meta, check_delivery=False)
+    if status["status"] == "READY_TO_RESUME":
+        raise _NotApplied("answers_received", "本轮答复已经保存，本次没有重复写入。请查看进度，明确要求继续后再续算。")
+    if status["status"] in ("APPROVED", "OK"):
+        raise _NotApplied("already_processed", "本版总额已处理，本次没有重复提交。请查看最新进度和结果。")
+    if status["status"] == "STOPPED":
+        raise _NotApplied("stopped", "本案已按要求停止。本次未提交，也没有重启核算。")
+    if status["status"] == "NEEDS_RECHECK":
+        if status.get("launch_blocked"):
+            raise _NotApplied("launch_blocked", "本次未确认总额。" + status["next_action"])
+        if status.get("recheck", {}).get("kind") == "program_update":
+            raise _NotApplied("program_update", "核算程序已升级，旧表不能直接确认。本次未确认总额。"
+                              "请先要求继续核算，重新核验后再核对新表。重验可能使用本案模型额度。")
+        raise _NotApplied("needs_recheck", "本次未提交。请先查询案卷进度，核对原件、计算依据和审批记录。")
     directory, obj, last = cases._context(cid)
     out = directory / "out"
     if _newer_progress(_display_checkpoint(out), obj, cr.active_id(cr.load(out))):
-        raise ValueError("本案已有更新的计算，请先查看当前进度。")
+        raise _NotApplied("newer_progress", "本案已有更新的计算，本次未提交。请先查看当前进度。")
     card = dict(
         case_id=cid,
         name=meta["name"],
@@ -101,7 +144,7 @@ def question_suggestion(directory, version, question_ids):
     return (draft["question_id"], text) if text else None
 
 
-def decide(cases, data):
+def decide(cases, data, request_id):
     from bonus_agent.web import _save_form_answers
 
     cid = data.get("case_id")
@@ -109,10 +152,17 @@ def decide(cases, data):
         raise PermissionError
     with cases.service.gate(cid):
         meta = cases._access(cid)
-        cases.service.idle(cid)
         roles = cases.store.users.load().get(cases.account, {}).get("roles", [])
         if "editor" not in roles:
             raise PermissionError
+        if data.get("action") == "outcome":
+            original = data.get("request_id")
+            if not isinstance(original, str) or not re.fullmatch("[a-f0-9]{64}", original):
+                raise ValueError("无法识别提交编号。")
+            return _outcome(cases, cid, roles, fingerprint([cid, data["user_id"], original]))
+        if data.get("action") in ("preview", "commit") and cases.service.runner.running(cid):
+            raise _NotApplied("running", "本案已经在处理。本次没有重复提交，请查看正在进行的任务。")
+        cases.service.idle(cid)
         user = "Open WebUI · " + cases.account
         if data.get("action") in ("switch_preview", "switch_commit"):
             target = data.get("target")
@@ -139,6 +189,8 @@ def decide(cases, data):
             )
         out = cases.store.dir(cid) / "out"
         with cs.case_lock(out):
+            if data.get("action") not in ("preview", "commit"):
+                raise ValueError("未知确认操作。")
             card = _current(cases, cid, meta, roles)
             if data.get("action") == "preview":
                 # The signed response covers the advice, but a model edit cannot
@@ -147,10 +199,12 @@ def decide(cases, data):
                     if suggestion := question_suggestion(out.parent, card["version"], {card["question_id"]}):
                         card["agent_suggestion"] = suggestion[1]
                 return card
-            if data.get("action") != "commit" or data.get("receipt") != card["receipt"]:
-                raise ValueError("材料、问题或金额版本已变化，请重新核对。")
             if card["kind"] == "total" and card.get("launch_notice"):
-                raise ValueError(card["launch_notice"])
+                raise _NotApplied("launch_blocked", "本次未确认总额。" + card["launch_notice"])
+            if data.get("receipt") != card["receipt"]:
+                raise _NotApplied("version_changed", "弹窗打开后，材料、问题、金额版本或运行条件已变化。"
+                                  "本次未保存答复或确认总额。请重新查看本案，按最新内容核对。")
+            ref = fingerprint([cid, data["user_id"], request_id])
             if card["kind"] == "answer":
                 qid = card["question_id"]
                 choice = data.get("choice")
@@ -169,7 +223,7 @@ def decide(cases, data):
                 if done != [qid]:
                     raise ValueError("未收到有效答复。")
                 answer = next(q["answer"] for q in qs if q["id"] == qid)
-                cases.store.audit(cid, user, "答复问题", question=qid, answer=answer)
+                cases.store.audit(cid, user, "答复问题", question=qid, answer=answer, decision_ref=ref)
                 if card["remaining"]:
                     return dict(
                         case_id=cid, status="NEEDS_CONFIRMATION", saved=True, pending=card["remaining"]
@@ -179,11 +233,19 @@ def decide(cases, data):
                                 message="答复已保存。" + card["launch_notice"])
         if card["kind"] == "total":
             job = cases.service.runner.start_confirmation(cid, user, card["scheme"], card["digest"])
+            cases.store.audit(cid, user, "受理聊天总额确认", run_id=job.run_id, decision_ref=ref)
         else:
-            job = cases.service.start(cid, user)
+            try:
+                job = cases.service.start(cid, user)
+            except (RuntimeError, ValueError, OSError):
+                # The answer and audit event were committed before scheduling.
+                # A missing job receipt is not proof that no worker started.
+                return dict(case_id=cid, saved=True, request_effect="answer_saved",
+                            message="答复已保存，但未拿到运行编号。请先查看本案进度。若没有继续运行，可要求续算，无需重复作答。")
         return dict(
             case_id=cid,
             status="RUNNING",
+            request_effect="total_requested" if card["kind"] == "total" else "answer_saved",
             run_id=job.run_id,
             controller=card["controller"],
             message=(
@@ -230,12 +292,15 @@ def install_decisions(app, cases, secret, user_id, mcp_token):
                 or abs(time.time() - data["timestamp"]) > 90
             ):
                 raise PermissionError
-            result = await run_in_threadpool(decide, cases, data)
+            result = await run_in_threadpool(decide, cases, data, hashlib.sha256(body).hexdigest())
+            response = JSONResponse(result)
         except PermissionError:
             return JSONResponse({}, 403)
+        except _NotApplied as exc:
+            response = JSONResponse(dict(case_id=data["case_id"], request_effect="not_applied",
+                                         reason=exc.reason, message=str(exc)), 409)
         except (cs.CaseBusyError, cs.ConfirmError, ValueError, RuntimeError):
             return JSONResponse({"error": "请重新查询案卷状态，核对权限、选项和版本。"}, 409)
-        response = JSONResponse(result)
         response.headers["x-bonus-signature"] = hmac.digest(
             secret.encode(), b"response:" + signature.encode() + b":" + response.body, "sha256"
         ).hex()

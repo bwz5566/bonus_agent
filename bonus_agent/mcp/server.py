@@ -75,6 +75,7 @@ def install(app, service, account, token):
             f"由 Agent 主导时新建请传 controller=external。{author_instruction}"
             "按本案真实文件名和表头绑定 S/T/R 编号，禁止沿用上传顺序或历史编号。"
             "遇到具体反例修正本节点。用户决定只能由本人通过 bonus_user_decision 弹窗或网页提交。"
+            "确认未核实或中断时先查 bonus_status，说明当前进度，不重复提交。受理请求不代表已通过总额确认。"
             "金额以已核验的版本为准。所有试算只供分析。"
         ),
     )
