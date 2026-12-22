@@ -118,6 +118,45 @@ def test_packages_do_not_earn_a_fictitious_person_match():
         score(dict(pack, people=[]), pack)
 
 
+@pytest.mark.parametrize("condition", ["missing", "code", "runtime", "ok"])
+def test_report_requires_readable_and_unchanged_source_and_runtime(tmp_path, monkeypatch, condition):
+    from bonus_agent import commission_chain as chain
+    from evals import benchmark
+
+    manifest = tmp_path / "manifest.json"
+    report = tmp_path / "report.json"
+    manifest.write_bytes(b"[]")
+    visited = False
+
+    def replay(items):
+        nonlocal visited
+        visited = True
+        return {"passed": True}
+
+    def source():
+        if condition == "missing":
+            return None
+        return "a" * 64 if not visited or condition != "code" else "b" * 64
+
+    def profile(mode):
+        assert mode == chain.ADAPTIVE_MODE
+        return "c" * 64 if not visited or condition != "runtime" else "d" * 64
+
+    monkeypatch.setattr(benchmark, "run_suite", replay)
+    monkeypatch.setattr(chain, "source_release", source)
+    monkeypatch.setattr(chain, "execution_profile", profile)
+    args = [str(manifest), str(report)]
+    if condition == "ok":
+        assert benchmark.main(args) == 0
+        data = json.loads(report.read_bytes())
+        assert data["source"] == "a" * 64 and data["execution_profile"] == "c" * 64
+    else:
+        with pytest.raises(RuntimeError):
+            benchmark.main(args)
+        assert not report.exists()
+        assert visited == (condition != "missing")
+
+
 def test_source_lock_and_case_manifest(tmp_path):
     ref = tmp_path / "ref"
     ref.write_text("{}", encoding="utf8")

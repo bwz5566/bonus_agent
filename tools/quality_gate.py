@@ -88,7 +88,7 @@ def compact_report(report, sha):
     rows = report["cases"]
     if (not 5 <= len(rows) <= 10 or report["revision"] != sha or report["dirty"] is not False
             or not report["passed"] or report["mode"] != "archive" or report["tokens"] != 0
-            or not report.get("source") or not all(
+            or not report.get("source") or not report.get("execution_profile") or not all(
                 r["match"] and r["delivery"] == r["calculation"] == "MATCH" for r in rows)):
         raise ValueError("Need a complete matching report for a clean revision")
     def counts(key):

@@ -91,6 +91,127 @@ def test_same_metadata_cannot_substitute_for_full_publication_version(tmp_path, 
     assert exc.value.details["failure_code"] == "execution_version_changed"
 
 
+def test_invalid_source_root_cannot_be_silently_omitted(tmp_path, monkeypatch):
+    import pytest
+    from bonus_agent import commission_chain as chain
+
+    code = tmp_path / "bonus_agent" / "chain.py"
+    models = code.parent / "config" / "models.yaml"
+    models.parent.mkdir(parents=True)
+    models.write_bytes(b"models: {}")
+    code.write_bytes(b"VALUE=1")
+    # There is an entry for the core package, but its contents cannot be scanned.
+    (tmp_path / "bonus_core").write_bytes(b"unexpected file")
+    monkeypatch.setattr(chain, "__file__", str(code))
+    with pytest.raises(NotADirectoryError):
+        chain.execution_profile(ADAPTIVE_MODE)
+    with pytest.raises(NotADirectoryError):
+        chain.execution_stamp(ADAPTIVE_MODE)
+    assert chain.source_release(tmp_path) is None
+
+def test_unreadable_source_tree_cannot_be_silently_omitted(tmp_path, monkeypatch):
+    import os
+    from pathlib import Path
+
+    import pytest
+    from bonus_agent import commission_chain as chain
+
+    code = tmp_path / "bonus_agent" / "chain.py"
+    models = code.parent / "config" / "models.yaml"
+    models.parent.mkdir(parents=True)
+    models.write_bytes(b"models: {}")
+    code.write_bytes(b"VALUE=1")
+    core = tmp_path / "bonus_core"
+    core.mkdir()
+    (core / "amount.py").write_bytes(b"RATE=1")
+    monkeypatch.setattr(chain, "__file__", str(code))
+    stat, scandir = Path.stat, os.scandir
+
+    def guarded_stat(path, *args, **kwargs):
+        if path == core:
+            raise PermissionError("source tree inaccessible")
+        return stat(path, *args, **kwargs)
+
+    def guarded_scandir(path):
+        if path == core:
+            raise PermissionError("source tree inaccessible")
+        return scandir(path)
+
+    monkeypatch.setattr(Path, "stat", guarded_stat)
+    monkeypatch.setattr(os, "scandir", guarded_scandir)
+    with pytest.raises(PermissionError):
+        chain.execution_profile(ADAPTIVE_MODE)
+    with pytest.raises(PermissionError):
+        chain.execution_stamp(ADAPTIVE_MODE)
+    assert chain.source_release(tmp_path) is None
+
+
+def test_parallel_and_serial_profiles_read_every_file_and_refuse_partial_results(tmp_path, monkeypatch):
+    from concurrent.futures import ThreadPoolExecutor
+    from pathlib import Path
+    import hashlib
+    import importlib.metadata
+    import sys
+
+    import pytest
+    from bonus_agent import commission_chain as chain
+    from bonus_agent.infra import execution
+    from bonus_core.engine.adaptive import ProgramError
+
+    agent = tmp_path / "bonus_agent"
+    models = agent / "config" / "models.yaml"
+    models.parent.mkdir(parents=True)
+    models.write_bytes(b"models: {}\r\n")
+    paths = [agent / f"part_{i}.py" for i in range(43)]
+    for i, path in enumerate(paths):
+        path.write_bytes(f"X={i}\r\n".encode())
+    monkeypatch.setattr(chain, "__file__", str(paths[0]))
+    dependencies = dict.fromkeys(("openpyxl", "xlsxwriter", "pydantic", "openai", "pandas"), "fixture")
+    monkeypatch.setattr(importlib.metadata, "version", dependencies.__getitem__)
+    exact = {p.relative_to(tmp_path).as_posix(): hashlib.sha256(p.read_bytes()).hexdigest()
+             for p in [*paths, models]}
+    expected = fingerprint({"files": exact, "python": list(sys.version_info[:3]), "dependencies": dependencies})
+    monkeypatch.setattr(execution, "_READERS", None)
+    assert chain.execution_profile(ADAPTIVE_MODE) == expected
+    portable = chain.source_release()
+    primary = FakeLLM([], name="fixture")
+    route = fingerprint(model_route_profile(primary))
+    with ThreadPoolExecutor(max_workers=3) as pool:
+        monkeypatch.setattr(execution, "_READERS", pool)
+        assert chain.execution_profile(ADAPTIVE_MODE) == expected
+        assert chain.source_release() == portable
+        # The portable label tolerates line ending differences, approvals never do.
+        paths[-1].write_bytes(b"X=42\n")
+        assert chain.source_release() == portable
+        assert chain.execution_profile(ADAPTIVE_MODE) != expected
+        paths[-1].write_bytes(b"X=42\r\n")
+        dependencies["pandas"] = "other"
+        assert chain.execution_profile(ADAPTIVE_MODE) != expected
+        dependencies["pandas"] = "fixture"
+        assert chain.execution_profile(ADAPTIVE_MODE) == expected
+        read = Path.read_bytes
+
+        def unavailable(p):
+            if p == paths[8]:
+                raise PermissionError("unreadable")
+            return read(p)
+
+        monkeypatch.setattr(Path, "read_bytes", unavailable)
+        with pytest.raises(ProgramError) as exc:
+            chain.require_execution_version(ADAPTIVE_MODE, primary, expected, route, "正式结果")
+        assert exc.value.details["actual_profile"] == "unreadable_execution_sources:PermissionError"
+        assert chain.source_release() is None
+
+
+def test_fixed_and_adaptive_profiles_include_the_same_execution_protections():
+    from bonus_agent import commission_chain as chain
+    from bonus_agent.infra import execution
+    from pathlib import Path
+
+    for mode in (chain.MODE, ADAPTIVE_MODE):
+        assert Path(execution.__file__) in chain._execution_profile_inputs(mode)
+
+
 def test_hot_checkpoint_requires_actual_same_financial_and_model_scope():
     from bonus_agent.commission_chain import checkpoint_matches_source,SCHEME
     args={'mode':ADAPTIVE_MODE,'files':{'a.xlsx':'sha'},'source_order':['a.xlsx'],

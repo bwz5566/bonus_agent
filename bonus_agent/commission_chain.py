@@ -9,7 +9,6 @@ computed by deterministic operators. A real user confirms the exact basis.
 from __future__ import annotations
 
 import copy
-import hashlib
 import json
 import time
 import traceback
@@ -27,6 +26,10 @@ from bonus_agent.commission_calculation import (SCOPE_FIELDS, REF_FIELDS, KEY, R
     compile_project_policy, compile_coefficient_policy, compile_hold_policy, compile_roster,
     calculate_basis, calculate_settlement)
 from bonus_agent.infra.atomic import write_text
+from bonus_agent.infra.execution import (
+    release_label, source_entries as _adaptive_profile_entries,
+    source_paths as _adaptive_profile_sources, source_stamp, strict_profile,
+)
 from bonus_agent.recovery import RunBudget, fingerprint
 from bonus_agent.adaptive_limits import DEFAULT_MODEL_STEPS
 from bonus_agent.llm import LLMError, RunBudgetError, BASIS_PART_REASONING, NODE_REQUEST_LIMITS
@@ -44,73 +47,28 @@ CHECKPOINT='commission_checkpoint.json'
 NODE_ORDER=('scope_mapping','reference_mapping','project_policy','coefficient_policy','hold_policy','basis_review','roster','settlement_review')
 
 
-def _adaptive_profile_entries(root):
-    """Discover the executable sources afresh. Use each directory record only
-    during this pass. It already contains Windows file metadata, so another
-    path lookup per file on both sides of every model request is unnecessary.
-    """
-    import os
-    from fnmatch import fnmatch
-
-    def scan(folder, pattern):
-        with os.scandir(folder) as entries:
-            for entry in entries:
-                if entry.is_dir(follow_symlinks=False):
-                    yield from scan(entry.path, pattern)
-                elif fnmatch(entry.name, pattern) and entry.is_file():
-                    yield Path(entry.path), entry
-
-    agent = root / 'bonus_agent'
-    sources = {}
-    for folder, pattern in ((agent, '*.py'), (root / 'bonus_core', '*.py'),
-                            (agent / 'scenarios' / 'packs', '*.yaml')):
-        if folder.is_dir():
-            sources.update(scan(folder, pattern))
-    models = agent / 'config' / 'models.yaml'
-    sources[models] = models
-    return sources
-
-
-def _adaptive_profile_sources(root):
-    return sorted(_adaptive_profile_entries(root))
-
-
 def _execution_profile_inputs(mode):
-    profile_inputs=[Path(__file__),ADAPTIVE_CONFIG if mode==ADAPTIVE_MODE else CONFIG,Path(__file__).with_name('commission_sources.py'),Path(__file__).with_name('commission_calculation.py'),
-           Path(__file__).with_name('commission_export.py'),Path(__file__).with_name('commission_report_sources.py'),Path(__file__).with_name('commission_revision.py'),Path(__file__).with_name('commission_history.py'),
-           Path(__file__).with_name('source_workbook.py'),Path(__file__).with_name('source_formula.py'),Path(__file__).with_name('source_months.py'),Path(__file__).with_name('material_roles.py'),
-           Path(__file__).with_name('source_integrity.py'),Path(__file__).parent/'infra'/'atomic.py',
-           Path(__file__).parent/'parsing'/'docs.py',Path(__file__).parent.parent/'bonus_core'/'engine'/'commission.py',Path(__file__).parent.parent/'bonus_core'/'engine'/'intervals.py',
-           Path(__file__).parent.parent/'bonus_core'/'data'/'numeric.py',Path(__file__).parent.parent/'bonus_core'/'data'/'table.py',
-           Path(__file__).parent.parent/'bonus_core'/'dsl'/'models.py']
-    if mode==ADAPTIVE_MODE:
-        profile_inputs=_adaptive_profile_sources(Path(__file__).parent.parent)
-    return profile_inputs
+    if mode == ADAPTIVE_MODE:
+        return _adaptive_profile_sources(Path(__file__).parent.parent)
+    agent = Path(__file__).parent
+    core = agent.parent / 'bonus_core'
+    return [
+        Path(__file__), CONFIG, agent / 'commission_sources.py', agent / 'commission_calculation.py',
+        agent / 'commission_export.py', agent / 'commission_report_sources.py',
+        agent / 'commission_revision.py', agent / 'commission_history.py', agent / 'source_workbook.py',
+        agent / 'source_formula.py', agent / 'source_months.py', agent / 'material_roles.py',
+        agent / 'source_integrity.py', agent / 'infra/atomic.py', agent / 'infra/execution.py',
+        agent / 'parsing/docs.py', core / 'engine/commission.py', core / 'engine/intervals.py',
+        core / 'data/numeric.py', core / 'data/table.py', core / 'dsl/models.py',
+    ]
 
 
 def source_release(root=None):
-    """Portable startup label only. Never replaces the strict execution profile."""
-    root = root or Path(__file__).parent.parent
-    try:
-        return fingerprint({p.relative_to(root).as_posix():
-                            hashlib.sha256(p.read_bytes().replace(b'\r\n', b'\n')).hexdigest()
-                            for p in _adaptive_profile_sources(root)})
-    except OSError:
-        # A diagnostic identity must not weaken or replace execution checks.
-        return None
+    return release_label(root or Path(__file__).parent.parent)
 
 
 def execution_profile(mode=MODE):
-    """Local SHA256 of executable versions only; not a model material list."""
-    profile_inputs=_execution_profile_inputs(mode)
-    import sys,importlib.metadata
-    versions={}
-    for package in ('openpyxl','xlsxwriter','pydantic','openai','pandas'):
-        try:versions[package]=importlib.metadata.version(package)
-        except importlib.metadata.PackageNotFoundError:versions[package]='not-installed'
-    root=Path(__file__).parent.parent
-    return fingerprint({'files':{p.relative_to(root).as_posix():hashlib.sha256(p.read_bytes()).hexdigest() for p in profile_inputs},
-                        'python':list(sys.version_info[:3]),'dependencies':versions})
+    return strict_profile(Path(__file__).parent.parent, _execution_profile_inputs(mode))
 
 
 def model_route_profile(llm,seen=()):
@@ -130,8 +88,7 @@ def execution_stamp(mode):
         pairs = ((path, entries[path]) for path in sorted(entries))
     else:
         pairs = ((path, path) for path in _execution_profile_inputs(mode))
-    return tuple((str(p), s.st_size, s.st_mtime_ns, s.st_ctime_ns)
-                 for p, entry in pairs for s in (entry.stat(),))
+    return source_stamp(pairs)
 
 
 def require_execution_version(mode,llm,profile,route,stage,*,stamp=None):

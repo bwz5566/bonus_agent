@@ -260,13 +260,17 @@ def main(argv=None):
         parser.error("Use a new report file")
     raw = args.manifest.read_bytes()
     head = subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip()
-    from bonus_agent.commission_chain import source_release
+    from bonus_agent.commission_chain import ADAPTIVE_MODE, execution_profile, source_release
     digest = source_release()
+    if not digest:
+        raise RuntimeError("Cannot verify source files before the benchmark")
+    profile = execution_profile(ADAPTIVE_MODE)
     report = run_suite(json.loads(raw))
-    if source_release() != digest or subprocess.check_output(
-            ["git", "rev-parse", "HEAD"], text=True).strip() != head:
-        raise RuntimeError("Code changed during benchmark")
-    report.update(revision=head, source=digest, manifest_sha256=hashlib.sha256(raw).hexdigest(),
+    if (source_release() != digest or execution_profile(ADAPTIVE_MODE) != profile
+            or subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip() != head):
+        raise RuntimeError("Code or runtime changed during benchmark")
+    report.update(revision=head, source=digest, execution_profile=profile,
+                  manifest_sha256=hashlib.sha256(raw).hexdigest(),
                   dirty=bool(subprocess.check_output(["git", "status", "--porcelain"])))
     with args.report.open("x", encoding="utf8") as f:
         json.dump(report, f, ensure_ascii=False, indent=2, allow_nan=False)

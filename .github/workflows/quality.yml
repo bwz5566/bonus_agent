@@ -38,7 +38,8 @@ jobs:
           tests/test_reference_comparison.py tests/test_node_author.py tests/test_author_thinking.py
           tests/test_author_meter.py tests/test_worker_resume_budget.py tests/test_verify_archived_bonus.py tests/test_mcp_dispatch.py
           tests/test_openwebui_uploader.py tests/test_openwebui_suggestion.py tests/test_deploy_agent_worker.py
-          tests/test_execution_publication_integrity.py tests/test_source_workbook.py
+          tests/test_execution_publication_integrity.py tests/test_execution_route_profile.py
+          tests/test_worker_preflight.py tests/test_source_workbook.py
           tests/test_source_formula.py tests/test_source_material_contract.py
           tests/test_adaptive_population_closure.py
           tests/test_adaptive_unit_contracts.py::test_wrong_physical_table_returns_reusable_feedback_for_this_rate_axis
@@ -59,7 +60,7 @@ jobs:
       - run: python -m pip install -e ".[agent,mcp,dev]"
       - name: Verify Windows publication, rollback and authenticated downloads
         run: >-
-          python -m pytest -q tests/test_execution_publication_integrity.py
+          python -m pytest -q tests/test_execution_publication_integrity.py tests/test_execution_route_profile.py
           tests/test_web.py::test_candidate_and_temporary_reports_are_never_downloads
           tests/test_mcp_service.py::test_new_agent_case_web_approval_mcp_delivery
   metrics:

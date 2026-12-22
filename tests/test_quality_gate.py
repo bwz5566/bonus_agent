@@ -34,14 +34,14 @@ def test_report_is_aggregate_only_and_bound_to_a_revision():
     row = dict(name="private", money=metric, people=metric, pending=None,
                match=True, delivery="MATCH", calculation="MATCH")
     report = dict(mode="archive", revision=sha, passed=True, dirty=False, cases=[row]*5,
-                  source="s", tokens=0, seconds=12.3, input_sets=3)
+                  source="s", execution_profile="p", tokens=0, seconds=12.3, input_sets=3)
     line = "bonus-metrics " + json.dumps(compact_report(report, sha))
     verify_note(line, sha)
     assert "private" not in line
     for note in ["", line.replace(sha, "b"*40), line + "\n" + line, line.replace("[5, 5]", "[4, 5]")]:
         with pytest.raises(ValueError):
             verify_note(note, sha)
-    for field, value in (("passed",False), ("dirty",True), ("source",None)):
+    for field, value in (("passed",False), ("dirty",True), ("source",None), ("execution_profile", None)):
         with pytest.raises(ValueError):
             compact_report({**report,field:value},sha)
 
