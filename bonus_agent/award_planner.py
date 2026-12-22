@@ -11,7 +11,7 @@ import json
 
 from bonus_agent.adaptive_audit import deep_receipt, review_evidence
 from bonus_agent.award_sources import (Evidence, bind, binding_stats, attach_award_units, normalized_units,
-                                       grouping_columns, grouping_fields)
+                                       delivery_evidence, grouping_columns, grouping_fields)
 from bonus_agent.award_probes import lookup_alternatives, lookup_probes, main_input, normalized_tables, review_input
 from bonus_agent.commission_sources import ChainError
 from bonus_agent.recovery import fingerprint
@@ -109,7 +109,7 @@ def _decision_digest(contract):
     return fingerprint(result)
 
 
-def _validate_goal(ev, goal):
+def _validate_goal(ev, goal, delivery=None):
     contract(goal,required=('mode','outputs','rules','tables','reason'),optional=('grain','group_by'),label='核算目标')
     require(goal.get('grain','row') in ('row','group'),'请明确逐行核算还是多行聚合。')
     require(goal['mode'] in ('summary','direct','distribution'),
@@ -126,6 +126,17 @@ def _validate_goal(ev, goal):
                 and len(set(values))==len(values),f'{key} 要列出不重复的真实名称或编号。')
     ev.selected(goal['rules']+goal['tables'])
     require(all(k in ev.sheets or k in ev.tables for k in goal['tables']),'数据表须引用 S 或 T 编号。')
+    if delivery is None:
+        delivery=delivery_evidence(ev)
+    if len(delivery)==1 and goal['mode']!='distribution':
+        required='required' in delivery
+        evidence=next(iter(delivery.values()))
+        mismatch=('当前方案确认总额后直接结案，不会生成每个人的金额。' if required
+                  else '当前方案还会生成人员汇总，但本次明确不需要。')
+        require((goal['mode']=='direct')==required,
+                f"{evidence['source']}（{evidence['location']}）写明“{evidence['quote']}”。{mismatch}"
+                '请按最终交付要求重选模式并保留原文依据，出表和付款是两件事。若条款适用范围不明请提问。',
+                owner='scope_mapping',stage='goal',evidence=evidence)
 
 
 def rate_sources(catalog, refs):
@@ -465,6 +476,7 @@ class AwardPlanner:
             repair=self.drafts.get(stage,{})
             payload=dict(data)
             if stage=='goal':
+                prompt+='\nmode决定总额确认后的最终交付。summary 确认后直接结案，永远不出人员表。要求确认后给出每人金额也要规划在内，单一归属选 direct，需要拆分选 distribution。生成报表不等于付款。'
                 prompt+='\n选 group 时必须返回 group_by 数组，列出先合并的全部主表表头。重名时按实际列号区分，如 S1.C。逐笔计奖选 row，不填分组列。'
                 prompt+='\n先用原文确定“本次合计等于哪些钱相加”。要求单列展示的中间金额由明细呈现，不加入outputs。若从甲中提取乙，只计乙；除非原文明示甲和乙各自计奖并累加。'
                 prompt+='\n限制用途、交付范围或核算阶段的条款也要保留在rules。不要将这些限制改成费率或扣款。'
@@ -673,7 +685,10 @@ class AwardPlanner:
         def relevant(stage):
             return {k:v for k,v in ev.answers.items() if owners.get(k,'goal') in tuple(OWNER)[:list(OWNER).index(stage)+1]}
         overview['answers']=relevant('goal')
-        goal,_=self._propose('goal',overview,GOAL,lambda value:_validate_goal(ev,value))
+        delivery=delivery_evidence(ev)
+        if delivery:
+            overview['personal_report_clauses']=delivery
+        goal,_=self._propose('goal',overview,GOAL,lambda value:_validate_goal(ev,value,delivery))
         self.goal=goal
         if goal['mode']=='distribution':
             raise DistributionRequired(goal['reason'])
@@ -750,14 +765,17 @@ class AwardPlanner:
             self.delivery['grouping']=parts['grouping']
         if self.delivery['personal'] or len(basis['components'])>1:
             self.delivery['component_reconciliation']=COMPONENT_ROUNDING
+        self.delivery['execution']='仅核算并生成报表，不执行付款或资金划转。'
         if self.delivery['personal']:
-            self.delivery['execution']='仅核算并生成报表，不执行付款或资金划转。'
             self.delivery['after_confirmation']=direct_delivery(formula)
+        else:
+            self.delivery['after_confirmation']={'人员汇总':False,'结案':'仅交付汇总和计算明细，确认后不再核算或列出每人金额。'}
         coverage={**overview,'answers':ev.answers,'chosen':task,'used_tables':list(binding['bindings']),
                   'actual_delivery':self.delivery}
         if additions:=_addition_checks(program,basis,formula):
             coverage['addition_checks']=additions
         self._review('award/coverage',coverage,
+            '按最终交付要求核对 actual_delivery.after_confirmation。要求确认后出个人表却计划直接结案，或明确只要奖金包却生成个人表，均退回 goal。原文互相矛盾且无有效答复时提问。'
             '先核对本批答复和明确的交付边界，区分应计金额、当期发放和后续分配。若确实没有说明且影响本期，先提问要计算哪一种，并用同一笔金额举例，不能直接要求用户证明不涉及某种情况。按actual_delivery的实际汇总表头、明细和归属层级核对交付范围。chosen.outputs仅列独立金额组成，程序在workbook_totals另列合计。只检查规则、必要数据表和交付内容有无实质遗漏，费率和公式由后续审核。指出具体漏项编号。','goal')
         return program,basis,{},inputs,{}
 

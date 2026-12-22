@@ -12,6 +12,34 @@ from bonus_core.engine.adaptive import ProgramError
 from bonus_core.engine.award_plan import build,calculate
 
 
+def test_final_delivery_uses_the_answer_not_the_question_or_previous_exclusions():
+    from bonus_agent.award_sources import delivery_evidence
+    ev=SimpleNamespace(notes={},answers={},context={},where={'R8':'制度 / 第8条'},
+        sources={'R8':'总额审核通过后，按人汇总。只出表不执行付款。'})
+    assert delivery_evidence(ev)['required']['location']=='制度 / 第8条'
+    ev.notes={'text':'本次无需输出个人明细。'}
+    assert delivery_evidence(ev)['excluded']['source']=='request'
+    ev.answers={'q2':{'question':'无需输出个人明细？','answer':'按人员汇总奖金。'}}
+    assert delivery_evidence(ev)['required']['source']=='q2'
+    ev.notes={}
+    ev.answers={'q2':{'question':'确认后给出每人合计','answer':'另案处理'}}
+    ev.context={'R8':'q2'}
+    assert not delivery_evidence(ev)
+    ev.context={}
+    ev.sources['R9']='确认后不生成个人明细'
+    assert set(delivery_evidence(ev))=={'required','excluded'}
+
+
+@pytest.mark.parametrize('text',[
+    '确认后个人奖金由财务另行汇总。','确认后是否输出每人金额？','示例：审批后输出个人汇总。',
+    '□总额确认后给出每人合计','仅按员工分别计奖。确认后执行付款。','退款确认后汇总客户金额。',
+    '另一个奖在审批后输出每人合计。','暂不生成个人明细，待总额确认后付款。'])
+def test_payment_and_examples_do_not_imply_a_personal_report(text):
+    from bonus_agent.award_sources import delivery_evidence
+    ev=SimpleNamespace(notes={},answers={},context={},where={},sources={'R1':text})
+    assert not delivery_evidence(ev)
+
+
 def material(rows,columns,formats=None):
     sheet=Sheet('S1','f.xlsx','测试',rows,formats=formats)
     return bind(SimpleNamespace(sheets={'S1':sheet},tables={}),{'S1':dict(header=1,columns=columns)})

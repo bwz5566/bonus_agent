@@ -791,6 +791,46 @@ def test_personal_summary_keeps_the_calculation_grain(tmp_path,grain,total,count
     assert script.calls==['award/goal','award/binding','award/formula','award/coverage','basis_review']
 
 
+@pytest.mark.parametrize('personal',[True,False])
+def test_check_final_delivery_before_approving_the_right_total(tmp_path,personal):
+    class WrongScope(Script):
+        def respond(self,node,data):
+            if node=='award/goal' and 'correct' in data:
+                error=data['correct']['counterexample']
+                assert error['owner']=='scope_mapping' and 'R2' in error['identified']
+                assert '口径.txt' in error['identified']
+                self.mode='direct' if personal else 'summary'
+            result=super().respond(node,data)
+            if node=='award/goal' and 'correct' in data:
+                result['rules'].append('R2')
+            if node=='award/formula':
+                result['metrics']['award']['expr']='S1.B * 0.1'
+            if node=='award/coverage':
+                self.delivery=data['actual_delivery']
+            return result
+    script=WrongScope('summary' if personal else 'direct')
+    run,out=launch(tmp_path,script)
+    request='确认后按负责人给出每人合计' if personal else '确认后不需要按负责人给出每人合计'
+    path=tmp_path/'口径.txt'
+    path.write_text(path.read_text(encoding='utf8')+'\n先核对总额，'+request+'。不执行付款。',encoding='utf8')
+    assert run().status=='AWAITING_TOTAL_CONFIRMATION'
+    assert script.calls==['award/goal','award/goal','award/binding','award/formula','award/coverage','basis_review']
+    assert script.delivery['personal'] is personal
+    assert bool(script.delivery['after_confirmation']['人员汇总']) is personal
+    state=revision.state_of(cs.load_case(out))
+    cs.confirm_totals(out,'其他奖·试制奖',revision.receipt_token(state),'虚构验收')
+    assert run().status=='OK'
+    book=load_workbook(out/'result.xlsx',read_only=True,data_only=True)
+    try:
+        assert ('人员汇总' in book.sheetnames) is personal
+        assert ('settlement_review' in script.calls) is personal
+        rows=list(book['金额复算'].values)[1:]
+        assert rows[1][1:4]==(9,9,0)
+        assert sorted(row[2] for row in rows[2:])==([-3,12] if personal else [])
+    finally:
+        book.close()
+
+
 def test_group_scope_repaired_before_binding_and_proved_on_replay(tmp_path):
     from copy import deepcopy
     from bonus_agent.award_planner import replay_basis

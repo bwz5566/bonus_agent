@@ -19,6 +19,46 @@ def clean(value):
     return re.sub(r'\s+', ' ', str(value if value is not None else '')).strip()
 
 
+def delivery_evidence(ev):
+    """Find explicit final-report instructions, including omitted source blocks.
+
+    A mention of a person, a payment condition or an unselected option is
+    insufficient. A matching clause challenges a plan, never builds one.
+    Scope-specific answers outrank the request, then the underlying documents.
+    """
+    sources = (
+        {key: value['answer'] for key, value in ev.answers.items()},
+        {'request': ev.notes.get('text', '')},
+        {key: text for key, text in ev.sources.items() if key not in ev.context},
+    )
+    for level, blocks in enumerate(sources):
+        matches = {}
+        for key, text in blocks.items():
+            for sentence in re.split(r'[。；;！!\r\n]', str(text)):
+                s = re.sub(r'\s+', '', sentence)
+                if not s or re.search(r'[?？□☐]|是否|例如|示例|假设|另一个奖|其他奖项', s):
+                    continue
+                # Policies often describe later work for other teams. Only
+                # challenge a plan on an explicit, staged reporting request.
+                marker = re.search(r'(?:确认|审批|审核|核准)(?:总额|金额|通过|完成|无误|完毕){0,2}[以之]?后', s)
+                if level == 2 and not marker:
+                    continue
+                clause = s[marker.end():] if marker else s
+                for part in re.split(r'[，,、]', clause):
+                    if not (re.search(r'每人|个人|人员|每位|按人|逐人', part)
+                            and re.search(r'合计|金额|汇总|明细|报表|奖金|分配表', part)
+                            and re.search(r'给出|输出|提供|列[出示]|生成|汇总|计算|出具|需要|无需', part)):
+                        continue
+                    if re.search(r'另案|另行|其他部门|另由|自行|酌情|可选|如需|若需', part):
+                        continue
+                    excluded = re.search(r'无需|不必|不用|不再|不需要|不要|不予|不(?:给出|输出|提供|列[出示]|生成|汇总|计算|出具)', part)
+                    matches.setdefault('excluded' if excluded else 'required', dict(
+                        source=key, location=ev.where.get(key, '本次核算要求'), quote=sentence.strip()))
+        if matches:
+            return matches
+    return {}
+
+
 def _read(source, row, col, *, display=False):
     if row > len(source.rows) or col > len(source.rows[row-1]):
         return None
