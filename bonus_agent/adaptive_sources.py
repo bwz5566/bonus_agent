@@ -823,6 +823,39 @@ def read_literal(catalog,source):
     raise ProgramError('参数未指向 table、sheet 或 block')
 
 
+def _check_parameter_unit(catalog, name, spec, value, location, owner):
+    from bonus_agent.adaptive_interval_evidence import parameter_headings
+
+    if spec["kind"] not in ("number", "ratio", "money"):
+        return
+    try:
+        current = normalize_number(value, kind="number", unit=spec["unit"])
+    except (ValueError, TypeError, ArithmeticError):
+        return  # The typed converter below reports the original value and coordinate.
+    if current.explicit_unit:
+        return
+    headers = parameter_headings(catalog, spec["source"])
+    if not headers:
+        return
+    units = {item["unit"] for item in headers}
+    captions = "、".join(f"{item['location']}「{item['label']}」" for item in headers)
+    details = dict(failure_code="physical_parameter_unit", actual_raw=string(value),
+                   headings=headers, actual_heading=captions, actual_unit=spec["unit"])
+    if len(units) > 1:
+        raise ProgramError(f"{location} 的原值是 {value}，行列标题分别为 {captions}，单位不一致，不能自动选取。",
+                           owner=owner, kind="binding", metric=name, location=location, rules=spec["rules"],
+                           details={**details, "conflicting_headings": True})
+    required = units.pop()
+    if required == spec["unit"]:
+        return
+    actual = convert_value(value, dict(kind=spec["kind"], unit=required, nullable=False), location=location)
+    if actual != current.value:
+        raise ProgramError(f"{location} 的原值是 {value}。按 {captions} 应读取为 {actual}，当前方案读成了 {current.value}。",
+                           owner=owner, kind="binding", metric=name, location=location, rules=spec["rules"],
+                           details={**details, "required_unit": required, "required_value": str(actual),
+                                    "actual_value": str(current.value)})
+
+
 def read_parameters(catalog,specs,*,owner='project_policy'):
     values={};proof={}
     if not isinstance(specs,dict):raise ProgramError('参数合同必须是对象',owner=owner)
@@ -832,10 +865,160 @@ def read_parameters(catalog,specs,*,owner='project_policy'):
             if 'label' in p and not isinstance(p['label'],str):raise ProgramError(f'参数 {name} label 只能为描述性文字',owner=owner)
             value,loc=read_literal(catalog,p['source'])
             if p['kind'] not in FIELD_KINDS or p['unit'] not in UNITS:raise ProgramError(f'{name} 参数类型/单位无效',owner=owner)
+            _check_parameter_unit(catalog, name, p, value, loc, owner)
             values[name]=convert_value(value,{'kind':p['kind'],'unit':p['unit'],'nullable':False},location=loc)
             proof[name]={'source':loc,'raw':string(value),'value':values[name],'unit':p['unit'],'rules':p['rules']}
         except ProgramError as exc:exc.owner=owner;exc.metric=name;raise
     return values,proof
+
+
+def guard_repeated_unit_conversion(changes, candidates, *, owner, available=None):
+    """A proposed scale change must not silently stack with a matching formula.
+
+    Inspect consumers of this exact input (or the value entering a threshold).
+    An explicit, reviewed formula is never rewritten by this check.
+    """
+    from bonus_core.data.numeric import UNIT_SCALE, finite_decimal
+
+    metrics = {**(available or {}), **candidates}
+
+    def walk(node):
+        seen = set()
+        stack = [node]
+        while stack:
+            item = stack.pop()
+            if isinstance(item, list):
+                stack.extend(item)
+            if not isinstance(item, dict):
+                continue
+            yield item
+            stack.extend(item.values())
+            ref = item.get("ref")
+            if isinstance(ref, str) and ref not in seen and ref in metrics:
+                seen.add(ref)
+                stack.append(metrics[ref].get("expr"))
+
+    def literal(value):
+        if isinstance(value, (int, float, str, D)) and not isinstance(value, bool):
+            try:
+                return finite_decimal(value)
+            except (TypeError, ValueError, ArithmeticError):
+                return None
+
+    def scaled(node, factor):
+        args = node.get("args")
+        if not isinstance(args, list):
+            return False
+        if node.get("op") == "div" and len(args) == 2:
+            return literal(args[1]) == 1 / factor
+        if node.get("op") == "mul":
+            return any(literal(x) == factor for x in args)
+        return False
+
+    for change in changes:
+        field = change["field"]
+        if field not in ("unit", "rate_unit", "bound_unit"):
+            continue
+        ratio = UNIT_SCALE[change["after"]] / UNIT_SCALE[change["before"]]
+        key = change.get("parameter") or change.get("schedule")
+
+        def uses(node):
+            if field == "unit":
+                return node.get("param") == key
+            tier = node.get("tier")
+            if not isinstance(tier, dict):
+                return False
+            cases = tier.get("cases")
+            return tier.get("schedule") == key or isinstance(cases, list) and any(
+                isinstance(item, dict) and item.get("schedule") == key for item in cases)
+
+        for mid, metric in candidates.items():
+            # For a bound change, look for pre-scaled inputs to this lookup.
+            # For a value change, look for an additional conversion downstream.
+            for part in walk(metric.get("expr")):
+                if field == "bound_unit":
+                    if not uses(part):
+                        continue
+                    conflict = any(scaled(x, 1 / ratio) for x in walk(part["tier"].get("value")))
+                else:
+                    conflict = scaled(part, ratio) and any(uses(x) for x in walk(part))
+                if conflict:
+                    raise ProgramError(
+                        f"{change['source']} 的单位需要从 {change['before']} 调整为 {change['after']}，"
+                        f"但指标「{metric.get('label') or mid}」里已有相应的乘除。仅改单位可能重复换算。",
+                        owner=owner, metric=mid, location=change["source"], kind="binding",
+                        rules=metric.get("rules", ()), details=dict(failure_code="possible_double_scale",
+                            binding=key, field=field, actual_unit=change["before"], required_unit=change["after"],
+                            actual_heading=change["evidence"].get("actual_heading"), actual_expr=part,
+                            action="按原件修正单位并核对相应的乘除。仅在制度另有明确规定时保留额外乘除，提交完整公式重新复核。"))
+
+
+def repair_physical_bindings(catalog, fragment, *, owner, check_source=None, available=None):
+    """Repair only the working candidate. Publish changes together after all checks."""
+    from copy import deepcopy
+
+    schedules = deepcopy(fragment["schedules"])
+    repairs = repair_schedule_bindings(catalog, schedules, owner=owner, check_source=check_source)
+    parameters = deepcopy(fragment["parameters"])
+    for name, spec in parameters.items():
+        try:
+            read_parameters(catalog, {name: spec}, owner=owner)
+        except ProgramError as exc:
+            d = exc.details
+            if d.get("failure_code") != "physical_parameter_unit" or not d.get("required_unit"):
+                raise
+            repairs.append(dict(parameter=name, field="unit", before=spec["unit"], after=d["required_unit"],
+                                source=exc.location, evidence=d))
+            spec["unit"] = d["required_unit"]
+            read_parameters(catalog, {name: spec}, owner=owner)
+    if repairs:
+        guard_repeated_unit_conversion(repairs, fragment["metrics"], owner=owner, available=available)
+        fragment.update(parameters=parameters, schedules=schedules)
+    return repairs
+
+
+def repair_schedule_bindings(catalog, schedules, *, owner, check_source=None):
+    """Normalize a candidate only. Replay and approval always call the strict reader.
+
+    Each edit needs a witness from the physical reader. Read the entire result
+    again, and publish no edits if any part remains invalid or contradictory.
+    """
+    from copy import deepcopy
+
+    proposals = {}
+    changes = []
+    for name, original in schedules.items():
+        trial = deepcopy(original)
+        changed = set()
+        while True:
+            try:
+                read_schedules(catalog, {name: trial}, owner=owner)
+                if check_source is not None:
+                    check_source({name: trial})
+            except ProgramError as exc:
+                d = exc.details or {}
+                if d.get("failure_code") == "physical_band_pair" and d.get("rate_order") and "bands" in trial:
+                    field = "bands"
+                    rates = [b["rate"] for b in trial[field]]
+                    value = [{**b, "rate": rates[i]} for b, i in zip(trial[field], d["rate_order"], strict=True)]
+                elif (d.get("failure_code") == "physical_rate_unit" and d.get("uniform_heading")
+                      and d.get("unit_field") in ("rate_unit", "bound_unit")):
+                    field, value = d["unit_field"], d["required_unit"]
+                else:
+                    raise
+                if field in changed or value == trial[field]:
+                    raise
+                changes.append(dict(schedule=name, field=field, before=trial[field], after=value,
+                                    source=exc.location, evidence=d))
+                trial[field] = value
+                changed.add(field)
+            else:
+                if changed:
+                    proposals[name] = trial
+                break
+    for name, trial in proposals.items():
+        schedules[name].update(trial)
+    return changes
 
 
 def read_schedules(catalog,specs,*,owner='project_policy'):
@@ -846,7 +1029,7 @@ def read_schedules(catalog,specs,*,owner='project_policy'):
             contract(s,required=('bound_unit','rate_unit','method','negative','below','includes','rules'),optional=('bands','layout','interpretation','endpoint_policy'),label=f'阶梯 {name}',owner=owner)
             if s['bound_unit'] not in UNITS or s['rate_unit'] not in UNITS or s['method'] not in ('whole','progressive') or s['negative'] not in ('signed','zero','error') or s['below'] not in ('first','zero','error'):
                 raise ProgramError(f'{name} 阶梯计算、单位、负值或最低档口径未明确',owner=owner)
-            raw_bands=s.get('bands');declared_bound=None;declared_rate=None;bound_heading=None;rate_heading=None
+            raw_bands=s.get('bands')
             if 'layout' in s:
                 if raw_bands is not None:raise ProgramError(f'{name} 阶梯不能同时声明bands和layout',owner=owner)
                 layout=s['layout'];orientation=layout.get('orientation') if isinstance(layout,dict) else None
@@ -863,32 +1046,26 @@ def read_schedules(catalog,specs,*,owner='project_policy'):
                     layout['sheet']=source['sheet']
                 if orientation=='rows':raw_bands=[{'label':{**source,'row':r,'column':layout['band_column']},'rate':{**source,'row':r,'column':layout['rate_column']}} for r in layout['rows']]
                 else:raw_bands=[{'label':{**source,'row':layout['band_row'],'column':c},'rate':{**source,'row':layout['rate_row'],'column':c}} for c in layout['columns']]
-                # Independent revalidation of native physical headers. Do
-                # not borrow the percentage axis for a plain multiplier or
-                # overwrite explicitly suffixed cell values. A workbook
-                # layout without a known native header is not guessed here.
-                if 'table' in source:
-                    from bonus_agent.adaptive_role_units import heading_unit
-                    table=catalog.table(source['table'])
-                    if orientation=='rows' and all(type(r) is int and r>1 for r in layout['rows']):
-                        bound_heading=table.cell(1,layout['band_column']);rate_heading=table.cell(1,layout['rate_column'])
-                    elif orientation=='columns' and all(type(c) is int and c>1 for c in layout['columns']):
-                        bound_heading=table.cell(layout['band_row'],1);rate_heading=table.cell(layout['rate_row'],1)
-                    declared_bound=heading_unit(bound_heading) if bound_heading is not None else None
-                    declared_rate=heading_unit(rate_heading) if rate_heading is not None else None
             if not isinstance(raw_bands,list) or not raw_bands:raise ProgramError(f'{name} 没有实际参数格',owner=owner)
-            bands=[];refs=[];intervals=[]
+            from bonus_agent.adaptive_interval_evidence import band_headers, physical_heading_unit, wrong_bound_dimension
+            cells = []
             for band in raw_bands:
                 contract(band,required=('label','rate'),label=f'{name} 档位格',owner=owner)
-                label,loc1=read_literal(catalog,band['label']);raw,loc2=read_literal(catalog,band['rate'])
+                cells.append((*read_literal(catalog,band['label']), *read_literal(catalog,band['rate'])))
+            heads = band_headers(catalog, raw_bands, cells, owner=owner, metric=name)
+            units = [(physical_heading_unit(h), physical_heading_unit(v)) for h,v in heads]
+            same_bound = len({u for u,_ in units}) == 1
+            same_rate = len({u for _,u in units}) == 1
+            bands=[];refs=[];intervals=[]
+            for (label,loc1,raw,loc2),(bound_heading,rate_heading),(declared_bound,declared_rate) in zip(cells,heads,units,strict=True):
                 rate=convert_value(raw,{'kind':'number','unit':s['rate_unit'],'nullable':False},location=loc2)
                 if declared_rate:
                     actual=convert_value(raw,{'kind':'number','unit':declared_rate,'nullable':False},location=loc2)
-                    if actual!=rate:raise ProgramError(f'{loc2} 的值列/行标题「{rate_heading}」明示单位与候选费率不一致',owner=owner,kind='binding',location=loc2,rules=s['rules'],
-                        details={'failure_code':'physical_rate_unit','actual_raw':string(raw),'actual_heading':str(rate_heading),'required_unit':declared_rate,'actual_unit':s['rate_unit'],'required_value':str(actual),'actual_value':str(rate)})
-                if declared_bound and declared_bound!=s['bound_unit'] and not re.search(r'%|‰|万|亿|元',normalized(label)):
+                    if actual!=rate:raise ProgramError(f'{loc2} 的值列/行标题「{rate_heading}」明示单位与候选费率不一致。原值 {string(raw)} 应按 {actual} 计算，当前读成了 {rate}。',owner=owner,kind='binding',location=loc2,rules=s['rules'],
+                        details={'failure_code':'physical_rate_unit','unit_field':'rate_unit','uniform_heading':same_rate,'actual_raw':string(raw),'actual_heading':str(rate_heading),'required_unit':declared_rate,'actual_unit':s['rate_unit'],'required_value':str(actual),'actual_value':str(rate)})
+                if wrong_bound_dimension(label, declared_bound, s['bound_unit'], s.get('interpretation','intervals')):
                     raise ProgramError(f'{loc1} 的档位标题「{bound_heading}」明示单位与候选边界单位不一致',owner=owner,kind='binding',location=loc1,rules=s['rules'],
-                        details={'failure_code':'physical_rate_unit','actual_raw':string(label),'actual_heading':str(bound_heading),'required_unit':declared_bound,'actual_unit':s['bound_unit']})
+                        details={'failure_code':'physical_rate_unit','unit_field':'bound_unit','uniform_heading':same_bound,'actual_raw':string(label),'actual_heading':str(bound_heading),'required_unit':declared_bound,'actual_unit':s['bound_unit']})
                 mode=s.get('interpretation','intervals')
                 if mode=='intervals':
                     unit={'raw':'元','wan':'万','yi':'亿','percent':'%','permille':'‰'}[s['bound_unit']]

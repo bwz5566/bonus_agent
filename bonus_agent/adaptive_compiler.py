@@ -26,7 +26,8 @@ from bonus_agent.adaptive_scope import (
     normalize_full_period_population, validate_explicit_zero_exclusion,
     normalize_primary_key_occurrences, _validate_data_use, _validate_global_bindings,
     normalize_primary_projection, normalize_exact_numeric_predicates)
-from bonus_agent.adaptive_sources import compile_inputs,read_datasets,read_parameters,read_schedules,convert_value,normalize_dataset_source_identities
+from bonus_agent.adaptive_interval_evidence import native_interval_layouts, native_interval_form_rules, native_form_key
+from bonus_agent.adaptive_sources import repair_physical_bindings,compile_inputs,read_datasets,read_parameters,read_schedules,convert_value,normalize_dataset_source_identities
 from bonus_agent.adaptive_funding import recognize_residual_funding,build_residual_funding,replay_residual_funding,recognize_project_rounding,validate_funding_rounding,materialize_literal_single_offset
 from bonus_agent.adaptive_role_matrix import (recognize_role_matrix,category_domains,compile_matrix_binding,
     validate_matrix_scope,normalize_matrix_scope,contingent_candidate,infer_matrix_binding,recognize_native_recipients,infer_person_rounding,proven_existing_native_roster,prove_current_native_roster_grains)
@@ -163,79 +164,6 @@ def reviewed_inventory(catalog,index,request,event,period,instructions):
             if set(result['sheets']) & set(part['sheets']):raise ProgramError('来源分片重复分类同一表',owner='scope_mapping')
             result['sheets'].update(part['sheets']);result['unreadable'].update(part['unreadable'])
     return validate_source_inventory(catalog,result)
-
-
-def native_interval_layouts(catalog):
-    """Discover unambiguous native interval axes; retain actual coordinates.
-
-    No rate or boundary value is manufactured from a model response. The
-    model subsequently resolves only the financial method/endpoint policy.
-    """
-    result={}
-    def intervals(labels,axis):
-        if len(labels)<2:return False
-        from bonus_agent.adaptive_role_units import heading_unit
-        declared=heading_unit(axis)
-        percent=declared in ('percent','permille') or any(re.search(r'[%‰]',normalized(x)) for x in labels)
-        unit='‰' if declared=='permille' or (any('‰' in normalized(x) for x in labels) and not any('%' in normalized(x) for x in labels)) else '%' if percent else '万' if '万' in str(axis) else '元'
-        try:
-            parsed=[parse_interval(x,percent=percent,unit=unit) for x in labels]
-            if len({v.symbol for v in parsed if v.symbol is not None})>1:return False
-        except (ValueError,TypeError):return False
-        return True
-    def numeric(values):
-        if not values:return False
-        try:return all(v is not None and str(v).strip() and to_decimal(v) is not None for v in values)
-        except (ValueError,TypeError):return False
-    for tid,t in catalog.tables.items():
-        if t.sheet_name or len(t.rows)<2 or len(t.rows[0])<2:continue
-        rows=t.rows;forms=[]
-        labels=[r[0] if r else '' for r in rows[1:]]
-        if intervals(labels,rows[0][0]):
-            for col in range(2,len(rows[0])+1):
-                values=[r[col-1] if col<=len(r) else None for r in rows[1:]]
-                if numeric(values):forms.append({'id':f'interval_{tid}_c{col}','layout':{'table':tid,'orientation':'rows','rows':list(range(2,len(rows)+1)),'band_column':1,'rate_column':col},'axis':rows[0][0],'rate_label':rows[0][col-1],'labels':labels,'rates':values})
-        horizontal=[];labels=rows[0][1:]
-        if intervals(labels,rows[0][0]):
-            for row in range(2,len(rows)+1):
-                values=rows[row-1][1:1+len(labels)]
-                if len(values)==len(labels) and numeric(values):horizontal.append({'id':f'interval_{tid}_r{row}','layout':{'table':tid,'orientation':'columns','columns':list(range(2,len(rows[0])+1)),'band_row':1,'rate_row':row},'axis':rows[0][0],'rate_label':rows[row-1][0],'labels':labels,'rates':values})
-        # Ambiguous layouts stay in the normal model compilation path.
-        if bool(forms)==bool(horizontal):continue
-        forms=forms or horizontal
-        result[tid]={'table':tid,'title':t.title,'forms':forms,'percent_axis':any(re.search(r'[%‰]',normalized(x)) for x in forms[0]['labels'])}
-    return result
-
-
-def native_interval_form_rules(table,phase_rules,units):
-    # Native vertical forms share the actual band rows but use different
-    # rate columns; horizontal forms share the band row but own their own
-    # physical rate row. A row's source obligation cannot be copied to its
-    # sibling rate form merely because they are on the same page.
-    tid=table['table'];forms={f['id']:f['layout'] for f in table['forms']}
-    assigned={name:[] for name in forms}
-    table_rules=[]
-    for rid,r in phase_rules.items():
-        unit=units[r['unit']]
-        if unit.get('table')!=tid:continue
-        table_rules.append(rid);row=unit.get('row')
-        if type(row) is not int:continue
-        for name,layout in forms.items():
-            physical_rows=set(layout.get('rows',[]))
-            if layout.get('orientation')=='columns':
-                physical_rows.update(x for x in (layout.get('rate_row'),layout.get('band_row')) if type(x) is int)
-            # Actual row contracts independently record which physical
-            # layouts contain the original native rate row.
-            proof=unit.get('native_interval_row_contract')
-            verified=bool(proof and proof.get('table')==tid and proof.get('physical_row')==row
-                          and proof.get('source_digest')==fingerprint(unit['text']))
-            if row not in physical_rows:continue
-            if verified and layout not in proof['layouts'] and row!=layout.get('band_row'):continue
-            assigned[name].append(rid)
-    # An operative native note outside the physical rate cells remains a
-    # separate rule for the later group compiler; it is never hidden by a
-    # blanket table-level link.
-    return table_rules,assigned
 
 
 def normalize_calculation_phases(catalog,units,obligations,*,legacy_role_units=False):
@@ -2655,12 +2583,14 @@ def verify_native_factor_schedule_units(catalog,units,obligations,schedules,*,ow
     """Recheck persisted/program-executed rates from current physical evidence."""
     from bonus_agent.adaptive_interval_evidence import determined_native_rate_unit
     from bonus_agent.adaptive_sources import convert_value
+    if not any(isinstance(s, dict) and native_form_key(s) for s in schedules.values()):
+        return
     tables=native_interval_layouts(catalog);proofs=native_factor_unit_proofs(catalog,units,obligations,tables=tables)
     forms={f['id']:f for t in tables.values() for f in t['forms']}
-    by_layout={fingerprint(p['actual_layout']):(forms[name],p) for name,p in proofs.items()}
+    by_layout={fingerprint(native_form_key({'layout':p['actual_layout']})):(forms[name],p) for name,p in proofs.items()}
     for sid,s in schedules.items():
-        if not isinstance(s,dict) or not s.get('layout'):continue
-        form,proof=by_layout.get(fingerprint(s['layout']),(None,None))
+        if not isinstance(s,dict) or not (key:=native_form_key(s)):continue
+        form,proof=by_layout.get(fingerprint(key),(None,None))
         if not proof:continue
         wanted=determined_native_rate_unit(form,raw_factor=True);actual=s.get('rate_unit')
         if not wanted or wanted==actual:continue
@@ -2672,7 +2602,7 @@ def verify_native_factor_schedule_units(catalog,units,obligations,schedules,*,ow
                 loc=f'{table.file}/{table.title} 第{row}行第{col}列'
                 raise ProgramError(f'{loc} 的实际系数 {value} 被选档合同按错误单位换算成 {got}；原文证明该值应为 {correct}。',owner=owner,kind='binding',metric=sid,location=loc,
                     rules=[proof['definition_rule']],details={'failure_code':'physical_rate_unit','actual_raw':str(value),'actual_heading':form['rate_label'],
-                    'required_unit':wanted,'actual_unit':actual,'required_value':str(correct),'actual_value':str(got),'actual_factor_source_proof':proof})
+                    'unit_field':'rate_unit','uniform_heading':True,'required_unit':wanted,'actual_unit':actual,'required_value':str(correct),'actual_value':str(got),'actual_factor_source_proof':proof})
 
 
 def _reference_snapshot_subjects(quote,known,*,period=None,require_period=False):
@@ -6936,8 +6866,21 @@ class AdaptiveCompiler:
             return reply['bindings'],reply['remaining']
         from bonus_agent.adaptive_recovery import ExactValidationMemo
         local_validation=ExactValidationMemo()
-        def validate_group(v,available,group,*,all_group_rules=False,open_metrics=False):
+        def check_factor_binding(schedules):
+            verify_native_factor_schedule_units(self.catalog, units, all_rules, schedules, owner=phase)
+
+        def validate_group(v,available,group,*,all_group_rules=False,open_metrics=False,retained=False):
             _validate_fragment(v,phase,period=self.period)
+            if v['schedules'] and retained:
+                # Never attach an old review to recalibrated rates. The strict
+                # prefix below also replays every cell and its current heading.
+                check_factor_binding(v['schedules'])
+            elif not retained and (v['schedules'] or v['parameters']):
+                fixes = repair_physical_bindings(self.catalog, v, owner=phase,
+                                                check_source=check_factor_binding, available=available['metrics'])
+                if fixes:
+                    self.event(f'adaptive/{phase}/physical_binding', True, {'changes': fixes,
+                        'action': '按原表对应的行列和明示单位更正候选，已重新读取参数和档位，继续独立复核。'})
             from bonus_agent.adaptive_primary import validate_direct_stage_metrics
             validate_direct_stage_metrics(self.state.get('adaptive_primary_grain'),v['metrics'],phase)
             if provenance_requirements:
@@ -7054,7 +6997,7 @@ class AdaptiveCompiler:
                 available=deepcopy(previous);_merge_fragment(available,merged,phase)
                 refs=_metric_refs(candidate)-set(candidate['metrics'])
                 if refs-set(available['metrics']):deferred.append((task,group,candidate,proof));continue
-                try:validate_group(candidate,available,group,all_group_rules=True)
+                try:validate_group(candidate,available,group,all_group_rules=True,retained=True)
                 except (ProgramError,TypeError,ValueError,KeyError,IndexError) as exc:
                     self.state.setdefault('retained_group_rejections',{})[task]=str(exc)
                     continue

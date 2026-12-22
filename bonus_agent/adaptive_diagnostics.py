@@ -322,6 +322,24 @@ def describe_adaptive_failure(diagnostic):
         problem='需要区分原表与规则说明真的不一致，还是程序漏绑定/漏执行了原文对全部表的检查；不能凑数量或填默认值。'
         example='例如说明写6笔订单，原表实际上7笔；程序不得为了匹配说明而删掉第7笔。如果规定所有费率在0至1，则每张费率表都要执行检查，而不是只检查其中一列。'
         steps=['若原件数量、工作表或版本确实不一致，确认哪份材料正确并补正，保留真实记录。' if d.get('actual_material_conflict') else '程序按实际文件、字段、关联及真实规则重新校验源绑定；正确的已有约束共用真实执行凭证，不构造空检查。','只有全量输入和实际约束通过才能提交总额。']
+    elif code=='physical_parameter_unit':
+        category='program';title='参数的单位需要重新核对。';cause=text
+        facts.append(f"原值为 {d.get('actual_raw')}，对应的表头为 {d.get('actual_heading')}。")
+        problem='行列标题写了不同的单位，程序不能只选其中一个。' if d.get('conflicting_headings') else '同一个数字按不同单位读取，会算出不同的金额。'
+        example='例如费率写 5，按百分比计算时 1,000 元能提 50 元，按千分比计算时只能提 5 元。'
+        steps=['先核对具体的表格和单元格，再检查原文是否写明单位。无法消除的冲突需要确认。','更正后重新核对使用这个参数的公式。']
+    elif code=='possible_double_scale':
+        category='program';title='参数和公式可能重复换算单位。';cause=text
+        facts.append(f"参数或档位 {d.get('binding')} 的原表标题为 {d.get('actual_heading')}。")
+        problem='原表要求改变读取单位，公式里又有相应的乘除，需要一起核对。'
+        example='例如 5% 已读成 0.05，再除以 100 会变成 0.0005，1,000 元的提成会从 50 元变成 0.50 元。'
+        steps=[d['action'] if d.get('action') else '核对原文和实际公式，检查单位换算次数。']
+    elif code=='physical_band_pair':
+        category='program';title='提成档位和费率没有对齐。';cause=text
+        facts.append(f"档位「{d.get('actual_label')}」在 {d.get('label_source')}，取到的费率「{d.get('actual_raw')}」在 {d.get('rate_source')}。")
+        problem='这两格属于不同档位，继续计算会套用别的费率。'
+        example='例如 100 元以下是 5%，达到 100 元是 10%。若把两档费率互换，1,000 元就会少算 50 元。'
+        steps=['按原表重新配对档位和费率。只有能唯一对齐所有单元格时才自动更正。','重新核对各档边界及受影响的金额。']
     elif code in ('role_unit_conflict','role_unit_binding','physical_rate_unit'):
         conflict=code=='role_unit_conflict';category='data' if conflict else 'program'
         title='制度角色份额的单位说明相互矛盾。' if conflict else '实际档位或费率表的明示单位与候选绑定不一致。' if code=='physical_rate_unit' else '角色份额的单位规则没有连接到实际费率。';cause=text

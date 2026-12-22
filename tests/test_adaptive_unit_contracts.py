@@ -370,9 +370,334 @@ def test_native_factor_from_actual_group_definition_not_percentage_axis_or_model
         bad=deepcopy(fragment['schedules']);bad['interval_budget_r2']['rate_unit']='percent'
         with pytest.raises(ProgramError) as exc:verify_native_factor_schedule_units(cat,units,rules,bad)
         assert exc.value.details['failure_code']=='physical_rate_unit'
+        # The same cells selected individually, in reverse order, do not
+        # bypass proof of the unsuffixed multiplier on this physical row.
+        candidate = bad['interval_budget_r2']
+        candidate.pop('layout')
+        candidate['bands'] = [dict(label=dict(table='budget', row=1, column=i),
+                                   rate=dict(table='budget', row=2, column=i)) for i in (3, 2)]
+        with pytest.raises(ProgramError) as err:
+            verify_native_factor_schedule_units(cat, units, rules, bad)
+        assert err.value.details['actual_factor_source_proof']['definition_rule'] == 'd'
+        from bonus_agent.adaptive_sources import repair_schedule_bindings
+        fixes = repair_schedule_bindings(cat, bad, owner='coefficient_policy',
+                    check_source=lambda x: verify_native_factor_schedule_units(cat, units, rules, x))
+        assert [x['after'] for x in fixes] == ['raw']
+        assert [x[1] for x in read_schedules(cat, bad)[0]['interval_budget_r2'].steps] == [D(x) for x in expected]
     # The source definition must match the real table and row, not just the
     # presence of a percentage axis or coefficient words elsewhere.
     assert not native_factor_unit_proofs(cat,units,{k:v for k,v in rules.items() if k!='d'})
+
+
+def _tier_source(kind="table", *, horizontal=False, band_list=True, title="提成率（%）",
+                 values=("5", "10"), bound="销售额", labels=("100以下", "100及以上")):
+    from bonus_agent.commission_sources import Sheet
+
+    rows = [[bound, title, "额外倍数（小数）"], [labels[0], values[0], "0.8"], [labels[1], values[1], "1.1"]]
+    if horizontal:
+        rows = [list(row) for row in zip(*rows)]
+    cat = Catalog([])
+    if kind == "table":
+        cat.tables["T"] = ParameterTable("T", "制度.pptx", 8, 1, "区间表", rows)
+        src = {"table": "T"}
+    else:
+        cat.sheets["S"] = Sheet("S", "制度.xlsx", "费率", [tuple(row) for row in rows])
+        src = {"sheet": "S"}
+
+    def col(c):
+        return "ABC"[c-1] if kind == "sheet" else c
+
+    def cell(i, j):
+        r, c = (j, i) if horizontal else (i, j)
+        return dict(src, row=r, column=col(c))
+
+    s = dict(bound_unit="raw", rate_unit="raw", rules=["tier"], method="whole",
+             negative="signed", below="first", includes=[True, True])
+    if band_list:
+        s["bands"] = [{"label": cell(i, 1), "rate": cell(i, 2)} for i in (2, 3)]
+    elif horizontal:
+        s["layout"] = dict(src, orientation="columns", columns=[col(2), col(3)], band_row=1, rate_row=2)
+    else:
+        s["layout"] = dict(src, orientation="rows", rows=[2, 3], band_column=col(1), rate_column=col(2))
+    return cat, s
+
+
+@pytest.mark.parametrize("kind", ["table", "sheet"])
+@pytest.mark.parametrize("horizontal", [False, True])
+@pytest.mark.parametrize("band_list", [False, True])
+def test_tier_units_are_checked_for_each_source_representation(kind, horizontal, band_list):
+    from bonus_agent.adaptive_sources import read_schedules
+
+    cat, s = _tier_source(kind, horizontal=horizontal, band_list=band_list)
+    with pytest.raises(ProgramError) as err:
+        read_schedules(cat, {"sales": s})
+    assert err.value.details["failure_code"] == "physical_rate_unit"
+    assert err.value.details["required_unit"] == "percent"
+    assert err.value.details["actual_heading"] == "提成率（%）"
+    assert err.value.metric == "sales"
+    assert s["rate_unit"] == "raw"
+    s["rate_unit"] = "percent"
+    compiled = read_schedules(cat, {"sales": s})[0]["sales"]
+    assert [x[1] * 1000 for x in compiled.steps] == [D(50), D(100)]
+
+
+@pytest.mark.parametrize("kind", ["table", "sheet"])
+@pytest.mark.parametrize("horizontal", [False, True])
+def test_tier_mispaired_cells_and_units_are_repaired_before_review_only(kind, horizontal):
+    from bonus_agent.adaptive_sources import read_schedules
+
+    cat, s = _tier_source(kind, horizontal=horizontal)
+    first, second = s["bands"]
+    first["rate"], second["rate"] = second["rate"], first["rate"]
+    frozen = deepcopy(s)
+    with pytest.raises(ProgramError) as err:
+        read_schedules(cat, {"sales": s})
+    assert err.value.details["failure_code"] == "physical_band_pair"
+    assert err.value.details["label_source"] != err.value.details["rate_source"]
+    assert s == frozen
+    from bonus_agent.adaptive_sources import repair_schedule_bindings
+    proof = repair_schedule_bindings(cat, {"sales": s}, owner="project_policy")
+    assert {p["field"] for p in proof} == {"bands", "rate_unit"}
+    assert repair_schedule_bindings(cat, {"sales": s}, owner="project_policy") == []
+    compiled = read_schedules(cat, {"sales": s})[0]["sales"]
+    assert [x[1] * 1000 for x in compiled.steps] == [D(50), D(100)]
+    assert s["rate_unit"] == "percent"
+    # Moving both members of a pair is just a different input order.
+    s["bands"].reverse()
+    assert read_schedules(cat, {"sales": s})[0]["sales"].steps == compiled.steps
+
+
+@pytest.mark.parametrize("previous", ["absent", "wrong_unit", "correct"])
+def test_group_reuse_cannot_grant_prior_review_to_a_changed_schedule(previous):
+    from bonus_agent.adaptive_compiler import AdaptiveCompiler, _empty_fragment, _compile_prefix
+    from bonus_agent.recovery import fingerprint
+    from test_adaptive_program import fixture
+
+    c, ds, _, plan, _ = fixture()
+    scope = {"datasets": {"orders": ds["orders"]}, "population": plan["population"]}
+    cat, schedule = _tier_source("sheet")
+    c.sheets.update(cat.sheets)
+    schedule["rules"] = ["R2"]
+    units = {"R1": {"text": "净销售额按合同合计", "file": "policy.md", "where": "第1行"},
+             "R2": {"text": "按净销售额查档，整笔乘以对应的提成率", "file": "policy.md", "where": "第2行"}}
+    rules = {rid: dict(unit=rid, quote=u["text"], meaning=u["text"], phase="project_policy",
+                       kind="policy", operation="calculation") for rid, u in units.items()}
+    core = _empty_fragment()
+    core["metrics"]["sales_net"] = {**plan["metrics"]["sales_net"], "rules": ["R1"]}
+    draft = _empty_fragment()
+    draft["schedules"]["rates"] = schedule
+    draft["metrics"]["commission"] = dict(label="提成", type="number", owner="project_policy", rules=["R2"],
+        expr={"tier": {"schedule": "rates", "value": {"ref": "sales_net"}, "output": "amount"}})
+    base, tier = "adaptive/project_policy/group/base", "adaptive/project_policy/group/rates"
+    state = {"specs": {base: core}}
+    if previous != "absent":
+        state["specs"][tier] = deepcopy(draft)
+        if previous == "correct":
+            state["specs"][tier]["schedules"]["rates"]["rate_unit"] = "percent"
+    state["receipts"] = {k: dict(status="PASS", reviewer="independent", output=fingerprint(v))
+                         for k, v in state["specs"].items()}
+    reviewed, events = [], []
+
+    def request(name, data, prompt, validate, **kwargs):
+        assert set(data["rules"]) == {"R2"} and "sales_net" in data["available_metrics"]
+        reply = deepcopy(draft)
+        validate(reply)
+        reviewed.append(deepcopy(reply))
+        return reply
+
+    compiler = AdaptiveCompiler(c, "2027-01", request, lambda *args: events.append(args), state)
+    result = compiler._compile_phase("project_policy", rules, rules, units, scope["datasets"], scope, _empty_fragment())
+    assert result["schedules"]["rates"]["rate_unit"] == "percent"
+    assert len(reviewed) == (0 if previous == "correct" else 1)
+    if reviewed:
+        assert reviewed[0]["schedules"]["rates"] == result["schedules"]["rates"]
+        assert any(task.endswith("/physical_binding") for task, _, _ in events)
+    if previous == "wrong_unit":
+        assert tier in state["retained_group_rejections"]
+        assert state["specs"][tier]["schedules"]["rates"]["rate_unit"] == "raw"
+    program = _compile_prefix(c, scope["datasets"], scope["population"], result, "2027-01")
+    amounts = [p["metrics"]["commission"] for p in program.basis()["projects"].values()]
+    assert sorted(amounts) == [D("80"), D("120")]
+
+
+@pytest.mark.parametrize("kind", ["table", "sheet"])
+@pytest.mark.parametrize("horizontal", [False, True])
+@pytest.mark.parametrize("header,unit,bound", [
+    ("金额（元）", "raw", "100"),
+    ("交易额（万元）", "wan", "1000000"),
+    ("达成率（%）", "percent", "1"),
+    ("发生率（‰）", "permille", "0.1"),
+])
+@pytest.mark.parametrize("rate,rate_unit,expected", [
+    ("提成率（%）", "percent", "0.10"),
+    ("费率（‰）", "permille", "0.01"),
+    ("系数（小数）", "raw", "10"),
+    ("档位奖金（元）", "raw", "10"),
+])
+def test_explicit_tier_scales_do_not_leak_between_axes(kind, horizontal, header, unit, bound,
+                                                       rate, rate_unit, expected):
+    from bonus_agent.adaptive_sources import read_schedules, repair_schedule_bindings
+    cat, s = _tier_source(kind, horizontal=horizontal, title=rate, bound=header)
+    s["bound_unit"] = "raw" if unit != "raw" else "percent"
+    s["rate_unit"] = "raw" if rate_unit != "raw" else "percent"
+    original = deepcopy(s)
+    fixes = repair_schedule_bindings(cat, {"t": s}, owner="project_policy")
+    assert {f["field"] for f in fixes} == {"rate_unit", "bound_unit"}
+    assert s == dict(original, rate_unit=rate_unit, bound_unit=unit)
+    steps = read_schedules(cat, {"t": s})[0]["t"].steps
+    assert steps[1] == (D(bound), D(expected), True)
+
+
+def test_tier_repair_does_not_assume_a_rate_from_a_number_or_other_percentages():
+    from bonus_agent.adaptive_sources import read_schedules, repair_schedule_bindings
+    for title in ("系数", "达成率<50%", "固定金额", "档位值"):
+        cat, s = _tier_source(title=title, bound="达成率（%）", labels=("100%以下", "100%及以上"))
+        s["bound_unit"] = "percent"
+        assert repair_schedule_bindings(cat, {"t": s}, owner="project_policy") == []
+        assert read_schedules(cat, {"t": s})[0]["t"].steps[-1][1] == 10
+
+
+@pytest.mark.parametrize("kind", ["table", "sheet"])
+def test_tier_explicit_cell_units_win_and_styled_ratios_are_never_scaled_twice(kind):
+    from bonus_agent.adaptive_sources import read_schedules, repair_schedule_bindings
+    cat, s = _tier_source(kind, values=("5‰", "2.75%"))
+    if kind == "sheet":
+        cat.sheets["S"].rows[2] = ("100及以上", 0.0275, "1.1")
+        cat.sheets["S"].formats = {(3, 2): "0.00%"}
+    assert not repair_schedule_bindings(cat, {"t": s}, owner="project_policy")
+    assert [v for _, v, _ in read_schedules(cat, {"t": s})[0]["t"].steps] == [D(".005"), D(".0275")]
+
+
+@pytest.mark.parametrize("fault", ["duplicate", "conflict", "missing", "different_column"])
+def test_tier_repair_is_atomic_and_never_invents_a_rate(fault):
+    from bonus_agent.adaptive_diagnostics import describe_adaptive_failure
+    from bonus_agent.adaptive_sources import repair_schedule_bindings
+    cat, s = _tier_source()
+    all_schedules = {"correctable": deepcopy(s), "bad": s}
+    if fault == "duplicate":
+        s["bands"][1]["rate"]["row"] = 2
+    elif fault == "missing":
+        s["bands"][1]["rate"]["row"] = 4
+    elif fault == "different_column":
+        s["bands"][1]["rate"]["column"] = 3
+    else:
+        s["bands"][1]["rate"]["column"] = 3
+        s["rate_unit"] = "percent"
+    before = deepcopy(all_schedules)
+    with pytest.raises(ProgramError) as err:
+        repair_schedule_bindings(cat, all_schedules, owner="project_policy")
+    assert all_schedules == before
+    assert err.value.metric == "bad"
+    if fault == "duplicate":
+        info = describe_adaptive_failure(err.value.diagnostic())
+        assert info["failure_code"] == "physical_band_pair"
+        assert "P8.T1.R3.C1" in info["cause"] and "P8.T1.R2.C2" in info["cause"]
+        assert info["example"] and info["repair_steps"]
+
+
+def test_physical_workbook_with_title_row_moved_columns_and_formula_rates(tmp_path):
+    from openpyxl import Workbook
+    from bonus_agent.adaptive_sources import read_schedules, repair_schedule_bindings
+    book = Workbook()
+    ws = book.active
+    ws.title = "调节"
+    ws.append(["本页说明"])
+    ws.append(["备注", "提成率（‰）", "销量（万元）"])
+    ws.append(["低", "=2+1", "100以下"])
+    ws.append(["高", 5, "100及以上"])
+    path = tmp_path / "调整后.xlsx"
+    book.save(path)
+    book.close()
+    c = Catalog([path])
+    _, s = _tier_source("sheet")
+    for i, band in enumerate(s["bands"], 3):
+        band["label"].update(row=i, column="C", sheet="调节")
+        band["rate"].update(row=i, column="B", sheet="调节")
+    repair_schedule_bindings(c, {"value": s}, owner="project_policy")
+    assert read_schedules(c, {"value": s})[0]["value"].steps == (
+        (D(0), D(".003"), True), (D(1000000), D(".005"), True))
+
+
+@pytest.mark.parametrize("title,labels,scale", [
+    ("达成率（%）", ("50%以下", "50%及以上"), D(".5")),
+    ("退货率（‰）", ("50‰以下", "50‰及以上"), D(".05")),
+    ("销售额（万元）", ("50万元以下", "50万元及以上"), D("500000")),
+])
+def test_explicit_interval_dimension_is_repaired_without_double_scaling(title, labels, scale):
+    from bonus_agent.adaptive_sources import read_schedules, repair_schedule_bindings
+    cat, s = _tier_source("sheet", title="提成率（%）", bound=title, labels=labels, values=("5%", "10%"))
+    s["bound_unit"] = "percent" if scale > 1 else "raw"
+    fixes = repair_schedule_bindings(cat, {"t": s}, owner="project_policy")
+    assert [fix["field"] for fix in fixes] == ["bound_unit"]
+    assert read_schedules(cat, {"t": s})[0]["t"].steps[1] == (scale, D(".10"), True)
+
+
+@pytest.mark.parametrize("kind", ["sheet", "table"])
+@pytest.mark.parametrize("title,raw,initial,expected", [
+    ("提成率（%）", "10", "raw", ".1"), ("费率（‰）", "5", "raw", ".005"),
+    ("销售额（万元）", "25", "raw", "250000"), ("奖励金额（元）", "25", "percent", "25"),
+    ("调节系数（小数）", "1.25", "percent", "1.25"),
+])
+def test_single_cell_parameters_use_explicit_physical_unit_only(kind, title, raw, initial, expected):
+    from bonus_agent.adaptive_sources import repair_physical_bindings
+    cat, _ = _tier_source(kind, title=title, values=(raw, "10"))
+    src = {kind: "S" if kind == "sheet" else "T", "row": 2, "column": 2}
+    fragment = dict(parameters={"p": dict(source=src, kind="number", unit=initial, rules=["r"])},
+                    schedules={}, metrics={"x": dict(expr={"param": "p"})})
+    with pytest.raises(ProgramError) as err:
+        read_parameters(cat, fragment["parameters"])
+    assert err.value.details["failure_code"] == "physical_parameter_unit"
+    assert fragment["parameters"]["p"]["unit"] == initial
+    proof = repair_physical_bindings(cat, fragment, owner="project_policy")
+    assert len(proof) == 1 and proof[0]["parameter"] == "p"
+    assert read_parameters(cat, fragment["parameters"])[0]["p"] == D(expected)
+    assert not repair_physical_bindings(cat, fragment, owner="project_policy")
+
+
+def test_single_parameter_conflicting_axes_keep_evidence_and_explicit_cell_wins():
+    from bonus_agent.adaptive_sources import repair_physical_bindings
+    cat, _ = _tier_source()
+    cat.tables["T"].rows[1][0] = "折算率（‰）"
+    p = dict(source={"table": "T", "row": 2, "column": 2}, kind="ratio", unit="raw", rules=["r"])
+    fragment = dict(parameters={"rate": p}, schedules={}, metrics={})
+    with pytest.raises(ProgramError) as err:
+        repair_physical_bindings(cat, fragment, owner="project_policy")
+    assert err.value.details["conflicting_headings"]
+    assert {x["unit"] for x in err.value.details["headings"]} == {"percent", "permille"}
+    assert p["unit"] == "raw"
+    cat.tables["T"].rows[1][1] = "5‰"
+    assert read_parameters(cat, {"rate": p})[0]["rate"] == D(".005")
+    # Numeric identifiers do not become percentages.
+    cat.tables["T"].rows[1][1] = "0005"
+    assert read_parameters(cat, {"id": dict(p, kind="id")})[0]["id"] == "0005"
+
+
+@pytest.mark.parametrize("case", ["parameter", "schedule", "bound", "other_metric"])
+def test_matching_downstream_or_upstream_unit_transforms_block_only_the_automatic_edit(case):
+    from bonus_agent.adaptive_sources import repair_physical_bindings
+    from bonus_agent.adaptive_diagnostics import describe_adaptive_failure
+
+    cat, s = _tier_source(bound="销售额（万元）")
+    tier = {"tier": {"schedule": "s", "value": {"ref": "base"}, "output": "rate"}}
+    base = dict(expr={"op": "div", "args": [{"key": "amount"}, 10000]} if case == "bound" else {"key": "amount"})
+    p = dict(source={"table": "T", "row": 2, "column": 2}, kind="ratio", unit="raw", rules=["r"])
+    source = {"param": "p"} if case == "parameter" else tier
+    result = {"op": "div", "args": [{"ref": "rate"}, 100]} if case != "bound" else {"ref": "rate"}
+    if case == "other_metric":
+        result["args"][0] = {"key": "score"}
+    fragment = dict(parameters={"p": p}, schedules={"s": s},
+                    metrics={"rate": dict(expr=source), "out": dict(expr=result, label="实际计提")})
+    before = deepcopy(fragment)
+    if case == "other_metric":
+        assert repair_physical_bindings(cat, fragment, owner="project_policy", available={"base": base})
+        assert fragment["metrics"] == before["metrics"]
+        return
+    with pytest.raises(ProgramError) as err:
+        repair_physical_bindings(cat, fragment, owner="project_policy", available={"base": base})
+    assert err.value.details["failure_code"] == "possible_double_scale"
+    assert err.value.details["binding"] == ("p" if case == "parameter" else "s")
+    assert "重复" in describe_adaptive_failure(err.value.diagnostic())["title"]
+    assert fragment == before
 
 
 def test_actual_ratio_caption_proves_unmarked_native_multiplier_independently():

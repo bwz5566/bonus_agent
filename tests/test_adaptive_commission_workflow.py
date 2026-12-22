@@ -244,6 +244,84 @@ def test_adaptive_formal_entry_full_cold_run_with_local_repair(tmp_path):
     finally:wb.close()
 
 
+def test_real_sheet_bare_rate_is_rebound_before_review_and_rechecked_after_approval(tmp_path):
+    # The author proposes 'raw' for an unformatted 10 in a column labelled %.
+    # The reviewer receives the exact repaired candidate before the simulated approval.
+    class BareRate(Contracts):
+        def __init__(self):
+            super().__init__()
+            self.bad_gross = False
+            self.offered = []
+            self.reviewed = []
+
+        def handle_units(self, data):
+            decisions = super().handle_units(data)
+            for uid, source in data["units"].items():
+                if "Service" not in source["text"] or "20%" not in source["text"]:
+                    continue
+                clauses = []
+                for idx, (key, phase, quote) in enumerate(
+                        [("rate", "project_policy", "10"), ("reserve", "hold_policy", "20%")], 1):
+                    self.rules[key] = (f"{uid}:{idx}", uid, quote)
+                    clauses.append(dict(quote=quote, meaning=key, phase=phase, kind="table"))
+                decisions["units"][uid] = dict(disposition="operative", reason="制度费率及暂扣比例", clauses=clauses)
+            return decisions
+
+        def primary(self, msg):
+            content = super().primary(msg)
+            if json.loads(msg[-1]["content"])["current_node"] == "adaptive/project_policy/group/base":
+                self.offered.append(json.loads(content)["parameters"]["commission"]["unit"])
+            return content
+
+        def reviewer(self, msg):
+            payload = json.loads(msg[-1]["content"])
+            if payload["current_node"] == "adaptive/project_policy/group/base" and "candidate" in payload:
+                self.reviewed.append(payload["candidate"]["parameters"]["commission"]["unit"])
+            return super().reviewer(msg)
+
+    paths = _write_sources(tmp_path / "materials")
+    rate = next(p for p in paths if p.name == "rate.xlsx")
+    workbook = load_workbook(rate)
+    workbook.active["B1"] = "提成率（%）"
+    workbook.active["B2"] = 10
+    workbook.save(rate)
+    workbook.close()
+    out = tmp_path / "out"
+    script = BareRate()
+    model = FakeLLM(script.primary, name="fixture-author")
+    model.checker_llm = FakeLLM(script.reviewer, name="fixture-checker")
+    scenario = SimpleNamespace(execution=ADAPTIVE_MODE, files=[], rule_store=None)
+
+    def run():
+        return run_agent(model, paths, out, scenario=scenario, period="2027-01", max_steps=250)
+
+    first = run()
+    assert first.status == "AWAITING_TOTAL_CONFIRMATION", first.error
+    state = rv.state_of(cs.load_case(out))
+    assert script.offered == ["raw"] and script.reviewed == ["percent"], (script.offered, script.reviewed)
+    assert D(state["basis_view"]["pool"]) == D("108.80")
+    assert any(e["node"].endswith("/physical_binding") for e in state["events"])
+    assert not (out / "result.xlsx").exists()
+    cs.confirm_totals(out, SCHEME, rv.receipt_token(state), "虚构测试确认")
+    final = run()
+    assert final.status == "OK", final.error
+    assert script.offered == ["raw"] and script.reviewed == ["percent"]
+    cs._checked_round(out)
+    people = json.loads((out / "commission_details.json").read_bytes())["settlement"]["people"]
+    assert {p["id"]: D(p["amount"]) for p in people} == {
+        "A001": D("65.28"), "B001": D("30.72"), "售后服务待分配": D("12.80")}
+    book = load_workbook(out / "result.xlsx", read_only=True, data_only=True)
+    try:
+        rows = list(book["核算汇总"].values)
+        paid = [(recipient, kind, D(str(value))) for _, value, recipient, kind in rows
+                if kind in ("person", "pending")]
+        assert sorted(paid) == [("A001", "person", D("65.28")), ("B001", "person", D("30.72")),
+                                ("售后服务待分配", "pending", D("12.80"))]
+        assert sum(value for _, _, value in paid) == D("108.80")
+    finally:
+        book.close()
+
+
 def test_adaptive_failure_shows_specific_original_rule_and_responsibility(tmp_path):
     class InvalidSource(Contracts):
         def handle_units(self,data):

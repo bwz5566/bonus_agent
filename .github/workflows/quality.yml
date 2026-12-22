@@ -43,6 +43,11 @@ jobs:
           tests/test_source_formula.py tests/test_source_material_contract.py
           tests/test_adaptive_population_closure.py
           tests/test_adaptive_unit_contracts.py::test_wrong_physical_table_returns_reusable_feedback_for_this_rate_axis
+          tests/test_adaptive_unit_contracts.py::test_tier_units_are_checked_for_each_source_representation
+          tests/test_adaptive_unit_contracts.py::test_group_reuse_cannot_grant_prior_review_to_a_changed_schedule
+          tests/test_adaptive_unit_contracts.py::test_tier_repair_is_atomic_and_never_invents_a_rate
+          tests/test_adaptive_unit_contracts.py::test_single_cell_parameters_use_explicit_physical_unit_only
+          tests/test_adaptive_unit_contracts.py::test_matching_downstream_or_upstream_unit_transforms_block_only_the_automatic_edit
   windows-publication:
     if: github.event_name == 'pull_request' || github.event_name == 'workflow_dispatch' || github.event_name == 'schedule'
     runs-on: windows-latest
