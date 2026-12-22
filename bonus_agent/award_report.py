@@ -21,6 +21,23 @@ from bonus_core.engine.adaptive import Dataset, Record, ProgramError
 from bonus_core.engine.award_plan import require
 
 
+COMPONENT_ROUNDING='合计与分项分别舍入差额'
+DIRECT_TOTALS={'个人归属合计':'allocated','待分配':'pending','未转加尾差':'residual'}
+
+
+def direct_delivery(formula):
+    """Describe the same post-approval rows the writer and verifier consume."""
+    owner=formula['person']
+    return {
+        '逐笔归属':'按计算明细中的人员标识直接归属，已登记的人员修订按本版记录执行。',
+        '人员汇总':dict(group_by=owner,field=formula['metrics'][owner]['label'],
+                     expression=formula['metrics'][owner]['expr'],digits=formula['digits'],
+                     method='按文本人员标识累计各对象归属原值，累计后按规定精度对绝对值四舍五入再恢复符号。明细主键只用于核算对象。'),
+        '核算汇总':dict(rows=list(DIRECT_TOTALS),
+                     reconciliation='未转加尾差 = 奖金合计 - 个人归属合计 - 待分配。仅在确认后单列，不分摊，不重复计奖。'
+                                    '这些是程序生成的对账行，不需要从原表取数。')}
+
+
 def amount_text(values, digits):
     """Format confirmed monetary fields only. Never round an error away."""
     result={}
@@ -230,9 +247,9 @@ def tables(ev,state,basis,settlement):
             ['本次依据',parts['goal']['reason']],['纳入明细数',basis['checks']['population_rows']],
             ['排除明细数',len(basis['checks']['excluded'])],['核算对象数',len(basis['projects'])],
             *[[name,value] for name,value in basis['totals'].items()],
-            ['合计与分项分别舍入差额',basis['checks']['component_rounding']],['金额版本',state['basis_digest']]]
+            [COMPONENT_ROUNDING,basis['checks']['component_rounding']],['金额版本',state['basis_digest']]]
     if settlement and not settlement.get('summary_only'):
-        report.extend([['个人归属合计',settlement['allocated']],['待分配',settlement['pending']],['未转加尾差',settlement['residual']]])
+        report.extend([label,settlement[key]] for label,key in DIRECT_TOTALS.items())
     report.extend([['如何复算','在“金额复算”查看差额。浅绿色为公式，核算记录保留原值。'],
                    ['复算范围','原件匹配、筛选和人员去向保持不变。材料或规则改变后，请重新核算。']])
     yield '核算汇总',report,digits
@@ -705,16 +722,16 @@ def workbook(path,ev,state,basis,settlement,*,program):
         require(book.sheetnames==list(data),'报表页签与实际交付清单不符。',owner='export')
         digits=plan['digits']
         expected=amount_text(basis['totals'],digits)
+        display={**expected,**amount_text({COMPONENT_ROUNDING:basis['checks']['component_rounding']},digits)}
         _verify_projection(data,basis,settlement)
         if settlement is not None:
             receipt=state['receipts'].get('settlement_review',{})
             if state['adaptive_basis_contract']['parts']['goal']['mode']=='summary':
                 require(receipt.get('verified_totals')==expected,'汇总金额与交付核对记录不一致。',owner='export')
             else:
-                expected.update(amount_text({'个人归属合计':settlement['allocated'],'待分配':settlement['pending'],
-                                             '未转加尾差':settlement['residual']},digits))
+                display.update(amount_text({label:settlement[key] for label,key in DIRECT_TOTALS.items()},digits))
         require('核算汇总' in book.sheetnames,'缺少核算汇总页。',owner='export')
-        _verify_summary_sheet(book['核算汇总'],expected,digits)
+        _verify_summary_sheet(book['核算汇总'],display,digits)
         for title,rows in data.items():
             sheet=book[title]
             require((sheet.max_row,sheet.max_column)==(len(rows),len(rows[0])),title+' 回读行列数不一致。',owner='export')

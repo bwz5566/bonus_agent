@@ -380,9 +380,60 @@ def test_review_separates_bound_rows_from_previews_and_group_count(tmp_path):
     delivery=packet['actual_delivery']
     assert delivery['after_confirmation']['人员汇总']['group_by']=='owner'
     assert delivery['after_confirmation']['人员汇总']['expression']=='S1.C'
+    assert '未转加尾差' in delivery['after_confirmation']['核算汇总']['rows']
+    assert '不分摊' in delivery['after_confirmation']['核算汇总']['reconciliation']
     assert delivery['details'][-1]=='本行合计'
     assert 'in_period(S1.B)' not in script.formula_prompt
     assert '"person":"owner"' in script.formula_prompt
+
+
+@pytest.mark.parametrize('physical',[False,True])
+def test_coverage_checks_the_real_post_approval_report_before_discarding_a_mapping(tmp_path,physical):
+    class Review(Script):
+        def respond(self,node,data):
+            result=super().respond(node,data)
+            if node=='award/binding' and self.calls.count(node)>1:
+                result['bindings']['S1']['columns']['D']=['验收状态','text']
+            if node=='award/formula':
+                result['metrics']['award']['expr']='S1.B * 0.1'
+                if 'D' in data['binding']['bindings']['S1']['columns']:
+                    result['where']="S1.D == '通过'"
+            if node=='award/coverage':
+                if self.calls.count(node)==1:
+                    if physical:return dict(status='REVISE',redo='binding',change='add',field='S1.D',reason='欠缺验收状态。')
+                    return dict(status='REVISE',redo='binding',reason='没有看到尾差行。')
+                self.last_coverage=data
+            return result
+
+    script=Review('direct')
+    run,out=launch(tmp_path,script)
+    path=tmp_path/'明细.xlsx'
+    w=load_workbook(path)
+    for i,value in enumerate(['验收状态','通过','通过','通过'],1):w.active.cell(i,4,value)
+    w.save(path)
+    w.close()
+    (tmp_path/'口径.txt').write_text('验收通过的每笔按计奖额乘10%，按人汇总到分。总额和个人汇总之间的尾差单列，不分摊。',encoding='utf8')
+    result=run()
+    assert result.status=='AWAITING_TOTAL_CONFIRMATION',result.error
+    assert script.calls.count('award/binding')==(2 if physical else 1)
+    assert script.calls.count('award/coverage')==2
+    packet=script.last_coverage
+    if not physical:
+        assert packet['invalid_previous_response']['redo']=='binding'
+        assert '原表' in packet['please_correct']['identified']
+    declared=packet['actual_delivery']
+    assert declared['workbook_totals']==['试制奖金','奖金合计']
+    after=declared['after_confirmation']['核算汇总']
+    assert '未转加尾差' in after['rows'] and '不分摊' in after['reconciliation']
+    before=revision.state_of(cs.load_case(out))
+    cs.confirm_totals(out,'其他奖·试制奖',revision.receipt_token(before),'虚构验收')
+    assert run().status=='OK'
+    book=load_workbook(out/'result.xlsx',read_only=True,data_only=True)
+    try:
+        actual=dict(book['核算汇总'].values)
+        assert all(label in actual for label in [*after['rows'],declared['component_reconciliation']])
+        assert actual['奖金合计']==sum(actual[label] for label in after['rows'])
+    finally:book.close()
 
 
 def test_large_review_contains_source_for_every_single_row_example(tmp_path):

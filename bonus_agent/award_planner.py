@@ -402,8 +402,8 @@ class AwardPlanner:
                     self.state.setdefault('award_question_steps',{})[added['id']]=stage
         raise ProgramError('待确认的业务问题未成功登记。',owner=OWNER[stage])
 
-    def _binding_change(self,request):
-        """Ask the formula author for an actionable change before discarding a valid mapping."""
+    def _binding_change(self,request,*,review=False):
+        """Require an actionable change before discarding a valid mapping."""
         binding=self.cache['binding']['result']
         change=request.get('change')
         if change in ('main','keys'):
@@ -412,6 +412,10 @@ class AwardPlanner:
         hint=('已有绑定继续有效。可用 get(结果列,A=条件一,C=条件二) 同时按多列查表，'
               '无需拼接。查看 lookup_tests 的实际匹配和 normalized 的完整小表。'
               '请修正公式，或用 change 和 field 指明实际需要修改的绑定。')
+        if review:
+            hint=('请先核对 actual_delivery 的明细、汇总和确认后输出。程序生成的对账项目不需要绑定原表。'
+                  '确有取数错误才退回 binding，指出具体 change 和实际列 field，如 S1.B。'
+                  '若范围或公式有误，请改选对应步骤。有真实业务缺口请提问。')
         require(isinstance(field,str) and field.count('.')==1 and change in ('add','type'),
                 hint,requested_change=request.get('reason'))
         table,col=field.split('.')
@@ -507,6 +511,8 @@ class AwardPlanner:
             return
         expected_total=data['trial']['totals']['奖金合计'] if node=='basis_review' else None
         protocol=REVIEW
+        if node=='award/coverage':
+            protocol+='\n原表取数有误才退回 binding，并在顶层给出 change 为 main、keys、add 或 type。add 和 type 要给出真实列 field 如 S1.B。程序生成的对账行不可当作原表列。'
         if data.get('addition_checks'):
             protocol+='\naddition_checks 发现上游金额base和从它算出的derived被同时加进奖金。先独立读原文判断两笔是否都应计入。仅展示、参与计算不能证明两笔应相加。若只有下游金额计奖，返回REVISE、redo为goal，保留base为明细指标。只有条款明确两笔同时计奖才可PASS。逐项返回checked_additions，如 {"a1":{"decision":"both_payable","source":"R1","quote":"含两项名称且明确两笔同时计入的连续原话"}}。也可引用本批已经确认的答复。'
         if expected_total is not None:
@@ -532,6 +538,8 @@ class AwardPlanner:
                 if response.get('status')=='REVISE':
                     target=response.get('redo',stage)
                     require(isinstance(target,str) and target in OWNER and target in self.cache,'请指出实际责任节点。')
+                    if node=='award/coverage' and target=='binding':
+                        self._binding_change(response,review=True)
                     self._repair(target,self.cache[target]['result'],response)
                 require(response.get('status')=='PASS' and not any(response.get(k) for k in
                         ('redo','patches','repair_advice','replacement','findings')),'有异议应退回纠正，只有全部核对无误才能通过。')
@@ -682,13 +690,11 @@ class AwardPlanner:
             'components':list(basis['components']),'workbook_totals':list(basis['totals']),
             'separate_grand_total':'奖金合计','details':[v for k,v in basis['metric_fields'].items() if k!='_sum']+['本行合计'],
             'personal':goal['mode']=='direct','detail_sheet':'计算明细','detail_grain':goal.get('grain','row')}
+        from bonus_agent.award_report import COMPONENT_ROUNDING,direct_delivery
+        if self.delivery['personal'] or len(basis['components'])>1:
+            self.delivery['component_reconciliation']=COMPONENT_ROUNDING
         if self.delivery['personal']:
-            owner = formula['person']
-            self.delivery['after_confirmation'] = {
-                '逐笔归属': '按计算明细中的人员标识直接归属每个对象的全部金额',
-                '人员汇总': dict(group_by=owner, field=formula['metrics'][owner]['label'],
-                               expression=formula['metrics'][owner]['expr'], digits=formula['digits'],
-                               method='按文本人员标识累计各对象归属原值，累计后舍入。明细主键只用于核算对象。')}
+            self.delivery['after_confirmation']=direct_delivery(formula)
         coverage={**overview,'answers':ev.answers,'chosen':task,'used_tables':list(binding['bindings']),
                   'actual_delivery':self.delivery}
         if additions:=_addition_checks(program,basis,formula):

@@ -69,6 +69,7 @@ jobs:
           tests/test_goal_award.py::test_award_financial_formulas_follow_exact_rows_and_keep_the_approved_snapshot
           tests/test_goal_award.py::test_direct_half_cent_recovers_export_with_same_people_and_approval
           tests/test_goal_award.py::test_direct_prevents_balanced_wrong_recipients_before_paid_review
+          tests/test_goal_award.py::test_coverage_checks_the_real_post_approval_report_before_discarding_a_mapping
           tests/test_goal_award.py::test_changed_award_formula_or_cache_prevents_publication
           tests/test_goal_award.py::test_award_formulas_preserve_precision_dates_identities_and_group_sums
           tests/test_worker_linked_meter.py::test_cancellation_during_paid_response_closes_without_replaying
