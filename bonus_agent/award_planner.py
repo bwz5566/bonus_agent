@@ -153,6 +153,51 @@ def _rates_verified(data, response):
     return True
 
 
+def _addition_checks(program, basis, formula):
+    checks = {}
+    for base, derived in program.output_dependencies:
+        first, second = (formula['metrics'][key] for key in (base, derived))
+        checks[f'a{len(checks)+1}'] = dict(
+            base=first['label'], derived=second['label'], derived_formula=second['expr'],
+            base_amount=basis['components'][first['label']],
+            derived_amount=basis['components'][second['label']],
+            current_total=basis['pool'])
+    return checks
+
+
+def _additions_verified(data, response):
+    """Bind the independent decision to an actual clause, never a draft or question."""
+    checks = data.get('addition_checks')
+    if not checks:
+        return True
+    confirmed = response.get('checked_additions')
+    if not isinstance(confirmed,dict) or set(confirmed)!=set(checks):
+        return False
+    documents = {key:text for lines in data['documents'].values() for key,_,text in lines
+                 if key in data['chosen']['rules']}
+    for check_id,answer in confirmed.items():
+        if not isinstance(answer,dict) or answer.get('decision')!='both_payable':
+            return False
+        key,quote = answer.get('source'),answer.get('quote')
+        if not isinstance(key,str) or not isinstance(quote,str) or not quote.strip():
+            return False
+        source=documents.get(key) or data['answers'].get(key)
+        if isinstance(source,dict):
+            source=source.get('answer')
+        if not isinstance(source,str) or quote not in source or not any(ch.isalpha() for ch in quote):
+            return False
+        # Keep the full answer. Clipping a condition or a negation can turn
+        # an exclusion into an apparent approval.
+        if key in documents:
+            clause=''.join(quote.split()).casefold()
+            if not all(''.join(checks[check_id][part].split()).casefold() in clause
+                       for part in ('base','derived')):
+                return False
+        elif quote.strip()!=source.strip():
+            return False
+    return True
+
+
 def _trial(inputs, binding, goal, result, period, refs):
     contract(result,required=('where','sources','metrics','outputs','digits'),optional=('person','checks'),label='计算步骤')
     plan=dict(result,main=binding['main'],keys=binding['keys'])
@@ -363,6 +408,10 @@ class AwardPlanner:
             self.event('award/'+stage+'/开始',True,{'message':LABEL[stage]})
             repair=self.drafts.get(stage,{})
             payload=dict(data)
+            if stage=='goal':
+                prompt+='\n先用原文确定“本次合计等于哪些钱相加”。要求单列展示的中间金额由明细呈现，不加入outputs。若从甲中提取乙，只计乙；除非原文明示甲和乙各自计奖并累加。'
+            if stage=='formula':
+                prompt+='\n每个中间金额单列在metrics，后续按变量名引用。outputs只放最终相加的奖金，计提基数不重复加。每一层费率分别引用对应制度条款ID，仅引用数据表不能证明制度费率。'
             # Cached proposals are always validated locally, including old
             # ones. Add the source example only when actually asking an author.
             if stage=='formula' and self._bound and (units:=normalized_units(self._bound[1][0])):
@@ -429,12 +478,14 @@ class AwardPlanner:
         receipts=self.state['receipts']
         receipt=receipts.get(node) or self._previous_reviews.pop(node,{})
         if (receipt.get('inputs')==digest and receipt.get('reviewer')==self.checker.name
-                and deep_receipt(receipt) and _rates_verified(data,receipt)):
+                and deep_receipt(receipt) and _rates_verified(data,receipt) and _additions_verified(data,receipt)):
             receipts[node]=receipt
             self.event(node,True,{'inputs':digest,'message':'输入与已独立复核版本完全一致，复用原审核。'})
             return
         expected_total=data['trial']['totals']['奖金合计'] if node=='basis_review' else None
         protocol=REVIEW
+        if data.get('addition_checks'):
+            protocol+='\naddition_checks 发现上游金额base和从它算出的derived被同时加进奖金。先独立读原文判断两笔是否都应计入。仅展示、参与计算不能证明两笔应相加。若只有下游金额计奖，返回REVISE、redo为goal，保留base为明细指标。只有条款明确两笔同时计奖才可PASS。逐项返回checked_additions，如 {"a1":{"decision":"both_payable","source":"R1","quote":"含两项名称且明确两笔同时计入的连续原话"}}。也可引用本批已经确认的答复。'
         if expected_total is not None:
             if data.get('rate_checks'):
                 protocol+='\nrate_checks 中单个费率或多个费率的乘积和原列换算倍数相同。仅在原文明确另有此项独立费率且适用于本指标时通过，否则退回 formula。PASS 须逐项返回 checked_rates，例如 {"r1":{"source":"R1","quote":"包含额外费率及用途的连续原话"}}。source 必须属于对应的 sources。'
@@ -461,6 +512,13 @@ class AwardPlanner:
                     self._repair(target,self.cache[target]['result'],response)
                 require(response.get('status')=='PASS' and not any(response.get(k) for k in
                         ('redo','patches','repair_advice','replacement','findings')),'有异议应退回纠正，只有全部核对无误才能通过。')
+                if not _additions_verified(data,response):
+                    item=next(iter(data['addition_checks'].values()))
+                    self._repair('goal',self.cache['goal']['result'],dict(status='REVISE',redo='goal',
+                        reason=(f"“{item['base']}”已用于计算“{item['derived']}”，两笔又一起加进了奖金。"
+                                f"目前合计 {item['current_total']} 元，缺少同时计入两笔的原文依据。"
+                                "请核对交付目标，仅展示的金额留在明细中，只有独立应得的奖金进入合计。"),
+                        addition_checks=data['addition_checks']))
                 if expected_total is not None:
                     require(_rates_verified(data,response),
                             '请逐项核实额外费率。checked_rates 需引用原文中的完整费率和用途，若无独立依据请退回公式。')
@@ -474,6 +532,7 @@ class AwardPlanner:
                 if not deep_receipt(receipt):raise ChainError('没有取得有效的独立深度复核回执。')
                 if expected_total is not None:receipt['verified_total']=str(expected_total)
                 if data.get('rate_checks'):receipt['checked_rates']=response['checked_rates']
+                if data.get('addition_checks'):receipt['checked_additions']=response['checked_additions']
                 receipts[node]=receipt
                 self.event(node,True,receipt)
                 return
@@ -605,8 +664,11 @@ class AwardPlanner:
                 '人员汇总': dict(group_by=owner, field=formula['metrics'][owner]['label'],
                                expression=formula['metrics'][owner]['expr'], digits=formula['digits'],
                                method='按文本人员标识累计各对象归属原值，累计后舍入。明细主键只用于核算对象。')}
-        self._review('award/coverage',{**overview,'answers':ev.answers,'chosen':task,'used_tables':list(binding['bindings']),
-            'actual_delivery':self.delivery},
+        coverage={**overview,'answers':ev.answers,'chosen':task,'used_tables':list(binding['bindings']),
+                  'actual_delivery':self.delivery}
+        if additions:=_addition_checks(program,basis,formula):
+            coverage['addition_checks']=additions
+        self._review('award/coverage',coverage,
             '先核对本批答复和明确的交付边界，区分应计金额、当期发放和后续分配。若确实没有说明且影响本期，先提问要计算哪一种，并用同一笔金额举例，不能直接要求用户证明不涉及某种情况。按actual_delivery的实际汇总表头、明细和归属层级核对交付范围。chosen.outputs仅列独立金额组成，程序在workbook_totals另列合计。只检查规则、必要数据表和交付内容有无实质遗漏，费率和公式由后续审核。指出具体漏项编号。','goal')
         return program,basis,{},inputs,{}
 

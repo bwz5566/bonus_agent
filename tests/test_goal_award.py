@@ -423,6 +423,52 @@ def test_extra_rate_requires_independent_review_of_the_actual_rule_and_replays(t
     assert run().status=='OK' and script.calls.count('basis_review')==3
 
 
+@pytest.mark.parametrize('both',[False,True])
+def test_dependent_awards_need_positive_source_evidence_before_adding_both(tmp_path,both):
+    payable='基本奖和增量奖分别计入应发，两项相加'
+    text='按计奖额的10%计算基本奖，按基本奖的20%计算增量奖。'
+    text+=payable if both else '基本奖仅单列展示，最终只计增量奖'
+    class Dependent(Script):
+        def respond(self,node,data):
+            if node=='award/goal':
+                g=super().respond(node,data)
+                g['outputs']=['基本奖','增量奖']
+                if 'correct' in data:
+                    assert not both and '基本奖' in str(data['correct'])
+                    g['outputs']=['增量奖']
+                return g
+            if node=='award/formula':
+                result=super().respond(node,data)
+                result['metrics']={'base':dict(label='基本奖',expr='S1.B*.1',sources=['R1']),
+                                   'award':dict(label='增量奖',expr='round(base*.2,2)',sources=['R1'])}
+                if len(data['goal']['outputs'])==2:
+                    result['outputs']=['base','award']
+                return result
+            verdict=super().respond(node,data)
+            if node=='award/coverage' and self.calls.count(node)==1:
+                risk=data['addition_checks']['a1']
+                assert risk['base']=='基本奖' and risk['derived']=='增量奖'
+                assert Decimal(str(risk['base_amount']))==9 and Decimal(str(risk['current_total']))==Decimal('10.8')
+                if both:
+                    verdict['checked_additions']={'a1':dict(source='R1',quote=payable,decision='both_payable')}
+            if node=='basis_review':
+                assert len(data['formula']['outputs'])==(2 if both else 1)
+                verdict['checked_total']='10.80' if both else '1.80'
+            return verdict
+    script=Dependent()
+    run,out=launch(tmp_path,script)
+    (tmp_path/'口径.txt').write_text(text,encoding='utf8')
+    result=run()
+    assert result.status=='AWAITING_TOTAL_CONFIRMATION',result.error
+    state=revision.state_of(cs.load_case(out))
+    assert Decimal(state['basis_view']['pool'])==Decimal('10.80' if both else '1.80')
+    assert script.calls.count('award/goal')==(1 if both else 2)
+    assert script.calls.count('basis_review')==1
+    coverage=state['receipts']['award/coverage']
+    if both:assert coverage['checked_additions']['a1']['quote']==payable
+    assert 'base' in state['basis_view']['metric_fields']
+
+
 @pytest.mark.parametrize('mode',['summary','direct'])
 def test_formal_goal_run(tmp_path,mode):
     script=Script(mode)

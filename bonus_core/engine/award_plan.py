@@ -357,6 +357,70 @@ def _check_unit_flow(program, evidence):
         trace(check['expr'], main, check['id'])
 
 
+def _output_dependencies(program, outputs):
+    """Find when one summand is also the basis for another.
+
+    Intern expressions once in evaluation order. This follows metric aliases
+    without expanding a shared subgraph, and recognizes a repeated formula
+    even if one author inlined it. A threshold or join key is not a payout.
+    """
+    if len(outputs) < 2:
+        return []
+    symbols, edges, roots = {}, {}, {}
+
+    def symbol(expr):
+        children = ()
+        if not isinstance(expr, dict):
+            key = ('literal', type(expr), expr)
+        elif 'ref' in expr:
+            return roots[expr['ref']]
+        elif 'num' in expr:
+            key = ('number', Fraction(expr['num']))
+        elif 'field' in expr:
+            key = ('field', expr['field'])
+        elif 'query' in expr:
+            q = expr['query']
+            lookup = tuple((k, symbol(v)) for k, v in sorted(q['match'].items()))
+            value = symbol(q.get('value'))
+            key = ('query', q['dataset'], q['aggregate'], lookup, value)
+            if 'value' in q:
+                children = (value,)
+        else:
+            op = expr['op']
+            args = tuple(map(symbol, expr['args']))
+            key = ('op', op, args)
+            if op == 'if':
+                children = args[1:]
+            elif op == 'round':
+                children = args[:1]
+            elif op in ('add','sub','mul','div','neg','abs','min','max','coalesce'):
+                children = args
+        code = symbols.setdefault(key, len(symbols))
+        edges[code] = children
+        return code
+
+    for name in program.order:
+        roots[name] = symbol(program.metrics[name]['expr'])
+    pairs = []
+    for derived in outputs:
+        todo, visited = list(edges[roots[derived]]), set()
+        while todo:
+            key = todo.pop()
+            if key not in visited:
+                visited.add(key)
+                todo.extend(edges[key])
+        for base in outputs:
+            if base == derived:
+                continue
+            expr = program.metrics[base]['expr']
+            if not isinstance(expr, dict) or 'num' in expr:
+                continue
+            root = roots[base]
+            if root in visited or (expr.get('op') == 'round' and edges[root][0] in visited):
+                pairs.append((base, derived))
+    return pairs
+
+
 def build(inputs, plan, period, evidence):
     """Validate the entire graph before evaluating it on any material rows."""
     contract(plan,required=('main','keys','where','metrics','outputs','digits','sources'),
@@ -439,6 +503,7 @@ def build(inputs, plan, period, evidence):
     final={k:m for k,m in metrics.items() if k in needed or k=='_sum'}
     program=CalculationProgram(inputs,dict(population=pop,metrics=final,funding=funds,checks=checks),period)
     _check_unit_flow(program,evidence)
+    program.output_dependencies=_output_dependencies(program,outs)
     return program
 
 

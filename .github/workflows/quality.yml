@@ -85,6 +85,7 @@ jobs:
           tests/test_goal_award.py::test_review_separates_bound_rows_from_previews_and_group_count
           tests/test_goal_award.py::test_goal_workbook_header_units_reach_the_formula_review_and_export
           tests/test_goal_award.py::test_extra_rate_requires_independent_review_of_the_actual_rule_and_replays
+          tests/test_goal_award.py::test_dependent_awards_need_positive_source_evidence_before_adding_both
           tests/test_adaptive_unit_contracts.py::test_physical_column_units_apply_only_to_bare_values_in_the_current_draft
           tests/test_adaptive_unit_contracts.py::test_wide_units_follow_the_leaf_column_and_repairs_are_atomic
           tests/test_adaptive_unit_contracts.py::test_column_units_do_not_mask_ambiguous_headers_incompatible_kinds_or_repeated_scale

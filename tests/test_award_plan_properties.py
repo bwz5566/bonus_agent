@@ -266,6 +266,47 @@ def test_reject_recounted_subtotals_before_running():
         build(data,p,'202702',{'R1'})
 
 
+@pytest.mark.parametrize('second',[
+    'round(fee*0.2,2)','round(S1.A*0.1*0.2,2)','IF(S1.A>0,fee*0.2,0)',
+    'round(S1.A*.10*.2,2)', 'round(fee,2)*0.2',
+])
+def test_displayed_base_cannot_hide_in_the_sum_of_independent_awards(second):
+    data=material([('净值',),(1000,)],{'A':['净值','number']})
+    p=plan(second)
+    p['metrics']['fee']=dict(label='中间金额',expr='S1.A*0.1',sources=['R1'])
+    p['outputs'].insert(0,'fee')
+    graph=build(data,p,'202702',{'R1'})
+    assert graph.output_dependencies==[('fee','p')]
+    assert calculate(graph,p)['pool']==120
+
+
+@pytest.mark.parametrize('second',['S1.A*0.2','IF(fee>0,S1.A*0.2,0)','round(S1.A*.2,2)'])
+def test_independent_components_may_share_a_source_or_test_a_threshold(second):
+    data=material([('净值',),(1000,)],{'A':['净值','number']})
+    p=plan(second)
+    p['metrics']['fee']=dict(label='第一项',expr='S1.A*0.1',sources=['R1'])
+    p['outputs'].insert(0,'fee')
+    graph=build(data,p,'202702',{'R1'})
+    assert graph.output_dependencies==[]
+    assert calculate(graph,p)['pool']==300
+
+
+def test_addition_review_needs_a_selected_clause_or_a_real_answer_not_the_question():
+    from bonus_agent.award_planner import _additions_verified
+    clause='甲项和乙项分别计入，两项合并发放。'
+    data={'addition_checks':{'a1':{'base':'甲项','derived':'乙项'}},
+          'chosen':{'rules':['R1','R2']},
+          'documents':{'file':[['R1','第1段','甲项需要列示。'],['R2','第2段',clause],['R3','未采用',clause]]},
+          'answers':{'q1':{'question':'两项都计入吗？','answer':'都计入。'}}}
+    def valid(key,quote):
+        return _additions_verified(data,{'checked_additions':{'a1':dict(source=key,quote=quote,decision='both_payable')}})
+    assert valid('R2',clause) and valid('q1','都计入。')
+    assert not valid('R1','甲项需要列示。') and not valid('R2','甲项和乙项一并支付。')
+    assert not valid('R3',clause) and not valid('q1','两项都计入吗？')
+    data['answers']['q1']['answer']='不要都计入。'
+    assert not valid('q1','都计入。')
+
+
 def test_row_and_group_are_not_interchangeable():
     data=material([('批号','金额'),('x',25),('x',25)],{'A':['批号','text'],'B':['金额','number']})
     p=plan('sum(S1.B)')
