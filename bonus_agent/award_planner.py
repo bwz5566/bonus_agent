@@ -196,6 +196,26 @@ def _addition_checks(program, basis, formula):
     return checks
 
 
+def _reduced_sum(previous, current, formula, dependencies):
+    """Only remove a summand still used to compute one of the retained awards."""
+    old, new = previous['outputs'], current['outputs']
+    if not new or not set(new) < set(old) or len(old) != len(set(old)):
+        return None
+    if _decision_digest({**previous, 'outputs': new}) != _decision_digest(current):
+        return None
+    names = formula['outputs']
+    if [formula['metrics'][k]['label'] for k in names] != old:
+        return None
+    keep = [key for key, label in zip(names, old) if label in new]
+    if [formula['metrics'][k]['label'] for k in keep] != new:
+        return None
+    removed = set(names) - set(keep)
+    if not removed.issubset(base for base, derived in dependencies if derived in keep):
+        return None
+    return dict(previous=old, removed=[v for v in old if v not in new],
+                keep=keep, formula=fingerprint(formula))
+
+
 def _additions_verified(data, response):
     """Bind the independent decision to an actual clause, never a draft or question."""
     checks = data.get('addition_checks')
@@ -364,7 +384,7 @@ class AwardPlanner:
         for label in LABEL.values():
             self.drafts.pop(label,None)
         self.attempts=Counter()
-        self.goal=None
+        self.goal=self.formula=None
         self._bound=None
         self._previous_reviews={}
         self._previous_basis=None
@@ -466,10 +486,25 @@ class AwardPlanner:
         require(col not in cols and col!='ROW',f'{field} 已有绑定。'+hint)
         require(self.ev.has_column(table,col),f'原件中未找到 {field}。'+hint)
 
-    def _propose(self,stage,data,prompt,validate):
+    def _propose(self,stage,data,prompt,validate,*,reduction=None):
         digest=fingerprint([VERSION,stage,data,prompt,self.model.name])
         record=self.cache.get(stage,{})
         result=record.get('result') if record.get('input')==digest else None
+        # Propose the existing graph only if restoring the old output labels
+        # recreates the entire previous request (sources, model, mapping, etc.).
+        # Both the local trial and independent reviews still run on the new sum.
+        if reduction and result is None and stage not in self.drafts:
+            old_data={**data,'goal':{**data['goal'],'outputs':reduction['previous']}}
+            original=record.get('result')
+            if (record.get('input')==fingerprint([VERSION,stage,old_data,prompt,self.model.name])
+                    and isinstance(original,dict) and record.get('output')==fingerprint(original)):
+                if stage=='binding':
+                    from copy import deepcopy
+                    result=deepcopy(original)
+                elif stage=='formula' and record['output']==reduction['formula']:
+                    result={**original,'outputs':reduction['keep']}
+                    self.event('award/formula/调整合计',True,dict(removed=reduction['removed'],
+                        message='将计奖基数保留在明细，从合计中移除。沿用原公式，重新试算并独立复核。'))
         repair={}
         if result is None:
             self.event('award/'+stage+'/开始',True,{'message':LABEL[stage]})
@@ -688,7 +723,13 @@ class AwardPlanner:
         delivery=delivery_evidence(ev)
         if delivery:
             overview['personal_report_clauses']=delivery
+        repair=self.drafts.get('goal',{})
         goal,_=self._propose('goal',overview,GOAL,lambda value:_validate_goal(ev,value,delivery))
+        reduction=None
+        if (self.goal and repair.get('evidence')==ev.key and repair.get('previous')==self.goal
+                and repair.get('counterexample',{}).get('status')=='REVISE'
+                and self.formula and not self.drafts):
+            reduction=_reduced_sum(self.goal,goal,self.formula,self.program.output_dependencies)
         self.goal=goal
         if goal['mode']=='distribution':
             raise DistributionRequired(goal['reason'])
@@ -700,7 +741,8 @@ class AwardPlanner:
         form_context=ev.question_context(rules)
         if form_context:
             base['question_context']=form_context
-        binding,(inputs,stats)=self._propose('binding',{**base,'tables':tables,'answers':relevant('binding')},BIND,self._bind)
+        binding,(inputs,stats)=self._propose('binding',{**base,'tables':tables,'answers':relevant('binding')},
+                                            BIND,self._bind,reduction=reduction)
         references={sid:ev.tables[sid] if sid in ev.tables else {c:ev.sheets[sid]['head'][c] for c in b['columns']}
                     for sid,b in binding['bindings'].items() if sid!=binding['main']}
         context_refs=set(form_context)
@@ -720,7 +762,7 @@ class AwardPlanner:
         else:
             brief+='\n如果原文要求按员工分别汇总个人金额，当前目标不匹配，返回redo为goal并说明原文。'
         formula,(program,basis)=self._propose('formula',packet,brief+'\n'+LANGUAGE,
-              lambda f:_trial(inputs,binding,goal,f,ev.period,rate_sources(ev.catalog,refs)))
+              lambda f:_trial(inputs,binding,goal,f,ev.period,rate_sources(ev.catalog,refs)),reduction=reduction)
         if units:=normalized_units(inputs):
             packet['normalized_units']=units
         parts=dict(version=VERSION,period=ev.period,goal=goal,binding=binding,formula=formula,refs=refs,evidence=ev.key)

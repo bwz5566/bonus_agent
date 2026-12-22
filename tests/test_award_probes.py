@@ -118,6 +118,31 @@ def planner():
     return p
 
 
+@pytest.mark.parametrize('change',['input','reply','model','prompt'])
+def test_smaller_sum_rejects_stale_formula_source_or_context(planner,change):
+    from bonus_agent.award_planner import VERSION
+    from bonus_agent.recovery import fingerprint
+    p=planner
+    old=dict(goal=dict(outputs=['计奖额','奖金']),main_input={'sample':[100]})
+    data={**old,'goal':dict(outputs=['奖金'])}
+    original=dict(outputs=['base','pay'],metrics={},digits=2)
+    p.cache['formula']=dict(input=fingerprint([VERSION,'formula',old,'query',p.model.name]),
+                            result=original,output=fingerprint(original))
+    patch=dict(previous=old['goal']['outputs'],removed=['计奖额'],keep=['pay'],formula=fingerprint(original))
+    prompt='query'
+    if change=='input':data['main_input']={'sample':[200]}
+    if change=='reply':original['digits']=0
+    if change=='model':p.model.name='replacement'
+    if change=='prompt':prompt='new query'
+    calls=[]
+    def ask(model,node,*args,**kwargs):
+        calls.append(node)
+        return dict(outputs=['new'],metrics={'new':{'label':'奖金'}})
+    p.ask=ask
+    result,_=p._propose('formula',data,prompt,lambda f:None,reduction=patch)
+    assert calls==['award/formula'] and result['outputs']==['new']
+
+
 @pytest.mark.parametrize('review',[False,True])
 def test_terminal_error_is_reported_once_at_original_owner(planner, review):
     p = planner

@@ -65,6 +65,7 @@ jobs:
           tests/test_award_probes.py::test_row_accounting_catches_one_duplicate_replacing_one_omission
           tests/test_award_probes.py::test_review_samples_follow_project_sources_and_explicitly_mark_partial_groups
           tests/test_award_probes.py::test_review_input_obeys_budget_even_when_first_group_has_huge_values
+          tests/test_award_probes.py::test_smaller_sum_rejects_stale_formula_source_or_context
           tests/test_goal_award.py::test_large_review_contains_source_for_every_single_row_example
           tests/test_goal_award.py::test_award_financial_formulas_follow_exact_rows_and_keep_the_approved_snapshot
           tests/test_goal_award.py::test_direct_half_cent_recovers_export_with_same_people_and_approval

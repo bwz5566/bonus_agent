@@ -641,6 +641,10 @@ def test_dependent_awards_need_positive_source_evidence_before_adding_both(tmp_p
     state=revision.state_of(cs.load_case(out))
     assert Decimal(state['basis_view']['pool'])==Decimal('10.80' if both else '1.80')
     assert script.calls.count('award/goal')==(1 if both else 2)
+    assert script.calls.count('award/binding')==script.calls.count('award/formula')==1
+    assert script.calls.count('award/coverage')==(1 if both else 2)
+    assert [e['result']['removed'] for e in state['events']
+            if e['node']=='award/formula/调整合计']==([] if both else [['基本奖']])
     assert script.calls.count('basis_review')==1
     coverage=state['receipts']['award/coverage']
     if both:assert coverage['checked_additions']['a1']['quote']==payable

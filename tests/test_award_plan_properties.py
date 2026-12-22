@@ -40,6 +40,26 @@ def test_payment_and_examples_do_not_imply_a_personal_report(text):
     assert not delivery_evidence(ev)
 
 
+def test_reduced_sum_must_keep_every_independent_award_and_the_same_scope():
+    from bonus_agent.award_planner import _reduced_sum
+    before=dict(mode='summary',outputs=['基数','计提','津贴'],reason='原判',tables=['S1'],rules=['R1'])
+    after={**before,'outputs':['计提','津贴'],'reason':'只展示基数'}
+    graph={'outputs':['base','pay','other'],'metrics':dict(
+        base=dict(label='基数'),pay=dict(label='计提'),other=dict(label='津贴'))}
+    def revision(target, pairs=(('base','pay'),)):
+        return _reduced_sum(before,target,graph,pairs)
+    assert revision(after)['keep']==['pay','other']
+    assert not revision(after,())
+    assert not revision(before)
+    for update in [dict(outputs=['计提']),dict(outputs=['基数','津贴']),dict(outputs=['津贴','计提']),
+                   dict(outputs=['计提','新奖']),dict(mode='direct'),dict(rules=['R2']),dict(tables=['S2']),
+                   dict(grain='group',group_by=['门店'])]:
+        assert not revision({**after,**update})
+    graph['metrics']['other']['label']='计提'
+    assert not revision(after)
+    assert graph['outputs']==['base','pay','other']
+
+
 def material(rows,columns,formats=None):
     sheet=Sheet('S1','f.xlsx','测试',rows,formats=formats)
     return bind(SimpleNamespace(sheets={'S1':sheet},tables={}),{'S1':dict(header=1,columns=columns)})
