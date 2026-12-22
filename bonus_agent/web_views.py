@@ -107,6 +107,8 @@ def usage_text(u: dict | None, *, external=False) -> str:
 
 
 def _round_status(ar) -> str:
+    if ar.status == "STOPPED":
+        return f"第 {ar.round} 轮已按要求停止。已保存核算进度，未发布新结果。"
     if ar.error:
         return f"第 {ar.round} 轮没做完。{to_text(ar.error, diagnosis=getattr(ar, 'failure_context', None))}"
     if ar.status == "NEEDS_CONFIRMATION":
@@ -463,6 +465,7 @@ STATUS = {"OK": ("已出结果，待财务核对", "ok"), "NEEDS_CONFIRMATION": 
           "AWAITING_TOTAL_CONFIRMATION": ("总额已独立复核，等待财务确认后继续人员分配", "warn"),
           "REVISION_PENDING": ("已登记财务异议，旧版交付停止，等待修订", "warn"),
           "APPROVED": ("本版本总额已确认，等待人员核验", "warn"),
+         "STOPPED": ("已按要求停止", "warn"),
          "FAILED": ("未完成", "bad"), "NEEDS_SETTINGS": ("核算设置等待确认", "warn"), "NEEDS_MATERIALS": ("材料用途或原件待确认", "warn")}
 
 

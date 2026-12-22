@@ -65,6 +65,7 @@ try {
 | `AWAITING_AGENT` | 调用 `bonus_next_node`，必要时读取原件。提交本节点后查下一步 |
 | `READY_TO_RESUME` | 已收到答复，按用户要求续算 |
 | `RUNNING` | 查询本次任务和预算，等待核算结束 |
+| `STOPPED` | 用户要求停止，进度已保存。保留原案卷，停止领取和提交旧任务。只有用户明确要求继续且编制用量已结算时，才用最新版本调用一次 `bonus_resume` |
 | `NEEDS_CONFIRMATION` | 读待答问题，用户通过配套聊天确认工具或网页明确答复 |
 | `AWAITING_TOTAL_CONFIRMATION` | 展示本版预核算，让用户核对总额。总额有误时从网页登记修订 |
 | `FAILED` | 先看诊断。有具体证据才登记技术复核。相同错误反复出现时停止自动重试 |

@@ -617,7 +617,7 @@ def run_segmented(llm,files,material_files,out,*,scenario,period,segments,ledger
     from bonus_agent.infra.atomic import write_text,publish_staged
     from tempfile import TemporaryDirectory
     from bonus_agent.commission_artifacts import StateProjection
-    from bonus_agent.llm import LLMError,RunBudgetError
+    from bonus_agent.llm import CalculationStopped,LLMError,RunBudgetError
     from bonus_agent.adaptive_audit import deep_receipt,combined_deep_evidence
     if out is None:raise ProgramError('不同规则生效期间需要可恢复的案卷目录',owner='scope_mapping',kind='contract')
     out=Path(out);previous=rv.state_of(old) or {};hashes=cs.fingerprint(files);profile=execution_profile(ADAPTIVE_MODE)
@@ -661,7 +661,7 @@ def run_segmented(llm,files,material_files,out,*,scenario,period,segments,ledger
             questions[root_id]=Question.model_validate(q);state['segment_questions'][root_id]={'segment':record['id'],'child_id':raw['id']}
     def run_child(record):
         require_execution_version(ADAPTIVE_MODE,llm,profile,route,'进入区间 '+record['period'])
-        if should_stop and should_stop():raise ProgramError('已手动停止，保留已经完成的区间',owner='scope_mapping',kind='contract')
+        if should_stop and should_stop():raise CalculationStopped('已手动停止，保留已经完成的区间')
         if problem:=budget.check(llm):raise RunBudgetError(problem)
         if len(steps)>=max_steps:raise ProgramError(f'达到最大步数 {max_steps}，保留已完成的规则区间',owner='scope_mapping',kind='contract')
         child=_branch(out,record);child.mkdir(parents=True,exist_ok=True)
@@ -742,6 +742,8 @@ def run_segmented(llm,files,material_files,out,*,scenario,period,segments,ledger
                         outputs.update(publish_staged(staged,out,candidate,lambda:verify_publication('跨期人员及最终报表发布')))
                     results=candidate_results
                     state['status']='OK';ws.done=True
+    except CalculationStopped:
+        state['status']='STOPPED'
     except (ProgramError,LLMError,RunBudgetError,ValueError,OSError) as exc:
         error=str(exc);state['status']='FAILED';diagnosis={'identified':error,'item':'规则区间及全期合并','missing':'实际期间/全期计算合同或具体报错证据未通过检查','impact':'不发布未完整核验的跨期结果'}
         from bonus_agent.adaptive_recovery import record_stop
@@ -753,7 +755,12 @@ def run_segmented(llm,files,material_files,out,*,scenario,period,segments,ledger
     if state['status']=='RUNNING':state['status']='FAILED';error=error or '规则区间尚未完整验收'
     if error:state['error']=error
     else:state.pop('error',None)
-    state['events'].append({'round':rnd['n'],'node':'segment_execution','status':'PASS' if not error else 'FAIL','result':{'segments':[{k:r.get(k) for k in ('period','status','basis_digest','error')} for r in state['segment_records']]}})
+    report={'segments':[{k:r.get(k) for k in ('period','status','basis_digest','error')} for r in state['segment_records']]}
+    outcome='FAIL' if error else 'PASS'
+    if state['status']=='STOPPED':
+        outcome='STOPPED'
+        report['reason']='user_request'
+    state['events'].append({'round':rnd['n'],'node':'segment_execution','status':outcome,'result':report})
     ws.questions=list(questions.values());pending=[q.model_dump(mode='json') for q in ws.questions if not q.answer and q.blocking and not q.withdrawn];checkpoint()
     usage={k:max(0,getattr(llm.usage,k,0)-u0.get(k,0)) for k in ('calls','prompt_tokens','completion_tokens','cached_tokens')};usage.update(steps=len(steps),secs=round(time.monotonic()-started),budget=budget.snapshot())
     outputs['chain']=out/'commission_chain.json';write_text(outputs['chain'],json.dumps(parent_projection.project(state),ensure_ascii=False,default=str,separators=(',',':')))

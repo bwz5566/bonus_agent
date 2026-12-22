@@ -150,6 +150,44 @@ def incomplete_usage_context(error,details):
                 advice='核对用量后可在网页点“重试”。程序会先检查已通过的记录，只向模型发送仍需核验的内容，新请求会消耗额度。')
 
 
+def request_stop_context(exc, details, active_node):
+    """Keep usage, transport and protocol evidence separate from a requested stop."""
+    from bonus_agent.llm import LLMError, RunBudgetError
+
+    request_task = details["request_task"]
+    error = str(exc)
+    execution_stop_context=incomplete_usage_context(error,details) or {}
+    prior=getattr(exc,'prior_program_diagnostic',None)
+    if prior:
+        details={**details,'prior_program_diagnostic':prior,'prior_program_task':getattr(exc,'prior_program_task',active_node)}
+    if not isinstance(exc,RunBudgetError) and isinstance(exc,LLMError) and (request_failure:=details.get('request_failure')) and request_failure.get('transport_invoked') and not request_failure.get('response_received'):
+        model=request_failure.get('model','模型');cause=request_failure.get('type','请求中断')
+        execution_stop_context={'guidance_version':1,'category':'provider','failure_code':'provider_outcome_unknown',
+            'title':'模型接口没有返回完整结果；本次未确认的费用和原有核算进度已保留。','item':request_task,
+            'identified':f"{model} 请求中断（{cause}）：{request_failure.get('message','')}。已调用接口，但服务端是否完成及实际用量未知。预留 {details.get('unconfirmed_reserved_tokens',0)} tokens，不等于已确认费用。",
+            'cause':'本次是服务响应/请求墙时故障，不等于材料有误，也不证明之前提交的候选已修好。',
+            'missing':('中断前程序还实际发现：'+str(prior.get('identified',''))+'。仍需修复该确切写法并独立复核。') if prior else '当前节点仍需要有效响应及独立复核。',
+            'impact':'已通过节点和真实财务决定保留；尚未核验的金额不能发布。',
+            'advice':'从原检查点继续尚未完成的实际任务。未知请求计入预留，不能无条件自动重发；不需要因接口异常重新上传材料。'}
+        if prior:execution_stop_context['prior_program_diagnostic']=prior
+    if isinstance(exc,RunBudgetError) and getattr(exc,'request_not_sent',False) and ('时间' in error or '剩余' in error and '秒' in error):
+        execution_stop_context={'guidance_version':1,'category':'budget','failure_code':'request_time_preflight',
+            'title':'本轮可用时间不足以安全发出下一次请求，已保存进度。','item':request_task,
+            'identified':error,'cause':'发送前的时间保护生效，本次请求未发出；不是模型答错或材料问题。',
+            'missing':('下一轮仍需处理已确认的程序反例：'+str(prior.get('identified',''))) if prior else '下一节点尚未获得完整响应。',
+            'impact':'之前通过的合同保留；本次未发送的请求不产生新的模型用量。',
+            'advice':'在授权的可用时间和累计额度内从现有检查点继续，无需重新计算已通过的部分。'}
+        if prior:execution_stop_context['prior_program_diagnostic']=prior
+    if isinstance(exc,LLMError) and not isinstance(exc,RunBudgetError) and (protocol:=getattr(exc,'protocol_details',None)):
+        details={**details,'actual_output_protocol':protocol}
+        execution_stop_context={'guidance_version':1,'category':'program','failure_code':'model_output_protocol','title':'模型回复没有完整返回；已保留本次实际候选和通过的核验，不是已证实的材料缺失。',
+            'item':protocol.get('node',active_node),'identified':f"{protocol.get('model','模型')} 本次输入 {protocol.get('input_tokens','未知')} tokens，已返回 {protocol.get('output_tokens','未知')} tokens，实际输出上限 {protocol.get('requested_output_tokens','未知')}；响应结束状态 {protocol.get('finish_reason','未知')}。",
+            'cause':'回复被长度限制截断或无法解析为完整结构。程序不会执行半截JSON，也不会把缺少审核结论的合同标为通过。',
+            'missing':'当前最小审核片段仍需要有效、完整的独立判定或有证据的局部修订。','impact':'只影响该节点及实际下游；已完成的无关原文回执和财务确认保留。',
+            'advice':'保留现有材料；恢复应按实际失败片段缩小请求或调整其可用输出余量，不能通过重新猜规则或略过审核完成。'}
+    return execution_stop_context, details
+
+
 def explain(error: str, *, workspace=None, diagnosis=None) -> dict:
     """返回 {title 原因, where 具体卡在哪, advice 建议的操作, ask 想了解的信息, detail 原始信息}。"""
     err = (error or "").strip()

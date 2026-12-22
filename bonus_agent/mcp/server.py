@@ -254,7 +254,7 @@ def install(app, service, account, token):
 
     @server.tool(structured_output=True)
     async def bonus_resume(case_id: str, version: str) -> dict[str, Any]:
-        """从已保存节点续算，沿用本案预算。不会代替用户回答或审批。"""
+        """从已保存节点续算，沿用本案预算。STOPPED 表示按要求停止，只有用户明确要求继续才可续算。不会代替用户回答或审批。"""
         return await invoke(cases.operate, case_id, "resume", version)
 
     @server.tool(structured_output=True)

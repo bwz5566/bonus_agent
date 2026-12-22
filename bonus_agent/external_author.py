@@ -8,7 +8,7 @@ import secrets
 import threading
 import time
 
-from bonus_agent.llm import LLM, LLMError, RunBudgetError
+from bonus_agent.llm import CalculationStopped, LLM, LLMError, RunBudgetError
 
 
 # Only these server-authored messages may enter the audit record and case diagnostics.
@@ -141,10 +141,12 @@ class NodeChannel:
                 self.pending = self.response = None
                 self.runner._progress(job, message)
         # Do not hold the channel lock while waiting for an engine slot.
-        if job.cancel:
-            raise RunBudgetError("已停止等待外部 Agent，保留已验收的节点。")
+        # A worker failure already accepted by the channel (including
+        # unknown token usage) must survive a simultaneous stop request.
         if isinstance(response, RunBudgetError):
             raise response
+        if job.cancel:
+            raise CalculationStopped("已停止等待外部 Agent，保留已验收的节点。")
         return response
 
     def wait_remaining(self):

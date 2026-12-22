@@ -110,6 +110,14 @@ class RunBudgetError(LLMError):
     """A shared job allowance stopped the request, not a provider/protocol failure."""
 
 
+class CalculationStopped(RunBudgetError):
+    """An explicit stop at a safe point. Propagate through all non-retry gates.
+
+    The terminal handler distinguishes this control signal by type. Neither
+    model text nor a late click during a real exception can create it.
+    """
+
+
 def _moonshot_quota_denial(base_url, exc):
     if base_url.rstrip('/') != 'https://api.moonshot.cn/v1' or getattr(exc, 'status_code', None) != 429:
         return False

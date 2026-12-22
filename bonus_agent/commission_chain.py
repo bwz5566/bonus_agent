@@ -32,7 +32,7 @@ from bonus_agent.infra.execution import (
 )
 from bonus_agent.recovery import RunBudget, fingerprint
 from bonus_agent.adaptive_limits import DEFAULT_MODEL_STEPS
-from bonus_agent.llm import LLMError, RunBudgetError, BASIS_PART_REASONING, NODE_REQUEST_LIMITS
+from bonus_agent.llm import CalculationStopped, LLMError, RunBudgetError, BASIS_PART_REASONING, NODE_REQUEST_LIMITS
 from bonus_core.data.period import Period
 from bonus_core.engine.commission import rounded
 from bonus_core.engine.adaptive import ProgramError
@@ -1693,7 +1693,7 @@ def run_chain(llm,paths,out,*,scenario,period=None,answers=None,resume=True,max_
         # Keep this exception out of all local formula/binding repair loops.
         if model_request:version_gate(task or '模型请求',full=False)
         try:
-            if should_stop and should_stop():raise RunBudgetError('已手动停止，保存已验收节点')
+            if should_stop and should_stop():raise CalculationStopped('已手动停止，保存已验收节点')
             if problem:=budget.check(llm):raise RunBudgetError(problem)
             if adaptive:
                 if model_request:budget.ensure_model_step(max(0,llm.usage.calls-u0.get('calls',0)))
@@ -4740,6 +4740,13 @@ def run_chain(llm,paths,out,*,scenario,period=None,answers=None,resume=True,max_
         state['status']='NEEDS_CONFIRMATION';state['pending_node']='scope_mapping';ws.done=True
         checkpoint()
     except _Waiting:pass
+    except CalculationStopped as exc:
+        # Keep the last validated checkpoint. This event carries no PASS,
+        # rejected candidate or evidence against any rule.
+        state['status']='STOPPED'
+        state.pop('error',None)
+        state['events'].append(dict(round=rnd['n'],node='stop',status='STOPPED',
+            result=dict(reason='user_request',item=active_node,message=str(exc))))
     except ProgramError as exc:
         error=str(exc);state['adaptive_diagnostic']=jsonable(exc.diagnostic())
         if adaptive and exc.details.get('local_attempts_exhausted'):
@@ -4760,36 +4767,8 @@ def run_chain(llm,paths,out,*,scenario,period=None,answers=None,resume=True,max_
             details=budget.snapshot() if isinstance(exc,(LLMError,RunBudgetError)) else {}
             request_task=getattr(exc,'request_task',None) or getattr(exc,'prior_program_task',None) or active_node
             details={**details,'request_task':request_task}
-            from bonus_agent.failure import incomplete_usage_context
-            execution_stop_context=incomplete_usage_context(error,details) or {}
-            prior=getattr(exc,'prior_program_diagnostic',None)
-            if prior:
-                details={**details,'prior_program_diagnostic':prior,'prior_program_task':getattr(exc,'prior_program_task',active_node)}
-            if not isinstance(exc,RunBudgetError) and isinstance(exc,LLMError) and (request_failure:=details.get('request_failure')) and request_failure.get('transport_invoked') and not request_failure.get('response_received'):
-                model=request_failure.get('model','模型');cause=request_failure.get('type','请求中断')
-                execution_stop_context={'guidance_version':1,'category':'provider','failure_code':'provider_outcome_unknown',
-                    'title':'模型接口没有返回完整结果；本次未确认的费用和原有核算进度已保留。','item':request_task,
-                    'identified':f"{model} 请求中断（{cause}）：{request_failure.get('message','')}。已调用接口，但服务端是否完成及实际用量未知。预留 {details.get('unconfirmed_reserved_tokens',0)} tokens，不等于已确认费用。",
-                    'cause':'本次是服务响应/请求墙时故障，不等于材料有误，也不证明之前提交的候选已修好。',
-                    'missing':('中断前程序还实际发现：'+str(prior.get('identified',''))+'。仍需修复该确切写法并独立复核。') if prior else '当前节点仍需要有效响应及独立复核。',
-                    'impact':'已通过节点和真实财务决定保留；尚未核验的金额不能发布。',
-                    'advice':'从原检查点继续尚未完成的实际任务。未知请求计入预留，不能无条件自动重发；不需要因接口异常重新上传材料。'}
-                if prior:execution_stop_context['prior_program_diagnostic']=prior
-            if isinstance(exc,RunBudgetError) and getattr(exc,'request_not_sent',False) and ('时间' in error or '剩余' in error and '秒' in error):
-                execution_stop_context={'guidance_version':1,'category':'budget','failure_code':'request_time_preflight',
-                    'title':'本轮可用时间不足以安全发出下一次请求，已保存进度。','item':request_task,
-                    'identified':error,'cause':'发送前的时间保护生效，本次请求未发出；不是模型答错或材料问题。',
-                    'missing':('下一轮仍需处理已确认的程序反例：'+str(prior.get('identified',''))) if prior else '下一节点尚未获得完整响应。',
-                    'impact':'之前通过的合同保留；本次未发送的请求不产生新的模型用量。',
-                    'advice':'在授权的可用时间和累计额度内从现有检查点继续，无需重新计算已通过的部分。'}
-                if prior:execution_stop_context['prior_program_diagnostic']=prior
-            if isinstance(exc,LLMError) and not isinstance(exc,RunBudgetError) and (protocol:=getattr(exc,'protocol_details',None)):
-                details={**details,'actual_output_protocol':protocol}
-                execution_stop_context={'guidance_version':1,'category':'program','failure_code':'model_output_protocol','title':'模型回复没有完整返回；已保留本次实际候选和通过的核验，不是已证实的材料缺失。',
-                    'item':protocol.get('node',active_node),'identified':f"{protocol.get('model','模型')} 本次输入 {protocol.get('input_tokens','未知')} tokens，已返回 {protocol.get('output_tokens','未知')} tokens，实际输出上限 {protocol.get('requested_output_tokens','未知')}；响应结束状态 {protocol.get('finish_reason','未知')}。",
-                    'cause':'回复被长度限制截断或无法解析为完整结构。程序不会执行半截JSON，也不会把缺少审核结论的合同标为通过。',
-                    'missing':'当前最小审核片段仍需要有效、完整的独立判定或有证据的局部修订。','impact':'只影响该节点及实际下游；已完成的无关原文回执和财务确认保留。',
-                    'advice':'保留现有材料；恢复应按实际失败片段缩小请求或调整其可用输出余量，不能通过重新猜规则或略过审核完成。'}
+            from bonus_agent.failure import request_stop_context
+            execution_stop_context,details=request_stop_context(exc,details,active_node)
             if isinstance(exc,RunBudgetError) and error.startswith('达到最大步数'):
                 p=budget.model_step_status(max(0,llm.usage.calls-u0.get('calls',0)));details={**details,'model_request_progress':p,'audit_events':len(steps)}
                 execution_stop_context={'guidance_version':1,'category':'budget','failure_code':'step_budget',

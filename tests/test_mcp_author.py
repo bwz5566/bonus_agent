@@ -99,6 +99,104 @@ def drive(peer, state, run, author):
     pytest.fail("no terminal status")
 
 
+@pytest.mark.parametrize("via", ["mcp", "chat"])
+def test_manual_stop_round_survives_restart_and_only_explicit_resume(tmp_path, via):
+    from bonus_agent import case as cs, commission_revision as revision
+
+    app, key = setup_case(tmp_path, Script("direct"))
+    with TestClient(app, base_url="http://127.0.0.1:8080") as http:
+        peer = Peer(http, key)
+        run = start(peer, tmp_path)
+        cid = run["case_id"]
+        for _ in range(10):
+            node = peer.call("bonus_next_node", **run)
+            if node["status"] != "RUNNING":
+                break
+        assert node["status"] == "AWAITING_AGENT"
+        assert peer.call("bonus_stop", **run)["stopping"]
+        job = app.state.runner.jobs[cid]
+        job.thread.join(30)
+        assert not job.thread.is_alive()
+        out = app.state.store.dir(cid) / "out"
+        saved = cs.load_case(out)
+        state = revision.state_of(saved)
+        assert state["status"] == saved["rounds"][-1]["status"] == job.result == "STOPPED"
+        assert not saved["rounds"][-1]["failure_context"] and not (out / "result.xlsx").exists()
+        assert state["events"][-1]["status"] == "STOPPED"
+        assert not state.get("adaptive_diagnostic")
+        st = peer.call("bonus_status", case_id=cid)
+        assert st["status"] == "STOPPED" and "bonus_resume" in st["next_action"]
+        assert "已按要求停止" in app.state.store.chat(cid)[-1]["text"]
+        # Read the persisted receipt, as after a service restart.
+        app.state.runner.jobs.pop(cid)
+        again = peer.call("bonus_diagnose", case_id=cid)
+        assert again["status"] == "STOPPED" and again["task"]["cancelled"]
+        assert not again["error"] and not again["failure"]
+        assert again["budget"] == st["budget"] and again["task"]["run_id"] == run["run_id"]
+        assert cid not in app.state.runner.jobs
+        peer.call("bonus_submit_node", error=True, **run, node_id=node["node_id"], response={"x": 1})
+        http.post("/login", data=dict(username="ops", password=PW), follow_redirects=False)
+        html = http.get(st["web_url"]).text
+        assert "已按要求停止" in html and "从已保存的进度继续核算" in html
+        assert ">重试</button>" not in html
+        if via == "chat":
+            assert f"name='resume_version' value='{again['version']}'" in html
+            csrf = app.state.store.csrf(http.cookies["bonus_session"])
+
+            def send(version):
+                return http.post(f"/cases/{cid}/chat", follow_redirects=False, data={
+                    "csrf": csrf, "text": "继续核算", "resume_version": version,
+                })
+
+            assert send("outdated").status_code == 409 and cid not in app.state.runner.jobs
+            assert send(again["version"]).status_code == 303
+            next_run = app.state.runner.jobs[cid].run_id
+        else:
+            job = peer.call("bonus_resume", case_id=cid, version=again["version"])
+            assert job["accepted"]
+            next_run = job["run_id"]
+        assert next_run != run["run_id"]
+        resumed, _ = drive(peer, app.state, dict(case_id=cid, run_id=next_run), Script("direct"))
+        assert resumed["status"] == "AWAITING_TOTAL_CONFIRMATION"
+        if via == "chat":
+            assert send(again["version"]).status_code in (303, 409)
+            assert peer.call("bonus_status", case_id=cid)["status"] == "AWAITING_TOTAL_CONFIRMATION"
+        assert not revision.active(revision.load(out))
+        assert not (out / "result.xlsx").exists()
+
+
+def test_old_cancel_needs_matching_attempt_and_real_failure_wins():
+    from bonus_agent.case_service import stopped_round
+
+    msg = "已停止等待外部 Agent，保留已验收的节点。"
+    last = dict(n=4, status="FAILED", error=msg)
+    fixed = dict(status="FAILED", attempt_run_id="stop", attempt_round=4, error=msg)
+    task = dict(run_id="stop", cancelled=True, phase="calculation", status="done", result="FAILED")
+    assert stopped_round(last, fixed, task)
+    for bad in (dict(run_id="other"), dict(cancelled=False), dict(phase="approval"), dict(status="failed")):
+        assert not stopped_round(last, fixed, {**task, **bad})
+    assert not stopped_round(dict(last, n=3), fixed, task)
+    assert not stopped_round(last, {}, task)
+    for error in ("未及时收到外部 Agent 的节点答复，已暂停。", "无法绑定公式。", msg + "另有错误"):
+        assert not stopped_round(dict(last, error=error), dict(fixed, error=error), task)
+
+
+def test_real_worker_pause_survives_cancel_during_slot_reacquisition():
+    from types import SimpleNamespace
+    from bonus_agent.external_author import NodeChannel, worker_pause_message
+    from bonus_agent.llm import CalculationStopped, RunBudgetError
+
+    job = SimpleNamespace(run_id="run", cancel=False)
+    runner = SimpleNamespace(_progress=lambda *a: None)
+    channel = NodeChannel(runner, job)
+    channel.response = RunBudgetError(worker_pause_message("usage_unknown"))
+    runner.slots = SimpleNamespace(release=lambda: None, acquire=lambda: setattr(job, "cancel", True))
+    with pytest.raises(RunBudgetError) as caught:
+        channel.request("award/goal", "read", {}, None)
+    assert not isinstance(caught.value, CalculationStopped)
+    assert str(caught.value) == worker_pause_message("usage_unknown")
+
+
 def test_external_author(tmp_path):
     checker = Script("direct")
     app, key = setup_case(tmp_path, checker)

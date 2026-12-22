@@ -118,6 +118,35 @@ def read_job(store, cid):
     return saved
 
 
+def stopped_round(last, fixed, task):
+    """Recognize a recorded stop, including pre-STOPPED external runs.
+
+    For an old run, require both the runner receipt and the saved execution
+    identity. Neither a stale cancellation flag nor untrusted text suffices.
+    """
+    if last.get("status") == "STOPPED":
+        return True
+    return bool(
+        fixed and last.get("status") == fixed.get("status") == task.get("result") == "FAILED"
+        and task.get("status") == "done" and task.get("phase") == "calculation"
+        and task.get("cancelled") is True and task.get("run_id")
+        and fixed.get("attempt_run_id") == task["run_id"]
+        and last.get("n") and fixed.get("attempt_round") == last["n"]
+        and last.get("error") == fixed.get("error")
+        and last.get("error") in (
+            "已停止等待外部 Agent，保留已验收的节点。", "已手动停止，保存已验收节点",
+        )
+    )
+
+
+def pending_author_notice(meter):
+    reserved = (meter or {}).get("reserved")
+    if not reserved:
+        return ""
+    return (f"上次编制仍有 {reserved:,} tokens 预留未结算，未启动新任务。"
+            "请等原编制进程回传用量。若一直没有回执，请先核对账单。")
+
+
 def material_inventory(directory: Path) -> list[dict]:
     """The same active inputs as the runner, without isolated reference answers."""
     from bonus_agent.material_roles import active_material_paths

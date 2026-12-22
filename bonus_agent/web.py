@@ -45,6 +45,7 @@ from bonus_agent import commission_revision as cr
 from bonus_agent.failure import diagnosis_items, explain as explain_failure, retryable, to_text
 from bonus_agent.case_service import (
     CaseService, effective_settings, save_job, WEB_CASE_SCENARIOS,
+    stopped_round, pending_author_notice,
     safe_name, norm_period, load_questions, _waiting_questions, inactive_question, pending_materials,
 )
 from bonus_agent.case_preflight import PeriodMaterialChanged, check_period_files, settings_explanation
@@ -263,7 +264,7 @@ def _unfinished(out: Path) -> bool:
     """还没有完成过的案卷，或最近一轮失败 / 中断：财务发的文字应当作为说明接着处理，而不是只回答问题。"""
     case = cs.load_case(out)
     rounds = (case or {}).get("rounds") or []
-    return not rounds or rounds[-1].get("status") in (None, "FAILED")
+    return not rounds or rounds[-1].get("status") in (None, "FAILED", "STOPPED")
 
 
 
@@ -609,7 +610,9 @@ def create_app(root: str | Path, llm_factory: Callable[[], object], *, max_paral
         fixed_saved=cr.state_of(case)
         dispatch = bool(agent and agent.agent_dispatch)
         external = m.get("controller") == "external"
-        saved_failure=current_failure_context(last, fixed_saved, dispatch=dispatch and external)
+        stopped = (not busy and last.get('status') in ('FAILED', 'STOPPED') and not (job and job.status == 'failed')
+                   and stopped_round(last, fixed_saved, service.task(cid)))
+        saved_failure=None if stopped else current_failure_context(last, fixed_saved, dispatch=dispatch and external)
         revision=cr.active(cr.load(out)) if fixed_saved else None
         current_issue=''
         pending_confirmations=None
@@ -629,7 +632,8 @@ def create_app(root: str | Path, llm_factory: Callable[[], object], *, max_paral
                     current_issue='本版总额复核回执或金额凭据不完整，需要重新核验后确认。'
         live = _display_checkpoint(out)
         progress = _newer_progress(live, case, (revision or {}).get('id', ''))
-        info = f"<p>{status_text({'rounds': [progress]} if progress else case)}</p>"
+        shown = progress or (dict(last,status="STOPPED") if stopped else None)
+        info = f"<p>{status_text({'rounds': [shown]} if shown else case)}</p>"
         if progress:
             info += (f"<p>最近一次保存进度是 {e(progress['saved_at'])}。当前网页服务没有正在执行的任务。"
                      "继续时会先核对材料、答复和已保存的步骤。</p>")
@@ -637,7 +641,7 @@ def create_app(root: str | Path, llm_factory: Callable[[], object], *, max_paral
             info += '<p class="warn">当前核算设置需确认；下一次计算不会在确认前发送模型请求。以下保留已有轮次的状态。</p>'
         if role_wait:info+='<p class="warn">当前有实际材料用途或文件待核对；确认前不发送模型请求。</p>'
         if current_issue:info+=f"<p class='warn'>{e(current_issue)} 历史文件可查看，不是当前有效交付。</p>"
-        if not busy and not current_issue and fixed_saved and fixed_saved.get('status')=='FAILED':
+        if not busy and not stopped and not current_issue and fixed_saved and fixed_saved.get('status')=='FAILED':
             diagnostic=fixed_saved.get('adaptive_diagnostic') or {}
             if diagnostic.get('owner')=='export' and fixed_saved.get('receipts',{}).get('settlement_review',{}).get('status')=='PASS':
                 from bonus_agent.commission_revision import approval_matches
@@ -647,7 +651,7 @@ def create_app(root: str | Path, llm_factory: Callable[[], object], *, max_paral
             info += f"<p class='mut'>方案概述：{e(last['summary'])}</p>"
         failed = (job.status == "failed" if job and not busy else False) or (last.get("status") == "FAILED" and not busy)
         failure_view = None
-        if not busy and (last.get("error") or (job and job.status == "failed")):
+        if not busy and not stopped and (last.get("error") or (job and job.status == "failed")):
             error = (job.message if job and job.status == "failed" else "") or last.get("error", "")
             saved = saved_failure if error == last.get('error') else None
             x = explain_failure(error, workspace=(case or {}).get('workspace'), diagnosis=saved)
@@ -706,6 +710,7 @@ def create_app(root: str | Path, llm_factory: Callable[[], object], *, max_paral
             reports=reports_for_case(out,case)
             preferred_report=next((entry for entry in reports if entry['current'] and not current_issue and not delivery_issue),None)
         upload_pending = None if role_wait or busy else pending_materials(d, m)
+        resume_version = None
         action = ''
         if busy:
             action = '<p>智能体正在处理，已完成的部分会保存。</p>'
@@ -753,6 +758,17 @@ def create_app(root: str | Path, llm_factory: Callable[[], object], *, max_paral
                               '<button>核对空白栏并继续核算</button>', csrf)
             else:
                 action = f'<p>有 {len(waiting_questions)} 个待回答事项。<a href="#questions">查看问题和材料依据</a>，全部答完后可以直接继续核算。</p>'
+        elif stopped and editor and not waiting_questions:
+            try:
+                notice = pending_author_notice(service.budget(cid).get("author_meter"))
+            except (OSError, ValueError):
+                notice = "暂时无法核对上次用量，请先检查用量记录。"
+            if notice:
+                action = f"<p class='warn'>{e(notice)}</p>"
+            else:
+                action = form(f'/cases/{cid}/run', '<button>从已保存的进度继续核算</button>', csrf)
+                if fixed_saved:
+                    resume_version = service.version(cid)
         elif editor and failed:
             repeated=bool(failure_view and (failure_view.get('diagnosis') or {}).get('retry_blocked'))
             button='检查修复版本后续跑' if repeated else '重试'
@@ -782,7 +798,7 @@ def create_app(root: str | Path, llm_factory: Callable[[], object], *, max_paral
         if action:
             if f'/cases/{cid}/run' in action:
                 tag = f"action='/cases/{cid}/run'"
-                proof = f"<input type='hidden' name='run_version' value='{service.version(cid)}'>"
+                proof = f"<input type='hidden' name='run_version' value='{resume_version or service.version(cid)}'>"
                 action = action.replace(tag+'>', tag+'>'+proof)
             parts.append(f"<section class='action-panel' id='next-action'><h2>下一步操作</h2>{action}</section>")
         if fixed_saved and not busy and not current_issue and last.get('status') in ('AWAITING_TOTAL_CONFIRMATION','OK'):
@@ -898,7 +914,8 @@ def create_app(root: str | Path, llm_factory: Callable[[], object], *, max_paral
                 msgs+=f"<div class='msg agent'><div class='mut'>系统 · 材料原件检查</div><div class='bubble'>{e(notice)}</div></div>"
         if busy and job and job.steps:
             msgs += "<div class='msg agent'><div class='bubble mut'>正在处理……</div></div>"
-        box = form(f"/cases/{cid}/chat", "<textarea name='text' rows='3' placeholder='直接问结果（如：E001 的季度奖怎么算的？），"
+        resume_proof = f"<input type='hidden' name='resume_version' value='{resume_version}'>" if resume_version else ''
+        box = form(f"/cases/{cid}/chat", resume_proof + "<textarea name='text' rows='3' placeholder='直接问结果（如：E001 的季度奖怎么算的？），"
                                          "让智能体修改（如：华东区域系数改为 1.05），或者附上材料并说明'></textarea>"
                                          "<p><input type='file' name='files' multiple> <label class='mut'><input type='checkbox' "
                                          "name='expected' value='1'> 附件是期望结果（只用于核对，不交给智能体）</label></p>"
@@ -1316,6 +1333,15 @@ def create_app(root: str | Path, llm_factory: Callable[[], object], *, max_paral
                     return back(cid, '已保存上传的原件。请先确认材料清单，再开始核算。')
                 runner.start(cid, u["display"], instruction=None if fixed else text or None)
             elif fixed:
+                # A standalone resume command is never a financial objection,
+                # a business answer or approval of the amount on screen.
+                if re.fullmatch(r'(?:请)?(?:继续(?:核算|计算|运行)?|从上次继续|续跑|运行下一轮)[。！!]*', text):
+                    version = f.get('resume_version')
+                    if not version or not stopped_round(obj['rounds'][-1], fixed, service.task(cid)):
+                        return back(cid, '请查看「下一步操作」。未修改口径、确认总额或启动新任务。')
+                    response = start_next_round(cid, case_dir(cid), u, expected=version)
+                    store.chat_add(cid, 'user', u['display'], text)
+                    return response
                 store.chat_add(cid,'user',u['display'],text)
                 if cr.is_explanation(text):
                     reply=cr.explanation(out,obj,text)

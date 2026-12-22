@@ -14,7 +14,9 @@ from bonus_agent.case_service import (
     _waiting_questions,
     material_inventory,
     norm_period,
+    pending_author_notice,
     pending_materials,
+    stopped_round,
 )
 from bonus_agent.infra.atomic import write_text
 from bonus_agent.material_roles import material_role_report
@@ -454,6 +456,9 @@ class AgentCases:
         if running:
             if dispatched:
                 result["worker_attached"] = bool(getattr(job, "worker_id", None))
+            if job.cancel:
+                return dict(result, status="RUNNING", progress="正在停止，等待当前步骤结束。",
+                            next_action="已收到停止请求，请等待保存完成。不要再领取或提交节点。")
             if pending:
                 return dict(
                     result,
@@ -510,6 +515,8 @@ class AgentCases:
         if summary := experience_summary(obj):
             result["experience"] = summary
         state = last.get("status", "READY")
+        if stopped_round(last, fixed, task):
+            state = "STOPPED"
         revision = cr.active(cr.load(out))
         waiting = _waiting(out, obj, meta)
         if not waiting and (failed := _failed_checkpoint(out, task, obj, revision, meta.get("period"))):
@@ -553,7 +560,7 @@ class AgentCases:
             state = "INTERRUPTED"
         elif state == "NEEDS_CONFIRMATION":
             state = "READY_TO_RESUME"
-        elif task.get("status") == "failed" and state == "READY":
+        elif task.get("status") == "failed" and state in ("READY", "STOPPED"):
             state = "FAILED"
         next_action = {
             "OK": "金额已核验。查询结果或下载底稿时会再次核对交付文件。",
@@ -564,6 +571,12 @@ class AgentCases:
             "FAILED": "先查看诊断和证据，避免重复提交相同尝试。",
             "INTERRUPTED": "上次作业中断，可从已保存的检查点继续。",
         }.get(state, "从当前材料和已保存的节点开始或继续。")
+        if state == "STOPPED":
+            result["stop_reason"] = "user_request"
+            next_action = "已按要求停止，进度已保存。" + (
+                pending_author_notice(result["budget"].get("author_meter"))
+                or "只有用户明确要求继续时，才用当前版本调用 bonus_resume。"
+            )
         if state == "OK":
             result["delivery"] = self.service.delivery(cid, obj, version=result["version"])
             if result["delivery"]["status"] == "UNVERIFIED":
@@ -620,8 +633,8 @@ class AgentCases:
                 )
                 if status["status"] not in allowed or status.get("pending"):
                     raise ValueError(status["next_action"])
-                if status["budget"].get("author_meter", {}).get("reserved"):
-                    raise ValueError("上一笔编制请求用量尚未核实，未启动新任务。请用原编制进程核对回执。")
+                if notice := pending_author_notice(status["budget"].get("author_meter")):
+                    raise ValueError(notice)
                 if status["budget"].get("combined", {}).get("remaining") == 0:
                     raise ValueError("编制和核算服务合计可用额度已用完，请先核对本案用量。")
                 if status["budget"].get("remaining") == 0:
@@ -741,6 +754,8 @@ class AgentCases:
                     self.store.audit(cid, user, "提交答复建议，等待用户选择", question=q["id"])
                 return dict(status="USER_REVIEW_REQUIRED", web_url=status["web_url"] + "#questions")
             if operation == "diagnose":
+                if status["status"] == "STOPPED":
+                    return dict(error="", failure={}, quality=(cr.state_of(obj) or {}).get("source_quality", {}), **status)
                 if "unsaved_error" in status:
                     return dict(
                         error=status["unsaved_error"],

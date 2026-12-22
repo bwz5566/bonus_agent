@@ -12,7 +12,7 @@ from typing import Callable, Iterable, TYPE_CHECKING
 from bonus_agent import case as cs
 from bonus_agent.adaptive_limits import DEFAULT_MODEL_STEPS, MAX_STEP_CONTINUATIONS, DEFAULT_JOB_SECONDS
 from bonus_agent.case_preflight import check_period_files, settings_explanation
-from bonus_agent.case_service import effective_settings, pending_materials, save_job
+from bonus_agent.case_service import effective_settings, pending_author_notice, pending_materials, save_job
 from bonus_agent.commission_revision import now
 from bonus_agent.failure import retryable, to_text
 from bonus_agent.material_roles import (active_material_paths, material_role_report,
@@ -177,6 +177,15 @@ class Runner:
         with self.gate(cid):
             if self.running(cid):
                 raise RuntimeError("这个案卷正在运行，请等本轮结束")
+            # Do this before replacing task.json, also for a browser retry
+            # or chat instruction while the last worker is settling a call.
+            from bonus_agent.author_meter import read_meter
+            try:
+                notice = pending_author_notice(read_meter(self.store.dir(cid) / ".model_budget" / "author.json"))
+            except ValueError as exc:
+                raise RuntimeError(str(exc)) from exc
+            if notice:
+                raise RuntimeError(notice)
             if phase == 'calculation' and pending_materials(self.store.dir(cid), self.store.meta(cid)) is not None:
                 raise RuntimeError("请先核对本批材料清单并确认已传齐。未启动核算。")
             job = Job(cid, user, phase=phase, message=message)
@@ -442,6 +451,7 @@ class Runner:
                         (hist / "expected_check.txt").write_text(text, encoding="utf-8")
             job.status, job.result = "done", ar.status
             job.message = {"OK": "已出结果，请核对", "NEEDS_CONFIRMATION": f"有 {len(ar.pending)} 个问题等答复，本轮不出结果",
+                           "STOPPED": "已按要求停止，已保存核算进度",
                            "AWAITING_TOTAL_CONFIRMATION":"总额已独立复核，等待财务确认后继续人员分配",
                            "AWAITING_REVIEW":"独立复核未完成，已保留工作区；恢复复核后才能继续"
                            }.get(ar.status, f"未完成：{ar.error}")

@@ -74,6 +74,19 @@ def launch(tmp_path,script):
     return run,out
 
 
+def test_stop_does_not_mark_a_rule_as_failed_or_consume_a_repair(tmp_path):
+    script=Script("direct")
+    run,out=launch(tmp_path,script)
+    stopped=run(should_stop=lambda: True)
+    assert stopped.status=="STOPPED" and not stopped.failure_context
+    assert not stopped.results and not script.calls and not (out/"result.xlsx").exists()
+    state=revision.state_of(cs.load_case(out))
+    assert not state.get("adaptive_diagnostic") and state["events"][-1]["status"]=="STOPPED"
+    assert state["events"][-1]["result"]["reason"]=="user_request"
+    assert not (out/"总额预核算.xlsx").exists()
+    assert run().status=="AWAITING_TOTAL_CONFIRMATION"
+
+
 def test_review_separates_bound_rows_from_previews_and_group_count(tmp_path):
     class Capture(Script):
         def chat(self,messages):

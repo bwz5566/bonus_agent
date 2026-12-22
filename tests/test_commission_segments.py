@@ -75,7 +75,8 @@ def test_person_rounding_occurs_after_exact_cumulative_contributions():
     with pytest.raises(ProgramError,match='舍入时点'):combine_settlements(branches,basis)
 
 
-def test_formal_runner_partitions_rule_versions_then_uses_one_real_parent_approval(tmp_path):
+@pytest.mark.parametrize('manual_stop',[False,True])
+def test_formal_runner_partitions_rule_versions_then_uses_one_real_parent_approval(tmp_path,manual_stop):
     import json
     from types import SimpleNamespace
     from openpyxl import load_workbook
@@ -94,9 +95,13 @@ def test_formal_runner_partitions_rule_versions_then_uses_one_real_parent_approv
     business_scope={'organization':'第二事业群/工程部','award':'提成奖','mode':'configured'}
     scenario=SimpleNamespace(id='fictional',execution=ADAPTIVE_MODE,files=[],rule_store=rule_store,business_scope=business_scope)
     contract=Contracts();contract.bad_gross=False;contract.plan['population']['keys'].insert(0,'month')
-    def run():
+    def run(**kwargs):
         llm=FakeLLM(contract.primary,name='fixture-flash');llm.checker_llm=FakeLLM(contract.reviewer,name='fixture-pro')
-        return run_agent(llm,files,tmp_path/'out',scenario=scenario,period='2027-01~2027-02',max_steps=500)
+        return run_agent(llm,files,tmp_path/'out',scenario=scenario,period='2027-01~2027-02',max_steps=500,**kwargs)
+    if manual_stop:
+        stopped=run(should_stop=lambda: True)
+        assert stopped.status=='STOPPED' and not stopped.failure_context and not stopped.results
+        assert rv.state_of(cs.load_case(tmp_path/'out'))['events'][-1]['status']=='STOPPED'
     first=run();assert first.status=='AWAITING_TOTAL_CONFIRMATION',first.error
     out=tmp_path/'out';state=rv.state_of(cs.load_case(out));assert len(state['segment_records'])==2
     assert state['business_scope']==business_scope

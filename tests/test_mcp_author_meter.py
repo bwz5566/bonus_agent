@@ -150,6 +150,12 @@ def test_late_settlement_only_clears_its_own_reservation_without_resuming(claime
     stopped = peer.call("bonus_status", case_id=cid)
     assert "预留 2,000" in peer.http.get(f"/cases/{cid}").text
     peer.call("bonus_resume", case_id=cid, version=stopped["version"], error=True)
+    csrf = state.store.csrf(peer.http.cookies["bonus_session"])
+    response = peer.http.post(f"/cases/{cid}/run", data={"csrf": csrf}, follow_redirects=False)
+    assert response.status_code == 409 and "未结算" in response.text
+    assert state.runner.jobs[cid] is job
+    assert stopped["status"] == "STOPPED" and "未结算" in stopped["next_action"]
+    assert "从已保存的进度继续核算" not in peer.http.get(f"/cases/{cid}").text
     settle = dict(reserve, stage="settle", reserved=0, used=270)
     peer.call(TOOL, error=True, **dict(settle, case_id=other["case_id"]))
     assert not path.with_name("author.json").exists()
@@ -159,9 +165,11 @@ def test_late_settlement_only_clears_its_own_reservation_without_resuming(claime
     assert peer.call(TOOL, **settle) == settled
     after = peer.call("bonus_status", case_id=cid)
     assert after["status"] == stopped["status"] and after["task"]["run_id"] == keys["run_id"]
+    assert "bonus_resume" in after["next_action"]
     assert state.runner.jobs[cid] is job and not job.thread.is_alive()
     assert after["budget"]["combined"]["reserved_tokens"] == 0
     assert after["budget"]["combined"]["remaining"] == after["budget"]["remaining"] - 270
     page = peer.http.get(f"/cases/{cid}").text
     assert "编制 270" in page and "预留 0" in page
+    assert "从已保存的进度继续核算" in page
     assert f"合计剩余 {after['budget']['combined']['remaining']:,}" in page
