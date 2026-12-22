@@ -34,6 +34,10 @@ def _direct_totals(settlement):
     return {label:key for label,key in DIRECT_TOTALS.items() if key!='pending'}
 
 
+def _person_rounding(formula):
+    return dict(when='after_sum',digits=formula['digits'],rules=list(formula.get('rounding_sources',[])))
+
+
 def direct_delivery(formula,*,settlement=None):
     """Describe the same post-approval rows the writer and verifier consume."""
     owner=formula['person']
@@ -41,7 +45,7 @@ def direct_delivery(formula,*,settlement=None):
     deductions=' - '.join(label for label,key in totals.items() if key!='residual')
     return {
         '逐笔归属':'按计算明细中的人员标识直接归属，已登记的人员修订按本版记录执行。',
-        '人员汇总':dict(group_by=owner,field=formula['metrics'][owner]['label'],
+        '人员汇总':dict(group_by=owner,field=formula['metrics'][owner]['label'],rounding=_person_rounding(formula),
                      expression=formula['metrics'][owner]['expr'],digits=formula['digits'],
                      method='按文本人员标识累计各对象归属原值，累计后按规定精度对绝对值四舍五入再恢复符号。明细主键只用于核算对象。'),
         '核算汇总':dict(rows=list(totals),
@@ -127,6 +131,8 @@ def check_direct_allocations(program,basis,formula,settlement,overrides):
     _checked(formula.get('person') and not settlement.get('summary_only')
              and rules.get('when')=='after_sum' and rules.get('digits')==digits,
              '本次直接归属应先按人累计原值，再按规定精度舍入。')
+    if 'rounding_sources' in formula:
+        _checked(rules==_person_rounding(formula),'人员舍入依据和总额确认前核对的版本不一致。')
     changes=program.recipient_revisions(basis,{'direct':{'label':'直接归属'}},overrides)
     expected={}
     owners={}
@@ -215,7 +221,7 @@ def settle(program,basis,formula,overrides):
               pairs=[{'name':'recipient'}],missing_share='single',default_share=1,missing='error',
               duplicates='error',rules=rules)
     role=dict(label='直接归属',rate=1,recipients=spec,rules=rules)
-    rounding=dict(when='after_sum',digits=formula['digits'],rules=formula['sources'])
+    rounding=_person_rounding(formula)
     result=program.settlement(dict(roles={'direct':role},rounding=rounding,rules=rules),
                               basis=basis,overrides=overrides,exact_records=True)
     # Each recipient was rounded once from exact contributions. A difference
@@ -297,7 +303,13 @@ def tables(ev,state,basis,settlement):
         yield '逐笔归属',[['核算对象','人员标识','姓名','份额','原值','依据'],
             *[[r['project'],r['person_id'],r['name'],r['share'],r['raw'],_display_source(r,references,basis)]
               for r in settlement['rows']]],None
+    rounding=[]
+    if 'rounding_sources' in plan:
+        stage='合计及人员各自累计后' if plan.get('person') else '分项及合计各自汇总后'
+        rounding=[['rounding','汇总舍入',f'{stage}四舍五入至 {digits} 位小数',
+                   ', '.join(plan['rounding_sources']) or '未单列原文依据']]
     yield '规则和公式',[['编号','名称','表达式','依据编号'],['where','纳入条件',plan['where'],', '.join(plan['sources'])],
+        *rounding,
         *[[k,v['label'],v['expr'],', '.join(v['sources'])] for k,v in plan['metrics'].items()],
         *[['check',v['message'],v['expr'],', '.join(v['sources'])] for v in plan.get('checks',[])]],None
     sources=[['依据编号','文件与位置','实际内容']]

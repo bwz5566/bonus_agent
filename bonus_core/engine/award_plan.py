@@ -428,7 +428,7 @@ def _output_dependencies(program, outputs):
 def build(inputs, plan, period, evidence):
     """Validate the entire graph before evaluating it on any material rows."""
     contract(plan,required=('main','keys','where','metrics','outputs','digits','sources'),
-             optional=('person','checks'),label='核算计划')
+             optional=('person','checks','rounding_sources'),label='核算计划')
     main=plan['main']
     require(isinstance(main,str) and main in inputs.datasets,'找不到指定的主表。',owner='scope_mapping')
     def check_refs(refs):
@@ -436,6 +436,12 @@ def build(inputs, plan, period, evidence):
                 f'请引用案卷中真实的规则编号。当前引用为 {str(refs)[:150]}。')
         return list(dict.fromkeys(refs))
     refs=check_refs(plan['sources'])
+    rounding=plan.get('rounding_sources',[])
+    require(isinstance(rounding,list) and all(
+                isinstance(r,str) and r not in inputs.datasets and isinstance(evidence,dict)
+                and isinstance(evidence.get(r),str) and evidence[r].strip() for r in rounding)
+            and len(set(rounding))==len(rounding),
+            'rounding_sources 需逐项引用本批实际的舍入原文或答复编号，不得重复或引用数据表。没有单独依据时填空数组。')
     keys=plan['keys']
     require(isinstance(keys,list) and keys and all(isinstance(k,str) and k in inputs.datasets[main].fields for k in keys),
             '请指定主表中的唯一键列。逐行计算时使用 ROW。',owner='scope_mapping')
@@ -476,9 +482,13 @@ def build(inputs, plan, period, evidence):
     if person is not None:
         require(isinstance(person,str) and person in metrics,'人员归属请引用真实的人员标识指标。')
     amount=[{'ref':k} for k in outs]
-    metrics['_sum']=dict(label='奖金合计',expr=amount[0] if len(amount)==1 else op('add',*amount),rules=refs)
+    # Preserve old signed plans on replay. Newly compiled totals cite their
+    # components and precision, separately from the population predicate.
+    total_rules=list(dict.fromkeys(r for k in outs for r in metrics[k]['rules'])) if 'rounding_sources' in plan else refs
+    metrics['_sum']=dict(label='奖金合计',expr=amount[0] if len(amount)==1 else op('add',*amount),rules=total_rules)
     funds=dict(total='_sum',payable='_sum',alloc='_sum',destinations={},
-               labels={'total':'奖金合计','alloc':'本期核算金额'},summary_digits=plan['digits'],rules=refs)
+               labels={'total':'奖金合计','alloc':'本期核算金额'},summary_digits=plan['digits'],
+               rules=list(dict.fromkeys(total_rules+rounding)))
     checks=[]
     require(isinstance(plan.get('checks',[]),list),'核对要求须为列表。')
     for i,c in enumerate(plan.get('checks',[])):

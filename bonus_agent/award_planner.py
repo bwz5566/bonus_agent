@@ -57,13 +57,16 @@ INPUT_SCOPE = ('main_input 是筛选前的主表绑定值，count 是全部绑�
 
 
 def _formula_brief(goal):
-    schema = dict(where='行级条件', sources=['R1'],
+    schema = dict(where='行级条件', sources=['R1'], rounding_sources=[],
                   metrics={'amount':dict(label='奖金项名称', expr='金额表达式', sources=['R1'])},
                   outputs=['amount'], digits=2, checks=[])
     if goal['mode']=='direct':
         schema['metrics']['owner']=dict(label='人员标识', expr='文本标识表达式', sources=['R1'])
         schema['person']='owner'
-    return FORMULA.replace('<schema>',json.dumps(schema, ensure_ascii=False, separators=(',', ':'))) + '\n' + INPUT_SCOPE
+    return (FORMULA.replace('<schema>',json.dumps(schema, ensure_ascii=False, separators=(',', ':')))
+            + '\n顶层 sources 仅对应 where。rounding_sources 只列决定最终汇总精度或人员舍入时点的原文或答复 ID。'
+              '没有单独依据时填空数组，不能借用数据表或筛选条件。明细 round 的依据放在对应指标内。'
+            + '\n' + INPUT_SCOPE)
 
 
 def _output_keys(formula,expected):
@@ -321,7 +324,7 @@ def _additions_verified(data, response):
 
 
 def _trial(inputs, binding, goal, result, period, refs):
-    contract(result,required=('where','sources','metrics','outputs','digits'),optional=('person','checks'),label='计算步骤')
+    contract(result,required=('where','sources','metrics','outputs','digits'),optional=('person','checks','rounding_sources'),label='计算步骤')
     plan=dict(result,main=binding['main'],keys=binding['keys'])
     require(not plan.get('person') or goal['mode']=='direct',
             '公式要求列出个人金额，但交付目标只包含汇总。请按原文确认是否要按工号或姓名列出人员金额。',stage='goal')
@@ -384,6 +387,10 @@ def replay_settlement(catalog,saved,roster,period,*,basis=None,overrides=()):
             '本次复算的明细与已核验金额不符。',owner='roster')
     settlement=settle(program,current,formula,overrides)
     if parts['goal']['mode']=='direct':
+        if 'rounding_sources' not in formula:
+            # Only historical replay reproduces the old receipt byte-for-byte.
+            # Its filter citations must never become guidance for new work.
+            settlement['rounding']['rules']=formula['sources']
         check_direct_allocations(program,current,formula,settlement,overrides)
     return program,current,settlement,obligations
 
@@ -623,6 +630,8 @@ class AwardPlanner:
                 if fresh:
                     result=attach_award_units(result)
             elif stage=='formula' and fresh:
+                # A missing citation is not a reference to the population filter.
+                result={'rounding_sources':[],**result}
                 if keys:=_output_keys(result,data.get('goal',{}).get('outputs',[])):
                     self.event('award/formula/指标对应',True,dict(
                         message='奖金项名称与计算指标逐项唯一对应，使用对应的变量名继续试算。',
@@ -687,8 +696,8 @@ class AwardPlanner:
         protocol=REVIEW
         if node=='basis_review':
             protocol+='\nformula.digits 仅指定汇总精度，不改变明细。请核对原文与实际表达式中的 round、试算原值和汇总结果。若明细舍入有误，指出具体表达式和受影响金额。'
-        if node=='award/coverage':
-            protocol+='\n原表取数有误才退回 binding，并在顶层给出 change 为 main、keys、add 或 type。add 和 type 要给出真实列 field 如 S1.B。程序生成的对账行不可当作原表列。'
+            protocol+='\n确认前核对 rounding_sources 是否与最终精度及人员汇总时点的原文一致。若缺少已有依据或引用错误，退回 formula。无原文且不同口径会改变金额时提问。'
+        protocol+='\n原表取数有误才退回 binding，并在顶层给出 change 为 main、keys、add 或 type。add 和 type 要给出真实列 field 如 S1.B。舍入规则不属于原表列。'
         if data.get('addition_checks'):
             protocol+='\naddition_checks 发现上游金额base和从它算出的derived被同时加进奖金。先独立读原文判断两笔是否都应计入。仅展示、参与计算不能证明两笔应相加。若只有下游金额计奖，返回REVISE、redo为goal，保留base为明细指标。只有条款明确两笔同时计奖才可PASS。逐项返回checked_additions，如 {"a1":{"decision":"both_payable","source":"R1","quote":"含两项名称且明确两笔同时计入的连续原话"}}。也可引用本批已经确认的答复。'
         if expected_total is not None:
@@ -714,7 +723,7 @@ class AwardPlanner:
                 if response.get('status')=='REVISE':
                     target=response.get('redo',stage)
                     require(isinstance(target,str) and target in OWNER and target in self.cache,'请指出实际责任节点。')
-                    if node=='award/coverage' and target=='binding':
+                    if target=='binding':
                         self._binding_change(response,review=True)
                     self._repair(target,self.cache[target]['result'],response)
                 require(response.get('status')=='PASS' and not any(response.get(k) for k in

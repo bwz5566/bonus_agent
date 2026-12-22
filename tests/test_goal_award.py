@@ -273,6 +273,84 @@ def test_award_financial_formulas_follow_exact_rows_and_keep_the_approved_snapsh
     assert proof['verified_formulas']>=17 and proof['frozen_metrics']==0
 
 
+@pytest.mark.parametrize('evidence',[None,[],['R2']])
+def test_direct_rounding_does_not_inherit_filter_evidence(tmp_path,evidence):
+    class Separate(Script):
+        def respond(self,node,data):
+            answer=super().respond(node,data)
+            if node=='award/goal':
+                answer['rules']=['R1','R2']
+            if node=='award/formula':
+                answer.update(where="S1.A != 'X'",sources=['S1','R1'])
+                answer['metrics']['award']['expr']='S1.B * 0.1'
+                if evidence is not None:answer['rounding_sources']=evidence
+            if node=='basis_review':self.proposed=data['actual_delivery']
+            if node=='settlement_review':self.actual=data['result']['rounding']
+            return answer
+
+    script=Separate('direct')
+    run,out=launch(tmp_path,script)
+    last='按人合计后四舍五入到分。' if evidence else '直接归属负责人。'
+    (tmp_path/'口径.txt').write_text('剔除单号X，每条计奖额乘10%，包含冲减。\n'+last,encoding='utf8')
+    result=run()
+    assert result.status=='AWAITING_TOTAL_CONFIRMATION',result.error
+    state=revision.state_of(cs.load_case(out))
+    cs.confirm_totals(out,'其他奖·试制奖',revision.receipt_token(state),'虚构验收')
+    result=run()
+    assert result.status=='OK',result.error
+    assert script.actual==dict(when='after_sum',digits=2,rules=evidence or [])
+    assert script.proposed['after_confirmation']['人员汇总']['rounding']==script.actual
+    for filename in ('总额预核算.xlsx','result.xlsx'):
+        book=load_workbook(out/filename,read_only=True,data_only=True)
+        try:
+            rows={row[0]:row for row in book['规则和公式'].values}
+            assert rows['where'][-1]=='S1, R1'
+            assert rows['rounding'][-1]==('R2' if evidence else '未单列原文依据')
+        finally:book.close()
+
+
+@pytest.mark.parametrize('wrong',[['S1'],['R404'],'R1',['R1','R1']])
+def test_invented_or_data_only_rounding_evidence_returns_to_formula(tmp_path,wrong):
+    class Repair(Script):
+        def respond(self,node,data):
+            answer=super().respond(node,data)
+            if node=='award/formula':
+                answer['metrics']['award']['expr']='S1.B * 0.1'
+                answer['rounding_sources']=['R1'] if 'correct' in data else wrong
+            return answer
+    script=Repair('direct')
+    run,out=launch(tmp_path,script)
+    result=run()
+    assert result.status=='AWAITING_TOTAL_CONFIRMATION',result.error
+    assert script.calls.count('award/formula')==2
+    assert script.calls.count('award/binding')==script.calls.count('basis_review')==1
+
+
+@pytest.mark.parametrize('review',['basis_review','settlement_review'])
+def test_review_needs_a_physical_change_before_discarding_columns(tmp_path,review):
+    class Review(Script):
+        def respond(self,node,data):
+            answer=super().respond(node,data)
+            if node=='award/formula':
+                answer['metrics']['award']['expr']='S1.B * 0.1'
+                answer['rounding_sources']=['R1']
+            if node==review:
+                if self.calls.count(node)==1:
+                    return dict(status='REVISE',redo='binding',reason='需要核对汇总舍入依据。')
+                self.feedback=data.get('invalid_previous_response',{})
+            return answer
+    script=Review('direct')
+    run,out=launch(tmp_path,script)
+    result=run()
+    assert result.status=='AWAITING_TOTAL_CONFIRMATION',result.error
+    state=revision.state_of(cs.load_case(out))
+    cs.confirm_totals(out,'其他奖·试制奖',revision.receipt_token(state),'虚构验收')
+    result=run()
+    assert result.status=='OK',result.error
+    assert script.calls.count('award/formula')==script.calls.count('award/binding')==1
+    assert script.calls.count(review)==2 and script.feedback.get('redo')=='binding'
+
+
 def test_direct_half_cent_recovers_export_with_same_people_and_approval(tmp_path,monkeypatch):
     from bonus_agent import award_report
 
@@ -324,7 +402,7 @@ def test_direct_half_cent_recovers_export_with_same_people_and_approval(tmp_path
     finally:w.close()
 
 
-@pytest.mark.parametrize('issue',['swapped','source','drop_row','tail','precision','allocated','pending','wrong_total'])
+@pytest.mark.parametrize('issue',['swapped','source','drop_row','tail','precision','allocated','pending','wrong_total','rounding_evidence'])
 def test_direct_prevents_balanced_wrong_recipients_before_paid_review(tmp_path,monkeypatch,issue):
     from bonus_agent import award_report
     original=award_report.settle
@@ -335,6 +413,7 @@ def test_direct_prevents_balanced_wrong_recipients_before_paid_review(tmp_path,m
                 row['name']='乙' if row['name']=='甲' else '甲'
                 row['person_id' if 'person_id' in row else 'id']=row['name']
         if issue=='source':data['rows'][0]['source']='其他文件.xlsx/表!7'
+        if issue=='rounding_evidence':data['rounding']['rules']=['S1']
         if issue=='drop_row':data['rows'].pop()
         if issue=='tail':data['residual']+=Decimal('.01')
         if issue=='precision':data['people'][0]['raw']+=Decimal('.00001')
