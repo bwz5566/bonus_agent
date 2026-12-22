@@ -578,7 +578,8 @@ class DeliveryError(ConfirmError):
         super().__init__(text + "恢复后刷新案卷即可，无需重新核算或再次确认金额。")
 
 
-def check_output_files(out: Path, outputs: dict, *, capture: str | None = None) -> bytes | None:
+def check_output_files(out: Path, outputs: dict, *, capture: str | None = None,
+                       _detail_window=None) -> bytes | bytearray | None:
     """Verify the entire registered group. Retain bytes only for the requested file."""
     import re
     from bonus_agent.infra.atomic import output_reader
@@ -603,7 +604,10 @@ def check_output_files(out: Path, outputs: dict, *, capture: str | None = None) 
         try:
             if path.is_symlink() or path.resolve().parent != out.resolve() or path.is_dir():
                 raise DeliveryError("invalid_record")
-            if capture == name:
+            if capture == name == "commission_details.json" and _detail_window is not None:
+                from bonus_agent.commission_artifacts import capture_amount_page
+                actual, payload = read(lambda p: capture_amount_page(p, _detail_window), path)
+            elif capture == name:
                 payload = read(Path.read_bytes, path)
                 actual = hashlib.sha256(payload).hexdigest()
             else:
@@ -704,23 +708,35 @@ def verified_details(out: Path) -> tuple[dict, dict, dict, dict]:
     return case, rnd, outputs, read_checked_details(out, outputs)
 
 
-def read_checked_details(out: Path, outputs: dict, *, amounts_only: bool = False) -> dict:
-    """Verify every output. Only amount pages may omit basis.trace_pool."""
+def read_checked_details(out: Path, outputs: dict, *, amounts_only: bool = False,
+                         recipients_only: bool = False) -> dict:
+    """Verify every output. Only recipient views may omit the full basis."""
     record = outputs.get("details") if isinstance(outputs, dict) else None
     if (not isinstance(record, (list, tuple)) or len(record) != 2
             or record[0] != "commission_details.json"):
         raise ConfirmError("本版没有可核验的结构化明细，请从网页查看原件。")
     try:
-        payload = check_output_files(out, outputs, capture=record[0])
         if amounts_only:
-            from bonus_agent.commission_artifacts import decode_amount_page
-            data = decode_amount_page(payload, record[1])
+            from bonus_agent.commission_artifacts import decode_amount_page, detail_window
+            window = detail_window(record[1], recipients_only=recipients_only)
+            if window is None and recipients_only:
+                window = detail_window(record[1])
+            if window is not None:
+                payload = check_output_files(out, outputs, capture=record[0], _detail_window=window)
+                data = json.loads(payload)
+                data["basis"].pop("trace_pool", None)
+            else:
+                payload = check_output_files(out, outputs, capture=record[0])
+                data = decode_amount_page(payload, record[1])
         else:
+            payload = check_output_files(out, outputs, capture=record[0])
             data = json.loads(payload)
     except (json.JSONDecodeError, UnicodeError):
         raise ConfirmError("本轮核算明细无法解析，请核对同轮留档。") from None
     if not isinstance(data, dict) or any(not isinstance(data.get(key), dict) for key in ("basis","settlement")):
         raise ConfirmError("本轮核算明细缺少完整的项目或结算记录，请核对同轮留档。")
+    if amounts_only and recipients_only:
+        return {"basis": {}, "settlement": data["settlement"]}
     return data
 
 
@@ -734,8 +750,9 @@ def read_verified_delivery(out: Path, view: str):
     require_workbook_record(outputs)
 
     def read_files():
-        if view in ("amounts", "details"):
-            return read_checked_details(out, outputs, amounts_only=view == "amounts")
+        if view in ("amounts", "details", "recipients"):
+            return read_checked_details(out, outputs, amounts_only=view != "details",
+                                        recipients_only=view == "recipients")
         if view == "workbook":
             return check_output_files(out, outputs, capture="result.xlsx")
         if view == "check":

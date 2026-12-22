@@ -121,7 +121,35 @@ _verification_pool = ThreadPoolExecutor(max_workers=2, thread_name_prefix="bonus
 # Read-only MCP amount pages. Each entry contains only a verified SHA-256
 # and the start/end offsets of a redundant evidence block, never its data.
 _proofs_for_pages = deque(maxlen=128)
+_proofs_for_recipients = deque(maxlen=128)
 _MIN_TRACE_BYTES = 8 * 1024 * 1024
+_CAPTURE_CHUNK = 1024 * 1024
+
+
+def detail_window(digest, *, recipients_only=False):
+    """Take a snapshot of a proven omission. Eviction cannot shift an in-flight read."""
+    with _proof_lock:
+        proofs = _proofs_for_recipients if recipients_only else _proofs_for_pages
+        return next(((a, b) for key, a, b in proofs if key == digest), None)
+
+
+def capture_amount_page(path, window):
+    """Hash every byte, retaining only the two sides of a previously proved range."""
+    left, right = window
+    hasher = hashlib.sha256()
+    payload = bytearray()
+    offset = 0
+    chunk = memoryview(bytearray(_CAPTURE_CHUNK))
+    with path.open("rb") as stream:
+        while count := stream.readinto(chunk):
+            block = chunk[:count]
+            hasher.update(block)
+            if offset < left:
+                payload.extend(block[:left-offset])
+            if offset + count > right:
+                payload.extend(block[max(0, right-offset):])
+            offset += count
+    return hasher.hexdigest(), payload
 
 
 def decode_amount_page(raw: bytes, verified_digest: str):
@@ -132,8 +160,7 @@ def decode_amount_page(raw: bytes, verified_digest: str):
     canonical JSON of the full document with that tree emptied. No offsets
     supplied by the file, model or client are trusted.
     """
-    with _proof_lock:
-        span = next(((a, b) for digest, a, b in _proofs_for_pages if digest == verified_digest), None)
+    span = detail_window(verified_digest)
     if span:
         left, right = span
         data = json.loads(raw[:left] + raw[right:])
@@ -172,6 +199,22 @@ def _prove_page_range(raw, digest, data):
         proof = (digest, left, right)
         if proof not in _proofs_for_pages:
             _proofs_for_pages.append(proof)
+    # Person and allocation pages never use the project graph. Prove the
+    # *whole* retained document, including UTF-8 names and original row order.
+    # Extra fields / unusual layout fall back to the ordinary amount reader.
+    if list(data) != ['basis', 'settlement'] or not isinstance(data['settlement'], dict):
+        return
+    start = len(b'{\n  "basis": {')
+    end = raw.rfind(b'},\n  "settlement": {', right)
+    if end <= start:
+        return
+    compact = json.dumps({'basis': {}, 'settlement': data['settlement']},
+                         ensure_ascii=False, indent=2).encode('utf-8')
+    if raw[:start] + raw[end:] == compact:
+        with _proof_lock:
+            proof = (digest, start, end)
+            if proof not in _proofs_for_recipients:
+                _proofs_for_recipients.append(proof)
 
 
 def _proof(path, ref):

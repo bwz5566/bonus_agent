@@ -180,6 +180,7 @@ def page_files(tmp_path, monkeypatch):
     from bonus_agent import commission_artifacts as artifacts
     proofs = deque(maxlen=2)
     monkeypatch.setattr(artifacts, '_proofs_for_pages', proofs)
+    monkeypatch.setattr(artifacts, '_proofs_for_recipients', deque(maxlen=2))
     monkeypatch.setattr(artifacts, '_MIN_TRACE_BYTES', 128)
     details, report = tmp_path / 'commission_details.json', tmp_path / 'result.xlsx'
     report.write_bytes(b'workbook')
@@ -271,3 +272,63 @@ def test_replacing_a_verified_round_uses_the_new_amounts(tmp_path, page_files):
             assert result['basis']['projects']['P']['alloc'] == f'{n}.00'
             assert result['settlement']['rows'][0]['amount'] == f'{n}.00'
     assert len(proofs) == 2 and proofs[-1][0] == outputs['details'][1]
+
+
+def test_recipient_pages_read_full_file_but_materialize_only_the_settlement(tmp_path, page_files, monkeypatch):
+    from pathlib import Path
+    outputs, full, raw, _ = page_files
+    details = tmp_path / outputs['details'][0]
+    def query():
+        return cs.read_checked_details(tmp_path, outputs, amounts_only=True, recipients_only=True)
+    assert query()['settlement'] == full['settlement']
+    original = Path.read_bytes
+    def bounded(path):
+        assert path != details, "a warm request must not allocate the original full document"
+        return original(path)
+    with monkeypatch.context() as patch:
+        patch.setattr(Path, 'read_bytes', bounded)
+        for _ in range(2):
+            value = query()
+            assert value == {'basis': {}, 'settlement': full['settlement']}
+            value['settlement']['rows'].clear()
+        assert cs.read_checked_details(tmp_path, outputs, amounts_only=True)['basis']['projects'] == full['basis']['projects']
+    assert cs.read_checked_details(tmp_path, outputs) == full
+    assert details.read_bytes() == raw
+
+
+@pytest.mark.parametrize('changed', ['project','trace','settlement','truncated','extra','workbook'])
+def test_streamed_recipient_view_rejects_damage_anywhere(tmp_path, page_files, changed):
+    outputs, full, raw, _ = page_files
+    path = tmp_path / outputs['details'][0]
+    opts = dict(amounts_only=True, recipients_only=True)
+    assert cs.read_checked_details(tmp_path, outputs, **opts)['settlement'] == full['settlement']
+    if changed == 'workbook':
+        (tmp_path / 'result.xlsx').write_bytes(b'different')
+    else:
+        import os
+        stat = path.stat()
+        offset = {'project': raw.index(b'100.00'), 'settlement': raw.rindex(b'100.00'),
+                  'trace': raw.index(b'x' * 1024), 'truncated':0, 'extra':0}[changed]
+        path.write_bytes(raw[:100] if changed=='truncated' else raw+b' ' if changed=='extra'
+                         else raw[:offset]+b'7'+raw[offset+1:])
+        os.utime(path, ns=(stat.st_atime_ns,stat.st_mtime_ns))
+    with pytest.raises(cs.DeliveryError) as error:
+        cs.read_checked_details(tmp_path, outputs, **opts)
+    assert error.value.reason == 'changed'
+
+
+@pytest.mark.parametrize('prefix, tail',[(1,1),(80,1),(1,80),(22,10)])
+def test_verified_windows_are_correct_across_multiple_read_boundaries(tmp_path, page_files, prefix, tail, monkeypatch):
+    from bonus_agent import commission_artifacts as ca
+    monkeypatch.setattr(ca, '_CAPTURE_CHUNK', 47)
+    outputs, full, _, _ = page_files
+    full['basis']['projects']['P']['label'] = '尾数' * prefix
+    full['settlement']['rows'][0]['notes'] = '中\\n  "settlement": {尾' * tail
+    path = tmp_path / outputs['details'][0]
+    path.write_bytes(json.dumps(full, ensure_ascii=False, indent=2).encode())
+    outputs['details'][1] = cs.sha256(path)
+    for i in (False,True,False,True):
+        v=cs.read_checked_details(tmp_path, outputs, amounts_only=True, recipients_only=i)
+        assert v['settlement']==full['settlement']
+        if not i:assert v['basis']['projects']==full['basis']['projects']
+    assert cs.read_checked_details(tmp_path, outputs)==full

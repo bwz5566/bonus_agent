@@ -641,7 +641,7 @@ def test_new_agent_case_web_approval_mcp_delivery(pair, tmp_path, mode, monkeypa
     checked, reads = cs.read_checked_details, []
 
     def observe_read(*args, **kwargs):
-        reads.append(kwargs.get("amounts_only", False))
+        reads.append((kwargs.get("amounts_only", False), kwargs.get("recipients_only", False)))
         return checked(*args, **kwargs)
 
     with monkeypatch.context() as change:
@@ -649,7 +649,10 @@ def test_new_agent_case_web_approval_mcp_delivery(pair, tmp_path, mode, monkeypa
         items = peer.call("bonus_result", view="projects", offset=0, limit=1, **kw)
         assert items["next_offset"] == 1
         peer.call("bonus_trace_amount", project=items["items"][0]["key"], **kw)
-    assert reads == [True, False]
+        for view in ("rows", "individuals", "pending", "people"):
+            assert peer.call("bonus_result", view=view, offset=0, limit=1, **kw)["view"] == view
+        assert peer.call("bonus_result", view="summary", **kw)["projects"] == 3
+    assert reads == [(True, False), (False, False)] + [(True, True)] * 4 + [(True, False)]
     assert summary["budget"]["limit"] == state.runner.max_tokens
     output = peer.call("bonus_export", **kw)
     link = output["download_url"]

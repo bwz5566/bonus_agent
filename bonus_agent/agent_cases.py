@@ -709,6 +709,8 @@ class AgentCases:
             # Result operations verify the complete group inside the case lock.
             # Never read a large detail file first for status and then for use.
             delivery_view = {"result": "amounts", "trace": "details", "export": "check"}.get(operation)
+            if operation == "result" and params.get("view") in ("people","individuals","pending","rows"):
+                delivery_view = "recipients"
             status = self._status(cid, meta, check_delivery=delivery_view is None)
             if version and version != status["version"]:
                 raise ValueError("任务或材料已变化，请重新查询状态后再操作。")
