@@ -6,7 +6,7 @@ The manifest and the locked references must stay on the private machine.
 from __future__ import annotations
 
 import argparse
-from decimal import Decimal, InvalidOperation
+from decimal import Decimal, InvalidOperation, localcontext, ROUND_HALF_UP
 import hashlib
 import json
 from pathlib import Path
@@ -91,6 +91,56 @@ def _matches(left, right):
     return dict(matched=sum(left.get(k) == right.get(k) for k in keys), total=len(keys))
 
 
+def _components(data, projects, aliases):
+    """Compare each amount to cents, then independently sum unrounded inputs."""
+    reserved = {"total", "payable"}
+    if not isinstance(aliases, dict) or any(
+        _text(k) in reserved or _text(v) in reserved for k, v in aliases.items()
+    ):
+        raise ValueError("Invalid funding alias")
+    items, totals, seen = {}, {}, set()
+    schema = None
+    with localcontext() as ctx:
+        ctx.prec = 64
+        for key, fields in data.get("funding", []):
+            k = _key(key)
+            if k in seen or not isinstance(fields, dict) or not reserved <= fields.keys():
+                raise ValueError("Duplicate project or missing funding amounts")
+            seen.add(k)
+            names = set()
+            for label, amount in fields.items():
+                column = _text(aliases.get(_text(label), label))
+                if column in names:
+                    raise ValueError("Funding aliases would combine distinct columns")
+                names.add(column)
+                value = Decimal(str(amount))
+                if not value.is_finite():
+                    raise ValueError("Invalid funding amount")
+                items[k, column] = value.quantize(Decimal(".01"), rounding=ROUND_HALF_UP)
+                totals[column] = totals.get(column, Decimal(0)) + value
+            if schema is not None and names != schema:
+                raise ValueError("Inconsistent funding columns")
+            schema = names
+        if not seen or seen != projects.keys():
+            raise ValueError("Missing or extra funding rows")
+        return items, {k: v.quantize(Decimal(".01"), rounding=ROUND_HALF_UP) for k, v in totals.items()}
+
+
+def _project_funding(project, labels):
+    # Grid plans publish hold/debt as direct fields. Adaptive plans can
+    # declare any number of named destinations in their own funding contract.
+    row = {key: str(project[key]) for key in ("total", "payable")}
+    destinations = project.get("destinations")
+    if destinations is None:
+        destinations = {key: project[key] for key in ("hold", "debt") if key in project}
+    for key, value in destinations.items():
+        label = _text(labels.get(key, key))
+        if label in row:
+            raise ValueError("Funding labels must be distinct")
+        row[label] = str(value)
+    return row
+
+
 def score(actual, expected):
     for field in ("period", "file_signature"):
         if not expected[field] or actual[field] != expected[field]:
@@ -99,6 +149,13 @@ def score(actual, expected):
     result = {k: _matches(left, right) for k, left, right in
               zip(("money", "people", "pending"), a, b, strict=True)}
     result["match"] = a == b and _money(actual.get("residual", 0)) == _money(expected.get("residual", 0))
+    if "funding" in expected:
+        if "packages" in expected:
+            raise ValueError("Project funding not applicable to packages")
+        left = _components(actual, a[0], expected.get("funding_aliases", {}))
+        right = _components(expected, b[0], {})
+        result.update(funding=_matches(left[0], right[0]), funding_totals=_matches(left[1], right[1]))
+        result["match"] &= left == right
     return result
 
 
@@ -115,6 +172,8 @@ def snapshot(state, basis, settlement):
             raise ValueError("Wrong package total")
     else:
         facts["projects"] = [[k, str(v["alloc"])] for k, v in basis["projects"].items()]
+        labels = basis.get("funding", {}).get("destinations", {})
+        facts["funding"] = [[k, _project_funding(v, labels)] for k, v in basis["projects"].items()]
         facts["people"] = [{k: str(p[k]) for k in ("name", "amount", "destination")}
                            for p in settlement["people"]]
         facts["residual"] = str(settlement["residual"])
@@ -139,6 +198,9 @@ def replay_case(spec):
     result = score(data, expected)
     result.update(delivery=proof["delivery"], input_digest=data["file_signature"],
                   calculation=proof["calculation"], reference_kind=expected["kind"])
+    result.update(archive=proof["archive"], archive_files=proof["archive_files"])
+    if proof.get("delivery_issue"):
+        result["delivery_issue"] = proof["delivery_issue"]
     result["historical"] = historical(out)
     return result
 

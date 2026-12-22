@@ -283,7 +283,7 @@ def create_app(root: str | Path, llm_factory: Callable[[], object], *, max_paral
                decision_token: str | None = None, decision_user: str | None = None):
     """scenario_dirs：另外的场景目录（如财务维护的共享目录）；数据目录下的 scenarios/ 总会用上，规则版本和记忆默认写在那里。"""
     from fastapi import Depends, FastAPI, HTTPException, Request
-    from fastapi.responses import FileResponse, HTMLResponse, RedirectResponse
+    from fastapi.responses import FileResponse, HTMLResponse, RedirectResponse, Response
 
     store = Store(Path(root))
     from bonus_agent.scenarios import Registry, ScenarioError
@@ -609,7 +609,9 @@ def create_app(root: str | Path, llm_factory: Callable[[], object], *, max_paral
         pending_confirmations=None
         if fixed_saved:
             pending_confirmations=[]
-            try:cr.validate_current(out,case,final=last.get('status')=='OK')
+            try:
+                cs.require_active_snapshot(out, case)
+                cr.validate_current(out, case, final=last.get('status') == 'OK')
             except cs.ConfirmError as err:current_issue=str(err)
             if role_wait:current_issue=current_issue or '当前有材料用途或原件尚待确认，原有状态不代表本批有效交付。'
             if not current_issue and fixed_saved.get('status')=='AWAITING_TOTAL_CONFIRMATION':
@@ -681,11 +683,14 @@ def create_app(root: str | Path, llm_factory: Callable[[], object], *, max_paral
                 if q['id'] in withdrawn:q['withdrawn']=withdrawn[q['id']]
         workflow = (case or {}).get('workspace', {}).get('workflow', {})
         waiting_questions = _waiting_questions(qs, case, m.get('period'))
+        delivery_issue = ""
+        if fixed_saved and not current_issue and not busy and last.get("status") == "OK":
+            delivery_issue = cs.delivery_status(out, last.get("outputs")).get("message", "")
         reports=[];preferred_report=None
         if fixed_saved:
             from bonus_agent.commission_report import reports_for_case
             reports=reports_for_case(out,case)
-            preferred_report=next((entry for entry in reports if entry['current'] and not current_issue),None)
+            preferred_report=next((entry for entry in reports if entry['current'] and not current_issue and not delivery_issue),None)
         upload_pending = None if role_wait or busy else pending_materials(d, m)
         action = ''
         if busy:
@@ -746,12 +751,14 @@ def create_app(root: str | Path, llm_factory: Callable[[], object], *, max_paral
         if not busy and editor and waiting_questions and last.get('status')!='NEEDS_CONFIRMATION':
             action += '<p><a href="#questions">查看仍未回答的问题</a></p>'
         if (fixed_saved and not busy and not current_issue and not progress and not role_wait and not settings_wait
-                and last.get('status')=='OK' and fixed_saved.get('status')=='OK'
-                and (last.get('outputs',{}).get('excel') or [None])[0]=='result.xlsx'):
-            path=preferred_report['relative'] if preferred_report else 'result.xlsx'
-            link=f"<a class='download-result' href='/cases/{cid}/dl/out/{e(path)}'>下载正式结果（Excel）</a>"
-            more=f'<details><summary>其他核算操作</summary>{action}</details>' if action else ''
-            action=link+'<p class="mut">已核验完成。直接下载即可，无需重新核算或再次确认金额。</p>'+more
+                and last.get('status')=='OK' and fixed_saved.get('status')=='OK'):
+            if delivery_issue:
+                action = f"<p class='warn'>核算已完成，交付文件暂不可用。{e(delivery_issue)}</p>"
+            else:
+                path=preferred_report['relative'] if preferred_report else 'result.xlsx'
+                link=f"<a class='download-result' href='/cases/{cid}/dl/out/{e(path)}'>下载正式结果（Excel）</a>"
+                more=f'<details><summary>其他核算操作</summary>{action}</details>' if action else ''
+                action=link+'<p class="mut">金额已核验。下载时会再次核对文件，无需重新核算或再次确认金额。</p>'+more
         if action:
             if f'/cases/{cid}/run' in action:
                 tag = f"action='/cases/{cid}/run'"
@@ -940,8 +947,13 @@ def create_app(root: str | Path, llm_factory: Callable[[], object], *, max_paral
         # 结果
         top = [p for p in sorted(out.glob("*")) if p.is_file() and p.name != cs.CASE_FILE]
         if fixed_saved:
-            last_files={v[0] for v in last.get('outputs',{}).values()} if not revision or last.get('revision_id')==revision['id'] else set()
-            if current_issue:last_files-=cr.CURRENT_FINANCIAL_FILES
+            outputs = last.get('outputs') or {}
+            last_files = set()
+            if isinstance(outputs, dict) and (not revision or last.get('revision_id') == revision['id']):
+                last_files = {v[0] for v in outputs.values()
+                              if isinstance(v, (list, tuple)) and len(v) == 2 and isinstance(v[0], str)}
+            if current_issue or delivery_issue:
+                last_files -= cr.CURRENT_FINANCIAL_FILES
             top=[p for p in top if p.name in last_files or p.name==cr.FILE]
         groups: dict[str, list[str]] = {}
         for p in top:
@@ -967,14 +979,14 @@ def create_app(root: str | Path, llm_factory: Callable[[], object], *, max_paral
                 r=entry['metadata'];current=entry['current'] and not current_issue
                 label='当前核验金额对应的报表' if current else '历史报表（不是当前核验金额）'
                 report_body+=f"<p><b>{e(label)}</b> · 第 {e(r['source_round'])} 轮<br><a href='/cases/{cid}/dl/out/{e(entry['relative'])}'>下载新版核算底稿和汇总（{e(r['format'])}）</a> · {e(r['created_at'])}<br><span class='mut'>已从原件复算并核对本次交付金额，无需再次审批。</span></p>"
-            if (editor or approver) and not busy and not current_issue and last.get('status')=='OK':
+            if (editor or approver) and not busy and not current_issue and not delivery_issue and last.get('status')=='OK':
                 report_body+=form(f'/cases/{cid}/reexport','<p><button>按当前已核验结果重新导出（不调用大模型）</button> <span class="mut">需要新版报表时使用。程序会从原件复算并生成副本，保留原结果和审批。</span></p>',csrf)
             if report_body:parts.append('<section><h2>新版报表 / 历史导出修订</h2>'+report_body+'</section>')
         # 确认
         conf = (case or {}).get("confirmed")
         cbody = (f"<p class='{'ok' if not current_issue and conf['round']==last.get('n') else 'mut'}'>{'已确认' if not current_issue and conf['round']==last.get('n') else '历史已确认（不是本版确认）'}：第 {e(conf['round'])} 轮，{e(conf['by'])}，{e(conf['at'][:16])}"
                  + (f"，{e(conf['note'])}" if conf.get("note") else "") + "</p>") if conf else "<p class='mut'>尚未确认</p>"
-        if approver and not busy and not current_issue and last.get("status") == "OK" and not last.get("confirmed"):
+        if approver and not busy and not current_issue and not delivery_issue and last.get("status") == "OK" and not last.get("confirmed"):
             opts = cs.confirm_options(out)
             ask = ("<p><b>录入模板的规则" + ("（相对已有模板的改动）" if opts["has_template"] else "") + "：</b><br>"
                    + "<br>".join(e(x) for x in opts["rule_changes"] or ["规则没有改动"]) + "</p>")
@@ -1628,8 +1640,6 @@ def create_app(root: str | Path, llm_factory: Callable[[], object], *, max_paral
     @app.get("/cases/{cid}/exports/{version}/{digest}/result.xlsx")
     def download_verified_result(cid: str, version: str, digest: str, u: dict = Depends(user)):
         """Serve the exact workbook identified by the Agent, including after login."""
-        from fastapi.responses import Response
-
         if not all(re.fullmatch(r"[0-9a-f]{64}", value) for value in (version, digest)):
             raise HTTPException(404, "下载链接不完整，请在原案卷重新获取结果。")
         out = case_dir(cid) / "out"
@@ -1640,14 +1650,9 @@ def create_app(root: str | Path, llm_factory: Callable[[], object], *, max_paral
                 with cs.case_lock(out):
                     if service.version(cid) != version:
                         raise HTTPException(409, stale)
-                    _, _, outputs = cs._checked_round(out)
-                    if tuple(outputs.get("excel", ())) != ("result.xlsx", digest):
-                        raise HTTPException(409, stale)
-                    # FileResponse opens the path later, after the lock has been
-                    # released. Return only the very bytes we just verified.
-                    payload = inside(out, "result.xlsx").read_bytes()
-                    if hashlib.sha256(payload).hexdigest() != digest:
-                        raise HTTPException(409, stale)
+                    payload = cs.verified_workbook(out, digest)
+        except cs.DeliveryError as err:
+            raise HTTPException(409, str(err)) from None
         except cs.CaseBusyError:
             raise HTTPException(409, "案卷正在计算或确认，请待本轮结束后再获取报表。") from None
         except (OSError, ValueError, KeyError):
@@ -1670,22 +1675,57 @@ def create_app(root: str | Path, llm_factory: Callable[[], object], *, max_paral
             raise HTTPException(404, "没有这个文件") from None
         if p.name == cs.CASE_FILE:
             raise HTTPException(404)
-        download_name=p.name
-        if area=='out' and p.name=='result.xlsx' and p.is_relative_to((d/'out'/'report_versions').resolve()):
-            from bonus_agent.commission_report import read_report
-            try:read_report(p)
-            except (cs.ConfirmError,ValueError,OSError) as err:raise HTTPException(409,str(err)) from None
-            download_name='新版核算底稿.xlsx'
-        if area=='out' and p.parent==d/'out' and p.name in cr.CURRENT_FINANCIAL_FILES:
-            obj=cs.load_case(d/'out')
-            if cr.state_of(obj):
+        download_name = p.name
+        payload = None
+        out = d / "out"
+        try:
+            if area == "out" and p.name == "result.xlsx" and p.is_relative_to((out / "report_versions").resolve()):
+                from bonus_agent.commission_report import read_report
+                meta = read_report(p)
+                payload = cs.check_output_files(p.parent, {"excel": [p.name, meta["workbook_sha256"]]}, capture=p.name)
+                download_name = "新版核算底稿.xlsx"
+            elif area == "out" and p.name == "result.xlsx" and p.parent.parent == out / "history":
+                # History is read-only evidence, never a substitute for a current release.
+                obj = cs.load_case(out) or {}
+                rounds = [r for r in obj.get("rounds", []) if f"第{r.get('n')}轮" == p.parent.name]
+                if len(rounds) != 1 or rounds[0].get("status") != "OK":
+                    raise cs.ConfirmError("该历史报表没有唯一对应的核验轮次。")
+                record = rounds[0].get("outputs", {}).get("excel")
                 try:
-                    cr.validate_current(d/'out',obj,final=p.name in ('result.xlsx','engine_results.json','results.json','commission_details.json','expected_check.txt'))
-                    rnd=obj['rounds'][-1]
-                    if p.name!='expected_check.txt' and not any(name==p.name and cs.sha256(p)==digest for name,digest in rnd.get('outputs',{}).values()):
-                        raise cs.ConfirmError('该文件不属于当前核验轮次。')
-                except cs.ConfirmError as err:raise HTTPException(409,str(err)+'；原文件请从历次存档查看。') from None
+                    payload = cs.check_output_files(p.parent, {"excel": record}, capture=p.name)
+                except cs.DeliveryError:
+                    raise cs.ConfirmError("该轮留档无法读取或与核验记录不符，请核对历史备份。") from None
+                download_name = p.parent.name + "-历史核算结果.xlsx"
+            elif area == "out" and p.parent == out and p.name in cr.CURRENT_FINANCIAL_FILES:
+                with service.gate(cid):
+                    idle(cid)
+                    with cs.case_lock(out):
+                        if p.name == "result.xlsx":
+                            payload = cs.verified_workbook(out)
+                        else:
+                            obj = cs.load_case(out)
+                            if cr.state_of(obj):
+                                cs.require_active_snapshot(out, obj)
+                                cr.validate_current(out, obj, final=p.name in (
+                                    "engine_results.json", "results.json", "commission_details.json", "expected_check.txt"))
+                                if p.name != "expected_check.txt":
+                                    outputs = obj["rounds"][-1].get("outputs", {})
+                                    entries = {k:v for k,v in outputs.items() if v[0] == p.name}
+                                    if not entries:
+                                        raise cs.ConfirmError("该文件不属于当前核验轮次。")
+                                    payload = cs.check_output_files(out, entries, capture=p.name)
+        except cs.CaseBusyError:
+            raise HTTPException(409, "案卷正在计算或确认，请待本轮结束后再获取报表。") from None
+        except cs.ConfirmError as err:
+            raise HTTPException(409, str(err)) from None
+        except (ValueError, OSError, KeyError, IndexError):
+            raise HTTPException(409, "无法核对本轮文件，请检查文件是否可读以及本轮留档是否完整。") from None
         store.audit(cid, u["display"], "下载", file=f"{area}/{rel}")
+        if payload is not None:
+            # FileResponse would reopen the path after verification and lock release.
+            import mimetypes
+            return Response(content=payload, media_type=mimetypes.guess_type(download_name)[0] or "application/octet-stream",
+                            headers={"Content-Disposition": "attachment; filename*=UTF-8''" + quote(download_name)})
         return FileResponse(p, filename=download_name)
 
     return app

@@ -67,6 +67,48 @@ def test_invalid_or_stale_evidence_is_not_a_pass(fault):
         score(row, sample())
 
 
+
+def funded():
+    return dict(sample(), funding=[
+        [k, {"total": "14.002", "payable": "10.002", "risk": "3", "debt": "1"}]
+        for k, _ in sample()["projects"]])
+
+
+def test_component_checks_catch_offsetting_holds_despite_matching_final_amounts():
+    expected = funded()
+    actual = deepcopy(expected)
+    actual["funding"][0][1].update(risk="2", debt="2")
+    actual["funding"][1][1].update(risk="4", debt="0")
+    report = score(actual, expected)
+    assert report["money"]["matched"] == report["people"]["matched"] == 2
+    assert report["funding"] == dict(matched=4, total=8)
+    assert report["funding_totals"] == dict(matched=4, total=4)
+    assert not report["match"]
+    with pytest.raises(ValueError):
+        score(sample(), expected)
+    with pytest.raises(ValueError):
+        score(dict(actual, funding=actual["funding"][:-1]), expected)
+
+
+def test_component_totals_use_full_precision_and_only_explicit_aliases():
+    actual = funded()
+    expected = dict(funded(), funding_aliases={"保留金额": "risk"})
+    for _, row in actual["funding"]:
+        row["保留金额"] = row.pop("risk")
+    assert score(actual, expected)["match"]
+    assert not score(actual, funded())["match"]
+    for _, row in actual["funding"]:
+        row.update(total="14.004", payable="10.004")
+    result = score(actual, expected)
+    assert result["funding"] == dict(matched=8, total=8)
+    assert result["funding_totals"] == dict(matched=2, total=4)
+    assert not result["match"]
+    with pytest.raises(ValueError):
+        score(actual, dict(expected, funding_aliases={"保留金额": "debt"}))
+    with pytest.raises(ValueError):
+        score(actual, dict(expected, funding_aliases={"debt": "payable"}))
+
+
 def test_packages_do_not_earn_a_fictitious_person_match():
     pack = dict(period="Q", file_signature="b" * 64, pool="30", packages=[["a", "10"], ["b", "20"]])
     outcome = score(pack, pack)

@@ -195,6 +195,45 @@ def _expression_refs(expr,kind):
 def _field_refs(expr):return _expression_refs(expr,'field')
 
 
+def _predicate_fields(expr):
+    """Return row dependencies only for ordinary, side-effect-free expressions."""
+    fields = set()
+
+    def visit(x):
+        if _scalar(x):
+            return True
+        if not isinstance(x, dict):
+            return False
+        if set(x) == {"op", "args"}:
+            return all(visit(arg) for arg in x["args"])
+        if len(x) != 1:
+            return False
+        kind, name = next(iter(x.items()))
+        if kind == "field" and isinstance(name, str):
+            fields.add(name)
+            return True
+        # Nested lookups, schedule resolution and future operators keep
+        # their original row-by-row execution, including diagnostics.
+        return kind in ("num", "key", "ref", "param", "period")
+
+    return tuple(sorted(fields)) if visit(expr) else ()
+
+
+def _predicate_key(row, fields):
+    key = []
+    for name in fields:
+        value = row.values.get(name, ...)
+        kind = type(value)
+        if kind in (D, F, float):
+            # Equality alone conflates signed zero and decimal scale. Both
+            # are observable through string operations in a predicate.
+            value = repr(value)
+        elif kind not in (str, int, bool, date, type(None)):
+            return None
+        key.append((kind, value))
+    return tuple(key)
+
+
 def _metric_confidence(metric,traces,dependencies):
     """Evidence-grade, not a model probability or a correctness guarantee."""
     score=100;reasons=[]
@@ -715,9 +754,22 @@ class CalculationProgram:
         if observation is not None:
             observation['matched_before_filter']=len(rows)
             observation['matched_example_rows']=[r.source for r in rows[:5]]
+        # A decision is local to this selection, with fixed keys, metrics,
+        # period and arithmetic. Never cache row values, traces or exceptions.
+        filtering = 'where' in q
+        dependencies = _predicate_fields(q['where']) if filtering and len(rows) >= 16 else ()
+        decisions = {}
         for row in rows:
             rctx=Context(ctx.keys,ctx.metrics,ctx.project_rows,row,None,ctx.source)
-            if 'where' in q and not self._bool(self.eval(q['where'],rctx,exact=exact)):continue
+            if filtering:
+                key = _predicate_key(row, dependencies) if dependencies else None
+                keep = decisions.get(key)
+                if keep is None:
+                    keep = self._bool(self.eval(q['where'], rctx, exact=exact))
+                    if key is not None and len(decisions) < 1024:
+                        decisions[key] = keep
+                if not keep:
+                    continue
             rctx.trace=ctx.trace
             yield row,rctx
 

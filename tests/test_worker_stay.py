@@ -17,6 +17,21 @@ def status(name, run, **kw):
     return dict(case_id=CID, controller="external", task={"run_id": run}, status=name, **kw)
 
 
+def test_unreadable_delivery_never_launches_or_retries_export(tmp_path):
+    calls = []
+
+    async def call(name, **kwargs):
+        calls.append(name)
+        assert name == "bonus_status"
+        return status("OK", "run", version="v4", delivery={"status": "UNVERIFIED"},
+                      next_action="服务无法读取结果，请核对服务账号权限。无需重新核算。")
+
+    with worker.Journal(tmp_path, CID, 100) as journal:
+        with pytest.raises(worker.Pause, match="服务无法读取结果"):
+            asyncio.run(worker.Driver(call, None, journal, poll=0).run(resume=True))
+        assert calls == ["bonus_status"] and journal.data["submitted"] == 0
+
+
 @pytest.mark.parametrize("first", ["start", "resume"])
 def test_stay_launches_once_and_only_observes_later_decisions(tmp_path, first):
     pending = "READY" if first == "start" else "READY_TO_RESUME"

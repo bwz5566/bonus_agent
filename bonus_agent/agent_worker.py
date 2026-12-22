@@ -651,6 +651,9 @@ class Driver:
                         raise Pause("编制方已变更，停止本机跟随。")
                     continue
                 if state == "OK":
+                    delivery = st.get("delivery")
+                    if delivery is not None and delivery.get("status") != "READABLE":
+                        raise Pause(st.get("next_action") or "核算已完成，需先核对交付文件。无需重新核算。")
                     version = st["version"]
                     summary = await self.request("bonus_result", view="summary", version=version)
                     export = await self.request("bonus_export", version=version)

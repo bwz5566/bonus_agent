@@ -500,6 +500,37 @@ def test_new_agent_case_web_approval_mcp_delivery(pair, tmp_path, mode, monkeypa
     assert "no-store" in old.headers["cache-control"]
     assert link == f"/cases/{cid}/exports/{kw['version']}/{output['sha256']}/result.xlsx"
     assert output["requires_web_login"]
+    direct = f"/cases/{cid}/dl/out/result.xlsx"
+    # A server-side permission failure is not an Agent grant failure or a
+    # calculation failure. The approved version must survive restoration.
+    from pathlib import Path
+    original_open = Path.open
+
+    def fail_output(path, *args, **kwargs):
+        if path == out / "result.xlsx":
+            raise PermissionError(13, "private storage detail", str(path))
+        return original_open(path, *args, **kwargs)
+
+    with monkeypatch.context() as change:
+        change.setattr(Path, "open", fail_output)
+        paused = peer.call("bonus_status", case_id=cid)
+        assert paused["status"] == "OK" and paused["version"] == final["version"]
+        assert paused["delivery"]["status"] == "UNVERIFIED"
+        assert paused["delivery"]["reason"] == "access_denied"
+        assert "无法读取" in paused["next_action"] and "无需重新核算" in paused["next_action"]
+        message = peer.call("bonus_export", error=True, **kw)
+        assert "无法读取" in message and "private storage" not in message
+        page = peer.http.get(order["web_url"])
+        assert page.status_code == 200 and "无法读取" in page.text
+        assert "下载正式结果（Excel）" not in page.text and "按当前已核验结果重新导出" not in page.text
+        for url in (link, direct):
+            blocked = peer.http.get(url)
+            assert blocked.status_code == 409 and "无法读取" in blocked.text
+            assert "private storage" not in blocked.text and str(out) not in blocked.text
+    restored = peer.call("bonus_status", case_id=cid)
+    assert restored["version"] == final["version"] and restored["delivery"]["status"] == "READABLE"
+    assert "下载正式结果（Excel）" in peer.http.get(order["web_url"]).text
+    assert peer.http.get(direct).content == old.content
     # The login page preserves the pinned path, even for a fresh session.
     peer.http.cookies.clear()
     redirect = peer.http.get(link, follow_redirects=False)
@@ -531,9 +562,16 @@ def test_new_agent_case_web_approval_mcp_delivery(pair, tmp_path, mode, monkeypa
 
     with monkeypatch.context() as change:
         change.setattr(state.store, "audit", replace_after_validation)
+        direct_result = peer.http.get(direct)
+        assert direct_result.status_code == 200 and direct_result.content == old.content
+        assert (out / "result.xlsx").read_bytes() == b"unverified"
+        (out / "result.xlsx").write_bytes(old.content)
         resp = peer.http.get(link)
         assert resp.status_code == 409 or (resp.status_code == 200 and resp.content == old.content)
     assert (out / "result.xlsx").read_bytes() == b"unverified"
+    assert peer.call("bonus_status", case_id=cid)["delivery"]["reason"] == "changed"
+    assert "下载正式结果（Excel）" not in peer.http.get(order["web_url"]).text
+    assert peer.http.get(direct).status_code == 409
     assert peer.http.get(link).status_code == 409
     peer.call("bonus_export", error=True, **kw)
 

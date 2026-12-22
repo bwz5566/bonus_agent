@@ -215,7 +215,11 @@ def test_web_revision_entry_permission_and_stale_download(tmp_path):
     reply=client.post(form,data={'csrf':csrf,'kind':'discrepancy','stage':'basis','description':'总额有误','base_version':old_version},follow_redirects=False)
     assert reply.status_code==303 and cr.active(cr.load(out))
     assert client.get(base+'/dl/out/result.xlsx').status_code in (404,409)
-    assert client.get(base+'/dl/out/history/第1轮/result.xlsx').status_code==200
+    history_url = base + '/dl/out/history/第1轮/result.xlsx'
+    saved = client.get(history_url)
+    assert saved.status_code == 200 and saved.content == b'old-result-for-boundary-test'
+    (out/'history'/'第1轮'/'result.xlsx').write_bytes(b'tampered archive')
+    assert client.get(history_url).status_code == 409
     page=client.get(base).text;assert '旧版交付停止' in page and '确认第 1 轮核算结果' not in page
     assert client.post(base+'/chat',data={'csrf':csrf,'text':'总额怎么算？'},follow_redirects=False).status_code==303
     csrf=login('approver');previous=cr.active_id(cr.load(out))

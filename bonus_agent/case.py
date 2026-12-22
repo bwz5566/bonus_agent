@@ -490,10 +490,88 @@ def confirm_options(out: Path) -> dict:
     }
 
 
-def _checked_round(out: Path) -> tuple[dict, dict, dict]:
+class DeliveryError(ConfirmError):
+    """A delivery problem does not invalidate a completed calculation."""
+    def __init__(self, reason: str, name: str = ""):
+        self.reason = reason
+        self.name = name
+        label = f"《{name}》" if name else "本轮交付文件"
+        text = {
+            "access_denied": f"核算服务无法读取{label}。请检查文件是否被占用，以及服务账号是否有读取权限。",
+            "read_error": f"无法读取{label}。请检查文件所在磁盘或共享目录是否可用。",
+            "missing": f"找不到{label}。请从本轮留档恢复原文件。",
+            "changed": f"{label}与本轮保存的文件不一致。请从本轮留档恢复原件，不能使用改过的文件。",
+            "invalid_record": "本轮的文件名或校验记录不完整，请检查本轮留档。",
+        }[reason]
+        super().__init__(text + "恢复后刷新案卷即可，无需重新核算或再次确认金额。")
+
+
+def check_output_files(out: Path, outputs: dict, *, preview: bool = False,
+                       capture: str | None = None) -> bytes | None:
+    """Check recorded files. Only a full check may return bytes for download.
+
+    Status reads one byte of logs/JSON, which can exceed hundreds of MB.
+    Always hash workbooks, and hash every artifact at the actual release gate.
+    """
+    import re
+    if not isinstance(outputs, dict) or not outputs or (capture is not None and preview):
+        raise DeliveryError("invalid_record")
+    payload = None
+    for entry in outputs.values():
+        if not isinstance(entry, (list, tuple)) or len(entry) != 2:
+            raise DeliveryError("invalid_record")
+        name, digest = entry
+        if (not isinstance(name, str) or not name or name in {".", ".."} or
+                any(c in name for c in ("/", "\\", ":", "\x00")) or
+                not isinstance(digest, str) or not re.fullmatch("[0-9a-f]{64}", digest)):
+            raise DeliveryError("invalid_record")
+        path = out / name
+        try:
+            if path.is_symlink() or path.resolve().parent != out.resolve():
+                raise DeliveryError("invalid_record")
+            if preview and path.suffix.lower() != ".xlsx":
+                with path.open("rb") as stream:
+                    stream.read(1)
+                continue
+            if capture == name:
+                payload = path.read_bytes()
+                actual = hashlib.sha256(payload).hexdigest()
+            else:
+                actual = sha256(path)
+        except FileNotFoundError:
+            raise DeliveryError("missing", name) from None
+        except PermissionError:
+            raise DeliveryError("access_denied", name) from None
+        except OSError:
+            raise DeliveryError("read_error", name) from None
+        if actual != digest:
+            raise DeliveryError("changed", name)
+    if capture is not None and payload is None:
+        raise DeliveryError("invalid_record")
+    return payload
+
+
+def delivery_status(out: Path, outputs: dict) -> dict:
+    try:
+        check_output_files(out, outputs, preview=True)
+        if outputs.get("excel", [None])[0] != "result.xlsx":
+            raise DeliveryError("invalid_record")
+    except DeliveryError as exc:
+        return dict(status="UNVERIFIED", reason=exc.reason, file=exc.name, message=str(exc))
+    return dict(status="READABLE")
+
+
+def require_active_snapshot(out: Path, case: dict) -> None:
+    """A recovery snapshot may resume work but cannot authorize a download."""
+    if not case or case.get("_recovery") or not (out / CASE_FILE).is_file():
+        raise ConfirmError("当前案卷记录缺失或损坏。请先核对并恢复本轮记录，旧备份不能作为本轮交付依据。")
+
+
+def _load_verified_round(out: Path) -> tuple[dict, dict, dict]:
     case = load_case(out)
-    if not case or not case.get("rounds"):
-        raise ConfirmError(f"{out} 不是案卷（没有 {CASE_FILE}），先用 bonus-agent auto --out {out} 计算")
+    require_active_snapshot(out, case)
+    if not case.get("rounds"):
+        raise ConfirmError("本案尚无核算轮次，无法交付或确认。")
     rnd = case["rounds"][-1]
     if rnd.get("status") != "OK":
         raise ConfirmError(f"第 {rnd['n']} 轮状态是 {rnd.get('status')}，没有正式结果，不能确认"
@@ -502,11 +580,23 @@ def _checked_round(out: Path) -> tuple[dict, dict, dict]:
         from bonus_agent.commission_revision import validate_current
         validate_current(out,case,final=True)
     outs = rnd.get("outputs") or {}
-    changed = [name for name, h in outs.values() if not (out / name).is_file() or sha256(out / name) != h]
-    if changed:
-        raise ConfirmError(f"这些文件在第 {rnd['n']} 轮输出之后被改过或删除：{'、'.join(changed)}。"
-                           "改规则请走一轮智能体处理，不要直接改文件")
     return case, rnd, outs
+
+
+def _checked_round(out: Path) -> tuple[dict, dict, dict]:
+    case, rnd, outs = _load_verified_round(out)
+    check_output_files(out, outs)
+    return case, rnd, outs
+
+
+def verified_workbook(out: Path, digest: str | None = None) -> bytes:
+    _, _, outputs = _load_verified_round(out)
+    payload = check_output_files(out, outputs, capture="result.xlsx")
+    if outputs.get("excel", [None])[0] != "result.xlsx" or payload is None:
+        raise DeliveryError("invalid_record")
+    if digest is not None and outputs["excel"][1] != digest:
+        raise ConfirmError("核算版本或文件已变化，请在原案卷重新获取本版报表。")
+    return payload
 
 
 def _template_plan(out: Path, rnd: dict, outs: dict, data: list[Path] | None,

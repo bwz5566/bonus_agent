@@ -213,7 +213,7 @@ def install(app, service, account, token):
 
     @server.tool(structured_output=True)
     async def bonus_status(case_id: str) -> dict[str, Any]:
-        """查询本案状态、下一步和版本。运行中的任务仅查询，不再次启动。有 experience 时，description 说明各已记录轮次如何参考历史经验，缺少记录不能视为从未参考。有 budget.combined 时用其中的 remaining 说明编制与核算合计余额，不含聊天。否则 server_only 仅含核算服务。如有 web_link，可提供给用户打开案卷。"""
+        """查询本案状态、下一步和版本。运行中的任务仅查询，不再次启动。OK 表示金额已核验。有 delivery 且状态为 UNVERIFIED 时说明文件暂不可用，转述 next_action，停止导出和重跑。有 experience 时，description 说明各已记录轮次如何参考历史经验，缺少记录不能视为从未参考。有 budget.combined 时用其中的 remaining 说明编制与核算合计余额，不含聊天。否则 server_only 仅含核算服务。如有 web_link，可提供给用户打开案卷。"""
         return await invoke(cases.status, case_id)
 
     @server.tool(structured_output=True)

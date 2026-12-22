@@ -88,6 +88,27 @@ def rebuild(out: Path, directory: Path) -> dict:
                 proof=proof)
 
 
+def _archive_receipt(out, last):
+    """Independently verify a complete saved round. Never repair or replace active files."""
+    n = last.get("n")
+    if type(n) is not int or n <= 0:
+        return 0
+    folder = out / "history" / f"第{n}轮"
+    try:
+        if folder.resolve() != out.resolve() / "history" / folder.name:
+            return 0
+        recorded = json.loads((folder / cs.CASE_FILE).read_bytes())
+        if recorded["rounds"][-1] != last:
+            return 0
+        outputs = last["outputs"]
+        cs.check_output_files(folder, outputs)
+        if outputs.get("excel", [None])[0] == "result.xlsx":
+            return len(outputs)
+    except (OSError, ValueError, TypeError, KeyError, IndexError):
+        return 0
+    return 0
+
+
 def verify(out: Path, *, observe=None) -> dict:
     """Check one saved program. Keep arithmetic and delivery checks distinct."""
     state, last, receipt, basis, settlement, _, _ = replay(out)
@@ -103,10 +124,14 @@ def verify(out: Path, *, observe=None) -> dict:
         if (current.get("_recovery") or checked != last or not outputs.get("excel")
                 or rv.state_of(current).get("adaptive_report_validation") != receipt):
             raise ValueError("复算期间版本发生变化或缺少工作簿。")
-    except (OSError, cs.ConfirmError, ValueError) as exc:
-        result["reason"] = str(exc)
+    except cs.DeliveryError as exc:
+        result.update(delivery_issue=exc.reason, reason=str(exc))
+    except (OSError, ValueError) as exc:
+        result.update(delivery_issue="verification_failed", reason=type(exc).__name__ if isinstance(exc, OSError) else str(exc))
     else:
         result["delivery"] = "MATCH"
+    count = _archive_receipt(out, last)
+    result.update(archive="MATCH" if count else "UNVERIFIED", archive_files=count)
     return result
 
 

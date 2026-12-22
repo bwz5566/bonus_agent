@@ -521,6 +521,7 @@ class AgentCases:
             state = "REVISION_PENDING"
         elif state in ("OK", "AWAITING_TOTAL_CONFIRMATION", "APPROVED"):
             try:
+                cs.require_active_snapshot(out, obj)
                 cr.validate_current(out, obj, final=state == "OK")
             except cs.ConfirmError as err:
                 return dict(result, status="NEEDS_RECHECK", next_action=str(err))
@@ -547,7 +548,7 @@ class AgentCases:
         elif task.get("status") == "failed" and state == "READY":
             state = "FAILED"
         next_action = {
-            "OK": "已核验完成，可查询结果或下载底稿。",
+            "OK": "金额已核验。查询结果或下载底稿时会再次核对交付文件。",
             "NEEDS_CONFIRMATION": "读取当前问题，请用户核对业务口径。",
             "READY_TO_RESUME": "已收到答复。用户要求继续时用当前版本调用 bonus_resume。",
             "AWAITING_TOTAL_CONFIRMATION": "请用户在网页核对并确认总额。",
@@ -555,6 +556,10 @@ class AgentCases:
             "FAILED": "先查看诊断和证据，避免重复提交相同尝试。",
             "INTERRUPTED": "上次作业中断，可从已保存的检查点继续。",
         }.get(state, "从当前材料和已保存的节点开始或继续。")
+        if state == "OK":
+            result["delivery"] = cs.delivery_status(out, last.get("outputs"))
+            if result["delivery"]["status"] == "UNVERIFIED":
+                next_action = "核算已完成，交付文件暂不可用。" + result["delivery"]["message"]
         if result["chat_decisions"] and state in ("NEEDS_CONFIRMATION", "AWAITING_TOTAL_CONFIRMATION"):
             next_action = "调用 bonus_user_decision 请用户在聊天中亲自确认，也可在网页处理。"
         return dict(result, status=state, next_action=next_action)
