@@ -9,6 +9,7 @@ import re
 
 from bonus_agent import case as cs, commission_revision as cr
 from bonus_agent.case_service import (
+    approval_request_id,
     safe_name,
     load_questions,
     _waiting_questions,
@@ -163,8 +164,24 @@ def _pending_approval(obj):
     return dict(preview_totals=NamedValues(item[1].get("totals", {})), approval="需要用户核对本版总额")
 
 
+def _matches_preview_task(cid, task, fixed, last, approval):
+    """A request can identify the worker that stopped, but cannot stand in for its outcome."""
+    run_id = task.get("run_id")
+    if (not run_id or task.get("cancelled") or task.get("canceled")
+            or fixed.get("attempt_round") != last.get("n") or last.get("status") != "AWAITING_TOTAL_CONFIRMATION"):
+        return False
+    if (task.get("status") == "done" and task.get("phase") == "calculation"
+            and task.get("result") == last["status"] and fixed.get("attempt_run_id") == run_id):
+        return True
+    # The Web confirmation owns a new job. If the service restarted after
+    # recording the decision, task.json may still describe that exact request.
+    return bool(approval and task.get("phase") == "approval" and task.get("status") == "interrupted"
+                and not task.get("result") and task.get("approval_request_id") == approval_request_id(
+                    cid, run_id, approval["by"], approval["scheme"], approval["token"]))
+
+
 def _upgrade_recheck(result, err, out, obj, meta, waiting):
-    """Offer one explicit revalidation of an *unapproved* preview, never an approval."""
+    """Offer one explicit replay of a sealed preview. Never create an approval."""
     from bonus_agent.adaptive_audit import deep_receipt
     from bonus_agent.commission_artifacts import verify_for_delivery
     from bonus_agent.commission_chain import ADAPTIVE_MODE
@@ -174,20 +191,31 @@ def _upgrade_recheck(result, err, out, obj, meta, waiting):
     task = result["task"]
     fixed = cr.state_of(obj)
     last = obj["rounds"][-1]
+    approved = fixed.get("status") == "APPROVED"
+    if approved:
+        reply["next_action"] = "程序已更新。请先核对本轮总额确认记录、核算依据和中断任务，本次未启动人员核算。"
     if result["controller"] != "external" or last.get("model") != "mcp-author":
         return reply
     if notice := pending_launch_notice(result["budget"], external=True):
         return dict(reply, launch_blocked=True, launch_notice=notice, next_action=notice)
     if result["budget"].get("combined", result["budget"]).get("remaining") == 0:
         return dict(reply, launch_blocked=True, next_action="本案模型额度已用完，请先核对用量。")
-    if (waiting or task.get("cancelled") or task.get("canceled") or task.get("status") != "done"
-            or task.get("phase") != "calculation" or task.get("result") != "AWAITING_TOTAL_CONFIRMATION"
-            or last.get("status") != task["result"] or not task.get("run_id")
-            or fixed.get("attempt_run_id") != task["run_id"] or fixed.get("attempt_round") != last.get("n")
-            or fixed.get("mode") != ADAPTIVE_MODE or not last.get("source_inputs")
+    if (waiting or fixed.get("mode") != ADAPTIVE_MODE or not last.get("source_inputs")
             or not fixed.get("profile") or fixed["profile"] != last.get("execution_profile")
-            or fixed.get("approval") or any(a.get("round") == last["n"] for a in obj.get("total_confirmations", []))
-            or not deep_receipt(fixed.get("receipts", {}).get("basis_review")) or not _pending_approval(obj)):
+            or not deep_receipt(fixed.get("receipts", {}).get("basis_review"))):
+        return reply
+    confirmations = [a for a in obj.get("total_confirmations", []) if a.get("round") == last["n"]]
+    approval = fixed.get("approval")
+    if approved:
+        # Require the original exact human entry for this round, in addition
+        # to approval_matches and prior_approved_basis checked by _status.
+        if (not approval or confirmations != [approval] or approval.get("status") != "PASS"
+                or not all(approval.get(k) for k in ("by", "at", "scheme", "token", "contract"))
+                or approval.get("basis_revision") != fixed.get("basis_revision", "")):
+            return dict(reply, next_action="本轮总额确认记录与报表版本不一致，请核对原审批记录。")
+    elif approval or confirmations or not _pending_approval(obj):
+        return reply
+    if not _matches_preview_task(result["case_id"], task, fixed, last, approval):
         return reply
     try:
         # Restrict the upgrade shortcut to the same sealed request. Cases
@@ -219,7 +247,12 @@ def _upgrade_recheck(result, err, out, obj, meta, waiting):
     except (OSError, ValueError):
         return dict(reply, next_action="无法核实本轮保存的计算依据，请检查案卷文件是否完整、可读。")
     # Case versions exclude the executable. Pin both across status and launch.
-    action = fingerprint([result["case_id"], result["version"], fixed["basis_digest"], err.profile])
+    action = fingerprint([result["case_id"], result["version"], fixed["basis_digest"], err.profile,
+                          task["run_id"], approval])
+    if approved:
+        return dict(reply, recheck=dict(kind="program_update", id=action), recheck_stage="after_confirmation",
+                    next_action="总额已确认，程序随后升级。明确要求继续后会复算原件、规则和各项金额，可能使用本案额度。"
+                                "核对一致后继续人员核算。若核算依据或金额有变化，请本人核对新版总额。")
     return dict(reply, recheck=dict(kind="program_update", id=action),
                 next_action="程序已升级。明确要求续算后，按本版材料重新核验，必要时会使用模型额度。通过后仍需本人确认总额。")
 
@@ -612,10 +645,12 @@ class AgentCases:
                 from bonus_agent.commission_chain import execution_profile, prior_approved_basis
 
                 if (fixed.get("status") != "APPROVED" or not last.get("source_inputs")
-                        or not cr.approval_matches(fixed) or not prior_approved_basis(fixed, obj)
-                        or fixed.get("profile") != execution_profile(fixed.get("mode", "sales_commission_v1"))):
+                        or not cr.approval_matches(fixed) or not prior_approved_basis(fixed, obj)):
                     return dict(result, status="NEEDS_RECHECK",
-                                next_action="本版总额确认记录与当前程序或核算依据不一致，请先重新核验。")
+                                next_action="本版总额确认记录缺失或与核算依据不一致，请先核对原审批记录。")
+                profile = execution_profile(fixed.get("mode", "sales_commission_v1"))
+                if fixed.get("profile") != profile:
+                    return _upgrade_recheck(result, cr.ExecutionProfileChanged(profile), out, obj, meta, waiting)
                 state = "APPROVED"
             elif state == "AWAITING_TOTAL_CONFIRMATION":
                 result.update(_pending_approval(obj))
@@ -688,9 +723,16 @@ class AgentCases:
             d, obj, last = self._context(cid)
             out = d / "out"
             if operation in ("start", "resume"):
-                if params.get("recheck_id") and (operation != "resume" or
-                        status.get("recheck") != {"kind": "program_update", "id": params["recheck_id"]}):
+                requested = params.get("recheck_id")
+                check = status.get("recheck")
+                if (requested or check) and (operation != "resume" or not requested
+                        or check != {"kind": "program_update", "id": requested}):
                     raise ValueError("程序或本案核验条件已变化，请重新查询进度。本次未启动。")
+                if (status["status"] == "NEEDS_RECHECK" and not check and last.get("model") == "mcp-author"
+                        and (cr.state_of(obj) or {}).get("status") == "APPROVED"):
+                    # A bare resume must not carry an unverified approval into
+                    # personnel calculations after a rejected recheck.
+                    raise ValueError(status["next_action"])
                 allowed = (
                     {"READY"}
                     if operation == "start"

@@ -281,6 +281,43 @@ def approval_matches(state):
             and a.get('token', a.get('digest')) == receipt_token(state))
 
 
+def recorded_approval(case, approval):
+    """Return the single original human entry that backs this calculation."""
+    if not isinstance(approval, dict) or approval.get("status") != "PASS":
+        return None
+    if not all(isinstance(approval.get(k), str) and approval[k].strip() for k in ("by", "at", "digest")):
+        return None
+    records = (case or {}).get("total_confirmations", [])
+    if not isinstance(records, list) or not all(isinstance(row, dict) for row in records):
+        return None
+    number = approval.get("round")
+    if number is not None:
+        if type(number) is not int or number < 1:
+            return None
+        matches = [r for r in records if r.get("round") == number]
+    else:
+        # Pre-versioned receipts lack round numbers. Never match them to a
+        # newer numbered decision with the same amount.
+        matches = [r for r in records if r.get("round") is None and all(
+            r.get(k) == approval[k] for k in ("by", "at", "digest"))]
+    if len(matches) != 1:
+        return None
+    original = matches[0]
+    if "original_record_digest" in approval and approval["original_record_digest"] != fingerprint(original):
+        return None
+    # A technical revalidation changes the executable identity. Older
+    # revalidations can span several upgrades, so their immediate predecessor
+    # is not necessarily the original identity. Business terms must still match.
+    stable = ("round", "scheme", "contract", "basis_revision", "digest", "token", "by", "at",
+              "status", "parent_authority", "segment_approvals")
+    if not (approval.get("revalidated_from") and approval.get("revalidated_at")):
+        stable += ("identity",)
+    if fingerprint({k: original[k] for k in stable if k in original}) != fingerprint(
+            {k: approval[k] for k in stable if k in approval}):
+        return None
+    return original
+
+
 def _route(stage, description, owner=''):
     if owner:
         if owner not in OWNERS:

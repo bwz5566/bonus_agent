@@ -1277,9 +1277,7 @@ def prior_approved_basis(stored,case):
     a=stored.get('approval') or {}
     if not a.get('digest') or a.get('digest')!=stored.get('basis_digest') or a.get('token',a['digest'])!=rv.receipt_token(stored):return None
     if a.get('contract') and a['contract']!=basis_contract_digest(stored):return None
-    match=next((x for x in (case or {}).get('total_confirmations',[]) if x.get('digest')==a.get('digest')
-        and x.get('by')==a.get('by') and x.get('at')==a.get('at') and x.get('status')=='PASS'
-        and x.get('token',x.get('digest'))==a.get('token',a.get('digest'))),None)
+    match=rv.recorded_approval(case,a)
     review=stored.get('receipts',{}).get('basis_review',{})
     if not match or review.get('status')!='PASS':return None
     return {'approval':a,'contract':basis_contract_digest(stored),'identity':stored['identity'],'review':review,'digest':a['digest'],
@@ -4565,11 +4563,12 @@ def run_chain(llm,paths,out,*,scenario,period=None,answers=None,resume=True,max_
                     # Only the same real user's exact approval for this case
                     # is reusable. Upstream repair invalidates affected money.
                     prior_basis=state.get('prior_approved_basis') or {}
-                    if not approval and prior_basis.get('digest')==state['basis_digest'] and prior_basis.get('contract')==basis_contract_digest(state) and prior_basis.get('basis_revision','')==state.get('basis_revision',''):
+                    original=rv.recorded_approval(old,prior_basis.get('approval'))
+                    if not approval and original and prior_basis.get('digest')==state['basis_digest'] and prior_basis.get('contract')==basis_contract_digest(state) and prior_basis.get('basis_revision','')==state.get('basis_revision',''):
                         approval={**prior_basis['approval'],'identity':identity,'contract':basis_contract_digest(state),'revalidated_from':prior_basis['identity'],
-                                  'revalidated_at':datetime.now().isoformat(timespec='seconds')}
+                                  'revalidated_at':datetime.now().isoformat(timespec='seconds'),'original_record_digest':fingerprint(original)}
                         state['approval']=approval
-                    if not rv.approval_matches(state):state.pop('approval',None);state['confirmation_version']=2
+                    if not rv.approval_matches(state) or not rv.recorded_approval(old,approval):state.pop('approval',None);state['confirmation_version']=2
                     version_gate('总额审批版本')
                     if out:
                         import tempfile

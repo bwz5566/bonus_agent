@@ -77,12 +77,50 @@ def _check_program_upgrade(peer, call, author, log, out, previous, monkeypatch):
     return updated, latest
 
 
-@pytest.mark.parametrize("mode,formula_models", [
-    ("repair", ["fast", "deep"]),
-    ("adaptive", ["deep", "deep"]),
+def _approved_upgrade(peer, out, cid, confirmed, monkeypatch):
+    """Switch releases after the synthetic approval and before the first person step."""
+    from bonus_agent import commission_chain as chain
+    monkeypatch.setattr(chain, "execution_profile", lambda *_: "c" * 64)
+    changed = peer.call("bonus_status", case_id=cid)
+    assert changed["status"] == "NEEDS_RECHECK"
+    assert changed.get("recheck", {}).get("kind") == "program_update", changed["next_action"]
+    assert changed["recheck_stage"] == "after_confirmation" and "已确认" in changed["next_action"]
+    assert "approval" not in changed and "preview_totals" not in changed
+    assert changed["budget"]["combined"] == confirmed["budget"]["combined"]
+    assert changed["version"] == confirmed["version"]
+    token = changed["recheck"]["id"]
+    peer.call("bonus_resume", case_id=cid, version=changed["version"], error=True)
+    with monkeypatch.context() as upgrade:
+        upgrade.setattr(chain, "execution_profile", lambda *_: "d" * 64)
+        peer.call("bonus_resume", case_id=cid, version=changed["version"], recheck_id=token, error=True)
+    saved = out / cs.CASE_FILE
+    original = saved.read_bytes()
+    for field, value in (("round", 99), ("scheme", "another"), ("contract", "missing"), ("by", "")):
+        modified = json.loads(original)
+        modified["total_confirmations"][-1][field] = value
+        saved.write_text(json.dumps(modified), encoding="utf8")
+        status = peer.call("bonus_status", case_id=cid)
+        assert "recheck" not in status and status["status"] == "NEEDS_RECHECK", field
+        peer.call("bonus_resume", case_id=cid, version=status["version"], recheck_id=token, error=True)
+        saved.write_bytes(original)
+    for path in (out / "总额预核算.xlsx", out / "commission_checkpoint.json"):
+        raw = path.read_bytes()
+        path.write_bytes(b"{}")
+        status = peer.call("bonus_status", case_id=cid)
+        assert "recheck" not in status and status["status"] == "NEEDS_RECHECK"
+        peer.call("bonus_resume", case_id=cid, version=status["version"], recheck_id=token, error=True)
+        path.write_bytes(raw)
+    assert not (out / "result.xlsx").exists()
+    assert peer.call("bonus_status", case_id=cid)["recheck"]["id"] == token
+
+
+@pytest.mark.parametrize("mode,formula_models,upgrade", [
+    ("repair", ["fast", "deep"], "none"),
+    ("adaptive", ["deep", "deep"], "before"),
+    ("repair", ["fast", "deep"], "after"),
 ])
 def test_worker_reacts_to_actual_award_counterexample_then_delivers(
-    tmp_path, monkeypatch, mode, formula_models
+    tmp_path, monkeypatch, mode, formula_models, upgrade
 ):
     reviewer = Script("direct")
     app, key = setup_case(tmp_path, reviewer)
@@ -130,7 +168,7 @@ def test_worker_reacts_to_actual_award_counterexample_then_delivers(
             assert budget["combined"]["actual_used_tokens"] == budget["actual_used_tokens"] + 100
             assert budget["combined"]["reserved_tokens"] == 0
             assert not log.data["owe_settlement"]
-            if mode == "adaptive":
+            if upgrade == "before":
                 result, state = _check_program_upgrade(peer, call, author, log, out, result, monkeypatch)
             # A separate, synthetic user acts for this temporary test only.
             cs.confirm_totals(out, "其他奖·试制奖", revision.receipt_token(state), "虚构验收")
@@ -153,6 +191,9 @@ def test_worker_reacts_to_actual_award_counterexample_then_delivers(
             path.write_bytes(raw + b" ")
             assert peer.call("bonus_status",case_id=cid)["status"] == "NEEDS_RECHECK"
             path.write_bytes(raw)
+            if upgrade == "after":
+                _approved_upgrade(peer, out, cid, confirmed, monkeypatch)
+            prior_reviews = reviewer.calls.count("basis_review")
             final = asyncio.run(Driver(call, author, log, poll=0).run(resume=True))
             assert final["status"] == "OK", final.get("error")
             assert final["sha256"] == cs.sha256(out/"result.xlsx")
@@ -161,3 +202,12 @@ def test_worker_reacts_to_actual_award_counterexample_then_delivers(
             assert log.data["used"] == 100 and len(attempts) == 4
             assert final["budget"]["combined"]["actual_used_tokens"] == final["budget"]["actual_used_tokens"] + 100
             assert "settlement_review" in reviewer.calls and "basis_review" in reviewer.calls
+            assert reviewer.calls.count("basis_review") == prior_reviews
+            current = cs.load_case(out)
+            assert current["total_confirmations"] == json.loads(original)["total_confirmations"]
+            assert len(current["total_confirmations"]) == 1
+            if upgrade == "after":
+                from bonus_agent.recovery import fingerprint
+                approved = revision.state_of(current)
+                assert approved["profile"] == "c" * 64
+                assert approved["approval"]["original_record_digest"] == fingerprint(current["total_confirmations"][0])

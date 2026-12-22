@@ -12,7 +12,7 @@ from typing import Callable, Iterable, TYPE_CHECKING
 from bonus_agent import case as cs
 from bonus_agent.adaptive_limits import DEFAULT_MODEL_STEPS, MAX_STEP_CONTINUATIONS, DEFAULT_JOB_SECONDS
 from bonus_agent.case_preflight import check_period_files, settings_explanation
-from bonus_agent.case_service import effective_settings, pending_launch_notice, pending_materials, read_case_budget, save_job
+from bonus_agent.case_service import approval_request_id, effective_settings, pending_launch_notice, pending_materials, read_case_budget, save_job
 from bonus_agent.commission_revision import now
 from bonus_agent.failure import retryable, to_text
 from bonus_agent.material_roles import (active_material_paths, material_role_report,
@@ -52,6 +52,7 @@ class Job:
     revisions: int = 0
     run_id: str = field(default_factory=lambda: secrets.token_hex(8))
     external: object | None = None
+    approval_request_id: str = ""
 
 
 def record_review_progress(job, step):
@@ -171,7 +172,7 @@ class Runner:
                 job.status = 'failed'
             save_job(self.store, job)
 
-    def _reserve(self, cid: str, user: str, *, phase: str = 'calculation', message: str = '') -> Job:
+    def _reserve(self, cid: str, user: str, *, phase: str = 'calculation', message: str = '', approval_request=None) -> Job:
         if self.store.meta(cid).get("mode") == "compute":
             raise RuntimeError("计算模式的案卷按已发布的规则版本计算，不运行智能体")
         with self.gate(cid):
@@ -192,6 +193,8 @@ class Runner:
             if phase == 'calculation' and pending_materials(self.store.dir(cid), meta) is not None:
                 raise RuntimeError("请先核对本批材料清单并确认已传齐。未启动核算。")
             job = Job(cid, user, phase=phase, message=message)
+            if approval_request is not None:
+                job.approval_request_id = approval_request_id(cid, job.run_id, user, *approval_request)
             if meta.get('controller') == 'external':
                 from bonus_agent.external_author import NodeChannel
                 if not getattr(self, 'agent', None):
@@ -235,7 +238,8 @@ class Runner:
         Reserve one job across approval and personnel calculation so a repeated
         browser submit cannot create another run in between.
         """
-        job = self._reserve(cid, user, phase='approval', message='已收到总额确认请求，等待后台复算')
+        job = self._reserve(cid, user, phase='approval', message='已收到总额确认请求，等待后台复算',
+                            approval_request=(scheme, digest))
         try:
             self.store.audit(cid, user, '提交总额确认', scheme=scheme, digest=digest)
             job.thread = threading.Thread(target=self._tracked, args=(job, self._confirm_and_run, scheme, digest), daemon=True)

@@ -89,6 +89,11 @@ def _receipt_path(store, cid):
     return store.dir(cid) / "task.json"
 
 
+def approval_request_id(cid, run_id, by, scheme, token):
+    """Correlate an interrupted job with a request. Never evidence of a decision."""
+    return fingerprint([cid, run_id, by, scheme, token])
+
+
 def job_state(job):
     return dict(
         run_id=job.run_id,
@@ -101,6 +106,7 @@ def job_state(job):
         review_tokens=job.review_tokens,
         steps=len(job.steps),
         cancelled=job.cancel,
+        **({"approval_request_id": job.approval_request_id} if getattr(job, "approval_request_id", "") else {}),
     )
 
 

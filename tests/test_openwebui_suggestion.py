@@ -168,6 +168,81 @@ def test_changed_question_has_verified_reason_and_never_applies_old_choice(bridg
     assert not load_questions(bridge.root / "out")[0].get("answer")
 
 
+def test_restart_after_recording_chat_approval_can_revalidate_once(tmp_path, monkeypatch):
+    from bonus_agent import commission_chain
+    from tests.test_mcp_author import setup_case, start, drive, Script
+
+    secret = secrets.token_urlsafe(40)
+    script = Script("direct")
+    app, key = setup_case(tmp_path, script, decision_token=secret, decision_user="owner")
+    transport = httpx.ASGITransport(app=app)
+    client = httpx.AsyncClient
+    monkeypatch.setattr(plugin.httpx, "AsyncClient", lambda **kwargs: client(transport=transport, **kwargs))
+    tool = plugin.Tools()
+    tool.valves.server_url = "http://127.0.0.1:8080"
+    tool.valves.decision_token = secret
+    shown = []
+    async def synthetic_user(event):
+        shown.append(event["type"])
+        return True
+
+    with TestClient(app, base_url=tool.valves.server_url) as http:
+        peer = Peer(http, key)
+        run = start(peer, tmp_path)
+        cid = run["case_id"]
+        first, _ = drive(peer, app.state, run, Script("direct"))
+        assert first["status"] == "AWAITING_TOTAL_CONFIRMATION"
+        d = app.state.store.dir(cid)
+        task = d / "task.json"
+        out = d / "out"
+        runner = app.state.runner
+        saved = []
+        def interrupt(job, new):
+            # On a process exit the final job write never occurs. Capture the
+            # persisted request after confirm_totals but before the first node.
+            saved.append(task.read_bytes())
+            job.status = "failed"
+
+        def decide():
+            return json.loads(asyncio.run(tool.bonus_user_decision(cid, {"id": "owner"}, synthetic_user)))
+        with monkeypatch.context() as stop:
+            stop.setattr(runner, "_run", interrupt)
+            reply = decide()
+            assert reply["request_effect"] == "total_requested"
+            job = runner.jobs[cid]
+            job.thread.join(timeout=45)
+            assert not job.thread.is_alive() and len(saved) == 1
+        runner.jobs.pop(cid)
+        task.write_bytes(saved[0])
+        approvals = cs.load_case(out)["total_confirmations"]
+        assert len(approvals) == 1 and not (out / "result.xlsx").exists()
+        monkeypatch.setattr(commission_chain, "execution_profile", lambda *_: "f" * 64)
+        current = peer.call("bonus_status", case_id=cid)
+        assert current["task"]["status"] == "interrupted"
+        assert current["recheck_stage"] == "after_confirmation"
+        assert current["task"]["run_id"] == reply["run_id"]
+        info = decide()
+        assert info["request_effect"] == "not_applied" and info["reason"] == "program_update"
+        assert "已确认" in info["message"] and "本次未确认" not in info["message"]
+        assert shown == ["confirmation"]
+        for wrong in ({"run_id":"other"}, {"cancelled":True}, {"approval_request_id":""}, {"phase":"calculation"}):
+            task.write_text(json.dumps({**json.loads(saved[0]), **wrong}), encoding="utf8")
+            blocked = peer.call("bonus_status", case_id=cid)
+            assert blocked["status"] == "NEEDS_RECHECK" and "recheck" not in blocked
+            peer.call("bonus_resume", case_id=cid, version=blocked["version"], error=True)
+            peer.call("bonus_resume", case_id=cid, version=blocked["version"],
+                      recheck_id=current["recheck"]["id"], error=True)
+        task.write_bytes(saved[0])
+        args = dict(case_id=cid, version=current["version"], recheck_id=current["recheck"]["id"])
+        resumed = peer.call("bonus_resume", **args)
+        final, _ = drive(peer, app.state, dict(case_id=cid, run_id=resumed["run_id"]), Script("direct"))
+        assert final["status"] == "OK" and final["round"] == 2
+        assert cs.load_case(out)["total_confirmations"] == approvals
+        assert script.calls.count("basis_review") == 1 and script.calls.count("settlement_review") == 1
+        peer.call("bonus_resume", **args, error=True)
+        assert peer.call("bonus_export", case_id=cid, version=final["version"])["sha256"] == cs.sha256(out / "result.xlsx")
+
+
 def test_upgraded_preview_then_lost_total_reply_never_creates_a_second_run(tmp_path, monkeypatch):
     from bonus_agent import commission_chain, commission_revision
     from tests.test_mcp_author import setup_case, start, drive, Script

@@ -112,6 +112,34 @@ def test_same_case_approval_requires_original_human_record_and_review():
     proof=prior_approved_basis(state,{'total_confirmations':[approval]})
     assert proof['contract']==basis_contract_digest(state) and proof['approval']==approval
     assert prior_approved_basis(dict(state,basis_digest='changed'),{'total_confirmations':[approval]}) is None
+
+
+def test_approved_evidence_survives_program_changes_but_not_business_changes():
+    from bonus_agent.commission_revision import receipt_token
+    from bonus_agent.recovery import fingerprint
+    state = dict(files={"file": "sha"}, period="202610", specs={}, basis_digest="same total",
+                 identity="original", confirmation_version=2, basis_revision="v1",
+                 receipts={"basis_review": {"status":"PASS","inputs":"input-digest"}})
+    signed = dict(status="PASS", digest=state["basis_digest"], by="finance", at="time", identity="original",
+                  scheme="试制奖", round=3, basis_revision="v1", contract=basis_contract_digest(state),
+                  token=receipt_token(state))
+    state["approval"] = signed
+    assert prior_approved_basis(state, {"total_confirmations":[signed]})
+    assert not prior_approved_basis(state, {"total_confirmations":[dict(signed, identity="other")]})
+    # The last technical revalidation can itself be based on a prior one.
+    state["approval"] = dict(signed, identity="latest", revalidated_from="intermediate", revalidated_at="later")
+    state["identity"] = "latest"
+    assert prior_approved_basis(state, {"total_confirmations":[signed]})
+    for change in ({"scheme":"另一个奖"}, {"round":2}, {"contract":"different"},
+                   {"basis_revision":"v2"}, {"segment_approvals":{"month":"wrong"}},
+                   {"parent_authority":{"human":"other"}}, {"status":"REVOKED"}):
+        assert not prior_approved_basis(state, {"total_confirmations":[dict(signed, **change)]}), change
+    assert not prior_approved_basis(state, {"total_confirmations":[signed,dict(signed, by="other")]})
+    state["approval"]["original_record_digest"] = fingerprint(signed)
+    assert prior_approved_basis(state, {"total_confirmations":[signed]})
+    assert not prior_approved_basis(state, {"total_confirmations":[dict(signed, identity="changed")]})
+
+
 def test_adaptive_feedback_is_never_inherited_by_unrelated_child_or_valid_review():
     import json
     from bonus_agent.commission_chain import scoped_node_feedback

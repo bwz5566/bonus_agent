@@ -63,6 +63,8 @@ def _current(cases, cid, meta, roles):
         if status.get("launch_blocked"):
             raise _NotApplied("launch_blocked", "本次未确认总额。" + status["next_action"])
         if status.get("recheck", {}).get("kind") == "program_update":
+            if status.get("recheck_stage") == "after_confirmation":
+                raise _NotApplied("program_update", status["next_action"] + "本次没有重复提交。")
             raise _NotApplied("program_update", "核算程序已升级，旧表不能直接确认。本次未确认总额。"
                               "请先要求继续核算，重新核验后再核对新表。重验可能使用本案模型额度。")
         raise _NotApplied("needs_recheck", "本次未提交。请先查询案卷进度，核对原件、计算依据和审批记录。")

@@ -206,7 +206,7 @@ BONUS_PUBLIC_WEB_URL=https://bonus.example.org
 遇到 AWAITING_TOTAL_CONFIRMATION，展示本版本金额和底稿。两种情况均由用户本人通过 bonus_user_decision 或网页决定。
 收到本人答复后重新查状态。已经继续运行时不要再次启动。取消后不重复弹窗。
 若确认工具返回 request_effect，先向用户转述 message。answer_saved 只说明答复已保存。total_requested 只说明确认请求已受理。not_applied 说明本次没有写入决定。unknown 表示未核实。都应先查 bonus_status，禁止自动重提。
-若状态为 NEEDS_RECHECK 且 recheck.kind 是 program_update，向用户说明程序升级，需要重新核验。收到明确续算要求后，重新查询状态，用当前 version 和 recheck.id 作为 recheck_id 调用一次 bonus_resume。重验后仍由本人确认新表。
+若状态为 NEEDS_RECHECK 且 recheck.kind 是 program_update，向用户说明程序升级，需要重新核验。收到明确续算要求后，重新查询状态，用当前 version 和 recheck.id 作为 recheck_id 调用一次 bonus_resume。若 recheck_stage 为 after_confirmation，告知原版总额已经确认，复算一致后会继续人员核算。否则等待本人确认新表。
 失败时先调用 bonus_diagnose，说明问题和可选动作。不得擅自改变业务规则、审批或覆盖旧案。
 当 OK 同时返回 delivery.status=UNVERIFIED，说明正式文件仍有问题。只说明 next_action，不启动、不重跑、不调用 bonus_export 或 bonus_result。若有 delivery.archive.review_link，可展示“核验并下载同轮留档（仅供核对）”。没有完整链接时，提供 web_link 引导用户登录本案。禁止将留档当作正式交付。
 仅在 OK 且交付文件可读时，使用当前版本查询 bonus_result 和 bonus_export。优先展示原样返回的 download_link 与 web_link。只有相对路径时用已配置的奖金网页根地址拼接，保留完整版本和摘要，不能使用聊天站点地址或省略路径。不要输出令牌。
@@ -242,11 +242,15 @@ sudo systemctl start bonus-agent-worker
 
 单案模式下，首次处理已核对材料且明确获准启动的 `READY` 案卷时，将 `--resume` 换为 `--start`。仅接续现有运行编号时省略两个参数。遇到需本人确认的步骤，先恢复常驻服务再在界面操作。其他失败先看 `bonus_diagnose`，避免重复启动。
 
-### 程序升级时，预核算已经生成但尚未确认
+### 总额生成后程序升级
 
-先查 `bonus_status`。如果返回 `NEEDS_RECHECK` 且带有 `recheck.kind=program_update`，服务已核对本轮未确认的总额、复核记录、建案设置、原件清单、进度和已登记文件。用户明确要求继续时，单案 `--resume` 会发起一次重验。直接调用 `bonus_resume` 时，请同时传入刚查到的 `version` 和 `recheck_id`，后者取自 `recheck.id`。若条件变化，重新查询，不要去掉编号强行重试。
+先查 `bonus_status`。如果返回 `NEEDS_RECHECK` 且带有 `recheck.kind=program_update`，服务已核对本轮复核记录、建案设置、原件清单、进度和已登记文件。用户明确要求继续时，单案 `--resume` 会发起一次重验。直接调用 `bonus_resume` 时，请同时传入刚查到的 `version` 和 `recheck_id`，后者取自 `recheck.id`。若条件变化，重新查询，不要去掉编号强行重试。
 
-重验仍走正常流程。可复用的复核记录会保留，需要重新编制或复核时仍会消耗本案额度。重验通过后，请本人核对新预核算并确认总额。查询、跟随或重启服务都不会触发这次续算。
+重验仍走正常流程。可复用的复核记录会保留，需要重新编制或复核时仍会消耗本案额度。查询、跟随或重启服务都不会触发这次续算。
+
+- 未确认总额时，重验通过后仍由本人查看新预核算并确认。
+- 若带有 `recheck_stage=after_confirmation`，本轮已有本人的总额确认。程序按原件、合同、适用规则和逐项金额重新核验。只有原审批仍适用于复算结果时才继续人员核算。若金额或计算合同变化，重新出具预核算，请本人核对新版本。
+- 确认时若服务中断，新版会核对任务与确认请求是否对应。请求编号本身不能证明审批通过。原审批缺失、任务不符或已取消时不提供这一重验操作。旧版没有关联记录时，按案卷进度核对原审批和任务记录。
 
 没有上述标记时，先看 `next_action`。例如原件被替换时先核对材料，有未结算预留时先核对账单。已确认的版本若缺少审批记录，不能按程序升级处理。
 
