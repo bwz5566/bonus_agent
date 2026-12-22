@@ -56,6 +56,9 @@ jobs:
           tests/test_adaptive_report_contracts.py::test_new_report_builder_cannot_reuse_a_receipt_with_stale_formula_rules
           tests/test_adaptive_unit_contracts.py::test_binding_reuses_only_typed_month_literals_and_validates_all_rows
           tests/test_award_plan_properties.py
+          tests/test_award_probes.py::test_main_input_samples_never_claim_full_coverage
+          tests/test_award_probes.py::test_row_accounting_catches_one_duplicate_replacing_one_omission
+          tests/test_goal_award.py::test_review_separates_bound_rows_from_previews_and_group_count
           tests/test_goal_award.py::test_goal_workbook_header_units_reach_the_formula_review_and_export
           tests/test_adaptive_unit_contracts.py::test_physical_column_units_apply_only_to_bare_values_in_the_current_draft
           tests/test_adaptive_unit_contracts.py::test_wide_units_follow_the_leaf_column_and_repairs_are_atomic

@@ -25,6 +25,31 @@ def example():
             ('V','c','未参加')])})
 
 
+def test_main_input_samples_never_claim_full_coverage():
+    from bonus_agent.award_probes import main_input
+    ds=dataset(dict(X='text',Y='number'),[(str(n),n) for n in range(3000)])
+    view=main_input(ds)
+    assert not view['complete'] and view['count']==3000
+    assert 0<len(view['rows'])<=40
+    assert view['rows'][0]==['0',0] and view['rows'][-1]==['2999',2999]
+    long=dataset({'C':'text'},[('a'*50000,)])
+    view=main_input(long)
+    assert not view['complete'] and view['rows']==[] and view['count']==1
+
+
+def test_row_accounting_catches_one_duplicate_replacing_one_omission():
+    from bonus_agent.award_planner import _population_evidence
+    original=example().datasets['S1']
+    basis=dict(projects={'a':dict(sources=['0','1']),'b':dict(sources=['1'])},
+               checks=dict(population_rows=3,excluded=['3'],projects=2))
+    with pytest.raises(ProgramError) as err:
+        _population_evidence(original,basis,{'a':{}})
+    assert err.value.details['missing_sources']==['2']
+    assert err.value.details['unexpected_sources']==['1']
+    basis['projects']['b']['sources']=['2']
+    assert _population_evidence(original,basis,{'a':{}})['all_objects_shown'] is False
+
+
 def test_composite_lookup_probe_agrees_with_execution():
     inputs = example()
     probe = lookup_probes(inputs, 'S1')['T6'][0]

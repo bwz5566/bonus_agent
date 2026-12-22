@@ -11,7 +11,7 @@ import json
 
 from bonus_agent.adaptive_audit import deep_receipt, review_evidence
 from bonus_agent.award_sources import Evidence, bind, binding_stats, attach_award_units
-from bonus_agent.award_probes import lookup_alternatives, lookup_probes, normalized_tables
+from bonus_agent.award_probes import lookup_alternatives, lookup_probes, main_input, normalized_tables
 from bonus_agent.commission_sources import ChainError
 from bonus_agent.recovery import fingerprint
 from bonus_core.engine.adaptive import ProgramError, contract
@@ -34,7 +34,9 @@ row粒度下避免选择非唯一的组合，重复记录会造成冲突或遗�
 LANGUAGE="""用简短表达式，数字用普通十进制，文本用单引号，布尔值True/False。先定义可复用中间指标，再引用变量。主表 S1.C 指本组唯一值。sum(S1.C)、avg(S1.C)、sum(S1.C*S1.D) 和 sum(逐行变量) 在本组聚合。不能嵌套汇总。in_period(S1.D) 只传一列实际日期，程序自动使用当前期间；year_month返回YYYYMM。
 get(S2.D,A=S1.B,C=level) 同时按A、C两列精确匹配，条件可以更多，不需要拼接列。允许重复且结果相同，找不到会报错。每张表有数字列ROW代表真实行号。sum_by(S1.C,B=S1.B) 跨全部筛选后主表按字段匹配汇总，其他表按全表；min_by/max_by/count_by/avg_by/has同样写法。匹配条件左边仅列字母，右边要类型一致。
 支持 + - * / == != < <= > >= and or not in ['甲','乙']，IF(条件,真值,假值)，CASE(条件1,值1,条件2,值2,默认值)，max,min,abs,round(数,位数),is_missing,concat,days_between(起,止),months_between,year_month,in_period(日期)。IF和CASE只计算选中分支。"""
-FORMULA="""仅编制可执行的计算图，不填实算金额。返回 {"where":"in_period(S1.B)","sources":["R1"],"metrics":{"amount":{"label":"奖项名称","expr":"round(S1.C*0.01,2)","sources":["R1"]}},"outputs":["amount"],"digits":2,"checks":[{"expr":"...","message":"具体检查不成立","sources":["R1"]}]}。
+FORMULA="""仅编制可执行的计算图，不填实算金额。返回字段结构如下
+<schema>
+具体表达式、列、来源、精度都要从原文确定。已明确整表为本期且没有排除条件时 where 写 "True"。期间筛选只能使用有依据的日期或期间字段。金额为零与排除整行含义不同，按原文判断。没有额外校验时 checks 留空数组，禁止写两边相同的自证式。
 where为行级布尔表达式，只用主表字段，明确期间和剔除规则。只按照明确排除条款筛选，对照表中的编号本身不代表排除，不要枚举样本名单。sources对应本案真实原文、表或答复ID。outputs是可相加的奖金项变量，label依次严格等于目标名称，不要重复加入总计。digits是汇总精度，明细舍入仅按原文显式round。direct另写person为归属姓名/唯一标识的指标名。checks可为空，每条应是有真实依据的恒成立关系。
 费率尽量按条件从实际表格读取。凡有例外都需要落到分支，不能复制样例金额、把缺失当零或把技术问题推给用户。关联时优先按真实对照表查找，禁止自行猜测编码转换。先引用已定义的指标，不要将其表达式展开重写，孤立指标会被拒绝。
 列绑定第三项若有单位，金额已换算为元、比例已换算为小数，公式不重复换算。normalized 为小表全部绑定值，按此精确匹配，mixed 中百分比已转为数值，特殊文字须按规则分支。大表只展示样本，不代表只有这些值。lookup_tests 是程序对未筛选主表所做的查表试验，usable 为能取得唯一非空值的明细数。核对键的业务含义后可使用相应表达式，不代表必须采用。派生等级、分组统计应编制指标，不要求原表有现成列。
@@ -43,6 +45,39 @@ REVIEW="""只独立复核当前给出的部分。按真实的本次要求、已�
 通过返回 {"status":"PASS","reason":"核验依据和结论"}。错误返回 {"status":"REVISE","redo":"goal或binding或formula","reason":"实际反例及影响","repair_advice":{"cause":"原因","change":"纠正办法","checks":["复验条件"]}}。
 只有确实改变本次金额或归属的业务歧义才返回 {"questions":[问题]}。"""
 INTERACTIVE="""\n请按要求直接返回JSON对象。只有现有原件与答复无法消除且影响本次结果的真实业务缺口才返回 {"questions":[问题]}，不要重复询问已答复的选择。"""
+
+
+INPUT_SCOPE = ('main_input 是筛选前的主表绑定值，count 是全部绑定行数，ROW 为原表行号。'
+               'complete=false 表示只展示样本。reference_previews 是辅助表的列预览。'
+               '预览、样本和 trial.examples 都不能用来统计漏行或推算全表合计。')
+
+
+def _formula_brief(goal):
+    schema = dict(where='行级条件', sources=['R1'],
+                  metrics={'amount':dict(label='奖金项名称', expr='金额表达式', sources=['R1'])},
+                  outputs=['amount'], digits=2, checks=[])
+    if goal['mode']=='direct':
+        schema['metrics']['owner']=dict(label='人员标识', expr='文本标识表达式', sources=['R1'])
+        schema['person']='owner'
+    return FORMULA.replace('<schema>',json.dumps(schema, ensure_ascii=False, separators=(',', ':'))) + '\n' + INPUT_SCOPE
+
+
+def _population_evidence(original, basis, examples):
+    """Reconcile each source location, including exclusions confirmed after binding."""
+    expected = Counter(row.source for row in original.rows)
+    projects, checks = basis['projects'], basis['checks']
+    used = Counter(src for project in projects.values() for src in project['sources'])
+    removed = Counter(checks['excluded'])
+    seen = used + removed
+    missing, extra = expected - seen, seen - expected
+    included, objects = sum(used.values()), len(projects)
+    require(not missing and not extra and included == checks['population_rows']
+            and objects == checks['projects'] and examples.keys() <= projects.keys(),
+            '核算明细和排除清单未能逐行对应原表，请核对取数与筛选。',
+            owner='scope_mapping', input_rows=len(original.rows), included_rows=included,
+            missing_sources=list(missing)[:5], unexpected_sources=list(extra)[:5])
+    return dict(input_rows=len(original.rows), included_rows=included, excluded_rows=sum(removed.values()),
+                objects=objects, shown_objects=len(examples), all_objects_shown=len(examples)==objects)
 
 
 def _decision_digest(contract):
@@ -77,12 +112,13 @@ def _trial(inputs, binding, goal, result, period, refs):
     plan=dict(result,main=binding['main'],keys=binding['keys'])
     require(not plan.get('person') or goal['mode']=='direct',
             '公式要求列出个人金额，但交付目标只包含汇总。请按原文确认是否要按工号或姓名列出人员金额。',stage='goal')
+    require(goal['mode']!='direct' or bool(plan.get('person')),
+            '缺少顶层 person。请将它与 outputs 并列，值填 metrics 中实际使用的人员标识指标名。')
     program=build(inputs,plan,period,refs)
     labels=[plan['metrics'][k]['label'] for k in plan['outputs']]
     # Display wording is checked against the source by the independent
     # reviewer. A wording difference must not invalidate the data binding.
     require(len(labels)==len(goal['outputs']),'请核对独立组成项的数量，合计由程序另行生成。',actual=labels,expected=goal['outputs'],stage='goal')
-    require((goal['mode']=='direct')==bool(plan.get('person')),'个人直接归属与团队奖金包的目标不一致。')
     if goal.get('grain','row')=='row':
         groups,_=program.prepare_population()
         for k,rows in groups.items():
@@ -349,6 +385,7 @@ class AwardPlanner:
         expected_total=data['trial']['totals']['奖金合计'] if node=='basis_review' else None
         protocol=REVIEW
         if expected_total is not None:
+            protocol+='\n'+INPUT_SCOPE+' 全量行数以 population 为准。逐条检查原文要求的筛选及分组，纳入行数加排除行数应等于输入行数。按组计算时对象数可能少于纳入行数。仅在有实际错误证据时退回，并指出受影响的原始行、字段或公式。'
             protocol+='\n本次是总金额审核，PASS 必须额外返回 checked_total 字段，值为已核对的奖金合计金额（仅十进制字符串，不含单位、千分位）。若你核对的合计与 trial.totals 的奖金合计不一致，必须退回并说明原因。'
         feedback={}
         for _ in range(3):
@@ -422,7 +459,8 @@ class AwardPlanner:
             require(sorted(keys)==sorted(self.goal['group_by']),
                     '分组键与交付对象不一致，增加流水号、金额或日期可能把同一组拆开。请按原文要求绑定分组字段。若原定分组有误请退回goal。',
                     actual=keys,expected=self.goal['group_by'])
-        self._probes={'normalized':normalized_tables(result,record['main']),
+        self._probes={'main_input':main_input(result.datasets[record['main']]),
+                      'normalized':normalized_tables(result,record['main']),
                       'lookup_tests':lookup_probes(result,record['main'])}
         self._bound=stamp,(result,stats)
         return result,stats
@@ -447,14 +485,14 @@ class AwardPlanner:
         if form_context:
             base['question_context']=form_context
         binding,(inputs,stats)=self._propose('binding',{**base,'tables':tables,'answers':relevant('binding')},BIND,self._bind)
-        selected={sid:ev.tables[sid] if sid in ev.tables else {c:ev.sheets[sid]['head'][c] for c in b['columns']}
-                  for sid,b in binding['bindings'].items()}
+        references={sid:ev.tables[sid] if sid in ev.tables else {c:ev.sheets[sid]['head'][c] for c in b['columns']}
+                    for sid,b in binding['bindings'].items() if sid!=binding['main']}
         context_refs=set(form_context)
         for section in form_context.values():
             context_refs.update(section['context'])
         refs=sorted(set(rules)|set(binding['bindings'])|set(ev.answers)|context_refs)
-        packet={**base,'binding':binding,'selected':selected,'profile':stats,**self._probes}
-        brief=FORMULA
+        packet={**base,'binding':binding,'reference_previews':references,'profile':stats,**self._probes}
+        brief=_formula_brief(goal)
         if form_context:
             brief+='\nquestion_context 把短答复与同一原件中的原题放在一起。按问题限定的对象、条件、奖金项处理，不能只在 sources 引用结论。未勾选和占位项不生效。对例外用 checks 检验触发条件下的实际金额或比例。'
         if goal['mode']=='direct':
@@ -465,6 +503,7 @@ class AwardPlanner:
               lambda f:_trial(inputs,binding,goal,f,ev.period,set(refs)))
         parts=dict(version=VERSION,period=ev.period,goal=goal,binding=binding,formula=formula,refs=refs,evidence=ev.key)
         from bonus_agent.source_quality import award_quality,decision_summary
+        original=inputs.datasets[binding['main']]
         (program,basis),proof=award_quality(ev.catalog,parts,inputs,program,basis,state=self.state)
         if proof:
             parts['source_quality']=proof
@@ -480,6 +519,7 @@ class AwardPlanner:
         self.packet=packet
         self.formula=formula
         self.report=summary(basis)
+        self.population=_population_evidence(original,basis,self.report['examples'])
         self.state['award_analysis']=json.loads(json.dumps(self.report,ensure_ascii=False,default=str))
         self.event('scope_mapping',True,{'mode':goal['mode'],'reason':goal['reason'],'outputs':goal['outputs']})
         self.event('reference_mapping',True,stats)
@@ -488,7 +528,15 @@ class AwardPlanner:
         self.event('hold_policy',True,{'mode':goal['mode'],'funding_checks':basis['checks']['funding_checks']})
         self.delivery={'key_columns':binding['keys'],'key_labels':[inputs.datasets[binding['main']].fields[k]['label'] for k in binding['keys']],
             'components':list(basis['components']),'workbook_totals':list(basis['totals']),
-            'separate_grand_total':'奖金合计','details':list(basis['metric_fields'].values()),'personal':goal['mode']=='direct'}
+            'separate_grand_total':'奖金合计','details':[v for k,v in basis['metric_fields'].items() if k!='_sum']+['本行合计'],
+            'personal':goal['mode']=='direct','detail_sheet':'计算明细','detail_grain':goal.get('grain','row')}
+        if self.delivery['personal']:
+            owner = formula['person']
+            self.delivery['after_confirmation'] = {
+                '逐笔归属': '按计算明细中的人员标识直接归属每个对象的全部金额',
+                '人员汇总': dict(group_by=owner, field=formula['metrics'][owner]['label'],
+                               expression=formula['metrics'][owner]['expr'], digits=formula['digits'],
+                               method='按文本人员标识累计各对象归属原值，累计后舍入。明细主键只用于核算对象。')}
         self._review('award/coverage',{**overview,'answers':ev.answers,'chosen':task,'used_tables':list(binding['bindings']),
             'actual_delivery':self.delivery},
             '先核对本批答复和明确的交付边界，区分应计金额、当期发放和后续分配。若确实没有说明且影响本期，先提问要计算哪一种，并用同一笔金额举例，不能直接要求用户证明不涉及某种情况。按actual_delivery的实际汇总表头、明细和归属层级核对交付范围。chosen.outputs仅列独立金额组成，程序在workbook_totals另列合计。只检查规则、必要数据表和交付内容有无实质遗漏，费率和公式由后续审核。指出具体漏项编号。','goal')
@@ -504,7 +552,8 @@ class AwardPlanner:
             if settlement is None:
                 if self._previous_basis and fingerprint(basis)!=self._previous_basis:
                     self._previous_reviews.pop('basis_review',None)
-                data={**self.packet,'formula':self.formula,'trial':self.report,'actual_delivery':self.delivery}
+                data={**self.packet,'formula':self.formula,'trial':self.report,'actual_delivery':self.delivery,
+                      'population':self.population}
                 self._review(node,data,'先将 question_context 中的每个原题与实际答复、公式分支逐一对照。仅引用答复编号不代表实现了条件。根据原题构造一个触发例外的小例子，核对各项金额，遗漏须退回 formula。再从所附原表和规则复算关键样本，检查筛选、连接、例外和金额。逐项核对计算输出是否与原文要求的每一项对应，不得漏算或重复相加。trial.totals包含程序另行计算的奖金合计，outputs只列可相加的分项。主键定义在binding。'+LANGUAGE,'formula')
             elif self.goal['mode']=='summary':
                 # No new financial decision after approval. The independent coverage

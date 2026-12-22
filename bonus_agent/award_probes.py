@@ -7,6 +7,26 @@ to run against the full population and pass independent review.
 from collections import defaultdict
 
 
+def main_input(ds, *, cell_budget=320, char_budget=6400):
+    """Bound values before filtering. Never truncate a value and present it as evidence."""
+    columns = list(ds.fields)
+    count = len(ds.rows)
+    limit = min(count, 40, cell_budget // max(1, len(columns)))
+    if limit < count:
+        # Sample across the whole sheet, including the tail, not just the header.
+        limit = min(8, limit)
+    rows = []
+    for i in range(limit):
+        index = i * (count - 1) // max(1, limit - 1)
+        values = [ds.rows[index].values[c] for c in columns]
+        size = sum(len(str(v)) for v in values)
+        if size > char_budget:
+            continue
+        char_budget -= size
+        rows.append(values)
+    return dict(columns=columns, rows=rows, count=count, complete=len(rows) == count)
+
+
 def normalized_tables(inputs, main, *, budget=1200):
     """Show complete small reference tables; never imply a preview is complete."""
     result = {}

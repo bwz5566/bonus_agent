@@ -74,6 +74,50 @@ def launch(tmp_path,script):
     return run,out
 
 
+def test_review_separates_bound_rows_from_previews_and_group_count(tmp_path):
+    class Capture(Script):
+        def chat(self,messages):
+            obj=json.loads(messages[-1]['content'])
+            if obj['current_node']=='award/formula':
+                self.formula_prompt=messages[0]['content']
+            if obj['current_node']=='basis_review':
+                self.packet=obj['input']
+            return super().chat(messages)
+
+        def respond(self,node,data):
+            result=super().respond(node,data)
+            if node=='award/goal':
+                result.update(grain='group',group_by=['负责人'])
+            if node=='award/binding':
+                result['keys']=['C']
+            if node=='award/formula':
+                result['where']='S1.B != 0'
+                result['metrics']['award']['expr']='sum(S1.B) * 0.1'
+            return result
+
+    script=Capture('direct')
+    run,_=launch(tmp_path,script)
+    path=tmp_path/'明细.xlsx'
+    book=load_workbook(path)
+    for row in [('D',0,'乙'),('E',70,'丙'),('F',-70,'丙')]:
+        book.active.append(row)
+    book.save(path)
+    assert run().status=='AWAITING_TOTAL_CONFIRMATION'
+    packet=script.packet
+    assert 'selected' not in packet
+    source=packet['main_input']
+    assert source['complete'] and len(source['rows'])==source['count']==6
+    assert source['rows'][-1][source['columns'].index('A')]=='F'
+    assert packet['population']==dict(input_rows=6,included_rows=5,excluded_rows=1,
+                                       objects=3,shown_objects=3,all_objects_shown=True)
+    delivery=packet['actual_delivery']
+    assert delivery['after_confirmation']['人员汇总']['group_by']=='owner'
+    assert delivery['after_confirmation']['人员汇总']['expression']=='S1.C'
+    assert delivery['details'][-1]=='本行合计'
+    assert 'in_period(S1.B)' not in script.formula_prompt
+    assert '"person":"owner"' in script.formula_prompt
+
+
 def test_goal_workbook_header_units_reach_the_formula_review_and_export(tmp_path):
     class HeaderSource(Script):
         def respond(self,node,data):
