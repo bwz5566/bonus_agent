@@ -437,6 +437,7 @@ class AwardPlanner:
             payload=dict(data)
             if stage=='goal':
                 prompt+='\n先用原文确定“本次合计等于哪些钱相加”。要求单列展示的中间金额由明细呈现，不加入outputs。若从甲中提取乙，只计乙；除非原文明示甲和乙各自计奖并累加。'
+                prompt+='\n限制用途、交付范围或核算阶段的条款也要保留在rules。不要将这些限制改成费率或扣款。'
             if stage=='formula':
                 prompt+='\n每个中间金额单列在metrics，后续按变量名引用。outputs只放最终相加的奖金，计提基数不重复加。每一层费率分别引用对应制度条款ID，仅引用数据表不能证明制度费率。'
             # Cached proposals are always validated locally, including old
@@ -694,6 +695,7 @@ class AwardPlanner:
         if self.delivery['personal'] or len(basis['components'])>1:
             self.delivery['component_reconciliation']=COMPONENT_ROUNDING
         if self.delivery['personal']:
+            self.delivery['execution']='仅核算并生成报表，不执行付款或资金划转。'
             self.delivery['after_confirmation']=direct_delivery(formula)
         coverage={**overview,'answers':ev.answers,'chosen':task,'used_tables':list(binding['bindings']),
                   'actual_delivery':self.delivery}
@@ -725,9 +727,10 @@ class AwardPlanner:
                 self.state['receipts'][node]=receipt
                 self.event(node,True,receipt)
             else:
-                from bonus_agent.award_report import reconcile_direct
+                from bonus_agent.award_report import direct_delivery,reconcile_direct
                 checked=reconcile_direct(self.state,self.program,basis,settlement)
-                data={'goal':self.goal,'period':self.ev.period,'answers':self.ev.answers,'rules':self.packet['rules'],'actual_delivery':self.delivery,
+                delivery={**self.delivery,'after_confirmation':direct_delivery(self.formula,settlement=settlement)}
+                data={'goal':self.goal,'period':self.ev.period,'answers':self.ev.answers,'rules':self.packet['rules'],'actual_delivery':delivery,
                       'formula':self.formula,'confirmed':checked['verified_totals'],'reconciliation':checked,
                       'result':_direct_review_data(settlement,self.state.get('recipient_overrides',()))}
                 self._review(node,data,'只复核已确认金额与人员归属、舍入及对账。confirmed 含分项和单独合计，合计不再分配。'

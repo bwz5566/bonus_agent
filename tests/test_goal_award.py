@@ -382,6 +382,8 @@ def test_review_separates_bound_rows_from_previews_and_group_count(tmp_path):
     assert delivery['after_confirmation']['人员汇总']['expression']=='S1.C'
     assert '未转加尾差' in delivery['after_confirmation']['核算汇总']['rows']
     assert '不分摊' in delivery['after_confirmation']['核算汇总']['reconciliation']
+    assert '待分配' not in delivery['after_confirmation']['核算汇总']['rows']
+    assert '不执行付款' in delivery['execution']
     assert delivery['details'][-1]=='本行合计'
     assert 'in_period(S1.B)' not in script.formula_prompt
     assert '"person":"owner"' in script.formula_prompt
@@ -425,12 +427,14 @@ def test_coverage_checks_the_real_post_approval_report_before_discarding_a_mappi
     assert declared['workbook_totals']==['试制奖金','奖金合计']
     after=declared['after_confirmation']['核算汇总']
     assert '未转加尾差' in after['rows'] and '不分摊' in after['reconciliation']
+    assert '待分配' not in after['rows'] and '待分配' not in after['reconciliation']
     before=revision.state_of(cs.load_case(out))
     cs.confirm_totals(out,'其他奖·试制奖',revision.receipt_token(before),'虚构验收')
     assert run().status=='OK'
     book=load_workbook(out/'result.xlsx',read_only=True,data_only=True)
     try:
         actual=dict(book['核算汇总'].values)
+        assert '待分配' not in actual
         assert all(label in actual for label in [*after['rows'],declared['component_reconciliation']])
         assert actual['奖金合计']==sum(actual[label] for label in after['rows'])
     finally:book.close()

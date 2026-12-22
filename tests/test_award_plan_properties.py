@@ -97,6 +97,40 @@ def test_direct_review_samples_do_not_replace_full_coverage():
         check_direct_allocations(program,basis,spec,result,[])
 
 
+@pytest.mark.parametrize('changes,amount',[
+    ([],None),([('A','1')],None),([('A','0.5')],D('.05')),
+    ([('A','0.5'),('B','0.5')],D('0')),([('C','0.5')],D('0'))])
+def test_pending_is_evidence_based_even_if_the_amount_cancels_or_is_zero(changes,amount,tmp_path):
+    from openpyxl import load_workbook
+    from bonus_agent.award_report import check_direct_allocations,direct_delivery,tables,workbook
+    from bonus_agent.recovery import fingerprint
+    overrides=[dict(id='r'+key,project='["'+key+'"]',role='direct',
+                    shares=[dict(name='丙',id='003',share=share)]) for key,share in changes]
+    p,b,r,spec=_direct([('A',100,'甲'),('B',-100,'乙'),('C',0,'乙')],group=True,overrides=overrides)
+    check_direct_allocations(p,b,spec,r,overrides)
+    state={'adaptive_basis_contract':{'parts':{'goal':{'mode':'direct','reason':'模拟'},
+           'formula':spec,'refs':[]}},'basis_digest':fingerprint(b),'receipts':{}}
+    ev=SimpleNamespace(period='202612',target='模拟')
+    rows=dict(next(tables(ev,state,b,r))[1])
+    advertised=direct_delivery(spec,settlement=r)['核算汇总']
+    assert ('待分配' in advertised['rows'])==('待分配' in advertised['reconciliation'])==(amount is not None)
+    assert ('待分配' in rows)==(amount is not None)
+    assert rows.get('待分配')==amount
+    assert sum(rows[label] for label in advertised['rows'])==rows['奖金合计']
+    path=tmp_path/'pending.xlsx'
+    workbook(path,ev,state,b,r,program=p)
+    w=load_workbook(path,read_only=True,data_only=True)
+    try:
+        actual=dict(w['核算汇总'].values)
+        assert ('待分配' in actual)==(amount is not None)
+        if amount is not None:
+            assert D(str(actual['待分配']))==amount
+    finally:w.close()
+    if amount is None:
+        with pytest.raises(ProgramError,match='待分配有金额'):
+            direct_delivery(spec,settlement={**r,'pending':D('1')})
+
+
 def test_large_group_preserves_all_locations_in_excel_and_separate_revisions(tmp_path):
     from openpyxl import load_workbook
     from bonus_agent.award_report import workbook,_verify_projection
