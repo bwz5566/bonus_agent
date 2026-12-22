@@ -1,14 +1,21 @@
 """Settlement and read-back for a goal-directed award."""
 from __future__ import annotations
 
+from collections import defaultdict
 from datetime import date
 from decimal import Decimal, InvalidOperation
 import json
+import re
 
 from openpyxl import load_workbook
+from openpyxl.utils.cell import coordinate_to_tuple, get_column_letter
+from openpyxl.utils.datetime import to_excel
 import xlsxwriter
 
-from bonus_agent.adaptive_export import FORMAT
+from bonus_agent.adaptive_export import FORMAT, _NotExcel, _ref, _range, excel_expr
+from bonus_agent.adaptive_report_eval import ReportFormulaBook, check_written_formulas
+from bonus_agent.recovery import fingerprint
+from bonus_core.report.xlcalc import Unsupported, XlErr, decimal_range_formula
 from bonus_core.engine.adaptive import Dataset, Record, ProgramError
 from bonus_core.engine.award_plan import require
 
@@ -105,6 +112,8 @@ def tables(ev,state,basis,settlement):
             ['合计与分项分别舍入差额',basis['checks']['component_rounding']],['金额版本',state['basis_digest']]]
     if settlement and not settlement.get('summary_only'):
         report.extend([['个人归属合计',settlement['allocated']],['待分配',settlement['pending']],['未转加尾差',settlement['residual']]])
+    report.extend([['如何复算','在“金额复算”查看差额。浅绿色为公式，核算记录保留原值。'],
+                   ['复算范围','原件匹配、筛选和人员去向保持不变。材料或规则改变后，请重新核算。']])
     yield '核算汇总',report,digits
     fields=[k for k in basis['metric_fields'] if k!='_sum']
     detail=[['核算对象','主表来源',*[basis['metric_fields'][k]+' ('+k+')' for k in fields],'本行合计']]
@@ -164,11 +173,330 @@ def _verify_summary_sheet(sheet,expected,digits):
     require(not missing,'汇总表缺少已确认金额：'+'、'.join(sorted(missing)),owner='export')
 
 
-def workbook(path,ev,state,basis,settlement):
+def _date_cell(value):
+    # Avoid the incompatible 1900 leap day and never truncate a time of day.
+    return type(value) is date and value >= date(1900,3,1)
+
+
+def _guarded_queries(expr, guarded=False):
+    """Only a conditionally skipped query may be absent in the execution trace."""
+    if not isinstance(expr,dict):
+        return
+    if guarded and 'query' in expr:
+        yield fingerprint(expr['query'])
+    for i,child in enumerate(expr.get('args',[])):
+        yield from _guarded_queries(child, guarded or (i>0 and expr.get('op') in ('if','and','or')))
+
+
+def _check_limits(expression):
+    """Reject a calculation Excel would repair or truncate on open."""
+    if not expression or expression.startswith('=') or len(expression.encode('utf-16-le'))>16_380:
+        raise _NotExcel('表达式长度或格式超出 Excel 限制')
+    stack=[]
+    for token in re.findall(r'"(?:[^"]|"")*"|[A-Z]+\(|[(),]',expression):
+        if token.startswith('"'):
+            if len(token[1:-1].replace('""','"').encode('utf-16-le'))>510:
+                raise _NotExcel('公式中的文本常量超过 Excel 限制')
+        elif token.endswith('('):
+            stack.append(0 if token=='(' else 1)
+            if len(stack)>64:
+                raise _NotExcel('公式嵌套过深')
+        elif token==')' and stack:
+            stack.pop()
+        elif token==',' and stack:
+            stack[-1]+=1
+            if stack[-1]>255:
+                raise _NotExcel('公式参数过多')
+
+
+class _Recalculation(ReportFormulaBook):
+    """Excel companion to the approved snapshot. Never execute a model's expression text."""
+
+    def __init__(self, tables, program, basis, plan):
+        self.rows = {title: rows for title, rows, _ in tables}
+        self.program, self.basis, self.plan = program, basis, plan
+        self.digits = plan['digits']
+        self.plans = defaultdict(dict)
+        self.computed = {}
+        self.frozen = 0
+        self.expanded = 0
+        self.aggregates = 0
+        self.sources = {}
+        self.inputs = [['核算对象', '指标', '原件位置', '采用值', '取数说明']]
+        self.rows['复算取数'] = self.inputs
+        self.metrics = list(basis['metric_fields'])
+        self.columns = {k: i for i,k in enumerate(self.metrics,1)}
+        self.single_row_inputs = {}
+        self.guarded = {}
+        for k,metric in program.metrics.items():
+            self.single_row_inputs[k] = dict(self._direct_fields(metric['expr']))
+            self.guarded[k] = set(_guarded_queries(metric['expr']))
+        self.detail = [['核算对象', *[basis['metric_fields'][k]+' ('+k+')' for k in self.metrics], '计算说明']]
+        self.rows['指标复算'] = self.detail
+        self.projects = {}
+        self.summary = [['金额项目或人员', '核算记录', 'Excel 复算', '差额', '依据与范围']]
+        self.rows['金额复算'] = self.summary
+
+    def value(self, sheet, coord):
+        # Evaluate against the exact values the user will see, including the
+        # actual previously computed floats rather than the formula cache.
+        if (sheet,coord) in self.computed:
+            return self.computed[sheet,coord]
+        r, c = coordinate_to_tuple(coord)
+        value = self.rows[sheet][r-1][c-1]
+        if _date_cell(value):
+            return to_excel(value)
+        if isinstance(value, (Decimal, date)):
+            if isinstance(value, date) or isinstance(_cell(value), str):
+                raise _NotExcel('日期或超长小数采用原值')
+        return _cell(value)
+
+    def _put(self, sheet, col, expression, expected):
+        row = len(self.rows[sheet])-1
+        cell = get_column_letter(col+1)+str(row+1)
+        cache = to_excel(expected) if _date_cell(expected) else _cell(expected)
+        if (cache is None or (isinstance(expected,date) and not _date_cell(expected))
+                or isinstance(expected, Decimal) and isinstance(cache, str)
+                or isinstance(cache, str) and (len(cache)>255 or cache.startswith('#'))):
+            raise _NotExcel('原值超出 Excel 可复算类型或精度')
+        _check_limits(expression)
+        try:
+            actual = self.formula(expression, sheet)
+        except (Unsupported, XlErr, OverflowError, RecursionError) as exc:
+            raise _NotExcel('Excel 无等价算法') from exc
+        if type(cache) in (int, float):
+            if type(actual) not in (int, float) or Decimal(format(actual, '.15g')) != Decimal(str(cache)):
+                raise _NotExcel('Excel 数值精度与原计算不一致')
+        elif type(actual) is not type(cache) or actual != cache:
+            raise _NotExcel('Excel 结果类型或文本与原计算不一致')
+        self.computed[sheet,cell] = actual
+        self.plans[sheet][cell] = ('='+expression, cache)
+
+    def _input(self, key, metric, record):
+        sig = record.get('id') if record.get('kind') == 'query_ref' else None
+        trace = self.basis['trace_pool'][sig] if sig else record
+        if trace.get('kind') != 'query':
+            return None
+        q = trace['query']
+        if sig and sig in self.sources:
+            return self.sources[sig]
+        if len(self.inputs) >= 1_048_576:
+            raise _NotExcel('取数依据超出工作表容量')
+        # Source matches are established by the engine. An edit cannot be
+        # allowed to move a row between customer groups or choose a new rate.
+        field = (q.get('value') or {}).get('field') if isinstance(q.get('value'),dict) else None
+        items = trace.get('items') or []
+        first = items[0] if items else {}
+        source = (first.get('cells') or {}).get(field) or first.get('source') or q['dataset']
+        count = trace['selected']
+        start = len(self.inputs)
+        if (field and q['aggregate'] in ('sum','avg','min','max') and count==len(items)>0
+                and start+count<1_048_576 and all(isinstance(item['value'],Decimal) for item in items)):
+            for item in items:
+                self.inputs.append([key,metric,item['cells'].get(field) or item['source'],
+                                    item['value'],'本组已核验的匹配行'])
+            source = f'取数行 {start+1}–{len(self.inputs)}'
+            note = '对已匹配行复算，筛选条件保持原样'
+        elif field and q['aggregate']=='unique' and count==1 and len(items)==1:
+            note = '按原件绑定。匹配关系已固定'
+        else:
+            note = f"程序取数 · {q['aggregate']}，匹配 {count} 行。位置列展示首条来源或表编号"
+        ref = _ref('复算取数',len(self.inputs),3)
+        self.inputs.append([key,metric,source,trace['result'],note])
+        if len(self.inputs)>start+1:
+            span = _range('复算取数',start,len(self.inputs)-2,3)
+            if q['aggregate'] in ('min','max'):
+                expression = f"{q['aggregate'].upper()}({span})"
+            else:
+                expression,_ = decimal_range_formula(span,(item['value'] for item in items),
+                                                      average=q['aggregate']=='avg')
+            try:
+                self._put('复算取数',3,expression,trace['result'])
+                self.aggregates += 1
+            except _NotExcel as exc:
+                self.inputs[-1][-1] = f'程序汇总值（{exc}）'
+                self.frozen += 1
+        item = (fingerprint(q),ref)
+        if sig:
+            self.sources[sig] = item
+        return item
+
+    @staticmethod
+    def _direct_fields(expr):
+        """Only simple bound main-table cells may fill a short-circuited IF branch."""
+        from bonus_core.engine.award_plan import query
+        if not isinstance(expr,dict):
+            return
+        if 'query' in expr:
+            q = expr['query']
+            field = q.get('value')
+            if isinstance(field,dict) and isinstance(field.get('field'),str):
+                name = field['field']
+                if expr == query('$project','unique',name,{}):
+                    yield fingerprint(q),name
+        for child in expr.get('args',[]):
+            yield from _Recalculation._direct_fields(child)
+
+    def _complete_inputs(self, key, project, name, queries):
+        missing = self.single_row_inputs[name].keys()-queries.keys()
+        if not missing or len(project['sources'])!=1:
+            return
+        context = self.program._contexts[key][0]
+        if len(context.project_rows)!=1:
+            return
+        record = context.project_rows[0]
+        require(record.source==project['sources'][0],'原件记录与项目来源不一致。',owner='export')
+        for sig in sorted(missing):
+            field = self.single_row_inputs[name][sig]
+            value = record.values.get(field)
+            cell = record.cells.get(field)
+            if not cell or value is None or len(self.inputs)>=1_048_576:
+                continue
+            queries[sig] = _ref('复算取数',len(self.inputs),3)
+            self.inputs.append([key,name,cell,value,'原条件未选中，复算时补列同一行的已绑定原值'])
+
+    def _metrics(self):
+        for key, project in self.basis['projects'].items():
+            i = len(self.detail)
+            self.projects[key] = i
+            values = project['metrics']
+            row = [key, *[values[k] for k in self.metrics], '']
+            self.detail.append(row)
+            refs = {('ref',k):_ref('指标复算',i,j) for j,k in enumerate(self.metrics,1)}
+            queries = {}
+            reasons = []
+            guarded = []
+            precise = {}
+            expanded = []
+            for name, events in project['traces'].items():
+                for event in events:
+                    try:
+                        item = self._input(key,name,event)
+                    except _NotExcel as exc:
+                        if not reasons:
+                            reasons.append(str(exc))
+                        continue
+                    if item:
+                        sig,ref = item
+                        queries[sig] = ref
+            for k in self.program.order:
+                j = self.columns[k]
+                try:
+                    self._complete_inputs(key,project,k,queries)
+                    expr = self.program.metrics[k]['expr']
+                    # An edit that enters an unobserved branch must yield an
+                    # Excel error, never a guessed lookup or assumed zero.
+                    absent = self.guarded[k].difference(queries)
+                    inputs = {**dict.fromkeys(absent,'NA()'),**queries} if absent else queries
+                    # Keep a long decimal as text. A later explicit ROUND can
+                    # still use the unrounded expression rather than a
+                    # truncated cell. The result must pass the same check.
+                    inline = self.program.deps[k].intersection(precise) if (
+                        isinstance(expr,dict) and expr.get('op')=='round') else set()
+                    use = {**refs,**{('ref',r):precise[r] for r in inline}} if inline else refs
+                    text = excel_expr(expr,use,{}, {},inputs,self.program.period.label)
+                    if (isinstance(values[k],Decimal) and isinstance(_cell(values[k]),str)
+                            and len(text)<8190 and k not in self.plan['outputs'] and k!='_sum'):
+                        precise[k] = '('+text+')'
+                    self._put('指标复算',j,text,values[k])
+                    if inline:
+                        self.expanded += 1
+                        expanded.append(k)
+                    if absent:
+                        guarded.append(k)
+                except _NotExcel as exc:
+                    self.frozen += 1
+                    reasons.append(f'{k}（{exc}）')
+            row[-1] = '程序值，见规则和公式。'+'、'.join(reasons) if reasons else '按本批已匹配原值复算'
+            if guarded:
+                row[-1] += '。'+'、'.join(guarded)+' 如切换至未取数分支会显示 #N/A，请重新核算'
+            if expanded:
+                row[-1] += '。'+'、'.join(expanded)+' 直接代入未舍入的原式计算'
+
+    def _summary_row(self, label, amount, sheet, start, stop, col, note):
+        row = [label, amount, amount, None, note]
+        self.summary.append(row)
+        if start > stop:
+            row[4] = '无对应明细，保留核算记录'
+            row[2] = None
+            return
+        span = _range(sheet,start,stop,col)
+        try:
+            values = (r[col] for r in self.rows[sheet][start:stop+1])
+            expression,_ = decimal_range_formula(span, values)
+            self._put('金额复算',2,f'ROUND({expression},{self.digits})',amount)
+            n = len(self.summary)
+            self._put('金额复算',3,f'ROUND(C{n}-B{n},{self.digits})',0)
+            row[3] = 0
+        except _NotExcel as exc:
+            row[4] = f'只保留核算记录。{exc}'
+            row[2] = None
+            self.plans['金额复算'].pop('C'+str(len(self.summary)),None)
+            self.frozen += 1
+
+    def _people(self, settlement):
+        rows = [['人员标识', '去向', '核算对象', '应归属原值', '计算说明']]
+        self.rows['归属复算'] = rows
+        groups = defaultdict(list)
+        for idx, item in enumerate(settlement['rows'],1):
+            groups[item['destination'],item['person_id']].append((idx,item))
+        amount_col = self.columns['_sum']
+        require(settlement['rounding']['when']=='after_sum' and settlement['rounding']['digits']==self.digits,
+                '人员复算需要按本批规定的精度在汇总后舍入。',owner='export')
+        for person in settlement['people']:
+            identity = person['destination'],person['id']
+            start = len(rows)
+            items = groups.pop(identity,[])
+            require(bool(items),'人员汇总缺少对应的逐笔归属。',owner='export')
+            for idx, item in items:
+                key = item['project']
+                require(item['role_rate']==1 and item['name']==person['name'] and key in self.projects,
+                        '直接归属的角色、姓名或核算对象与明细不一致。',owner='export')
+                rows.append([person['id'],person['destination'],key,item['raw'],'项目金额 × 已确认份额'])
+                share = _ref('逐笔归属',idx,3)
+                base = _ref('指标复算',self.projects[key],amount_col)
+                try:
+                    self._put('归属复算',3,f'{base}*{share}',item['raw'])
+                except _NotExcel as exc:
+                    rows[-1][-1] = f'程序值（{exc}）'
+                    self.frozen += 1
+            label = '待分配' if identity[0]=='pending' else '个人'
+            self._summary_row(f"{label} · {person['name']}（{person['id']}）",person['amount'],
+                              '归属复算',start,len(rows)-1,3,'按人员标识及去向汇总后舍入')
+        require(not groups,'逐笔归属存在未列入人员汇总的记录。',owner='export')
+
+    def prepare(self, settlement):
+        self._metrics()
+        for metric in [*self.plan['outputs'],'_sum']:
+            label = self.basis['metric_fields'][metric]
+            self._summary_row(label,self.basis['totals'][label],'指标复算',1,len(self.detail)-1,
+                              self.columns[metric],'按原始精度逐行累计后舍入')
+        if settlement and not settlement.get('summary_only'):
+            self._people(settlement)
+        yield '金额复算',self.summary,self.digits
+        yield '指标复算',self.detail,None
+        if '归属复算' in self.rows:
+            yield '归属复算',self.rows['归属复算'],None
+        yield '复算取数',self.inputs,None
+
+
+def workbook(path,ev,state,basis,settlement,*,program):
+    financial = list(tables(ev,state,basis,settlement))
+    plan = state['adaptive_basis_contract']['parts']['formula']
+    live = _Recalculation(financial,program,basis,plan)
+    companions = list(live.prepare(settlement))
+    formula_count = sum(map(len,live.plans.values()))
     data={}
     with xlsxwriter.Workbook(str(path),{'strings_to_formulas':False,'strings_to_urls':False}) as book:
         head=book.add_format({'bold':True,'bg_color':'#135059','font_color':'#FFFFFF','valign':'vcenter'})
-        for title,rows,digits in tables(ev,state,basis,settlement):
+        formula_style=book.add_format({'font_color':'#074D61','bg_color':'#ECF6F7'})
+        note=book.add_format({'text_wrap':True,'valign':'vcenter','font_color':'#425866'})
+        variance=book.add_format({'font_color':'#912B1B','bg_color':'#FCE2DA','bold':True})
+        date_style=book.add_format({'num_format':'yyyy-mm-dd'})
+        live_date_style=book.add_format({'num_format':'yyyy-mm-dd','font_color':'#074D61','bg_color':'#ECF6F7'})
+        money_style=book.add_format({'num_format':'#,##0'+('.'+'0'*live.digits if live.digits else ''),
+                                    'font_color':'#074D61','bg_color':'#ECF6F7'})
+        for title,rows,digits in [financial[0],companions[0],*financial[1:],*companions[1:]]:
             sheet=book.add_worksheet(title)
             sheet.freeze_panes(1,1)
             sheet.set_row(0,26)
@@ -176,6 +504,13 @@ def workbook(path,ev,state,basis,settlement):
             sheet.set_column(0,0,32)
             if title in ('核算汇总','计算明细','原文和字段','规则和公式','排除明细'):sheet.set_column(1,1,56)
             if title in ('原文和字段','规则和公式'):sheet.set_column(2,2,88)
+            if title in ('金额复算','归属复算','指标复算','复算取数'):
+                sheet.set_column(len(rows[0])-1,len(rows[0])-1,48)
+                if title=='复算取数':sheet.set_column(2,2,64)
+                sheet.set_tab_color('#18817A')
+            if title=='金额复算' and len(rows)>1:
+                sheet.conditional_format(1,3,len(rows)-1,3,{'type':'cell','criteria':'!=','value':0,'format':variance})
+            formulas=live.plans.get(title,{})
             if title=='材料核对':
                 sheet.set_column(1,1,58)
                 sheet.set_column(2,2,38)
@@ -183,14 +518,30 @@ def workbook(path,ev,state,basis,settlement):
             fmt=book.add_format({'num_format':'#,##0'+('.'+'0'*digits if digits else '')}) if digits is not None else None
             data[title]=[]
             for i,row in enumerate(rows):
-                actual=[_cell(x) for x in row]
+                actual=[to_excel(x) if title in ('指标复算','复算取数') and _date_cell(x) else _cell(x) for x in row]
                 data[title].append(actual)
                 for j,value in enumerate(actual):
                     style=head if i==0 else fmt if isinstance(row[j],Decimal) else None
-                    if sheet.write(i,j,value,style)!=0:
+                    if i and j==len(row)-1 and isinstance(value,str) and (
+                        title in ('金额复算','指标复算','复算取数','归属复算') or
+                        title=='核算汇总' and row[0] in ('如何复算','复算范围')):
+                        style=note
+                        if len(value)>22:
+                            sheet.set_row(i,min(120,17*((len(value)+21)//22)))
+                    typed_date=title in ('指标复算','复算取数') and _date_cell(row[j])
+                    if typed_date:
+                        style=date_style
+                    cell=get_column_letter(j+1)+str(i+1)
+                    if cell in formulas:
+                        expr,cache=formulas[cell]
+                        style=live_date_style if typed_date else money_style if title=='金额复算' else formula_style
+                        result=sheet.write_formula(i,j,expr,style,cache)
+                    else:
+                        result=sheet.write(i,j,value,style)
+                    if result!=0:
                         raise ProgramError(f'{title}第{i+1}行第{j+1}列超出 Excel 可写范围。',owner='export')
             if len(rows)>1 and title!='核算汇总':sheet.autofilter(0,0,len(rows)-1,len(rows[0])-1)
-    book=load_workbook(path,read_only=True,data_only=False)
+    book=load_workbook(path,read_only=True,data_only=True)
     cells=0
     try:
         require(book.sheetnames==list(data),'报表页签与实际交付清单不符。',owner='export')
@@ -207,10 +558,15 @@ def workbook(path,ev,state,basis,settlement):
             require((sheet.max_row,sheet.max_column)==(len(rows),len(rows[0])),title+' 回读行列数不一致。',owner='export')
             for i,(got,want) in enumerate(zip(sheet.rows,rows),1):
                 for j,(cell,expected) in enumerate(zip(got,want),1):
-                    if cell.data_type=='f' or cell.value!=expected:
+                    got_value=to_excel(cell.value) if isinstance(cell.value,date) else cell.value
+                    if cell.data_type=='e' or got_value!=expected or isinstance(got_value,bool)!=isinstance(expected,bool):
                         raise ProgramError(f'{title} 第{i}行第{j}列与核算值不一致，未发布。',owner='export')
                     cells+=1
+        checked=check_written_formulas(book,live.plans,list(data))
+        require(checked==formula_count,'工作簿中公式数量与复算清单不一致。',owner='export')
     finally:
         book.close()
     return {'format':FORMAT,'projects':len(basis['projects']),'people':len(settlement['people']) if settlement else 0,
-            'verified_cells':cells,'sheets':list(data),'mode':state['adaptive_basis_contract']['parts']['goal']['mode']}
+            'verified_cells':cells,'verified_formulas':checked,'frozen_metrics':live.frozen,
+            'expanded_at_rounding':live.expanded,'verified_query_aggregates':live.aggregates,
+            'sheets':list(data),'mode':state['adaptive_basis_contract']['parts']['goal']['mode']}

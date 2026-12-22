@@ -155,8 +155,9 @@ def _basis_format(state):
 
 def _formula_profile(state):
     if _basis_format(state) == FORMAT:
+        from bonus_agent.award_planner import VERSION as AWARD_VERSION
         from bonus_agent.commission_report import adaptive_report_profile
-        return adaptive_report_profile()
+        return adaptive_report_profile(award=(state.get('adaptive_basis_contract') or {}).get('native')==AWARD_VERSION)
     from bonus_agent.commission_export import report_profile
     return report_profile()
 
@@ -312,7 +313,12 @@ def _excel_schedule(v,schedule,output):
 
 def excel_expr(expr,refs,params,schedules,queries,period,fields=None):
     """Translate the supported scalar subset, preserving typed references."""
-    def go(x):return excel_expr(x,refs,params,schedules,queries,period,fields)
+    def go(x):
+        rendered=excel_expr(x,refs,params,schedules,queries,period,fields)
+        # Nested comparisons can repeat their operands many times. Stop
+        # before expanding an already unwritable subtree again.
+        if len(rendered)>8190:raise _NotExcel('公式超过Excel长度限制')
+        return rendered
     if not isinstance(expr,dict):return literal(expr)
     if 'op' in expr:
         op=expr['op'];a=[go(x) for x in expr['args']]

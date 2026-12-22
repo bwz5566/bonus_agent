@@ -74,6 +74,178 @@ def launch(tmp_path,script):
     return run,out
 
 
+def test_award_preview_covers_its_own_formula_renderer(monkeypatch):
+    from bonus_agent import adaptive_export,commission_report,award_planner
+    state={'adaptive_basis_contract':{'native':award_planner.VERSION}}
+    monkeypatch.setattr(commission_report,'adaptive_report_profile',lambda *,award=False: award)
+    assert adaptive_export._formula_profile(state) is True
+    assert adaptive_export._formula_profile({}) is False
+
+
+def test_award_excel_limits_count_literal_and_nested_boundaries():
+    from bonus_agent.award_report import _check_limits, _NotExcel
+    _check_limits('EXACT("'+','*255+'","A""B")')
+    for expr in ('"'+ '额'*256 +'"','IF('*65+'1'+',0,1)'*65,'MIN('+','.join(['1']*256)+')'):
+        with pytest.raises(_NotExcel):
+            _check_limits(expr)
+
+
+def test_award_financial_formulas_follow_exact_rows_and_keep_the_approved_snapshot(tmp_path):
+    run,out=launch(tmp_path,Script('direct'))
+    assert run().status=='AWAITING_TOTAL_CONFIRMATION'
+    def check(filename,final):
+        path=out/filename
+        book=load_workbook(path,read_only=True)
+        values=load_workbook(path,read_only=True,data_only=True)
+        try:
+            assert {'金额复算','指标复算','复算取数'} <= set(book.sheetnames)
+            assert ('归属复算' in book.sheetnames)==final
+            assert ('人员汇总' in book.sheetnames)==final
+            rows=list(book['指标复算'].values)
+            assert all("'复算取数'!" in r[1] and '*0.1' in r[1] for r in rows[1:])
+            assert [r[1] for r in list(values['指标复算'].values)[1:]]==[10,-3,2]
+            assert all(r[2].startswith('=ROUND(') for r in list(book['金额复算'].values)[1:])
+            summary=list(values['金额复算'].values)[1:]
+            assert [(r[1],r[2],r[3]) for r in summary[:2]]==[(9,9,0),(9,9,0)]
+            assert all(r[1]==r[2] and r[3]==0 for r in summary)
+            if final:
+                assert sorted(r[2] for r in summary[2:])==[-3,12]
+                assert all("'指标复算'!" in r[3] and "'逐笔归属'!" in r[3]
+                           for r in list(book['归属复算'].values)[1:])
+            else:
+                assert len(summary)==2
+        finally:
+            book.close()
+            values.close()
+    check('总额预核算.xlsx',False)
+    state=revision.state_of(cs.load_case(out))
+    cs.confirm_totals(out,'其他奖·试制奖',revision.receipt_token(state),'虚构验收')
+    assert run().status=='OK'
+    check('result.xlsx',True)
+    proof=revision.state_of(cs.load_case(out))['adaptive_report_validation']['readback']
+    assert proof['verified_formulas']>=17 and proof['frozen_metrics']==0
+
+
+@pytest.mark.parametrize('change',['formula','cache'])
+def test_changed_award_formula_or_cache_prevents_publication(tmp_path,monkeypatch,change):
+    import xlsxwriter
+    original=xlsxwriter.worksheet.Worksheet.write_formula
+    faults=[]
+    def changed(self,row,col,formula,cell_format=None,value=0):
+        if self.name=='指标复算' and row==1 and col==1:
+            faults.append(formula)
+            if change=='formula':formula='=1+9'
+            else:value+=1
+        return original(self,row,col,formula,cell_format,value)
+    monkeypatch.setattr(xlsxwriter.worksheet.Worksheet,'write_formula',changed)
+    run,out=launch(tmp_path,Script())
+    result=run()
+    assert faults and result.status!='AWAITING_TOTAL_CONFIRMATION'
+    assert not (out/'总额预核算.xlsx').exists() and not (out/'result.xlsx').exists()
+
+
+
+def test_award_formulas_preserve_precision_dates_identities_and_group_sums(tmp_path):
+    from datetime import date
+    from pathlib import Path
+    from bonus_agent.award_report import workbook
+    from bonus_agent.award_sources import Evidence
+    from bonus_agent.award_planner import replay_basis
+    from bonus_agent.commission_sources import Catalog
+
+    class Design(Script):
+        def respond(self,node,data):
+            if node=='award/binding':
+                return dict(main='S1',keys=['A'],bindings={'S1':{'header':1,'columns':{
+                    'A':['单号','text'],'B':['计奖额','number'],'C':['负责人','text'],
+                    'D':['首发','date'],'E':['到达','date']}}})
+            if node=='award/formula':
+                exprs={'base':'S1.B/3','grouped':'sum_by(S1.B,C=S1.C)',
+                       'days':'days_between(S1.D,S1.E)',
+                       'award':'round(IF(days>1 and grouped>0,base * 0.1,0),2)'}
+                return dict(where='True',metrics={k:dict(label='试制奖金' if k=='award' else k,
+                            expr=expr,sources=['R1','S1']) for k,expr in exprs.items()},
+                            sources=['R1','S1'],outputs=['award'],digits=2)
+            result=super().respond(node,data)
+            if node=='basis_review':result['checked_total']='4.00'
+            return result
+
+    run,out=launch(tmp_path,Design())
+    path=tmp_path/'明细.xlsx'
+    w=Workbook()
+    w.active.append(['单号','计奖额','负责人','首发','到达'])
+    for idx,amount,name in [('a',100,'001'),('b',-30,'002'),('c',20,'001')]:
+        w.active.append([idx,amount,name,date(2026,1,1),date(2026,1,3)])
+    w.save(path)
+    result=run()
+    assert result.status=='AWAITING_TOTAL_CONFIRMATION',result.error
+    case=cs.load_case(out)
+    state=revision.state_of(case)
+    inputs=[Path(f['path']) for f in case['rounds'][-1]['source_inputs']]
+    cat=Catalog.for_saved_contract(inputs,state)
+    program,basis,*_=replay_basis(cat,state['adaptive_basis_contract'],state['period'])
+    trial=tmp_path/'check.xlsx'
+    proof=workbook(trial,Evidence(cat,state),state,basis,None,program=program)
+    assert proof['expanded_at_rounding']==2 and proof['verified_query_aggregates']>=2
+    check=load_workbook(trial,read_only=True)
+    actual=load_workbook(trial,read_only=True,data_only=True)
+    try:
+        rows=list(check['指标复算'].values)
+        idx=next(i for i,h in enumerate(rows[0]) if '(award)' in h)
+        assert '/3' in rows[1][idx] and rows[1][idx].startswith('=')
+        assert any(str(x[3]).startswith('=SUM(') for x in check['复算取数'].values)
+        assert [r[idx] for r in list(actual['指标复算'].values)[1:]]==[3.33,0,0.67]
+        assert list(actual['金额复算'].values)[-1][1:4]==(4,4,0)
+    finally:
+        check.close()
+        actual.close()
+
+
+def test_award_native_excel_recalculates_to_each_recipient_without_moving_approval(tmp_path):
+    """Only a new synthetic local workbook, read-only, never a user's Excel session."""
+    import os
+    if os.environ.get('BONUS_TEST_EXCEL')!='1':
+        pytest.skip('Set BONUS_TEST_EXCEL=1 on Windows to enable desktop Excel')
+    import win32com.client
+    run,out=launch(tmp_path,Script('direct'))
+    assert run().status=='AWAITING_TOTAL_CONFIRMATION'
+    state=revision.state_of(cs.load_case(out))
+    cs.confirm_totals(out,'其他奖·试制奖',revision.receipt_token(state),'虚构验收')
+    assert run().status=='OK'
+    path=out/'result.xlsx'
+    digest=cs.sha256(path)
+    app=win32com.client.DispatchEx('Excel.Application')
+    try:
+        app.Visible=False
+        app.AutomationSecurity=3
+        app.DisplayAlerts=False
+        app.EnableEvents=False
+        assert app.Workbooks.Count==0
+        w=app.Workbooks.Open(str(path.resolve()),UpdateLinks=0,ReadOnly=True,AddToMru=False)
+        try:
+            assert w.ReadOnly and not w.LinkSources(1) and not w.Connections.Count
+            app.CalculateFullRebuild()
+            assert app.CalculationState==0
+            sheet=w.Worksheets('金额复算')
+            before=sheet.Range('A2:D5').Value2
+            assert [v[1:] for v in before[:2]]==[(9,9,0),(9,9,0)]
+            assert sorted(v[2] for v in before[2:])==[-3,12]
+            source=w.Worksheets('复算取数')
+            cells=[i for i,r in enumerate(source.UsedRange.Value2,1) if r[2].endswith('!B2')]
+            assert len(cells)==1
+            source.Cells(cells[0],4).Value2=150.05
+            app.CalculateFullRebuild()
+            after=sheet.Range('A2:D5').Value2
+            assert all(v[1:]==(9,14.01,5.01) for v in after[:2])
+            assert sorted(v[1:] for v in after[2:])==[(-3,-3,0),(12,17.01,5.01)]
+            assert sorted(v[3] for v in w.Worksheets('人员汇总').UsedRange.Value2[1:])==[-3,12]
+        finally:
+            w.Close(SaveChanges=False)
+    finally:
+        app.Quit()
+    assert cs.sha256(path)==digest
+
+
 def test_stop_does_not_mark_a_rule_as_failed_or_consume_a_repair(tmp_path):
     script=Script("direct")
     run,out=launch(tmp_path,script)

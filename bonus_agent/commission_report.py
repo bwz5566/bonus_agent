@@ -29,10 +29,9 @@ MANIFEST='manifest.json'
 
 def adaptive_report_profile(*,award=False):
     root=Path(__file__).parent
-    if award:
-        return fingerprint({name:cs.sha256(root/name) for name in
-            ('commission_report.py','award_report.py','award_planner.py','award_sources.py')})
     files=[root/name for name in ('commission_report.py','adaptive_export.py','adaptive_report_contract.py','adaptive_report_eval.py','adaptive_report_layout.py')]
+    if award:
+        files.extend(root/name for name in ('award_report.py','award_planner.py','award_sources.py'))
     files.append(root.parent/'bonus_core'/'report'/'xlcalc.py')
     return fingerprint({str(p.relative_to(root.parent)):cs.sha256(p) for p in files})
 
@@ -205,7 +204,7 @@ def reexport_fixed_case(out: Path,by: str):
               'financial_amounts_changed':False,'new_financial_approval':False}
         workbook=dest/'result.xlsx'
         if award:
-            proof=write_award(workbook,award_sources,state,basis,settlement)
+            proof=write_award(workbook,award_sources,state,basis,settlement,program=program)
             if adaptive_report_profile(award=True)!=meta['export_profile']:
                 raise cs.ConfirmError('导出期间报表程序发生变化，请重新导出。')
         elif dynamic:

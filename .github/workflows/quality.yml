@@ -61,6 +61,9 @@ jobs:
           tests/test_award_probes.py::test_review_samples_follow_project_sources_and_explicitly_mark_partial_groups
           tests/test_award_probes.py::test_review_input_obeys_budget_even_when_first_group_has_huge_values
           tests/test_goal_award.py::test_large_review_contains_source_for_every_single_row_example
+          tests/test_goal_award.py::test_award_financial_formulas_follow_exact_rows_and_keep_the_approved_snapshot
+          tests/test_goal_award.py::test_changed_award_formula_or_cache_prevents_publication
+          tests/test_goal_award.py::test_award_formulas_preserve_precision_dates_identities_and_group_sums
           tests/test_worker_linked_meter.py::test_cancellation_during_paid_response_closes_without_replaying
           tests/test_worker_socket.py::test_watcher_recovers_usage_over_mcp_without_starting_a_stopped_case
           tests/test_mcp_thinking_roundtrip.py

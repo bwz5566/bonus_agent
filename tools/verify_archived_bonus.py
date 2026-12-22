@@ -74,7 +74,7 @@ def rebuild(out: Path, directory: Path) -> dict:
     if kind == "award":
         from bonus_agent.award_planner import Evidence
         from bonus_agent.award_report import workbook
-        proof = workbook(trial, Evidence(catalog, state), state, basis, settlement)
+        proof = workbook(trial, Evidence(catalog, state), state, basis, settlement, program=program)
     elif kind == "grid":
         proof = write_workbook(trial, basis, settlement, state["specs"], state, catalog=catalog)
     else:

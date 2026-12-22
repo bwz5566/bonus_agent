@@ -587,4 +587,4 @@ class AwardPlanner:
 
     def workbook(self,path,basis,settlement):
         from bonus_agent.award_report import workbook
-        return workbook(path,self.ev,self.state,basis,settlement)
+        return workbook(path,self.ev,self.state,basis,settlement,program=self.program)
