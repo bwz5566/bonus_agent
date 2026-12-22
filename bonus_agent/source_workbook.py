@@ -115,7 +115,15 @@ class FormulaResolver:
 
     def _stat(self):
         stat = self.path.stat()
-        return stat.st_size, stat.st_mtime_ns
+        return stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns
+
+    def require_same_source(self):
+        if self._stat() != self.identity:
+            from bonus_core.engine.adaptive import ProgramError
+            raise ProgramError(
+                f'《{self.path.name}》在读取期间发生了变化。请等文件保存完成后重新读取，避免把两版数据合在一起。',
+                owner='scope_mapping', kind='material', location=self.path.name,
+                details={'failure_code': 'source_changed_during_read'})
 
     def add(self, ref):
         self.cells[(ref.sheet, ref.coordinate)] = ref
@@ -214,6 +222,155 @@ def read_physical_workbook(path,evidence,*,annotations=None,issues=None):
             owner='scope_mapping',kind='material',location=name,details={'failure_code':'source_file_read','file':name,'error_type':type(exc).__name__}) from exc
 
 
+# For large literal sheets the ordinary read-only path can scan the same XML
+# three times (dimension search, layout, values). The optimization below is
+# private to this read. It never caches material or changes openpyxl globally.
+_LITERAL_MIN_BYTES = 256 * 1024
+
+
+def _physical_book(path):
+    """Let openpyxl handle workbook metadata, omit its redundant size probe.
+
+    Only construct these sheets when the package has ordinary worksheets
+    without auxiliary relationships. All consumers supply explicit bounds.
+    """
+    from openpyxl.reader.excel import ExcelReader
+    from openpyxl.worksheet._read_only import ReadOnlyWorksheet
+    from openpyxl.packaging.relationship import get_rels_path
+
+    class MeasuredSheet(ReadOnlyWorksheet):
+        def _get_size(self):
+            # Dimensions are optional and often stale. Data bounds are
+            # measured below, including when the sheet uses the legacy path.
+            pass
+
+    class Reader(ExcelReader):
+        def read_worksheets(self):
+            entries = list(self.parser.find_sheets())
+            if (not entries or any(not rel.Type.endswith('/worksheet')
+                    or rel.target not in self.valid_files
+                    or get_rels_path(rel.target) in self.valid_files for _, rel in entries)
+                    or all(self.archive.getinfo(rel.target).file_size < _LITERAL_MIN_BYTES
+                           for _, rel in entries)):
+                return super().read_worksheets()
+            for sheet, rel in entries:
+                ws = MeasuredSheet(self.wb, sheet.name, rel.target, self.shared_strings)
+                ws.sheet_state = sheet.state
+                self.wb._sheets.append(ws)
+
+    reader = Reader(path, read_only=True, keep_links=False)
+    try:
+        reader.read()
+        return reader.wb
+    except BaseException:
+        reader.archive.close()
+        raise
+
+
+class _NeedsLayout(Exception):
+    """Discard an incomplete literal view and use the full physical reader."""
+
+
+def _literal_sheet(archive, ws, remaining):
+    """Collect ordinary typed rows and their true bounds in a single scan.
+
+    A formula, unsupported cell, rich inline string or noncanonical order
+    returns the whole sheet to the existing reader. Never mix partial rows or
+    a cached formula value into the literal view.
+    """
+    try:
+        from openpyxl.cell.read_only import ReadOnlyCell
+        from openpyxl.worksheet._reader import WorkSheetParser
+        from openpyxl.xml.constants import SHEET_MAIN_NS
+    except ImportError:
+        return None
+
+    ns = '{' + SHEET_MAIN_NS + '}'
+    cell_tag, inline_tag, text_tag, value_tag = (ns + t for t in ('c', 'is', 't', 'v'))
+    formats, styles = {}, {}
+
+    class LiteralParser(WorkSheetParser):
+        width = last_row = occupied = 0
+
+        def parse_row(self, row):
+            r = int(row.get('r', '0'))
+            if r <= self.last_row or r > 1048576 or r * self.width > remaining:
+                raise _NeedsLayout
+            self.last_row = r
+            values = []
+            previous = 0
+            for cell in row:
+                if cell.tag != cell_tag or len(cell) > 1:
+                    raise _NeedsLayout
+                rr, col = coordinate_to_tuple(cell.attrib['r'])
+                if rr != r or col <= previous or col > 16384 or r * col > remaining:
+                    raise _NeedsLayout
+                previous = col
+                child = cell[0] if len(cell) else None
+                kind = cell.get('t', 'n')
+                if child is None:
+                    if kind not in ('n', 'inlineStr'):
+                        raise _NeedsLayout
+                    value = None
+                    style = int(cell.get('s', 0))
+                elif (kind == 'inlineStr' and child.tag == inline_tag and len(child) == 1
+                      and child[0].tag == text_tag and not len(child[0]) and child[0].text):
+                    value = child[0].text
+                    style = int(cell.get('s', 0))
+                elif (kind in ('n', 's', 'str', 'b', 'd', 'e') and child.tag == value_tag
+                        and not len(child) and child.text):
+                    # Preserve openpyxl's date epoch, elapsed times, number
+                    # coercion, shared strings and Excel error semantics.
+                    parsed = self.parse_cell(cell)
+                    style, value = parsed['style_id'], parsed['value']
+                    if parsed['data_type'] == 'e':
+                        value = ExcelErrorCell(cell.attrib['r'], str(value))
+                else:
+                    raise _NeedsLayout
+                if style not in styles:
+                    fmt = ReadOnlyCell(ws, r, col, value, style_id=style).number_format
+                    styles[style] = fmt if fmt and ('%' in fmt or fmt.startswith('0')) else None
+                if styles[style]:
+                    formats[r, col] = styles[style]
+                # An explicitly styled blank may be an interior cell or
+                # extend beyond the data. Only actual contents grow the grid.
+                if child is None:
+                    continue
+                self.occupied += 1
+                if col > len(values) + 1:
+                    values.extend([None] * (col - len(values) - 1))
+                values.append(value)
+            self.width = max(self.width, len(values))
+            return r, tuple(values)
+
+    book = ws.parent
+    rows = []
+    try:
+        with archive.open(ws._worksheet_path.lstrip('/')) as stream:
+            parser = LiteralParser(stream, ws._shared_strings, epoch=book.epoch,
+                                   date_formats=book._date_formats, timedelta_formats=book._timedelta_formats)
+            for r, values in parser.parse():
+                if values:
+                    rows.extend([()] * (r - len(rows) - 1))
+                    rows.append(values)
+        if not parser.occupied:
+            return None
+        merged = parser.merged_cells
+        merges = tuple(range_boundaries(m.ref) for m in merged.mergeCell) if merged else ()
+    except (_NeedsLayout, KeyError, TypeError, AttributeError, ValueError, IndexError, OverflowError):
+        # Unsupported shapes and library variations must still pass the
+        # original full validation, including formula and capacity checks.
+        return None
+    width = parser.width
+    for k in [k for k in formats if k[0] > len(rows) or k[1] > width]:
+        del formats[k]
+    blank = (None,) * width
+    for i, values in enumerate(rows):
+        if len(values) != width:
+            rows[i] = values + blank[len(values):] if values else blank
+    return (len(rows), width, merges, 0, parser.occupied), rows, formats
+
+
 def _read_physical_workbook(path, evidence,*,annotations=None,issues=None):
     """Yield physical sheets with unresolved formula/error markers.
 
@@ -221,14 +378,39 @@ def _read_physical_workbook(path, evidence,*,annotations=None,issues=None):
     view is optional comparison evidence and is never written into a raw row
     for a formula. Formula evaluation uses the original local file later.
     """
-    raw = load_workbook(path, read_only=True, data_only=False, keep_links=False)
-    cached = None
+    import openpyxl
     resolver = FormulaResolver(path, evidence)
+    # This adapter uses the 3.1 reader protocol. Keep the original path
+    # for other library versions and never alter shared reader classes.
+    streaming = openpyxl.__version__.startswith('3.1.')
+    if streaming:
+        try:
+            raw = _physical_book(path)
+        except (ImportError, AttributeError, TypeError):
+            streaming = False
+    if not streaming:
+        raw = load_workbook(path, read_only=True, data_only=False, keep_links=False)
+    cached = None
     try:
+        resolver.require_same_source()
         with ZipFile(path) as z:
-            layouts = {ws.title: sheet_layout(z, ws._worksheet_path) for ws in raw.worksheets}
+            layouts, collected = {}, {}
+            remaining = MAX_WORKBOOK_RECT_CELLS
+            for ws in raw.worksheets:
+                member = ws._worksheet_path.lstrip('/')
+                data = None
+                if streaming and remaining > 0 and z.getinfo(member).file_size >= _LITERAL_MIN_BYTES:
+                    data = _literal_sheet(z, ws, remaining)
+                if data is not None:
+                    layout, rows, formats = data
+                    collected[ws.title] = rows, formats
+                else:
+                    layout = sheet_layout(z, member)
+                layouts[ws.title] = layout
+                remaining -= layout[0] * layout[1]
             if annotations is not None and issues is not None:
                 for ws in raw.worksheets:_physical_annotations(z,ws,annotations,issues)
+        resolver.require_same_source()
         rectangles=sum(v[0]*v[1] for v in layouts.values())
         if rectangles>MAX_WORKBOOK_RECT_CELLS:
             from bonus_core.engine.adaptive import ProgramError
@@ -241,6 +423,11 @@ def _read_physical_workbook(path, evidence,*,annotations=None,issues=None):
         for ws in raw.worksheets:
             last_row, last_col, merges, formula_count, _ = layouts[ws.title]
             if not last_row or not last_col:
+                continue
+            if ws.title in collected:
+                rows, formats = collected.pop(ws.title)
+                resolver.require_same_source()
+                yield ws.title, rows, formats, merges, resolver
                 continue
             rows, formats = [], {}
             cache_rows = iter(cached[ws.title].iter_rows(max_row=last_row, max_col=last_col)) if formula_count else None
@@ -259,7 +446,9 @@ def _read_physical_workbook(path, evidence,*,annotations=None,issues=None):
                     if fmt and ('%' in fmt or fmt.startswith('0')):
                         formats[r, j] = fmt
                 rows.append(tuple(values))
+            resolver.require_same_source()
             yield ws.title, rows, formats, merges, resolver
+        resolver.require_same_source()
     finally:
         raw.close()
         if cached is not None:
