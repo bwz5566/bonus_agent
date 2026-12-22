@@ -3290,7 +3290,7 @@ def run_chain(llm,paths,out,*,scenario,period=None,answers=None,resume=True,max_
                         '保留其余绑定，返回完整合同。无依据时提出具体业务疑义。'})
                     state.setdefault('feedback',{})[name]=feedback
                     event(name+'/reference_query_preflight',False,{'diagnostic':validation_error.diagnostic(),
-                        'action':'查到同名列或零值范围的原件证据，先交编制方对照当前答复修正一次，再完整校验和独立复核。'})
+                        'action':'查到关联范围、同名列或零值范围的核对证据，先交编制方对照原文和当前答复修正一次，再完整校验和独立复核。'})
                     draft=None
                     rejected_previous_review=None
                     continue

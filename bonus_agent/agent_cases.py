@@ -399,7 +399,8 @@ class AgentCases:
         request_id = _message(request_id, 100)
         if not fields.get("period"):
             raise ValueError("请明确本次核算期间。")
-        cid = self.service.create(self.actor(), fields, request_id=request_id)
+        cid = self.service.create(self.actor(), fields, request_id=request_id,
+                                  default_controller="external" if self.agent_dispatch else "internal")
         return self.status(cid)
 
     def _context(self, cid):

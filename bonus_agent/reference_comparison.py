@@ -19,6 +19,8 @@ HELP = (
     '"pairs":{"主表属性":"明细属性"}}}。by 必须覆盖全部主键，pairs 必须包含该条款的全部核对项。'
     '程序按对象严格查齐、核对唯一值。仅有明确依据才加 nonzero={"field":"明细数值列","rule":"零值排除条款ID"} '
     '或 aliases=[{"field":"明细属性","from":"原值","to":"统一值","rule":"明确同义条款ID"}]。'
+    "两项只能放在 checks[i].expr.compare_by_key 内，与 pairs 同级。"
+    "同一句列出的属性放入同一个 pairs。多条独立核对要求请用完整查询，明细值的别名由 if 表达式转换。"
     "这些 ID 必须同时写入本检查 rules。以上只用于检查，不改变其他取数或参与范围。"
 )
 
@@ -223,6 +225,98 @@ def _lookup(dataset, match, field, *, where=None, alias=None):
     return {"query": query}
 
 
+def _verified_restatement(catalog, scope, detail, spec, rules, rid, subject):
+    """Prove a second, answer-backed comparison against the same physical
+    columns, same keys, same active row filter and same declared aliases.
+    A second citation alone must never broaden a check or dismiss a rule.
+    """
+    from bonus_agent.reference_answer_evidence import _mapping
+    from bonus_agent.reference_trial import _current_quote
+
+    item = rules[rid]
+    uid = item.get("unit")
+    if (not isinstance(uid, str) or not uid.startswith("Rans_")
+            or item.get("phase") != "reference_mapping" or len(detail["sources"]) != 1
+            or "nonzero" in spec):
+        return False
+    block = catalog.blocks.get(uid, {})
+    qid = uid[5:]
+    if (not qid or block.get("where") != qid or block.get("authority", {}).get("id") != qid
+            or item.get("source") != {"file": block.get("file"), "where": qid}):
+        return False
+    try:
+        quote = _current_quote(catalog, rid, item).strip().removesuffix("。")
+    except (KeyError, TypeError, ValueError, AttributeError):
+        return False
+    if not re.fullmatch(r"(?:比较|核对|比对)有效明细的[^，,。；;]+", quote):
+        return False
+    sentences = [s.strip() for s in block["text"].split("。") if s.strip()]
+    claimed = [s for s in sentences if quote in re.split("[，,]", s)]
+    source, = detail["sources"]
+    filters = source.get("skip")
+    if len(claimed) != 1 or not isinstance(filters, list) or len(filters) != 1:
+        return False
+    skip = filters[0]
+    if not isinstance(skip, dict) or skip.get("values") != [0] or isinstance(skip["values"][0], bool):
+        return False
+    fields = [name for name, col in source["columns"].items() if col == skip.get("column")]
+    if len(fields) != 1 or fields[0] in {*spec["by"], *spec["pairs"].values()}:
+        return False
+    evidence = []
+    for ref in skip.get("rules", []):
+        rule = rules.get(ref)
+        if not rule or rule.get("unit") != uid or rule.get("source") != item["source"]:
+            continue
+        try:
+            text = _current_quote(catalog, ref, rule)
+        except (KeyError, TypeError, ValueError, AttributeError):
+            continue
+        for sentence in sentences:
+            if sentence not in text:
+                continue
+            try:
+                nonzero_condition(catalog, detail, fields[0], sentence, list(spec["pairs"].values()), subject)
+            except ProgramError:
+                continue
+            evidence.append(sentence)
+    if len(evidence) != 1:
+        return False
+    trial = {"subject": subject, "nonzero_statement": evidence[0]}
+    proposal = {**spec, "aliases": spec.get("aliases", [])}
+    verified = _mapping(claimed[0], catalog, scope, detail, proposal, trial, rules)
+    return bool(verified and "attributes" in verified and verified["alias"] == bool(proposal["aliases"]))
+
+
+def _comparison_subject(catalog, scope, main, detail, spec, rules, ids):
+    anchors = [r for r in ids if _affirmative(rules[r]) and any(_claim(rules[r]))]
+    if len(ids) == 2 and len(anchors) == 1:
+        subject = _required_attributes(catalog, main, detail, spec["pairs"], [rules[anchors[0]]])
+        other = next(r for r in ids if r != anchors[0])
+        if _verified_restatement(catalog, scope, detail, spec, rules, other, subject):
+            return subject
+    if len(ids) != 1:
+        _invalid("简式需一条列全字段的核对原文。其他要求无法逐一证实，请改用完整查询并保留全部依据。"
+                 "将别名放在明细查询的 value 条件中，按原文处理有效行。")
+    return _required_attributes(catalog, main, detail, spec["pairs"], [rules[i] for i in ids])
+
+
+def _normal_comparison(check):
+    # Attach only unambiguous options to the single shorthand operation.
+    # Do not mutate the proposed checks until all of them compile.
+    candidate = deepcopy(check)
+    expr = candidate["expr"]
+    spec = expr["compare_by_key"]
+    if not isinstance(spec, dict):
+        _invalid("compare_by_key 必须为对象。")
+    for option in ("aliases", "nonzero"):
+        for parent in (expr, candidate):
+            if option in parent:
+                if option in spec or not parent[option]:
+                    _invalid(f"{option} 只能写一次，放在 expr.compare_by_key 内，不能留空或冲突。")
+                spec[option] = parent.pop(option)
+    return candidate
+
+
 def _compile(catalog, scope, datasets, rules, check):
     _object(check["expr"], ("compare_by_key",))
     spec = check["expr"]["compare_by_key"]
@@ -263,7 +357,7 @@ def _compile(catalog, scope, datasets, rules, check):
     modifiers = {item["rule"] for item in spec.get("aliases", [])}
     if "nonzero" in spec:
         modifiers.add(spec["nonzero"]["rule"])
-    subject = _required_attributes(catalog, main, ds, spec["pairs"], [rules[i] for i in ids if i not in modifiers])
+    subject = _comparison_subject(catalog, scope, main, ds, spec, rules, [i for i in ids if i not in modifiers])
     where = _nonzero(catalog, ds, spec["nonzero"], ids, rules, attrs, subject) if "nonzero" in spec else None
     match = {ref: {"key": key} for ref, key in spec["by"].items()}
     comparisons = []
@@ -286,7 +380,10 @@ def compile_comparisons(catalog, scope, datasets, rules, checks):
                 isinstance(c, dict) and c.get("id") == cid for c in checks
             ) != 1:
                 _invalid("每项跨表核对必须有独立的检查 ID。")
-            replacements.append((check, _compile(catalog, scope, datasets, rules, check)))
+            clean = _normal_comparison(check)
+            replacements.append((check, _compile(catalog, scope, datasets, rules, clean)))
     for check, compiled in replacements:
+        check.pop("aliases", None)
+        check.pop("nonzero", None)
         check["expr"] = compiled
     return [c.get("id") for c, _ in replacements]

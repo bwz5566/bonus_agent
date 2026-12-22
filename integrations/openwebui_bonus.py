@@ -29,7 +29,8 @@ async def _request(valves, user_id, case_id, action, **fields):
     raw = json.dumps(payload, ensure_ascii=False).encode()
     key = valves.decision_token.encode()
     signature = hmac.new(key, b"request:" + raw, hashlib.sha256).hexdigest()
-    url = valves.server_url.rstrip("/") + "/integrations/openwebui/decision"
+    path = "/decision" if getattr(valves, "restricted_proxy", False) else "/integrations/openwebui/decision"
+    url = valves.server_url.rstrip("/") + path
     async with httpx.AsyncClient(timeout=55, follow_redirects=False, trust_env=False) as client:
         response = await client.post(
             url,
@@ -76,6 +77,7 @@ def _answer(text, options):
 class Tools:
     class Valves(BaseModel):
         server_url: str = Field("", description="奖金服务根地址，不含 /mcp，只使用受保护的内网或 HTTPS")
+        restricted_proxy: bool = Field(False, description="经限定代理时使用 /decision 短路径")
         decision_token: str = Field(
             "",
             description="管理员配置的独立 BONUS_DECISION_TOKEN，禁止使用 MCP 令牌",
@@ -90,7 +92,7 @@ class Tools:
     ) -> str:
         """用户要求接管已有案卷或切回后台时，请本人确认编制方。仅限空闲且已授权的案卷。
         :param case_id: 当前案卷编号
-        :param target: external 由聊天 Agent 编制，internal 由后台自动编制
+        :param target: external 由常驻 Agent 或手动聊天编制，internal 由网页后台编制
         """
         uid = (__user__ or {}).get("id")
         if (
@@ -107,7 +109,8 @@ class Tools:
             return "请先配置实时确认工具。"
         try:
             card = await _request(self.valves, uid, case_id, "switch_preview", target=target)
-            who = "聊天 Agent，可读取原件并提交规则和公式" if target == "external" else "网页后台模型"
+            author = "服务器常驻 Agent" if card.get("agent_dispatch") else "聊天 Agent"
+            who = f"{author}，可读取原件并提交规则和公式" if target == "external" else "网页后台模型"
             text = f"{card['name']} · {card['period']} · {case_id}\n交给{who}编制。保留材料与答复，后续运行可能重新复核和确认金额。本次只切换，不启动核算。"
             result = await __event_call__(
                 {"type": "confirmation", "data": dict(title="确认切换本案编制方", message=text)}

@@ -1,5 +1,27 @@
 # 让 Agent 在聊天结束后继续编制
 
+## 限定代理、轮换与大附件
+
+部署目录必须处于已验收标签的分离 HEAD 状态，标签为 `v主.次.修订` 格式且包含注释。脚本校验本地标签、工作区和已获取的 origin/main 祖先关系。发布前还须将完整提交 ID 与验收记录核对。不要在执行中案卷所在目录切换版本。
+
+```bash
+python3 tools/deploy_agent_worker.py --write-proxy "$HOME/bonus-mcp.candidate.conf"
+```
+
+脚本只创建新候选文件。由运维放入 Nginx 的 http 配置区，在维护窗口执行 `nginx -t` 后切换。原 18081 上的 Python 转发器必须先下线，避免重复监听或继续转发网页登录。新模板默认仅监听 127.0.0.1，接受精确的 `/mcp` 和 `/decision`，拒绝浏览器 Origin 和其他地址。确认工具的 `restricted_proxy` 设为 true，服务内部仍校验原签名。MCP 的 Bearer、决策签名密钥和网页登录口令应相互独立。容器或跨主机场景需额外配置受控网络、来源限制和 TLS，不能直接把回环地址改为全网监听。
+
+轮换前暂停发起新任务，确认服务与 worker 空闲，安排客户端同步。仅在维护窗口显式执行下列命令，额度环境变量为本次批准的每案上限。
+
+```bash
+python3 tools/deploy_agent_worker.py --apply --author-limit "${AUTHOR_LIMIT:?请提供已批准的每案上限}" --rotate-tokens
+```
+
+此操作以 0600 原子更新 .mcp.env 中两个独立的随机令牌，保留绑定的用户 ID 和其他配置，重启服务和 worker。若部署过程失败，脚本尝试恢复原文件与服务。凭据不会出现在命令输出。管理员通过本机受控秘密配置分别同步 Open WebUI 的 MCP 连接和确认工具，再验证旧令牌失效、新身份和签名确认可用。此操作不修改网页登录口令。
+
+[附件直传工具](../integrations/openwebui_bonus_uploader.py) 来自 `feat/mcp-server` 的 `69532d4`，与 [确认工具](../integrations/openwebui_bonus.py) 分别导入。直传工具配置独立网页服务的内部回环地址或受保护的 HTTPS 根地址、编辑账号、口令和唯一的 Open WebUI 用户 ID。它使用网页登录与防伪码，不能指向精简的 18081 代理。只允许本条消息里已属于该用户的普通上传原件。禁止任意本地路径、凭据命令、隐式历史文件和参考答案。机器工作区文件需要先作为普通附件上传。工具不处理解密或更改公司 DLP 策略。
+
+真实传输使用流式二进制，单个文件不超过 50 MiB。成功回执中 `verified=false` 表示仅收到文件。继续用 `bonus_inspect_materials` 核对全量文件，再用 `bonus_finalize_materials` 校验预期清单。不要把上传成功当成核算成功。
+
 外部案卷通过 MCP 在聊天、常驻 Agent 和核算服务之间共享。用户发起一次任务，聊天可以结束。常驻进程继续领取待办、调取原文、提交本节点候选，等待独立复核，按照反馈处理后续节点。网页保留同一案卷的状态、用户决定、审核记录和正式报表。
 
 | 谁负责 | 具体工作 |
@@ -19,11 +41,12 @@
 
 ```bash
 cd /home/ai/hy_bwz/bonus_agent
-git pull --ff-only origin main
+git fetch origin main --tags
+git switch --detach "refs/tags/${BONUS_RELEASE:?请先指定已验收的版本标签}"
 python3 tools/deploy_agent_worker.py
 ```
 
-默认只检查目录、依赖、服务配置、文件权限和案卷任务状态。若缺少 Python 依赖，按下方手工方案的 pip 命令补齐后重查。检查不要求 sudo，也不会打开密钥文件。确认预算后运行以下一条命令。示例中的 300 万只代表每个案卷的累计编制上限，请按授权额度修改。
+默认只检查目录、依赖、服务配置、文件权限和案卷任务状态。正式应用还会校验发布标签、提交归属和工作区状态。若缺少 Python 依赖，按下方手工方案的 pip 命令补齐后重查。检查不要求 sudo，也不会打开密钥文件。确认预算后运行以下一条命令。示例中的 300 万只代表每个案卷的累计编制上限，请按授权额度修改。
 
 ```bash
 python3 tools/deploy_agent_worker.py --apply --author-limit 3000000
@@ -63,13 +86,14 @@ python3 tools/deploy_agent_worker.py --author-thinking repair
 
 ## 手工同机部署
 
-以下命令适用于服务账号 `ai` 和现有 `bonus-agent.service`。先核对服务目录，等正在执行的案卷结束后再更新。保留现有资料、模型配置、登录账号和 MCP 代理。请在代码已发布到所用分支后拉取。
+以下命令适用于服务账号 `ai` 和现有 `bonus-agent.service`。先核对服务目录，等正在执行的案卷结束后再更新。保留现有资料、模型配置、登录账号和 MCP 代理。请使用已审核的注释标签。
 
 ```bash
 systemctl show bonus-agent -p WorkingDirectory
 cd /home/ai/hy_bwz/bonus_agent
 git status --short --branch
-git pull --ff-only origin main
+git fetch origin main --tags
+git switch --detach "refs/tags/${BONUS_RELEASE:?请先指定已验收的版本标签}"
 .venv/bin/python -m pip install -e ".[agent,mcp]" -i https://pypi.tuna.tsinghua.edu.cn/simple
 .venv/bin/bonus-agent-worker --help
 install -d -m 700 /home/ai/hy_bwz/bonus_data/agent-state

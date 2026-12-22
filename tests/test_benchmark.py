@@ -1,0 +1,114 @@
+"""An aggregate cannot hide a missing row, an identity change or a cent."""
+from copy import deepcopy
+import json
+
+import pytest
+
+from evals.benchmark import score, snapshot, run_suite, read_locked, validate_manifest
+
+
+def sample():
+    return {
+        "period": "P", "file_signature": "a" * 64, "pool": "20.00",
+        "projects": [["a|甲", "10.00"], ["b|乙", "10.00"]],
+        "people": [
+            {"name": "乔 Amy", "destination": "person", "amount": "15.00"},
+            {"name": "乔 Lee", "destination": "person", "amount": "4.00"},
+            {"name": "其他", "destination": "pending", "amount": "1.00"}],
+        "residual": "0.00",
+    }
+
+
+def test_score_does_not_hide_cancelling_errors():
+    expected = sample()
+    actual = deepcopy(expected)
+    actual["projects"] = [['["a","甲"]', "10.01"], ["b|乙", "9.99"]]
+    actual["people"][0]["amount"], actual["people"][1]["amount"] = "4.00", "15.00"
+    result = score(actual, expected)
+    assert not result["match"]
+    assert result["money"] == {"matched": 0, "total": 2}
+    assert result["people"] == {"matched": 0, "total": 2}
+    assert result["pending"] == {"matched": 1, "total": 1}
+
+
+def test_missing_extra_and_zero_rows_are_all_counted():
+    actual = sample()
+    actual["projects"][0][0] = "z|甲"
+    actual["people"].append({"destination": "person", "name": "张", "amount": "0.00"})
+    result = score(actual, sample())
+    assert result["money"] == {"matched": 1, "total": 3}
+    assert result["people"] == {"matched": 2, "total": 3}
+    assert not result["match"]
+
+
+@pytest.mark.parametrize("fault", ["fraction", "infinity", "missing", "duplicated", "wrong_period",
+                                    "wrong_source", "not_balanced", "person_twice", "bad_destination"])
+def test_invalid_or_stale_evidence_is_not_a_pass(fault):
+    row = sample()
+    if fault == "fraction":
+        row["people"][0]["amount"] = "15.001"
+    if fault == "infinity":
+        row["pool"] = "NaN"
+    if fault == "missing":
+        row["projects"][0][1] = None
+    if fault == "duplicated":
+        row["projects"][0][0] = '["b","乙"]'
+    if fault == "wrong_period":
+        row["period"] = "other"
+    if fault == "wrong_source":
+        row["file_signature"] = "b" * 64
+    if fault == "not_balanced":
+        row["residual"] = "0.01"
+    if fault == "person_twice":
+        row["people"][1]["name"] = "乔 Amy"
+    if fault == "bad_destination":
+        row["people"][1]["destination"] = "other"
+    with pytest.raises(ValueError):
+        score(row, sample())
+
+
+def test_packages_do_not_earn_a_fictitious_person_match():
+    pack = dict(period="Q", file_signature="b" * 64, pool="30", packages=[["a", "10"], ["b", "20"]])
+    outcome = score(pack, pack)
+    assert outcome["match"] and outcome["people"] is None
+    assert outcome["money"]["total"] == 2
+    with pytest.raises(ValueError):
+        score(dict(pack, people=[]), pack)
+
+
+def test_source_lock_and_case_manifest(tmp_path):
+    ref = tmp_path / "ref"
+    ref.write_text("{}", encoding="utf8")
+    with pytest.raises(ValueError):
+        read_locked(ref, "0" * 64)
+    with pytest.raises(ValueError):
+        validate_manifest([])
+    with pytest.raises(ValueError):
+        validate_manifest([{"name": "x", "out": str(tmp_path)}] * 5)
+
+
+def test_one_failure_never_skips_the_rest_or_reports_a_release(tmp_path, monkeypatch):
+    import evals.benchmark as bench
+    visited = []
+    def replay(spec):
+        visited.append(spec["name"])
+        if len(visited) == 1:
+            raise PermissionError("private/path")
+        return dict(delivery="MATCH", **score(sample(), sample()))
+    monkeypatch.setattr(bench, "replay_case", replay)
+    items = [{"name": f"case{n}", "out": str(tmp_path / str(n))} for n in range(5)]
+    report = run_suite(items)
+    assert len(visited) == 5 and not report["passed"]
+    assert report["cases"][0]["error"] == "PermissionError"
+    assert "private" not in json.dumps(report)
+    assert report["tokens"] == 0 and report["mode"] == "archive"
+    assert not report["release_eligible"]
+
+
+def test_missing_workbook_blocks_even_when_math_matches(tmp_path, monkeypatch):
+    import evals.benchmark as bench
+    monkeypatch.setattr(bench, "replay_case", lambda _: dict(delivery="UNVERIFIED", **score(sample(), sample())))
+    items = [{"name": f"case{n}", "out": str(tmp_path / str(n))} for n in range(5)]
+    result = run_suite(items)
+    assert not result["passed"] and not result["release_eligible"]
+    assert all(row["match"] for row in result["cases"])

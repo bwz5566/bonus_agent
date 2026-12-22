@@ -781,6 +781,16 @@ def describe_adaptive_failure(diagnostic):
         if code=='effective_repair_conflict' and plan.get('source_audit_reconciliations'):
             steps.insert(0,'已自动执行：回到原文独立审核、重新核对真实证据、校验当前修订并再次独立审核；同一矛盾仍在，因此未发布错误合同。')
         if plan.get('model_advice'):cause=('独立审核的待验证判断：' if plan.get('execution_blocked') else '')+plan['model_advice']['cause']
+    trial=d.get('object_scope_trial')
+    if (code=='lookup_duplicate' and isinstance(trial,dict) and trial.get('review_only') is True
+            and trial.get('trial_dataset')=='$project' and type(trial.get('verified_objects')) is int
+            and trial['verified_objects']>1):
+        category='program'
+        title='核对单个对象时，主表查询没有按对象区分记录。'
+        cause='主表在整个筛选范围里查唯一值，另一张表按每个对象核对。不同对象的值可能不同。'
+        problem='先确认原文要求逐个对象核对，不能直接把不同对象的记录认作原始数据冲突。'
+        steps.insert(0,f"保留原筛选和全部核对项，只将这处主表查询改成 $project 试算，{trial['verified_objects']} 个对象逐一对上。"
+                       '先核对原文，确为逐对象核对才提交这一改动，随后重新校验和复核。')
     return {'failure_code':code,'category':category,'title':title,'cause':cause,'problem':problem,'facts':facts,'example':example,
             'repair':'\n'.join(steps),'repair_steps':steps,'advice':advice,
             **({'recommendation':structured['recommendation'],'verification_conditions':structured['verification_conditions']} if structured else {})}

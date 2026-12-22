@@ -50,6 +50,10 @@ def review_advice(reply,*,required=False,owner='project_policy',task='review'):
     # canonical fields for planning. Unknown substantive fields or a wrong
     # count are still a protocol error, not silently discarded evidence.
     def harmless_extra(k,v):
+        # Only redundant presentation fields in the explanatory note. A
+        # nonempty filter or rule list must not change execution by omission.
+        if k in ('skip', 'rules') and isinstance(v, list) and not v:
+            return True
         return v is None or (k in ('checks_len','checks_count','check_count') and type(v) is int
             and isinstance(value.get('checks'),list) and v==len(value['checks']))
     if (not isinstance(value,dict) or not keys<=set(value) or any(not harmless_extra(k,v) for k,v in value.items() if k not in keys) or not text(value['cause'],500)

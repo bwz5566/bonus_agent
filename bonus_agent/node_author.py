@@ -321,9 +321,15 @@ def _unique(keys):
 def _one_object(text):
     try:
         return json.loads(text, object_pairs_hook=_unique)
-    except json.JSONDecodeError:
-        # Correct a trailing comma only. Keep strict duplicate detection and
-        # require the entire response to parse (including any trailing data).
+    except json.JSONDecodeError as exc:
+        # The decoder has already parsed exactly one complete value. Only
+        # discard a single redundant object closer, never prose, a second
+        # response, or a partial value. Reparse with all strict checks.
+        if exc.msg == "Extra data" and text[exc.pos:].rstrip(" \t\r\n") == "}":
+            prefix = text[:exc.pos].rstrip(" \t\r\n")
+            if prefix.endswith("}"):
+                return json.loads(prefix, object_pairs_hook=_unique)
+        # Preserve the existing trailing-comma recovery separately.
         repaired, count = _remove_json_trailing_commas(text)
         if not count:
             raise
@@ -591,12 +597,16 @@ class NodeAuthor:
         query_retry = metric_group and _diagnostic_parts(node["node"], packet)[2] != "query_match_comparison"
         coverage_retry = False
         seen = set()
-        floor = errors = 0
+        floor = errors = format_errors = 0
         reason = _thinking_reason(self.thinking, node["node"], packet, required)
         format_only = primary_only = False
         while True:
             self.budget.node_deadline = await before_request() if before_request else None
-            model, think, route = self._select(None if format_only else reason, primary_only)
+            # One cheap format retry. If it also fails, spend the existing
+            # last attempt on the configured same-provider reasoning route.
+            deep_retry = format_errors >= 2 and self.thinking != "off"
+            active_reason = "format_repair" if deep_retry else (None if format_only else reason)
+            model, think, route = self._select(active_reason, primary_only)
             _, output = request_allowance(
                 model,
                 think=think,
@@ -607,7 +617,7 @@ class NodeAuthor:
             output = min(output, self.max_output_tokens)
             if self.report_route and self.thinking != "off":
                 self.report_route(node=node["node"], model=model.model, thinking=think,
-                                  route="format" if format_only else route, max_output=output)
+                                  route="format" if format_only and not deep_retry else route, max_output=output)
             try:
                 text = await self._complete(messages, output, model, think)
             except ContextBudgetError as exc:
@@ -649,6 +659,7 @@ class NodeAuthor:
             format_only = False
             try:
                 candidate = _decode(text)
+                format_errors = 0
                 if "read_source" not in candidate:
                     if query_retry and not candidate.get("questions") and _non_native_match(candidate.get("metrics")):
                         query_retry = False
@@ -691,6 +702,7 @@ class NodeAuthor:
                     raise CandidateError(exc) from None
                 feedback = str(exc)
                 if isinstance(exc, _InvalidObject):
+                    format_errors += 1
                     # The parser coordinates refer to this response, not the
                     # input packet. Return it to this same author only, never
                     # to logs or the service, and keep the recovery bounded.

@@ -22,3 +22,11 @@ def test_incomplete_archive_is_not_a_result(tmp_path):
     (tmp_path / "case.json").write_text('{"rounds":[{"status":"AWAITING_TOTAL_CONFIRMATION"}]}', encoding="utf8")
     with pytest.raises(ValueError, match="没有已确认总额"):
         audit.verify(tmp_path)
+
+def test_rebuild_cannot_write_into_case_or_existing_directory(tmp_path):
+    out = tmp_path / "original" / "out"
+    out.mkdir(parents=True)
+    for bad in (out / "more", out.parent / "tmp", tmp_path):
+        with pytest.raises(ValueError, match="全新目录"):
+            audit.rebuild(out, bad)
+    assert not (out / "more").exists()

@@ -154,10 +154,87 @@ def _candidates(program, datasets, catalog, query):
             yield sheet, fields, spec, field, col, options
 
 
+def _full_pairs(expr):
+    """Yield only direct equality comparisons. Keep OR, NOT and nested logic untouched."""
+    if isinstance(expr, dict) and expr.get("op") == "and":
+        for child in expr.get("args", []):
+            yield from _full_pairs(child)
+    elif isinstance(expr, dict) and expr.get("op") == "eq" and len(expr.get("args", [])) == 2:
+        a, b = expr["args"]
+        if isinstance(a, dict) and isinstance(b, dict) and "query" in a and "query" in b:
+            yield a["query"], b["query"]
+
+
+def _scope_trial(program, error):
+    """Show the author whether current-object scope alone resolves this conflict.
+
+    Do not rewrite a submitted formula. Explicit whole-table queries can be
+    legitimate. Require the opposite query to bind every primary dimension.
+    """
+    from copy import copy
+
+    query = error.details.get("query") or {}
+    if (error.details.get("failure_code") != "lookup_duplicate" or query.get("match") != {}
+            or query.get("dataset") != program.population["dataset"] or not program.keys
+            or not _independent(query.get("where"), None)
+            or not _independent(query.get("value"), None)):
+        return
+    candidates = [b if a == query else a for check in program.checks if check["id"] == error.metric
+                  for a, b in _full_pairs(check["expr"]) if a == query or b == query]
+    if len(candidates) != 1:
+        return
+    other, = candidates
+    matches = other.get("match", {})
+    if (other.get("dataset") in ("$project", "$population", query["dataset"])
+            or len(matches) != len(program.keys)
+            or not all(isinstance(v, dict) and set(v) == {"key"} for v in matches.values())
+            or {v["key"] for v in matches.values()} != set(program.keys)
+            or not all(q.get("aggregate") == "unique" and q.get("empty") == "error"
+                       and q.get("nulls") == "error" for q in (query, other))):
+        return
+    probe = copy(program)
+    probe._index, probe._query_cache = {}, {}
+    groups = probe.prepare_population()[0]
+    if len(groups) < 2:
+        return
+    scoped = dict(query, dataset="$project")
+    for key, rows in groups.items():
+        for exact in (False, True):
+            ctx = Context(keys=dict(zip(program.keys, key, strict=True)), project_rows=tuple(rows))
+            a = probe.query(scoped, ctx, exact=exact)
+            b = probe.query(other, ctx, exact=exact)
+            if a is None or type(a) is not type(b) or a != b:
+                return
+    return dict(check=error.metric, dataset=query["dataset"], primary_keys=list(program.keys),
+                trial_dataset="$project", verified_objects=len(groups), review_only=True)
+
+
+def explain_reference_failure(catalog, datasets, rules, program, error):
+    from bonus_agent.reference_conflicts import exclusion_evidence
+
+    details = error.details
+    if details.get("failure_code") in ("lookup_empty", "lookup_duplicate"):
+        if observed := reference_key_evidence(catalog, datasets, program, error):
+            details["reference_key_evidence"] = observed
+        try:
+            with localcontext() as precision:
+                precision.prec = 40
+                if trial := _scope_trial(program, error):
+                    details["object_scope_trial"] = trial
+        except (ChainError, ProgramError, TypeError, ValueError, LookupError, ArithmeticError):
+            # Keep the original error, including a real data conflict.
+            pass
+    if details.get("conflict_examples"):
+        if evidence := exclusion_evidence(catalog, datasets, rules, error):
+            details["reference_exclusion_evidence"] = evidence
+
+
 def actionable_lookup_evidence(details):
     """Do not pay for a local rewrite when the underlying conflict remains."""
     if details.get("failure_code") not in ("lookup_empty", "lookup_duplicate"):
         return False
+    if details.get("object_scope_trial"):
+        return True
     for item in details.get("reference_key_evidence", []):
         columns = item["columns"]
         if any(columns[c]["missing"] <= columns[item["selected"]]["missing"]

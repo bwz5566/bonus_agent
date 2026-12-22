@@ -142,9 +142,9 @@ def install(app, service, account, token):
         period: str,
         award_target: str = "",
         organization_scope: str = "",
-        controller: Literal["internal", "external"] = "internal",
+        controller: Literal["internal", "external"] | None = None,
     ) -> dict[str, Any]:
-        """聊天 Agent 亲自编制请显式传 controller='external'。internal 为兼容后台自动编制。重发沿用唯一请求号，其他奖需指定奖项。"""
+        """已启用常驻调度时默认由常驻 Agent 编制，聊天端只调度。独立后台可指定 internal。重发沿用请求号。"""
         return await invoke(
             cases.create,
             request_id,
@@ -153,7 +153,7 @@ def install(app, service, account, token):
             period=period,
             award_target=award_target,
             organization_scope=organization_scope,
-            controller=controller,
+            **({"controller": controller} if controller is not None else {}),
         )
 
     @server.tool(structured_output=True)

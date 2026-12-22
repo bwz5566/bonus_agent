@@ -38,6 +38,21 @@ def cause(error):
     return '其他/缺少具体诊断'
 
 
+def mechanism(error):
+    """Suggested investigation queue, distinct from the last stop symptom."""
+    text = str(error or "")
+    for bucket, pattern in (
+        ("舍入", r"舍入|四舍五入|取整|rounding|尾差"),
+        ("跨表关联", r"lookup_(?:duplicate|empty|key_null)|关联键|外键|匹配到多|预期唯一值|同名列"),
+        ("期间", r"in_period|期间|月份|跨月|核算期"),
+        ("取数绑定", r"取数|绑定|字段|单元格|源列|列名|表头|field_scope|parameter_source"),
+        ("口径", r"口径|适用范围|阶梯|单位|比例|百分比|上下界|规则冲突"),
+    ):
+        if re.search(pattern, text, re.I):
+            return bucket
+    return "待定位"
+
+
 def audit(root: Path):
     rows, missing_logs, unreadable = [], [], []
     for case_dir in sorted(root.iterdir()):
@@ -74,6 +89,7 @@ def audit(root: Path):
             rows.append(dict(case=case_dir.name, title=meta.get('name', meta.get('title', case_dir.name)),
                              round=n, started=rnd.get('at', ''), status=status, model=rnd.get('model', '未记录'),
                              code=rnd.get('code', ''), terminal=primary, last_bad_category=underlying,
+                             cause_candidate=mechanism(last_bad) if mechanism(last_bad)!='待定位' else mechanism(error),
                              tokens=(u.get('prompt_tokens') or 0)+(u.get('completion_tokens') or 0),
                              calls=u.get('calls') or 0, seconds=u.get('secs') or 0,
                              steps=u.get('steps') or 0, failed_tools=dict(failed_tools),
@@ -83,6 +99,7 @@ def audit(root: Path):
     return dict(cases=len({r['case'] for r in rows}), rounds=len(rows),
                 states=dict(collections.Counter(r['status'] for r in rows)),
                 terminal=dict(collections.Counter(r['terminal'] for r in failures).most_common()),
+                cause_candidates=dict(collections.Counter(r['cause_candidate'] for r in failures).most_common()),
                 observed=dict(collections.Counter(c for r in rows for c in r['observed_categories']).most_common()),
                 failed_tokens=sum(r['tokens'] for r in failures), total_tokens=sum(r['tokens'] for r in rows),
                 model_calls=sum(r['calls'] for r in rows), elapsed_seconds=sum(r['seconds'] for r in rows),

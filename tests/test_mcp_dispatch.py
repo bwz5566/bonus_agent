@@ -11,6 +11,24 @@ from tests.test_mcp_service import PW
 pytestmark = [pytest.mark.verify, pytest.mark.reread, pytest.mark.evidence]
 
 
+def test_dispatch_defaults_only_new_mcp_cases_and_preserves_idempotency(tmp_path, monkeypatch):
+    monkeypatch.setenv("BONUS_AGENT_DISPATCH", "1")
+    app, token = setup_case(tmp_path, Script("direct"))
+    with TestClient(app, base_url="http://127.0.0.1:8080") as http:
+        peer = Peer(http, token)
+        def create(request, **kw):
+            return peer.call("bonus_create_case", request_id=request, name="demo",
+                             scenario="other_bonus", award_target="示例", period="2026-09", **kw)
+        new = create("new")
+        assert new["controller"] == "external" and new["agent_dispatch"]
+        explicit = create("old", controller="internal")
+        assert explicit["controller"] == "internal" and "agent_dispatch" not in explicit
+        assert create("old")["case_id"] == explicit["case_id"]
+        assert "该请求编号" in create("old", controller="external", error=True)
+        assert create("new")["case_id"] == new["case_id"]
+        assert peer.call("bonus_worker_jobs") == {"cases": []}
+
+
 @pytest.mark.parametrize("dispatch", [False, True])
 def test_worker_discovery_and_chat_handoff(tmp_path, monkeypatch, dispatch):
     monkeypatch.setenv("BONUS_AGENT_DISPATCH", "1" if dispatch else "0")

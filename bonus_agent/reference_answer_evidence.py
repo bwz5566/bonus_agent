@@ -84,7 +84,10 @@ def _mapping(sentence, cat, scope, ds, op, trial, rules):
         # Date/month columns may be captioned with the business grain.
         # Require the actual primary rule and month-typed key on both sides.
         if (main["fields"][key]["kind"] == ds["fields"][field]["kind"] == "month"
-                and any("月份" in rules[rid]["quote"] for rid in main["fields"][key].get("rules", []))):
+                and (any("月份" in rules[rid]["quote"] for rid in main["fields"][key].get("rules", []))
+                     or (sum(main["fields"][name]["kind"] == "month" for name in scope["population"]["keys"]) == 1
+                         and any(re.search(r"月份.*(?:作为核对键|归为一个|作为主键)", rules[rid]["quote"])
+                                 for rid in scope["population"].get("rules", []))))):
             names.add("月份")
         if claimed.get(col) not in {title, *names}:
             return None

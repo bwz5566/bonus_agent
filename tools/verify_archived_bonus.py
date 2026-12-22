@@ -23,8 +23,8 @@ from bonus_agent.commission_sources import Catalog
 from bonus_agent.recovery import fingerprint
 
 
-def verify(out: Path) -> dict:
-    """Check one saved program. Keep arithmetic and delivery checks distinct."""
+def replay(out: Path):
+    """Rebuild the saved contract and verify the complete calculation receipts."""
     case = cs.load_case(out)
     if not case or case.get("_recovery") or not case.get("rounds"):
         raise ValueError("没有当前完整案卷，不能用恢复副本代替。")
@@ -48,7 +48,7 @@ def verify(out: Path) -> dict:
     attach_reviewed_images(catalog, state)
     overrides = state.get("recipient_overrides", [])
     rv.attach_recipient_sources(catalog, overrides)
-    _, basis, settlement, _ = replay_settlement(
+    program, basis, settlement, _ = replay_settlement(
         catalog, deepcopy(state["adaptive_basis_contract"]), deepcopy(state["adaptive_roster_contract"]),
         state["period"], overrides=overrides,
     )
@@ -56,6 +56,44 @@ def verify(out: Path) -> dict:
         raise ValueError("项目复算和本版登记的项目结果不同。")
     if fingerprint(settlement) != receipt["settlement_digest"]:
         raise ValueError("项目一致，人员或奖金包复算和登记结果不同。")
+    return state, last, receipt, basis, settlement, catalog, program
+
+
+def rebuild(out: Path, directory: Path) -> dict:
+    """Write only to a new private subdirectory, never to a case or its history."""
+    from bonus_agent.adaptive_compiler import saved_plan_kind
+    from bonus_agent.adaptive_export import write_adaptive_workbook
+    from bonus_agent.commission_export import write_workbook
+
+    if directory.resolve().is_relative_to(out.parent.resolve()) or directory.exists():
+        raise ValueError("复算文件必须使用案卷以外的全新目录。")
+    state, _, receipt, basis, settlement, catalog, program = replay(out)
+    directory.mkdir(exist_ok=False)
+    trial = directory / "local-replay.xlsx"
+    kind = saved_plan_kind(state["adaptive_basis_contract"])
+    if kind == "award":
+        from bonus_agent.award_planner import Evidence
+        from bonus_agent.award_report import workbook
+        proof = workbook(trial, Evidence(catalog, state), state, basis, settlement)
+    elif kind == "grid":
+        proof = write_workbook(trial, basis, settlement, state["specs"], state, catalog=catalog)
+    else:
+        if state.get("adaptive_record_detail_proof") or state.get("adaptive_outcome_proof"):
+            raise ValueError("带明细扩展的报表需要先按原合同重建明细。")
+        proof = write_adaptive_workbook(trial, basis, settlement, state,
+                                       layout=state["adaptive_output_contract"], program=program, catalog=catalog)
+    if not proof or not trial.is_file() or proof.get("format") != receipt["readback"].get("format"):
+        raise ValueError("复算文件未通过回读或交付格式发生变化。")
+    return dict(recreated="READ_BACK", same_proof=fingerprint(proof)==fingerprint(receipt["readback"]),
+                proof=proof)
+
+
+def verify(out: Path, *, observe=None) -> dict:
+    """Check one saved program. Keep arithmetic and delivery checks distinct."""
+    state, last, receipt, basis, settlement, _, _ = replay(out)
+    if observe is not None:
+        # Local scoring only. No reference figures enter the calculation.
+        observe(state, basis, settlement)
     result = dict(period=state["period"], objects=len(basis["projects"]), total=str(basis["pool"]),
                   calculation="MATCH", delivery="UNVERIFIED")
     if not settlement.get("summary_only"):

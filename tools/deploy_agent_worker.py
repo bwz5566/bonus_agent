@@ -1,7 +1,7 @@
 """Install the local Agent alongside an existing Linux bonus-agent.service.
 
 Run from the application's own checkout as its unprivileged service user.
-No key file contents, service environment values or case inputs are read.
+Only explicit rotation reads the local key file. Never print or log its contents.
 """
 
 from __future__ import annotations
@@ -230,7 +230,77 @@ def wait_ready(service):
         raise Blocked("等待本机服务就绪超时。")
 
 
-def apply(data, files, saved):
+def require_release():
+    """The running checkout must be the clean, detached commit of a release tag."""
+    if run("git", "branch", "--show-current") or run("git", "status", "--porcelain"):
+        raise Blocked("生产部署请使用干净的独立工作目录，签出已验收的标签后再执行。")
+    sha = run("git", "rev-parse", "HEAD")
+    tags = run("git", "tag", "--points-at", sha).splitlines()
+    releases = [t for t in tags if re.fullmatch(r"v\d+\.\d+\.\d+", t)
+                and run("git", "cat-file", "-t", "refs/tags/" + t) == "tag"]
+    if not releases or run("git", "merge-base", sha, "refs/remotes/origin/main") != sha:
+        raise Blocked("当前版本不是 origin/main 上已标注的 v主.次.修订 发布版本。")
+    return sha
+
+
+def rotated_env(raw):
+    """Rotate independently; reject ambiguous service syntax rather than editing the wrong setting."""
+    import secrets
+    lines = raw.splitlines(keepends=True)
+    required = ("BONUS_MCP_TOKEN", "BONUS_DECISION_TOKEN", "BONUS_OPENWEBUI_USER_ID")
+    positions = {}
+    for n, line in enumerate(lines):
+        if not line.strip() or line.lstrip().startswith("#"):
+            continue
+        if line.rstrip().endswith("\\"):
+            raise Blocked("请先将环境文件的多行配置改为独立单行。")
+        key = line.partition("=")[0].strip()
+        if key not in required:
+            continue
+        if (key in positions or not re.fullmatch(key + r"""=[a-zA-Z0-9_.~-]+""", line.strip())):
+            raise Blocked("令牌和用户 ID 需各有且只有一个独立、无引号、非空的配置项。")
+        positions[key] = n
+    if set(positions) != set(required):
+        raise Blocked("缺少独立的 MCP、确认令牌或绑定用户配置，不执行轮换。")
+    for key in required[:2]:
+        lines[positions[key]] = key + "=" + secrets.token_urlsafe(48) + "\n"
+    return "".join(lines)
+
+
+def replace_private(path, value):
+    with tempfile.NamedTemporaryFile(dir=path.parent, prefix=".rotate-", mode="w",
+                                     encoding="utf8", delete=False) as f:
+        tmp = Path(f.name)
+        try:
+            os.fchmod(f.fileno(), 0o600)
+            f.write(value)
+            f.flush()
+            os.fsync(f.fileno())
+        except BaseException:
+            f.close()
+            tmp.unlink(missing_ok=True)
+            raise
+    try:
+        os.replace(tmp, path)
+    finally:
+        tmp.unlink(missing_ok=True)
+
+
+def stage_rotation(path):
+    if path.is_symlink() or path.stat().st_mode & 0o077 or path.stat().st_uid != os.geteuid():
+        raise Blocked("轮换要求当前服务用户独占且持有 .mcp.env。")
+    original = path.read_text(encoding="utf8")
+    return original, rotated_env(original)
+
+
+def write_proxy(target):
+    # A new candidate only. Never replace an active proxy without a cutover.
+    template = (PROJECT / "integrations" / "bonus-mcp.nginx.conf").read_text(encoding="utf8")
+    with target.open("x", encoding="utf8") as file:
+        file.write(template)
+
+
+def apply(data, files, saved, *, rotation=None, revision=None):
     if subprocess.run(["sudo", "-v"], check=False).returncode:
         raise Blocked("未获得安装 systemd 单元的 sudo 权限。")
     if previous(files) != saved:
@@ -239,12 +309,21 @@ def apply(data, files, saved):
     enabled = prop(WORKER, "UnitFileState") == "enabled"
     require_idle(data)
     restarted = False
+    rotated = False
+    env_path = data / ".mcp.env"
     try:
         for path, content in files.items():
             if content != saved[path]:
                 replace(path, content)
         privileged("systemctl", "daemon-reload")
         require_idle(data)
+        if revision != require_release():
+            raise Blocked("部署时程序版本发生了变化。")
+        if rotation:
+            if env_path.is_symlink() or env_path.read_text(encoding="utf8") != rotation[0]:
+                raise Blocked("环境文件在准备期间发生变化，未轮换。")
+            replace_private(env_path, rotation[1])
+            rotated = True
         restarted = True
         privileged("systemctl", "restart", SERVER)
         wait_ready(SERVER)
@@ -260,6 +339,8 @@ def apply(data, files, saved):
         HTTPException,
         KeyboardInterrupt,
     ):
+        if rotated:
+            replace_private(env_path, rotation[0])
         if restarted:
             require_idle(data)
             privileged("systemctl", "stop", WORKER)
@@ -286,7 +367,19 @@ def main(argv=None):
         "--author-thinking", choices=THINKING_MODES,
         help="编制思考模式。首次部署默认 off，升级时省略则保留原模式。启用思考可能增加用量。",
     )
+    parser.add_argument("--write-proxy", type=Path, help="新建仅有 /mcp 和 /decision 的 Nginx 候选配置")
+    parser.add_argument("--rotate-tokens", action="store_true", help="随已验收服务轮换两个独立令牌")
     args = parser.parse_args(argv)
+    if args.rotate_tokens and not args.apply:
+        parser.error("轮换令牌需要在维护窗口显式指定 --apply。")
+    if args.write_proxy:
+        if args.apply:
+            parser.error("代理配置需单独生成和检查。")
+        try:
+            write_proxy(args.write_proxy)
+        except OSError:
+            parser.error("请指定可写且尚不存在的代理配置文件。")
+        return 0
     if (args.apply and args.author_limit is None) or (
         args.author_limit is not None and args.author_limit < 1
     ):
@@ -303,7 +396,11 @@ def main(argv=None):
         if not args.apply:
             print("仅检查，未重启或写入。常驻单元状态为", prop(WORKER, "ActiveState"))
             return 0
-        apply(data, files, saved)
+        revision = require_release()
+        rotation = stage_rotation(data / ".mcp.env") if args.rotate_tokens else None
+        apply(data, files, saved, rotation=rotation, revision=revision)
+        if rotation:
+            print("已轮换两个独立令牌。请从本机安全配置分别同步到相应客户端。")
         print(
             "部署完成，服务进程通过启动检查。请在首个授权案卷核对节点提交和复核结果。"
         )

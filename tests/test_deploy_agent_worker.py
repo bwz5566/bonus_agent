@@ -57,6 +57,7 @@ def site(monkeypatch, tmp_path):
     monkeypatch.setattr(deploy, "privileged", invoke)
     monkeypatch.setattr(deploy, "check_local", lambda *args: None)
     monkeypatch.setattr(deploy, "wait_ready", lambda service: None)
+    monkeypatch.setattr(deploy, "require_release", lambda: "1" * 40)
     monkeypatch.setattr(deploy, "PROJECT", project)
     monkeypatch.setattr(deploy, "UNITS", units)
     return data, units, props, commands
@@ -235,3 +236,57 @@ def test_concurrent_thinking_change_during_sudo_is_not_overwritten(site, monkeyp
     monkeypatch.setattr(subprocess, "run", authenticate)
     assert deploy.main(apply) == 1
     assert not commands and worker.read_text(encoding="utf8") == newer
+
+
+def test_detached_tag_and_main_ancestry_required(monkeypatch):
+    sha = "1" * 40
+    answers = {"branch": "", "status": "", "rev-parse": sha, "tag": "v2.0.0",
+               "cat-file": "tag", "merge-base": sha}
+    monkeypatch.setattr(deploy, "run", lambda *cmd: answers[cmd[1]])
+    for key, value in [("branch", "main"), ("status", "M a"), ("tag", "wip"),
+                       ("cat-file", "commit"), ("merge-base", "2"*40)]:
+        with monkeypatch.context() as m:
+            m.setitem(answers, key, value)
+            with pytest.raises(deploy.Blocked):
+                deploy.require_release()
+    assert deploy.require_release() == sha
+
+
+def test_rotation_keeps_the_user_and_budget_and_never_prints_tokens(capsys):
+    plain = ("BONUS_MCP_TOKEN=old1\nBONUS_DECISION_TOKEN=old2\n"
+             "BONUS_OPENWEBUI_USER_ID=u45\nBONUS_CASE_TOKEN_LIMITS=case=1200\n")
+    result = deploy.rotated_env(plain)
+    first, second, *others = result.splitlines()
+    assert first.split("=")[1] != second.split("=")[1] and "old" not in result
+    assert others == plain.splitlines()[2:]
+    assert not capsys.readouterr().out
+    for bad in ("", plain + "BONUS_MCP_TOKEN=double\n", plain.replace("=u45", "=")):
+        with pytest.raises(deploy.Blocked):
+            deploy.rotated_env(bad)
+
+
+def test_proxy_accepts_only_two_paths_and_never_overwrites(tmp_path):
+    target = tmp_path / "candidate"
+    deploy.write_proxy(target)
+    raw = target.read_text(encoding="utf8")
+    assert raw.count("proxy_pass ") == 2 and "listen 127.0.0.1:18081;" in raw
+    assert "location = /decision " in raw and "location = /mcp " in raw
+    assert "/integrations/openwebui/decision;" in raw and "location / { return 404; }" in raw
+    assert "proxy_buffering off" in raw and "if ($http_origin" in raw
+    with pytest.raises(FileExistsError):
+        deploy.write_proxy(target)
+
+
+def test_rotation_undo_before_server_rollback(site, monkeypatch):
+    data, _, _, _ = site
+    old = "BONUS_MCP_TOKEN=original\n"
+    env = data / ".mcp.env"
+    env.write_text(old, encoding="utf8")
+    monkeypatch.setattr(deploy, "stage_rotation", lambda p: (old, "candidate"))
+    monkeypatch.setattr(deploy, "replace_private", lambda p, v: p.write_text(v, encoding="utf8"))
+    def fail_once(service):
+        assert env.read_text(encoding="utf8") == "candidate"
+        raise deploy.Blocked("restart failed")
+    monkeypatch.setattr(deploy, "wait_ready", fail_once)
+    assert deploy.main(["--apply", "--author-limit", "300", "--rotate-tokens"]) == 1
+    assert env.read_text(encoding="utf8") == old

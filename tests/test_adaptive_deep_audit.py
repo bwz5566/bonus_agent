@@ -195,3 +195,22 @@ def test_review_advice_accepts_only_harmless_redundant_metadata():
     for extra in ({'checks_len':3},{'checks_len':True},{'checks_len':'2'},{'other':'未经确认的金额'},{'alternate_patch':{'value':0}}):
         with pytest.raises(ProgramError):review_advice({'repair_advice':{**plain,**extra}},required=True)
     with pytest.raises(ProgramError):review_advice({'repair_advice':{'cause':'实际原因','checks_len':0,'checks':[]}},required=True)
+
+
+@pytest.mark.parametrize("placeholder", ["skip", "rules"])
+def test_empty_repair_advice_lists_do_not_discard_real_counterexample(placeholder):
+    from copy import deepcopy
+    from bonus_agent.adaptive_audit import review_advice
+    from bonus_core.engine.adaptive import ProgramError
+    note = {"cause": "日期字段不一致", "change": "核对日期列", "checks": ["复算交易月份"]}
+    raw = {"repair_advice": {**note, placeholder: []}}
+    copy = deepcopy(raw)
+    assert review_advice(raw, required=True) == note
+    assert raw == copy
+    for bad in (["rule"], [None], "", {}, False):
+        with pytest.raises(ProgramError):
+            review_advice({"repair_advice": {**note, placeholder: bad}}, required=True)
+    with pytest.raises(ProgramError):
+        review_advice({"repair_advice": {**note, "checks": [], placeholder: []}}, required=True)
+    with pytest.raises(ProgramError):
+        review_advice({"repair_advice": {**note, "operations": []}}, required=True)

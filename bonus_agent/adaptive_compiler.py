@@ -3478,7 +3478,7 @@ def _metric_refs(expr):
 def explicit_existing_output_symbol(metric,obligations):
     """A real model label must agree with an original named result."""
     if metric.get('type')!='number' or not isinstance(metric.get('expr'),dict) or set(metric['expr']) in ({'ref'},{'param'},{'num'},{'key'}):return None
-    subject=re.split(r'[:：=（(]',str(metric.get('label','')),1)[0].strip()
+    subject=re.split(r'[:：=（(]',str(metric.get('label','')),maxsplit=1)[0].strip()
     token=re.search(r'(?<![A-Za-z0-9_])([A-Z][A-Za-z0-9_]{0,12})$',subject)
     if not token:return None
     symbol=token[1];sources=[rid for rid in metric['rules'] if obligations.get(rid,{}).get('operation') in ('calculation','adjustment','funding')
@@ -5882,14 +5882,8 @@ def validate_reference_contract(cat,inventory,rules,period,scope,v,*,authority_p
         try:
             compiled.basis()
         except ProgramError as exc:
-            if exc.details.get('failure_code') in ('lookup_empty','lookup_duplicate'):
-                if observed:=reference_key_evidence(cat,data,compiled,exc):
-                    exc.details['reference_key_evidence']=observed
-            if exc.details.get('conflict_examples'):
-                from bonus_agent.reference_conflicts import exclusion_evidence
-                evidence=exclusion_evidence(cat,data,rules,exc)
-                if evidence:
-                    exc.details['reference_exclusion_evidence']=evidence
+            from bonus_agent.reference_keys import explain_reference_failure
+            explain_reference_failure(cat,data,rules,compiled,exc)
             raise
         if review_key_observations is not None:
             review_key_observations.extend(reference_key_evidence(cat,data,compiled))

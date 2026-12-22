@@ -10,6 +10,9 @@ result.xlsx
 *.questions.json
 config/secrets.yaml
 .env
+.venv/
+.mcp.env
+*.private.manifest.json
 # Local finance reconciliation, case snapshots, reports and test-run outputs.
 # These may contain real business/customer/personnel data; never commit them.
 /analysis/

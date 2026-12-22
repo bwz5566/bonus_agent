@@ -451,3 +451,24 @@ def test_return_syntax_location_with_its_own_draft_once(monkeypatch):
     retry = calls[1]["messages"]
     assert retry[-2] == {"role": "assistant", "content": invalid}
     assert "检查逗号" in retry[-1]["content"] and "从头完整重写" in retry[-1]["content"]
+
+
+def test_redundant_object_end_is_repaired_without_touching_string_or_retrying(monkeypatch):
+    candidate = {"units": {"rule": [{"quote": 'RMB } 与 "人民币" 同义。'}, {"value": -1.25}]}}
+    text = json.dumps(candidate, ensure_ascii=False, separators=(",", ":"))
+    # Match the recorded boundary: Extra data at the last character (830/830).
+    malformed = text[:-1] + (" " * (829 - len(text))) + "}}"
+    author, calls, _, charges = make_author(monkeypatch, malformed, '{"wrong":"retried"}')
+    assert asyncio.run(author(NODE, no_read)) == candidate
+    assert len(calls) == 1 and charges == [49]
+
+
+@pytest.mark.parametrize("reply", [
+    '{"v":1} {"v":2}', '{"v":1}x', '{"v":1}]', '{"v":1}}}', '{"v":1}} trailing',
+    '{"v":1,"v":2}}', '{"v":NaN}}', '{"v":{"x":1}', '{"v":1},', '[{"v":1}]}',
+    '{"approval":"ok"}}', '{"status":"PASS"}}', '{"bonus_resume":1}}', '{}}',
+])
+def test_extra_content_or_forbidden_action_never_becomes_a_candidate(monkeypatch, reply):
+    author, calls, _, _ = make_author(monkeypatch, reply, '{"ok":true}')
+    assert asyncio.run(author(NODE, no_read)) == {"ok": True}
+    assert len(calls) == 2

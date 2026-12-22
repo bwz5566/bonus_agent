@@ -325,3 +325,14 @@ def test_full_evidence_moves_only_before_dispatch(tmp_path, monkeypatch, fits_pr
                 asyncio.run(author(returned(), read))
             assert [x["model"] for x in calls] == ["deep"]
         assert not log.data["reserved"] and log.data["used"] == len(calls)*31
+
+
+@pytest.mark.parametrize("mode", ["repair", "adaptive"])
+def test_two_bad_format_replies_use_last_allowed_attempt_for_reasoning(tmp_path, monkeypatch, mode):
+    with Journal(tmp_path, "cid", 200000) as log:
+        author, calls = provider(monkeypatch, log, '{"a":', '{"b":', '{"units":{"R1":{}}}', mode=mode)
+        node = task("adaptive/rules/slice", data={"units": {"R1": "取发货日"}})
+        assert asyncio.run(author(node, no_read)) == {"units": {"R1": {}}}
+        assert [x["model"] for x in calls] == ["fast", "fast", "deep"]
+        assert calls[-1]["extra_body"]["thinking"]["type"] == "enabled"
+        assert log.data["used"] == 93 and not log.data["reserved"]

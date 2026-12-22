@@ -119,6 +119,7 @@ def decide(cases, data):
                 name=meta["name"],
                 period=meta.get("period"),
                 target=target,
+                agent_dispatch=bool(cases.agent_dispatch and target == "external"),
                 version=cases.service.version(cid),
             )
             card["receipt"] = fingerprint(card)

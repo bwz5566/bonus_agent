@@ -271,3 +271,147 @@ def test_instructions_only_offer_shorthand_for_supported_clauses():
     assert "compare_by_key" in comparison_help(rules)
     rules["R1:1"]["phase"] = "roster"
     assert comparison_help(rules) == ""
+
+
+@pytest.mark.parametrize("placement", ["check", "expr"])
+def test_comparison_modifier_paths_preserve_actual_check(placement):
+    expected = packet()
+    validate_reference_contract(*expected)
+    args = packet()
+    check = args[-1]["checks"][0]
+    parent = check if placement == "check" else check["expr"]
+    parent["aliases"] = check["expr"]["compare_by_key"].pop("aliases")
+    validate_reference_contract(*args)
+    assert args[-1]["checks"] == expected[-1]["checks"]
+
+
+@pytest.mark.parametrize("fault", ["multiple", "conflict", "empty", "other"])
+def test_ambiguous_comparison_options_rejected_without_mutating(fault):
+    args = packet()
+    check = args[-1]["checks"][0]
+    spec = check["expr"]["compare_by_key"]
+    check["aliases"] = deepcopy(spec["aliases"])
+    if fault == "conflict":
+        check["aliases"][0]["from"] = "白班"
+    if fault == "empty":
+        del spec["aliases"]
+        check["aliases"] = []
+    if fault == "other":
+        del spec["aliases"]
+        check["expr"]["where"] = True
+    before = deepcopy(check)
+    with pytest.raises(ProgramError):
+        validate_reference_contract(*args)
+    assert check == before
+
+
+def _reaffirmed():
+    cat, inv, rules, period, scope, v = packet()
+    ds = v["datasets"]["shifts"]
+    source = ds["sources"][0]
+    # Neither sheet literally says 月份. Only the cited rule supplies this name.
+    sheet = cat.sheets[source["sheet"]]
+    sheet.rows[0] = (*sheet.rows[0][:-1], "Period")
+    scope["population"]["rules"] = ["R4:1"]
+    rules["R4:1"] = dict(rules["R1:1"], id="R4:1", unit="R4", quote="按月份和工单作为核对键。", phase="scope_mapping")
+    uid = "Rans_shift"
+    statement = "排班表（S8）C列工时为0的行不参加同工单的所属组及倍数核对"
+    extra = "比较有效明细的A列所属组与D列倍数"
+    answer = statement + "。本批排班表按B列工单、E列月份对应交易同一工单，" + extra + "，晚班与夜班同义。"
+    cat.blocks[uid] = {"text": answer, "file": "答复", "where": "shift",
+                       "authority": {"id": "shift", "kind": "question_answer", "value": answer}}
+    for index, quote in enumerate([statement, extra], 1):
+        rid = uid + ":" + str(index)
+        rules[rid] = dict(rules["R1:1"], unit=uid, id=rid, quote=quote, meaning=quote,
+                          source={"file": "答复", "where": "shift"})
+    source["skip"] = [{"column": "C", "values": [0], "reason": "零工时不核对", "rules": [uid + ":1"]}]
+    check = v["checks"][0]
+    check["rules"] = ["R1:1", "R3:1", uid + ":2"]
+    check["aliases"] = check["expr"]["compare_by_key"].pop("aliases")
+    del check["expr"]["compare_by_key"]["nonzero"]
+    return cat, scope, {**scope["datasets"], **v["datasets"]}, rules, v["checks"]
+
+
+def test_exact_answer_supplement_retains_all_citations_and_compiles_once():
+    from bonus_agent.reference_comparison import compile_comparisons
+    args = _reaffirmed()
+    check = args[-1][0]
+    old = list(check["rules"])
+    assert len(compile_comparisons(*args)) == 1
+    assert check["rules"] == old and "aliases" not in check
+    assert check["expr"]["op"] == "and" and len(check["expr"]["args"]) == 2
+    assert compile_comparisons(*args) == []
+
+
+@pytest.mark.parametrize("issue", ["stale", "changed", "false_key", "different_alias", "wrong_table",
+                                    "new_scope", "ambiguous", "no_filter", "wrong_filter", "partial"])
+def test_distinct_or_insufficiently_proved_supplement_rejected(issue):
+    from bonus_agent.reference_comparison import compile_comparisons
+    args = _reaffirmed()
+    cat, scope, ds, rules, checks = args
+    block = cat.blocks["Rans_shift"]
+    if issue == "stale":
+        block["superseded_entirely"] = True
+    if issue == "changed":
+        block["authority"]["value"] = "未确认"
+    for mode, old, new in [("false_key","B列工单","C列工单"), ("different_alias","晚班与夜班同义","早班与夜班同义"),
+                            ("wrong_table", "S8", "S1"), ("new_scope","本批排班表","若为一组，本批排班表"),
+                            ("ambiguous","比较有效明细","不再比较有效明细"),("partial","与D列倍数","")]:
+        if issue == mode:
+            block["authority"]["value"] = block["text"] = block["text"].replace(old,new)
+            for rid, item in rules.items():
+                if rid.startswith("Rans_"):
+                    item["quote"] = item["quote"].replace(old, new)
+    if issue == "no_filter":
+        ds["shifts"]["sources"][0].pop("skip")
+    if issue == "wrong_filter":
+        ds["shifts"]["sources"][0]["skip"][0]["column"] = "D"
+    before = deepcopy(checks)
+    with pytest.raises(ProgramError):
+        compile_comparisons(*args)
+    assert checks == before
+
+
+def test_ambiguous_month_or_unrelated_period_does_not_prove_key():
+    from bonus_agent.reference_comparison import compile_comparisons
+    for multiple in (True, False):
+        args = _reaffirmed()
+        _, scope, _, rules, _ = args
+        if multiple:
+            main = scope["datasets"][scope["population"]["dataset"]]
+            other = next(k for k in scope["population"]["keys"] if main["fields"][k]["kind"] != "month")
+            main["fields"][other]["kind"] = "month"
+        else:
+            rules["R4:1"]["quote"] = "仅限当前月份"
+        with pytest.raises(ProgramError):
+            compile_comparisons(*args)
+
+
+@pytest.mark.parametrize("negative", ["", "true_conflict", "partial_key"])
+def test_unscoped_unique_trial_requires_every_key_and_every_object(negative):
+    from bonus_agent.reference_keys import actionable_lookup_evidence
+    from bonus_agent.adaptive_diagnostics import model_repair_plan
+    args = packet()
+    validate_reference_contract(*args)
+    cat = args[0]
+    # One agreement belongs to a different team in both tables.
+    original = cat.sheets['S1'].rows[2]
+    cat.sheets['S1'].rows[2] = (*original[:-2], "早班", 3)
+    cat.sheets["S8"].rows[5] = ("早班" if negative != "true_conflict" else "错组",
+                               "0008", 2, 3, "202701")
+    left, right = args[-1]["checks"][0]["expr"]["args"][0]["args"]
+    left["query"]["dataset"] = "orders"
+    if negative == "partial_key":
+        del right["query"]["match"]["date"]
+    copy = deepcopy(left)
+    with pytest.raises(ProgramError) as exc:
+        validate_reference_contract(*args)
+    detail = exc.value.details
+    assert left == copy
+    if negative:
+        assert "object_scope_trial" not in detail
+        return
+    assert detail["object_scope_trial"]["verified_objects"] == 2
+    assert actionable_lookup_evidence(detail)
+    card = model_repair_plan(exc.value.diagnostic())
+    assert "$project" in card["repair_steps"][0] and "2" in card["repair_steps"][0]

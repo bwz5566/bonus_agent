@@ -182,7 +182,7 @@ class CaseService:
         self.registry = runner.registry
         self._create_lock = threading.Lock()
 
-    def create(self, u, f, *, request_id=None):
+    def create(self, u, f, *, request_id=None, default_controller="internal"):
         if "editor" not in u["roles"]:
             raise ValueError("需要核算权限。")
         store, registry = self.store, self.registry
@@ -239,16 +239,24 @@ class CaseService:
             award_target=target,
             organization_scope=organization,
         )
-        if key and f.get("controller", "internal") != "internal":
-            if f["controller"] != "external":
+        allowed_digests = set()
+        if key:
+            controller = f.get("controller", default_controller)
+            if controller not in ("internal", "external"):
                 raise ValueError("编制方须为 internal 或 external。")
-            payload["controller"] = "external"
+            if "controller" not in f:
+                # An idempotent retry across deployment settings must return
+                # the original case without changing who may compile it.
+                allowed_digests.update((fingerprint(payload), fingerprint(dict(payload, controller="external"))))
+            if controller == "external":
+                payload["controller"] = controller
+            allowed_digests.add(fingerprint(payload))
         with self._create_lock:
             if key:
                 for path in (store.root / "cases").glob("*/meta.json"):
                     existing = json.loads(path.read_text(encoding="utf8"))
                     if existing.get("creation_key") == key:
-                        if existing.get("creation_digest") != fingerprint(payload):
+                        if existing.get("creation_digest") not in allowed_digests:
                             raise ValueError("该请求编号已用于不同材料范围，请更换请求编号。")
                         if existing.get("agent_user") != u["name"]:
                             raise ValueError("该案卷未向当前 Agent 开放。")
