@@ -144,11 +144,15 @@ def _direct(rows, *, group=False, digits=2, overrides=()):
 def test_direct_totals_use_display_precision_without_rounding_each_contribution(items,digits):
     from collections import defaultdict
     rows=[(str(i),n,pid) for i,(n,pid) in enumerate(items)]
-    _,basis,result,_=_direct(rows,digits=digits)
+    from bonus_agent.award_report import direct_population
+    program,basis,result,spec=_direct(rows,digits=digits)
     amounts=defaultdict(lambda:D(0))
     for n,pid in items:amounts[pid]+=D(n)/1000
     def rounded(value):return value.quantize(D(1).scaleb(-digits),rounding=ROUND_HALF_UP)
     expected={pid:rounded(value) for pid,value in amounts.items()}
+    assert direct_population(program,basis,spec)==dict(
+        objects=len(items),distinct_ids=len(amounts),zero_objects=sum(n==0 for n,_ in items),
+        only_zero_ids=len(set(amounts)-{pid for n,pid in items if n}))
     assert {x['id']:x['amount'] for x in result['people']}==expected
     assert basis['sums']['alloc']==sum(amounts.values())
     assert basis['pool']==basis['totals']['奖金合计']==rounded(sum(amounts.values()))
@@ -165,6 +169,16 @@ def test_direct_residual_is_not_the_rounding_of_the_unrounded_pool(parts,expecte
     _,basis,result,_=_direct([(str(i),n,'职员'+str(i)) for i,n in enumerate(parts)])
     assert basis['totals']['奖金合计']==basis['pool']==D(expected)
     assert result['residual']==D(tail)
+
+
+def test_zero_recipient_is_a_required_delivery_row_even_if_all_totals_still_match():
+    from bonus_agent.award_report import check_direct_allocations
+    program,basis,result,spec=_direct([('a',10,'01'),('b',0,'1'),('c',-10,'01')])
+    assert check_direct_allocations(program,basis,spec,result,[])['checked_recipients']==2
+    for missing in ['01','1']:
+        reduced=[r for r in result['people'] if r['id']!=missing]
+        with pytest.raises(ProgramError,match='人员汇总缺少'):
+            check_direct_allocations(program,basis,spec,{**result,'people':reduced},[])
 
 
 def test_direct_sources_follow_each_object_including_a_group_and_authorized_split():

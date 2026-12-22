@@ -72,6 +72,9 @@ jobs:
           tests/test_goal_award.py::test_award_financial_formulas_follow_exact_rows_and_keep_the_approved_snapshot
           tests/test_goal_award.py::test_direct_half_cent_recovers_export_with_same_people_and_approval
           tests/test_goal_award.py::test_direct_rounding_does_not_inherit_filter_evidence
+          tests/test_goal_award.py::test_direct_review_reconciles_zero_and_negative_recipients
+          tests/test_goal_award.py::test_direct_review_requires_an_actionable_goal_change
+          tests/test_award_plan_properties.py::test_zero_recipient_is_a_required_delivery_row_even_if_all_totals_still_match
           tests/test_goal_award.py::test_invented_or_data_only_rounding_evidence_returns_to_formula
           tests/test_goal_award.py::test_review_needs_a_physical_change_before_discarding_columns
           tests/test_goal_award.py::test_direct_prevents_balanced_wrong_recipients_before_paid_review

@@ -38,16 +38,38 @@ def _person_rounding(formula):
     return dict(when='after_sum',digits=formula['digits'],rules=list(formula.get('rounding_sources',[])))
 
 
-def direct_delivery(formula,*,settlement=None):
+def direct_population(program,basis,formula):
+    """Count source coverage only. No per-person amounts or revisions before approval."""
+    owner=formula['person']
+    ids=set()
+    nonzero=set()
+    zero=0
+    projects=basis['projects']
+    for row,amount in zip(projects.values(),program.exact_allocations(basis),strict=True):
+        pid=row['metrics'][owner]
+        ids.add(pid)
+        if amount==0:zero+=1
+        else:nonzero.add(pid)
+    return dict(objects=len(projects),distinct_ids=len(ids),zero_objects=zero,only_zero_ids=len(ids)-len(nonzero))
+
+
+def direct_delivery(formula,*,source_population=None,settlement=None):
     """Describe the same post-approval rows the writer and verifier consume."""
     owner=formula['person']
     totals=_direct_totals(settlement)
     deductions=' - '.join(label for label,key in totals.items() if key!='residual')
+    people=dict(group_by=owner,field=formula['metrics'][owner]['label'],rounding=_person_rounding(formula),
+                expression=formula['metrics'][owner]['expr'],digits=formula['digits'],
+                method='逐笔归属涉及的全部人员按文本标识分别累计原值，保留前导零。零金额、负金额、正负抵消及舍入为零的人员均保留。'
+                       '累计后按规定精度对绝对值四舍五入再恢复符号。明细主键只用于核算对象。')
+    if source_population is not None:
+        people['source_population']=source_population
+    if settlement is not None:
+        amounts=[row['amount'] for row in settlement['people'] if row['destination']=='person']
+        people['verified_people']=dict(count=len(amounts),zero=sum(v==0 for v in amounts),negative=sum(v<0 for v in amounts))
     return {
         '逐笔归属':'按计算明细中的人员标识直接归属，已登记的人员修订按本版记录执行。',
-        '人员汇总':dict(group_by=owner,field=formula['metrics'][owner]['label'],rounding=_person_rounding(formula),
-                     expression=formula['metrics'][owner]['expr'],digits=formula['digits'],
-                     method='按文本人员标识累计各对象归属原值，累计后按规定精度对绝对值四舍五入再恢复符号。明细主键只用于核算对象。'),
+        '人员汇总':people,
         '核算汇总':dict(rows=list(totals),
                      reconciliation=f'未转加尾差 = 奖金合计 - {deductions}。仅在确认后单列，不分摊，不重复计奖。'
                                     '这些是程序生成的对账行，不需要从原表取数。')}

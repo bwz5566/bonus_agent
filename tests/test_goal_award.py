@@ -567,6 +567,69 @@ def test_stop_does_not_mark_a_rule_as_failed_or_consume_a_repair(tmp_path):
     assert run().status=="AWAITING_TOTAL_CONFIRMATION"
 
 
+def test_direct_review_reconciles_zero_and_negative_recipients(tmp_path):
+    reviewed={}
+    class Capture(Script):
+        def respond(self,node,data):
+            result=super().respond(node,data)
+            if node=='award/formula':
+                result['metrics']['award']['expr']='S1.B * 0.1'
+            if node in ('award/coverage','basis_review','settlement_review'):
+                reviewed[node]=data['actual_delivery']['after_confirmation']['人员汇总']
+            return result
+
+    script=Capture('direct')
+    run,out=launch(tmp_path,script)
+    book=load_workbook(tmp_path/'明细.xlsx')
+    for row in [('D',0,'01'),('E',70,'1'),('F',-70,'1'),('G',0.03,'001')]:
+        book.active.append(row)
+    book.save(tmp_path/'明细.xlsx')
+    book.close()
+    assert run().status=='AWAITING_TOTAL_CONFIRMATION'
+    before=reviewed['award/coverage']
+    assert before==reviewed['basis_review']
+    assert '前导零' in before['method'] and '零金额' in before['method']
+    assert before['source_population']==dict(objects=7,distinct_ids=5,zero_objects=1,only_zero_ids=1)
+    assert 'verified_people' not in before and 'settlement_review' not in reviewed
+    state=revision.state_of(cs.load_case(out))
+    cs.confirm_totals(out,'其他奖·试制奖',revision.receipt_token(state),'虚构验收')
+    assert run().status=='OK'
+    after=reviewed['settlement_review']
+    assert after['source_population']==before['source_population']
+    assert after['verified_people']==dict(count=5,zero=3,negative=1)
+    book=load_workbook(out/'result.xlsx',read_only=True,data_only=True)
+    try:
+        assert {r[0]:r[3] for r in list(book['人员汇总'].values)[1:]}=={'甲':12,'乙':-3,'01':0,'1':0,'001':0}
+    finally:book.close()
+
+
+@pytest.mark.parametrize('change',[False,True])
+def test_direct_review_requires_an_actionable_goal_change(tmp_path,change):
+    class Scope(Script):
+        def respond(self,node,data):
+            result=super().respond(node,data)
+            if node=='award/formula':
+                result['metrics']['award']['expr']='S1.B * 0.1'
+            if node=='award/goal' and self.calls.count(node)>1:
+                result['mode']=self.mode='summary'
+            if node=='award/coverage' and self.calls.count(node)==1:
+                if change:
+                    return dict(status='REVISE',redo='goal',goal_field='mode',reason='本次只要求奖金合计。')
+                return dict(status='REVISE',redo='goal',reason='不能确定是否保留零金额人员。')
+            if node=='award/coverage' and not change:
+                assert 'goal_field' in data['please_correct']['identified']
+                assert data['invalid_previous_response']['redo']=='goal'
+                assert data['actual_delivery']['after_confirmation']['人员汇总']['source_population']['distinct_ids']==2
+            return result
+    script=Scope('direct')
+    run,out=launch(tmp_path,script)
+    assert run().status=='AWAITING_TOTAL_CONFIRMATION'
+    assert script.calls.count('award/coverage')==2
+    assert script.calls.count('award/goal')==(2 if change else 1)
+    state=revision.state_of(cs.load_case(out))
+    assert state['adaptive_basis_contract']['parts']['goal']['mode']==('summary' if change else 'direct')
+
+
 def test_review_separates_bound_rows_from_previews_and_group_count(tmp_path):
     class Capture(Script):
         def chat(self,messages):

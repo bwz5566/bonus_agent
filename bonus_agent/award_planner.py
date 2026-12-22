@@ -694,6 +694,8 @@ class AwardPlanner:
             return
         expected_total=data['trial']['totals']['奖金合计'] if node=='basis_review' else None
         protocol=REVIEW
+        if node=='award/coverage' and data['actual_delivery']['personal']:
+            protocol+='\n人员汇总的 source_population 是筛选后、修订前的对象和标识统计，only_zero_ids 指只有零金额对象的标识数。确认后再核对个人金额。若退回 goal，须用顶层 goal_field 指明要改的字段（mode、grain、group_by、outputs、rules 或 tables）和实际冲突。人员标识表达式或筛选错误退回 formula。'
         if node=='basis_review':
             protocol+='\nformula.digits 仅指定汇总精度，不改变明细。请核对原文与实际表达式中的 round、试算原值和汇总结果。若明细舍入有误，指出具体表达式和受影响金额。'
             protocol+='\n确认前核对 rounding_sources 是否与最终精度及人员汇总时点的原文一致。若缺少已有依据或引用错误，退回 formula。无原文且不同口径会改变金额时提问。'
@@ -725,6 +727,10 @@ class AwardPlanner:
                     require(isinstance(target,str) and target in OWNER and target in self.cache,'请指出实际责任节点。')
                     if target=='binding':
                         self._binding_change(response,review=True)
+                    if target=='goal' and node=='award/coverage' and data['actual_delivery']['personal']:
+                        require(response.get('goal_field') in ('mode','grain','group_by','outputs','rules','tables'),
+                                '请核对本版人员汇总的实际范围和原文。确需改交付目标，请给出 goal_field 和具体反例。'
+                                '仅改目标说明不能改变人员表的输出行为。')
                     self._repair(target,self.cache[target]['result'],response)
                 require(response.get('status')=='PASS' and not any(response.get(k) for k in
                         ('redo','patches','repair_advice','replacement','findings')),'有异议应退回纠正，只有全部核对无误才能通过。')
@@ -911,7 +917,7 @@ class AwardPlanner:
         self.event('project_policy',True,{'metrics':basis['metric_fields'],'arithmetic_checks':basis['checks']['arithmetic_checks']})
         self.event('coefficient_policy',True,{'outputs':formula['outputs'],'evidence':refs,'digits':formula['digits']})
         self.event('hold_policy',True,{'mode':goal['mode'],'funding_checks':basis['checks']['funding_checks']})
-        from bonus_agent.award_report import COMPONENT_ROUNDING,detail_columns,direct_delivery
+        from bonus_agent.award_report import COMPONENT_ROUNDING,detail_columns,direct_delivery,direct_population
         self.delivery={'key_columns':binding['keys'],'key_labels':[inputs.datasets[binding['main']].fields[k]['label'] for k in binding['keys']],
             'components':list(basis['components']),'workbook_totals':list(basis['totals']),
             'separate_grand_total':'奖金合计','details':detail_columns(parts,basis)[0],
@@ -922,7 +928,8 @@ class AwardPlanner:
             self.delivery['component_reconciliation']=COMPONENT_ROUNDING
         self.delivery['execution']='仅核算并生成报表，不执行付款或资金划转。'
         if self.delivery['personal']:
-            self.delivery['after_confirmation']=direct_delivery(formula)
+            self.source_population=direct_population(program,basis,formula)
+            self.delivery['after_confirmation']=direct_delivery(formula,source_population=self.source_population)
         else:
             self.delivery['after_confirmation']={'人员汇总':False,'结案':'仅交付汇总和计算明细，确认后不再核算或列出每人金额。'}
         coverage={**overview,'answers':ev.answers,'chosen':task,'used_tables':list(binding['bindings']),
@@ -958,7 +965,8 @@ class AwardPlanner:
             else:
                 from bonus_agent.award_report import direct_delivery,reconcile_direct
                 checked=reconcile_direct(self.state,self.program,basis,settlement)
-                delivery={**self.delivery,'after_confirmation':direct_delivery(self.formula,settlement=settlement)}
+                delivery={**self.delivery,'after_confirmation':direct_delivery(
+                    self.formula,source_population=self.source_population,settlement=settlement)}
                 data={'goal':self.goal,'period':self.ev.period,'answers':self.ev.answers,'rules':self.packet['rules'],'actual_delivery':delivery,
                       'formula':self.formula,'confirmed':checked['verified_totals'],'reconciliation':checked,
                       'result':_direct_review_data(settlement,self.state.get('recipient_overrides',()))}
