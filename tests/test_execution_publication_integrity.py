@@ -1,5 +1,6 @@
 """Formal-entry and actual file publication regression tests (no provider calls)."""
 import json
+import os
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -75,3 +76,119 @@ def test_group_publication_rolls_back_existing_bytes_when_postcheck_fails(tmp_pa
         publish_staged(staged,out,{'excel':a,'json':b},verify)
     assert old.read_bytes()==b'old approved bytes'
     assert not (out/'results.json').exists()
+
+
+def test_reserved_backup_names_do_not_overwrite_valid_candidates(tmp_path):
+    out = tmp_path / "out"
+    staged = out / "candidate"
+    staged.mkdir(parents=True)
+    (out / "book").write_bytes(b"old")
+    book, extra = staged / "book", staged / "book.previous"
+    book.write_bytes(b"new")
+    extra.write_bytes(b"other")
+    items = publish_staged(staged, out, {"a": book, "b": extra}, lambda: None)
+    assert items["a"].read_bytes() == b"new"
+    assert items["b"].read_bytes() == b"other"
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows staging ACL inheritance")
+def test_private_staging_file_is_not_moved_into_publication(tmp_path):
+    import tempfile
+
+    out = tmp_path / "out"
+    out.mkdir()
+    (out / "report.xlsx").write_bytes(b"old")
+    with tempfile.TemporaryDirectory(dir=out) as directory:
+        stage = Path(directory)
+        files = {"new": stage / "result.xlsx", "existing": stage / "report.xlsx"}
+        for key, path in files.items():
+            path.write_bytes(key.encode())
+        original = {key: path.stat().st_ino for key, path in files.items()}
+        ready = publish_staged(stage, out, files, lambda: None)
+        for key, path in ready.items():
+            assert path.read_bytes() == key.encode()
+            # NTFS rename preserves the private file identity, including its
+            # staging ACL. The promoted file must instead be created in out.
+            assert path.stat().st_ino != original[key]
+    assert {p.name for p in out.iterdir()} == {"result.xlsx", "report.xlsx"}
+
+
+def test_postcheck_must_verify_bytes_and_restore_the_whole_group(tmp_path):
+    staged = tmp_path / "candidate"
+    staged.mkdir()
+    book = tmp_path / "result.xlsx"
+    book.write_bytes(b"prior")
+    files = {"workbook": staged / book.name, "detail": staged / "details.json"}
+    for file in files.values():
+        file.write_bytes(b"verified")
+
+    def after_promotion():
+        if (tmp_path / "details.json").exists():
+            book.write_bytes(b"not the original candidate")
+
+    with pytest.raises(ValueError, match="发布后的内容"):
+        publish_staged(staged, tmp_path, files, after_promotion)
+    assert book.read_bytes() == b"prior"
+    assert set(tmp_path.iterdir()) == {book, staged}
+
+
+def test_restore_failure_preserves_prior_copy_and_restores_other_files(tmp_path, monkeypatch):
+    from bonus_agent.infra import atomic
+
+    staged = tmp_path / "candidate"
+    staged.mkdir()
+    files = {"a": staged / "a", "b": staged / "b", "c": staged / "c"}
+    for key, file in files.items():
+        file.write_bytes(b"new")
+        if key != "c":
+            (tmp_path / key).write_bytes(b"old")
+    original = atomic._replace
+
+    def fail_only_one_restore(source, target):
+        if target.name == "b" and source.parent.name.startswith(".bonus-rollback-"):
+            raise PermissionError("busy")
+        return original(source, target)
+
+    def gate():
+        if (tmp_path / "c").exists():
+            raise ValueError("postcheck failed")
+
+    monkeypatch.setattr(atomic, "_replace", fail_only_one_restore)
+    with pytest.raises(OSError, match="恢复上版文件未完成"):
+        publish_staged(staged, tmp_path, files, gate)
+    backups = list(tmp_path.glob(".bonus-rollback-*"))
+    assert len(backups) == 1 and (backups[0] / "b").read_bytes() == b"old"
+    assert not (tmp_path / "c").exists() and (tmp_path / "a").read_bytes() == b"old"
+    assert not list(tmp_path.glob(".bonus-publish-*"))
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows ReplaceFileW failure mode")
+def test_windows_partial_replace_restores_original(tmp_path, monkeypatch):
+    from bonus_agent.infra import atomic
+
+    staged = tmp_path / "candidate"
+    staged.mkdir()
+    old = tmp_path / "book"
+    old.write_bytes(b"approved")
+    new = staged / "book"
+    new.write_bytes(b"pending")
+
+    def partial(source, target, backup):
+        assert source.parent == target.parent
+        target.rename(backup)
+        failure = OSError("original moved, replacement not installed")
+        failure.winerror = 1177
+        raise failure
+
+    monkeypatch.setattr(atomic, "_preserve_destination", partial)
+    with pytest.raises(OSError, match="original moved"):
+        publish_staged(staged, tmp_path, {"excel": new}, lambda: None)
+    assert old.read_bytes() == b"approved" and set(tmp_path.iterdir()) == {old, staged}
+
+
+def test_staging_cannot_be_the_published_directory(tmp_path):
+    p = tmp_path / "result.xlsx"
+    p.write_bytes(b"approved")
+    with pytest.raises(ValueError):
+        publish_staged(tmp_path, tmp_path, {"excel": p}, lambda: None)
+    assert p.read_bytes() == b"approved"

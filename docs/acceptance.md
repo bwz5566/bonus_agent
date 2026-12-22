@@ -60,6 +60,7 @@
 ```bash
 python -m evals.benchmark analysis/private.manifest.json analysis/report-new.json
 python tools/quality_gate.py --export analysis/report-new.json
+python -m tools.verify_archived_bonus --rehearse-delivery /private/cases/sample-01/out
 ```
 
 - 金额一致率按项目可分配金额或独立奖包逐项计数，分母为两边键的并集。总额与平衡等式另行核对。
@@ -68,6 +69,8 @@ python tools/quality_gate.py --export analysis/report-new.json
 - 可在项目对照表增加 `funding`，每个项目使用 `[项目键, {"total":"12.004","payable":"10.004","hold":"2"}]`。保留底稿原精度，列出所有资金去向。各分项逐笔按分比较，再从原值求和到分单独比较。只允许在锁定的对照表中用 `funding_aliases` 显式指定去向列别名，同一行的两列不能并成一列。未提供这些字段的旧对照表只验证原有范围。
 - 状态栏的 `OK` 指金额已核验。`delivery.status=READABLE` 只表示 Excel 指纹及其他文件的读取检查通过，正式导出时仍要核对所有文件。若为 `UNVERIFIED`，请根据提示检查访问权限、存储或核对留档，恢复后刷新即可。不会自动重跑、补审批或用历史文件替换当前结果。
 - 回放分别记录当前交付 `delivery`、同轮留档 `archive` 和留档文件数 `archive_files`。留档核对以当前案卷最后一轮的登记记录为准，要求轮次一致、逐件校验通过。当前目录的 `access_denied` 表示服务无法读取文件，仅凭这一状态无法判断具体的访问管控原因。
+- `--rehearse-delivery` 是独立的本机交付演练，需安装项目的 MCP 和测试依赖。程序会先验证原案、同轮留档、审批与原件，再使用私有临时目录和临时测试账号复现发布，逐字节核对网页和 MCP 链接下载的 Excel。该流程不对外联网、不调用模型、不补审批，结束后清理临时副本。请仅对本机可信的已完成案卷运行。即使 `drill.status=MATCH`，当前目录不可读仍返回非零。
+- Windows 先在目标目录生成待发布副本，再核对正式文件。保留已有文件的独立访问控制。回滚失败时保留隐藏的 `.bonus-rollback-*` 恢复目录，请核对旧版记录后处理，切勿直接将临时文件当作结果。旧案权限不会被批量修改。
 - 原文件无法回读时，回放返回非零。新目录的独立再导出可用于诊断，但不能把历史交付改为成功。报告不会覆盖已有文件。
 
 ## 合入和发布

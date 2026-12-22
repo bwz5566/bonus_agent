@@ -39,6 +39,7 @@ import yaml
 
 from bonus_agent import case as cs
 from bonus_agent.agent_cases import EXTERNAL_BUDGET_NOTE
+from bonus_agent.infra.atomic import is_pending_artifact
 from bonus_agent import review as rv
 from bonus_agent import commission_revision as cr
 from bonus_agent.failure import diagnosis_items, explain as explain_failure, retryable, to_text
@@ -945,7 +946,8 @@ def create_app(root: str | Path, llm_factory: Callable[[], object], *, max_paral
         if (out / rv.FILE).exists():
             parts.append(review_section(cid, out, csrf, approver and not busy))
         # 结果
-        top = [p for p in sorted(out.glob("*")) if p.is_file() and p.name != cs.CASE_FILE]
+        top = [p for p in sorted(out.glob("*"))
+               if p.is_file() and p.name != cs.CASE_FILE and not is_pending_artifact(p.name)]
         if fixed_saved:
             outputs = last.get('outputs') or {}
             last_files = set()
@@ -1673,7 +1675,7 @@ def create_app(root: str | Path, llm_factory: Callable[[], object], *, max_paral
             p = inside(d / area, rel)
         except KeyError:
             raise HTTPException(404, "没有这个文件") from None
-        if p.name == cs.CASE_FILE:
+        if p.name == cs.CASE_FILE or (area == "out" and is_pending_artifact(p.relative_to((d / area).resolve()))):
             raise HTTPException(404)
         download_name = p.name
         payload = None

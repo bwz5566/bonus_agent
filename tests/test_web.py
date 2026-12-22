@@ -16,6 +16,21 @@ from tests.test_conflicts import CLAUSES, DATASET, F5, F6, _materials, rules  # 
 PW = "password-123"
 
 
+
+def test_candidate_and_temporary_reports_are_never_downloads(env):
+    _, store, _, client, _ = env
+    cid = store.create("交付核对", "alice")
+    out = store.dir(cid) / "out"
+    login(client, "alice")
+    for rel in (".bonus-publish-test.tmp", ".basis_candidate_test/book.xlsx",
+                ".result_candidate_tmp/details.json", ".results-temp/results.json"):
+        path = out / rel
+        path.parent.mkdir(exist_ok=True, parents=True)
+        path.write_bytes(b"synthetic not approved")
+        assert client.get(f"/cases/{cid}/dl/out/{rel}").status_code == 404
+    assert ".bonus-publish-test.tmp" not in client.get(f"/cases/{cid}").text
+
+
 def test_scheme_scoped_confirmation_requires_current_global_opinion_and_matching_receipts():
     from bonus_agent.recovery import fingerprint
     from bonus_agent.web import pending_basis_confirmations

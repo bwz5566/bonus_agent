@@ -1,17 +1,25 @@
-"""Durable replacement: an interrupted write cannot truncate the previous snapshot."""
+"""Durable single-file writes and verified group publication."""
+from contextlib import ExitStack, contextmanager
+import hashlib
 import os
+from pathlib import Path
+import shutil
 import tempfile
 import time
-import shutil
-from pathlib import Path
 
 
-def _replace(source,target):
-    for delay in (0.05,0.1,0.2,0.4,None):
-        try:os.replace(source,target);return
+def _retry(operation, *args):
+    for delay in (0.05, 0.1, 0.2, 0.4, None):
+        try:
+            return operation(*args)
         except OSError as exc:
-            if delay is None or getattr(exc,'winerror',None) not in (5,32,33):raise
+            if delay is None or getattr(exc, "winerror", None) not in (5, 32, 33):
+                raise
             time.sleep(delay)
+
+
+def _replace(source, target):
+    _retry(os.replace, source, target)
 
 
 def write_text(path: Path, text: str):
@@ -31,31 +39,130 @@ def write_text(path: Path, text: str):
             os.unlink(temp)
 
 
-def publish_staged(staging, target_dir, artifacts, verify):
-    """Promote a complete, locally checked generation of result artifacts.
+_PENDING = (".basis_candidate_", ".result_candidate_", ".results-", ".bonus-publish-", ".bonus-rollback-")
 
-    The caller holds the case lock. Keep previous official bytes until all
-    candidates are ready; roll back the promoted paths if a version/source
-    gate or filesystem replacement fails. The staging dir is case-local.
+
+def is_pending_artifact(relative):
+    """Private working files must never become Web download targets."""
+    return any(p.lower().startswith(_PENDING) or p.lower().endswith(".tmp") for p in Path(relative).parts)
+
+
+def _digest(path):
+    with path.open("rb") as stream:
+        return hashlib.file_digest(stream, "sha256").digest()
+
+
+@contextmanager
+def _candidate(source, target):
+    """Keep private generation isolated until the files are ready for promotion.
+
+    A same-volume rename on Windows carries the ACL of the private staging
+    directory. Create a sibling just like any other output, without editing
+    ACLs or asking for additional permissions.
     """
-    staging=Path(staging);target_dir=Path(target_dir)
-    sources={k:Path(p) for k,p in artifacts.items()}
-    if any(p.parent!=staging or not p.is_file() for p in sources.values()) or len({p.name for p in sources.values()})!=len(sources):
-        raise ValueError('候选报表不完整或不在当前发布目录')
-    targets={k:target_dir/p.name for k,p in sources.items()}
-    backups={};promoted=[]
-    for key,target in targets.items():
-        if target.exists():
-            backup=staging/(target.name+'.previous')
-            shutil.copyfile(target,backup);backups[key]=backup
-    verify()
+    if os.name != "nt":
+        yield source, _digest(source)
+        return
+
+    fd, filename = tempfile.mkstemp(prefix=".bonus-publish-", suffix=".tmp", dir=target.parent)
+    sibling = Path(filename)
     try:
-        for key,source in sources.items():
-            _replace(source,targets[key]);promoted.append(key)
-        verify()
-    except BaseException:
-        for key in reversed(promoted):
-            if key in backups:_replace(backups[key],targets[key])
-            else:targets[key].unlink(missing_ok=True)
-        raise
+        expected = hashlib.sha256()
+        with os.fdopen(fd, "wb") as dest, source.open("rb") as stream:
+            for block in iter(lambda: stream.read(1024 * 1024), b""):
+                expected.update(block)
+                dest.write(block)
+            dest.flush()
+            os.fsync(dest.fileno())
+        yield sibling, expected.digest()
+    finally:
+        sibling.unlink(missing_ok=True)
+
+
+def _preserve_destination(source, target, backup):
+    """Use Windows ReplaceFile without ignoring ACL or stream merge failures."""
+    from ctypes import WinDLL, WinError, get_last_error
+    from ctypes.wintypes import BOOL, DWORD, LPCWSTR, LPVOID
+    replace = WinDLL("kernel32", use_last_error=True).ReplaceFileW
+    replace.argtypes = (LPCWSTR, LPCWSTR, LPCWSTR, DWORD, LPVOID, LPVOID)
+    replace.restype = BOOL
+    if not replace(os.fspath(target), os.fspath(source), os.fspath(backup) if backup else None, 0, None, None):
+        raise WinError(get_last_error())
+
+
+def _promote(source, target, backup):
+    if os.name != "nt":
+        if backup is not None:
+            shutil.copy2(target, backup)
+        _replace(source, target)
+    elif backup is None:
+        # Windows rename refuses to overwrite a file that appeared after
+        # preflight. The sibling already has the output directory's ACL.
+        _retry(os.rename, source, target)
+    else:
+        # Preserve file-specific protection on an existing target. The
+        # original file becomes the backup, with its original permissions.
+        _retry(_preserve_destination, source, target, backup)
+
+
+def publish_staged(staging, target_dir, artifacts, verify):
+    """Publish a validated group under the caller's exclusive case lock.
+
+    Keep backups separate from the candidates. Verify the promoted bytes
+    before returning a generation for registration in the case record.
+    """
+    staging, target_dir = Path(staging), Path(target_dir)
+    sources = {k: Path(p) for k, p in artifacts.items()}
+    targets = {k: target_dir / p.name for k, p in sources.items()}
+    if (not sources or staging.resolve() == target_dir.resolve()
+            or len(set(targets.values())) != len(sources)
+            or any(p.parent != staging or p.is_symlink() or not p.is_file() for p in sources.values())
+            or any(p.is_symlink() or (p.exists() and not p.is_file()) for p in targets.values())):
+        raise ValueError("候选报表不完整、重名或不在独立的发布目录。")
+    existing = {k for k, p in targets.items() if p.exists()}
+    verify()
+    with ExitStack() as cleanup:
+        prepared = {k: cleanup.enter_context(_candidate(src, targets[k])) for k, src in sources.items()}
+        # Do not place recovery copies under the caller's TemporaryDirectory.
+        # If rollback itself fails they must survive its cleanup.
+        folder = Path(tempfile.mkdtemp(prefix=".bonus-rollback-", dir=target_dir)) if existing else None
+        backups = {k: folder / targets[k].name for k in existing}
+        promoted = []
+        keep = False
+        try:
+            for key, (candidate, _) in prepared.items():
+                try:
+                    _promote(candidate, targets[key], backups.get(key))
+                except OSError as exc:
+                    # ReplaceFileW error 1177 can move the original to its
+                    # backup without moving the replacement into place.
+                    if (getattr(exc, "winerror", None) == 1177 and key in backups
+                            and backups[key].is_file() and not targets[key].exists()):
+                        promoted.append(key)
+                    raise
+                promoted.append(key)
+            verify()
+            for key, (_, expected) in prepared.items():
+                if _digest(targets[key]) != expected:
+                    raise ValueError(f"《{targets[key].name}》发布后的内容与已核对文件不一致。")
+        except BaseException as failure:
+            failed = []
+            for key in reversed(promoted):
+                try:
+                    if key in backups:
+                        _replace(backups[key], targets[key])
+                    else:
+                        targets[key].unlink(missing_ok=True)
+                except OSError:
+                    failed.append(targets[key].name)
+            if failed:
+                keep = True
+                note = f"请保留并核对恢复目录 {folder.name}。" if folder else ""
+                raise OSError("恢复上版文件未完成，请勿使用本轮报表。" + note + "涉及文件 " + "、".join(failed)) from failure
+            raise
+        finally:
+            if folder is not None and not keep:
+                for backup in backups.values():
+                    backup.unlink(missing_ok=True)
+                folder.rmdir()
     return targets

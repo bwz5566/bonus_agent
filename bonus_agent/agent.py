@@ -7663,15 +7663,9 @@ def write_agent_outputs(ar: AgentResult, out: Path, answers: list[dict] | None =
     with TemporaryDirectory(prefix='.results-', dir=out) as pending:
         prepared = _write_amount_files(ar, Path(pending), qrows)
         paths['review'] = rv.write(ws, out, ar.results)
-        published = {}
-        try:
-            for key, source in prepared.items():
-                published[key] = source.replace(out / source.name)
-        except OSError:
-            for target in published.values():
-                target.unlink(missing_ok=True)
-            raise
-        paths.update(published)
+        # _recheck and _write_amount_files have already validated these reports.
+        from bonus_agent.infra.atomic import publish_staged
+        paths.update(publish_staged(Path(pending), out, prepared, lambda: None))
     return paths
 
 

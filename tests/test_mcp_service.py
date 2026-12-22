@@ -500,6 +500,15 @@ def test_new_agent_case_web_approval_mcp_delivery(pair, tmp_path, mode, monkeypa
     assert "no-store" in old.headers["cache-control"]
     assert link == f"/cases/{cid}/exports/{kw['version']}/{output['sha256']}/result.xlsx"
     assert output["requires_web_login"]
+    if mode == "summary":
+        from tools.verify_archived_bonus import rehearse_delivery
+        scratch = tmp_path / "isolated-drill"
+        scratch.mkdir()
+        before = cs.sha256(out / cs.CASE_FILE)
+        drill = rehearse_delivery(out, scratch=scratch)
+        assert drill["status"] == drill["web"] == drill["mcp"] == "MATCH"
+        assert drill["tokens"] == 0 and drill["files"] > 1 and not list(scratch.iterdir())
+        assert cs.sha256(out / cs.CASE_FILE) == before
     direct = f"/cases/{cid}/dl/out/result.xlsx"
     # A server-side permission failure is not an Agent grant failure or a
     # calculation failure. The approved version must survive restoration.

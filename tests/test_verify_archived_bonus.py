@@ -16,6 +16,18 @@ def test_aggregate_does_not_hide_an_unchecked_archive(monkeypatch, capsys):
     assert audit.main(["good"]) == 0
 
 
+def test_rehearsal_never_upgrades_a_failed_live_delivery(monkeypatch, capsys):
+    import json
+    monkeypatch.setattr(audit, "verify", lambda _: dict(calculation="MATCH", delivery="UNVERIFIED", archive="MATCH"))
+    monkeypatch.setattr(audit, "rehearse_delivery", lambda _: {"status": "MATCH"})
+    assert audit.main(["--rehearse-delivery", "private"]) == 1
+    row = json.loads(capsys.readouterr().out)
+    assert row["drill"]["status"] == "MATCH" and row["delivery"] == "UNVERIFIED"
+    monkeypatch.setattr(audit, "verify", lambda _: dict(calculation="MATCH", delivery="MATCH", archive="UNVERIFIED"))
+    assert audit.main(["--rehearse-delivery", "private"]) == 1
+    assert json.loads(capsys.readouterr().out)["drill"]["status"] == "SKIPPED"
+
+
 def test_incomplete_archive_is_not_a_result(tmp_path):
     with pytest.raises(ValueError, match="没有当前完整案卷"):
         audit.verify(tmp_path)

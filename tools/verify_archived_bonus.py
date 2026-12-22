@@ -135,16 +135,160 @@ def verify(out: Path, *, observe=None) -> dict:
     return result
 
 
+def _copy_round_for_drill(out, destination, last):
+    """Copy verified bytes and evidence only. Never synthesize a financial approval."""
+    import shutil
+    import tempfile
+    from bonus_agent.commission_artifacts import REF, STORE, _path
+    from bonus_agent.infra.atomic import publish_staged
+
+    case_dir = out.parent
+    archive = out / "history" / f"第{last['n']}轮"
+    target = destination / "out"
+    original = json.loads((out / cs.CASE_FILE).read_bytes())
+    if original["rounds"][-1] != last:
+        raise ValueError("案卷版本已改变。")
+    # Preserve the actual source path bindings, signed receipts and decisions.
+    for name in (cs.CASE_FILE, rv.FILE, "questions.yaml", "commission_checkpoint.json"):
+        if (out / name).is_file():
+            shutil.copyfile(out / name, target / name)
+    ref = (rv.state_of(original) or {}).get(REF)
+    if ref:
+        file = _path(out, ref["digest"])
+        (target / STORE).mkdir()
+        shutil.copyfile(file, target / STORE / file.name)
+    for item in last.get("source_inputs", []):
+        src = Path(item["path"]).resolve()
+        if src.is_relative_to(case_dir / "materials"):
+            dest = destination / src.relative_to(case_dir)
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copyfile(src, dest)
+    roles = case_dir / "material_view_records"
+    if roles.is_dir():
+        if roles.is_symlink() or any(p.is_symlink() or not p.resolve().is_relative_to(roles)
+                                     for p in roles.rglob("*")):
+            raise ValueError("材料用途存档引用了外部路径。")
+        shutil.copytree(roles, destination / roles.name)
+    with tempfile.TemporaryDirectory(dir=target, prefix=".result_candidate_") as folder:
+        staged = Path(folder).resolve()
+        if staged.parent != target:
+            raise ValueError("交付演练目录错误。")
+        outputs = last["outputs"]
+        files = {k: staged / name for k, (name, _) in outputs.items()}
+        for file in files.values():
+            shutil.copyfile(archive / file.name, file)
+        cs.check_output_files(staged, outputs)
+        publish_staged(staged, target, files, lambda: rv.validate_current(target, cs.load_case(target), final=True))
+    cs.check_output_files(target, last["outputs"])
+
+
+def _check_downloads(client, token, cid, expected):
+    """Exercise real in-process HTTP routes, including the authenticated MCP export."""
+    import hashlib
+    headers = {"Accept": "application/json, text/event-stream", "Authorization": "Bearer " + token}
+
+    def call(tool, **params):
+        res = client.post("/mcp", headers=headers, json={
+            "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+            "params": {"name": tool, "arguments": {"case_id": cid, **params}}})
+        if res.status_code != 200 or res.json().get("error"):
+            raise ValueError(f"{tool} 调用失败。")
+        rpc = res.json()["result"]
+        if rpc.get("isError"):
+            raise ValueError(f"{tool} 未能核验本版。")
+        return rpc.get("structuredContent") or json.loads(rpc["content"][0]["text"])
+
+    status = call("bonus_status")
+    if status.get("status") != "OK" or status.get("delivery", {}).get("status") != "READABLE":
+        raise ValueError("隔离案卷不是可读取的核验版本。")
+    result = call("bonus_export", version=status["version"])
+    pinned = f"/cases/{cid}/exports/{status['version']}/{expected}/result.xlsx"
+    if result.get("sha256") != expected or result.get("download_url") != pinned:
+        raise ValueError("MCP 导出没有绑定到本次核验版本。")
+    for url in (f"/cases/{cid}/dl/out/result.xlsx", pinned):
+        reply = client.get(url, follow_redirects=False)
+        if reply.status_code != 200 or hashlib.sha256(reply.content).hexdigest() != expected:
+            raise ValueError("下载的内容与本次核验文件不同。")
+
+
+def rehearse_delivery(out, *, scratch=None):
+    """Exercise publishing and authenticated downloads in a disposable local copy."""
+    import secrets
+    import socket
+    import tempfile
+    from unittest.mock import patch
+    from fastapi.testclient import TestClient
+    from bonus_agent.web import Store, create_app
+
+    def forbidden(*args, **kwargs):
+        raise RuntimeError("离线交付演练禁止网络连接和模型调用。")
+
+    out = Path(out).resolve()
+    root = Path(scratch or tempfile.gettempdir()).resolve()
+    if root.is_relative_to(out.parent):
+        raise ValueError("交付演练目录不能放进原案。")
+    connect = socket.socket.connect
+
+    def local_only(sock, address):
+        # Windows asyncio implements its internal socketpair over loopback.
+        if isinstance(address, tuple) and address[0] in ("127.0.0.1", "::1"):
+            return connect(sock, address)
+        forbidden()
+
+    with patch.object(socket.socket, "connect", local_only), patch.object(socket, "create_connection", forbidden):
+        current, last, outputs = cs._load_verified_round(out)
+        del current
+        count = _archive_receipt(out, last)
+        if not count:
+            raise ValueError("同轮留档不全或核验未通过，不能进行交付演练。")
+        digest = outputs["excel"][1]
+        meta = json.loads((out.parent / "meta.json").read_bytes())
+        with tempfile.TemporaryDirectory(dir=root, prefix="bonus-delivery-") as folder:
+            tmp = Path(folder).resolve()
+            if tmp.parent != root:
+                raise ValueError("交付演练临时目录错误。")
+            token, password = secrets.token_urlsafe(40), secrets.token_urlsafe(24)
+            account = "local-drill"
+            store = Store(tmp)
+            store.users.add(account, password, ["editor"])
+            cid = store.create("离线交付演练", account, scenario=meta.get("scenario"),
+                               execution=meta.get("execution"), period=meta.get("period"),
+                               award_target=meta.get("award_target"), agent_user=account,
+                               organization_scope=meta.get("organization_scope"))
+            _copy_round_for_drill(out, store.dir(cid), last)
+            app = create_app(tmp, forbidden, mcp_user=account, mcp_token=token)
+            with TestClient(app, base_url="http://127.0.0.1:8080") as client:
+                login = client.post("/login", data={"username": account, "password": password},
+                                    follow_redirects=False)
+                if login.status_code != 303:
+                    raise ValueError("本地演练登录失败。")
+                _check_downloads(client, token, cid, digest)
+            if cs._load_verified_round(out)[1] != last:
+                raise ValueError("演练期间原案版本已改变。")
+    return dict(status="MATCH", files=count, web="MATCH", mcp="MATCH", tokens=0)
+
+
 def main(argv=None):
     ap = argparse.ArgumentParser(description="本机复算已完成的案卷，核对原件、项目、结算及交付文件。")
     ap.add_argument("out", nargs="+", type=Path, help="可信的本地案卷输出目录，含 case.json")
+    ap.add_argument("--rehearse-delivery", action="store_true", help="在私有临时目录演练留档发布、网页和 MCP 下载，不替换原案。")
+    args = ap.parse_args(argv)
     failed = False
-    for path in ap.parse_args(argv).out:
+    for path in args.out:
         try:
             result = verify(path)
         except Exception as exc:
             result = {"calculation": "UNVERIFIED", "delivery": "UNVERIFIED",
                       "reason": f"{type(exc).__name__} {exc}"}
+        if args.rehearse_delivery:
+            if result["calculation"] != "MATCH" or result.get("archive") != "MATCH":
+                result["drill"] = {"status": "SKIPPED", "reason": "未通过核算或同轮留档核验"}
+            else:
+                try:
+                    result["drill"] = rehearse_delivery(path)
+                except Exception as exc:
+                    result["drill"] = {"status": "UNVERIFIED", "reason": type(exc).__name__}
+            failed |= result["drill"]["status"] != "MATCH"
         print(json.dumps({"path": str(path), **result}, ensure_ascii=False), flush=True)
         failed |= result["delivery"] != "MATCH"
     return int(failed)
