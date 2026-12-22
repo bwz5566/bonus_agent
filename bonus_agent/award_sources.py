@@ -212,6 +212,47 @@ def binding_stats(inputs,main,keys):
                 duplicate_groups=sum(n>1 for n in counts.values()),missing_keys=sum(v for k,v in counts.items() if None in k))
 
 
+def grouping_fields(goal):
+    """Require the calculation unit independently of the later physical key selection."""
+    by=goal.get('group_by')
+    require(isinstance(by,list) and by and all(isinstance(k,str) and k.strip() for k in by)
+            and len(set(by))==len(by),
+            '已选择先合并再计奖，但没有明确按哪些列分组，或列名重复。请按原文在 group_by 列出全部分组表头。'
+            '例如同一人多笔先合并，填该人员编号列。多列共同决定一组时逐一列出。',stage='goal')
+    return by
+
+
+def grouping_columns(catalog,goal,binding,*,allow_extra=False):
+    """Resolve against the whole header, including columns omitted by the author."""
+    by=grouping_fields(goal)
+    main,keys=binding['main'],binding['keys']
+    selected=binding['bindings']
+    require(isinstance(main,str) and main in selected and isinstance(keys,list) and keys and
+            all(isinstance(k,str) and (k in selected[main]['columns'] or k=='ROW') for k in keys)
+            and len(set(keys))==len(keys),
+            '分组列必须是已绑定的主表列，且不能重复。',stage='binding')
+    source=catalog.sheets.get(main) or catalog.tables[main]
+    h=selected[main]['header']
+    headers={letter(j):_preview(source,h,j) for j in range(1,len(source.rows[h-1])+1)}
+    expected={}
+    for name in by:
+        matches=[col for col,label in headers.items() if label==clean(name)]
+        # A qualified coordinate disambiguates a repeated physical header.
+        if not matches and name.startswith(main+'.'):
+            col=name[len(main)+1:]
+            if headers.get(col):matches=[col]
+        require(len(matches)==1 and matches[0]!='ROW' and matches[0] not in expected,
+                f'{main} 第 {h} 行的分组依据“{name}”没有唯一对应列。'
+                '请核对主表和表头。重名时用表编号和实际列号指明，如 S1.C。',
+                stage='goal',actual=[f'{main}.{k}' for k in matches],expected=name)
+        expected[matches[0]]=headers[matches[0]]
+    require(set(expected)==set(keys) or (allow_extra and set(expected)<set(keys)),
+            '分组列与计奖依据不一致。实际用的是“'+'、'.join(headers.get(k,k) for k in keys)
+            +'”，应按“'+'、'.join(expected.values())+'”合并。请核对缺列和多余列，避免把一组拆成多笔。',
+            stage='binding',actual=keys,expected=expected)
+    return {f'{main}.{col}':label for col,label in expected.items()}
+
+
 def _native_rows(src):
     return [[_preview(src,n,j) for j in range(1,len(row)+1)] for n,row in enumerate(src.rows,1)]
 

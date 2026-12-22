@@ -456,6 +456,42 @@ def test_row_and_group_are_not_interchangeable():
     assert result['pool']==50
 
 
+@settings(max_examples=18,deadline=None)
+@given(st.permutations(['区域','批次','负责人工号','金额']))
+def test_grouping_checks_the_whole_physical_header_in_any_order(headings):
+    from bonus_agent.award_sources import grouping_columns
+    positions={label:col for label,col in zip(headings,'ABCD')}
+    columns={col:[label,'text'] for label,col in positions.items()}
+    sheet=Sheet('S1','f.xlsx','清单',[('说明',),tuple(headings),('a','b','c','d')])
+    catalog=SimpleNamespace(sheets={'S1':sheet},tables={})
+    group=['负责人工号','区域']
+    keys=[positions[k] for k in group]
+    record=dict(main='S1',keys=keys,bindings={'S1':dict(header=2,columns=columns)})
+    goal=dict(grain='group',group_by=group)
+    expected={f'S1.{positions[k]}':k for k in group}
+    assert grouping_columns(catalog,goal,record)==expected
+    assert grouping_columns(catalog,goal,{**record,'keys':keys[::-1]})==expected
+    extra={**record,'keys':[*keys,positions['批次']]}
+    assert grouping_columns(catalog,goal,extra,allow_extra=True)==expected
+    with pytest.raises(ProgramError,match='分组'):
+        grouping_columns(catalog,goal,extra)
+    for wrong in [keys[:1],[keys[0],keys[0]],['ROW'],[keys[0],positions['批次']]]:
+        with pytest.raises(ProgramError,match='分组'):
+            grouping_columns(catalog,goal,{**record,'keys':wrong},allow_extra=True)
+
+
+def test_grouping_cannot_hide_another_identically_named_header():
+    from bonus_agent.award_sources import grouping_columns
+    sheet=Sheet('S1','f.xlsx','清单',[('负责人','金额','负责人'),('A',100,'B')])
+    catalog=SimpleNamespace(sheets={'S1':sheet},tables={})
+    # C was not bound. Its presence still makes a bare label ambiguous.
+    record=dict(main='S1',keys=['A'],bindings={'S1':dict(header=1,columns={'A':['负责人','text']})})
+    for fields in [None,[],['负责人'],['S1.C'],['S1.A','S1.A'],['S2.A'],['负责'],['原始行号']]:
+        with pytest.raises(ProgramError,match='分组'):
+            grouping_columns(catalog,dict(group_by=fields),record,allow_extra=True)
+    assert grouping_columns(catalog,dict(group_by=['S1.A']),record)=={'S1.A':'负责人'}
+
+
 @pytest.mark.parametrize('expr',["__import__('os')","S1.A.__class__","[i for i in []]","(lambda x:x)(0)","open('a')","1e309"])
 def test_user_text_cannot_execute(expr):
     data=material([('数据',),(25,)],{'A':['数据','number']})

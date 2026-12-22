@@ -10,7 +10,8 @@ from decimal import Decimal, InvalidOperation
 import json
 
 from bonus_agent.adaptive_audit import deep_receipt, review_evidence
-from bonus_agent.award_sources import Evidence, bind, binding_stats, attach_award_units, normalized_units
+from bonus_agent.award_sources import (Evidence, bind, binding_stats, attach_award_units, normalized_units,
+                                       grouping_columns, grouping_fields)
 from bonus_agent.award_probes import lookup_alternatives, lookup_probes, main_input, normalized_tables, review_input
 from bonus_agent.commission_sources import ChainError
 from bonus_agent.recovery import fingerprint
@@ -20,6 +21,7 @@ from bonus_core.engine.award_plan import build, calculate, require
 
 
 VERSION='award_plan_v1'
+GROUPING_VERSION='physical_group_columns_v1'
 OWNER={'goal':'scope_mapping','binding':'reference_mapping','formula':'project_policy'}
 LABEL={'goal':'核对本次要交付的结果','binding':'核对原表、字段和明细粒度','formula':'编制公式并用全部明细试算'}
 GOAL="""只规划本次要求交付什么。outputs只列可相加的独立组成项，程序自动计算合计及总和，禁止把总和再次作为一项。例如甲包、乙包及合计只填甲包和乙包。返回对象字段 mode、grain、outputs、rules、tables、reason。mode 必须且只能是 summary、direct、distribution 之一。outputs为独立奖金项名称数组，rules和tables均为真实编号数组，reason简述原文依据。先判断是否需要给出个人金额，其次判断在哪一层计算。
@@ -113,10 +115,11 @@ def _validate_goal(ev, goal):
     require(goal['mode'] in ('summary','direct','distribution'),
             f"mode={str(goal['mode'])[:60]} 无效。团队或总额选 summary，直接到人选 direct，另需拆分选 distribution。")
     require(isinstance(goal['reason'],str) and goal['reason'].strip(),'需要说明实际交付范围和原文依据。')
-    if goal.get('grain')=='group' and 'group_by' in goal:
-        by=goal.get('group_by')
-        require(isinstance(by,list) and by and all(isinstance(k,str) and k.strip() for k in by),
-                '多行归集需要在 group_by 写明原文要求的分组字段。')
+    if goal['mode']!='distribution':
+        if goal.get('grain')=='group':
+            grouping_fields(goal)
+        else:
+            require(not goal.get('group_by'),'逐笔计奖不应同时指定分组列。请核对计奖顺序。')
     for key in ('outputs','rules','tables'):
         values=goal[key]
         require(isinstance(values,list) and values and all(isinstance(v,str) and v.strip() for v in values)
@@ -250,6 +253,15 @@ def replay_basis(catalog,saved,period):
     require(parts['version']==VERSION and parts['period']==period,'核算版本或期间改变，请按原件重新计算。')
     binding=parts['binding']
     inputs=bind(catalog,binding['bindings'])
+    # Legacy snapshots without a declaration can only replay their original
+    # calculation. New or resumed proposals must pass _validate_goal and _bind.
+    if 'grouping_version' in saved:
+        require(saved['grouping_version']==GROUPING_VERSION and 'grouping' in parts,
+                '缺少已核对的分组列记录或版本不匹配，须重新核对分组依据。')
+    if 'grouping' in parts or parts['goal'].get('group_by'):
+        require(parts['goal'].get('grain')=='group','原分组依据与当前计奖方式不一致。')
+        actual=grouping_columns(catalog,parts['goal'],binding)
+        require('grouping' not in parts or parts['grouping']==actual,'分组列与原核对记录不一致。')
     program,basis=_trial(inputs,binding,parts['goal'],parts['formula'],period,rate_sources(catalog,parts['refs']))
     if 'source_quality' in parts:
         from bonus_agent.source_quality import award_quality
@@ -453,6 +465,7 @@ class AwardPlanner:
             repair=self.drafts.get(stage,{})
             payload=dict(data)
             if stage=='goal':
+                prompt+='\n选 group 时必须返回 group_by 数组，列出先合并的全部主表表头。重名时按实际列号区分，如 S1.C。逐笔计奖选 row，不填分组列。'
                 prompt+='\n先用原文确定“本次合计等于哪些钱相加”。要求单列展示的中间金额由明细呈现，不加入outputs。若从甲中提取乙，只计乙；除非原文明示甲和乙各自计奖并累加。'
                 prompt+='\n限制用途、交付范围或核算阶段的条款也要保留在rules。不要将这些限制改成费率或扣款。'
             if stage=='binding':
@@ -483,17 +496,18 @@ class AwardPlanner:
                         self._binding_change(result)
                     self._repair(destination,self.cache[destination]['result'],result)
                 raise ProgramError(str(result['reason']))
+            fresh=record.get('input')!=digest or record.get('result') is None
             if stage=='binding':
                 result=self._local_columns(result)
-                if record.get('input')!=digest or record.get('result') is None:
+                if fresh:
                     result=attach_award_units(result)
-            elif stage=='formula' and (record.get('input')!=digest or record.get('result') is None):
+            elif stage=='formula' and fresh:
                 if keys:=_output_keys(result,data.get('goal',{}).get('outputs',[])):
                     self.event('award/formula/指标对应',True,dict(
                         message='奖金项名称与计算指标逐项唯一对应，使用对应的变量名继续试算。',
                         mapping=dict(zip(result['outputs'],keys))))
                     result={**result,'outputs':keys}
-            validated=validate(result)
+            validated=validate(result,fresh=True) if stage=='binding' and fresh else validate(result)
             if repair.get('evidence')==self.ev.key and repair.get('counterexample',{}).get('status')=='REVISE':
                 previous=repair.get('previous') or {}
                 if isinstance(previous,dict) and _decision_digest(previous)==_decision_digest(result):
@@ -627,7 +641,7 @@ class AwardPlanner:
             return merged
         except (KeyError,TypeError):return result
 
-    def _bind(self,record):
+    def _bind(self,record,*,fresh=False):
         contract(record,required=('main','keys','bindings'),label='数据绑定')
         stamp=fingerprint([record,self.goal.get('grain'),self.goal.get('group_by')])
         if self._bound and self._bound[0]==stamp:return self._bound[1]
@@ -635,13 +649,17 @@ class AwardPlanner:
             result=bind(self.ev.catalog,record['bindings'])
         except ChainError as exc:
             raise ProgramError(str(exc),owner='scope_mapping',kind='binding') from exc
+        if self.goal.get('grain')=='group':
+            grouping=grouping_columns(self.ev.catalog,self.goal,record,allow_extra=fresh)
+            if len(grouping)<len(record['keys']):
+                # Only the new draft can be repaired. Keep all source columns.
+                original=record['keys']
+                record['keys']=[k for k in original if f"{record['main']}.{k}" in grouping]
+                stamp=fingerprint([record,self.goal.get('grain'),self.goal.get('group_by')])
+                self.event('award/binding/分组核对',True,dict(
+                    message='按计奖依据去掉了多余的分组列，保留这些列用于取数。',original=original,
+                    keys=record['keys'],grouping=grouping))
         stats=binding_stats(result,record['main'],record['keys'])
-        if self.goal.get('grain')=='group' and self.goal.get('group_by'):
-            fields=result.datasets[record['main']].fields
-            keys=[fields[col]['label'] for col in record['keys']]
-            require(sorted(keys)==sorted(self.goal['group_by']),
-                    '分组键与交付对象不一致，增加流水号、金额或日期可能把同一组拆开。请按原文要求绑定分组字段。若原定分组有误请退回goal。',
-                    actual=keys,expected=self.goal['group_by'])
         self._probes={'main_input':main_input(result.datasets[record['main']]),
                       'normalized':normalized_tables(result,record['main']),
                       'lookup_tests':lookup_probes(result,record['main'])}
@@ -691,6 +709,8 @@ class AwardPlanner:
         if units:=normalized_units(inputs):
             packet['normalized_units']=units
         parts=dict(version=VERSION,period=ev.period,goal=goal,binding=binding,formula=formula,refs=refs,evidence=ev.key)
+        if goal.get('grain')=='group':
+            parts['grouping']=grouping_columns(ev.catalog,goal,binding)
         from bonus_agent.source_quality import award_quality,decision_summary
         original=inputs.datasets[binding['main']]
         (program,basis),proof=award_quality(ev.catalog,parts,inputs,program,basis,state=self.state)
@@ -702,6 +722,8 @@ class AwardPlanner:
             inputs=program.inputs
         self.state['adaptive_basis_contract']={'native':VERSION,'parts':parts,
             'source_reader_version':ev.catalog.reader_version,'material_source_proof':self.state['material_source_proof']}
+        if 'grouping' in parts:
+            self.state['adaptive_basis_contract']['grouping_version']=GROUPING_VERSION
         self.state['adaptive_rule_sources']={k:ev.catalog.blocks[k] for k in refs if k in ev.catalog.blocks}
         evidence={k:{'id':k,'quote':block['text']} for k,block in self.state['adaptive_rule_sources'].items()}
         self.state['specs']={'scope_mapping':goal,'reference_mapping':binding,'project_policy':{**formula,'evidence':evidence},
@@ -724,6 +746,8 @@ class AwardPlanner:
             'separate_grand_total':'奖金合计','details':[v for k,v in basis['metric_fields'].items() if k!='_sum']+['本行合计'],
             'personal':goal['mode']=='direct','detail_sheet':'计算明细','detail_grain':goal.get('grain','row')}
         from bonus_agent.award_report import COMPONENT_ROUNDING,direct_delivery
+        if 'grouping' in parts:
+            self.delivery['grouping']=parts['grouping']
         if self.delivery['personal'] or len(basis['components'])>1:
             self.delivery['component_reconciliation']=COMPONENT_ROUNDING
         if self.delivery['personal']:

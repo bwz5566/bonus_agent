@@ -74,6 +74,7 @@ jobs:
           tests/test_goal_award.py::test_output_labels_require_a_complete_unambiguous_match
           tests/test_goal_award.py::test_personal_summary_keeps_the_calculation_grain
           tests/test_goal_award.py::test_employee_grouping_repairs_an_extra_batch_key
+          tests/test_goal_award.py::test_group_scope_repaired_before_binding_and_proved_on_replay
           tests/test_goal_award.py::test_changed_award_formula_or_cache_prevents_publication
           tests/test_goal_award.py::test_award_formulas_preserve_precision_dates_identities_and_group_sums
           tests/test_worker_linked_meter.py::test_cancellation_during_paid_response_closes_without_replaying

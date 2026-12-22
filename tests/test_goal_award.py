@@ -791,14 +791,71 @@ def test_personal_summary_keeps_the_calculation_grain(tmp_path,grain,total,count
     assert script.calls==['award/goal','award/binding','award/formula','award/coverage','basis_review']
 
 
-def test_employee_grouping_repairs_an_extra_batch_key(tmp_path):
+def test_group_scope_repaired_before_binding_and_proved_on_replay(tmp_path):
+    from copy import deepcopy
+    from bonus_agent.award_planner import replay_basis
+    from bonus_agent.commission_sources import Catalog
+    from bonus_core.engine.adaptive import ProgramError
+
+    class Grouped(Script):
+        def respond(self,node,data):
+            r=super().respond(node,data)
+            if node=='award/goal':
+                r['grain']='group'
+                if 'correct' in data:
+                    assert 'group_by' in data['correct']['counterexample']['identified']
+                    r['group_by']=['负责人']
+            if node=='award/binding':
+                r['keys']=['C']
+            if node=='award/formula':
+                r['metrics']['award']['expr']='max(sum(S1.B),0)*0.1'
+            if node=='award/coverage':
+                self.proposal=data['actual_delivery']
+            if node=='basis_review':
+                r['checked_total']='12.00'
+            return r
+    script=Grouped('direct')
+    run,out=launch(tmp_path,script)
+    (tmp_path/'口径.txt').write_text('按负责人汇总，合计为负取零，再计奖10%，到分。',encoding='utf8')
+    response=run()
+    assert response.status=='AWAITING_TOTAL_CONFIRMATION',response.error
+    assert script.calls==['award/goal','award/goal','award/binding','award/formula','award/coverage','basis_review']
+    s=revision.state_of(cs.load_case(out))
+    saved=s['adaptive_basis_contract']
+    assert saved['parts']['grouping']==script.proposal['grouping']=={'S1.C':'负责人'}
+    catalog=Catalog.for_saved_contract([tmp_path/name for name in s['source_order']],s)
+    _,basis,*_=replay_basis(catalog,saved,s['period'])
+    assert len(basis['projects'])==2 and basis['pool']==12
+    for issue in ['extra','missing','label','proof','row','dropped','version']:
+        bad=deepcopy(saved)
+        p=bad['parts']
+        if issue=='extra':p['binding']['keys']=['A','C']
+        if issue=='missing':p['goal'].pop('group_by')
+        if issue=='label':p['goal']['group_by']=['单号']
+        if issue=='proof':p['grouping']={'S1.A':'负责人'}
+        if issue=='row':p['goal']['grain']='row'
+        if issue=='dropped':
+            p.pop('grouping')
+            p['goal'].pop('group_by')
+        if issue=='version':bad['grouping_version']='unknown'
+        with pytest.raises(ProgramError,match='分组'):
+            replay_basis(catalog,bad,s['period'])
+    legacy=deepcopy(saved)
+    legacy.pop('grouping_version')
+    legacy['parts'].pop('grouping')
+    legacy['parts']['goal'].pop('group_by')
+    assert replay_basis(catalog,legacy,s['period'])[1]==basis
+
+
+@pytest.mark.parametrize('initial,retries',[(['A','C'],0),(['A'],1)])
+def test_employee_grouping_repairs_an_extra_batch_key(tmp_path,initial,retries):
     class SplitGroups(Script):
         def respond(self,node,data):
             response=super().respond(node,data)
             if node=='award/goal':
                 response.update(grain='group',group_by=['负责人'])
             if node=='award/binding':
-                response['keys']=['C'] if 'correct' in data else ['A','C']
+                response['keys']=['C'] if 'correct' in data else initial
             if node=='award/formula':
                 response['metrics']['raw']=dict(label='批次原值',expr='S1.B*0.1',sources=['R1'])
                 response['metrics']['award']['expr']='round(sum(raw),2)'
@@ -810,7 +867,11 @@ def test_employee_grouping_repairs_an_extra_batch_key(tmp_path):
     state=revision.state_of(cs.load_case(out))
     basis=state['basis_view']
     assert len(basis['projects'])==2 and basis['checks']['population_rows']==3
-    assert script.calls.count('award/binding')==2
+    assert script.calls.count('award/binding')==1+retries
+    assert state['award_steps']['binding']['result']['keys']==['C']
+    assert state['adaptive_basis_contract']['parts']['binding']['keys']==['C']
+    assert initial==(['A'] if retries else ['A','C'])
+    assert len([e for e in state['events'] if e['node']=='award/binding/分组核对'])==1-retries
     assert script.calls.count('award/goal')==1
     assert script.calls.count('award/formula')==1
 
