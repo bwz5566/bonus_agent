@@ -794,11 +794,19 @@ class AgentCases:
                 )
             if status["status"] != "OK":
                 raise ValueError("本版尚无可交付结果。" + status["next_action"])
+            if status.get("delivery", {}).get("status") == "UNVERIFIED":
+                # The status check already retried file locks. Never return a
+                # result together with a stale archive link or duplicate waits.
+                raise ValueError(status["next_action"])
             with cs.case_lock(out):
-                case, rnd, outputs = cs._checked_round(out)
+                if operation == "export":
+                    _, rnd, outputs = cs._checked_round(out)
+                    data = None
+                else:
+                    _, rnd, outputs, data = cs.verified_details(out)
                 if self.service.version(cid) != status["version"]:
                     raise ValueError("核算结果已更新，请重新查看。")
-                return self._result(operation, params, status, out, rnd, outputs)
+                return self._result(operation, params, status, data, rnd, outputs)
 
     def compare_inputs(self, cid, version, previous_id, previous_version):
         """Check both grants before reading either inventory. No cross-case writes."""
@@ -879,7 +887,7 @@ class AgentCases:
             note="仅比较同名汇总项。期间可能重叠，不能相加，也不代表逐笔验收。",
         )
 
-    def _result(self, operation, params, status, out, rnd, outputs):
+    def _result(self, operation, params, status, data, rnd, outputs):
         if operation == "export":
             if "excel" not in outputs or outputs["excel"][0] != "result.xlsx":
                 raise ValueError("本版缺少已验证的 Excel 文件。")
@@ -889,9 +897,6 @@ class AgentCases:
                 requires_web_login=True,
                 **status,
             )
-        if "details" not in outputs or outputs["details"][0] != "commission_details.json":
-            raise ValueError("本版没有可核验的结构化明细，请从网页查看原件。")
-        data = json.loads((out / "commission_details.json").read_text(encoding="utf8"))
         basis, settlement = data["basis"], data["settlement"]
         if operation == "trace":
             key = params["project"]

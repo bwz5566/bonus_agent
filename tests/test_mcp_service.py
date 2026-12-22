@@ -471,8 +471,36 @@ def test_new_agent_case_web_approval_mcp_delivery(pair, tmp_path, mode, monkeypa
     final = finish("OK")
     assert final["status"] == "OK", final
     kw = dict(case_id=cid, version=final["version"])
-    summary = peer.call("bonus_result", **kw)
+    # Version and output digests precede this call. A later open must not
+    # supply different amounts to the MCP result formatter.
+    import io
+    from pathlib import Path
+    original_open = Path.open
+    detail = out / "commission_details.json"
+    changed = json.loads(detail.read_bytes())
+    changed["basis"]["pool"] = "-1234.00"
+    opens = []
+    def changing_file(path, mode="r", *args, **kwargs):
+        if path == detail:
+            opens.append(mode)
+            if len(opens)>2:
+                text = json.dumps(changed)
+                return io.BytesIO(text.encode()) if "b" in mode else io.StringIO(text)
+        return original_open(path, mode, *args, **kwargs)
+    with monkeypatch.context() as patch:
+        patch.setattr(Path, "open", changing_file)
+        summary = peer.call("bonus_result", **kw)
     assert Decimal(summary["pool"]) == 9
+    # Analysis uses the basis digest rendered in its own form. The approval
+    # token also binds the contract and may be different even at equal totals.
+    import re
+    form_html = peer.http.get(order["web_url"]).text.split('<section id="analysis">', 1)[1].split("</form>", 1)[0]
+    view_version = re.search(r'name="version" value="([a-f0-9]{64})"', form_html)
+    assert view_version
+    report_query = dict(version=view_version[1], query="总额是多少")
+    report_reply = post(order["web_url"] + "/analysis", **report_query)
+    assert report_reply.status_code == 200 and "9.00" in report_reply.json()["answer"]
+    assert len(opens) <= 2  # optional status peek, then verified bytes
     rows = peer.call("bonus_result", view="people", **kw)["items"]
     if mode == "direct":
         assert {p["name"]: Decimal(p["amount"]) for p in rows} == {"甲": 12, "乙": -3}
@@ -500,16 +528,17 @@ def test_new_agent_case_web_approval_mcp_delivery(pair, tmp_path, mode, monkeypa
     assert "no-store" in old.headers["cache-control"]
     assert link == f"/cases/{cid}/exports/{kw['version']}/{output['sha256']}/result.xlsx"
     assert output["requires_web_login"]
-    if mode == "summary":
-        from tools.verify_archived_bonus import rehearse_delivery
-        scratch = tmp_path / "isolated-drill"
-        scratch.mkdir()
-        before = cs.sha256(out / cs.CASE_FILE)
-        drill = rehearse_delivery(out, scratch=scratch)
-        assert drill["status"] == drill["web"] == drill["mcp"] == "MATCH"
-        assert drill["tokens"] == 0 and drill["files"] > 1 and not list(scratch.iterdir())
-        assert drill["archive_review"] == "MATCH" and drill["unavailable_export"] == drill["restored_review"] == "BLOCKED"
-        assert cs.sha256(out / cs.CASE_FILE) == before
+    from tools.verify_archived_bonus import rehearse_delivery
+    scratch = tmp_path / "isolated-drill"
+    scratch.mkdir()
+    before = cs.sha256(out / cs.CASE_FILE)
+    drill = rehearse_delivery(out, scratch=scratch)
+    assert drill["status"] == drill["web"] == drill["mcp"] == "MATCH"
+    assert drill["mcp_amounts"] == "MATCH" and drill["mcp_people"] == len(rows)
+    assert drill["mcp_projects"] == summary["projects"]
+    assert drill["tokens"] == 0 and drill["files"] > 1 and not list(scratch.iterdir())
+    assert drill["archive_review"] == "MATCH" and drill["unavailable_export"] == drill["restored_review"] == "BLOCKED"
+    assert cs.sha256(out / cs.CASE_FILE) == before
     direct = f"/cases/{cid}/dl/out/result.xlsx"
     # A server-side permission failure is not an Agent grant failure or a
     # calculation failure. The approved version must survive restoration.
@@ -527,11 +556,18 @@ def test_new_agent_case_web_approval_mcp_delivery(pair, tmp_path, mode, monkeypa
         assert paused["status"] == "OK" and paused["version"] == final["version"]
         assert paused["delivery"]["status"] == "UNVERIFIED"
         assert paused["delivery"]["reason"] == "access_denied"
+        assert paused["delivery"]["issues"][0]["file"] == "result.xlsx"
+        assert paused["delivery"]["issues"][0]["description"] == "拒绝访问"
+        report_reply = post(order["web_url"] + "/analysis", **report_query)
+        assert report_reply.status_code == 409 and "无法读取" in report_reply.text
+        assert "无需重新核算" in report_reply.text and "private storage" not in report_reply.text
+        assert "无需重新核算" in peer.call("bonus_result", error=True, **kw)
         assert "无法读取" in paused["next_action"] and "无需重新核算" in paused["next_action"]
         message = peer.call("bonus_export", error=True, **kw)
         assert "无法读取" in message and "private storage" not in message
         page = peer.http.get(order["web_url"])
         assert page.status_code == 200 and "无法读取" in page.text
+        assert "查看受影响的 1 个文件" in page.text and "正式报表《result.xlsx》 · 拒绝访问" in page.text
         assert "下载正式结果（Excel）" not in page.text and "按当前已核验结果重新导出" not in page.text
         evidence = paused["delivery"]["archive"]
         assert evidence["round"] == paused["round"] and evidence["sha256"] == output["sha256"]
@@ -565,6 +601,8 @@ def test_new_agent_case_web_approval_mcp_delivery(pair, tmp_path, mode, monkeypa
         saved_bytes = extra.read_bytes()
         try:
             extra.write_bytes(b"changed")
+            assert "archive" not in peer.call("bonus_status", case_id=cid)["delivery"]
+            assert check_link not in peer.http.get(order["web_url"]).text
             assert peer.http.get(check_link).status_code == 409
         finally:
             extra.write_bytes(saved_bytes)

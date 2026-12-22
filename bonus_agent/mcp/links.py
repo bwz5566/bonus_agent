@@ -51,7 +51,7 @@ def add_case_links(result: dict, origin: str, cid: str, export_version: str = ""
     delivery = result.get("delivery")
     if (result.get("status") == "OK" and isinstance(delivery, dict)
             and delivery.get("status") == "UNVERIFIED"
-            and delivery.get("reason") in ("missing", "read_error", "access_denied")
+            and delivery.get("reason") in ("missing", "read_error", "access_denied", "in_use")
             and isinstance(delivery.get("archive"), dict)):
         review = delivery["archive"]
         n, digest, version = review.get("round"), review.get("sha256"), result.get("version")

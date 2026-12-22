@@ -113,7 +113,7 @@ def verify(out: Path, *, observe=None) -> dict:
                 or rv.state_of(current).get("adaptive_report_validation") != receipt):
             raise ValueError("复算期间版本发生变化或缺少工作簿。")
     except cs.DeliveryError as exc:
-        result.update(delivery_issue=exc.reason, reason=str(exc))
+        result.update(delivery_issue=exc.reason, reason=str(exc), file_issues=list(exc.issues))
     except (OSError, ValueError) as exc:
         result.update(delivery_issue="verification_failed", reason=type(exc).__name__ if isinstance(exc, OSError) else str(exc))
     else:
@@ -183,7 +183,39 @@ def _publish_drill_copy(target, last):
     cs.check_output_files(target, last["outputs"])
 
 
-def _check_downloads(client, token, cid, expected, *, last=None):
+def _check_result_values(call, version, basis, settlement):
+    """Check the actual Agent response against the verified snapshot, without logging names."""
+    people = settlement["people"]
+    totals = {k: settlement[k] for k in ("allocated", "pending", "residual", "components") if k in settlement}
+    expected = dict(version=version, pool=basis["pool"], totals=basis["totals"],
+                    projects=len(basis["projects"]), settlement=totals,
+                    people_count=len(people), summary_only=settlement.get("summary_only", False))
+    summary = call("bonus_result", version=version, view="summary")
+    if any(k not in summary or summary[k] != v for k, v in expected.items()):
+        raise ValueError("MCP 汇总金额、去向、人数或版本与已核验明细不同。")
+    # Bound pagination by the verified row count. Always test the empty team-only case.
+    size = 50
+    for offset in range(0, max(1, len(people)), size):
+        page = call("bonus_result", version=version, view="people", offset=offset, limit=size)
+        end = offset + size
+        if (page.get("version") != version or page.get("offset") != offset
+                or page.get("count") != len(people) or page.get("items") != people[offset:end]
+                or page.get("next_offset") != (end if end < len(people) else None)):
+            raise ValueError("MCP 人员姓名、金额、去向、页码或版本与已核验明细不同。")
+    return dict(mcp_amounts="MATCH", mcp_projects=expected["projects"], mcp_people=len(people))
+
+
+def _drill_amounts(target):
+    case, _, _, details = cs.verified_details(target)
+    receipt = (rv.state_of(case) or {}).get("adaptive_report_validation")
+    if receipt is not None:
+        if (receipt.get("status") != "PASS"
+                or any(fingerprint(details[k]) != receipt.get(k + "_digest") for k in ("basis", "settlement"))):
+            raise ValueError("已发布明细与本版项目或人员核验记录不同。")
+    return details["basis"], details["settlement"]
+
+
+def _check_downloads(client, token, cid, expected, *, last=None, target=None):
     """Exercise real in-process HTTP routes, including the authenticated MCP export."""
     import hashlib
     headers = {"Accept": "application/json, text/event-stream", "Authorization": "Bearer " + token}
@@ -229,6 +261,7 @@ def _check_downloads(client, token, cid, expected, *, last=None):
         reply = client.get(url, follow_redirects=False)
         if reply.status_code != 200 or hashlib.sha256(reply.content).hexdigest() != expected:
             raise ValueError("下载的内容与本次核验文件不同。")
+    return _check_result_values(call, status["version"], *_drill_amounts(target))
 
 
 def rehearse_delivery(out, *, scratch=None):
@@ -284,12 +317,12 @@ def rehearse_delivery(out, *, scratch=None):
                     raise ValueError("本地演练登录失败。")
                 review_link = _check_downloads(client, token, cid, digest, last=last)
                 _publish_drill_copy(store.dir(cid) / "out", last)
-                _check_downloads(client, token, cid, digest)
+                amounts = _check_downloads(client, token, cid, digest, target=store.dir(cid) / "out")
                 if client.get(review_link).status_code != 409:
                     raise ValueError("恢复正式文件后，旧核对入口仍然生效。")
             if cs._load_verified_round(out)[1] != last:
                 raise ValueError("演练期间原案版本已改变。")
-    return dict(status="MATCH", files=count, web="MATCH", mcp="MATCH", tokens=0,
+    return dict(status="MATCH", files=count, web="MATCH", mcp="MATCH", tokens=0, **amounts,
                 archive_review="MATCH", unavailable_export="BLOCKED", restored_review="BLOCKED")
 
 

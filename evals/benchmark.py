@@ -201,6 +201,8 @@ def replay_case(spec):
     result.update(archive=proof["archive"], archive_files=proof["archive_files"])
     if proof.get("delivery_issue"):
         result["delivery_issue"] = proof["delivery_issue"]
+        if proof.get("file_issues"):
+            result["file_issues"] = proof["file_issues"]
     result["historical"] = historical(out)
     return result
 

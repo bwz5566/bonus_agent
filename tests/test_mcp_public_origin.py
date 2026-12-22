@@ -70,15 +70,17 @@ DOWNLOAD_PATH = f"{CASE_PATH}/exports/{VERSION}/{DIGEST}/result.xlsx"
 
 def test_review_link_has_its_own_pinned_same_case_route():
     route = f"{CASE_PATH}/archives/{VERSION}/3/{DIGEST}/result.xlsx"
-    def payload(url=route, **changes):
+    def payload(url=route, reason="missing", **changes):
         archive = dict(round=3,sha256=DIGEST,review_url=url)
         data = dict(case_id=CID, status="OK", version=VERSION, round=3,
-                    delivery=dict(status="UNVERIFIED",reason="missing",archive=archive))
+                    delivery=dict(status="UNVERIFIED",reason=reason,archive=archive))
         data.update(changes)
         add_case_links(data, ORIGIN, CID)
         assert "download_link" not in data
         return archive
     assert payload()["review_link"] == ORIGIN + route
+    assert payload(reason="in_use")["review_link"] == ORIGIN + route
+    assert "review_link" not in payload(reason="changed")
     for url in (route+'?x=1',route.replace('/3/', '/4/'),route.replace(CID,'0'*12),
                 route.replace(VERSION,'a'*64),route.replace(DIGEST,'0'*64),'//outside.invalid'):
         assert 'review_link' not in payload(url)

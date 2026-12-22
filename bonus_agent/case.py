@@ -490,34 +490,58 @@ def confirm_options(out: Path) -> dict:
     }
 
 
+_ISSUE_LABELS = {"changed":"内容有变", "access_denied":"拒绝访问", "in_use":"文件被占用",
+                 "missing":"文件缺失", "read_error":"读取失败"}
+_FILE_LABELS = {"result.xlsx":"正式报表", "总额预核算.xlsx":"总额预核算",
+                "engine_results.json":"引擎计算结果", "results.json":"结果汇总",
+                "commission_details.json":"项目与人员明细", "revision_diff.json":"修订差异明细",
+                "修订差异.xlsx":"修订差异表"}
+
+
 class DeliveryError(ConfirmError):
     """A delivery problem does not invalidate a completed calculation."""
-    def __init__(self, reason: str, name: str = ""):
+    def __init__(self, reason: str, name: str = "", *, issues=()):
         self.reason = reason
         self.name = name
+        self.issues = tuple(dict(x, label=_FILE_LABELS.get(x['file'], "交付附件"),
+                                 description=_ISSUE_LABELS[x['reason']]) for x in issues)
         label = f"《{name}》" if name else "本轮交付文件"
         text = {
-            "access_denied": f"核算服务无法读取{label}。请检查文件是否被占用，以及服务账号是否有读取权限。",
+            "access_denied": f"核算服务无法读取{label}。请核对运行服务的账号是否有读取权限，以及文件所在位置的访问限制。",
+            "in_use": f"{label}被其他程序占用。请先关闭正在占用它的程序。",
             "read_error": f"无法读取{label}。请检查文件所在磁盘或共享目录是否可用。",
             "missing": f"找不到{label}。请从本轮留档恢复原文件。",
             "changed": f"{label}与本轮保存的文件不一致。请从本轮留档恢复原件，不能使用改过的文件。",
             "invalid_record": "本轮的文件名或校验记录不完整，请检查本轮留档。",
         }[reason]
+        if self.issues:
+            from collections import Counter
+            counts = Counter(x["reason"] for x in self.issues)
+            if len(self.issues)>1:
+                summary = "、".join(f"{_ISSUE_LABELS[k]} {v} 个" for k,v in counts.items())
+                affected = "、".join(dict.fromkeys(x["label"] for x in self.issues))
+                text = f"{affected}共 {len(self.issues)} 个文件异常（{summary}）。" + text
+            elif self.issues[0].get("winerror")==5:
+                text = "Windows 已拒绝访问。" + text
         super().__init__(text + "恢复后刷新案卷即可，无需重新核算或再次确认金额。")
+
+
+def _readable(path):
+    with path.open("rb") as stream:
+        stream.read(1)
 
 
 def check_output_files(out: Path, outputs: dict, *, preview: bool = False,
                        capture: str | None = None) -> bytes | None:
-    """Check recorded files. Only a full check may return bytes for download.
-
-    Status reads one byte of logs/JSON, which can exceed hundreds of MB.
-    Always hash workbooks, and hash every artifact at the actual release gate.
-    """
+    """Status peeks at large logs. Only a full check can release verified bytes."""
     import re
+    from bonus_agent.infra.atomic import output_reader
     if not isinstance(outputs, dict) or not outputs or (capture is not None and preview):
         raise DeliveryError("invalid_record")
+    read = output_reader()
     payload = None
-    unavailable = None
+    issues = []
+    seen = set()
     for entry in outputs.values():
         if not isinstance(entry, (list, tuple)) or len(entry) != 2:
             raise DeliveryError("invalid_record")
@@ -527,53 +551,62 @@ def check_output_files(out: Path, outputs: dict, *, preview: bool = False,
                 not isinstance(digest, str) or not re.fullmatch("[0-9a-f]{64}", digest)):
             raise DeliveryError("invalid_record")
         path = out / name
+        if path in seen:
+            raise DeliveryError("invalid_record")
+        seen.add(path)
         try:
-            if path.is_symlink() or path.resolve().parent != out.resolve():
+            if path.is_symlink() or path.resolve().parent != out.resolve() or path.is_dir():
                 raise DeliveryError("invalid_record")
             if preview and path.suffix.lower() != ".xlsx":
-                with path.open("rb") as stream:
-                    stream.read(1)
+                _readable(path)
                 continue
             if capture == name:
-                payload = path.read_bytes()
+                payload = read(Path.read_bytes, path)
                 actual = hashlib.sha256(payload).hexdigest()
             else:
-                actual = sha256(path)
+                actual = sha256(path) if preview else read(sha256, path)
         except OSError as exc:
-            reason = ("missing" if isinstance(exc, FileNotFoundError) else
-                      "access_denied" if isinstance(exc, PermissionError) else "read_error")
+            code = getattr(exc, "winerror", None)
+            reason = ("in_use" if code in (32, 33) else
+                      "missing" if isinstance(exc, FileNotFoundError) else
+                      "access_denied" if isinstance(exc, PermissionError) or code == 5 else "read_error")
+            issue = dict(reason=reason, file=name)
+            if type(code) is int:
+                issue["winerror"] = code
             if preview:
-                raise DeliveryError(reason, name) from None
-            # A missing file must not hide a different file with changed
-            # contents. Never return bytes from an incomplete set.
-            unavailable = unavailable or DeliveryError(reason, name)
+                raise DeliveryError(reason, name, issues=[issue]) from None
+            issues.append(issue)
             continue
         if actual != digest:
-            raise DeliveryError("changed", name)
-    if unavailable is not None:
-        raise unavailable
+            issues.append(dict(reason="changed", file=name))
+    if issues:
+        # A missing or locked file must never conceal a content mismatch.
+        primary = next((x for x in issues if x["reason"]=="changed"), issues[0])
+        raise DeliveryError(primary["reason"], primary["file"], issues=issues)
     if capture is not None and payload is None:
         raise DeliveryError("invalid_record")
     return payload
 
 
-_UNAVAILABLE = {"missing", "access_denied", "read_error"}
+_UNAVAILABLE = {"missing", "access_denied", "in_use", "read_error"}
 
 
 def delivery_status(out: Path, outputs: dict) -> dict:
     try:
+        if (not isinstance(outputs,dict) or not isinstance(outputs.get("excel"), (tuple,list))
+                or len(outputs["excel"])!=2 or outputs["excel"][0]!="result.xlsx"):
+            raise DeliveryError("invalid_record")
         try:
             check_output_files(out, outputs, preview=True)
         except DeliveryError as issue:
             if issue.reason not in _UNAVAILABLE:
                 raise
-            # Only a degraded delivery needs the expensive second pass.
-            # Compare every readable byte before offering archival review.
+            # Retry only real sharing locks. Inspect every readable byte
+            # before offering an archive in the unavailable case.
             check_output_files(out, outputs)
-        if outputs.get("excel", [None])[0] != "result.xlsx":
-            raise DeliveryError("invalid_record")
     except DeliveryError as exc:
-        return dict(status="UNVERIFIED", reason=exc.reason, file=exc.name, message=str(exc))
+        return dict(status="UNVERIFIED", reason=exc.reason, file=exc.name, message=str(exc),
+                    issues=list(exc.issues))
     return dict(status="READABLE")
 
 
@@ -605,6 +638,27 @@ def _checked_round(out: Path) -> tuple[dict, dict, dict]:
     return case, rnd, outs
 
 
+def verified_details(out: Path) -> tuple[dict, dict, dict, dict]:
+    """Consume the exact registered bytes. Never reopen the path after verification."""
+    case, rnd, outputs = _load_verified_round(out)
+    return case, rnd, outputs, read_checked_details(out, outputs)
+
+
+def read_checked_details(out: Path, outputs: dict) -> dict:
+    """Read a validated round's output group and decode the exact checked bytes."""
+    record = outputs.get("details") if isinstance(outputs, dict) else None
+    if (not isinstance(record, (list, tuple)) or len(record) != 2
+            or record[0] != "commission_details.json"):
+        raise ConfirmError("本版没有可核验的结构化明细，请从网页查看原件。")
+    try:
+        data = json.loads(check_output_files(out, outputs, capture=record[0]))
+    except (json.JSONDecodeError, UnicodeError):
+        raise ConfirmError("本轮核算明细无法解析，请核对同轮留档。") from None
+    if not isinstance(data, dict) or any(not isinstance(data.get(key), dict) for key in ("basis","settlement")):
+        raise ConfirmError("本轮核算明细缺少完整的项目或结算记录，请核对同轮留档。")
+    return data
+
+
 def verified_workbook(out: Path, digest: str | None = None) -> bytes:
     _, _, outputs = _load_verified_round(out)
     payload = check_output_files(out, outputs, capture="result.xlsx")
@@ -615,7 +669,7 @@ def verified_workbook(out: Path, digest: str | None = None) -> bytes:
     return payload
 
 
-def check_round_archive(out: Path, rnd: dict, *, preview=False, capture=False):
+def check_round_archive(out: Path, rnd: dict, *, capture=False):
     """Check a separate historical copy against the exact registered round.
 
     Both the offline audit and the user-facing review action use this check.
@@ -636,8 +690,7 @@ def check_round_archive(out: Path, rnd: dict, *, preview=False, capture=False):
                 or sum(r["n"] == n for r in rounds) != 1):
             raise ValueError
         outputs = rnd["outputs"]
-        data = check_output_files(folder, outputs, preview=preview,
-                                  capture="result.xlsx" if capture else None)
+        data = check_output_files(folder, outputs, capture="result.xlsx" if capture else None)
         if outputs["excel"][0] != "result.xlsx":
             raise ValueError
         return data
@@ -657,7 +710,7 @@ def review_copy_info(out, case, issue):
     try:
         last = case["rounds"][-1]
         _require_review_round(out, case, last, issue)
-        check_round_archive(out, last, preview=True)
+        check_round_archive(out, last)
         return dict(round=last["n"], sha256=last["outputs"]["excel"][1],
                     requires_web_login=True, evidence_only=True)
     except (ConfirmError, TypeError, KeyError, IndexError, AttributeError):

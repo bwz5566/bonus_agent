@@ -427,11 +427,13 @@ def replay_branch(out,record,*,settlement=False):
     cat=Catalog.for_saved_contract(paths,state);attach_authorized_rules(cat,state.get('active_rules',[]));attach_image_authority(cat,state.get('questions',[]),state.get('question_scope'))
     attach_question_authority(cat,state.get('questions',[]),state.get('question_scope'));attach_reviewed_images(cat,state)
     if settlement:
-        _,rnd,outputs=cs._checked_round(child)
+        _,rnd,_,actual_document=cs.verified_details(child)
+        if rnd!=case['rounds'][-1]:
+            raise ProgramError('区间复核期间核算版本已变化，请重新核对本轮明细。',owner='export',kind='coverage')
         overrides=rv.recipient_overrides(rv.load(child),state['period'])
         p,b,s,obligations=replay_settlement(cat,deepcopy(state['adaptive_basis_contract']),deepcopy(state['adaptive_roster_contract']),state['period'],overrides=overrides,exact_records=True)
         validate_partition_attribution(record,state,b)
-        actual_document=json.loads((child/outputs['details'][0]).read_text(encoding='utf8'));actual=actual_document['settlement']
+        actual=actual_document['settlement']
         # Non-person historical contracts did not publish rational records;
         # a distinct person program now does. Compare the exact published
         # representation, without dropping any existing rational proof.

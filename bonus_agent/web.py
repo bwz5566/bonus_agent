@@ -763,6 +763,9 @@ def create_app(root: str | Path, llm_factory: Callable[[], object], *, max_paral
                 and last.get('status')=='OK' and fixed_saved.get('status')=='OK'):
             if delivery_issue:
                 action = f"<p class='warn'>核算已完成，交付文件暂不可用。{e(delivery_issue)}</p>"
+                if issues := delivery.get("issues"):
+                    files = "".join(f"<li>{e(x['label'])}《{e(x['file'])}》 · {e(x['description'])}</li>" for x in issues)
+                    action += f"<details><summary>查看受影响的 {len(issues)} 个文件</summary><ul>{files}</ul></details>"
                 if review_copy:
                     action += (f"<a class='download-result' href='{e(review_copy['review_url'])}'>"
                                f"核验并下载第 {review_copy['round']} 轮留档（仅供核对）</a>")
@@ -1159,6 +1162,8 @@ def create_app(root: str | Path, llm_factory: Callable[[], object], *, max_paral
         if not query or len(query)>300:raise HTTPException(400,'请输入不超过300字的问题。')
         try:
             response=await run_in_threadpool(inspect_case,directory/'out',version,query)
+        except cs.DeliveryError as exc:
+            raise HTTPException(409, str(exc)) from exc
         except (cs.ConfirmError,ValueError,OSError) as exc:
             raise HTTPException(409,'当前版本未通过校验，请检查案卷进度和输入文件。') from exc
         return {'version':version,'answer':response}

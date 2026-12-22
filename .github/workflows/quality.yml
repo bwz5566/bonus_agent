@@ -73,7 +73,7 @@ jobs:
         run: >-
           python -m pytest -q tests/test_execution_publication_integrity.py tests/test_execution_route_profile.py
           tests/test_web.py::test_candidate_and_temporary_reports_are_never_downloads
-          tests/test_mcp_service.py::test_new_agent_case_web_approval_mcp_delivery
+          tests/test_verify_archived_bonus.py tests/test_mcp_service.py::test_new_agent_case_web_approval_mcp_delivery
   metrics:
     if: github.event_name == 'pull_request'
     runs-on: ubuntu-latest

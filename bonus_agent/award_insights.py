@@ -3,7 +3,6 @@ from __future__ import annotations
 
 from collections import defaultdict
 from decimal import Decimal,localcontext
-import json
 import re
 
 from bonus_agent import case as cs, commission_revision as rv
@@ -113,6 +112,7 @@ def answer(state,query,settlement=None):
 
 def inspect_case(out,version,query):
     case=cs.load_case(out)
+    cs.require_active_snapshot(out, case)
     state=rv.state_of(case) or {}
     if (not version or state.get('basis_digest')!=version or state.get('status') not in ('OK','AWAITING_TOTAL_CONFIRMATION')
             or not state.get('basis_view') or fingerprint(state['basis_view'])!=version):
@@ -121,11 +121,8 @@ def inspect_case(out,version,query):
     rv.validate_current(out,case,final=final)
     settlement=None
     if final:
-        proof=case['rounds'][-1].get('outputs',{}).get('details')
-        path=out/'commission_details.json'
-        if proof and proof[0]==path.name and path.is_file():
-            data=path.read_bytes()
-            import hashlib
-            if hashlib.sha256(data).hexdigest()!=proof[1]:raise cs.ConfirmError('明细文件与本版核算记录不符。')
-            settlement=json.loads(data)['settlement']
+        last = case['rounds'][-1]
+        if last.get('status') != 'OK':
+            raise cs.ConfirmError('本轮还没有正式的人员结算记录。')
+        settlement = cs.read_checked_details(out, last.get('outputs'))['settlement']
     return answer(state,query,settlement)

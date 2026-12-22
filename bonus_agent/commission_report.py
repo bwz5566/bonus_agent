@@ -126,14 +126,13 @@ def reexport_fixed_case(out: Path,by: str):
     out=Path(out)
     if not str(by).strip():raise cs.ConfirmError('请记录实际报表修订人。')
     with cs.case_lock(out):
-        case,rnd,outputs=cs._checked_round(out);state=cr.state_of(case)
+        case,rnd,outputs,frozen=cs.verified_details(out);state=cr.state_of(case)
         if not state or 'details' not in outputs or 'excel' not in outputs:
             raise cs.ConfirmError('仅支持已完成核验并留有核算明细的正式结果重新导出。')
         if state.get('receipts',{}).get('settlement_review',{}).get('status')!='PASS' or state.get('node_receipts',{}).get('export',{}).get('status')!='PASS':
             raise cs.ConfirmError('缺少原核算的最终核对或报表回读记录，无法重新导出。')
         details=out/outputs['details'][0];original=out/outputs['excel'][0]
         original_case_hash=cs.sha256(out/cs.CASE_FILE)
-        frozen=json.loads(details.read_text(encoding='utf8'))
         paths=[Path(x['path']) for x in rnd['source_inputs']]
         if cs.fingerprint(paths)!=state['files']:raise cs.ConfirmError('实际来源已变化，不能按旧核验金额直接导出。')
         catalog=Catalog.for_saved_contract(paths,state);specs=copy.deepcopy(state['specs']);rules=state.get('active_rules',[])

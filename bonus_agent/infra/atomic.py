@@ -8,14 +8,68 @@ import tempfile
 import time
 
 
-def _retry(operation, *args):
-    for delay in (0.05, 0.1, 0.2, 0.4, None):
+_BACKOFF = (0.05, 0.1, 0.2, 0.4)
+
+
+def _retry(operation, *args, delays=None, retry_on=(5, 32, 33)):
+    if delays is None:
+        delays = iter(_BACKOFF)
+    while True:
         try:
             return operation(*args)
         except OSError as exc:
-            if delay is None or getattr(exc, "winerror", None) not in (5, 32, 33):
+            if getattr(exc, "winerror", None) not in retry_on:
+                raise
+            delay = next(delays, None)
+            if delay is None:
                 raise
             time.sleep(delay)
+
+
+def _read_error_code(path):
+    """The Windows CRT can map both a sharing violation and denied access to errno 13.
+
+    Repeat only the normal read-open under the current account, never read
+    bytes from this probe or request additional privileges. A successful probe
+    cannot establish the cause of an earlier failure.
+    """
+    from ctypes import WinDLL, get_last_error
+    from ctypes.wintypes import BOOL, DWORD, HANDLE, LPCWSTR, LPVOID
+    kernel = WinDLL("kernel32", use_last_error=True)
+    open_file = kernel.CreateFileW
+    open_file.argtypes = (LPCWSTR, DWORD, DWORD, LPVOID, DWORD, DWORD, HANDLE)
+    open_file.restype = HANDLE
+    close = kernel.CloseHandle
+    close.argtypes = (HANDLE,)
+    close.restype = BOOL
+    # GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, OPEN_EXISTING
+    handle = open_file(os.fspath(path), 0x80000000, 3, None, 3, 0, None)
+    if handle == HANDLE(-1).value:
+        return get_last_error()
+    close(handle)
+    return None
+
+
+def output_reader():
+    """Bound the combined lock delay of an entire delivery, including large sets."""
+    delays = iter(_BACKOFF)
+
+    def read(operation, path):
+        def attempt():
+            try:
+                return operation(path)
+            except PermissionError as exc:
+                if os.name == "nt" and getattr(exc, "winerror", None) is None:
+                    try:
+                        code = _read_error_code(path)
+                    except (ValueError, OSError, AttributeError):
+                        code = None
+                    if code in (5, 32, 33):
+                        exc.winerror = code
+                raise
+        return _retry(attempt, delays=delays, retry_on=(32, 33))
+
+    return read
 
 
 def _replace(source, target):

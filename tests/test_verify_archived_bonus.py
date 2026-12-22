@@ -1,3 +1,5 @@
+import sys
+
 import pytest
 
 from tools import verify_archived_bonus as audit
@@ -112,6 +114,171 @@ def test_matching_history_is_independent_of_current_delivery_and_never_substitut
     archive.write_bytes(b"original")
     (saved / cs.CASE_FILE).write_text(json.dumps({"rounds":[dict(rnd,n=4)]}), encoding="utf-8")
     assert audit.verify(out)["archive"] == "UNVERIFIED"
+
+
+def test_diagnose_all_files_without_revealing_server_paths(tmp_path,monkeypatch):
+    from pathlib import Path
+    from bonus_agent.infra import atomic
+    cs=audit.cs
+    names=["result.xlsx","summary.json","missing.json","unavailable.log"]
+    for name in names:
+        (tmp_path/name).write_bytes(b"x")
+    outputs={k:[n,cs.sha256(tmp_path/n)] for k,n in zip(("excel","details","summary","log"),names)}
+    (tmp_path/names[2]).unlink()
+    orig=Path.open
+    def read(path,*args,**kwargs):
+        if path.name in names[:2]:
+            ex=PermissionError(13,"Private storage reason",str(path))
+            ex.winerror=5
+            raise ex
+        if path.name==names[-1]:
+            raise OSError("Private storage reason")
+        return orig(path,*args,**kwargs)
+    def no_wait(_):
+        pytest.fail("permanent errors cannot consume a retry")
+    monkeypatch.setattr(atomic.time,"sleep",no_wait)
+    monkeypatch.setattr(Path,"open",read)
+    report=cs.delivery_status(tmp_path,outputs)
+    assert report["status"]=="UNVERIFIED" and report["reason"]=="access_denied"
+    assert [(item["file"],item["reason"]) for item in report["issues"]]==list(zip(
+        names,["access_denied","access_denied","missing","read_error"]))
+    assert report['issues'][1]['winerror']==5 and "拒绝访问" in report["message"]
+    assert str(tmp_path) not in str(report) and "Private storage" not in str(report)
+    assert "无需重新核算" in report["message"]
+
+
+@pytest.mark.parametrize("code", [32,33])
+@pytest.mark.parametrize("change", [True,False])
+def test_recover_transient_delivery_locks_and_recheck_changed_content(tmp_path,monkeypatch,code,change):
+    from pathlib import Path
+    from bonus_agent.infra import atomic
+    cs=audit.cs
+    file=tmp_path/"result.xlsx"
+    file.write_bytes(b"original")
+    files={"excel":[file.name,cs.sha256(file)]}
+    calls=[]
+    orig=Path.open
+    def locked(path,*args,**kwargs):
+        if path==file:
+            calls.append(1)
+            if len(calls)<=2:
+                ex=PermissionError("sharing")
+                ex.winerror=code
+                raise ex
+            if change:
+                with orig(file,"wb") as stream:
+                    stream.write(b"changed")
+        return orig(path,*args,**kwargs)
+    waits=[]
+    monkeypatch.setattr(atomic.time,"sleep",waits.append)
+    monkeypatch.setattr(Path,"open",locked)
+    if change:
+        with pytest.raises(cs.DeliveryError) as err:
+            cs.check_output_files(tmp_path,files,capture=file.name)
+        assert err.value.reason=="changed"
+    else:
+        assert cs.check_output_files(tmp_path,files,capture=file.name)==b"original"
+    assert len(calls)==3 and len(waits)==2
+
+
+def test_many_locked_exports_share_one_small_wait_budget(tmp_path,monkeypatch):
+    from pathlib import Path
+    from bonus_agent.infra import atomic
+    cs=audit.cs
+    files={}
+    for i in range(18):
+        name=f"row{i}.json" if i else "result.xlsx"
+        (tmp_path/name).write_bytes(b"contents")
+        files[str(i) if i else "excel"]=[name,cs.sha256(tmp_path/name)]
+    waits=[]
+    def locked(path,*args,**kwargs):
+        ex=PermissionError("sharing")
+        ex.winerror=32
+        raise ex
+    monkeypatch.setattr(atomic.time,"sleep",waits.append)
+    monkeypatch.setattr(Path,"open",locked)
+    info=cs.delivery_status(tmp_path,files)
+    assert 0<sum(waits)<=.8
+    assert "占用" in info["message"] and len(info["issues"])==18
+    assert all(x["reason"]=="in_use" for x in info["issues"])
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="Windows shared file handles")
+def test_windows_real_lock_and_release(tmp_path, monkeypatch):
+    from ctypes import WinDLL, get_last_error
+    from ctypes.wintypes import BOOL, DWORD, HANDLE, LPCWSTR, LPVOID
+    from bonus_agent.infra import atomic
+
+    kernel = WinDLL("kernel32", use_last_error=True)
+    lock = kernel.CreateFileW
+    lock.argtypes = LPCWSTR, DWORD, DWORD, LPVOID, DWORD, DWORD, HANDLE
+    lock.restype = HANDLE
+    close = kernel.CloseHandle
+    close.argtypes = (HANDLE,)
+    close.restype = BOOL
+    file = tmp_path / "result.xlsx"
+    file.write_bytes(b"example")
+    files = {"excel": [file.name, audit.cs.sha256(file)]}
+    handle = lock(str(file), 0x80000000, 0, None, 3, 0, None)
+    assert handle != HANDLE(-1).value, get_last_error()
+    waits = []
+
+    def release(delay):
+        nonlocal handle
+        assert handle and close(handle)
+        handle = None
+
+    try:
+        monkeypatch.setattr(atomic.time, "sleep", waits.append)
+        info = audit.cs.delivery_status(tmp_path, files)
+        assert info["reason"] == "in_use" and info["issues"][0]["winerror"] == 32
+        assert waits == list(atomic._BACKOFF)
+        monkeypatch.setattr(atomic.time, "sleep", release)
+        assert audit.cs.check_output_files(tmp_path, files, capture=file.name) == b"example"
+        assert handle is None and audit.cs.delivery_status(tmp_path, files)["status"] == "READABLE"
+    finally:
+        if handle:
+            close(handle)
+
+
+def test_changed_archive_detail_never_offers_unusable_link(tmp_path):
+    cs = audit.cs
+    out, saved, last, _ = _same_round(tmp_path)
+    issue = cs.delivery_status(out, last["outputs"])
+    case = {"rounds": [last]}
+    assert cs.review_copy_info(out, case, issue)
+    (saved / "detail.json").write_bytes(b"different")
+    assert cs.review_copy_info(out, case, issue) is None
+
+
+@pytest.mark.parametrize("bad", ["pool", "pending", "person", "version", "pages", "summary_only", None])
+def test_mcp_transport_checked_against_verified_amounts_and_people(bad):
+    people = [dict(id=str(i), name=f"员工{i}", amount=str(i)) for i in range(52)]
+    basis = {"pool": "1328", "totals": {"入账": "1328"}, "projects": {"P": {}}}
+    settlement = dict(people=people, allocated="1326", pending="2", residual="0")
+    calls = []
+
+    def read(tool, **params):
+        assert tool == "bonus_result" and params["version"] == "v1"
+        calls.append(params.get("offset"))
+        if params["view"] == "summary":
+            return dict(version="v1", pool="123" if bad == "pool" else "1328", projects=1,
+                        totals=basis["totals"], summary_only=bad == "summary_only", people_count=52,
+                        settlement=dict(allocated="1326", pending="0" if bad == "pending" else "2", residual="0"))
+        offset = params["offset"]
+        assert params["view"] == "people" and params["limit"] == 50
+        rows = [dict(p) for p in people[offset:offset+50]]
+        if bad == "person" and offset:
+            rows[-1]["amount"] = "99"
+        return dict(version="v2" if bad == "version" else "v1", items=rows, count=len(people),
+                    offset=offset, next_offset=50 if not offset and bad != "pages" else None)
+
+    if bad:
+        with pytest.raises(ValueError, match="MCP"):
+            audit._check_result_values(read, "v1", basis, settlement)
+    else:
+        assert audit._check_result_values(read, "v1", basis, settlement)["mcp_people"] == 52
+        assert calls == [None, 0, 50]
 
 
 def _same_round(tmp_path):
