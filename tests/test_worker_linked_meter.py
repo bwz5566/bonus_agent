@@ -132,8 +132,10 @@ def test_journal_write_failure_keeps_last_reservation_across_restart(tmp_path, m
         assert set(tmp_path.iterdir()) == {journal.file, journal.file.with_suffix(".lock")}
     with Journal(tmp_path, "abc", 90000) as reopened:
         assert reopened.data["used"] == 0 and reopened.data["reserved"] == 500
-        with pytest.raises(Pause, match="预留"):
-            reopened.reserve(500)
+        assert reopened.snapshot()["author_reservable"] == 0
+        with pytest.raises(Pause):
+            reopened.reserve(200)
+        assert reopened.file.read_bytes() == saved and reopened.data == reopened.read()
 
 
 @pytest.mark.parametrize("drop", ["before_reserve", "reserve", "before_settle", "settle"])
