@@ -49,6 +49,10 @@ class DuplicatePause(Pause):
     pass
 
 
+class SourceRecheck(Pause):
+    """A previously observed page cannot be verified after reconnecting."""
+
+
 class Journal:
     """One writer per endpoint/case. Never journal tokens, source packets or model prompts."""
 
@@ -265,6 +269,63 @@ class LinkedMeter:
         self.log.save(meter=entry, used=total, reserved=0, owe_settlement=True)
 
 
+class _SourceReads:
+    """Persist paid lookup decisions for one node, never pages or model messages."""
+
+    def __init__(self, journal, identity, limit):
+        self.log = journal
+        self.identity = identity
+        self.index = 0
+        record = journal.data.get("source_reads")
+        self.pages = []
+        if record is None:
+            return
+        if not isinstance(record, dict) or not isinstance(record.get("identity"), str):
+            raise Pause("上次原件读取记录损坏，未调用模型。")
+        if record["identity"] != identity:
+            # A stale poll must not destroy the active node's checkpoint.
+            return
+        pages = record.get("pages")
+        if (not isinstance(pages, list) or not 0 < len(pages) <= limit
+                or any(not isinstance(p, dict) or not isinstance(p.get("query"), dict)
+                       or set(p) - {"query", "fingerprint"}
+                       or ("fingerprint" in p and not re.fullmatch("[0-9a-f]{64}", str(p["fingerprint"])))
+                       for p in pages)):
+            raise Pause("上次原件读取记录不完整或超过当前读取上限，未调用模型。")
+        self.pages = pages
+
+    def _save(self, pages):
+        self.log.save(source_reads={"identity": self.identity, "pages": pages})
+        self.pages = pages
+
+    def begin(self, query):
+        # Write before the first RPC, including settlement of the paid read.
+        if self.index == len(self.pages):
+            self._save([*self.pages, {"query": query}])
+        entry = self.pages[self.index]
+        self.index += 1
+        if entry["query"] != query:
+            raise Pause("上次读取位置与本次原件请求不一致，未调用模型。")
+        return entry.get("fingerprint")
+
+    def verified(self, page):
+        entry = self.pages[self.index - 1]
+        fingerprint = digest(page)
+        if "fingerprint" in entry:
+            if entry["fingerprint"] != fingerprint:
+                raise self.mismatch("与上次读取的内容不同")
+            return
+        updated = self.pages.copy()
+        updated[self.index - 1] = dict(entry, fingerprint=fingerprint)
+        self._save(updated)
+
+    def mismatch(self, problem):
+        query = self.pages[self.index - 1]["query"]
+        ref = query["source"] or "材料目录"
+        start = query["start"]
+        return SourceRecheck(f"重连后，{ref} 从第 {start} 条开始的原件页{problem}。请核对本案材料版本，未继续调用模型。")
+
+
 class Driver:
     """Only the Agent advances work. Every reconnect first reconciles with the server."""
 
@@ -431,7 +492,7 @@ class Driver:
         if saved.get("pending") == signature:
             answer = saved["candidate"]
         else:
-            from bonus_agent.node_author import NodeAuthor
+            from bonus_agent.node_author import NodeAuthor, ReadRecordError
 
             # A long poll can span a paid server review. A RUNNING balance
             # belongs to the previous step, even on servers without deadlines.
@@ -521,15 +582,39 @@ class Driver:
                     raise Pause("节点剩余时间不足，停止追加编制。")
                 return self.deadline
 
+            reads = None
+            resume_reads = ()
+            if isinstance(self.author, NodeAuthor):
+                identity = digest([self.cid, signature, node["node"], self.source_profile, self.worker_id])
+                reads = _SourceReads(self.log, identity, self.author.max_reads)
+
             async def read_source(**params):
                 nonlocal check
+                previous = reads.begin(params) if reads else None
                 await settle_current()
-                source = await author_read(params)
-                check = False
+                try:
+                    source = await author_read(params)
+                except TransportError as exc:
+                    if previous and exc.tool_error and not exc.retryable:
+                        raise reads.mismatch("无法重新读取") from None
+                    raise
+                if reads:
+                    reads.verified(source)
+                # Recheck cancellation and the latest balance after replay,
+                # before making the first new paid request.
+                check = bool(resume_reads) and reads.index == len(resume_reads)
                 return source
 
             if isinstance(self.author, NodeAuthor):
-                answer = await self.author(node, read_source, before_request=before_request)
+                resume_reads = tuple(p["query"] for p in reads.pages)
+                if resume_reads:
+                    await validate_node()
+                    event(case=self.cid, run=run_id, node=node["node"], status="RESTORING_READS",
+                          count=len(resume_reads), action="按已保存的位置重新核对原件，不重复询问模型要读哪些页。")
+                try:
+                    answer = await self.author(node, read_source, before_request=before_request, resume_reads=resume_reads)
+                except ReadRecordError as exc:
+                    raise Pause(str(exc)) from None
             else:
                 if check and budget:
                     await before_request()
@@ -542,7 +627,7 @@ class Driver:
             repeats = self.log.data.get("repeats", 0) + 1 if pair == self.log.data.get("pair") else 1
             if repeats >= 3:
                 raise DuplicatePause("连续三个相同输入生成相同候选，请检查退回原因。")
-            self.log.save(pending=signature, candidate=answer, pair=pair, repeats=repeats)
+            self.log.save(pending=signature, candidate=answer, pair=pair, repeats=repeats, source_reads=None)
         if self.deadline is not None and time.monotonic() >= self.deadline:
             raise Pause("节点已到提交时限，停止提交。")
         await settle_current()
@@ -628,6 +713,8 @@ class Driver:
             run = job["run_id"]
             st = await self.request("bonus_status")
             state = st["status"]
+        conflicts = 0
+        conflict_key = None
         while True:
             task = st.get("task") or {}
             if st.get("controller", "external") != "external" or (follow and st.get("agent_dispatch")):
@@ -651,7 +738,7 @@ class Driver:
                 # Never retain an unacknowledged candidate after a terminal state.
                 clear = {}
                 if state not in ACTIVE:
-                    clear = dict(pending=None, candidate=None)
+                    clear = dict(pending=None, candidate=None, source_reads=None)
                 self.log.save(
                     status=state, run_id=run, node=st.get("node"), node_id=st.get("node_id"), **clear
                 )
@@ -716,6 +803,20 @@ class Driver:
                                 await self.log.link.flush()
                 except _StatusChanged as changed:
                     st = changed.status
+                    # A normal handoff can race one or two status polls. If
+                    # both endpoints keep contradicting each other, neither
+                    # ID gives us authority to pause or submit the other one.
+                    if (st.get("status") == "AWAITING_AGENT" and st.get("node_id")
+                            and (st.get("task") or {}).get("run_id") == run
+                            and st["node_id"] != node.get("node_id")):
+                        key = run, node.get("node_id"), st["node_id"]
+                        conflicts = conflicts + 1 if key == conflict_key else 1
+                        conflict_key = key
+                        if conflicts >= 3:
+                            raise Pause("连续三次核对发现领取和状态查询的待办编号不一致。请检查服务是否连接了同一案卷和进程，再继续。")
+                        await asyncio.sleep(min(1, self.poll))
+                    else:
+                        conflicts = 0
                     continue
                 except Exception as exc:
                     # A lost reply may have been accepted. Only an explicit
@@ -738,8 +839,10 @@ class Driver:
                         from bonus_agent.llm import LLMError, RunBudgetError
                         from bonus_agent.node_author import NodeWindowError
 
-                        if self.log.data["reserved"]:
+                        if self.log.data["reserved"] or self.log.server_unconfirmed:
                             reason = "usage_unknown"
+                        elif isinstance(exc, SourceRecheck):
+                            reason = "source_recheck"
                         elif isinstance(exc, NodeWindowError):
                             reason = "window"
                         elif isinstance(exc, ContextBudgetError):
@@ -763,8 +866,10 @@ class Driver:
                         except TransportError:
                             event(case=self.cid, action="待处理节点可能已变化，请核对暂停状态。")
                     raise
+                conflicts = 0
                 st = await self.request("bonus_status")
             elif node["status"] == "RUNNING":
+                conflicts = 0
                 # bonus_next_node already waits up to three seconds. Count
                 # that time toward the polling interval, not in addition to it.
                 delay = self.poll - (time.monotonic() - requested_at)

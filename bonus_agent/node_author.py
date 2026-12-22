@@ -28,6 +28,10 @@ class NodeWindowError(RunBudgetError):
     """An external node lacks time for this request, regardless of token balance."""
 
 
+class ReadRecordError(ValueError):
+    """A worker checkpoint is not a new provider response or a valid query."""
+
+
 # When the provider specifies no minimum, leave a practical response window
 # for thinking instead of starting a billable request in a node's last seconds.
 def _minimum_seconds(model, think):
@@ -569,6 +573,7 @@ class NodeAuthor:
         read_source: Callable[..., Awaitable[dict]],
         *,
         before_request: Callable[[], Awaitable[float | None]] | None = None,
+        resume_reads: tuple[dict, ...] = (),
     ) -> dict:
         requirements, packet = node.get("requirements"), node.get("packet")
         if not isinstance(requirements, str) or not requirements.strip() or not isinstance(packet, dict):
@@ -608,6 +613,34 @@ class NodeAuthor:
         query_retry = metric_group and _diagnostic_parts(node["node"], packet)[2] != "query_match_comparison"
         coverage_retry = False
         seen = set()
+
+        async def include_page(candidate, args):
+            try:
+                result = await read_source(**args)
+            except TransportError as exc:
+                hint = _query_hint(exc, args)
+                if hint is None:
+                    raise
+                result = {"read_error": hint}
+            seen.add(_json(args))
+            messages.extend(
+                [
+                    {"role": "assistant", "content": _json(candidate)},
+                    {"role": "user", "content": _json({"source_evidence": result})},
+                ]
+            )
+
+        # Rebuild only the tool exchanges from the still active node. These
+        # pages count towards the same per-node read limit after a restart.
+        try:
+            restored = [_lookup({"read_source": q}, profile=profile) for q in resume_reads]
+            if (len(restored) > self.max_reads or len({_json(q) for q in restored}) != len(restored)
+                    or tuple(restored) != resume_reads):
+                raise ValueError
+        except (TypeError, ValueError):
+            raise ReadRecordError("上次原件读取位置无效或重复，未继续调用模型。") from None
+        for args in restored:
+            await include_page({"read_source": args}, args)
         floor = errors = format_errors = 0
         reason = _thinking_reason(self.thinking, node["node"], packet, required)
         format_only = primary_only = False
@@ -726,17 +759,4 @@ class NodeAuthor:
                         feedback += '如需核对材料，可先单独提交 {"read_source":{"source":""}} 查目录。已查过的页面不要重复查。'
                 messages.append({"role": "user", "content": feedback})
                 continue
-            try:
-                result = await read_source(**args)
-            except TransportError as exc:
-                hint = _query_hint(exc, args)
-                if hint is None:
-                    raise
-                result = {"read_error": hint}
-            seen.add(_json(args))
-            messages.extend(
-                [
-                    {"role": "assistant", "content": _json(candidate)},
-                    {"role": "user", "content": _json({"source_evidence": result})},
-                ]
-            )
+            await include_page(candidate, args)

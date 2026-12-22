@@ -146,7 +146,7 @@ def install(app, service, account, token):
             run_id: str,
             node_id: str,
             worker_id: str,
-            reason: Literal["budget", "model", "repeated", "protocol", "usage_unknown", "window", "context"],
+            reason: Literal["budget", "model", "repeated", "protocol", "usage_unknown", "window", "context", "source_recheck"],
         ) -> dict[str, Any]:
             """仅限已领取任务的常驻 Agent 报告本节点的确定性停点。断线、状态变化或用户操作不能触发。"""
             return await invoke(

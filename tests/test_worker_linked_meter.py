@@ -208,6 +208,148 @@ def test_unconfirmed_usage_blocks_following_worker_and_review(tmp_path, monkeypa
         assert not calls
 
 
+@pytest.mark.parametrize("drop", ["before_settle", "settle", "before_reserve", "read"])
+def test_reconnect_keeps_paid_source_queries_without_copying_evidence(tmp_path,monkeypatch,drop):
+    queries=['{"read_source":{"source":"R1"}}','{"read_source":{"source":"S1","start":6,"limit":2}}']
+    class Pages(Channel):
+        fault=True
+        reads=[]
+        async def __call__(self,name,**kw):
+            if name=="bonus_author_usage" and self.fault:
+                if kw["sequence"]==2 and drop in ("before_settle","settle"):
+                    self.drop=drop
+                if kw["sequence"]==3 and drop=="before_reserve":
+                    self.drop=drop
+            if name=="bonus_read_source":
+                self.reads.append(kw["source"])
+                if self.fault and drop=="read" and kw["source"]=="S1":
+                    raise TransportError("lost")
+                await super().__call__(name,**kw)
+                return {"text":"保密测试原件"+kw["source"]}
+            return await super().__call__(name,**kw)
+
+    channel=Pages(tmp_path)
+    root=tmp_path/"worker"
+    with Journal(root,"abc",90000) as log:
+        author,calls,*_=make_author(monkeypatch,*queries,'{"units":[]}',reserve=log.reserve,settle=log.settle)
+        with pytest.raises(TransportError):
+            asyncio.run(Driver(channel,author,log,poll=0).run())
+        assert len(calls)==2 and log.data["used"]==98
+        assert "保密测试原件" not in log.file.read_text(encoding="utf8")
+    channel.fault=False
+    channel.drop=None
+    with Journal(root,"abc",90000) as log:
+        author,calls,*_=make_author(monkeypatch,'{"units":[]}',reserve=log.reserve,settle=log.settle)
+        result=asyncio.run(Driver(channel,author,log,poll=0).run())
+        assert result["status"]=="STOPPED"
+        assert len(calls)==1 and channel.submits==[{"units":[]}]
+        assert all("保密测试原件"+key in str(calls[0]["messages"]) for key in ("R1","S1"))
+        assert channel.reads[-2:]==["R1","S1"]
+        assert read_meter(channel.path)["used"]==log.data["used"]==147
+        assert not log.data.get("source_reads") and not log.data["reserved"]
+
+
+@pytest.mark.parametrize("change", ["evidence","missing","cancelled","usage","packet","name","identity","limit","coordinate"])
+def test_source_recovery_checks_version_content_and_authority_before_more_spend(tmp_path,monkeypatch,change):
+    class Interrupt(Channel):
+        restarted=False
+        cancelled=False
+        reads=0
+        polls=0
+        async def __call__(self,name,**kw):
+            if name=="bonus_author_usage" and not self.restarted and kw["sequence"]==2:
+                raise TransportError("before next model call")
+            reply=await super().__call__(name,**kw)
+            if name=="bonus_status":
+                reply["agent_dispatch"]=True
+                reply["task"]["cancelled"]=self.cancelled
+                if self.restarted and change=="identity":
+                    reply["node_id"]="next"
+                if self.restarted and change=="usage":
+                    reply["budget"]["unconfirmed_reserved_tokens"]=100
+            if name=="bonus_next_node" and self.restarted:
+                self.polls+=1
+                assert self.polls<=4
+                if change=="packet":reply["packet"]={"updated":True}
+                if change=="name":reply["node"]="another_task"
+                if change=="identity":reply["node_id"]="next"
+            if name=="bonus_read_source":
+                self.reads+=1
+                assert kw["source"]=="S1" and kw["start"]==8
+                if self.restarted:
+                    if change=="evidence":return {"text":"changed"}
+                    if change=="missing":raise TransportError("仅支持本节点原件的 S、T、R 编号。",tool_error=True)
+                    if change=="cancelled":self.cancelled=True
+            return reply
+
+    class Linked(Interrupt):
+        reason=None
+        async def __call__(self,name,**kw):
+            if name=="bonus_worker_pause":
+                self.reason=kw["reason"]
+                return {"accepted":True}
+            if name=="bonus_author_usage":
+                kw.pop("worker_id",None)
+            return await super().__call__(name,**kw)
+
+    channel=Linked(tmp_path)
+    root=tmp_path/"worker"
+    with Journal(root,"abc",90000) as log:
+        author,calls,*_=make_author(monkeypatch,'{"read_source":{"source":"S1","start":8}}','{"units":[]}',
+                                      reserve=log.reserve,settle=log.settle)
+        with pytest.raises(TransportError):
+            asyncio.run(Driver(channel,author,log,poll=0).run())
+        assert len(calls)==1 and log.data["used"]==49 and channel.reads==1
+        if change=="coordinate":
+            damaged=deepcopy(log.data["source_reads"])
+            damaged["pages"][0]["query"]["source"]="../old"
+            log.save(source_reads=damaged)
+    channel.restarted=True
+    with Journal(root,"abc",90000) as log:
+        author,calls,*_=make_author(monkeypatch,'{"units":[]}',reserve=log.reserve,settle=log.settle,
+                                      max_reads=0 if change=="limit" else 6)
+        run=Driver(channel,author,log,poll=0).run()
+        if change in ("packet","name","identity"):
+            assert asyncio.run(run)["status"]=="STOPPED"
+            assert len(calls)==1 and channel.reads==1 and "source_evidence" not in str(calls[0]["messages"])
+            assert not log.data.get("source_reads")
+            return
+        with pytest.raises(Pause) as exc:
+            asyncio.run(run)
+        assert not calls and not channel.submits
+        assert channel.reads==(2 if change in ("missing","evidence","cancelled") else 1)
+        if change in ("missing","evidence"):
+            assert channel.reason=="source_recheck"
+            assert "S1" in str(exc.value) and "8" in str(exc.value)
+        assert read_meter(channel.path)["used"]==log.data["used"]==49
+
+
+@pytest.mark.parametrize("reconciles", [True,False])
+def test_disagreeing_node_ids_cannot_spin_or_charge(tmp_path,monkeypatch,reconciles):
+    class Inconsistent(Channel):
+        polls=0
+        async def __call__(self,name,**kw):
+            reply=await super().__call__(name,**kw)
+            if name=="bonus_next_node":
+                self.polls+=1
+                assert self.polls<=4,"反复领取已被状态接口否认的待办"
+                if not reconciles or self.polls<=2:
+                    reply["node_id"]="stale"
+            return reply
+    channel=Inconsistent(tmp_path)
+    with Journal(tmp_path/"worker","abc",90000) as log:
+        author,calls,*_=make_author(monkeypatch,'{"units":[]}',reserve=log.reserve,settle=log.settle)
+        run=Driver(channel,author,log,poll=0).run()
+        if reconciles:
+            assert asyncio.run(run)["status"]=="STOPPED"
+            assert len(calls)==len(channel.submits)==1
+        else:
+            with pytest.raises(Pause,match="待办编号"):
+                asyncio.run(run)
+            assert not calls and not channel.submits and not channel.messages
+        assert channel.polls==3
+
+
 def test_request_for_source_has_its_own_receipt_and_charge(tmp_path, monkeypatch):
     endpoint = Channel(tmp_path)
     with Journal(tmp_path, "worker", 90000) as journal:

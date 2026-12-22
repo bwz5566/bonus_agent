@@ -238,7 +238,7 @@ def test_worker_pause_cannot_replace_a_submitted_candidate():
     assert len(audit) == 1
 
 
-@pytest.mark.parametrize("reason", ["budget", "model", "repeated", "protocol", "usage_unknown", "window", "context"])
+@pytest.mark.parametrize("reason", ["budget", "model", "repeated", "protocol", "usage_unknown", "window", "context", "source_recheck"])
 def test_worker_pause_reason_has_actionable_diagnosis(reason):
     from bonus_agent.external_author import worker_pause_message
     from bonus_agent.web import current_failure_context

@@ -84,6 +84,9 @@ jobs:
           tests/test_goal_award.py::test_changed_award_formula_or_cache_prevents_publication
           tests/test_goal_award.py::test_award_formulas_preserve_precision_dates_identities_and_group_sums
           tests/test_worker_linked_meter.py::test_cancellation_during_paid_response_closes_without_replaying
+          tests/test_worker_linked_meter.py::test_reconnect_keeps_paid_source_queries_without_copying_evidence
+          tests/test_worker_linked_meter.py::test_source_recovery_checks_version_content_and_authority_before_more_spend
+          tests/test_worker_linked_meter.py::test_disagreeing_node_ids_cannot_spin_or_charge
           tests/test_worker_linked_meter.py::test_journal_retries_only_the_flushed_file_not_the_paid_step
           tests/test_worker_linked_meter.py::test_journal_write_failure_keeps_last_reservation_across_restart
           tests/test_worker_socket.py::test_watcher_recovers_usage_over_mcp_without_starting_a_stopped_case
