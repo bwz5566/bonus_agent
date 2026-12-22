@@ -252,13 +252,18 @@ def test_changed_archive_detail_never_offers_unusable_link(tmp_path):
 
 
 @pytest.mark.parametrize("bad", [
-    "pool", "pending", "person", "version", "pages", "summary_only", "count", "misassigned", None])
+    "pool", "pending", "person", "version", "pages", "summary_only", "count", "misassigned",
+    "swapped_amounts", "swapped_projects", "wrong_role", "dropped_row", "wrong_view", "rows_version", None])
 def test_mcp_transport_checked_against_verified_amounts_and_people(bad):
     individuals = [dict(id=str(i), name=f"员工{i}", amount=str(i), destination="person") for i in range(52)]
     waiting = [dict(id="P", name="留存", amount="2", destination="pending")]
     people = individuals[:3] + waiting + individuals[3:]
-    basis = {"pool": "1328", "totals": {"入账": "1328"}, "projects": {"P": {}}}
-    settlement = dict(people=people, allocated="1326", pending="2", residual="0")
+    projects = [dict(key=f"P{i:03}", amount=p["amount"]) for i, p in enumerate(people)]
+    details = [dict(project=k["key"], person_id=p["id"], name=p["name"], role="分配", raw=p["amount"],
+                    destination=p["destination"]) for k, p in zip(projects, people, strict=True)]
+    basis = {"pool": "1328", "totals": {"入账": "1328"},
+             "projects": {p["key"]: {"alloc": p["amount"]} for p in projects}}
+    settlement = dict(people=people, allocated="1326", pending="2", residual="0", rows=details)
     calls = []
 
     def read(tool, **params):
@@ -266,19 +271,33 @@ def test_mcp_transport_checked_against_verified_amounts_and_people(bad):
         view = params["view"]
         calls.append((view, params.get("offset")))
         if view == "summary":
-            return dict(version="v1", pool="123" if bad == "pool" else "1328", projects=1,
+            return dict(version="v1", pool="123" if bad == "pool" else "1328", projects=len(projects),
                         totals=basis["totals"], summary_only=bad == "summary_only",
                         people_count=53 if bad == "count" else 52, pending_category_count=1, recipient_count=53,
                         settlement=dict(allocated="1326", pending="0" if bad == "pending" else "2", residual="0"))
         offset = params["offset"]
         assert params["limit"] == 50
-        selected = {"people": people, "individuals": individuals, "pending": waiting}[view]
+        selected = {"people": people, "individuals": individuals, "pending": waiting,
+                    "projects": projects, "rows": details}[view]
         rows = [dict(p) for p in selected[offset:offset+50]]
         if bad == "person" and offset:
             rows[-1]["amount"] = "99"
         if bad == "misassigned" and view == "pending":
             rows[0]["destination"] = "person"
-        return dict(version="v2" if bad == "version" else "v1", items=rows, count=len(selected),
+        # Keep all summary totals and person balances intact. Mutate only
+        # the second detail page, where first-page-only checks cannot see it.
+        if offset == 50 and view == "projects" and bad == "swapped_amounts":
+            rows[0]["amount"], rows[1]["amount"] = rows[1]["amount"], rows[0]["amount"]
+        if offset == 50 and view == "rows":
+            if bad == "swapped_projects":
+                rows[0]["project"], rows[1]["project"] = rows[1]["project"], rows[0]["project"]
+            elif bad == "wrong_role":
+                rows[-1]["role"] = "复核"
+            elif bad == "dropped_row":
+                rows.pop()
+        wrong_version = bad == "version" or (bad == "rows_version" and view == "rows" and offset == 50)
+        label = "projects" if bad == "wrong_view" and view == "rows" else view
+        return dict(version="v2" if wrong_version else "v1", view=label, items=rows, count=len(selected),
                     offset=offset, next_offset=50 if len(selected)>50 and not offset and bad != "pages" else None)
 
     if bad:
@@ -287,8 +306,27 @@ def test_mcp_transport_checked_against_verified_amounts_and_people(bad):
     else:
         result = audit._check_result_values(read, "v1", basis, settlement)
         assert result["mcp_people"] == 52 and result["mcp_pending_categories"] == 1
+        assert result["mcp_projects"] == result["mcp_allocation_rows"] == 53
         assert calls == [("summary", None), ("people", 0), ("people", 50),
-                         ("individuals", 0), ("individuals", 50), ("pending", 0)]
+                         ("individuals", 0), ("individuals", 50), ("pending", 0),
+                         ("projects", 0), ("projects", 50), ("rows", 0), ("rows", 50)]
+
+
+def test_summary_only_mcp_still_checks_empty_allocation_list():
+    basis = dict(pool="3", totals={"应计": "3"}, projects={"a": {"alloc": "3"}})
+    settlement = dict(summary_only=True, people=[], rows=[])
+    visited = []
+
+    def call(tool, *, view, version, **params):
+        visited.append(view)
+        if view == "summary":
+            return dict(version=version, pool="3", totals=basis["totals"], projects=1, settlement={},
+                        summary_only=True, people_count=0, pending_category_count=0, recipient_count=0)
+        items = [{"key": "a", "amount": "3"}] if view == "projects" else []
+        return dict(version=version, view=view, offset=0, count=len(items), items=items, next_offset=None)
+
+    result = audit._check_result_values(call, "v1", basis, settlement)
+    assert "rows" in visited and result["mcp_allocation_rows"] == 0
 
 
 def _same_round(tmp_path):

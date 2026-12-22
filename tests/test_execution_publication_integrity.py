@@ -113,6 +113,58 @@ def test_private_staging_file_is_not_moved_into_publication(tmp_path):
     assert {p.name for p in out.iterdir()} == {"result.xlsx", "report.xlsx"}
 
 
+@pytest.mark.skipif(os.name != "nt", reason="Windows file access control")
+def test_published_access_follows_output_directory_and_preserves_prior_file(tmp_path):
+    """A new file ID alone does not prove the web account can read the file."""
+    import subprocess
+    import tempfile
+
+    # Use only disposable files. Return equality flags, never account names
+    # or machine security descriptors in CI output. Do not change any ACLs.
+    def check_policies():
+        shell = Path(os.environ["SystemRoot"]) / "System32/WindowsPowerShell/v1.0/powershell.exe"
+        script = """
+        $ErrorActionPreference = 'Stop'
+        function Read-TestFilePolicy($name) {
+            $acl = [IO.File]::GetAccessControl([IO.Path]::GetFullPath($name))
+            $sddl = $acl.GetSecurityDescriptorSddlForm([Security.AccessControl.AccessControlSections]::Access)
+            # ReplaceFile can mark inheritance as processed (D:AI).
+            # Compare protection and the complete ordered access entries.
+            $first = $sddl.IndexOf('(')
+            if ($first -lt 0) { exit 12 }
+            return $acl.AreAccessRulesProtected.ToString() + $sddl.Substring($first)
+        }
+        if ((Read-TestFilePolicy 'first.xlsx') -ne (Read-TestFilePolicy 'ordinary.xlsx')) { exit 10 }
+        if ((Read-TestFilePolicy 'existing.xlsx') -ne (Read-TestFilePolicy 'original.xlsx')) { exit 11 }
+        """
+        result = subprocess.run([str(shell), "-NoProfile", "-NonInteractive", "-Command", script],
+                                cwd=tmp_path, capture_output=True, timeout=30)
+        assert result.returncode == 0
+
+    (tmp_path / "ordinary.xlsx").write_bytes(b"control")
+    with tempfile.TemporaryDirectory(dir=tmp_path) as directory:
+        stage = Path(directory)
+        # Same-volume renames retain the original staging policy. Keep one
+        # reference and check the other after successful replacement and rollback.
+        for name in ("existing.xlsx", "original.xlsx"):
+            (stage / name).write_bytes(b"old")
+            os.replace(stage / name, tmp_path / name)
+        for payload in (b"approved", b"reject"):
+            files = {name: stage / name for name in ("first.xlsx", "existing.xlsx")}
+            for f in files.values():
+                f.write_bytes(payload)
+            if payload == b"approved":
+                publish_staged(stage, tmp_path, files, lambda: None)
+            else:
+                def reject_new_version():
+                    if (tmp_path / "existing.xlsx").read_bytes() == b"reject":
+                        raise ValueError("postcheck")
+                with pytest.raises(ValueError, match="postcheck"):
+                    publish_staged(stage, tmp_path, files, reject_new_version)
+            assert all((tmp_path / name).read_bytes() == b"approved" for name in files)
+            check_policies()
+
+
 def test_postcheck_must_verify_bytes_and_restore_the_whole_group(tmp_path):
     staged = tmp_path / "candidate"
     staged.mkdir()

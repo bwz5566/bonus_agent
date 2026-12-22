@@ -198,17 +198,33 @@ def _check_result_values(call, version, basis, settlement):
     summary = call("bonus_result", version=version, view="summary")
     if any(k not in summary or summary[k] != v for k, v in expected.items()):
         raise ValueError("MCP 汇总金额、去向、人数或版本与已核验明细不同。")
+    # Count and total alone cannot detect two amounts assigned to the wrong
+    # projects. Derive expected pages from the verified file, not the API.
+    projects = [dict(key=key, amount=item["alloc"]) for key, item in basis["projects"].items()]
+    allocations = settlement["rows"]
+    views = (("people", all_rows), ("individuals", people), ("pending", pending),
+             ("projects", projects), ("rows", allocations))
     # Bound pagination by the verified row count. Always test empty views too.
     size = 50
-    for view, rows in (("people", all_rows), ("individuals", people), ("pending", pending)):
+    pages = 0
+    for view, rows in views:
         for offset in range(0, max(1, len(rows)), size):
             page = call("bonus_result", version=version, view=view, offset=offset, limit=size)
             end = offset + size
-            if (page.get("version") != version or page.get("offset") != offset
-                    or page.get("count") != len(rows) or page.get("items") != rows[offset:end]
-                    or page.get("next_offset") != (end if end < len(rows) else None)):
-                raise ValueError(f"MCP {view} 的姓名、金额、去向、页码或版本与已核验明细不同。")
+            position = f"MCP {view} 第 {offset // size + 1} 页"
+            if (page.get("view") != view or page.get("version") != version or page.get("offset") != offset
+                    or page.get("count") != len(rows) or "next_offset" not in page
+                    or page["next_offset"] != (end if end < len(rows) else None)):
+                raise ValueError(f"{position} 的明细类型、版本、总行数或翻页位置不正确。")
+            items = page.get("items")
+            if not isinstance(items, list) or len(items) != len(rows[offset:end]):
+                raise ValueError(f"{position} 返回的行数与已核验明细不同。")
+            for index, item in enumerate(items, offset):
+                if item != rows[index]:
+                    raise ValueError(f"{position} 的第 {index + 1} 条记录与已核验明细不同，请核对项目、人员、角色和金额。")
+            pages += 1
     return dict(mcp_amounts="MATCH", mcp_projects=expected["projects"],
+                mcp_allocation_rows=len(allocations), mcp_detail_pages=pages,
                 mcp_people=len(people), mcp_pending_categories=len(pending))
 
 
