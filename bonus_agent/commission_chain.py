@@ -54,7 +54,7 @@ def _execution_profile_inputs(mode):
     core = agent.parent / 'bonus_core'
     return [
         Path(__file__), CONFIG, agent / 'commission_sources.py', agent / 'commission_calculation.py',
-        agent / 'commission_export.py', agent / 'commission_report_sources.py',
+        agent / 'commission_export.py', agent / 'commission_report_sources.py', agent / 'adaptive_report_eval.py', core / 'report/xlcalc.py',
         agent / 'commission_revision.py', agent / 'commission_history.py', agent / 'source_workbook.py',
         agent / 'source_formula.py', agent / 'source_months.py', agent / 'material_roles.py',
         agent / 'source_integrity.py', agent / 'infra/atomic.py', agent / 'infra/execution.py',

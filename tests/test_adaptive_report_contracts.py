@@ -439,6 +439,77 @@ def test_export_refuses_a_changed_formula_even_with_a_correct_cache(tmp_path,mon
     assert output.read_bytes()==b'previous approved file'
 
 
+@pytest.mark.parametrize('damage', ['amount','boolean','case','blank','missing','literal_sheet'])
+def test_full_query_and_literal_sheet_readback(tmp_path,monkeypatch,damage):
+    """Correct project totals must not conceal an altered physical query."""
+    from xlsxwriter.worksheet import Worksheet
+    write,write_row=Worksheet.write_formula,Worksheet.write_row
+    changed=[]
+
+    def inject(self,row,col,expr,form=None,value=0):
+        if self.name=='计算查询' and not changed:
+            if damage=='amount' and type(value) is float:
+                changed.append('D2')
+                value+=100
+            elif damage=='boolean' and type(value) is bool:
+                changed.append('D6')
+                value=int(value)
+            elif damage=='case' and value=='Retail':
+                changed.append('D4')
+                value='retail'
+            elif damage=='blank':
+                changed.append('D2')
+                value=''
+            elif damage=='missing':
+                changed.append('D2')
+                return self.write(row,col,value,form)
+        return write(self,row,col,expr,form,value)
+
+    def add_formula(self,row,col,*args,**kwargs):
+        result=write_row(self,row,col,*args,**kwargs)
+        if damage=='literal_sheet' and self.name=='参数与来源' and row==1 and not changed:
+            changed.append('I2')
+            write(self,row,8,'=199+1',None,200)
+        return result
+
+    monkeypatch.setattr(Worksheet,'write_formula',inject)
+    monkeypatch.setattr(Worksheet,'write_row',add_formula)
+    basis,_,state,_=example_report()
+    target=tmp_path/'previous.xlsx'
+    target.write_bytes(b'last reviewed workbook')
+    with pytest.raises(ProgramError) as error:
+        write_adaptive_workbook(target,basis,None,state)
+    expected_sheet='参数与来源' if damage=='literal_sheet' else '计算查询'
+    assert changed and error.value.location==expected_sheet+'!'+changed[0]
+    failure='report_formula_mismatch' if damage in ('missing','literal_sheet') else 'report_formula_cache_mismatch'
+    assert error.value.details['failure_code']==failure and error.value.owner=='export'
+    assert target.read_bytes()==b'last reviewed workbook'
+
+
+def test_written_formulas_read_exact_text_and_types_in_small_chunks():
+    from xml.etree.ElementTree import XMLParser
+    from bonus_agent.adaptive_report_eval import _WrittenFormulas
+    header='<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData>'
+    footer='</sheetData></worksheet>'
+    formula='<c r="A7" t="str"><f>IF(B7&lt;2,"甲&amp;乙","")</f><v>甲&amp;乙</v></c>'
+    row='<row r="7">'+formula+'<c r="B7"><f>2-1</f><v>1.0</v></c><c r="C7"><f>""</f><v></v></c></row>'
+    def check(xml):
+        planned={'A7':('=IF(B7<2,"甲&乙","")','甲&乙'),'B7':('=2-1',1),'C7':('=""','')}
+        parser=XMLParser(target=_WrittenFormulas('明细',planned))
+        for b in (header+xml+footer).encode():
+            parser.feed(bytes([b]))
+        parser.close()
+        assert not planned
+    check(row)
+    for corrupt in (row+row, row.replace(formula,formula+formula), row.replace('B7"','B8"'),
+                    row.replace('<v></v>','<v>0</v>'),row.replace('<v></v>',''),
+                    row.replace('<v>1.0</v>','<v>1.0</v><v>1.0</v>'),row.replace('<v>1.0</v>','<v>NaN</v>'),
+                    row.replace('r="B7"','r="B7" t="str"'),row.replace(formula,''),
+                    row.replace('1.0</v>', '1.0_0</v>'), row.replace('1.0</v>', '１</v>')):
+        with pytest.raises(ProgramError):
+            check(corrupt)
+
+
 @pytest.mark.parametrize('average', [False, True])
 @pytest.mark.parametrize('numbers,method', [
     (['0.0100', '99.99', '-10.2'], 'scaled'),

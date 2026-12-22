@@ -50,6 +50,8 @@ jobs:
           tests/test_adaptive_report_contracts.py::test_exported_equality_obeys_case_and_value_kind
           tests/test_adaptive_report_contracts.py::test_report_formula_does_not_execute_an_inapplicable_branch
           tests/test_adaptive_report_contracts.py::test_export_refuses_a_changed_formula_even_with_a_correct_cache
+          tests/test_adaptive_report_contracts.py::test_full_query_and_literal_sheet_readback
+          tests/test_adaptive_report_contracts.py::test_written_formulas_read_exact_text_and_types_in_small_chunks
           tests/test_adaptive_report_contracts.py::test_range_math_preserves_refunds_precision_and_free_edits
           tests/test_adaptive_report_contracts.py::test_new_report_builder_cannot_reuse_a_receipt_with_stale_formula_rules
           tests/test_adaptive_unit_contracts.py::test_binding_reuses_only_typed_month_literals_and_validates_all_rows

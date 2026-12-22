@@ -562,11 +562,13 @@ def write_adaptive_workbook(path,basis,settlement,state,*,layout=None,record_det
                 else:cache=v
                 nonlocal mandatory_count
                 planned = formula_expected[ws.name]
-                if (r,c) in planned:
-                    raise ProgramError(f'Excel {ws.name}!{get_column_letter(c+1)}{r+1} 重复写入公式',owner='export',kind='check')
-                planned[r,c] = '=' + expr
+                address = get_column_letter(c+1) + str(r+1)
+                if address in planned:
+                    raise ProgramError(f'Excel {ws.name}!{address} 重复写入公式',owner='export',kind='check')
+                expression = '=' + expr
+                planned[address] = (expression, cache)
                 mandatory_count += int(mandatory)
-                ws.write_formula(r,c,planned[r,c],fmt,cache)
+                ws.write_formula(r,c,expression,fmt,cache)
             def metric_value(ws,r,c,expr,raw,loc,fmt=None,*,requirement=None,leaves=None,money_digits=None):
                 nonlocal mandatory_scalar_checks
                 try:
@@ -952,6 +954,7 @@ def write_adaptive_workbook(path,basis,settlement,state,*,layout=None,record_det
                                  '规则适用范围':'独立部门案卷（不共享规则和记忆）' if organization['mode']=='independent' else '本组织专用场景'}
                 vals.update(business_fields)
             for i,(k,v) in enumerate(vals.items(),1):versions.write_row(i,0,[k,str(v)])
+            expected_sheets = [sheet.name for sheet in book.worksheets()]
         # Independent readback of the complete dynamic financial contract.
         cached=load_workbook(target,read_only=True,data_only=True)
         try:
@@ -1041,31 +1044,10 @@ def write_adaptive_workbook(path,basis,settlement,state,*,layout=None,record_det
                         for i,(kind,name,_) in enumerate(personal_cols,1):
                             expected=p['key_values'][name] if kind=='key' else p['metrics'][name]
                             if not _equal(row[i],expected):raise ProgramError(f'Excel人员层 {identity}/{name} 回读不一致',owner='export')
-        finally:cached.close()
-        formulas=load_workbook(target,read_only=True,data_only=False)
-        try:
-            # Compare the actual expressions, including optional calculations
-            # and source queries. A plausible cached amount cannot prove that
-            # Excel will use the intended formula or reference.
+            from bonus_agent.adaptive_report_eval import check_written_formulas
             formula_count = sum(map(len, formula_expected.values()))
-            checked = 0
-            for name, planned in formula_expected.items():
-                for ri, row in enumerate(formulas[name].iter_rows()):
-                    for ci, cell in enumerate(row):
-                        expected = planned.pop((ri,ci), None)
-                        actual = cell.value if cell.data_type == 'f' else None
-                        if actual != expected:
-                            loc = f'{name}!{get_column_letter(ci+1)}{ri+1}'
-                            raise ProgramError(f'Excel {loc} 的公式或引用位置与核验计划不一致，已停止替换原报表。',
-                                owner='export',kind='check',location=loc,
-                                details={'failure_code':'report_formula_mismatch','actual':actual,'expected':expected})
-                        checked += int(expected is not None)
-                if planned:
-                    ri,ci = min(planned)
-                    loc = f'{name}!{get_column_letter(ci+1)}{ri+1}'
-                    raise ProgramError(f'Excel {loc} 缺少已计划的公式，已停止替换原报表。',owner='export',kind='check',
-                        location=loc,details={'failure_code':'report_formula_mismatch','expected':planned[ri,ci]})
-        finally:formulas.close()
+            checked = check_written_formulas(cached, formula_expected, expected_sheets)
+        finally:cached.close()
         target.replace(path)
         return {'format':FORMAT,'formula_count':formula_count,'formula_readback':checked,
                 'decimal_aggregates':decimal_aggregates,'split_aggregates':len(split_totals),

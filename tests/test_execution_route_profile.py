@@ -209,7 +209,10 @@ def test_fixed_and_adaptive_profiles_include_the_same_execution_protections():
     from pathlib import Path
 
     for mode in (chain.MODE, ADAPTIVE_MODE):
-        assert Path(execution.__file__) in chain._execution_profile_inputs(mode)
+        from bonus_agent import adaptive_report_eval
+        from bonus_core.report import xlcalc
+        modules = {Path(m.__file__) for m in (execution, adaptive_report_eval, xlcalc)}
+        assert modules.issubset(chain._execution_profile_inputs(mode))
 
 
 def test_hot_checkpoint_requires_actual_same_financial_and_model_scope():

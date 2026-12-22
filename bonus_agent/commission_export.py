@@ -18,6 +18,7 @@ from openpyxl.utils import get_column_letter
 from bonus_core.engine.run import Result,NodeResult,ENGINE_VERSION
 from bonus_core.engine.commission import ZERO,rounded
 from bonus_agent.recovery import fingerprint
+from bonus_agent.adaptive_report_eval import check_written_formulas
 from bonus_core.report.xlcalc import decimal_range_formula
 from bonus_agent.scenarios.identity import scheme_name
 from bonus_agent.commission_report_sources import build_report_sources, inline_role_slots, REFERENCE_LABELS, REFERENCE_KINDS
@@ -28,6 +29,7 @@ REPORT_FORMAT_VERSION='commission-workpaper-v2'
 
 def report_profile():
     paths=(Path(__file__),Path(__file__).with_name('commission_report_sources.py'),
+           Path(__file__).with_name('adaptive_report_eval.py'),
            Path(__file__).parent.parent/'bonus_core'/'report'/'xlcalc.py')
     return hashlib.sha256(b''.join(p.read_bytes() for p in paths)).hexdigest()
 
@@ -92,41 +94,49 @@ def _checked_people_rows(summary, people):
     return rows
 
 
-def _checked_formula_rows(sheet, expected, *, expressions):
-    """Read a generated sheet once, checking all formula addresses in this view.
-
-    The two views catch different errors. A correct cached number can conceal
-    a wrong row reference, while a correct formula can have a stale cache.
-    An empty result and numeric zero are different financial observations.
-    """
+def _checked_cached_rows(sheet, expected):
+    """Keep Excel's interpreted value types in addition to raw XML checks."""
     seen = 0
     for row_no, cells in enumerate(sheet.iter_rows(), 1):
         for col_no, cell in enumerate(cells, 1):
-            planned = expected.get((row_no, col_no))
+            address = get_column_letter(col_no) + str(row_no)
+            planned = expected.get(address)
             if planned is None:
-                if expressions and cell.data_type == "f":
-                    raise ValueError(f"{sheet.title}!{get_column_letter(col_no)}{row_no} 出现计划外公式")
                 continue
             seen += 1
-            formula, cached = planned
-            actual = cell.value
-            if expressions:
-                valid = cell.data_type == "f" and actual == formula
-            elif cached == "":
-                valid = actual in ("", None)
-            else:
-                valid = cell.data_type != "e" and actual == cached and isinstance(actual, bool) == isinstance(cached, bool)
+            cached, actual = planned[1], cell.value
+            valid = (actual in ("", None) if cached == "" else
+                     cell.data_type != "e" and actual == cached and isinstance(actual, bool) == isinstance(cached, bool))
             if not valid:
-                what = "公式或引用位置" if expressions else "公式保存值"
-                raise ValueError(f"{sheet.title}!{get_column_letter(col_no)}{row_no} 的{what}与本次核算不一致")
-        yield cells
+                raise ValueError(f"{sheet.title}!{address} 的公式保存值与本次核算不一致")
+        yield tuple(cell.value for cell in cells)
     if seen != len(expected):
-        # A truncated worksheet can lack entire rows or columns. Report
-        # the first missing coordinate, without including any source values.
-        for row_no, col_no in sorted(expected):
-            if row_no > sheet.max_row or col_no > sheet.max_column:
-                raise ValueError(f"{sheet.title}!{get_column_letter(col_no)}{row_no} 缺少预期公式单元格")
+        from openpyxl.utils.cell import coordinate_to_tuple
+        for address in expected:
+            row, column = coordinate_to_tuple(address)
+            if row > sheet.max_row or column > sheet.max_column:
+                raise ValueError(f"{sheet.title}!{address} 缺少预期公式单元格")
         raise ValueError(f"{sheet.title} 未完整读回预期的公式单元格")
+
+
+def _require_calculations(plans, row_count, columns, summary, settlement):
+    # Validate mandatory slots independently of the writer's actual calls.
+    # The shared XML pass then proves every planned formula was written.
+    for row in range(2, row_count + 2):
+        for column in columns:
+            address = get_column_letter(column + 1) + str(row)
+            if address not in plans['提成奖核算底稿']:
+                raise ValueError(f'提成奖核算底稿!{address} 必需计算或人员字段缺公式')
+    if any(f'B{row}' not in plans['核算汇总'] for row in range(2, 6)):
+        raise ValueError('Excel 汇总缺公式')
+    if settlement:
+        labels = {'实名人员合计','待分配合计','舍入尾差（不转加个人）','分配合计（含待分配及尾差）','可分配金额核对差额'}
+        checked = {line[0] for row,line in enumerate(summary,1)
+                   if line[0] in labels and f'B{row}' in plans['核算汇总']}
+        if checked != labels:
+            raise ValueError('Excel 人员/待分配合计缺公式')
+        if 'H2' not in plans['角色分配']:
+            raise ValueError('Excel 角色明细缺公式')
 
 
 def write_workbook(path,basis,settlement,specs,state,*,catalog,report_metadata=None):
@@ -186,7 +196,7 @@ def write_workbook(path,basis,settlement,specs,state,*,catalog,report_metadata=N
             def formula(ws,r,c,expr,cached,fmt=None):
                 if isinstance(cached,D):cached=float(cached)
                 if cached is None:cached=''
-                address=(r+1,c+1)
+                address=get_column_letter(c+1)+str(r+1)
                 if address in formula_cells[ws.name]:
                     raise ValueError(f'{ws.name}!{get_column_letter(c+1)}{r+1} 重复写入公式')
                 formula_cells[ws.name][address]=(expr,cached)
@@ -467,14 +477,14 @@ def write_workbook(path,basis,settlement,specs,state,*,catalog,report_metadata=N
                                 ('原正式结果文件指纹',report_metadata.get('source_workbook_sha256','')),
                                 ('原最终财务确认',str(report_metadata.get('source_final_confirmation') or '尚未最终确认'))])
             for i,(name,content) in enumerate(entries,1):versions.write_row(i,0,[name,str(content)[:32000]])
+            expected_sheets = [sheet.name for sheet in book.worksheets()]
         # A formula cache is generated by the deterministic calculation, not
         # by an external spreadsheet program. Check both cached values and
         # existence of formulas before atomic publication.
         book=load_workbook(target,read_only=True,data_only=True)
         try:
             def cached_rows(title):
-                return (tuple(cell.value for cell in row) for row in
-                        _checked_formula_rows(book[title],formula_cells[title],expressions=False))
+                return _checked_cached_rows(book[title],formula_cells[title])
             pr=list(cached_rows('提成奖核算底稿'))[1:]
             for title in formula_cells.keys()-{'提成奖核算底稿','核算汇总','角色分配'}:
                 for _ in cached_rows(title):
@@ -527,28 +537,13 @@ def write_workbook(path,basis,settlement,specs,state,*,catalog,report_metadata=N
                     if not equal(totals_by_label.get(label),amount):raise ValueError(f'Excel 汇总 {label} 回读不同')
             if book['版本与审批']['B2'].value!=(state.get('revision_id') or '初始版本') or book['版本与审批']['B4'].value!=state.get('basis_digest',''):
                 raise ValueError('Excel 核算版本回读不同')
-        finally:book.close()
-        formulas=load_workbook(target,read_only=True,data_only=False)
-        try:
             expected_columns={8,10}|set(range(12,41))|{route_col,match_col}
             if settlement:expected_columns|=set(range(role_start,note_col))|{total_col,check_col}
-            def formula_rows(title):
-                return _checked_formula_rows(formulas[title],formula_cells[title],expressions=True)
-            for title in formula_cells.keys()-{'提成奖核算底稿','核算汇总'}:
-                for _ in formula_rows(title):
-                    pass
-            for n,row in enumerate(formula_rows('提成奖核算底稿'),1):
-                if n==1:continue
-                if any(row[c].data_type!='f' for c in expected_columns):raise ValueError(f'Excel 项目第{n}行必需计算/人员字段缺公式')
-            sum_formula_rows=[tuple(c.value for c in row) for row in formula_rows('核算汇总')]
-            if not all(isinstance(sum_formula_rows[n][1],str) and sum_formula_rows[n][1].startswith('=') for n in range(1,5)):raise ValueError('Excel 汇总缺公式')
-            if settlement:
-                calc_labels={'实名人员合计','待分配合计','舍入尾差（不转加个人）','分配合计（含待分配及尾差）','可分配金额核对差额'}
-                if {row[0] for row in sum_formula_rows if row[0] in calc_labels and isinstance(row[1],str) and row[1].startswith('=')}!=calc_labels:raise ValueError('Excel 人员/待分配合计缺公式')
-                if formulas['角色分配']['H2'].data_type!='f':raise ValueError('Excel 角色明细缺公式')
-        finally:formulas.close()
+            _require_calculations(formula_cells, len(pr), expected_columns, sum_rows, settlement)
+            checked = check_written_formulas(book,formula_cells,expected_sheets)
+        finally:book.close()
         target.replace(path)
-        return {'format':REPORT_FORMAT_VERSION,'export_profile':report_profile(),'verified_formulas':sum(map(len,formula_cells.values())),
+        return {'format':REPORT_FORMAT_VERSION,'export_profile':report_profile(),'verified_formulas':checked,
                 'decimal_aggregates':aggregate_modes['scaled'],'split_aggregates':aggregate_modes['split'],'project_columns':len(headers),'role_slots':len(slots),'reference_records':ref_r-1,'history_month_rows':hist_r-1,'people':len(settlement['people']) if settlement else 0}
     finally:
         target.unlink(missing_ok=True)
