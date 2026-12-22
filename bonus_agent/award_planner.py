@@ -5,7 +5,7 @@ No proposed amount, generated Python or implicit financial choice is accepted.
 """
 from __future__ import annotations
 
-from collections import Counter
+from collections import Counter, defaultdict
 from decimal import Decimal, InvalidOperation
 import json
 
@@ -61,6 +61,23 @@ def _formula_brief(goal):
         schema['metrics']['owner']=dict(label='人员标识', expr='文本标识表达式', sources=['R1'])
         schema['person']='owner'
     return FORMULA.replace('<schema>',json.dumps(schema, ensure_ascii=False, separators=(',', ':'))) + '\n' + INPUT_SCOPE
+
+
+def _output_keys(formula,expected):
+    """Translate only a full list of goal labels with a unique metric for each."""
+    outputs,metrics=formula.get('outputs'),formula.get('metrics')
+    if (not isinstance(metrics,dict) or not isinstance(outputs,list) or not outputs
+            or not all(isinstance(v,str) and v not in metrics for v in outputs)
+            or Counter(outputs)!=Counter(expected)):
+        return None
+    by_label=defaultdict(list)
+    for key,metric in metrics.items():
+        if isinstance(metric,dict) and isinstance(metric.get('label'),str):
+            by_label[metric['label']].append(key)
+    if any(len(by_label[v])!=1 for v in outputs):
+        return None
+    keys=[by_label[v][0] for v in outputs]
+    return keys if formula.get('person') not in keys else None
 
 
 def _population_evidence(original, basis, examples):
@@ -465,6 +482,12 @@ class AwardPlanner:
                 result=self._local_columns(result)
                 if record.get('input')!=digest or record.get('result') is None:
                     result=attach_award_units(result)
+            elif stage=='formula' and (record.get('input')!=digest or record.get('result') is None):
+                if keys:=_output_keys(result,data.get('goal',{}).get('outputs',[])):
+                    self.event('award/formula/指标对应',True,dict(
+                        message='奖金项名称与计算指标逐项唯一对应，使用对应的变量名继续试算。',
+                        mapping=dict(zip(result['outputs'],keys))))
+                    result={**result,'outputs':keys}
             validated=validate(result)
             if repair.get('evidence')==self.ev.key and repair.get('counterexample',{}).get('status')=='REVISE':
                 previous=repair.get('previous') or {}

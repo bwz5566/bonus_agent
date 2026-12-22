@@ -74,6 +74,47 @@ def launch(tmp_path,script):
     return run,out
 
 
+@pytest.mark.parametrize('mode',['direct','summary'])
+def test_unique_output_labels_are_bound_once_and_still_reviewed(tmp_path,mode):
+    class ByLabel(Script):
+        def respond(self,node,data):
+            result=super().respond(node,data)
+            if node=='award/formula':
+                result['metrics']['award']['expr']='S1.B * 0.1'
+                result['outputs']=['试制奖金']
+            if node=='basis_review':
+                self.reviewed=data['formula']['outputs']
+            return result
+    script=ByLabel(mode)
+    run,out=launch(tmp_path,script)
+    assert run().status=='AWAITING_TOTAL_CONFIRMATION'
+    assert script.reviewed==['award']
+    assert all(script.calls.count(n)==1 for n in ['award/formula','award/coverage','basis_review'])
+    state=revision.state_of(cs.load_case(out))
+    assert state['award_steps']['formula']['result']['outputs']==['award']
+    assert state['adaptive_basis_contract']['parts']['formula']['outputs']==['award']
+    events=[e for e in state['events'] if e['node']=='award/formula/指标对应']
+    assert len(events)==1 and events[0]['result']['mapping']=={'试制奖金':'award'}
+    assert not [e for e in state['events'] if e['node'].endswith('/纠正')]
+
+
+def test_output_labels_require_a_complete_unambiguous_match():
+    from bonus_agent.award_planner import _output_keys
+    metrics={'a':{'label':'甲包'},'b':{'label':'乙包'},'pool':{'label':'基数'}}
+    candidate=dict(outputs=['乙包','甲包'],metrics=metrics)
+    assert _output_keys(candidate,['甲包','乙包'])==['b','a']
+    assert candidate['outputs']==['乙包','甲包']
+    for changes in [
+        {'outputs':['a','b']},{'outputs':['甲包','甲包']},{'outputs':['甲包','基数']},
+        {'outputs':['甲包','乙包 ']},{'outputs':['甲包']},{'outputs':['乙包','a']},
+        {'outputs':[['甲包'],'乙包']},{'outputs':None},{'person':'a'},
+        {'metrics':{**metrics,'extra':{'label':'甲包'}}},
+        {'metrics':{**metrics,'甲包':{'label':'别的费用'}}},
+        {'metrics':{**metrics,'a':None}},{'metrics':None},
+    ]:
+        assert _output_keys({**candidate,**changes},['甲包','乙包']) is None
+
+
 def test_award_preview_covers_its_own_formula_renderer(monkeypatch):
     from bonus_agent import adaptive_export,commission_report,award_planner
     state={'adaptive_basis_contract':{'native':award_planner.VERSION}}
