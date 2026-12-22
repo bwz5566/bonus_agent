@@ -133,6 +133,18 @@ def _diagnostic_parts(name, packet):
     return failure, details, code
 
 
+def _bound_award_formula(data):
+    """Route by the planner's verified main table and grain, never by optional previews."""
+    binding, profile = data.get("binding"), data.get("profile")
+    if not isinstance(binding, dict) or not isinstance(profile, dict):
+        return False
+    main, keys, tables = binding.get("main"), binding.get("keys"), binding.get("bindings")
+    return (isinstance(main, str) and bool(main) and isinstance(tables, dict) and main in tables
+            and isinstance(keys, list) and bool(keys) and all(isinstance(k, str) and k for k in keys)
+            and profile.get("main") == main and profile.get("keys") == keys
+            and type(profile.get("rows")) is int and profile["rows"] >= 0)
+
+
 def _thinking_reason(mode, name, packet, required):
     if mode == "off" or packet.get("current_node", name) != name:
         return None
@@ -166,8 +178,7 @@ def _thinking_reason(mode, name, packet, required):
                 and "previous" in repair and isinstance(repair.get("counterexample"), dict)
                 and repair["counterexample"]):
             return "award_correction"
-        if (mode == "adaptive" and name == "award/formula"
-                and {"binding", "selected", "profile"} <= data.keys()):
+        if mode == "adaptive" and name == "award/formula" and _bound_award_formula(data):
             return "award_formula"
     if (re.fullmatch(r"adaptive/rule_ownership/[^/]+", name)
             and {"failed_phase", "concrete_failure", "missing_rules", "phase_boundaries"} <= data.keys()):

@@ -192,6 +192,55 @@ def test_feedback_keeps_expression_paths_but_never_filesystem_paths():
         assert "path" not in _clean({"path": path})
 
 
+def test_watcher_does_not_lose_a_new_run_while_returning_a_receipt(tmp_path, monkeypatch):
+    from bonus_agent import agent_worker as mod
+    from types import SimpleNamespace
+
+    url = "http://127.0.0.1:8080/mcp"
+    cid = "a" * 12
+    folder = tmp_path / mod.digest(url)[:24]
+    folder.mkdir()
+    (folder / (cid + ".json")).write_text("{}", encoding="utf8")
+    actions = []
+
+    class End(Exception):
+        pass
+
+    class Queue:
+        def __init__(self, url, **kw):
+            self.url = url
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *a):
+            pass
+
+        async def call(self, name):
+            assert name == "bonus_worker_jobs"
+            if "attached" in actions:
+                raise End
+            return {"cases": [{"case_id": cid, "run_id": "new"}] if actions else []}
+
+    async def returned(*args):
+        actions.append("settling")
+        await asyncio.sleep(0.06)
+        actions.append("settled")
+
+    async def run(_, case, run_id):
+        assert case == cid and run_id == "new"
+        actions.append("attached")
+        return "OK"
+
+    monkeypatch.setattr(mod, "MCPTransport", Queue)
+    monkeypatch.setattr(mod, "_return_receipt", returned)
+    monkeypatch.setattr(mod, "safe_session", run)
+    args = SimpleNamespace(url=url, allow_lan=False, state_dir=tmp_path, poll=0.01)
+    with pytest.raises(End):
+        asyncio.run(asyncio.wait_for(mod.watch(args), 3))
+    assert actions == ["settling", "settled", "attached"]
+
+
 def test_watch_rediscovers_disconnected_but_not_declined_job(monkeypatch):
     from bonus_agent import agent_worker as mod
     from types import SimpleNamespace

@@ -70,6 +70,31 @@ def test_scheme_scoped_confirmation_requires_current_global_opinion_and_matching
         obj[field] = original
 
 
+def test_external_pending_service_receipt_prevents_web_approval_and_launch(env):
+    import json
+    from tests.test_staged_workflow import make_workspace, reviewed, save_staged_case
+    from bonus_agent.recovery import fingerprint
+    from bonus_agent import case
+
+    app, store, _, client, _ = env
+    response = post(client, store, '/cases', {'name':'待核对用量','scenario':'other_bonus','award_target':'季度奖'})
+    cid = response.headers['location'].split('/')[-1].split('?')[0]
+    store.save_meta(cid, dict(store.meta(cid), controller='external'))
+    directory = store.dir(cid)
+    workspace = reviewed(make_workspace(directory / 'materials'))
+    save_staged_case(workspace, directory / 'out')
+    ledger = directory / '.model_budget' / 'usage.json'
+    ledger.parent.mkdir(exist_ok=True)
+    ledger.write_text(json.dumps(dict(version=1, actual_used_tokens=600, inflight_reserved_tokens=0,
+                                      unconfirmed_reserved_tokens=2100)), encoding='utf8')
+    page = as_(client, 'bob').get(f'/cases/{cid}').text
+    assert '2,100' in page and '账单' in page and '确认本版本总额并继续人员分配' not in page
+    args = {'scheme':'S','digest':fingerprint(workspace.workflow['basis']['S'])}
+    reply = post(client, store, f'/cases/{cid}/confirm-totals', args, user='bob')
+    assert reply.status_code == 409 and '核算服务' in reply.text
+    assert not app.state.runner.jobs and not case.load_case(directory / 'out').get('total_confirmations')
+
+
 @pytest.mark.parametrize('saved_wait', [False, True])
 def test_staged_total_confirmation_requires_role_csrf_and_current_digest(env, monkeypatch, saved_wait):
     from tests.test_staged_workflow import make_workspace,reviewed,save_staged_case

@@ -74,6 +74,59 @@ async def approve_synthetic_preview(web, path):
     assert response.status_code == 303
 
 
+def test_watcher_recovers_usage_over_mcp_without_starting_a_stopped_case(tmp_path, monkeypatch, serve):
+    monkeypatch.setenv("BONUS_AGENT_DISPATCH", "1")
+    app, key = setup_case(tmp_path, Script("direct"))
+    monkeypatch.setenv("BONUS_MCP_TOKEN", key)
+    url = serve(app)
+    args = Obj(url=url, allow_lan=False, state_dir=tmp_path / "worker", author_limit=300000, poll=0.05)
+    monkeypatch.setattr(agent_worker, "build_author", lambda *_: pytest.fail("no model on receipt repair"))
+
+    async def check():
+        cid, run = await launch(url, sources(tmp_path))
+        job = app.state.runner.jobs[cid]
+        try:
+            async with MCPTransport(url) as client:
+                node = await client.call("bonus_next_node", case_id=cid, run_id=run, worker_id="a" * 32)
+                entry = dict(ledger_id="b" * 32, sequence=1, stage="reserve", run_id=run,
+                             node_id=node["node_id"], reserved=2000, used=0)
+                await client.call("bonus_author_usage", case_id=cid, worker_id="a" * 32, **entry)
+                await client.call("bonus_stop", case_id=cid, run_id=run)
+                await asyncio.to_thread(job.thread.join, 30)
+                assert not job.thread.is_alive() and not (await client.call("bonus_worker_jobs"))["cases"]
+                before = await client.call("bonus_status", case_id=cid)
+                folder = args.state_dir / agent_worker.digest(client.url)[:24]
+                with agent_worker.Journal(folder, cid, args.author_limit) as journal:
+                    journal.save(meter=dict(entry, stage="settle", used=270, reserved=0),
+                                 used=270, reserved=0, owe_settlement=True)
+                done = asyncio.Event()
+
+                def observe(**msg):
+                    if msg.get("status") == "RECEIPT_RETURNED":
+                        done.set()
+
+                monkeypatch.setattr(agent_worker, "event", observe)
+                daemon = asyncio.create_task(agent_worker.watch(args))
+                try:
+                    await asyncio.wait_for(done.wait(), timeout=20)
+                finally:
+                    daemon.cancel()
+                    await asyncio.gather(daemon, return_exceptions=True)
+                after = await client.call("bonus_status", case_id=cid)
+                assert before["status"] == after["status"] == "STOPPED"
+                assert before["version"] == after["version"] and after["task"]["run_id"] == run
+                assert before["budget"]["author_meter"]["reserved"] == 2000 and before["launch_blocked"]
+                assert after["budget"]["author_meter"]["used"] == 270
+                assert after["budget"]["author_meter"]["reserved"] == 0 and not after.get("launch_blocked")
+                assert not journal.read()["owe_settlement"] and "bonus_resume" in after["next_action"]
+        finally:
+            if job.thread.is_alive():
+                job.cancel = True
+                await asyncio.to_thread(job.thread.join, 10)
+
+    asyncio.run(check())
+
+
 @pytest.mark.parametrize("mode", ["daemon", "single-follow", "start-and-stay"])
 def test_watch_across_review_and_web_approval(tmp_path, monkeypatch, serve, mode):  # noqa: F811
     dispatch, stay = mode == "daemon", mode == "start-and-stay"

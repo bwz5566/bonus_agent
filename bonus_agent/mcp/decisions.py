@@ -64,6 +64,10 @@ def _current(cases, cid, meta, roles):
         )
     else:
         raise ValueError("没有待确认的业务问题或总额，请先查询最新进度。")
+    if status.get("launch_blocked"):
+        # Bind the action to its actual effect. A hold clearing while the user
+        # is reading a save-only prompt must not authorize a paid launch.
+        card["launch_notice"] = status["launch_notice"]
     card = json.loads(json.dumps(card, ensure_ascii=False, default=str))
     card["receipt"] = fingerprint(card)
     return card
@@ -145,6 +149,8 @@ def decide(cases, data):
                 return card
             if data.get("action") != "commit" or data.get("receipt") != card["receipt"]:
                 raise ValueError("材料、问题或金额版本已变化，请重新核对。")
+            if card["kind"] == "total" and card.get("launch_notice"):
+                raise ValueError(card["launch_notice"])
             if card["kind"] == "answer":
                 qid = card["question_id"]
                 choice = data.get("choice")
@@ -168,6 +174,9 @@ def decide(cases, data):
                     return dict(
                         case_id=cid, status="NEEDS_CONFIRMATION", saved=True, pending=card["remaining"]
                     )
+                if card.get("launch_notice"):
+                    return dict(case_id=cid, status="READY_TO_RESUME", saved=True, launch_blocked=True,
+                                message="答复已保存。" + card["launch_notice"])
         if card["kind"] == "total":
             job = cases.service.runner.start_confirmation(cid, user, card["scheme"], card["digest"])
         else:

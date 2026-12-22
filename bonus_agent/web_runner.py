@@ -12,7 +12,7 @@ from typing import Callable, Iterable, TYPE_CHECKING
 from bonus_agent import case as cs
 from bonus_agent.adaptive_limits import DEFAULT_MODEL_STEPS, MAX_STEP_CONTINUATIONS, DEFAULT_JOB_SECONDS
 from bonus_agent.case_preflight import check_period_files, settings_explanation
-from bonus_agent.case_service import effective_settings, pending_author_notice, pending_materials, save_job
+from bonus_agent.case_service import effective_settings, pending_launch_notice, pending_materials, read_case_budget, save_job
 from bonus_agent.commission_revision import now
 from bonus_agent.failure import retryable, to_text
 from bonus_agent.material_roles import (active_material_paths, material_role_report,
@@ -179,17 +179,20 @@ class Runner:
                 raise RuntimeError("这个案卷正在运行，请等本轮结束")
             # Do this before replacing task.json, also for a browser retry
             # or chat instruction while the last worker is settling a call.
-            from bonus_agent.author_meter import read_meter
+            meta = self.store.meta(cid)
             try:
-                notice = pending_author_notice(read_meter(self.store.dir(cid) / ".model_budget" / "author.json"))
+                budget = read_case_budget(self.store.dir(cid), self.token_limit(cid))
+                notice = pending_launch_notice(budget, external=meta.get("controller") == "external")
             except ValueError as exc:
                 raise RuntimeError(str(exc)) from exc
+            except OSError as exc:
+                raise RuntimeError("无法读取本案用量记录，未启动新任务。") from exc
             if notice:
                 raise RuntimeError(notice)
-            if phase == 'calculation' and pending_materials(self.store.dir(cid), self.store.meta(cid)) is not None:
+            if phase == 'calculation' and pending_materials(self.store.dir(cid), meta) is not None:
                 raise RuntimeError("请先核对本批材料清单并确认已传齐。未启动核算。")
             job = Job(cid, user, phase=phase, message=message)
-            if self.store.meta(cid).get('controller') == 'external':
+            if meta.get('controller') == 'external':
                 from bonus_agent.external_author import NodeChannel
                 if not getattr(self, 'agent', None):
                     raise RuntimeError('未启用 MCP，请先切换到网页编制。')

@@ -92,6 +92,36 @@ def test_signed_suggestion_is_display_only_and_never_becomes_an_answer(bridge):
     assert "agent_suggestion" not in bridge.preview()
 
 
+def test_signed_answer_is_saved_without_relaunch_when_review_bill_is_missing(bridge):
+    store = bridge.cases.store
+    meta = store.meta(bridge.cid)
+    store.save_meta(bridge.cid, dict(meta, controller="external"))
+    ledger = bridge.root / ".model_budget" / "usage.json"
+    ledger.parent.mkdir(exist_ok=True)
+    saved = json.dumps(dict(version=1, actual_used_tokens=900, unconfirmed_reserved_tokens=1200,
+                            inflight_reserved_tokens=0))
+    ledger.write_text(saved, encoding="utf8")
+    first, _ = bridge.act("1", True)
+    assert json.loads(first)["pending"] == 1
+    reply, events = bridge.act("2", True)
+    assert "账单" in events[-1]["data"]["message"] and "保存后继续核算" not in str(events)
+    result = json.loads(reply)
+    assert result["saved"] and result["status"] == "READY_TO_RESUME" and "未启动" in result["message"]
+    assert [q["answer"] for q in load_questions(bridge.root / "out")] == ["按月", "年度名单"]
+    assert not bridge.cases.service.runner.jobs and ledger.read_text("utf8") == saved
+
+
+def test_held_total_never_offers_a_paid_approval(bridge, monkeypatch):
+    async def request(valves, uid, cid, action, **fields):
+        assert action == "preview"
+        return dict(name="虚构", period="2026-09", receipt="none", kind="total",
+                    launch_notice="核算服务 1,200 tokens，需核对账单。")
+
+    monkeypatch.setattr(plugin, "_request", request)
+    result, events = bridge.act()
+    assert "未提交总额确认" in result and "1,200" in result and events == []
+
+
 def test_only_current_shared_case_first_question_and_current_version(bridge):
     bridge.suggest("第二题建议", "q2")
     assert "agent_suggestion" not in bridge.preview()

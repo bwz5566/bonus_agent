@@ -45,7 +45,7 @@ from bonus_agent import commission_revision as cr
 from bonus_agent.failure import diagnosis_items, explain as explain_failure, retryable, to_text
 from bonus_agent.case_service import (
     CaseService, effective_settings, save_job, WEB_CASE_SCENARIOS,
-    stopped_round, pending_author_notice,
+    stopped_round, pending_launch_notice,
     safe_name, norm_period, load_questions, _waiting_questions, inactive_question, pending_materials,
 )
 from bonus_agent.case_preflight import PeriodMaterialChanged, check_period_files, settings_explanation
@@ -710,6 +710,12 @@ def create_app(root: str | Path, llm_factory: Callable[[], object], *, max_paral
             reports=reports_for_case(out,case)
             preferred_report=next((entry for entry in reports if entry['current'] and not current_issue and not delivery_issue),None)
         upload_pending = None if role_wait or busy else pending_materials(d, m)
+        launch_notice = ""
+        if not busy and last.get("status") != "OK":
+            try:
+                launch_notice = pending_launch_notice(service.budget(cid), external=external)
+            except (OSError, ValueError):
+                launch_notice = "暂时无法核对上次用量，请先检查用量记录。"
         resume_version = None
         action = ''
         if busy:
@@ -743,6 +749,10 @@ def create_app(root: str | Path, llm_factory: Callable[[], object], *, max_paral
                     action += form(f'/cases/{cid}/period', f"<input type='hidden' name='period' value='{e(declared[0])}'><input type='hidden' name='adopt_period' value='{e(settings_report['signature'])}'><button>采用材料中的核算期间（{e(declared[0])}）</button>", csrf)
                 if settings_report['selected']:
                     action += form(f'/cases/{cid}/run', f"<input type='hidden' name='confirm_period' value='{e(settings_report['signature'])}'><button>确认按当前期间核算</button>", csrf)
+        elif launch_notice:
+            action = f"<p class='warn'>{e(launch_notice)}</p>"
+            if waiting_questions:
+                action += '<p>可以先<a href="#questions">保存业务答复</a>，无需重复填写。</p>'
         elif progress and editor:
             action = form(f'/cases/{cid}/run', '<button>从已保存的进度继续核算</button>', csrf)
         elif fixed_saved and fixed_saved.get('status')=='AWAITING_TOTAL_CONFIRMATION' and not current_issue:
@@ -759,16 +769,9 @@ def create_app(root: str | Path, llm_factory: Callable[[], object], *, max_paral
             else:
                 action = f'<p>有 {len(waiting_questions)} 个待回答事项。<a href="#questions">查看问题和材料依据</a>，全部答完后可以直接继续核算。</p>'
         elif stopped and editor and not waiting_questions:
-            try:
-                notice = pending_author_notice(service.budget(cid).get("author_meter"))
-            except (OSError, ValueError):
-                notice = "暂时无法核对上次用量，请先检查用量记录。"
-            if notice:
-                action = f"<p class='warn'>{e(notice)}</p>"
-            else:
-                action = form(f'/cases/{cid}/run', '<button>从已保存的进度继续核算</button>', csrf)
-                if fixed_saved:
-                    resume_version = service.version(cid)
+            action = form(f'/cases/{cid}/run', '<button>从已保存的进度继续核算</button>', csrf)
+            if fixed_saved:
+                resume_version = service.version(cid)
         elif editor and failed:
             repeated=bool(failure_view and (failure_view.get('diagnosis') or {}).get('retry_blocked'))
             button='检查修复版本后续跑' if repeated else '重试'
@@ -834,7 +837,7 @@ def create_app(root: str | Path, llm_factory: Callable[[], object], *, max_paral
                     qid, suggestion_text = suggestion
                     parts.append(f"<section><h2>Agent 对问题 {e(qid)} 的建议</h2>"
                                  f"<p>{e(suggestion_text)}</p><p>请核对原件，在下方问题中亲自选择。尚未采纳。</p></section>")
-        if not job and service.task(cid).get('status')=='interrupted' and last.get('status') not in ('OK','AWAITING_TOTAL_CONFIRMATION'):
+        if not job and not launch_notice and service.task(cid).get('status')=='interrupted' and last.get('status') not in ('OK','AWAITING_TOTAL_CONFIRMATION'):
             parts.append('<section class="warn">上次任务意外中断。可从已保存的进度继续，无需重新建案。</section>')
         roles_section=material_roles_section(cid,d,roles,csrf,editor)
         if roles_section:parts.append(roles_section)
@@ -842,7 +845,7 @@ def create_app(root: str | Path, llm_factory: Callable[[], object], *, max_paral
         # Approval is the primary next action, not buried under revision forms,
         # logs and historical downloads. Viewers can see exactly why it is disabled.
         if not settings_wait and not role_wait and not progress:
-            parts.append(basis_confirmation_section(cid,out,case,csrf,approver,busy,current_issue,pending=pending_confirmations))
+            parts.append(basis_confirmation_section(cid,out,case,csrf,approver,busy,current_issue,pending=pending_confirmations,launch_notice=launch_notice))
             if not current_issue:
                 parts.append(analysis_section(cid,fixed_saved,csrf))
         # Fixed-chain progress uses actual per-node receipts, not number of
@@ -971,7 +974,7 @@ def create_app(root: str | Path, llm_factory: Callable[[], object], *, max_paral
                 body+=f"<details><summary>历史答复与撤回记录（{len(history_items)} 项）</summary>{history_help}{''.join(history_items)}</details>"
             if (editor or (fixed_saved and approver)) and not busy:
                 buttons = "<button>保存本次答复</button>"
-                if editor and waiting_questions and last.get('status') == 'NEEDS_CONFIRMATION' and not progress:
+                if editor and waiting_questions and last.get('status') == 'NEEDS_CONFIRMATION' and not progress and not launch_notice:
                     buttons += " <button name='resume' value='1'>保存答复并继续核算</button>"
                 if answer_version:
                     body += f"<input type='hidden' name='answer_version' value='{answer_version}'>"
@@ -1222,6 +1225,13 @@ def create_app(root: str | Path, llm_factory: Callable[[], object], *, max_paral
         for qid in done:
             q = next(q for q in qs if q["id"] == qid)
             store.audit(cid, u["display"], "答复问题", question=qid, answer=q["answer"])
+        if done:
+            try:
+                notice = pending_launch_notice(service.budget(cid), external=store.meta(cid).get("controller") == "external")
+            except (OSError, ValueError):
+                notice = "暂时无法核对上次用量，请先检查用量记录。"
+            if notice:
+                return back(cid, f"已保存 {len(done)} 个答复。{notice}")
         if resume and done:
             if remaining:
                 return back(cid, f"已保存 {len(done)} 个答复，还有 {len(remaining)} 个问题需要回答。")

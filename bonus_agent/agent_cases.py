@@ -14,7 +14,7 @@ from bonus_agent.case_service import (
     _waiting_questions,
     material_inventory,
     norm_period,
-    pending_author_notice,
+    pending_launch_notice,
     pending_materials,
     stopped_round,
 )
@@ -573,16 +573,18 @@ class AgentCases:
         }.get(state, "从当前材料和已保存的节点开始或继续。")
         if state == "STOPPED":
             result["stop_reason"] = "user_request"
-            next_action = "已按要求停止，进度已保存。" + (
-                pending_author_notice(result["budget"].get("author_meter"))
-                or "只有用户明确要求继续时，才用当前版本调用 bonus_resume。"
-            )
+            next_action = "已按要求停止，进度已保存。只有用户明确要求继续时，才用当前版本调用 bonus_resume。"
         if state == "OK":
             result["delivery"] = self.service.delivery(cid, obj, version=result["version"])
             if result["delivery"]["status"] == "UNVERIFIED":
                 next_action = "核算已完成，交付文件暂不可用。" + result["delivery"]["message"]
         if result["chat_decisions"] and state in ("NEEDS_CONFIRMATION", "AWAITING_TOTAL_CONFIRMATION"):
             next_action = "调用 bonus_user_decision 请用户在聊天中亲自确认，也可在网页处理。"
+        if state != "OK":
+            notice = pending_launch_notice(result["budget"], external=result["controller"] == "external")
+            if notice:
+                result.update(launch_blocked=True, launch_notice=notice)
+                next_action = (next_action + "可先保存答复。" if state == "NEEDS_CONFIRMATION" else "") + notice
         return dict(result, status=state, next_action=next_action)
 
     def status(self, cid):
@@ -633,7 +635,7 @@ class AgentCases:
                 )
                 if status["status"] not in allowed or status.get("pending"):
                     raise ValueError(status["next_action"])
-                if notice := pending_author_notice(status["budget"].get("author_meter")):
+                if notice := pending_launch_notice(status["budget"], external=status["controller"] == "external"):
                     raise ValueError(notice)
                 if status["budget"].get("combined", {}).get("remaining") == 0:
                     raise ValueError("编制和核算服务合计可用额度已用完，请先核对本案用量。")

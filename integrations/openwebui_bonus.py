@@ -1,7 +1,7 @@
 """
 title: 奖金核算用户确认
 description: 从奖金服务获取当前问题或总额，只提交聊天用户亲自核对的决定。
-version: 1.1.0
+version: 1.1.1
 requirements: httpx
 """
 
@@ -143,6 +143,8 @@ class Tools:
             card = await _request(self.valves, uid, case_id, "preview")
             heading = f"{card['name']} · {card['period']} · {case_id}"
             commit = dict(receipt=card["receipt"])
+            if card["kind"] == "total" and card.get("launch_notice"):
+                return f"{heading}\n本次未提交总额确认。{card['launch_notice']}"
             if card["kind"] == "answer":
                 options = card["options"]
                 parts = [heading, card["text"]]
@@ -202,6 +204,8 @@ class Tools:
                     if card["remaining"]
                     else "保存后继续核算，可能产生模型费用。"
                 )
+                if not card["remaining"] and card.get("launch_notice"):
+                    action = "本次只保存答复。" + card["launch_notice"]
                 prompt = f"{heading}\n{card['text']}\n\n你填写的口径　{answer}\n{action}"
                 title = "确认这条业务答复"
             elif card["kind"] == "total":

@@ -147,6 +147,52 @@ def pending_author_notice(meter):
             "请等原编制进程回传用量。若一直没有回执，请先核对账单。")
 
 
+def pending_launch_notice(budget, *, external):
+    """Check an idle case only. A live job owns its outstanding model calls."""
+    notice = pending_author_notice(budget.get("author_meter"))
+    if notice or not external:
+        return notice
+    # An external author cannot reserve against an unsettled service call.
+    # Refuse before replacing task.json, not after paying for another review.
+    held = budget.get("inflight_reserved_tokens", 0) + budget.get("unconfirmed_reserved_tokens", 0)
+    if not held:
+        return ""
+    return (f"核算服务上次请求还有 {held:,} tokens 预留未结算。"
+            "这是预估用量，实际扣费还不清楚。请核对服务商账单和本案用量，结清后再继续。"
+            "已保存的计算进度不变，未启动新任务。")
+
+
+def read_case_budget(directory: Path, limit):
+    # Read only. RunBudget.for_case performs recovery writes and belongs to the runner.
+    path = directory / ".model_budget" / "usage.json"
+    report = dict(limit=limit)
+    if path.is_file():
+        values = json.loads(path.read_text(encoding="utf8"))
+        keys = ("actual_used_tokens", "unconfirmed_reserved_tokens", "inflight_reserved_tokens")
+        if not isinstance(values, dict) or type(values.get("version")) is not int or values["version"] != 1 or any(
+            type(values.get(k)) is not int or values[k] < 0 for k in keys
+        ):
+            raise ValueError("用量账本异常，暂不能自动重试。")
+        report.update({k: values[k] for k in keys})
+        if limit is not None:
+            report["remaining"] = max(0, limit - sum(values[k] for k in keys))
+    from bonus_agent.author_meter import read_meter, view_meter
+    record = read_meter(path.with_name("author.json"))
+    if record:
+        if not path.is_file():
+            raise ValueError("缺少核算服务用量记录，无法核对编制与复核合计。")
+        # Keep remaining server-only for earlier workers. It is not an
+        # allowance on top of the author's usage.
+        report["author_meter"] = view_meter(record)
+        report["combined"] = dict(
+            actual_used_tokens=report["actual_used_tokens"] + record["used"],
+            reserved_tokens=report["unconfirmed_reserved_tokens"] + report["inflight_reserved_tokens"] + record["reserved"],
+            remaining=None if limit is None else max(0, report["remaining"] - record["used"] - record["reserved"]),
+            includes_chat=False,
+        )
+    return report
+
+
 def material_inventory(directory: Path) -> list[dict]:
     """The same active inputs as the runner, without isolated reference answers."""
     from bonus_agent.material_roles import active_material_paths
@@ -367,35 +413,7 @@ class CaseService:
         return job_state(job) if job else read_job(self.store, cid)
 
     def budget(self, cid):
-        # Read only. RunBudget.for_case performs recovery writes and belongs to the runner.
-        path = self.store.dir(cid) / ".model_budget" / "usage.json"
-        limit = self.runner.token_limit(cid)
-        report = dict(limit=limit)
-        if path.is_file():
-            values = json.loads(path.read_text(encoding="utf8"))
-            keys = ("actual_used_tokens", "unconfirmed_reserved_tokens", "inflight_reserved_tokens")
-            if values.get("version") != 1 or any(
-                type(values.get(k)) is not int or values[k] < 0 for k in keys
-            ):
-                raise ValueError("用量账本异常，暂不能自动重试。")
-            report.update({k: values[k] for k in keys})
-            if limit is not None:
-                report["remaining"] = max(0, limit - sum(values[k] for k in keys))
-        from bonus_agent.author_meter import read_meter, view_meter
-        record = read_meter(path.with_name("author.json"))
-        if record:
-            if not path.is_file():
-                raise ValueError("缺少核算服务用量记录，无法核对编制与复核合计。")
-            # Keep remaining server-only for earlier workers. It is not an
-            # allowance on top of the author's usage.
-            report["author_meter"] = view_meter(record)
-            report["combined"] = dict(
-                actual_used_tokens=report["actual_used_tokens"] + record["used"],
-                reserved_tokens=report["unconfirmed_reserved_tokens"] + report["inflight_reserved_tokens"] + record["reserved"],
-                remaining=None if limit is None else max(0, report["remaining"] - record["used"] - record["reserved"]),
-                includes_chat=False,
-            )
-        return report
+        return read_case_budget(self.store.dir(cid), self.runner.token_limit(cid))
 
     def delivery(self, cid, case, *, version=None):
         """Web and MCP must distinguish live release from optional historical review."""

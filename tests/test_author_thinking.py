@@ -85,6 +85,27 @@ def test_formula_first_pass_and_a_pure_format_repair(tmp_path, monkeypatch, mode
         assert log.data["used"] == 62
 
 
+@pytest.mark.parametrize("preview", [{}, {"selected": {}}, {"reference_previews": {}}])
+def test_award_formula_route_depends_on_verified_binding_not_previews(preview):
+    from bonus_agent.node_author import _thinking_reason
+    name = "award/formula"
+    binding = dict(main="A", keys=["id"], bindings={"A": {"columns": {"id": "订单"}}})
+    profile = dict(main="A", keys=["id"], rows=5)
+    data = dict(binding=binding, profile=profile, **preview)
+    packet = task(name, data=data)["packet"]
+    assert _thinking_reason("adaptive", name, packet, False) == "award_formula"
+    assert _thinking_reason("repair", name, packet, False) is None
+    assert _thinking_reason("off", name, packet, False) is None
+    for invalid in (None, {}, dict(profile, main="B"), dict(profile, keys=["other"]),
+                    dict(profile, rows=True), dict(profile, rows=-1)):
+        packet["input"] = dict(data, profile=invalid)
+        assert _thinking_reason("adaptive", name, packet, False) is None
+    packet["input"] = dict(data, binding=dict(binding, bindings={}))
+    assert _thinking_reason("adaptive", name, packet, False) is None
+    packet["input"] = {"quote": data, "selected": {}, "profile": {}, "binding": {}}
+    assert _thinking_reason("adaptive", name, packet, False) is None
+
+
 def test_semantic_coverage_retry_escalates_without_new_run(tmp_path, monkeypatch):
     with Journal(tmp_path, "cid", 200000) as log:
         author, calls = provider(monkeypatch, log, '{"datasets":{},"checks":[]}',

@@ -757,13 +757,15 @@ def _team_only(state):
     return parts.get('goal',{}).get('mode')=='summary'
 
 
-def basis_confirmation_section(cid, out, case, csrf, approver, busy, current_issue='', *, pending=None):
+def basis_confirmation_section(cid, out, case, csrf, approver, busy, current_issue='', *, pending=None, launch_notice=''):
     """Always make the next financial action and the reason for blocking visible."""
     blocks=[]
     for name,basis,digest in (pending_basis_confirmations(case or {},out) if pending is None else pending):
         amounts='<br>'.join(f'{e(k)}：{e(v)} 元' for k,v in {'奖金池':basis['pool'],**basis['totals']}.items())
         block=f'<p><b>{e(name)}</b>：{amounts}<br>核算对象 {len(basis["objects"])} 个。请同时核对逐对象底稿和金额组成。</p>'
-        if approver and not busy:
+        if launch_notice:
+            block+=f'<p class="warn">{e(launch_notice)}</p>'
+        elif approver and not busy:
             block+=form(f'/cases/{cid}/confirm-totals',f'<input type="hidden" name="scheme" value="{e(name)}">'
                         f'<input type="hidden" name="digest" value="{e(digest)}">'
                         '<button>确认本版本总额并继续人员分配</button>',csrf)

@@ -62,7 +62,13 @@ jobs:
           tests/test_award_probes.py::test_review_input_obeys_budget_even_when_first_group_has_huge_values
           tests/test_goal_award.py::test_large_review_contains_source_for_every_single_row_example
           tests/test_worker_linked_meter.py::test_cancellation_during_paid_response_closes_without_replaying
+          tests/test_worker_socket.py::test_watcher_recovers_usage_over_mcp_without_starting_a_stopped_case
+          tests/test_mcp_thinking_roundtrip.py
           tests/test_mcp_author_meter.py::test_late_settlement_only_clears_its_own_reservation_without_resuming
+          tests/test_mcp_author_meter.py::test_review_without_receipt_cannot_spawn_a_doomed_external_run
+          tests/test_mcp_author_meter.py::test_watch_reconciles_only_proven_receipts_after_a_stop
+          tests/test_agent_worker.py::test_watcher_does_not_lose_a_new_run_while_returning_a_receipt
+          tests/test_web.py::test_external_pending_service_receipt_prevents_web_approval_and_launch
           tests/test_mcp_author.py::test_manual_stop_round_survives_restart_and_only_explicit_resume
           tests/test_goal_award.py::test_stop_does_not_mark_a_rule_as_failed_or_consume_a_repair
           tests/test_goal_award.py::test_review_separates_bound_rows_from_previews_and_group_count

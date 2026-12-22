@@ -996,10 +996,74 @@ async def client_session(args, cid, expected_run=None):
                 await asyncio.sleep(min(30, 2**retry))
 
 
+async def _return_receipt(args, folder, cid):
+    """Settle an interrupted RPC only. Never build an author or start a run."""
+    from bonus_agent.author_meter import view_meter
+
+    journal = Journal(folder, cid, args.author_limit)
+    if journal.file.is_symlink() or not journal.file.is_file():
+        return
+    # Don't create a lock file or contact the server for ordinary old cases.
+    saved = await asyncio.to_thread(journal.read)
+    if not (saved.get("owe_settlement") or saved.get("preparing")):
+        return
+    with journal:
+        saved = journal.data
+        entry = saved.get("meter")
+        sent = saved.get("owe_settlement") is True
+        preparing = saved.get("preparing") is True
+        if not entry or sent == preparing or entry["stage"] != ("settle" if sent else "reserve"):
+            return
+        local = view_meter(entry)
+        async with MCPTransport(args.url, allow_lan=args.allow_lan) as client:
+            if folder != Path(args.state_dir) / digest(client.url)[:24]:
+                return
+            driver = Driver(client.call, None, journal)
+            status = await driver.request("bonus_status")
+            if (status.get("case_id") != cid or status.get("controller") != "external"
+                    or status.get("agent_dispatch") is not True or status.get("author_meter_version") != 1
+                    or status.get("status") in ACTIVE or not status.get("status")
+                    or (status.get("task") or {}).get("run_id") != entry["run_id"]):
+                return
+            remote = status["budget"].get("author_meter") or {}
+            # A pre-send marker must match exactly. A persisted usage response
+            # may match a reservation or a settlement whose ACK was lost.
+            if remote != local and not (
+                sent and remote.get("stage") == "reserve"
+                and remote.get("sequence") == local["sequence"]
+                and remote.get("ledger_fingerprint") == local["ledger_fingerprint"]
+                and remote["used"] <= local["used"]
+            ):
+                raise Pause("编制回执与原预留不一致。")
+            meter = LinkedMeter(journal, driver.request, asyncio.current_task())
+            await meter.connect(status)
+            event(case=cid, status="RECEIPT_RETURNED", author_used=journal.data["used"])
+
+
+async def _return_receipts(args, folder, cases, workers, settling):
+    for cid in sorted(cases):
+        if cid in workers or not re.fullmatch(r"[0-9a-f]{12}", cid):
+            continue
+        # Own the same per-case slot as a paid session. A newly discovered
+        # live run must wait for this write, not lose its one chance to attach.
+        settling.add(cid)
+        try:
+            await _return_receipt(args, folder, cid)
+        except Exception as exc:
+            # A revoked, corrupt or unavailable old case cannot stall the queue.
+            # No blind polling or unbounded retry of a rejected settlement.
+            event(case=cid, status="RECEIPT_PENDING", failure=type(exc).__name__,
+                  reason="未完成上次用量核对，请保留原账本，用 --sync-usage 核实。未启动任务。")
+        finally:
+            settling.discard(cid)
+
+
 async def watch(args):
     """One task per live case. Human actions stay on the server and issue a new run id."""
     workers = {}
     delayed = 0
+    folder, sweep = None, None
+    finished, settling = set(), set()
     try:
         while not asyncio.current_task().cancelling():
             try:
@@ -1018,6 +1082,10 @@ async def watch(args):
                 event(action="暂时无法读取外部任务，稍后重新连接。", delay=delayed)
                 await asyncio.sleep(delayed)
                 continue
+            if folder is None and getattr(args, "state_dir", None):
+                folder = Path(args.state_dir) / digest(client.url)[:24]
+                # One startup scan, then only revisit just-retired cases.
+                finished.update(path.stem for path in folder.glob("*.json"))
             for cid, (run_id, task) in list(workers.items()):
                 # A new id is authoritative. An empty queue by itself can
                 # also mean successful completion while export is in flight.
@@ -1028,13 +1096,21 @@ async def watch(args):
                     jobs.get(cid) != run_id or (not task.cancelled() and task.result() == "TRANSPORT_RETRY")
                 ):
                     del workers[cid]
+                    finished.add(cid)
             for cid, run_id in jobs.items():
-                if cid not in workers:
+                if cid not in workers and cid not in settling:
                     task = asyncio.create_task(safe_session(args, cid, run_id))
                     workers[cid] = (run_id, task)
+            if finished and folder is not None and (sweep is None or sweep.done()):
+                idle = finished.difference(jobs, workers)
+                finished.clear()
+                if idle:
+                    sweep = asyncio.create_task(_return_receipts(args, folder, idle, workers, settling))
             await asyncio.sleep(args.poll)
     finally:
         active = [task for _, task in workers.values()]
+        if sweep is not None:
+            active.append(sweep)
         for task in active:
             task.cancel()
         await asyncio.gather(*active, return_exceptions=True)
