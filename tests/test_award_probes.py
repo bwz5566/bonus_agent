@@ -118,6 +118,48 @@ def planner():
     return p
 
 
+def test_large_award_reviews_sources_and_formula_before_monetary_receipt(planner):
+    from bonus_agent.adaptive_audit import VERSION,deep_receipt
+    from bonus_agent.award_planner import _review_parts
+    data=dict(award='试制',period='202701',goal={'outputs':['试制奖']},answers={},population={'objects':1},
+              binding={'keys':['A']},formula={'where':'True','outputs':['reward']},rules={'R4':'根据销售额计奖'},
+              profile={},main_input={'complete':True},normalized={str(x):'按单号关联'*450 for x in range(9)},
+              trial={'totals':{'奖金合计':3}})
+    sections,last=_review_parts('basis_review',data)
+    assert set(sections)=={'binding','formula'} and 'normalized' not in last
+    assert last['trial']==data['trial'] and last['rules']==data['rules']
+    seen=[]
+    planner.state['events']=[]
+    def ask(model,task,payload,prompt,**kw):
+        seen.append(task)
+        assert kw['think'] and kw['review']
+        result={'status':'PASS','reason':'引文核对无误'}
+        if task=='basis_review':
+            result['checked_total']='3.00'
+        planner.state['events'].append(dict(node=task+'/独立复核',result=result,status='PASS',
+            request=dict(semantic_review_policy=VERSION,thinking=True,reasoning_effort='high',response_id=str(len(seen)))))
+        return result
+    planner.ask=ask
+    planner._review('basis_review',data,'核对','formula')
+    receipt=planner.state['receipts']['basis_review']
+    assert deep_receipt(receipt) and receipt['verified_total']=='3'
+    assert seen[-1]=='basis_review' and len(seen)>3 and all('/facet/' in t for t in seen[:-1])
+    receipt['semantic_review']['section_review']['facets'].clear()
+    assert not deep_receipt(receipt)
+
+
+def test_large_coverage_includes_unselected_business_exceptions():
+    from bonus_agent.award_planner import _review_parts
+    rows=[[f'R{n}','规则',('大区独立计奖'*90)] for n in range(50)]
+    rows.append(['R50','补充说明','亏损不计奖'])
+    data={'documents':{'制度':rows},'chosen':{'rules':['R0']},'used_tables':['S1'],
+          'actual_delivery':{},'sheets':{'S1':{}},'tables':{}}
+    sections,final=_review_parts('award/coverage',data)
+    assert sections['rules'][3]['R50'][-1]=='亏损不计奖'
+    assert len(sections['rules'][3])==len(rows)
+    assert final['documents']=={'制度':[rows[0]]}
+
+
 @pytest.mark.parametrize('change',['input','reply','model','prompt'])
 def test_smaller_sum_rejects_stale_formula_source_or_context(planner,change):
     from bonus_agent.award_planner import VERSION

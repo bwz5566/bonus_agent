@@ -9,6 +9,7 @@ import threading
 from contextlib import contextmanager, nullcontext
 from contextvars import ContextVar
 from dataclasses import dataclass, field
+from typing import Callable
 from pathlib import Path
 
 
@@ -254,6 +255,7 @@ class RunBudget:
     max_seconds: float = DEFAULT_JOB_SECONDS
     started: float = field(default_factory=time.monotonic)
     auto_timeout_recovery: bool = False
+    should_stop: Callable[[], bool] | None = field(default=None, repr=False, compare=False)
     _ledger: Path | None = field(default=None, init=False, repr=False)
     _prior_tokens: int = field(default=0, init=False, repr=False)
     _accounts: dict = field(default_factory=dict, init=False, repr=False)
@@ -526,6 +528,10 @@ class RunBudget:
         """Do not start a model request with less than its configured completion window."""
         from bonus_agent.llm import RunBudgetError
         with self._lock:
+            if self.should_stop and self.should_stop():
+                error = RunBudgetError('作业已收到停止指令，未发出下一次模型请求')
+                error.request_not_sent = True
+                raise error
             if self._halted:
                 raise RunBudgetError(self._halted)
             minimum = getattr(llm, 'min_request_seconds', 0)
@@ -594,6 +600,7 @@ class RunBudget:
         """
         with self._lock:
             if not self.auto_timeout_recovery or not self.max_tokens:return None
+            if self.should_stop and self.should_stop():return None
             if (not isinstance(failure,dict) or failure!=self._request_failure or
                     failure.get('model')!=model or
                     failure.get('transport_invoked') is not True or failure.get('response_received') is not False or

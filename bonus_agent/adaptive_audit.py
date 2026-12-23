@@ -92,6 +92,16 @@ def review_evidence(events,task,response,*,candidate=None):
 
 def deep_receipt(receipt):
     e=receipt.get('semantic_review') if isinstance(receipt,dict) else None
+    if isinstance(e,dict) and e.get('mode')=='section_review_v1':
+        rows=e.get('facets')
+        if not isinstance(rows,list) or not rows or e.get('facet_digest')!=fingerprint(rows):
+            return False
+        if any(not isinstance(r,dict) or not r.get('input_digest') or not r.get('units')
+               or not deep_receipt({'status':'PASS','semantic_review':r.get('semantic_review')}) for r in rows):
+            return False
+        if len({r.get('id') for r in rows})!=len(rows):return False
+    if isinstance(e,dict) and 'section_review' in e:
+        if not deep_receipt({'status':'PASS','semantic_review':e['section_review']}):return False
     return isinstance(e,dict) and receipt.get('status')=='PASS' and e.get('semantic_review_policy')==VERSION and e.get('thinking') is True and e.get('reasoning_effort') in (None,'high') and e.get('decision')=='PASS' and bool(e.get('response_digest') or e.get('facet_digest'))
 
 

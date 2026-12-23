@@ -14,6 +14,29 @@ def timed_out():
     return ScopedRequestDeadline('节点模型请求超过 300 秒墙时上限；已调用传输，服务结果和用量尚未确认')
 
 
+def test_web_and_cli_require_explicit_unknown_cost_retry(monkeypatch, tmp_path):
+    import inspect
+    from bonus_agent import cli, web
+    from bonus_agent.web_runner import Runner
+    captured = []
+    monkeypatch.setattr(web, 'serve', lambda *a, **kw: captured.append(kw['auto_timeout_recovery']))
+    for flags in ([], ['--no-timeout-recovery'], ['--timeout-recovery']):
+        assert cli.main(['serve', '--data', str(tmp_path), *flags]) == 0
+    assert captured == [False, False, True]
+    for fn in (web.create_app, Runner):
+        assert inspect.signature(fn).parameters['auto_timeout_recovery'].default is False
+
+
+def test_cancel_before_recovery_preserves_original_unknown_usage(monkeypatch, tmp_path):
+    client, llm, budget, deadlines, _ = configured(monkeypatch, tmp_path, [timed_out(), response()])
+    budget.should_stop = lambda: bool(client.requests)
+    with pytest.raises((LLMError, RunBudgetError)):
+        ask(llm)
+    s = budget.snapshot()
+    assert len(client.requests) == 1 and s['unconfirmed_reserved_tokens'] > 0
+    assert not s.get('inflight_reserved_tokens') and not s.get('timeout_recoveries')
+
+
 def configured(monkeypatch,tmp_path,outcomes,*,enabled=True,tokens=100_000,seconds=2000,steps=10):
     client=transport(monkeypatch,outcomes);llm=model();ledger=tmp_path/'usage.json'
     budget=RunBudget.for_case(ledger,tmp_path,0,tokens,max_seconds=seconds)

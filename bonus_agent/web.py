@@ -283,7 +283,7 @@ def inside(base: Path, rel: str) -> Path:
 def create_app(root: str | Path, llm_factory: Callable[[], object], *, max_parallel: int = 2, model_name: str = "",
                max_steps: int = DEFAULT_MODEL_STEPS, max_tokens: int = 4_000_000, scenario_dirs: list[str | Path] | None = None,
                unlimited_case_tokens: Iterable[str] = (), case_token_limits: Iterable[str] = (),
-               auto_timeout_recovery: bool=True,max_seconds: float=DEFAULT_JOB_SECONDS,
+               auto_timeout_recovery: bool=False,max_seconds: float=DEFAULT_JOB_SECONDS,
                mcp_user: str | None = None, mcp_token: str | None = None,
                decision_token: str | None = None, decision_user: str | None = None):
     """scenario_dirs：另外的场景目录（如财务维护的共享目录）；数据目录下的 scenarios/ 总会用上，规则版本和记忆默认写在那里。"""

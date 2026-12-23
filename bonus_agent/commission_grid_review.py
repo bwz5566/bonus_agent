@@ -522,29 +522,33 @@ class GridCompiler:
                         physical_bindings=self.index,
                         source_notes=texts(self.catalog,'快照|标记.*剔除|销售单月份|首发日期|销售单.*客户简称|本位币|欠款清单'))
         else:
-            data.update(selections=state['adaptive_roster_contract']['choices'],
-                        person_totals=settlement['people'],pool=basis['pool'])
+            data.update(selections=state['adaptive_roster_contract']['choices'],pool=basis['pool'])
             if self.roster_answers:
                 data['confirmed_roster_answers']=self.roster_answers
-                prompt+=(' 对照原文及本批 confirmed_roster_answers 逐条复核 answer_effects。as_listed 表示按名单分角色列示，'
-                         '同一人按人合计，不做跨人转移。已明确回答的同一问题不要再问。若实际要求改变归属、合并角色行'
-                         '或影响项目总额，拒绝通过并指出具体差异。')
         if proof:=state['adaptive_basis_contract']['parts'].get('source_quality'):
             from bonus_agent.source_quality import decision_summary
             data['confirmed_source_choices']=decision_summary(proof)
-        if self.agent_led:
-            from bonus_agent.ledger_author import audit_packet
-            data,prompt=audit_packet(data,prompt,self.packets,people=settlement is not None)
-        digest=fingerprint([self.prefix,data,prompt,basis,settlement])
+        from bonus_agent.ledger_author import audit_sections, verify_ledger
+        from bonus_agent.adaptive_final_review_packets import review_sections
+        # This gate covers every row, including rows outside the semantic examples.
+        verified = verify_ledger(basis, settlement)
+        sections = audit_sections(data,self.packets,verified,people=settlement is not None)
+        digest=fingerprint([self.prefix,sections,basis,settlement,self.checker.name,
+                            state.get('model_route_fingerprint')])
         receipt=state['receipts'].get(name,{})
         if receipt.get('inputs')==digest and deep_receipt(receipt) and receipt.get('reviewer')==self.checker.name:
             self.event(name,True,{'reason':'按本版原件重新计算，结果和已复核版本一致','inputs':digest})
             return None
-        review=self.ask(self.checker,name,data,prompt,owner=owner,review=True,think=True)
+        self.event(name+'/逐笔核验',True,dict(verified,sections=list(sections)))
+        def send(task,packet,criteria,responsible):
+            nonlocal owner
+            owner=responsible
+            return self.ask(self.checker,task,packet,criteria,owner=responsible,review=True,think=True)
+        review,proof=review_sections(state,name,sections,send,self.event,self.checker.name)
         self._questions(review,owner)
         if review.get('status')=='PASS' and review.get('reason'):
             receipt=dict(status='PASS',inputs=digest,reviewer=self.checker.name,review=review['reason'],
-                         semantic_review=review_evidence(state['events'],name,review))
+                         semantic_review=proof,verified=verified)
             if not deep_receipt(receipt):
                 raise ChainError('没有取得独立深度复核的有效回执',owner=owner)
             state['receipts'][name]=receipt

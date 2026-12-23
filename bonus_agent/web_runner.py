@@ -103,7 +103,7 @@ class Runner:
     def __init__(self, store: Store, llm_factory: Callable[[], object], max_parallel: int = 2, max_steps: int = DEFAULT_MODEL_STEPS,
                  max_tokens: int = 4_000_000, auto_continue: int = MAX_STEP_CONTINUATIONS, registry=None, *,
                  unlimited_case_tokens: Iterable[str] = (), case_token_limits: Iterable[str] = (),
-                 auto_timeout_recovery: bool=True,max_seconds: float=DEFAULT_JOB_SECONDS):
+                 auto_timeout_recovery: bool=False,max_seconds: float=DEFAULT_JOB_SECONDS):
         from bonus_agent.scenarios import Registry
         self.store, self.llm_factory = store, llm_factory
         self.registry = registry or Registry([store.root / "scenarios"])
@@ -416,6 +416,7 @@ class Runner:
                 budget = RunBudget.for_case(budget_dir / "usage.json", d / "out",
                                             llm.usage.prompt_tokens + llm.usage.completion_tokens, max_tokens,
                                             auto_timeout_recovery=self.auto_timeout_recovery,max_seconds=self.max_seconds)
+                budget.should_stop = lambda: job.cancel
                 if error := budget.check(llm):
                     raise RuntimeError(error)
                 ar = run_agent(llm, materials, d / "out", resume=not new, max_steps=self.max_steps,

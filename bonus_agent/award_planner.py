@@ -437,6 +437,54 @@ def summary(basis):
                 excluded=len(basis['checks']['excluded']),groups=groups,examples=selected)
 
 
+def _review_parts(node, data):
+    """Separate coverage, original joins and actual rule decisions from the amount sign-off."""
+    from bonus_agent.context import estimate_tokens
+    if node not in ('award/coverage','basis_review') or estimate_tokens(data)<=12000:
+        return {}, data
+    common={k:data[k] for k in ('period','award','organization','request','answers') if k in data}
+    partial=('每段 evidence 只呈现部分原件，禁止据此断言其他段没有相关条款。'
+             '只核对本段真实证据；登记具体受影响的来源和字段，不重算全部明细。'+REVIEW)
+    if node=='award/coverage':
+        # Scope decisions need the selected clauses AND the unselected source
+        # material. A repeated selection is context, never an inferred approval.
+        chosen=set(data['chosen']['rules'])
+        selected={file:[row for row in rows if row[0] in chosen] for file,rows in data['documents'].items()}
+        selected={f:rows for f,rows in selected.items() if rows}
+        context=dict(common,chosen=data['chosen'],used_tables=data['used_tables'],
+                     actual_delivery=data['actual_delivery'],selected=selected,
+                     excluded_by_answer=data.get('excluded_by_answer',{}))
+        files={f'D{i}':f for i,f in enumerate(data['documents'],1)}
+        docs={rid:[fid,location,text] for fid,file in files.items()
+              for rid,location,text in data['documents'][file]}
+        require(len(docs)==sum(map(len,data['documents'].values())), '制度条款编号重复，无法逐段核对。')
+        tables={f'{kind}/{key}':v for kind in ('sheets','tables') for key,v in data[kind].items()}
+        sections={}
+        if docs:
+            sections['rules']=('scope_mapping','只核对此奖项有无遗漏的有效条款、例外、期间及交付边界。未选项、其他奖项和演示例不计入。'+partial,dict(context,files=files),docs)
+        if tables:
+            sections['sources']=('scope_mapping','只检查实际计奖所需表格是否已选。不能因另一个奖项出现相同表头而要求纳入。'+partial,context,tables)
+        final={k:v for k,v in data.items() if k not in ('sheets','tables','documents')}
+        final['documents']=selected
+        return sections,final
+    shared=dict(common,goal=data['goal'],binding=data['binding'],population=data['population'])
+    joined={f'{name}/{sid}':value for name in ('reference_previews','normalized','lookup_tests','normalized_units')
+            for sid,value in data.get(name,{}).items()}
+    joined['主表']=data['main_input']
+    fields=dict(shared,where=data['formula']['where'],profile=data['profile'],
+                confirmed_source_choices=data.get('confirmed_source_choices'))
+    decisions={k:dict(source=v,context=data.get('question_context',{}).get(k)) for k,v in data['rules'].items()}
+    sections={'binding':('reference_mapping','核对期间、计奖对象、表头、键对应、筛选和原始单位。'+INPUT_SCOPE+partial,fields,joined)}
+    if decisions:
+        sections['formula']=('project_policy','逐条对照原题、答复和公式。检查条件出现时的取值、未触发的例外及比例单位。'
+                             '只核对规则是否在公式实现，查表取值与总金额由另两段复核。'+partial,
+                             dict(shared,formula=data['formula'],question_context=data.get('question_context',{})),decisions)
+    # These are original examples and amounts. Preserve all source clauses
+    # needed for a rate attestation or a change in rounding.
+    final={k:v for k,v in data.items() if k not in ('profile','normalized','reference_previews','lookup_tests','question_context')}
+    return sections,final
+
+
 class DistributionRequired(Exception):
     """Switch engines before publishing any amount."""
 
@@ -684,7 +732,8 @@ class AwardPlanner:
         return result,validated
 
     def _review(self,node,data,instruction,stage):
-        digest=fingerprint([VERSION,node,data,instruction,self.checker.name])
+        sections,final_data=_review_parts(node,data)
+        digest=fingerprint([VERSION,node,data,instruction,self.checker.name]+([sections] if sections else []))
         receipts=self.state['receipts']
         receipt=receipts.get(node) or self._previous_reviews.pop(node,{})
         if (receipt.get('inputs')==digest and receipt.get('reviewer')==self.checker.name
@@ -718,8 +767,22 @@ class AwardPlanner:
             protocol+='\n本次是总金额审核，PASS 必须额外返回 checked_total 字段，值为已核对的奖金合计金额（仅十进制字符串，不含单位、千分位）。若你核对的合计与 trial.totals 的奖金合计不一致，必须退回并说明原因。'
         feedback={}
         for _ in range(3):
-            response=self.ask(self.checker,node,{**data,**feedback},instruction+'\n'+protocol,
-                              owner=OWNER[stage],answer_ids=set(),review=True,think=True)
+            proof=None
+            response=None
+            if sections:
+                from bonus_agent.adaptive_final_review_packets import review_sections
+                def send(task,packet,prompt,owner):
+                    return self.ask(self.checker,task,packet,prompt,owner=owner,answer_ids=set(),review=True,think=True)
+                response,proof=review_sections(self.state,node,sections,send,self.event,self.checker.name)
+            if not sections or proof:
+                last=instruction
+                if proof:
+                    last=('原文覆盖及表格选择已有独立分段复核。只复核本段实际交付内容、选中原文与组成项是否一致。'
+                          if node=='award/coverage' else
+                          '取数和原文适用性已有独立分段复核。只核对当前实际算式、样例、舍入、比例及奖金组成和合计。'
+                          '未列出的查表原件由取数段审核。只根据真实证据退回。')
+                response=self.ask(self.checker,node,{**final_data,**feedback},last+'\n'+protocol,
+                                  owner=OWNER[stage],answer_ids=set(),review=True,think=True)
             try:
                 require(isinstance(response,dict),'复核结果必须是对象。')
                 self._questions(response,stage)
@@ -754,6 +817,11 @@ class AwardPlanner:
                             reviewed=response.get('checked_total'),reported=expected_total)
                 receipt=dict(status='PASS',inputs=digest,reviewer=self.checker.name,review=reason,
                              semantic_review=review_evidence(self.state['events'],node,response))
+                if sections:
+                    if not proof or not deep_receipt(receipt):
+                        raise ChainError('分段复核或最终金额复核缺少有效回执。')
+                    receipt['semantic_review']['section_review']=proof
+                    if proof.get('simulated'):receipt['semantic_review']['simulated']=True
                 if not deep_receipt(receipt):raise ChainError('没有取得有效的独立深度复核回执。')
                 if expected_total is not None:receipt['verified_total']=str(expected_total)
                 if node=='settlement_review' and 'reconciliation' in data:
@@ -952,6 +1020,11 @@ class AwardPlanner:
     def review(self,node,basis,settlement=None):
         try:
             if settlement is None:
+                checks=basis['checks']
+                require(checks['funding_checks']==checks['projects']==len(basis['projects'])
+                        and basis['totals']['奖金合计']==basis['pool']
+                        and sum(basis['components'].values(),Decimal(0))+checks['component_rounding']==basis['pool'],
+                        '逐笔资金核验数量或组成项与奖金合计不一致，不能发起总额复核。')
                 if self._previous_basis and fingerprint(basis)!=self._previous_basis:
                     self._previous_reviews.pop('basis_review',None)
                 data={**self.packet,'formula':self.formula,'trial':self.report,'actual_delivery':self.delivery,

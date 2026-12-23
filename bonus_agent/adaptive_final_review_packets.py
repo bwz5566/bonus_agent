@@ -286,3 +286,87 @@ def combined_final_review_evidence(data,facets,children,*,owner):
         'full_input_digest':full,'facet_digest':fingerprint(records),'facets':records}
     if any(r['semantic_review'].get('simulated') for r in records):result['simulated']=True
     return result
+
+
+def review_sections(state, node, sections, ask, event, reviewer, *, target=11500):
+    """Review each source unit once. Only a truncated, metered section can split.
+
+    Context holds the indivisible decision and its dependencies. Evidence values
+    are whole examples, table rows or source blocks, never substring slices.
+    A receipt is bound to the actual content sent, not a mutable chunk number.
+    """
+    from bonus_agent.adaptive_audit import VERSION, deep_receipt, review_evidence
+    from bonus_agent.llm import LLMError
+    from bonus_agent.commission_sources import ChainError
+
+    cache = state.setdefault('section_reviews', {})
+    splits = state.setdefault('section_splits', {})
+    verified, records, reasons = [], [], []
+    expected = [(key, uid) for key, (_, _, _, units) in sections.items() for uid in units]
+    if not sections or any(not row[3] for row in sections.values()):
+        raise ChainError('审核计划没有可核对的原件或明细，已停止。')
+    full = fingerprint(sections)
+    for key, (owner, prompt, context, units) in sections.items():
+        answers = [(q.get('id'),q.get('text'),q.get('answer')) for q in state.get('questions',())
+                   if q.get('decision_owner',q.get('related'))==owner and q.get('answer') and not q.get('withdrawn')]
+        # A stable binary split ensures that a failure in a late leaf never
+        # invalidates its siblings or causes a replay of successful branches.
+        todo = [list(units)]
+        while todo:
+            ids = todo.pop()
+            data = dict(section=key, context=context, evidence={uid:units[uid] for uid in ids})
+            digest = fingerprint([node, owner, data, prompt, reviewer, answers,
+                                  state.get('initial_instruction'), state.get('model_route_fingerprint'), VERSION])
+            task = f'{node}/facet/{key}_{digest[:16]}'
+            def subdivide():
+                sizes = [estimate_tokens({uid:units[uid]}) for uid in ids]
+                cost = sum(sizes)
+                cut = 1
+                left = sizes[0]
+                while cut < len(ids)-1 and left*2 < cost:
+                    left += sizes[cut]
+                    cut += 1
+                todo.extend([ids[cut:], ids[:cut]])
+            if len(ids)>1 and (digest in splits or estimate_tokens([data,prompt,answers])>target):
+                subdivide()
+                continue
+            saved = cache.get(digest, {})
+            reply = saved.get('response')
+            proof = review_evidence(state['events'],task,reply) if reply else None
+            if not (deep_receipt(saved) and saved.get('semantic_review')==proof
+                    and saved.get('input_digest')==digest):
+                try:
+                    reply = ask(task,data,prompt,owner)
+                except (LLMError,ProgramError) as exc:
+                    details = getattr(exc,'protocol_details',{}) or {}
+                    cutoff = details.get('finish_reason')=='length' and not details.get('usage_unknown')
+                    oversized = getattr(exc,'details',{}).get('failure_code')=='context_budget'
+                    if len(ids)==1 or not (cutoff or oversized):
+                        raise
+                    splits[digest] = 'length' if cutoff else 'context_budget'
+                    event(task+'/细分',True,{'reason':splits[digest],'units':len(ids)})
+                    subdivide()
+                    continue
+                if reply.get('status')!='PASS' or reply.get('questions'):
+                    return reply, None
+                if (not isinstance(reply.get('reason'),str) or not reply['reason'].strip()
+                        or any(reply.get(k) for k in ('patches','replacement','findings','counterexample','repair_advice','redo'))):
+                    raise ChainError(f'{key} 审核缺少依据或同时提出了修改要求，不能判为通过。',owner=owner)
+                proof = review_evidence(state['events'],task,reply)
+                saved = dict(status='PASS',input_digest=digest,response=deepcopy(reply),semantic_review=proof)
+                if not deep_receipt(saved):
+                    raise ChainError(f'{key} 缺少独立审核回执，不能确认金额。',owner=owner)
+                cache[digest] = saved
+                event(task+'/片段通过',True,dict(input_digest=digest, units=len(ids), owner=owner))
+            verified.extend((key, uid) for uid in ids)
+            records.append(dict(id=task, input_digest=digest, section=key, units=ids,
+                                semantic_review=deepcopy(proof)))
+            reasons.append(f"{key} {reply['reason']}")
+    if verified != expected or fingerprint(sections)!=full:
+        raise ChainError('分段审核没有完整覆盖同一版本的证据，不能确认金额。')
+    evidence = dict(semantic_review_policy=VERSION,thinking=True,decision='PASS',
+                    mode='section_review_v1',full_input_digest=full,
+                    facets=records,facet_digest=fingerprint(records))
+    if any(row['semantic_review'].get('simulated') for row in records):
+        evidence['simulated'] = True
+    return {'status':'PASS','reason':'\n'.join(reasons)}, evidence

@@ -1424,6 +1424,8 @@ def run_chain(llm,paths,out,*,scenario,period=None,answers=None,resume=True,max_
     revision=rv.active(ledger);overrides=rv.recipient_overrides(ledger,label)
     rnd=cs.new_round(old,hashes,out=out);start=time.monotonic();u0=vars(llm.usage).copy()
     budget=run_budget or RunBudget(llm.usage.prompt_tokens+llm.usage.completion_tokens,max_tokens)
+    if should_stop is not None and budget.should_stop is None:
+        budget.should_stop=should_stop
     budget.tighten(max_tokens);budget.bind(llm)
     if adaptive:budget.start_model_step_window(max_steps)
     # Fixed-chain workspaces store the actual catalogue contract, not the
@@ -2019,14 +2021,19 @@ def run_chain(llm,paths,out,*,scenario,period=None,answers=None,resume=True,max_
                 actual_output=int(model.last_call.get('requested_output_tokens') or output_limit)
                 grown_floor=next_output_floor(actual_output) if adaptive and length else length_floor
                 grown_limit=request_allowance(target,think=think,semantic=semantic_check,packet={'messages':messages},length_floor=grown_floor)[1] if adaptive and length else actual_output
-                growth=adaptive and length and grown_limit>actual_output
-                split=adaptive and length and split_on_length and (not growth and json_retries>=1 or json_retries>=JSON_RECOVERY_ATTEMPTS)
+                # Final reviews have a lossless partitioner. A genuine cutoff
+                # must reach it before retrying a larger version of the packet.
+                final_section=review and (node.startswith(('basis_review/facet/','settlement_review/facet/','award/coverage/facet/'))
+                                          or split_on_length and node in ('basis_review','settlement_review'))
+                growth=adaptive and length and not final_section and grown_limit>actual_output
+                split=adaptive and length and not budget_stop and (final_section or split_on_length and (not growth and json_retries>=1 or json_retries>=JSON_RECOVERY_ATTEMPTS))
                 exhausted=(budget_stop or protocol_attempt+1>=protocol_limit or json_retries>=(JSON_RECOVERY_ATTEMPTS if adaptive else 1)
                     or length and json_retries>=1 and not growth and not split)
                 details={'node':node,'model':model.name,'finish_reason':model.last_call.get('finish_reason'),'input_tokens':model.last_call.get('actual_input_tokens'),
                          'output_tokens':delta()['completion_tokens'],'requested_output_tokens':model.last_call.get('requested_output_tokens',output_limit),
                          'candidate_digest':fingerprint(full_candidate if review_facet is not None else candidate) if candidate is not None else None,
-                         'thinking':think,'split_requested':split,'next_output_limit':grown_limit if growth else None,**getattr(exc,'json_diagnostic',{}),
+                         'thinking':think,'split_requested':split,'usage_unknown':budget_stop or model.last_call.get('usage_reported') is False,
+                         'next_output_limit':grown_limit if growth else None,**getattr(exc,'json_diagnostic',{}),
                          **({'alternate_model':model.think_llm.name} if alternate else {})}
                 exc.protocol_details=details
                 event(node+'/协议恢复',False,{'error':str(exc),'actual_protocol':details,'action':'保持原候选，按真实审核职责拆片' if split else '输出协议恢复已耗尽，保留候选和已通过回执' if exhausted else '重复收到畸形JSON；当前最小编制任务切换已配置的思考模型，仍需完整程序校验和独立审核' if alternate else '同一最小任务仅重试短完整JSON；实际长度截断时适当增加输出余量'+('，保持当前必要思考' if semantic_check or 'json_alternate' in protocol_retries or think and length and growth else '，关闭额外思考')},model=model,request=dict(model.last_call),usage_delta=delta(),review_base=candidate if review else None)
@@ -3875,6 +3882,7 @@ def run_chain(llm,paths,out,*,scenario,period=None,answers=None,resume=True,max_
                     if not (isinstance(child,dict) and child.get('input_digest')==facet['input_digest'] and deep_receipt(child) and isinstance(raw,dict) and raw.get('status')=='PASS' and child['semantic_review'].get('response_digest')==fingerprint(raw)):
                         try:raw=ask(checker,task,facet['input'],criteria,review=True,think=True,owner=name,feedback=facet_feedback)
                         except (ProgramError,LLMError) as exc:
+                            if getattr(exc,'protocol_details',{}).get('usage_unknown'):raise
                             too_large=(isinstance(exc,ProgramError) and exc.details.get('failure_code')=='context_budget') or isinstance(exc,LLMError) and 'finish_reason=length' in str(exc)
                             if not too_large or target_tokens<=2500:raise
                             target_tokens=max(2500,target_tokens//2);resplit=True
@@ -3911,9 +3919,11 @@ def run_chain(llm,paths,out,*,scenario,period=None,answers=None,resume=True,max_
             final_facet_evidence=None
             if split_final:r,final_facet_evidence=split_independent_review(feedback)
             else:
-                try:r=ask(checker,name,data,instructions,review=True,think=True,feedback=feedback)
-                except ProgramError as exc:
-                    if not adaptive or exc.details.get('failure_code')!='context_budget':raise
+                try:r=ask(checker,name,data,instructions,review=True,think=True,feedback=feedback,split_on_length=True)
+                except (ProgramError, LLMError) as exc:
+                    detail=getattr(exc,'protocol_details',{})
+                    if not adaptive or detail.get('usage_unknown') or not (
+                        getattr(exc,'details',{}).get('failure_code')=='context_budget' or detail.get('split_requested')):raise
                     split_final=True;r,final_facet_evidence=split_independent_review(feedback)
             issue=r.get('facet_protocol_issue','');verified=None;resolutions=[];advice=None
             if unresolved_questions(r):

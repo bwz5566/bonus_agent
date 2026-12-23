@@ -49,6 +49,13 @@ from bonus_core.data.table_detect import detect
 from bonus_core.dsl.models import RuleSet
 
 
+def _timeout_options(parser):
+    parser.add_argument("--max-seconds", type=float,
+                        help="作业总时限（秒）。0 表示不设整案时限，单次请求仍有时限。")
+    parser.add_argument("--timeout-recovery", action=argparse.BooleanOptionalAction, default=False,
+                        help="默认在已发送请求超时或断连且用量未明时停止。显式启用才允许同一请求另行预留并重发一次，可能重复计费。")
+
+
 def main(argv=None) -> int:
     ap = argparse.ArgumentParser(prog="bonus-agent")
     sub = ap.add_subparsers(dest="cmd", required=True)
@@ -146,8 +153,7 @@ def main(argv=None) -> int:
     p.add_argument("--max-steps", type=int, default=DEFAULT_MODEL_STEPS, help=f"每轮最多多少次模型请求（自适应核算；审计日志不计入），默认 {DEFAULT_MODEL_STEPS}；累计token和时间上限仍生效")
     p.add_argument("--max-tokens", type=int, default=8_000_000,
                    help="每个网页案卷的累计 token 上限，默认 800 万，跨续跑和服务重启保留用量")
-    p.add_argument("--max-seconds", type=float, help="单案卷作业墙时上限；默认240分钟，显式0不设整案墙时，单请求仍有超时和有预算重试")
-    p.add_argument("--no-timeout-recovery", action="store_true",help="关闭有预算的单请求中断自动恢复；默认仅确证的墙时超时或服务端断连可额外请求一次，原未知额度保留")
+    _timeout_options(p)
     p.add_argument("--case-token-limit", action="append", default=[], metavar="CASE_ID=TOKENS",
                    help="仅指定案卷使用此累计 token 上限，可重复指定不同案卷。环境变量 BONUS_CASE_TOKEN_LIMITS 可用逗号分隔。")
     p.add_argument("--unlimited-case-tokens", action="append", default=[], metavar="CASE_ID",
@@ -176,8 +182,7 @@ def main(argv=None) -> int:
     p.add_argument("--max-steps", type=int, default=DEFAULT_MODEL_STEPS, help=f"安全上限：自适应核算每轮实际模型请求数，其他工作流为工具步数；默认 {DEFAULT_MODEL_STEPS}，完成即停")
     p.add_argument("--max-tokens", type=int, default=4_000_000, help="模型费用上限；普通CLI默认新增窗口，网页案卷默认累计，以--budget-scope为准")
     p.add_argument("--budget-scope", choices=('case','window'), help="case=案卷累计额度；window=本次新增额度。两者均保留此前已用及未确认预留记录")
-    p.add_argument("--max-seconds", type=float, help="本次作业的秒数上限；显式0表示不设整案墙时，单请求仍有超时与有预算重试")
-    p.add_argument("--no-timeout-recovery", action="store_true",help="关闭有预算的单请求墙时或确证服务端断连自动恢复；原未知用量不退款")
+    _timeout_options(p)
     p.add_argument("--expected", help="期望结果 Excel，只在算完后用来逐个对象核对，不会交给智能体；不要放在输入文件夹里")
     p.add_argument("--expected-column", help="期望结果中应得金额的列名（自动识别不出或有几列时指定）")
     p.add_argument("--pipeline", action="store_true", help="使用固定流程（规划 → 抽取 → 计算），不让模型自主调度")
@@ -290,7 +295,7 @@ def main(argv=None) -> int:
               max_steps=a.max_steps, max_tokens=a.max_tokens, unlimited_case_tokens=a.unlimited_case_tokens,
               **({"case_token_limits": limits} if limits else {}),
               **({'mcp_user':a.mcp_user} if a.mcp_user is not None else {}),
-              auto_timeout_recovery=not a.no_timeout_recovery,
+              auto_timeout_recovery=a.timeout_recovery,
               **({'max_seconds':a.max_seconds} if a.max_seconds is not None else {}))
         return 0
     cfg = load_config()
@@ -548,7 +553,7 @@ def _agent(a, cfg) -> int:
         with cs.case_lock(budget_dir):
             budget=RunBudget.for_case(budget_dir/'usage.json',out,llm.usage.prompt_tokens+llm.usage.completion_tokens,a.max_tokens,
                                        limit_scope=limit_scope,max_seconds=a.max_seconds if a.max_seconds is not None else DEFAULT_JOB_SECONDS,
-                                       auto_timeout_recovery=not getattr(a,'no_timeout_recovery',False))
+                                       auto_timeout_recovery=getattr(a,'timeout_recovery',False))
             print(f"额度范围：{'案卷累计' if limit_scope=='case' else '本次新增'}，剩余 {budget.snapshot()['remaining_tokens']} tokens；已用及未知预留保留",flush=True)
             ar = run_agent(llm, a.paths, out, answers=answers, max_steps=a.max_steps, max_tokens=budget.max_tokens,
                            exclude=[a.expected] if a.expected else [],max_history_chars=hist, resume=not a.new,
