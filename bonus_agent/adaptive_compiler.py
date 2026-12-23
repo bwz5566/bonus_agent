@@ -5973,7 +5973,7 @@ class AdaptiveCompiler:
             compatible_source_answer_proof,SOURCE_ANSWER_SCOPE_VERSION)
         if confirmed:
             self.event('adaptive/rules/confirmed_source_decisions',True,{'actual_confirmations':confirmed,'reason':'当期原件已提供与待确认说明对应的真实财务口径；保留原文，提供明确权威证据，不生成或猜测财务答复'})
-        from bonus_agent.adaptive_primary import direct_witness,primary_contract_context,validate_primary_contract,apply_primary_contract,DIRECT
+        from bonus_agent.adaptive_primary import direct_witness,primary_contract_context,prepare_primary_draft,apply_primary_contract,DIRECT
         grain_units=calculation_units(cat,units)
         direct_grain=direct_witness(grain_units);primary_decision=None
         if grain_sources:=primary_contract_context(grain_units):
@@ -5981,9 +5981,7 @@ class AdaptiveCompiler:
             # Do not let a missed synonym force employee-base formulas into
             # a fictitious post-approval person-allocation program.
             def validate_grain(v):
-                proof=validate_primary_contract(grain_units,v)
-                if proof['mode']!=DIRECT and direct_witness(grain_units):
-                    raise ProgramError('核算粒度选择与本次实际独立人员计奖原文冲突',owner='scope_mapping',kind='coverage')
+                prepare_primary_draft(grain_units,v)
             primary_decision=self.ask('adaptive/primary_grain','scope_mapping',{'period':period,'actual_declarations':grain_sources,
                 'physical_sheets':[{'id':s['id'],'file':s['file'],'sheet':s.get('sheet',s.get('name'))} for s in idx['sheets']]},
                 '仅确定本次真正独立计奖对象及人员归属方式，不生成任何公式、数据绑定、金额、费率。员工自己就是计奖主对象，还是订单/项目/任务/团队先独立核算再分配给员工？同一材料有人名或按人汇总不证明员工一定是计奖主对象。'

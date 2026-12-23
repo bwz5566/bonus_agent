@@ -4,7 +4,7 @@ from decimal import Decimal as D
 import pytest
 
 from bonus_agent.adaptive_primary import (DIRECT,apply_primary_contract,direct_funding_check,
-    direct_phase,direct_scope_check,direct_witness,primary_contract_context,validate_primary_contract)
+    direct_phase,direct_scope_check,direct_witness,primary_contract_context,validate_primary_contract,prepare_primary_draft)
 from bonus_agent.adaptive_sources import check_relationships,normalize_relationship_scopes,validate_row_scope_authority
 from bonus_core.engine.adaptive import CalculationProgram,Dataset,Inputs,ProgramError,Record
 
@@ -36,6 +36,29 @@ def test_reviewed_grain_uses_real_evidence_without_prescribed_wording():
     with pytest.raises(ProgramError,match='真实有效材料'):validate_primary_contract(units,bad)
     bad=deepcopy(decision);bad['evidence'].pop('no_pool')
     with pytest.raises(ProgramError,match='四种原文证据'):validate_primary_contract(units,bad)
+
+
+def test_prepare_object_before_review_adds_no_financial_evidence_and_preserves_frozen_contract():
+    units={'B':{'file':'orders.md','where':'2','text':'每笔订单先算奖励，再按人员份额分配。'}}
+    decision={'mode':'object_primary','reason':'先按订单计算。'}
+    with pytest.raises(ProgramError,match='evidence'):
+        apply_primary_contract(units,deepcopy(decision))
+    prepared=deepcopy(decision)
+    prepare_primary_draft(units,prepared)
+    prepare_primary_draft(units,prepared)
+    assert prepared=={**decision,'evidence':{}}
+    assert apply_primary_contract(units,prepared) is None
+    for change in ({'mode':DIRECT},{'mode':'unknown'},{'reason':' '},{'evidence':None},
+                   {'evidence':[]},{'evidence':{'no_pool':[{'unit':'B','span':1}]}},{'extra':{}}):
+        invalid={**decision,**change}
+        with pytest.raises(ProgramError):prepare_primary_draft(units,invalid)
+        assert invalid=={**decision,**change}
+    person_units,employee=rules_and_decision()
+    original=deepcopy(employee)
+    prepare_primary_draft(person_units,employee)
+    assert employee==original
+    employee['evidence'].pop('handoff')
+    with pytest.raises(ProgramError):prepare_primary_draft(person_units,employee)
 
 
 def test_primary_grain_coordinate_keeps_original_punctuation_and_rejects_joined_fragments():

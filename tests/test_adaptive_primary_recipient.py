@@ -35,6 +35,14 @@ def source_units():
             'R5':{'file':'policy.md','where':'5','text':'个人最终应发=ROUND(实际计奖基数,2)'}}
 
 
+def test_object_draft_cannot_override_direct_earning_sources():
+    from bonus_agent.adaptive_primary import prepare_primary_draft
+    draft={'mode':'object_primary','reason':'表里列了项目编号。'}
+    with pytest.raises(ProgramError,match='冲突'):
+        prepare_primary_draft(source_units(),draft)
+    assert 'evidence' not in draft
+
+
 def test_actual_primary_witness_requires_distinct_real_declarations():
     units=source_units();proof=annotate_direct_primary(units)
     assert proof and proof['include_all'] and all(u['primary_grain']==DIRECT for u in units.values())

@@ -105,6 +105,20 @@ def validate_primary_contract(units,decision):
     return proof
 
 
+def prepare_primary_draft(units,decision):
+    """Validate the draft before review. Only object mode has no direct-pay evidence."""
+    implicit_empty=(isinstance(decision,dict) and set(decision)=={'mode','reason'}
+                    and decision['mode']=='object_primary')
+    candidate={**decision,'evidence':{}} if implicit_empty else decision
+    proof=validate_primary_contract(units,candidate)
+    if proof['mode']!=DIRECT and direct_witness(units):
+        raise ProgramError('核算粒度选择与本次实际独立人员计奖原文冲突',owner='scope_mapping',kind='coverage')
+    if implicit_empty:
+        # The same complete draft goes to the reviewer and its receipt.
+        # Frozen contracts and explicit null/malformed evidence stay strict.
+        decision['evidence']={}
+
+
 def apply_primary_contract(units,decision):
     """Annotate only source-backed roles. Legacy frozen proofs are unchanged."""
     proof=validate_primary_contract(units,decision)
