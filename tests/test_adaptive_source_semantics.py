@@ -269,6 +269,77 @@ def test_verified_read_only_source_echo_in_reviewer_patch_is_not_a_rule_change()
     with pytest.raises(ProgramError):preflight_rule_candidate({'R1':u},bad)
 
 
+@pytest.mark.parametrize('text',[
+    '1. 月平均交付：本年以来的交付数量合计 ÷ 实际交付月份数（不含空月）。以验收数为准。',
+    '履约率（部门、分组）：本月验收额（不含税，人民币）合计 ÷ 当月目标；不用订单金额。',
+    '绩效奖金：本期有效工时 × 系数。',
+    'Average cost: Actual expense / active days.',
+])
+def test_review_can_classify_narrated_arithmetic_without_compiling_prose(text):
+    from bonus_agent.adaptive_recovery import effective_repair_conflicts
+    units={'A':{'file':'policy.md','where':'3','text':text}}
+    prior={'units':{'A':proposal([text])}}
+    preflight_rule_candidate(units,prior)
+    requested=deepcopy(prior)
+    requested['units']['A']['clauses'][0]['kind']='formula'
+    actual=deepcopy(requested)
+    witness=preflight_rule_candidate(units,actual)
+    assert not effective_repair_conflicts(prior,requested,actual)
+    assert actual==requested and 'formula' not in actual['units']['A']['clauses'][0]
+    evidence=witness['review_arithmetic']['A'][0]
+    assert text[evidence['start']:evidence['end']]==evidence['quote']
+    assert evidence['executable_binding'] is False
+    assert preflight_rule_candidate(units,actual)['review_arithmetic']==witness['review_arithmetic']
+    parsed=[]
+    for item in (actual,prior):
+        canonical,rules,_=canonicalize_reviewed_rule_proposals(Catalog([]),units,item['units'])
+        assert all(not r.get('formula') for r in rules.values())
+        parsed.append((canonical,rules))
+    assert parsed[0]==parsed[1]
+
+
+@pytest.mark.parametrize('text',[
+    '起算日：2026/09/01。','占比：20%-30%。','比率：USD / CNY。','金额：100 / 200。',
+    '金额：目录/本月/原件。','计分：甲 / 乙。','类型：组长 / 成员。','规格：长度×宽度。',
+    '参考示例：销售额 ÷ 目标额。','达成率：200万以下 0.2%。','比例：25。',
+    '计算举例：销售额 ÷ 目标额。','总额：10元。其他 ÷ 项目。','名称：原件.xlsx / 备份.xlsx。'
+])
+def test_non_arithmetic_colon_text_has_no_review_witness(text):
+    from bonus_agent.adaptive_source_semantics import narrated_arithmetic
+    assert not narrated_arithmetic({'X':{'file':'note.txt','where':'2','text':text}})
+
+
+def test_narrated_math_focus_is_local_to_active_review_units():
+    from bonus_agent.adaptive_source_semantics import narrated_arithmetic,source_rule_review_instructions
+    from bonus_agent.adaptive_source_recovery import narrow_source_audit_packet
+    units={'A':{'file':'policy.md','where':'3','text':'有效率：有效件数 ÷ 到货件数。'},
+           'B':{'file':'policy.md','where':'8','text':'从每月第一天开始统计。'}}
+    packet={'units':units,'program_observed_narrated_math':{'version':'review_arithmetic_v1','units':narrated_arithmetic(units)}}
+    assert set(packet['program_observed_narrated_math']['units'])=={'A'}
+    assert '原文以冒号' in source_rule_review_instructions(packet)
+    skipped=narrow_source_audit_packet(packet,{'B':units['B']})
+    assert '原文以冒号' not in source_rule_review_instructions(skipped)
+    assert not skipped['program_observed_narrated_math']['units']
+
+
+def test_arithmetic_label_requires_the_whole_quote_and_current_source():
+    from bonus_agent.adaptive_source_semantics import narrated_arithmetic
+    text='绩效系数：出库件数 ÷ 目标件数。根据原始记录计算。'
+    unit={'file':'note.md','where':'3','text':text}
+    for changed in ({'active_text':'绩效系数：以实际为准。'}, {'structural_header':True}, {'superseded_entirely':True}):
+        assert not narrated_arithmetic({'A':dict(unit,**changed)})
+    units={'A':unit}
+    p={'units':{'A':proposal(text.split('。')[:2])}}
+    for row in p['units']['A']['clauses']:row['kind']='formula'
+    preflight_rule_candidate(units,p)
+    assert [r['kind'] for r in p['units']['A']['clauses']]==['formula','policy']
+    literal='实际奖金=净收入×费率'
+    assert not narrated_arithmetic({'B':dict(unit,text=literal)})
+    q={'units':{'B':proposal([literal])}}
+    preflight_rule_candidate({'B':dict(unit,text=literal)},q)
+    assert q['units']['B']['clauses'][0]['formula']=='净收入*费率'
+
+
 @pytest.mark.parametrize('expression',['ROUND(BA-BB, 2)','ROUND(X-Y,3)','MAX(AA, AB)'])
 def test_reference_sheet_formula_notation_can_be_reviewed_without_inventing_binding(expression):
     """Model review classification is not the executable formula property."""

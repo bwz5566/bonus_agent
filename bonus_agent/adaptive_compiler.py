@@ -6184,6 +6184,9 @@ class AdaptiveCompiler:
                 data['program_verified_complete_formula_sources']=assignments
             if notations:=verified_reference_formula_notations(chunk):
                 data['program_verified_formula_notations']={'version':'source_review_notations_v1','units':notations}
+            from bonus_agent.adaptive_source_semantics import narrated_arithmetic
+            if arithmetic:=narrated_arithmetic(chunk):
+                data['program_observed_narrated_math']={'version':'review_arithmetic_v1','units':arithmetic}
             if rounding_notations:=verified_reference_project_rounding_contracts(chunk):
                 data['program_verified_project_rounding_notations']=rounding_notations
             if collections:=verified_recipient_roster_collections(chunk):

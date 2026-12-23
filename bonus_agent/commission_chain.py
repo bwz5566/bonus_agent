@@ -2465,6 +2465,9 @@ def run_chain(llm,paths,out,*,scenario,period=None,answers=None,resume=True,max_
                 if proved:audit_input['program_verified_source_effects']={'version':claimed.get('version'),'units':proved}
                 if proved_links:audit_input['program_verified_nonexecuting_source_links']={'version':claimed_links.get('version'),'units':proved_links}
                 if proved_notations:audit_input['program_verified_formula_notations']={'version':claimed_notations.get('version'),'units':proved_notations}
+                observed_math=data.get('program_observed_narrated_math',{})
+                if math_units:={uid:v for uid,v in observed_math.get('units',{}).items() if uid in audit_units}:
+                    audit_input['program_observed_narrated_math']={'version':observed_math.get('version'),'units':math_units}
                 if rounding_notations:audit_input['program_verified_project_rounding_notations']=rounding_notations
                 if proved_collections:audit_input['program_verified_recipient_roster_collections']={'version':claimed_collections.get('version'),'units':proved_collections}
                 if proved_report_formulas:audit_input['program_verified_report_formula_contexts']={'version':claimed_report_formulas.get('version'),'units':proved_report_formulas}
@@ -2495,6 +2498,7 @@ def run_chain(llm,paths,out,*,scenario,period=None,answers=None,resume=True,max_
                     **({'complete_source_assignments':complete_assignments[uid]} if uid in complete_assignments else {}),
                     **({'nonexecuting_source_link':proved_links[uid]} if uid in proved_links else {}),
                     **({'reference_formula_notation':proved_notations[uid]} if uid in proved_notations else {}),
+                    **({'review_arithmetic':math_units[uid], 'arithmetic_version':observed_math['version']} if uid in math_units else {}),
                     **({'recipient_roster_collection':proved_collections[uid]} if uid in proved_collections else {}),
                     **({'report_formula_context':proved_report_formulas[uid]} if uid in proved_report_formulas else {})}) for uid,u in audit_units.items()}
                 prior_audit=audits.get(audit_key,{})

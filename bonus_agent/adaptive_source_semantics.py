@@ -667,6 +667,7 @@ def source_rule_review_instructions(packet):
         'program_verified_source_effects':'程序按实际连续原文已证明的义务及内部执行责任，必须保留。仍独立核对当前原文条件；如有真实反例指出差异，不仅因阶段名称重复编制。',
         'program_verified_nonexecuting_source_links':'真实原生表格、标题与唯一完整公式的关联，只需context且clauses=[]；同一计算在合同中执行一次。独立核对实际关系，不另造一次调整。',
         'program_verified_formula_notations':'真实参考工作簿的公式结构，kind可formula或policy；不要直接把参考底稿列地址当输入字段，保留真实条件、舍入和变量关系。',
+        'program_observed_narrated_math':'原文以冒号引出带文字限定的运算。kind 可为 formula 或 policy，保留完整限定条件。不要把带括注的文字当作可直接执行的 formula 字段。实际取数和运算还需单独编译和核验。',
         'program_verified_project_rounding_notations':'仅这些完整实际原文同时明确主对象正常可分配金额先舍入、参考ROUND列结构不含结果。原文精度是hold_policy真实资金义务，不是参考表的额外完整性检查。程序保留完整一项实际原文、只读资金责任及精度证据，不能按参考列号绑定本批输入或重复生成资金算式；独立核对真实适用金额、精度及规则是否与其他当前原件一致，后续实际计算/舍入和资金闭合必须验证。',
         'program_verified_recipient_roster_collections':'真实纯人员名单收集，保持person层，population/binding/assignment均为同一roster责任；只对已证明的名单收集适用，不扩展到金额、扣减或比例规则。',
         'program_verified_classification_routes':'仅这些实际原文分类及具名制度标准适用义务由project_policy产生真实类别并供后续费率/公式选择。程序兼容的phase/level/operation为project_policy/primary/validation，validation在这个已证明的执行路由不是只检查质量，也不是忽略类别运算；不因为类别发生变化就将它改为系数adjustment或另一个parameter标签。复核实际期限、类别、条件、实际部门标准及原文是否完整；内部责任字段只读，不代表原文适用标准已经决定。不扩展到原文其他数值、金额、过滤、条件例外或其他部门。',
@@ -774,6 +775,75 @@ def verified_nonexecuting_source_links(units,effects):
                     'actual_definition_unit':proof['definition'],'actual_definition_source':definition,
                     'review_disposition':'context','execution_role':'由程序把本标题的实际原文证据关联到同一个已定义比例及其原生系数表；不增加独立运算，不丢弃系数表或缺省分支'}
     return links
+
+
+def narrated_arithmetic(units):
+    """Find quoted arithmetic in a definition, without parsing prose as code.
+
+    A labelled division may describe the time window or exclusions inside
+    the operands. Its *review* category need not be the literal RHS category.
+    Keep punctuation as evidence. Normalising a slash before matching would
+    make paths, alternatives, dates and units look like division.
+    """
+    observed={}
+    for uid,unit in units.items():
+        if any(unit.get(k) for k in ('superseded_entirely','structural_header','administrative_preamble','table')):
+            continue
+        raw=unit.get('active_text',unit['text'])
+        if explicit_formulas(raw):
+            continue
+        for part in re.finditer(r'[^。；;\r\n]+',raw):
+            text=part.group().strip()
+            if (re.search(r'[=＝|\\]|示例|举例|例如|假设|废止|旧口径|仅供|参考示意|(?:^|\s)example\b',text,re.I)
+                    or not re.fullmatch(r'[^:：]+[:：][^:：]+',text)):
+                continue
+            title,rhs=re.split(r'[:：]',text,maxsplit=1)
+            # Multiplication can also describe dimensions. Require a metric
+            # heading for ambiguous operators, and two named quantities.
+            if '÷' not in rhs and not re.search(
+                    r'率|系数|单价|平均|均值|金额|奖金|得分|计分|提成|总额|占比|比值|绩效|计算|'
+                    r'\b(?:average|ratio|rate|amount|cost|score|bonus|mean)\b', title,re.I):
+                continue
+            operands=re.split(r'[÷×]|\s+[*/]\s+',rhs)
+            if len(operands)<2 or any(
+                    not re.search(r'[^\W\d_]{2,}',v) or re.search(r'[/\\*]|[.][a-zA-Z]',v)
+                    or v.count('(')!=v.count(')') or v.count('（')!=v.count('）')
+                    for v in operands):
+                continue
+            if re.search(r'[/\*]',rhs) and not all(
+                    re.search(r'额|量|数|率|值|价|预算|成本|收入|销量|目标|工时|费用|'
+                              r'\b(?:expense|sales|revenue|days|cost|units|hours|total|budget|quantity)\b',v,re.I)
+                    for v in operands):
+                continue
+            start=part.start()+part.group().index(text)
+            observed.setdefault(uid,[]).append(dict(quote=text,start=start,end=start+len(text),
+                source_digest=fingerprint(raw),executable_binding=False))
+    return observed
+
+
+def _preserve_review_math(units,working,canonical,witness):
+    # Only restore a descriptive kind the reviewer actually supplied for
+    # this exact source and route. Never create a formula, drop a binding,
+    # or undo a route derived from the real source.
+    for uid,observed in narrated_arithmetic(units).items():
+        for clause in canonical[uid].get('clauses',[]):
+            if (clause.get('kind')!='policy' or clause.get('formula')
+                    or clause.get('level') not in ('primary','person')
+                    or clause.get('operation') not in ('calculation','adjustment','funding','assignment')):
+                continue
+            matching=[item for item in observed if item['quote'] in clause['quote']]
+            if not matching:
+                continue
+            for original in working[uid].get('clauses',[]):
+                if (original.get('kind')!='formula' or original.get('formula')
+                        or any(original.get(k)!=clause.get(k) for k in ('operation','level'))):
+                    continue
+                cited=deepcopy(original)
+                _source_quote(uid,units[uid],cited)
+                if cited['quote']==clause['quote']:
+                    clause['kind']='formula'
+                    witness.setdefault('review_arithmetic',{}).setdefault(uid,[]).extend(matching)
+                    break
 
 
 def verified_reference_formula_notations(units):
@@ -1148,6 +1218,7 @@ def preflight_source_candidate(units,proposal,recognizers):
                         route=execution
                     clause.update(route)
     _clarify_review_formulas(canonical, obligations)
+    _preserve_review_math(units,working,canonical,witness)
     proposal['units']=canonical
     if rejected:witness['rejected_model_quotes']=rejected
     if source_echoes:witness['verified_source_echoes']=source_echoes
