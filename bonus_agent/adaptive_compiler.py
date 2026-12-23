@@ -6032,8 +6032,9 @@ class AdaptiveCompiler:
         empty_prompts=empty_form_prompts(units,executable) if award_scope else set()
         local={}
         answer_key=fingerprint([(q.get('id'),q.get('answer')) for q in self.state.get('questions',[]) if q.get('related')=='scope_mapping' and q.get('answer') and not q.get('withdrawn')])
-        questions=self.state.get('questions',[]);unit_answer_keys={uid:source_unit_answer_key(unit,questions) for uid,unit in units.items()}
-        unit_answer_ids={uid:source_unit_answer_ids(unit,questions) for uid,unit in units.items()};scoped_reused=[]
+        questions=self.state.get('questions',[]);decision_scope=self.state.get('question_scope')
+        unit_answer_keys={uid:source_unit_answer_key(unit,questions,scope=decision_scope) for uid,unit in units.items()}
+        unit_answer_ids={uid:source_unit_answer_ids(unit,questions,scope=decision_scope) for uid,unit in units.items()};scoped_reused=[]
         feedback=self.state.get('feedback',{})
         affected=scoped_review_blocks(feedback,units)
         empty_prompts.difference_update(scoped_review_blocks(feedback,units,verified_blanks=True))

@@ -75,6 +75,46 @@ def test_real_rule_effects_separate_classification_reference_reshape_and_scope()
     assert explicit_rule_effect('所有业务主表以月份、编号为唯一键') is None
 
 
+def test_explicit_multirow_answer_is_context_only_for_named_peer_in_same_table():
+    source = {'file':'口径.md','where':'第8行','text':'| 东区 渠道激励 | 负责人、经办人 | 长期、短期 | % |'}
+    peer = {**source,'where':'第9行','text':source['text'].replace('东区','西区')}
+    q = {'id':'q1','related':'scope_mapping','decision_type':'material','scope_fingerprint':'current',
+         'decision_key':'decision','text':'东区和西区的两份渠道激励表是否都只有两列？',
+         'answer':'东区和西区的表都只有两列。','evidence':[
+             {'file':'口径.md / 第8行','quote':source['text'],'ok':True,'kind':'original_quote'}]}
+    orig = deepcopy(q)
+    def ids(unit, answer=q, scope='current'):
+        return source_unit_answer_ids(unit,[answer],scope=scope)
+    assert ids(source)==ids(peer)=={'q1'}
+    assert ids(peer,{**q,'answer':'补充说明：西区和东区表的实际列头为准。'})=={'q1'}
+    assert q == orig
+    old=source_unit_answer_key(peer,[],scope='current')
+    new=source_unit_answer_key(peer,[q],scope='current')
+    assert old!=new and not compatible_source_answer_proof(
+        {'answer_scope_version':SOURCE_ANSWER_SCOPE_VERSION,'answer_key':old},new,new)
+    assert not ids(peer,scope='past') and not ids(peer,scope=None)
+    for update in ({'withdrawn':'更正'},{'answer':'只确认东区。'},{'text':'东区的渠道激励表有几列？'},
+                   {'decision_key':''},{'answer':'东区和其他区域一样。'},{'decision_type':'identity'},
+                   {'answer':'东区和西区分部都按原表'},{'answer':'关东区和西区都按原表'},
+                   {'answer':'东区只有两列。西区情况未知。'}):
+        assert not ids(peer,{**q,**update})
+    for update in ({'file':'政策.md'},{'where':'第19行'},{'superseded_entirely':True},
+                   {'text':peer['text'].replace('西区','北区')},{'text':peer['text'].replace('%','元')},
+                   {'text':peer['text'].replace('激励','处罚')},{'active_text':'已被本期新规替换'}):
+        assert not ids({**peer,**update})
+
+
+def test_explicit_multirow_answer_requires_complete_distinct_identifiers():
+    a='| AB 规则 | 名单 | 分类 |'
+    b={'file':'notes.md','where':'第2行','text':a.replace('AB','ABX')}
+    q={'id':'q1','decision_owner':'scope_mapping','decision_type':'binding','scope_fingerprint':'s',
+       'decision_key':'d','text':'AB 和 ABX 的规则都按原表吗？','answer':'AB 和 ABX 都按原表',
+       'evidence':[{'ok':True,'kind':'original_quote','file':'notes.md / 第1行','quote':a}]}
+    assert source_unit_answer_ids(b,[q],scope='s')=={'q1'}
+    for text in ('按 ABX 表处理','AB 和 ABXY 都按原表','只适用于 AAB 和 ABX'):
+        assert not source_unit_answer_ids(b,[{**q,'answer':text}],scope='s')
+
+
 def test_source_answer_invalidation_is_actual_quote_location_and_old_proof_safe():
     a={'file':'policy.md','where':'2','text':'退货是否纳入以确认结果为准。'};b={'file':'policy.md','where':'3','text':'费率取制度表。'}
     q={'id':'q1','related':'scope_mapping','decision_type':'policy','answer':'保留退货','evidence':[{'file':'policy.md / 2','quote':'退货是否纳入以确认结果为准。','ok':True,'kind':'original_quote'}]}

@@ -2491,7 +2491,7 @@ def run_chain(llm,paths,out,*,scenario,period=None,answers=None,resume=True,max_
                 audits=state.setdefault('source_obligation_audits',{})
                 from bonus_agent.adaptive_questions import source_unit_answer_key
                 unit_keys={uid:fingerprint({'unit':u,**boundary,'audit_policy':AUDIT_VERSION,'program_effects':proved.get(uid),'literal_formulas':literals.get(uid),'semantic_version':claimed.get('version') if uid in proved else None,
-                    'reviewer':checker.name,'period':label,'answers':source_unit_answer_key(u,ws.questions),
+                    'reviewer':checker.name,'period':label,'answers':source_unit_answer_key(u,ws.questions,scope=state.get('question_scope')),
                     **({'recipient_destination_routes':destination_routes[uid]} if uid in destination_routes else {}),
                     **({'funding_condition_routes':funding_routes[uid]} if uid in funding_routes else {}),
                     **({'primary_funding_action_routes':funding_actions[uid]} if uid in funding_actions else {}),
@@ -2519,7 +2519,7 @@ def run_chain(llm,paths,out,*,scenario,period=None,answers=None,resume=True,max_
                             p=record.get('proposal');keys=record.get('unit_keys',{})
                             if record.get('audit_policy')!=AUDIT_VERSION or record.get('reviewer')!=checker.name or not isinstance(p,dict) or record.get('digest')!=fingerprint(p) or uid not in p.get('units',{}):continue
                             if keys.get(uid)!=unit_keys[uid]:
-                                if boundary:continue  # text alone cannot prove the original award scope
+                                if boundary or answer_ids:continue  # text alone cannot establish award or answer context
                                 old_source=prior.get('sources',{}).get(uid,{}) if historical else {}
                                 if not historical or not old_source or any(old_source.get(f)!=unit.get(f) for f in ('file','where','text')):continue
                             candidate={'units':{uid:copy.deepcopy(p['units'][uid])}}

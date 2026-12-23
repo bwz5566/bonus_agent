@@ -33,8 +33,49 @@ def source_answer_pairs(questions):
     return result
 
 
-def source_unit_answer_ids(unit,questions):
-    """A raw-source extraction sees only decisions cited for that source.
+def _named_parallel_row(unit,question,evidence,scope):
+    """Route the original Q&A for review, never infer identical treatment.
+
+    A multi-row clarification can have a single verified citation. Require
+    consecutive full rows, equal fields apart from the leading label, and
+    both distinct labels in the question AND the actual answer.
+    """
+    if (not scope or question.get('scope_fingerprint')!=scope or not question.get('decision_key')
+            or question.get('decision_type') not in ('material','binding','policy')
+            or unit.get('superseded_entirely') or unit.get('source_segment')
+            or unit.get('active_text',unit.get('text'))!=unit.get('text')
+            or evidence.get('ok') is not True or evidence.get('kind')!='original_quote'):
+        return False
+    file,sep,location=str(evidence['file']).rpartition(' / ')
+    if not sep or not file or file!=unit.get('file'):return False
+    a=re.fullmatch(r'第([0-9]{1,8})行',location)
+    b=re.fullmatch(r'第([0-9]{1,8})行',str(unit.get('where','')))
+    if not a or not b or abs(int(a[1])-int(b[1]))!=1:return False
+    def row(value):
+        text=unicodedata.normalize('NFKC',str(value)).strip()
+        if not text.startswith('|') or not text.endswith('|') or '\n' in text or '\\|' in text:return
+        fields=[' '.join(x.split()) for x in text[1:-1].split('|')]
+        if len(fields)<3 or not all(fields):return
+        label,_,suffix=fields[0].partition(' ')
+        if len(label)<2 or not label.isalnum() or label.isnumeric():return
+        return label,suffix,fields[1:]
+    left,right=row(evidence['quote']),row(unit.get('text'))
+    if not left or not right or left[1:]!=right[1:] or left[0]==right[0]:return False
+    labels=left[0],right[0]
+    prompt=unicodedata.normalize('NFKC',str(question.get('text','')))
+    if not all(re.search(r'(?<![A-Za-z0-9_])'+re.escape(label)+r'(?![A-Za-z0-9_])',prompt) for label in labels):
+        return False
+    # Require an explicit list in the answer. Substring matches in longer
+    # names or unrelated sentences are not evidence of a joint decision.
+    answer=unicodedata.normalize('NFKC',str(question.get('answer','')))
+    joiner=r'\s*(?:和|与|及|、|,|/|&)\s*'
+    return any(re.search(r'(?<!\w)'+re.escape(a)+joiner+re.escape(b)+
+                         r'(?=$|[^\w]|表|的|都|均|各|两|同|按)',answer)
+               for a,b in (labels,labels[::-1]))
+
+
+def source_unit_answer_ids(unit,questions,*,scope=None):
+    """Route relevant financial answers to the original-source reader.
 
     Original evidence remains immutable; actual answer authority is a
     separate unit. Exact verified quote/location or actual cell row is the
@@ -55,6 +96,8 @@ def source_unit_answer_ids(unit,questions):
             loc=str(e['file']);quote=normalized(e['quote'])
             if e.get('kind')=='original_quote' and loc==file+' / '+where and (quote in raw or unit.get('source_segment')):
                 result.add(qid);break
+            if _named_parallel_row(unit,q,e,scope):
+                result.add(qid);break
             if e.get('kind')=='physical_cell' and loc.startswith(file+'/'):
                 # Native spreadsheet source units can be a whole physical
                 # row or a cell. Only the actual sheet/row and literal value
@@ -66,8 +109,8 @@ def source_unit_answer_ids(unit,questions):
     return result
 
 
-def source_unit_answer_key(unit,questions):
-    ids=source_unit_answer_ids(unit,questions)
+def source_unit_answer_key(unit,questions,*,scope=None):
+    ids=source_unit_answer_ids(unit,questions,scope=scope)
     return fingerprint([(i,a) for i,a in source_answer_pairs(questions) if i in ids])
 
 
