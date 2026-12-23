@@ -1532,7 +1532,17 @@ def run_chain(llm,paths,out,*,scenario,period=None,answers=None,resume=True,max_
                                 accepted.setdefault(task,copy.deepcopy(record))
                     inherited=stored.get('prior_binding_events',[]) if stored.get('prior_binding_epoch')==epoch else []
                     state['prior_binding_events']=copy.deepcopy(inherited+[e for e in stored.get('events',[]) if source_binding_task(e.get('node','').removesuffix('/解析').removesuffix('/独立复核'))])
-            if old_basis:=prior_approved_basis(stored,old):state['prior_approved_basis']=old_basis
+            if old_basis:=prior_approved_basis(stored,old):
+                state['prior_approved_basis']=old_basis
+                # A code-only upgrade may revalidate the original project's
+                # choices. Do not import any amounts or grant review status.
+                saved=stored.get('adaptive_basis_contract') or {}
+                if (adaptive and saved.get('parts',{}).get('authoring')=='agent-expressions-v1'
+                        and stored.get('revision_id','')==rv.active_id(ledger)
+                        and stored.get('business_scope')==business_scope
+                        and fingerprint(stored.get('active_rules',[]))==fingerprint(current_rules)
+                        and not stored.get('monthly_grid_disabled')):
+                    state['prior_grid_drafts']=copy.deepcopy(saved['parts'].get('choices',{}))
         elif adaptive and stored and stored.get('mode')==mode and stored.get('period')==label and last.get('model')==llm.name and stored.get('model_route_fingerprint') in (None,route_profile) and stored.get('files')!=hashes:
             # Corrected business rows may change without changing a single
             # original policy paragraph. The compiler must revalidate exact

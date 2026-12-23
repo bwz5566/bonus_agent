@@ -128,6 +128,7 @@ def select_program(catalog, period, state):
     if not index:
         return None
     try:
+        catalog,_=grid.split_roster_answers(catalog,state)
         scopes,regions,filters,evidence=grid.signals(catalog,index)
     except (ValueError, KeyError, IndexError, TypeError) as exc:
         state['monthly_grid_disabled']=str(exc)
@@ -197,7 +198,7 @@ def reason(exc):
 
 class GridCompiler:
     def __init__(self,catalog,period,state,components,ask,flash,checker,event,question,*,agent_led=False):
-        self.catalog=catalog
+        self.catalog,self.roster_answers=grid.split_roster_answers(catalog,state)
         self.period=period
         self.state=state
         self.index,self.scopes,self.regions,self.filters,self.evidence=components
@@ -206,6 +207,7 @@ class GridCompiler:
         self.agent_led=agent_led
         self.packets={}
         self.supplemental={}
+        self.prior_drafts=state.pop('prior_grid_drafts',{}) if agent_led else {}
         self.prefix=fingerprint([state['identity'],state.get('revision_id'),state.get('question_scope'),
                                  state.get('material_source_proof'),state.get('active_rules',[])])
 
@@ -302,6 +304,12 @@ class GridCompiler:
             # current evidence, then obtain the actual independent response.
             draft=deepcopy(prior['proposal'])
             self.event(task+'/恢复待审方案',True,{'input':digest,'proposal':prior['output']})
+        elif (owner in ('project_policy','coefficient_policy','hold_policy') and not feedback
+              and isinstance(self.prior_drafts.get(owner),dict)):
+            # One fresh validation attempt. A failing proposal follows exactly
+            # the same repair loop and independent review as a new candidate.
+            draft=self.prior_drafts.pop(owner)
+            self.event(task+'/复验原方案',True,{'input':digest,'proposal':fingerprint(draft)})
         repair_with_checker=False
         tried=set()
         for attempt in range(4):
@@ -428,8 +436,16 @@ class GridCompiler:
 
     def build_roster(self,basis,overrides):
         routes={p['route'] for p in basis['projects'].values()}
-        spec=self.build('roster',people_packet(self.catalog,routes,self.index),
-            lambda d:grid.roster_policy(self.catalog,self.index,routes,d))
+        data,prompt=people_packet(self.catalog,routes,self.index)
+        if self.roster_answers:
+            data['confirmed_roster_answers']=self.roster_answers
+            prompt+=(' 对照 confirmed_roster_answers 的实际答复和本期原文。仅当所有答复均明确沿用原名单逐角色计算、'
+                     '同人汇总、不跨人转移时，追加 answer_effects 对象，键为每个问题ID，值为 as_listed。'
+                     '若要求跨人转移、合并角色行、变更分配公式或影响项目核算，必须返回 UNSUPPORTED 和原文。')
+        def validate(d):
+            grid.require_roster_effects(d,self.roster_answers)
+            return grid.roster_policy(self.catalog,self.index,routes,d)
+        spec=self.build('roster',(data,prompt),validate)
         self.state['specs']['roster']=spec
         for evidence in spec['evidence'].values():
             sid=evidence['id']
@@ -437,6 +453,8 @@ class GridCompiler:
         self.state['adaptive_roster_contract']={'native':grid.VERSION,'spec':spec,
             'choices':self.state['grid_decisions']['roster']['proposal'],
             'roles':{k:dict(label=k,**v) for k,v in spec['roles'].items()}}
+        if self.roster_answers:
+            self.state['adaptive_roster_contract']['confirmed_roster_answers']=deepcopy(self.roster_answers)
         return None,basis,grid.compute_people(self.catalog,spec,basis,self.period,overrides)
 
     def review(self,name,data,prompt,basis,settlement=None):
@@ -451,6 +469,11 @@ class GridCompiler:
         else:
             data.update(selections=state['adaptive_roster_contract']['choices'],
                         person_totals=settlement['people'],pool=basis['pool'])
+            if self.roster_answers:
+                data['confirmed_roster_answers']=self.roster_answers
+                prompt+=(' 对照原文及本批 confirmed_roster_answers 逐条复核 answer_effects。as_listed 表示按名单分角色列示，'
+                         '同一人按人合计，不做跨人转移。已明确回答的同一问题不要再问。若实际要求改变归属、合并角色行'
+                         '或影响项目总额，拒绝通过并指出具体差异。')
         if proof:=state['adaptive_basis_contract']['parts'].get('source_quality'):
             from bonus_agent.source_quality import decision_summary
             data['confirmed_source_choices']=decision_summary(proof)
@@ -489,6 +512,7 @@ class GridCompiler:
 
 def replay_basis(catalog,saved,period):
     from bonus_agent.source_integrity import material_source_proof
+    catalog,_=grid.split_roster_answers(catalog)
     grid.require(saved.get('native')==grid.VERSION and saved['parts'].get('operator')==grid.VERSION,
                  '按月计算规则版本已变更')
     grid.require(saved['source_reader_version']==catalog.reader_version and
@@ -533,6 +557,9 @@ def replay_basis(catalog,saved,period):
 
 def replay_settlement(catalog,saved,roster,period,*,basis=None,overrides=()):
     _,current,*_=replay_basis(catalog,saved,period)
+    catalog,answers=grid.split_roster_answers(catalog)
+    grid.require(answers==roster.get('confirmed_roster_answers',{}),'本期实际人员答复已变更，需要重新编制并复核人员')
+    grid.require_roster_effects(roster['choices'],answers)
     grid.require(basis is None or fingerprint(basis)==fingerprint(current),'复算结果与已确认总额版本不符')
     grid.require(roster.get('native')==grid.VERSION,'人员计算规则版本已变更')
     routes={p['route'] for p in current['projects'].values()}

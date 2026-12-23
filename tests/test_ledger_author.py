@@ -123,3 +123,86 @@ def test_first_drafts_satisfy_real_graph_without_bypassing_financial_review():
         assert graph['settlement']<=done and 'settlement_review' not in done
         assert not state['receipts']
         done.intersection_update({'inventory','scope_mapping','reference_mapping'})
+
+
+def roster_case(answer='沿用名单分列'):
+    from bonus_agent.adaptive_questions import attach_question_authority
+    cat=SimpleNamespace(blocks={'s':{'file':'a','where':'原文','text':'按角色计算'}})
+    q=dict(id='decision-A',decision_key='A1',scope_fingerprint='local',
+           related='roster',decision_owner='roster',decision_type='policy',
+           text='是否转移份额？',options=['合并角色','沿用名单分列'],
+           evidence=[{'ok':True,'quote':'按角色计算'}],answer=answer,
+           answered_by='财务',answered_at='2027-01-10')
+    state=dict(identity='source',question_scope='local',questions=[q],business_scope={},specs={},
+               receipts={},events=[])
+    attach_question_authority(cat,[q],'local')
+    return cat,state
+
+
+def test_scoped_roster_decision_reopens_only_its_author_and_reviewer(monkeypatch):
+    from bonus_agent import commission_grid as grid
+    cat,state=roster_case()
+    base,answers=grid.split_roster_answers(cat,state)
+    assert set(base.blocks)=={'s'} and set(cat.blocks)=={'s','Rans_decision-A'}
+    assert answers['decision-A']['statement']=='沿用名单分列'
+    assert grid.split_roster_answers(cat)[1]==answers
+    assert review.source_coverage(base)[0]=={'s':['roster']}
+    seen=[]
+    def ask(model,task,data,prompt,**kwargs):
+        seen.append(task)
+        if task=='monthly_grid/roster':
+            return {'python':{'raw':'alloc*share*role_rate'},
+                    'answer_effects':{k:'as_listed' for k in data.get('confirmed_roster_answers',{})}}
+        assert task=='settlement_review' and data['confirmed_roster_answers']==answers
+        return dict(status='REVISE',owner='roster',reason='测试实际复核仍可否决')
+    def engine(c):
+        return review.GridCompiler(c,'202701',state,({}, {}, [], {}, {}),ask,
+            SimpleNamespace(name='author'),SimpleNamespace(name='checker'),lambda *a:None,
+            lambda *a:pytest.fail(),agent_led=True)
+    monkeypatch.setattr(review,'people_packet',lambda *a:({},'packet'))
+    monkeypatch.setattr(grid,'roster_policy',lambda *a:{'roles':{},'evidence':{}})
+    monkeypatch.setattr(grid,'compute_people',lambda *a:{'people':[]})
+    state['adaptive_basis_contract']={'parts':{}}
+    basis=dict(projects={},pool=0)
+    q=state['questions'].pop()
+    old=engine(base)
+    old.build_roster(basis,())
+    state['questions'].append(q)
+    new=engine(cat)
+    assert new.prefix==old.prefix
+    _,_,settled=new.build_roster(basis,())
+    assert state['adaptive_roster_contract']['confirmed_roster_answers']==answers
+    assert new.review('settlement_review',{},'audit',basis,settled)=='roster'
+    assert seen==['monthly_grid/roster','monthly_grid/roster','settlement_review']
+    assert 'settlement_review' not in state['receipts']
+
+
+@pytest.mark.parametrize('change',[
+    {'answer':'合并角色'},{'answer':'沿用名单分列；补充说明：但基数调整'},
+    {'answer':'沿用名单分列；补充说明：份额转给甲'},
+    {'answer':'沿用名单分列；补充说明：奖金封顶'},
+    {'decision_owner':'hold_policy'},{'decision_type':'binding'},{'answered_by':''},
+    {'scope_fingerprint':'another'},{'decision_key':''},{'evidence':[]},
+])
+def test_unclear_or_changed_answer_cannot_preserve_grid_scope(change):
+    from bonus_agent import commission_grid as grid
+    cat,state=roster_case(change.get('answer','沿用名单分列'))
+    state['questions'][0].update(change)
+    with pytest.raises(grid.Unsupported):
+        grid.split_roster_answers(cat,state)
+
+
+def test_replay_requires_fresh_roster_answers_and_actual_effects(monkeypatch):
+    from bonus_agent import commission_grid as grid
+    cat,state=roster_case()
+    _,answers=grid.split_roster_answers(cat,state)
+    for proposal in ({},{'answer_effects':{'wrong':'as_listed'}},
+                     {'answer_effects':{'decision-A':'transfer'}}):
+        with pytest.raises(grid.Unsupported):
+            grid.require_roster_effects(proposal,answers)
+    monkeypatch.setattr(review,'replay_basis',lambda *a:(None,{}))
+    with pytest.raises(grid.Unsupported,match='人员答复已变更'):
+        review.replay_settlement(cat,{},dict(choices={}), '202701')
+    cat.blocks['Rans_decision-A']['text']='已更改'
+    with pytest.raises(grid.Unsupported):
+        grid.split_roster_answers(cat)

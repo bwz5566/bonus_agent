@@ -7,7 +7,7 @@ business review of the evidence. Other structures use the adaptive compiler.
 from __future__ import annotations
 
 from collections import Counter, defaultdict
-from copy import deepcopy
+from copy import copy, deepcopy
 from decimal import Decimal as D, localcontext
 import re
 
@@ -173,23 +173,88 @@ def source_text(catalog):
     return '\n'.join(b['text'] for b in catalog.blocks.values())
 
 
+def split_roster_answers(catalog, state=None):
+    """Separate scoped personnel decisions from project evidence, never the source files.
+
+    The general compiler must still see the original catalogue on fallback.
+    A free-form correction, cross-stage change or unverified answer is not
+    authority to keep a previous calculation. The owner and scope must agree
+    with the current question and its attached authority on replay as well.
+    """
+    scope=getattr(catalog,'quality_scope',None)
+    questions=getattr(catalog,'quality_questions',())
+    if state is None:
+        state={'question_scope':scope,'questions':questions}
+    records={q.get('id'):q for q in questions}
+    answers={}
+    for q in state.get('questions',()):
+        if not q.get('answer') or q.get('withdrawn') or q.get('decision_type')=='source_quality':
+            continue
+        if any(e.get('image_digest') for e in q.get('evidence',()) if isinstance(e,dict)):
+            continue
+        qid=q.get('id')
+        require(bool(qid) and qid not in answers and records.get(qid)==q and scope
+                and scope==q.get('scope_fingerprint')==state.get('question_scope')
+                and q.get('related')==q.get('decision_owner')=='roster'
+                and state.get('question_owner_overrides',{}).get(qid,'roster')=='roster'
+                and q.get('decision_type')=='policy' and q.get('decision_key')
+                and q.get('answered_by') and q.get('answered_at'),'答复未限定在本期人员口径，交由通用编制')
+        block=catalog.blocks.get('Rans_'+qid,{})
+        authority=block.get('authority',{})
+        answer=str(q['answer']).strip()
+        require(block.get('phase')==authority.get('owner')=='roster'
+                and authority.get('kind')=='question_answer' and authority.get('id')==qid
+                and authority.get('scope')==scope and authority.get('decision_key')==q['decision_key']
+                and authority.get('statement')==block.get('text')==answer
+                and authority.get('question')==q['text']
+                and any(e.get('ok') for e in q.get('evidence',()) if isinstance(e,dict)),
+                '没有可核对的本期人员答复原文')
+        chosen=answer.split('；补充说明：',1)[0]
+        # Only a positive choice to retain roster attribution can stay in
+        # this operator. Other choices may require an entirely new formula.
+        require(chosen in (q.get('options') or []) and listed_role_confirmation(chosen,answer),
+                '补充答复需要重新核对适用范围')
+        answers[qid]=deepcopy(authority)
+    if not answers:
+        return catalog,answers
+    view=copy(catalog)
+    owned={'Rans_'+k for k in answers}
+    view.blocks={uid:block for uid,block in catalog.blocks.items() if uid not in owned}
+    return view,answers
+
+
+def listed_role_confirmation(choice,answer):
+    if not re.search(r'^(?:按|依|沿用|保留|维持|遵循|使用).*(?:名单|分列|分别列示|分开列示)',choice):
+        return False
+    # Additional terms, amounts, transfers and cross-stage corrections
+    # must not disappear behind a choice that starts with "按名单".
+    remaining=re.sub(r'不(?:做|进行)?(?:跨人)?转移|不合并|无例外','',answer)
+    return not re.search(r'[0-9%％元]|修改|更正|替换|调整|改为|除外|例外|但|合并|转移|转给|转入|归给|调给|改给|新增|指定|'
+                         r'项目编号|项目范围|项目金额|销售金额|基数|毛利|预算|达成率|阶梯|首发|汇率|冻结|暂扣|库存|欠款|限额|封顶|保底|核算期间',remaining)
+
+
+def require_roster_effects(proposal, answers):
+    """This operator aggregates by person but never transfers one person's share to another."""
+    effects=proposal.get('answer_effects',{})
+    require(effects=={qid:'as_listed' for qid in answers},
+            '逐条判断本批答复。仅按原名单分角色计算、按人汇总时，answer_effects 对应值才为 as_listed。需要改变归属时返回 UNSUPPORTED。')
+
+
 def discover(catalog, period, state):
     scope = state.get('business_scope') or {}
     if (scope.get('organization')!='第三事业群' or scope.get('award')!='提成奖' or scope.get('mode')!='configured'
             or state.get('award_target') or state.get('partition_parent_period') or state.get('active_rules')
             or state.get('revision_id') or state.get('initial_instruction')):
         return None
-    text = source_text(catalog)
-    if not all(x in text for x in ('阶梯提成','毛利率','销售执行人','NPD','客户欠款暂扣','月平均出货','客户简称2','区域指定')):
-        return None
     try:
+        catalog,_=split_roster_answers(catalog,state)
+        text = source_text(catalog)
+        if not all(x in text for x in ('阶梯提成','毛利率','销售执行人','NPD','客户欠款暂扣','月平均出货','客户简称2','区域指定')):
+            return None
         index = source_index(catalog,period)
         ensure_supported_sources(catalog,index)
         if len(index['periods'])>1:
             require(re.search(r'快照用于.+全部项目',text) and re.search(r'按实际人员身份汇总.*角色原值后四舍五入',text), '跨期快照或舍入依据不足')
-        require(not any(q.get('answer') and not q.get('withdrawn') and q.get('decision_type')!='source_quality' and
-                        not any(e.get('image_digest') for e in q.get('evidence',[]))
-                        for q in state.get('questions',[])), '财务补充口径交由通用流程')
         return index
     except (ValueError, KeyError, IndexError, TypeError):
         return None
