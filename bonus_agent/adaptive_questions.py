@@ -305,12 +305,14 @@ def deferred_untriggered_recipient_share_question(catalog,question,evidence,peri
 
 def _questioned_native_endpoint_tables(catalog,question,evidence):
     """Identify the actual physical scope of a single endpoint question."""
-    from bonus_agent.endpoint_policy import possible_endpoint_obligation
+    from bonus_agent.endpoint_policy import possible_endpoint_obligation,quoted_band_choice,verified_band_choice
     if catalog is None or question.get('decision_type')!='policy' or question.get('answer') or question.get('withdrawn'):return None
     q=normalized(question.get('text',''))
-    if not possible_endpoint_obligation(q):return None
-    if not re.search(r'端点|端點|边界|邊界|上下界|上界|下界|等于|等於|左开|左開|左闭|左閉',q):return None
-    if not re.search(r'归入|归属|归哪|哪一档|哪档|含上限|含下限|包含|是否含|口径|按哪|如何判定|如何处理|取档|取檔|选档|選檔|套用.{0,8}档',q):return None
+    choice=quoted_band_choice(q)
+    if not choice:
+        if not possible_endpoint_obligation(q):return None
+        if not re.search(r'端点|端點|边界|邊界|上下界|上界|下界|等于|等於|左开|左開|左闭|左閉',q):return None
+        if not re.search(r'归入|归属|归哪|哪一档|哪档|含上限|含下限|包含|是否含|口径|按哪|如何判定|如何处理|取档|取檔|选档|選檔|套用.{0,8}档',q):return None
     # A compound question may concern a second unresolved monetary decision;
     # endpoint authority must not silently decide that other issue.
     if re.search(r'超额累进还是|整档还是|是否累进|计算方法.{0,12}选择|基数取哪|是否(?:封顶|保底|扣减|冻结|归零)',q):return None
@@ -330,6 +332,7 @@ def _questioned_native_endpoint_tables(catalog,question,evidence):
     named={x.upper() for x in named}
     if named and (not named<=set(catalog.tables) or not matched<=named):return None
     tables=named or matched
+    if choice and (len(tables)!=1 or not verified_band_choice(catalog,next(iter(tables)),q,choice,evidence)):return None
     pages={int(x) for x in re.findall(r'第(\d+)页',q)}
     pages.update(int(x) for x in re.findall(r'(?<![A-Za-z0-9_])P(\d+)(?![A-Za-z0-9_])',q,re.I))
     if pages:

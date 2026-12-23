@@ -39,6 +39,52 @@ def possible_endpoint_obligation(quote):
     return bool(re.search(r'档|檔|阶梯|階梯|区间|區間',q) and re.search(r'端点|端點|边界|邊界|上下界|上界|下界|比较符号|比較符號|左开|左開|左闭|左閉|等于|等於|刚好|剛好|恰好',q))
 
 
+def quoted_band_choice(text):
+    """A question can quote both actual bands without saying 'endpoint'."""
+    def band(label,rate):
+        return rf'[“「"](?P<{label}>[^”」"]{{1,70}})[”」"][档檔]的?(?P<{rate}>[+-]?\d+(?:\.\d+)?[%‰]?)'
+    if '?' in text.rstrip('?') or re.search(r'是否|另[有按]|还要|还需|封顶|保底|舍入|扣减|冻结|改用',text):return None
+    return re.search(r'(?:(?:正好|恰好|刚好|剛好)(?:为|為|是)?|等于|等於)'
+                     r'(?P<point>[+-]?\d+(?:\.\d+)?(?:万元|亿元|万|亿|元|%|‰)?)时?,?(?:应|应该)?按'
+                     +band('label','rate')+r'还是(?:按)?'+band('other','second')
+                     +r'(?:计算(?:提成|奖励|奖金|金额)?)?\?*$',text)
+
+
+def verified_band_choice(catalog,tid,text,choice,evidence):
+    """Validate both proposed rates on one physical axis and one actual edge."""
+    from bonus_agent.adaptive_compiler import native_interval_layouts
+    from bonus_agent.adaptive_interval_evidence import determined_native_bound_unit
+    from bonus_core.engine.intervals import ordered_intervals
+    table=catalog.tables[tid]
+    if len(evidence)!=1:return False
+    layout=native_interval_layouts(catalog).get(tid,{})
+    for form in layout.get('forms',[]):
+        axis=re.split(r'阶梯|階梯|区间|區間|档位|檔位|\(',normalized(str(form['axis'])))[0]
+        if not axis or not text[:choice.start()].endswith(axis):continue
+        labels=[normalized(str(v)) for v in form['labels']]
+        if any(labels.count(choice[k])!=1 for k in ('label','other')):continue
+        i,j=labels.index(choice['label']),labels.index(choice['other'])
+        if i==j or normalized(str(form['rates'][i]))!=choice['rate'] or normalized(str(form['rates'][j]))!=choice['second']:continue
+        unit=determined_native_bound_unit(form,layout.get('percent_axis',False))
+        if not unit:continue
+        try:
+            iv=intervals_for_schedule(form['labels'],unit)
+            point=intervals_for_schedule(['>='+choice['point']],unit)[0].lower
+            order,_=ordered_intervals(iv,resolve_inclusions(iv,[True]*len(iv)))
+        except (ValueError,KeyError,TypeError,ArithmeticError):continue
+        if abs(order.index(i)-order.index(j))!=1:continue
+        if not (iv[i].upper==point==iv[j].lower or iv[j].upper==point==iv[i].lower):continue
+        physical=form['layout']
+        for k in (i,j):
+            row,col=((physical['rows'][k],physical['band_column']) if physical['orientation']=='rows'
+                     else (physical['band_row'],physical['columns'][k]))
+            loc=table.location(row,col)
+            e=evidence[0]
+            if (e.get('ok') and e.get('file') in (loc,table.file+' / '+loc)
+                    and labels[k] in normalized(str(e.get('quote','')))):return True
+    return False
+
+
 def _current_source_units(sources,period):
     from bonus_core.data.period import Period
     try:current=Period.parse(str(period)) if period else None

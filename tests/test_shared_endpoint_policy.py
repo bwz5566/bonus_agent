@@ -45,6 +45,31 @@ def test_native_explicit_mixed_endpoint_authority_does_not_invent_one_default(a,
         cat.tables['T9'].rows[0][col]=original
 
 
+@pytest.mark.parametrize('phrase',['正好为','刚好是','恰好','等于'])
+@pytest.mark.parametrize('direction',['左开右闭','左闭右开'])
+def test_question_comparing_two_literal_rates_needs_one_real_shared_edge(phrase,direction):
+    cat=Catalog([])
+    t=cat.tables['T6']=ParameterTable('T6','matrix.pptx',8,2,'申请奖励',
+        [['合同金额阶梯','一组','二组'],['75万以上','8%','6%'],['25-75万','7%','3%'],['25万以下','4%','2%']])
+    cat.blocks['period']={'file':'本期.md','where':'1','text':'仅适用于核算期间 2027-03。'}
+    cat.blocks['statement']={'file':'本期.md','where':'2','text':f'本批阶梯表中未注明的相邻合同金额档位为{direction}。'}
+    text=f'合同金额{phrase}75万元时，应按“75万以上”档的8%还是“25-75万”档的7%计算奖励？'
+    evidence=[{'file':t.file+' / '+t.location(2,1),'quote':'75万以上 | 8% | 6%','ok':True,'kind':'original_quote'}]
+    def result(prompt,period='202703',ev=evidence):
+        return already_confirmed_endpoint_question(cat,{'decision_type':'policy','text':prompt},ev,period)
+    proof=result(text)
+    assert proof and proof['direction'].startswith(direction) and proof['source_only_not_user_answer']
+    assert not result(text,period='202704')
+    for bad in (text.replace('75万元','750元'),text.replace('7%','3%'),text.replace('8%','9%'),
+                text.replace('合同金额','回款金额'),text.replace('25-75万','25万以下'),
+                text+'还需要确认是否封顶？',text+'是否换算汇率？',text+'是否累进？'):
+        assert not result(bad)
+    assert not result(text,ev=[{**evidence[0],'quote':'75万以上 | 9%'}])
+    assert not result(text,ev=evidence+[{'ok':True,'file':'其他制度 / 第7行','quote':'按旧合同'}])
+    del cat.blocks['statement']
+    assert not result(text)
+
+
 def test_native_explicit_boundary_can_verify_actual_quoted_row_in_vertical_table():
     from bonus_agent.endpoint_policy import verified_explicit_native_endpoints
     from bonus_agent.adaptive_questions import already_explicit_endpoint_question,verified_question_evidence
