@@ -104,3 +104,68 @@ def test_partial_or_inconclusive_response_cannot_authorize_context():
         None,SimpleNamespace(name='test-reviewer'),lambda *a:None,None)
     with pytest.raises(review.ChainError,match='缺少独立审核回执'):engine.cover_sources()
     assert not state['grid_scope_reviews']
+
+
+@pytest.mark.parametrize('change',[
+    'none','period','scope','revision','text','instructions','reviewer','route','receipt',
+    'simulated','response','feedback','unapproved','question','source_proof','operator',
+    'different_approval','digest','cell_context','missing_receipt_id','wrong_model',
+])
+def test_upgrade_rechecks_original_classification_without_making_a_financial_decision(change,monkeypatch):
+    """Repeating an identical review must not randomly drop an applicable clause."""
+    from bonus_agent.adaptive_audit import VERSION
+    from copy import deepcopy
+    cat=catalog('仅对本期生效。')
+    state={'identity':'prior','business_scope':{'organization':'甲'},'events':[],'receipts':{}}
+    model=SimpleNamespace(name='reviewer')
+    calls=[]
+    def ask(model,task,data,prompt,**kwargs):
+        calls.append(task)
+        result={'status':'PASS','reason':'fixture','decisions':{'R1':'project_policy' if len(calls)==1 else 'context'}}
+        state['events'].append(dict(node=task+'/独立复核',status='PASS',result=result,
+            request=dict(semantic_review_policy=VERSION,model=model.name,thinking=True,
+                         reasoning_effort='high',response_id=f'fixture-{len(calls)}')))
+        return result
+    def compiler():
+        return review.GridCompiler(cat,period,state,({}, {}, [], {}, {}),ask,None,model,
+            lambda *a:None,lambda *a:pytest.fail(),agent_led=True)
+    period='202701'
+    previous=compiler().cover_sources()
+    state['adaptive_basis_contract']={'source_reviews':previous['reviews'],'parts':{'source_routes':previous['routes']}}
+    if change=='route':previous['routes']['R1']=['context']
+    if change=='receipt':state['grid_scope_reviews'].clear()
+    old=review.approved_source_candidates(state)
+    approved=dict(identity='prior',contract='contract',digest='amounts')
+    state={'identity':'new','business_scope':deepcopy(state['business_scope']),'events':[],'receipts':{},
+           'prior_approved_basis':{**approved,'approval':dict(approved,status='PASS')},'prior_grid_sources':old}
+    if change=='period':period='202702'
+    if change=='scope':state['business_scope']['organization']='乙'
+    if change=='revision':state['basis_revision']='rev'
+    if change=='text':cat.blocks['R1']['text']='仅对下期生效。'
+    if change=='instructions':monkeypatch.setattr(review,'SCOPE_PROMPT',review.SCOPE_PROMPT+'补充审核要求')
+    if change=='reviewer':model.name='new-reviewer'
+    if change=='simulated':next(iter(old.values()))['semantic_review']['simulated']=True
+    if change=='response':next(iter(old.values()))['response']['reason']='different'
+    if change=='feedback':state['grid_feedback']={'project_policy':{'reason':'changed'}}
+    if change=='unapproved':state.pop('prior_approved_basis')
+    if change=='different_approval':state['prior_approved_basis']['approval']['contract']='other'
+    if change=='digest':state['prior_approved_basis']['digest']='different'
+    if change=='cell_context':next(iter(old.values()))['cell_context']={'R1':{'row_in_period':True}}
+    if change=='missing_receipt_id':next(iter(old.values()))['semantic_review'].pop('response_id')
+    if change=='wrong_model':next(iter(old.values()))['semantic_review']['model']='other'
+    if change=='question':state['question_scope']='new'
+    if change=='source_proof':state['material_source_proof']={'reader':'changed'}
+    if change=='operator':state['active_rules']=[{'id':'updated'}]
+    engine=compiler()
+    current=engine.cover_sources()
+    assert 'approval' not in state and 'basis_digest' not in state
+    assert 'prior_grid_sources' not in state
+    if change=='none':
+        assert len(calls)==1 and current['routes']==previous['routes']
+        assert engine.supplemental['project_policy']==cat.blocks
+        assert current['reviews'][0]['revalidated_from']==previous['reviews'][0]['inputs']
+        assert current['reviews'][0]['inputs']!=previous['reviews'][0]['inputs']
+        assert compiler().cover_sources()==current and len(calls)==1
+    else:
+        assert len(calls)==2 and current['routes']=={'R1':['context']}
+        assert 'revalidated_from' not in current['reviews'][0]

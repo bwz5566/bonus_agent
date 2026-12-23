@@ -1543,6 +1543,12 @@ def run_chain(llm,paths,out,*,scenario,period=None,answers=None,resume=True,max_
                         and fingerprint(stored.get('active_rules',[]))==fingerprint(current_rules)
                         and not stored.get('monthly_grid_disabled')):
                     state['prior_grid_drafts']=copy.deepcopy(saved['parts'].get('choices',{}))
+                    # Only an authenticated, unchanged financial case may offer
+                    # source classifications for independent revalidation.
+                    if (route_profile and stored.get('model_route_fingerprint')==route_profile
+                            and not stored.get('grid_feedback')):
+                        from bonus_agent.commission_grid_review import approved_source_candidates
+                        state['prior_grid_sources']=approved_source_candidates(stored)
         elif adaptive and stored and stored.get('mode')==mode and stored.get('period')==label and last.get('model')==llm.name and stored.get('model_route_fingerprint') in (None,route_profile) and stored.get('files')!=hashes:
             # Corrected business rows may change without changing a single
             # original policy paragraph. The compiler must revalidate exact

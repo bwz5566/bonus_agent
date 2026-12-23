@@ -196,6 +196,31 @@ def reason(exc):
     return str(exc)[:600]
 
 
+def approved_source_candidates(stored):
+    """Extract candidates from a previously verified approval, never from a draft."""
+    saved=stored.get('adaptive_basis_contract') or {}
+    routes=saved.get('parts',{}).get('source_routes') or {}
+    cache=stored.get('grid_scope_reviews') or {}
+    candidates={}
+    reviews=saved.get('source_reviews')
+    if not (isinstance(cache,dict) and isinstance(routes,dict) and isinstance(reviews,list)):return {}
+    for receipt in reviews:
+        if not isinstance(receipt,dict):continue
+        digest=receipt.get('inputs')
+        if not isinstance(digest,str) or cache.get(digest)!=receipt:continue
+        reply=receipt.get('response')
+        decisions=reply.get('decisions') if isinstance(reply,dict) else None
+        if (isinstance(decisions,dict) and decisions and
+                all(routes.get(uid)==[owner] for uid,owner in decisions.items())):
+            candidates[digest]=deepcopy(receipt)
+    return candidates
+
+
+def _scope_prefix(state,identity):
+    return fingerprint([identity,state.get('revision_id'),state.get('question_scope'),
+                        state.get('material_source_proof'),state.get('active_rules',[])])
+
+
 class GridCompiler:
     def __init__(self,catalog,period,state,components,ask,flash,checker,event,question,*,agent_led=False):
         self.catalog,self.roster_answers=grid.split_roster_answers(catalog,state)
@@ -208,13 +233,38 @@ class GridCompiler:
         self.packets={}
         self.supplemental={}
         self.prior_drafts=state.pop('prior_grid_drafts',{}) if agent_led else {}
-        self.prefix=fingerprint([state['identity'],state.get('revision_id'),state.get('question_scope'),
-                                 state.get('material_source_proof'),state.get('active_rules',[])])
+        self.prefix=_scope_prefix(state,state['identity'])
 
     def _questions(self, raw, owner):
         from bonus_agent.commission_chain import unresolved_questions
         for q in unresolved_questions(raw):
             self.question(owner, q, observed_sources=list(self.catalog.blocks))
+
+    def _revalidate_source(self, data, digest):
+        # Match the COMPLETE current input under the old program identity.
+        # Different instructions, answers, cell context or reviewer miss.
+        prior=self.state.get('prior_approved_basis') or {}
+        identity=prior.get('identity')
+        approval=prior.get('approval') or {}
+        if (not self.agent_led or not identity or self.state.get('grid_feedback')
+                or approval.get('status')!='PASS'
+                or any(not prior.get(k) or prior[k]!=approval.get(k) for k in ('identity','contract','digest'))
+                or prior.get('basis_revision','')!=self.state.get('basis_revision','')):
+            return None
+        old=fingerprint([_scope_prefix(self.state,identity),data,SCOPE_PROMPT,self.checker.name])
+        item=(self.state.get('prior_grid_sources') or {}).get(old)
+        if not deep_receipt(item):return None
+        proof=item['semantic_review']
+        reply=item.get('response')
+        if (item.get('inputs')!=old or item.get('source_digest')!=fingerprint(data['sources'])
+                or item.get('cell_context',{})!=data.get('cell_context',{})
+                or not isinstance(reply,dict) or reply.get('questions')
+                or proof.get('model')!=self.checker.name or proof.get('simulated')
+                or not proof.get('response_id') or proof.get('response_digest')!=fingerprint(reply)):
+            return None
+        try:validate_coverage_response(data['sources'],reply)
+        except grid.Unsupported:return None
+        return dict(deepcopy(item),inputs=digest,revalidated_from=old)
 
     def cover_sources(self):
         routed,remaining=source_coverage(self.catalog)
@@ -230,6 +280,10 @@ class GridCompiler:
                 data['scope_note']=('按原件对应行的月份判断批注影响。只有局部数值、没有跨行规则，且该项目行不在本期，'
                                     '可归 context 并写出依据。包含跨期要求、通用规则或影响当期的含糊备注必须单独核实。')
             digest=fingerprint([self.prefix,data,SCOPE_PROMPT,self.checker.name])
+            if digest not in cache and (checked:=self._revalidate_source(data,digest)):
+                cache[digest]=checked
+                self.event(task+'/复验原文分类',True,{'inputs':digest,'previous':checked['revalidated_from'],
+                    'provider_calls':0,'reason':'原文、适用范围、审核要求和独立复核回执均已核对，按原分类继续。'})
             receipt=cache.get(digest,{})
             reply=receipt.get('response',{})
             if not (deep_receipt(receipt) and receipt.get('inputs')==digest and receipt.get('source_digest')==fingerprint(packet)
@@ -264,6 +318,7 @@ class GridCompiler:
             proofs.append(deepcopy(receipt))
             self.event(task,True,{'inputs':digest,'decisions':decisions})
         grid.require(set(routed)==set(self.catalog.blocks),'尚有未核验原文，不能按现有规则计算')
+        self.state.pop('prior_grid_sources',None)
         self.event('monthly_grid/原文覆盖',True,{'routes':routed,'reviewed_extra':len(remaining)})
         return {'routes':routed,'reviews':proofs}
 
