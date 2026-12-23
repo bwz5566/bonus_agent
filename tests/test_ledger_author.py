@@ -64,12 +64,16 @@ def test_local_repair_keeps_unapproved_draft_and_rechecks_after_change():
         assert data['python_fields'].keys()=={'raw'}
         calls.append(kwargs['feedback'])
         return proposals.pop(0)
+    events=[]
     compiler=review.GridCompiler(None,'202702',state,({}, {}, [], {}, {}),ask,
-        SimpleNamespace(name='author'),SimpleNamespace(name='checker'),lambda *a:None,
+        SimpleNamespace(name='author'),SimpleNamespace(name='checker'),lambda *a:events.append(a),
         lambda *a:pytest.fail(),agent_led=True)
     packet=({'sources':{'b':{'text':'按名单比例分配'}}},'test')
     first=compiler.build('roster',packet,lambda v:v)
+    assert events[-1][:2]==('roster',True) and events[-1][2]['status']=='VALIDATED'
+    assert not state['receipts']
     assert first==compiler.build('roster',packet,lambda v:v)
+    assert events[-1][:2]==('roster',True) and events[-1][2]['status']=='VALIDATED'
     assert len(calls)==2 and 'python' in calls[1]['problem']
     assert not state['receipts'] and state['grid_decisions']['roster']['status']=='VALIDATED'
     replies=[]
@@ -91,3 +95,31 @@ def test_audit_sees_actual_bound_stage_only():
     assert _thinking_reason('off','monthly_grid/hold_policy',dict(input=data),[]) is None
     data,_=audit_packet({},'',packets,people=True)
     assert set(data['original_blocks'])=={'roster'}
+
+
+def test_first_drafts_satisfy_real_graph_without_bypassing_financial_review():
+    from bonus_agent.commission_chain import ADAPTIVE_MODE,workflow_manifest
+    graph={node['id']:set(node['needs']) for node in workflow_manifest(ADAPTIVE_MODE)['nodes']}
+    state=dict(identity='demo',business_scope={},receipts={},events=[])
+    done={'inventory','scope_mapping','reference_mapping'}
+    def event(task,ok,result):
+        if task in graph:
+            assert ok and graph[task]<=done
+            done.add(task)
+    def ask(model,task,data,prompt,**kw):
+        return {'python':formulas() if 'hold' in task else {'raw':'alloc*role_rate*share'}}
+    def engine():
+        return review.GridCompiler(None,'202702',state,({}, {}, [], {}, {}),ask,
+            SimpleNamespace(name='author'),SimpleNamespace(name='checker'),event,
+            lambda *a:pytest.fail(),agent_led=True)
+    for _ in range(2):
+        compiler=engine()
+        for owner in ('project_policy','coefficient_policy','hold_policy'):
+            compiler.build(owner,({},owner),lambda v:v)
+        assert graph['basis']<=done and 'basis_review' not in done
+        assert not state['receipts'] and 'approval' not in state
+        done.update({'basis','basis_review','confirm_basis'})
+        compiler.build('roster',({},'roster'),lambda v:v)
+        assert graph['settlement']<=done and 'settlement_review' not in done
+        assert not state['receipts']
+        done.intersection_update({'inventory','scope_mapping','reference_mapping'})

@@ -352,7 +352,10 @@ class GridCompiler:
                                   reviewer=self.checker.name,status='VALIDATED',proposal=deepcopy(draft))
                 self.state['receipts'].pop(owner,None)
                 self.state.get('grid_feedback',{}).pop(owner,None)
-                self.event(task+'/试算',True,{'status':'VALIDATED','compiled':fingerprint(compiled),
+                # The dependency graph records completion of *compilation* on
+                # the owner node. Independent approval is a separate event
+                # and must never be inferred from this draft checkpoint.
+                self.event(owner,True,{'status':'VALIDATED','compiled':fingerprint(compiled),
                         'message':'已通过结构与公式校验，完成逐笔试算后交独立模型复核。'})
                 return compiled
             pending[owner]=dict(inputs=digest,proposal=deepcopy(draft),output=fingerprint(draft))
