@@ -1817,6 +1817,13 @@ def run_chain(llm,paths,out,*,scenario,period=None,answers=None,resume=True,max_
         # Only ordinary compilation/technical transport repair may be cheaper.
         semantic_check=bool(review or think and model is checker)
         if semantic_check:think=True
+        if (not semantic_check and think and model is llm and node.startswith('monthly_grid/')
+                and data.get('authoring')=='agent-expressions-v1' and not hasattr(model,'external_request')
+                and getattr(model,'think_body',None) is not None and getattr(model,'think_llm',None)):
+            # Local web mode: keep the same usage / run budget, turn on the
+            # author's own reasoning only for this call, never alter reviewer.
+            model=copy.copy(model)
+            model.think_llm=None
         # Node-specific answers only. No conversation history, other phases'
         # prompts, reference workbook, old GPT generated draft or answer.
         program_answers=set(catalog.authorized_image_exclusions) if adaptive and catalog else set()
@@ -4480,7 +4487,8 @@ def run_chain(llm,paths,out,*,scenario,period=None,answers=None,resume=True,max_
         if adaptive and (not existing or existing.get('native')==grid_version):
             components=select_program(catalog,label,state)
             if components:
-                grid_compiler=GridCompiler(catalog,label,state,components,ask,llm,checker,event,question)
+                grid_compiler=GridCompiler(catalog,label,state,components,ask,llm,checker,event,question,
+                    agent_led=not existing or existing.get('parts',{}).get('authoring')=='agent-expressions-v1')
                 retained_at_start=retained_roster_at_start=None
                 event('monthly_grid/识别',True,{'periods':components[0]['periods'],'regions':components[2]})
         from bonus_agent.award_planner import AwardPlanner, DistributionRequired, VERSION as award_version

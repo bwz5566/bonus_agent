@@ -167,6 +167,10 @@ def _thinking_reason(mode, name, packet, required):
     data = packet.get("input")
     if not isinstance(data, dict):
         return None
+    if (mode == "adaptive" and name in ("monthly_grid/project_policy","monthly_grid/coefficient_policy",
+                                       "monthly_grid/hold_policy","monthly_grid/roster")
+            and data.get("authoring") == "agent-expressions-v1"):
+        return "ledger_formula"
     trial = data.get("answered_reference_trial")
     if (name == "reference_mapping" and isinstance(trial, dict)
             and trial.get("observations_only") is True and trial.get("current_answer_id")
@@ -524,6 +528,13 @@ class NodeAuthor:
     def _select(self, reason, primary_only):
         if not reason:
             return self.llm, False, "ordinary"
+        if reason == "ledger_formula" and self.llm.can_think:
+            # The primary author keeps its own metered client. Reserve the
+            # independent route for counterexamples and financial review.
+            window = self.budget.request_timeout(min(self.timeout, self.llm.think_timeout))
+            if window < _minimum_seconds(self.llm, True):
+                raise NodeWindowError("当前节点剩余时间不足以编制算式，未发送请求。")
+            return self.llm, True, reason
         target = self.reasoner
         if not primary_only:
             window = self.budget.request_timeout(min(self.timeout, target.think_timeout))

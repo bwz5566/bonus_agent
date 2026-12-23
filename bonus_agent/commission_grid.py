@@ -472,6 +472,10 @@ def hold_policy(catalog, decisions):
        'project_round_digits':decisions['project_round_digits'],'evidence':ev}
     require(h['hold_method']=='additive' and h['freeze_source']=='list' and h['project_round_digits']==2,'冻结清单、分别暂扣或项目舍入与口径不符')
     compile_hold_policy(catalog,h,set(catalog.blocks))
+    if 'python' in decisions:
+        from bonus_core.engine.agent_formula import commission_money_program
+        commission_money_program(decisions['python'], h['hold_method'])
+        h['python']=deepcopy(decisions['python'])
     return h
 
 
@@ -542,6 +546,10 @@ def roster_policy(catalog,index,routes,decisions):
        'person_rounding':decisions['person_rounding'],'person_round_digits':decisions['person_round_digits'],
        'empty_role':decisions['empty_role'],'default_share':decisions['default_share'],'evidence':ev}
     compile_roster(catalog,p,routes,set(catalog.blocks))
+    if 'python' in decisions:
+        from bonus_core.engine.agent_formula import contribution_program
+        contribution_program(decisions['python'])
+        p['python']=deepcopy(decisions['python'])
     return p
 
 

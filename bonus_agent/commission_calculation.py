@@ -322,6 +322,10 @@ def calculate_basis(catalog, specs, period, *, context=None, annual_sales=None):
     tier,tierproof,_=compile_project_policy(catalog,p,regions,set(catalog.blocks))
     ct,defaults,coefproof,_=compile_coefficient_policy(catalog,c,p['tier_tables'],set(catalog.blocks))
     compile_hold_policy(catalog,h,set(catalog.blocks))
+    agent_money = None
+    if 'python' in h:
+        from bonus_core.engine.agent_formula import commission_money_program
+        agent_money = commission_money_program(h['python'],h['hold_method'])
     project_refs,unmatched={},{}
     for name in ('launch','gross','unpaid'):
         project_refs[name],unmatched[name]=_project_refs(catalog,m,name,period,active)
@@ -418,6 +422,16 @@ def calculate_basis(catalog, specs, period, *, context=None, annual_sales=None):
         debts=project_refs['unpaid'].get(key,[])
         frozen=bool(debts) if h['freeze_source']=='list' else any(string(r['status']) in h['freeze_statuses'] for r,_ in debts)
         money=project_money(ta,region_factor,cust_factor,gross_factor,stock_factor,overdue_factor,frozen,h['hold_method'],h['project_round_digits'])
+        if agent_money:
+            authored = agent_money(tier=ta, region_factor=region_factor, customer_factor=cust_factor,
+                                   gross_factor=gross_factor, stock_factor=stock_factor,
+                                   overdue_factor=overdue_factor, frozen=frozen)
+            if any(abs(v-money[k])>D('0.000000000001') for k,v in authored.items()):
+                raise ChainError(f'{key} 编制算式与资金复算不一致',owner='hold_policy')
+            alloc = rounded(authored['payable'],h['project_round_digits'])
+            if alloc != money['alloc']:
+                raise ChainError(f'{key} 编制算式与项目舍入不一致',owner='hold_policy')
+            money=dict(authored,alloc=alloc,round_delta=alloc-authored['payable'])
         close_money(money)
         # Algebraic independent remainder from the original factors; never
         # infer the correct formula by matching a financial reference amount.
@@ -574,6 +588,10 @@ def calculate_settlement(catalog,p,basis,period,*,recipient_overrides=(),months=
         key=project_key(row,where)
         if key not in projects:ignored.append(where);continue
         roster[key].append((row.row,where))
+    agent_share = None
+    if 'python' in p:
+        from bonus_core.engine.agent_formula import contribution_program
+        agent_share = contribution_program(p['python'])
     all_rows=[];people=defaultdict(lambda:ZERO);pending=defaultdict(lambda:ZERO);per_record=p['person_rounding']=='per_record'
     digits=p['person_round_digits']; checks=0
     for key,project in projects.items():
@@ -607,6 +625,11 @@ def calculate_settlement(catalog,p,basis,period,*,recipient_overrides=(),months=
             if used<ONE:share_rows.append((role,role+'未分配',ONE-used,'pending','财务修订未指定份额' if (key,role) in overrides else '名单空值/角色份额剩余'))
         contributions=settle_project(project['alloc'],share_rows,amounts)
         for row in contributions:
+            if agent_share:
+                authored = agent_share(alloc=project['alloc'], role_rate=row['role_rate'], share=row['share'])['raw']
+                if abs(row['raw']-authored)>D('0.000000000001'):
+                    raise ChainError(f'{key} 人员算式与名单分摊复算不一致',owner='roster')
+                row['raw'] = authored
             row['project']=key
             target=people if row['destination']=='person' else pending
             target[row['name']]+=rounded(row['raw'],digits) if per_record else row['raw']

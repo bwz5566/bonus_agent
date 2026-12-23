@@ -3,6 +3,7 @@ from __future__ import annotations
 
 from copy import deepcopy
 import re
+from openpyxl.utils import column_index_from_string
 
 from bonus_agent import commission_grid as grid
 from bonus_agent.adaptive_audit import review_evidence, deep_receipt
@@ -55,6 +56,35 @@ def coverage_batches(remaining):
             packet={};size=0
         packet[uid]=item;size+=cost
     if packet:yield packet
+
+
+def comment_context(catalog, index, packet):
+    """Resolve only the cited, bound project data cell. Never infer policy from a number."""
+    result = {}
+    for uid,item in packet.items():
+        match = re.fullmatch(r'(.+)!([A-Z]{1,3})([1-9][0-9]*)（批注）',item['where'])
+        if not match:
+            continue
+        tab,col,row = match[1],match[2],int(match[3])
+        for role in ('launch','gross','unpaid'):
+            binding = index.get('source',{}).get(role)
+            if not binding:
+                continue
+            sheet = catalog.sheet(binding)
+            if (sheet.file,sheet.name)!=(item['file'],tab) or not binding['header_row']<row<=len(sheet.rows):
+                continue
+            by_col = {v:k for k,v in binding['columns'].items()}
+            if col not in by_col or 'month' not in binding['columns']:
+                continue
+            mcol = binding['columns']['month']
+            try:
+                value = sheet.literal(row,column_index_from_string(mcol))
+                period = grid.month(value,item['where'])
+            except (IndexError,ValueError,TypeError):
+                continue
+            result[uid] = dict(ledger=role,field=by_col[col],month_cell=mcol+str(row),
+                               month=period,scope_months=index['periods'],row_in_period=period in index['periods'])
+    return result
 
 
 def validate_coverage_response(packet,reply):
@@ -166,13 +196,14 @@ def reason(exc):
 
 
 class GridCompiler:
-    def __init__(self,catalog,period,state,components,ask,flash,checker,event,question):
+    def __init__(self,catalog,period,state,components,ask,flash,checker,event,question,*,agent_led=False):
         self.catalog=catalog
         self.period=period
         self.state=state
         self.index,self.scopes,self.regions,self.filters,self.evidence=components
         self.ask,self.flash,self.checker=ask,flash,checker
         self.event,self.question=event,question
+        self.agent_led=agent_led
         self.packets={}
         self.supplemental={}
         self.prefix=fingerprint([state['identity'],state.get('revision_id'),state.get('question_scope'),
@@ -191,6 +222,11 @@ class GridCompiler:
         for i,packet in enumerate(coverage_batches(remaining),1):
             task=f'monthly_grid/source_coverage/{i}'
             data={'period':self.period,'business_scope':self.state['business_scope'],'sources':packet}
+            context=comment_context(self.catalog,self.index,packet)
+            if context:
+                data['cell_context']=context
+                data['scope_note']=('按原件对应行的月份判断批注影响。只有局部数值、没有跨行规则，且该项目行不在本期，'
+                                    '可归 context 并写出依据。包含跨期要求、通用规则或影响当期的含糊备注必须单独核实。')
             digest=fingerprint([self.prefix,data,SCOPE_PROMPT,self.checker.name])
             receipt=cache.get(digest,{})
             reply=receipt.get('response',{})
@@ -213,6 +249,8 @@ class GridCompiler:
                     break
                 receipt=dict(inputs=digest,source_digest=fingerprint(packet),response=deepcopy(reply),status='PASS',
                              semantic_review=review_evidence(self.state['events'],task,reply))
+                if context:
+                    receipt['cell_context']=context
                 if not deep_receipt(receipt):
                     raise ChainError('补充原文缺少独立审核回执',owner='scope_mapping')
                 cache[digest]=receipt
@@ -231,6 +269,9 @@ class GridCompiler:
         from bonus_agent.commission_chain import apply_review_patches
         data,prompt=packet
         data={**data,'period':self.period,'business_scope':self.state['business_scope']}
+        if self.agent_led:
+            from bonus_agent.ledger_author import author_packet
+            data,prompt=author_packet(owner,data,prompt)
         if owner in self.supplemental:
             data['sources']={**data.get('sources',{}),**self.supplemental[owner]}
         self.packets[owner]=data
@@ -240,13 +281,18 @@ class GridCompiler:
         cache=self.state.setdefault('grid_decisions',{})
         current=cache.get(owner,{})
         if (current.get('inputs')==digest and current.get('reviewer')==self.checker.name
-                and current.get('output')==fingerprint(current.get('proposal')) and deep_receipt(current)):
+                and current.get('output')==fingerprint(current.get('proposal'))
+                and (not self.agent_led or owner not in ('hold_policy','roster')
+                     or 'python' in (current.get('proposal') or {}))
+                and (deep_receipt(current) or self.agent_led and current.get('status')=='VALIDATED')):
             result=validate(deepcopy(current['proposal']))
             if fingerprint(result)==current['compiled']:
-                self.state['receipts'][owner]={k:v for k,v in current.items() if k!='proposal'}
-                self.event(owner,True,{'reason':'同一版本本案复用已核验的参数绑定，实际数据重新计算','input':digest})
+                if deep_receipt(current):
+                    self.state['receipts'][owner]={k:v for k,v in current.items() if k!='proposal'}
+                self.event(owner,True,{'reason':'同一版本本案重新验证参数绑定，实际数据重新计算','input':digest,'status':current['status']})
                 return result
         feedback=self.state.get('grid_feedback',{}).get(owner,'')
+        rejected=feedback.get('previous') if isinstance(feedback,dict) else None
         pending=self.state.setdefault('grid_pending',{})
         prior=pending.pop(owner,{})
         draft=None
@@ -261,7 +307,7 @@ class GridCompiler:
         for attempt in range(4):
             if draft is None:
                 draft=self.ask(self.checker if repair_with_checker else self.flash,task,data,prompt,
-                               owner=owner,feedback=feedback,think=repair_with_checker)
+                               owner=owner,feedback=feedback,think=repair_with_checker or self.agent_led)
                 if draft.get('status')=='UNSUPPORTED':
                     why=str(draft.get('reason') or '存在额外计奖条件')[:600]
                     if repair_with_checker:raise grid.Unsupported(why)
@@ -273,6 +319,11 @@ class GridCompiler:
                     continue
                 self._questions(draft,owner)
             try:
+                if self.agent_led and rejected is not None and draft==rejected:
+                    raise ValueError('原样返回了独立复核已指出问题的方案。请核对反例并修改相关字段，'
+                                     '或指出不能表达的原文。复核意见 '+str(self.state['grid_feedback'][owner]['review'])[:640])
+                if self.agent_led and owner in ('hold_policy','roster') and 'python' not in draft:
+                    raise ValueError('缺少 python 算式。必须与本节点的其他字段一并提交。')
                 compiled=validate(deepcopy(draft))
             except grid.SourceOutsideGrid:
                 # Repeating a monthly prompt cannot change a source. Let the
@@ -296,6 +347,14 @@ class GridCompiler:
                 self.event(task+'/校验反例',False,feedback)
                 draft=None
                 continue
+            if self.agent_led:
+                cache[owner]=dict(inputs=digest,output=fingerprint(draft),compiled=fingerprint(compiled),
+                                  reviewer=self.checker.name,status='VALIDATED',proposal=deepcopy(draft))
+                self.state['receipts'].pop(owner,None)
+                self.state.get('grid_feedback',{}).pop(owner,None)
+                self.event(task+'/试算',True,{'status':'VALIDATED','compiled':fingerprint(compiled),
+                        'message':'已通过结构与公式校验，完成逐笔试算后交独立模型复核。'})
+                return compiled
             pending[owner]=dict(inputs=digest,proposal=deepcopy(draft),output=fingerprint(draft))
             self.event(task+'/提交复核',True,{'draft_digest':pending[owner]['output'],'status':'待独立复核'})
             review=self.ask(self.checker,task,data,prompt,owner=owner,candidate=draft,review=True,think=True,
@@ -351,6 +410,8 @@ class GridCompiler:
             'source_reader_version':catalog.reader_version,'material_source_proof':self.state['material_source_proof'],
             'registered_confirmation_proofs':getattr(catalog,'registered_confirmation_proofs',{})}
         self.state['specs']={**next(iter(monthly.values())),'monthly':monthly}
+        if self.agent_led:
+            self.state['adaptive_basis_contract']['parts']['authoring']='agent-expressions-v1'
         rule_sources={}
         for policy in policies.values():
             for evidence in policy['evidence'].values():
@@ -390,6 +451,9 @@ class GridCompiler:
         if proof:=state['adaptive_basis_contract']['parts'].get('source_quality'):
             from bonus_agent.source_quality import decision_summary
             data['confirmed_source_choices']=decision_summary(proof)
+        if self.agent_led:
+            from bonus_agent.ledger_author import audit_packet
+            data,prompt=audit_packet(data,prompt,self.packets,people=settlement is not None)
         digest=fingerprint([self.prefix,data,prompt,basis,settlement])
         receipt=state['receipts'].get(name,{})
         if receipt.get('inputs')==digest and deep_receipt(receipt) and receipt.get('reviewer')==self.checker.name:
@@ -406,8 +470,12 @@ class GridCompiler:
             self.event(name,True,receipt)
             return None
         target=review.get('owner') or owner
+        if self.agent_led and target in ('scope_mapping','reference_mapping') and settlement is None:
+            # These bindings are derived from the source, never editable by a
+            # draft for another node. Route true binding failures to the DSL.
+            raise grid.Unsupported(str(review.get('reason') or '独立复核要求重建取数绑定'))
         rejected=state.setdefault('grid_rejections',{})
-        if target not in state['grid_decisions'] or digest in rejected or len(rejected)>=4:
+        if target not in state.get('grid_decisions',{}) or digest in rejected or len(rejected)>=4:
             raise grid.Unsupported(str(review.get('reason','无法按本次审核意见修订')))
         rejected[digest]=review
         state.setdefault('grid_feedback',{})[target]={'review':review,'previous':state['grid_decisions'].pop(target)['proposal']}
@@ -439,9 +507,15 @@ def replay_basis(catalog,saved,period):
                 routed[uid]=[owner]
         grid.require(routed==saved['parts'].get('source_routes'),'原文与责任节点覆盖清单不一致，请重新绑定')
     index=grid.source_index(catalog,period)
+    for receipt,packet in zip(saved.get('source_reviews',[]),coverage_batches(remaining)):
+        if 'cell_context' in receipt or saved['parts'].get('authoring'):
+            grid.require(comment_context(catalog,index,packet)==receipt.get('cell_context',{}),
+                         '批注与原件所在行、适用月份的证据已变化')
     grid.ensure_supported_sources(catalog,index)
     scopes,regions,filters,proof=grid.signals(catalog,index)
     answers=deepcopy(saved['parts']['choices'])
+    if saved['parts'].get('authoring'):
+        grid.require('python' in answers['hold_policy'],'缺少已审项目算式')
     p=grid.project_policy(catalog,regions,filters,proof,answers['project_policy'])
     c=grid.coefficient_policy(catalog,p,answers['coefficient_policy'])
     h=grid.hold_policy(catalog,answers['hold_policy'])
@@ -459,6 +533,8 @@ def replay_settlement(catalog,saved,roster,period,*,basis=None,overrides=()):
     grid.require(basis is None or fingerprint(basis)==fingerprint(current),'复算结果与已确认总额版本不符')
     grid.require(roster.get('native')==grid.VERSION,'人员计算规则版本已变更')
     routes={p['route'] for p in current['projects'].values()}
+    if saved['parts'].get('authoring'):
+        grid.require('python' in roster['choices'],'缺少已审人员算式')
     spec=grid.roster_policy(catalog,grid.source_index(catalog,period),routes,deepcopy(roster['choices']))
     grid.require(fingerprint(spec)==fingerprint(roster['spec']),'人员名单绑定与已审核版本不同')
     return None,current,grid.compute_people(catalog,spec,current,period,overrides),{}

@@ -1,0 +1,93 @@
+from decimal import Decimal as D
+from types import SimpleNamespace
+
+import pytest
+
+from bonus_agent import commission_grid_review as review
+from bonus_agent.commission_sources import Sheet
+from bonus_agent.ledger_author import audit_packet
+from bonus_agent.node_author import _thinking_reason
+from bonus_core.engine.agent_formula import FormulaError, commission_money_program, contribution_program
+
+
+def formulas():
+    return dict(total='tier*region_factor*customer_factor*gross_factor',
+                hold='total*(1-stock_factor)+total*(1-overdue_factor)',
+                debt='total-hold if frozen else 0',payable='total-hold-debt')
+
+
+@pytest.mark.parametrize("invalid", [
+    "alloc", "alloc*role_rate", "alloc*role_rate*share + 1", "share.__class__",
+    "sum([share])", "alloc ** 2", "1 / 0", "True", "(lambda: 0)()",
+    "alloc*role_rate*share # comment", "a"*321, "[1]*2", "alloc*role_rate*share if frozen else 0",
+])
+def test_no_unrestricted_python_or_partial_math(invalid):
+    with pytest.raises(FormulaError):
+        contribution_program({"raw":invalid})
+
+
+def test_negative_frozen_alternative_algebra_and_unseen_branch():
+    expr = formulas()
+    expr["hold"] = "total * (1-stock_factor + (1-overdue_factor))"
+    run = commission_money_program(expr, 'additive')
+    values = dict(tier=D('-100'),region_factor=D(1),customer_factor=D(1),gross_factor=D(1),
+                  stock_factor=D('0.8'),overdue_factor=D('0.7'))
+    assert run(**values,frozen=True)==dict(total=-100,hold=-50,debt=-50,payable=0)
+    assert run(**values,frozen=False)['payable']==-50
+    with pytest.raises(FormulaError,match='debt'):
+        commission_money_program(dict(expr,debt='0'),'additive')
+    with pytest.raises(FormulaError,match='hold'):
+        commission_money_program(expr,'multiplicative')
+    calc=contribution_program(dict(raw='role_rate * alloc * share'))
+    assert calc(alloc=D('4.51'),role_rate=D('0.15'),share=D('0.2'))['raw']==D('0.1353')
+
+
+def test_anchored_comment_cannot_move_between_sources_or_omit_current_period():
+    sheet=Sheet('S2','rates.xlsx','Rates',[('期间','毛利率'),(202701,0.1),(202702,0.2)])
+    cat=SimpleNamespace(sheet=lambda spec:sheet)
+    index={'periods':['202702'],'source':{'gross':{'header_row':1,'columns':{'month':'A','margin':'B'}}}}
+    packet={'u':dict(file='rates.xlsx',where='Rates!B2（批注）'),
+            'v':dict(file='rates.xlsx',where='Rates!B3（批注）'),
+            'x':dict(file='other.xlsx',where='Rates!B2（批注）'),
+            'y':dict(file='rates.xlsx',where='Rates!B1（批注）')}
+    evidence=review.comment_context(cat,index,packet)
+    assert set(evidence)=={'u','v'} and evidence['u']['month_cell']=='A2'
+    assert not evidence['u']['row_in_period'] and evidence['v']['row_in_period']
+
+
+def test_local_repair_keeps_unapproved_draft_and_rechecks_after_change():
+    calls=[]
+    proposals=[{},dict(python={'raw':'alloc*role_rate*share'})]
+    state=dict(identity='demo',business_scope={},receipts={},events=[])
+    def ask(model,task,data,prompt,**kwargs):
+        assert kwargs['think'] and model.name=='author'
+        assert data['python_fields'].keys()=={'raw'}
+        calls.append(kwargs['feedback'])
+        return proposals.pop(0)
+    compiler=review.GridCompiler(None,'202702',state,({}, {}, [], {}, {}),ask,
+        SimpleNamespace(name='author'),SimpleNamespace(name='checker'),lambda *a:None,
+        lambda *a:pytest.fail(),agent_led=True)
+    packet=({'sources':{'b':{'text':'按名单比例分配'}}},'test')
+    first=compiler.build('roster',packet,lambda v:v)
+    assert first==compiler.build('roster',packet,lambda v:v)
+    assert len(calls)==2 and 'python' in calls[1]['problem']
+    assert not state['receipts'] and state['grid_decisions']['roster']['status']=='VALIDATED'
+    replies=[]
+    def reject(*args,**kw):
+        replies.append(kw)
+        return dict(status='REVISE',owner='roster',reason='核对比例')
+    compiler.ask=reject
+    state.update(adaptive_basis_contract={'parts':{}},adaptive_roster_contract={'choices':first})
+    assert compiler.review('settlement_review',{},'audit',{'pool':3},{'people':[]})=='roster'
+    assert replies[0]['review'] and replies[0]['think']
+    assert not state['grid_decisions'] and state['grid_feedback']['roster']['previous']==first
+
+
+def test_audit_sees_actual_bound_stage_only():
+    packets={key:dict(sources={key:key}) for key in ('project_policy','coefficient_policy','hold_policy','roster')}
+    data,_=audit_packet({},'',packets,people=False)
+    assert set(data['original_blocks'])==set(packets)-{'roster'}
+    assert _thinking_reason('adaptive','monthly_grid/hold_policy',dict(input=data),[])=='ledger_formula'
+    assert _thinking_reason('off','monthly_grid/hold_policy',dict(input=data),[]) is None
+    data,_=audit_packet({},'',packets,people=True)
+    assert set(data['original_blocks'])=={'roster'}
