@@ -1,0 +1,382 @@
+"""Host-side workflow. Tools consume typed data, never prompts or reference answers."""
+
+from __future__ import annotations
+
+import base64
+import copy
+import hashlib
+import json
+import os
+import uuid
+from pathlib import Path
+
+from bonus_core.calculator.tables import read_tables
+
+from . import calculation_author as author
+from .calculation_attestation import independent
+from .calculation_columns import check_layout, complete_columns, map_columns
+from .calculation_distribution import run_distribution
+from .calculation_grain import check_calculations, check_grain, harmonize
+from .calculation_materials import import_sheets, inventory
+from .calculation_obligations import check_outputs, check_references, grounded
+from .calculation_planner import (
+    BIND,
+    binding_facts,
+    data_bindings,
+    packet,
+    repair_binding,
+)
+from .calculation_run import (
+    NeedEvidence,
+    fingerprint,
+    page_all,
+    require_answer,
+    run_basis,
+)
+
+
+def digest(file):
+    return hashlib.sha256(file.read_bytes()).hexdigest()
+
+
+class Journal:
+    """One local history per run. Only exact inputs can resume a completed step."""
+
+    def __init__(self, root):
+        self.root = Path(root)
+        self.root.mkdir(parents=True, exist_ok=True, mode=0o777 if os.name == "nt" else 0o700)
+
+    def read(self, name):
+        return json.loads((self.root / (name + ".json")).read_bytes())
+
+    def has(self, name):
+        return (self.root / (name + ".json")).is_file()
+
+    def put(self, name, value):
+        path = self.root / (name + ".json")
+        tmp = path.with_suffix(".tmp-" + uuid.uuid4().hex)
+        tmp.write_text(json.dumps(value, ensure_ascii=False, allow_nan=False, indent=1), encoding="utf8")
+        os.replace(tmp, path)
+        return value
+
+    def capture(self, label, value):
+        if self.has(label) and self.read(label) != value:
+            self.put(label + "-previous-" + uuid.uuid4().hex, self.read(label))
+        self.put(label, value)
+
+    async def step(self, name, context, func):
+        tag = fingerprint(context)
+        token = name + "-checkpoint"
+        if self.has(token):
+            meta = self.read(token)
+            if meta.get("input") == tag and self.has(name):
+                x = self.read(name)
+                if meta.get("output") != fingerprint(x):
+                    raise NeedEvidence(f"{name} 检查点内容变化，不能自动复用。")
+                return x
+        value = await func()
+        self.capture(name, value)
+        self.put(token, dict(input=tag, output=fingerprint(value)))
+        return value
+
+
+async def export(client, version, target):
+    target = Path(target)
+    buf = bytearray()
+    offset = 0
+    sha = None
+    while offset is not None:
+        page = await client.call("bonus_export", result_id=version, offset=offset)
+        if sha and page.get("sha256") != sha:
+            raise NeedEvidence("导出文件版本已变化。")
+        sha = page["sha256"]
+        data = base64.b64decode(page["content_base64"], validate=True)
+        buf.extend(data)
+        offset = page["next_offset"]
+        if offset is not None and (offset != len(buf) or not data):
+            raise NeedEvidence("导出文件分块不连续。")
+    if not sha or sha != hashlib.sha256(buf).hexdigest():
+        raise NeedEvidence("导出文件校验未通过。")
+    tmp = target.with_suffix(".tmp-" + uuid.uuid4().hex)
+    tmp.write_bytes(buf)
+    os.replace(tmp, target)
+    return sha
+
+
+async def bind(model, inv, sources, save):
+    info = packet(inv["scope"], inv)
+    for i in range(3):
+        b = await model.request("bind", BIND, info, maximum=9000)
+        save("bind-" + str(i), b)
+        try:
+            tables = data_bindings(b, sources)
+            if b["primary"] not in tables or not isinstance(b["keys"], list):
+                raise ValueError("需要给出主表和分组字段列表。")
+        except (ValueError, KeyError, TypeError) as e:
+            info.update(rejected=b, correct=str(e))
+            continue
+        require_answer(b)
+        err = binding_facts(inv, b)
+        if err:
+            b = await repair_binding(model, inv, b, sources, err)
+        return require_answer(b)
+    raise NeedEvidence("未找到可执行的原表字段。")
+
+
+async def author_draft(model, inv, b, j):
+    inputs = await j.step("inputs", b, lambda: author.primitives(model, inv, b))
+    require_answer(inputs)
+    checked = await j.step("relationships", [b, inputs], lambda: author.relationships(model, inv, b, inputs))
+    require_answer(checked)
+    checked = await j.step("scoped", [b, checked], lambda: check_grain(model, inv, b, checked, j.capture))
+    sch = await j.step("ladders", b, lambda: author.ladders(model, inv, b))
+    require_answer(sch)
+    for i in range(3):
+        x = await j.step(
+            "compute-" + str(i),
+            [b, checked, sch],
+            lambda checked=checked: author.finish_metrics(model, inv, b, checked, sch),
+        )
+        if not x.get("missing") or i == 2:
+            break
+        checked = await j.step(
+            "extended-" + str(i),
+            [b, checked, x],
+            lambda checked=checked, x=x: author.complete_inputs(model, inv, b, checked, x["missing"]),
+        )
+        require_answer(checked)
+    amounts = copy.deepcopy(require_answer(x))
+    if amounts.get("schedules") and amounts["schedules"] != sch["schedules"]:
+        raise NeedEvidence("计算与制度分档不一致。")
+    amounts["schedules"] = sch["schedules"]
+    if any(
+        checked["metrics"][k] != amounts["metrics"][k]
+        for k in set(amounts["metrics"]) & set(checked["metrics"])
+    ):
+        raise NeedEvidence("派生指标覆盖了原始数据。")
+    d = author.merge(checked, amounts)
+    return await j.step("group_totals", [b, d], lambda: check_calculations(model, inv, b, d, j.capture))
+
+
+class Workflow:
+    """The caller owns credentials and explicit confirmations, not the model."""
+
+    def __init__(self, client, model, folder, files, scope, *, decorative=()):
+        self.client = client
+        self.model = model
+        self.j = Journal(folder)
+        self.files = [Path(f) for f in files]
+        self.scope = copy.deepcopy(scope)
+        self.decorative = sorted(decorative)
+
+    def verify_sources(self):
+        j = self.j
+        spec = dict(
+            scope=self.scope, sha256={p.name: digest(p) for p in self.files}, decorative=self.decorative
+        )
+        if not spec["sha256"] or len(spec["sha256"]) != len(self.files):
+            raise NeedEvidence("需要原件且文件名必须唯一。")
+        if j.has("originals") and spec != j.read("originals"):
+            raise NeedEvidence("答复、期间、图片分类或原件已改变，需要新建版本。")
+        return j.put("originals", spec)
+
+    async def prepare(self, *, inputs_only=False):
+        j = self.j
+        spec = self.verify_sources()
+
+        async def scan():
+            return dict(scope=self.scope, **inventory(self.files, decorative=self.decorative))
+
+        inv = await j.step("inventory", spec, scan)
+        if not j.has("complete_inventory") and any(
+            len(c) == 65 for sh in inv["sheets"].values() for row in sh.get("rows", []) for c in row
+        ):
+            inv = await scan()
+            j.capture("inventory", inv)
+            j.put("inventory-checkpoint", dict(input=fingerprint(spec), output=fingerprint(inv)))
+            j.put("complete_inventory", True)
+        src = await j.step("sources", spec, lambda: import_sheets(self.client, self.files, inv))
+        self.verify_sources()
+        raw = await j.step("binding", [spec, src], lambda: bind(self.model, inv, src, j.capture))
+        from .calculation_sources import layout_source
+
+        if layout_source(inv):
+            from .calculation_project import project_program
+
+            b, d = await project_program(self.model, inv, raw, j)
+            return inv, src, b, d
+        b = await j.step(
+            "tables", [raw, inv, "physical-markers"], lambda: harmonize(self.model, inv, raw, j.capture)
+        )
+        b.pop("locked", None)
+        from .calculation_row_rules import grids, line_pairs, row_inputs
+
+        if b["keys"] == ["$row"] and grids(inv):
+
+            async def rows():
+                pairs = line_pairs(self.files, inv, b)
+                j.put("pair_candidates", pairs)
+                return await row_inputs(self.model, inv, b, pairs, j.capture)
+
+            data = await j.step("line_sources", [b, inv], rows)
+            b = data["binding"]
+            b.pop("locked", None)
+            if inputs_only:
+                return inv, src, b, data["inputs"]
+            from .calculation_tariffs import price_rows
+
+            d = await j.step("draft", [data, "unique-grid"], lambda: price_rows(self.model, inv, data, j))
+            return inv, src, b, d
+        d = await j.step("draft", [b, "group_scope", inv], lambda: author_draft(self.model, inv, b, j))
+        if b["tables"][b["primary"]].get("parts"):
+            from .calculation_grain import audit_relations
+
+            d = await j.step("resolved", [d, b], lambda: audit_relations(self.model, inv, b, d, j.capture))
+            from .calculation_domains import bind_dimensions, domain_info
+
+            async def measure():
+                return domain_info(self.files, inv, b)
+
+            profile = await j.step("measured", [b, inv], measure)
+            d = await j.step(
+                "linked",
+                [b, d, profile, "dimensions"],
+                lambda: bind_dimensions(self.model, inv, b, d, profile, j.capture),
+            )
+        return inv, src, b, d
+
+    async def calculate(self):
+        j = self.j
+        inv, src, b, d = await self.prepare()
+        m = self.model
+
+        async def compute(name, b, d):
+            stage = Journal(j.root / name)
+
+            async def execute():
+                rec, plan, b2, d2 = await run_basis(
+                    self.client,
+                    m,
+                    inv,
+                    b,
+                    src,
+                    d,
+                    stage.capture,
+                    protected=j.has("line_sources") or b.get("locked", False),
+                )
+                rows = await page_all(self.client, rec["result_id"], "objects")
+                stage.put("objects", rows)
+                stage.put("excluded", await page_all(self.client, rec["result_id"], "excluded"))
+                return dict(receipt=rec, plan=plan, bindings=b2, draft=d2, objects=rows)
+
+            return await j.step(name + "-snapshot", [b, d, src], execute)
+
+        if b.get("locked"):
+            final = await compute("basis", b, d)
+            self.verify_sources()
+            rec = final["receipt"]
+            sha = await export(self.client, rec["result_id"], j.root / "basis" / "preview.xlsx")
+            return dict(receipt=rec, preview=sha)
+        pre = await compute("preflight", b, d)
+        b = pre["bindings"]
+        d = pre["draft"]
+        rows = pre["objects"]
+
+        async def inspect():
+            raw = {}
+            for file in self.files:
+                for code, table in inv["sheets"].items():
+                    if file.name == table["name"]:
+                        raw[src[code]["source_id"]] = read_tables(file.name, file.read_bytes())
+                        break
+            return await grounded(m, inv, b, d, pre["plan"], rows, raw, j.capture)
+
+        if not j.has("line_sources"):
+            d = await j.step("grounded", pre["receipt"], inspect)
+            d = await j.step("endpoints", [b, d], lambda: check_outputs(m, inv, b, d, rows, j.capture))
+        d = await j.step("completed", [b, d], lambda: complete_columns(m, inv, b, d, j.capture))
+
+        async def layout():
+            await map_columns(m, inv, b, d, j.capture)
+            if not j.has("layout"):
+                return d
+            return await check_layout(m, inv, b, d, j.read("layout"), j.capture)
+
+        d = await j.step("projected", [b, d], layout)
+        d, changes = check_references(d, b, rows, inv)
+        j.put("projection-edits", changes)
+        t = Journal(j.root / "basis")
+        if b == pre["bindings"] and d == pre["draft"]:
+            final = pre
+            provisional = Journal(j.root / "preflight")
+            for label in ("basis", "current", "plan", "objects", "excluded"):
+                t.capture(label, provisional.read(label))
+        else:
+            final = await compute("basis", b, d)
+        self.verify_sources()
+        rec = final["receipt"]
+        sha = await export(self.client, rec["result_id"], t.root / "preview.xlsx")
+        return dict(receipt=rec, preview=sha)
+
+    async def review(self, *, allocation=False):
+        self.verify_sources()
+        p = Journal(self.j.root / "basis")
+        t = Journal(p.root / "personnel") if allocation else p
+        state = p.read("current")
+        rec = t.read("distribution" if allocation else "basis")
+        extra = {}
+        if allocation:
+            extra = dict(allocation=t.read("roster"), people=t.read("people"), records=t.read("records"))
+        active = await self.client.call("bonus_read", result_id=rec["result_id"])
+        if active["result_id"] != rec["result_id"] or active["total"] != rec["total"]:
+            raise NeedEvidence("复核对象版本已变化。")
+
+        async def evaluate():
+            return await independent(
+                self.model,
+                self.j.read("inventory"),
+                state["bindings"],
+                state["draft"],
+                rec,
+                p.read("objects"),
+                t.capture,
+                **extra,
+            )
+
+        return await t.step("verified", [rec, state, extra], evaluate)
+
+    async def allocate(self, approved_id):
+        self.verify_sources()
+        p = Journal(self.j.root / "basis")
+        t = Journal(p.root / "personnel")
+        rec = p.read("basis")
+        verified = p.read("verified")
+        if (
+            not approved_id
+            or approved_id != rec["result_id"]
+            or verified.get("result_id") != approved_id
+            or verified.get("status") != "agent_reviewed"
+        ):
+            raise NeedEvidence("确认版本必须与已复核的总额一致。")
+        state = p.read("current")
+
+        async def submit():
+            result, roster, plan = await run_distribution(
+                self.client,
+                self.model,
+                self.j.read("inventory"),
+                state["bindings"],
+                self.j.read("sources"),
+                state["draft"],
+                approved_id,
+                p.read("objects"),
+                t.capture,
+            )
+            t.put("roster", roster)
+            return result
+
+        result = await t.step("submitted", [approved_id, state, "physical-dimensions-v2"], submit)
+        for view in ("people", "records"):
+            t.put(view, await page_all(self.client, result["result_id"], view))
+        sha = await export(self.client, result["result_id"], t.root / "result.xlsx")
+        return dict(receipt=result, workbook=sha)

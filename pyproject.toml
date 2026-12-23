@@ -25,6 +25,7 @@ dev = ["pytest>=8", "hypothesis>=6", "httpx>=0.27", "reportlab>=4"]
 bonus = "bonus_core.cli:main"
 bonus-agent = "bonus_agent.cli:main"
 bonus-mcp = "bonus_agent.mcp.server:main"
+bonus-calculate = "bonus_agent.calculation_cli:main"
 bonus-agent-worker = "bonus_agent.agent_worker:main"
 bonus-eval = "evals.run_eval:main"
 

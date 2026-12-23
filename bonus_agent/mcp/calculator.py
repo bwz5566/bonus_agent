@@ -1,13 +1,13 @@
 """Content-addressed calculation snapshots. No jobs, approval state or model routing."""
 
 import base64
-from datetime import date
-from decimal import Decimal
 import hashlib
 import json
 import os
-from pathlib import Path
 import re
+from datetime import date
+from decimal import Decimal
+from pathlib import Path
 from tempfile import NamedTemporaryFile
 
 from bonus_core.calculator.program import compute, distribute
@@ -23,9 +23,7 @@ def wire(x):
 
 
 def encode(obj):
-    return json.dumps(
-        obj, ensure_ascii=False, allow_nan=False, default=wire, separators=(",", ":")
-    ).encode()
+    return json.dumps(obj, ensure_ascii=False, allow_nan=False, default=wire, separators=(",", ":")).encode()
 
 
 def digest(data):
@@ -49,6 +47,7 @@ class Snapshots:
 
     def __init__(self, root, account):
         self.root = Path(root) / "calculator" / digest(account.encode())
+        self._paged = None
 
     def _save(self, kind, data):
         key = digest(data)
@@ -194,9 +193,7 @@ class Snapshots:
             state["summary"],
             stage="allocation",
             basis_id=basis_id,
-            distribution={
-                k: settlement[k] for k in ("allocated", "pending", "residual", "checks", "rounding")
-            },
+            distribution={k: settlement[k] for k in ("allocated", "pending", "residual", "checks", "rounding")},
         )
         return self._record(dict(summary=summary, allocation=allocation, settlement=settlement))
 
@@ -205,6 +202,17 @@ class Snapshots:
         return obj, (self._snapshot(obj["summary"]["basis_id"]) if "allocation" in obj else obj)
 
     def read(self, result_id, view, offset, limit):
+        from copy import deepcopy
+
+        cached = self._paged
+        if cached and cached[:2] == (result_id, view):
+            # Recheck both content addresses on every access, including cache hits.
+            # Keep only the last projection, never the much larger query evidence.
+            for version in cached[2]:
+                self._load("results", version)
+            return dict(
+                result_id=result_id, view=view, reviewed=False, **deepcopy(page(cached[3], offset, limit))
+            )
         state, root = self._pair(result_id)
         if view == "summary":
             return dict(state["summary"], result_id=result_id)
@@ -226,6 +234,9 @@ class Snapshots:
                 }
                 for r in basis["projects"].values()
             ]
+            for item, project in zip(rows, basis["projects"].values()):
+                if len(project.get("sources", ())) == 1:
+                    item["source"] = project["sources"][0]
         elif view == "excluded":
             rows = basis["checks"]["excluded"]
         elif view == "formulas":
@@ -249,7 +260,10 @@ class Snapshots:
             rows = state["settlement"][
                 {"people": "people", "records": "rows", "rates": "parameter_evidence"}[view]
             ]
-        return dict(result_id=result_id, view=view, reviewed=False, **page(rows, offset, limit))
+        if view in ("objects", "excluded", "records", "people"):
+            ids = (result_id,) if state is root else (result_id, state["summary"]["basis_id"])
+            self._paged = (result_id, view, ids, rows)
+        return dict(result_id=result_id, view=view, reviewed=False, **deepcopy(page(rows, offset, limit)))
 
     def trace(self, result_id, key, metric, offset, limit):
         _, root = self._pair(result_id)
@@ -292,13 +306,11 @@ class Snapshots:
         )
 
     def workbook(self, result_id):
-        from bonus_core.calculator.report import workbook
         from bonus_agent.infra.atomic import write_text
+        from bonus_core.calculator.report import workbook
 
-        require(
-            isinstance(result_id, str) and re.fullmatch("[a-f0-9]{64}", result_id), "需要有效的计算编号。"
-        )
-        pointer = self.root / "export-v1" / result_id
+        require(isinstance(result_id, str) and re.fullmatch("[a-f0-9]{64}", result_id), "需要有效的计算编号。")
+        pointer = self.root / "export-v4" / result_id
         if pointer.is_file():
             sha = pointer.read_text("ascii")
             return sha, self._load("reports", sha)
@@ -309,11 +321,9 @@ class Snapshots:
         return sha, data
 
     def download(self, result_id, sha256):
-        require(
-            isinstance(result_id, str) and re.fullmatch("[a-f0-9]{64}", result_id), "需要有效的计算编号。"
-        )
-        pointer = self.root / "export-v1" / result_id
-        require(pointer.is_file() and pointer.read_text("ascii") == sha256, "文件与计算编号不匹配。")
+        require(isinstance(result_id, str) and re.fullmatch("[a-f0-9]{64}", result_id), "需要有效的计算编号。")
+        pointers = [self.root / rev / result_id for rev in ("export-v4", "export-v3", "export-v2", "export-v1")]
+        require(any(p.is_file() and p.read_text("ascii") == sha256 for p in pointers), "文件与计算编号不匹配。")
         return self._load("reports", sha256)
 
     def export(self, result_id, offset, origin=None):

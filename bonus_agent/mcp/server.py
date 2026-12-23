@@ -15,7 +15,7 @@ from starlette.concurrency import run_in_threadpool
 from bonus_agent.mcp.calculator import Snapshots, encode
 from bonus_agent.mcp.http import mount
 from bonus_core.calculator.tables import KINDS
-from bonus_core.engine.adaptive import OPERATORS, AGGREGATES, ProgramError
+from bonus_core.engine.adaptive import AGGREGATES, OPERATORS, ProgramError
 from bonus_core.engine.scenarios import reconcile
 
 Precision = Annotated[StrictInt, Field(ge=0, le=12)]
@@ -29,20 +29,25 @@ def capabilities():
         operators=OPERATORS,
         aggregates=sorted(AGGREGATES),
         types=KINDS,
+        schema="plan 必填 period,tables,population,metrics,amount,digits。仅可选 gross,net,holds,checks,parameters,schedules,evidence。"
+        "fields 的键是绑定后别名，值例如 {kind:'text',column:1}。省略 column 时须与原列名完全一致且唯一。"
+        "分配阶段可直接引用原表别名，新增名单用新表名。仅绑定当前需要的列。",
         tables="每表显式 fields，配 rows 或 source_id、sheet、header(从1开始，0无表头)、start、end。"
         "列可用类型名，或 {kind,column,unit}。column 用表头文字或从1开始的列号。"
         "population.keys 可按任意列分组，[] 为整批，['$row'] 为逐行。"
-        "ratio 缺省为小数，percent 表示百分数裸值。金额单位 raw/wan/yi。",
+        "ratio 缺省为小数，percent 表示百分数裸值。金额单位 raw/wan/yi。"
+        "跨文件纵向合并使用 {parts:[原表定义1,原表定义2]}，字段别名和类型须一致。marker 按文本比较数字与文字混合的标记列。",
         intermediate="通过 {result_id,view,fields} 复用中间表。objects 提供 key.字段、metric.指标、total、payable、alloc、round_delta。people、records 沿用原列。",
         expressions="数字直接用整数或 {num:'0.025'}。{key:分组键}、{ref:指标}、{param:参数}、"
         "{field:行字段}、{period:start/end/month/year/year_start/month_number}、{op:运算,args:[表达式]}。"
+        "in_period 只传一个日期或年月。months_between(开始,结束)。数字运算常量用 {num:'1.5'}。"
         "聚合 {query:{dataset,aggregate,match,where?,value?,empty:error或zero或null,nulls:error或ignore}}。"
         "$project 是组内入选行，$population 是全部入选行。指定原表名读取原表。"
         "unique 必须声明 duplicates=error 或 identical。match 做等值匹配，where 用于筛选。",
         funding="amount 是可分配指标名。可选 gross、net、holds 逐笔核对 gross=net+各扣项，amount 只可对 net 舍入。"
         "digits 是汇总位数，单笔舍入须用 round。checks 为 {id,expr,message} 数组。evidence 为指标到原文位置列表。",
         schedules="schedules 按名称定义 {method:whole或progressive,negative:error或signed或zero,steps:[{lower,rate,inclusive}]}。"
-        "用 {tier:{schedule:名称,value:表达式,output:amount或rate}} 引用。",
+        "lower 和 rate 直接用数字或小数文本。用 {tier:{schedule:名称,value:表达式,output:amount或rate}} 引用。",
         example={
             "period": "2030Q4",
             "tables": {
@@ -104,9 +109,7 @@ def invalid(stage, exc):
             key=exc.key,
             metric=exc.metric,
             location=exc.location,
-            details=details
-            if len(encode(details)) <= 12000
-            else {"failure_code": details.get("failure_code")},
+            details=details if len(encode(details)) <= 12000 else {"failure_code": details.get("failure_code")},
         )
     else:
         error = {

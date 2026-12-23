@@ -1,0 +1,202 @@
+"""Host-side opt-in DeepSeek adapter. A single ledger covers all runs in a campaign."""
+
+from __future__ import annotations
+
+import asyncio
+import hashlib
+import json
+import sqlite3
+import time
+from contextlib import closing
+from pathlib import Path
+
+
+class SessionStop(RuntimeError):
+    """A request cannot be sent or its cost cannot be verified."""
+
+
+class Meter:
+    def __init__(self, path, limit):
+        self.path = Path(path)
+        if type(limit) is not int or limit < 1:
+            raise ValueError("请提供明确的累计 token 上限。")
+        with closing(self._open()) as c, c:
+            c.execute("CREATE TABLE IF NOT EXISTS cap (id INTEGER PRIMARY KEY, tokens INTEGER NOT NULL)")
+            c.execute("INSERT OR IGNORE INTO cap VALUES (1,?)", (limit,))
+            if c.execute("SELECT tokens FROM cap WHERE id=1").fetchone() != (limit,):
+                raise SessionStop("已登记的额度不同，请核查原账本。")
+            c.execute("""CREATE TABLE IF NOT EXISTS calls (
+                id INTEGER PRIMARY KEY, run TEXT, node TEXT, model TEXT, request_sha TEXT,
+                created REAL, reserved INTEGER NOT NULL, status TEXT NOT NULL,
+                consumed INTEGER, elapsed REAL, receipt TEXT)""")
+
+    def _open(self):
+        return sqlite3.connect(self.path, timeout=20)
+
+    def summary(self, run=None):
+        with closing(self._open()) as c:
+            sql = """SELECT COUNT(*),COALESCE(SUM(consumed),0),
+                COALESCE(SUM(CASE WHEN consumed IS NULL THEN reserved ELSE 0 END),0)
+                FROM calls"""
+            n, used, reserved = c.execute(
+                sql + (" WHERE run=?" if run else ""), (run,) if run else ()
+            ).fetchone()
+            return dict(calls=n, used=used, reserved=reserved)
+
+    def reserve(self, run, node, model, body):
+        # One UTF-8 byte per token, plus envelope overhead and the full response allowance.
+        amount = len(body) + 2048 + json.loads(body)["max_tokens"]
+        with closing(self._open()) as c, c:
+            c.execute("BEGIN IMMEDIATE")
+            limit = c.execute("SELECT tokens FROM cap WHERE id=1").fetchone()[0]
+            old, unknown = c.execute(
+                "SELECT COALESCE(SUM(COALESCE(consumed,reserved)),0), SUM(status='unknown') FROM calls"
+            ).fetchone()
+            if unknown or old + amount > limit:
+                raise SessionStop("存在未回执费用或剩余额度不足，未发送请求。")
+            return c.execute(
+                """INSERT INTO calls(run,node,model,request_sha,created,reserved,status)
+            VALUES(?,?,?,?,?,?,'pending')""",
+                (run, node, model, hashlib.sha256(body).hexdigest(), time.time(), amount),
+            ).lastrowid
+
+    def finish(self, seq, usage, receipt, seconds, *, not_sent=False):
+        valid = lambda x: type(x) is int and x >= 0
+        used = None
+        if not_sent:
+            used = 0
+        elif (
+            isinstance(usage, dict)
+            and valid(usage.get("prompt_tokens"))
+            and valid(usage.get("completion_tokens"))
+        ):
+            reported = usage.get("total_tokens", 0)
+            if valid(reported) and usage["prompt_tokens"] > 0:
+                used = max(reported, usage["prompt_tokens"] + usage["completion_tokens"])
+        state = "unsent" if not_sent else ("unknown" if used is None else "ok")
+        with closing(self._open()) as c, c:
+            updated = c.execute(
+                """UPDATE calls SET status=?, consumed=?,elapsed=?,receipt=?
+                 WHERE id=? AND status='pending'""",
+                (state, used, round(seconds, 3), str(receipt)[:160], seq),
+            )
+            if updated.rowcount != 1:
+                raise SessionStop("调用记录不存在或已结算，禁止覆盖。")
+        if used is None:
+            raise SessionStop("没有收到有效用量，保留本次预留，拒绝自动重发。")
+        return used
+
+
+class DeepSeekSession:
+    """No SDK retries or third-party fallbacks. Model config stays on the host."""
+
+    def __init__(self, meter, run, config, *, on_tick=None, stop=None):
+        from bonus_agent.llm import LLM
+
+        flash = LLM.from_config("deepseek-flash", config, "deepseek-v4-pro")
+        self.models = (flash, flash.checker_llm)
+        for model, expected in zip(self.models, ("deepseek-flash", "deepseek-v4-pro")):
+            if (
+                not model
+                or model.model != expected
+                or model.base_url.rstrip("/") != "https://api.deepseek.com/v1"
+                or not model.api_key
+            ):
+                raise SessionStop("请核对本机 DeepSeek 接口与模型配置。")
+        self.meter = meter
+        self.run = run
+        self.on_tick = on_tick or (lambda **kwargs: None)
+        self.stop = stop or (lambda: False)
+
+    async def request(self, node, instruction, packet, *, review=False, maximum=8192, think=False):
+        for attempt in range(3):
+            try:
+                return await self._once(node, instruction, packet, review, maximum, think)
+            except (json.JSONDecodeError, ReplyFormatError) as exc:
+                if attempt == 2 or isinstance(exc, ReplyFormatError):
+                    raise
+                instruction += (
+                    f" 上一轮 {str(exc)[:100]}。请缩短并返回一个紧凑的合法对象。禁止输出多个 JSON 或 Markdown。"
+                )
+                self.on_tick(
+                    node=node, event="format_correction", attempt=attempt + 1, error=type(exc).__name__
+                )
+
+    async def _once(self, node, instruction, packet, review, maximum, think):
+        import httpx
+
+        if type(maximum) is not int or not 1 <= maximum <= 65536:
+            raise ValueError("无效的输出额度。")
+        provider = self.models[int(review)]
+
+        def dumps(x):
+            return json.dumps(x, ensure_ascii=False, separators=(",", ":"), allow_nan=False)
+
+        messages = [
+            dict(role="system", content=instruction + " 只输出单个 JSON 对象。"),
+            dict(role="user", content=dumps(packet)),
+        ]
+        body = dumps(
+            dict(
+                model=provider.model,
+                messages=messages,
+                temperature=0,
+                response_format={"type": "json_object"},
+                max_tokens=maximum,
+                thinking={"type": "enabled" if think else "disabled"},
+            )
+        ).encode("utf8")
+        for attempt in range(3):
+            if self.stop():
+                raise SessionStop("运行已停止。")
+            async with httpx.AsyncClient(
+                timeout=httpx.Timeout(600, connect=25), trust_env=False, follow_redirects=False
+            ) as client:
+                seq = self.meter.reserve(self.run, node, provider.model, body)
+                t = time.monotonic()
+                usage = None
+                receipt = ""
+                unsent = False
+                try:
+                    self.on_tick(node=node, seq=seq, event="start", model=provider.model)
+                    res = await client.post(
+                        "https://api.deepseek.com/v1/chat/completions",
+                        headers={
+                            "Authorization": "Bearer " + provider.api_key,
+                            "Content-Type": "application/json",
+                        },
+                        content=body,
+                    )
+                    if res.status_code != 200:
+                        receipt = "HTTP " + str(res.status_code)
+                        raise SessionStop(receipt)
+                    data = res.json()
+                    usage = data.get("usage")
+                    receipt = data.get("id", "")
+                except (httpx.ConnectError, httpx.ConnectTimeout, httpx.PoolTimeout):
+                    unsent = True
+                finally:
+                    seconds = time.monotonic() - t
+                    used = self.meter.finish(seq, usage, receipt, seconds, not_sent=unsent)
+                    self.on_tick(
+                        node=node,
+                        seq=seq,
+                        event="unsent" if unsent else "done",
+                        used=used,
+                        seconds=round(seconds, 2),
+                    )
+                if not unsent:
+                    choice = data["choices"][0]
+                    if choice.get("finish_reason") != "stop":
+                        raise ReplyFormatError("模型回答中断或超长，需拆小任务。")
+                    result = json.loads(choice["message"]["content"])
+                    if not isinstance(result, dict):
+                        raise ReplyFormatError("模型未返回对象。")
+                    return result
+            if attempt < 2:
+                await asyncio.sleep(2**attempt)
+        raise SessionStop("在发送前连续三次连接失败。")
+
+
+class ReplyFormatError(ValueError):
+    pass

@@ -1,13 +1,14 @@
 """A calculation worksheet. No macros, external formulas, judgments or approvals."""
 
+import json
 from datetime import datetime
 from decimal import Decimal
 from io import BytesIO
-import json
 
 import xlsxwriter
 from xlsxwriter.utility import xl_col_to_name
 
+from bonus_core.calculator.excel_projection import Projection, formula
 from bonus_core.calculator.tables import require
 
 
@@ -67,6 +68,7 @@ def workbook(result_id, root, state):
             + ["分组 · " + k for k in keys]
             + ["指标 · " + m for m in metrics],
         )
+        projection = Projection(root, book, tab)
         for i, row in enumerate(basis["projects"].values(), 1):
             for j, k in enumerate(cols):
                 put(objects, i, j, row[k], j != 0)
@@ -74,15 +76,16 @@ def workbook(result_id, root, state):
                 put(objects, i, j, row["key_values"][k])
             for j, m in enumerate(metrics, len(cols) + len(keys)):
                 put(objects, i, j, row["metrics"][m])
+            projection.project(objects, i, row)
         n = len(basis["projects"])
         objects.autofilter(0, 0, n, len(cols) + len(keys) + len(metrics) - 1)
 
         def total(line, title, col, expected):
             overview.write_string(line, 0, title)
             letters = xl_col_to_name(col)
-            if n and all(
-                len(Decimal(r[cols[col]]).as_tuple().digits) <= 15 for r in basis["projects"].values()
-            ):
+            # The projection already writes B:E as numeric formulas. Fractional
+            # precision of the internal Decimal amounts must not freeze the sum.
+            if n and len(Decimal(expected).as_tuple().digits) <= 15:
                 formula = f"=ROUND(SUM('对象明细'!{letters}2:{letters}{n + 1}),{plan['digits']})"
                 overview.write_formula(line, 1, formula, money, float(expected))
             else:
@@ -90,10 +93,53 @@ def workbook(result_id, root, state):
 
         total(6, "总额", 1, basis["totals"]["总额"])
         total(7, "可分配", 3, summary["total"])
+        if n and plan.get("holds"):
+            from decimal import ROUND_HALF_UP
+
+            delta = sum((Decimal(row["round_delta"]) for row in basis["projects"].values()), Decimal(0))
+            delta = delta.quantize(Decimal(1).scaleb(-plan["digits"]), rounding=ROUND_HALF_UP)
+            overview.write_string(9, 0, "项目舍入差额（已计入可分配）")
+            formula(overview, 9, 1, f"ROUND(SUM('对象明细'!E2:E{n + 1}),{plan['digits']})", delta, money)
+        if not settlement and not plan.get("holds"):
+
+            def parts(tree):
+                if isinstance(tree, dict) and "ref" in tree:
+                    return [tree["ref"]]
+                if isinstance(tree, dict) and tree.get("op") == "add":
+                    children = [parts(term) for term in tree["args"]]
+                    if all(children):
+                        return sum(children, [])
+                return []
+
+            names = parts(plan["metrics"][plan["amount"]])
+            if 1 < len(names) <= 6 and len(names) == len(set(names)):
+                from decimal import ROUND_HALF_UP
+
+                for j, k in enumerate(names, 10):
+                    val = sum(Decimal(x["metrics"][k]) for x in basis["projects"].values())
+                    value = val.quantize(Decimal(1).scaleb(-plan["digits"]), rounding=ROUND_HALF_UP)
+                    overview.write_string(j, 0, k)
+                    code = projection.ref[k]
+                    formula(
+                        overview,
+                        j,
+                        1,
+                        f"ROUND(SUM('对象明细'!{code}2:{code}{n + 1}),{plan['digits']})",
+                        value,
+                        money,
+                    )
         overview.write_row(8, 0, ["可分配精确文本", summary["total"]])
-        for j, (_, name) in enumerate(plan.get("holds", {}).items(), 10):
+        for j, (metric, name) in enumerate(plan.get("holds", {}).items(), 10):
             overview.write_string(j, 0, name)
-            put(overview, j, 1, basis["totals"][name], True)
+            c = projection.ref[metric]
+            formula(
+                overview,
+                j,
+                1,
+                f"ROUND(SUM('对象明细'!{c}2:{c}{n + 1}),{plan['digits']})",
+                basis["totals"][name],
+                money,
+            )
         if settlement:
             records = tab(
                 "分配明细",
@@ -134,6 +180,19 @@ def workbook(result_id, root, state):
             ):
                 overview.write_string(i, 0, desc)
                 put(overview, i, 1, settlement[k], True)
+            projection.allocation(records, people, state, settlement, overview, 11 + len(plan.get("holds", {})))
+            people.set_tab_color("#008876")
+        objects.set_tab_color("#175B87")
+        overview.set_tab_color("#008876")
+        overview.write_row(
+            16 + len(plan.get("holds", {})),
+            0,
+            ["取数范围", "按当前核算时已匹配的原件行重算。更换材料或更改匹配条件，请发起新核算。"],
+        )
+        if projection.fixed:
+            static = tab("固定取值", ["对象标识", "字段", "说明"])
+            for i, x in enumerate(projection.fixed, 1):
+                static.write_row(i, 0, x)
         notes = tab("计算方案", ["内容", "表达式及数据绑定"])
         notes.set_column(1, 1, 105)
         line = 1

@@ -2,7 +2,7 @@
 
 为财务部提供季度奖金、年度奖金、过程奖金等场景的计算服务。核心原则：**大模型只负责读懂规则、匹配表头，所有金额由确定性的计算引擎算出**，每一分钱都能追溯到规则原文和数据行。
 
-**通用计算 MCP** 由外部 Agent 主导。Agent 读制度、定义计算对象与算式、核对结果、处理异议，MCP 执行表格运算、分配和导出。计算服务可独立安装，无需模型密钥或预设场景。参见[接口与快速验证](docs/bonus_mcp.md)、[Agent 核算技能](.agents/skills/bonus-calculation/SKILL.md)和[Open WebUI 接入](docs/openwebui_agent.md)。
+**通用计算 MCP** 由外部 Agent 主导。Agent 读制度、定义计算对象与算式、核对结果、处理异议，MCP 执行表格运算、分配和导出。计算服务可独立安装，无需模型密钥或预设场景。参见[接口与快速验证](docs/bonus_mcp.md)、[运行本机核算 Agent](docs/agent_calculate.md)、[Agent 核算技能](.agents/skills/bonus-calculation/SKILL.md)和[Open WebUI 接入](docs/openwebui_agent.md)。
 
 **独立网页** 继续使用原有案卷、编制、确认与正式报表。两种模式复用计算引擎，各自保存数据。原有聊天调度工具和常驻 worker 只适用于历史案卷，升级前请阅读[迁移说明](docs/bonus_mcp.md#从旧服务迁移)。
 

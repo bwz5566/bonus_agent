@@ -16,6 +16,8 @@ from bonus_core.engine.adaptive import (
 
 
 def _number(value, kind="number"):
+    if isinstance(value, dict) and set(value) == {"num"}:
+        value = value["num"]
     n = value_of(value, {"kind": kind})
     require(n is not None, "数字不能为空。")
     return n
@@ -139,9 +141,7 @@ def compile_plan(plan, fetch):
     for k, expr in plan["metrics"].items():
         label(k)
         rules = evidence.get(k, [])
-        require(
-            isinstance(rules, list) and all(isinstance(t, str) for t in rules), f"{k} 的来源须为文字列表。"
-        )
+        require(isinstance(rules, list) and all(isinstance(t, str) for t in rules), f"{k} 的来源须为文字列表。")
         metrics[k] = {"expr": deepcopy(expr), "label": k, "rules": rules}
     require(set(evidence) <= set(metrics), "evidence 含未定义指标。")
     checks = deepcopy(plan.get("checks", []))
