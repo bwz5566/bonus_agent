@@ -316,9 +316,10 @@ async def run(args):
 
     release = release_label(Path(bonus_agent.__file__).resolve().parent.parent)
     batch = load_manifest(args.manifest, args.folder)
-    if not os.getenv("BONUS_MCP_TOKEN"):
-        os.environ["BONUS_MCP_TOKEN"] = getpass.getpass(
-            "Bonus MCP credential (hidden): "
+    key = "BONUS_CASE_BRIDGE_TOKEN" if args.url.endswith("/internal/cases/mcp") else "BONUS_MCP_TOKEN"
+    if not os.getenv(key):
+        os.environ[key] = getpass.getpass(
+            f"{key} (hidden): "
         ).strip()
     async with MCPTransport(args.url, allow_lan=args.allow_lan) as client:
         ready = await prepare(client.call, args.case, batch, release)
@@ -358,7 +359,7 @@ def main():
     )
     p.add_argument("--manifest", type=Path, required=True)
     p.add_argument("--folder", type=Path, required=True)
-    p.add_argument("--url", default="http://127.0.0.1:18080/mcp")
+    p.add_argument("--url", default="http://127.0.0.1:18080/internal/cases/mcp")
     p.add_argument("--allow-lan", action="store_true")
     p.add_argument("--follow", action="store_true")
     p.add_argument("--author-limit", type=int)

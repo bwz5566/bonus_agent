@@ -172,7 +172,7 @@ async def handshake(url, token, mode, password, inputs):
             cid = case.structured_content["case_id"]
             status = await conn.call_tool("bonus_status", dict(case_id=cid))
             assert status.structured_content["status"] == "NEEDS_MATERIALS"
-            await full_case(conn, url.removesuffix("/mcp"), password, inputs, external=mode == "legacy")
+            await full_case(conn, url.removesuffix("/internal/cases/mcp"), password, inputs, external=mode == "legacy")
 
 
 def test_official_sdk_socket(tmp_path, monkeypatch):
@@ -194,7 +194,7 @@ def test_official_sdk_socket(tmp_path, monkeypatch):
         sock.bind(("127.0.0.1", 0))
         port = sock.getsockname()[1]
         monkeypatch.setenv("BONUS_PUBLIC_WEB_URL", f"http://127.0.0.1:{port}")
-        app = create_app(tmp_path, llm, mcp_user="ops", mcp_token=key)
+        app = create_app(tmp_path, llm, mcp_user="ops", mcp_token=key+"-calc", legacy_case_token=key)
         config = uvicorn.Config(app, host="127.0.0.1", port=port, log_level="error", ws="none")
         server = uvicorn.Server(config)
         thread = threading.Thread(target=server.run, kwargs={"sockets": [sock]}, daemon=True)
@@ -206,7 +206,7 @@ def test_official_sdk_socket(tmp_path, monkeypatch):
                 time.sleep(0.05)
             assert server.started
             for mode in ["auto", "legacy"]:
-                asyncio.run(handshake(f"http://127.0.0.1:{port}/mcp", key, mode, password, inputs))
+                asyncio.run(handshake(f"http://127.0.0.1:{port}/internal/cases/mcp", key, mode, password, inputs))
             assert script.calls.count("award/formula") == 2
         finally:
             server.should_exit = True

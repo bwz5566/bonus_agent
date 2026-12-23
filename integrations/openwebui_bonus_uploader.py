@@ -1,8 +1,8 @@
 """
-title: 奖金案卷附件直传工具
+title: 奖金计算数据表直传
 author: bonus_agent_ops
-version: 1.3.0
-description: 将当前用户已上传的附件通过受信的内部网页服务直传，返回核对清单。不会启动核算。
+version: 2.0.0
+description: 将当前用户指定的 CSV 或 XLSX 直传到通用计算服务，返回原件摘要和数据表编号。
 requirements: httpx
 """
 
@@ -146,6 +146,67 @@ class Tools:
         except Exception:
             return _json(ok=False, error="无法读取当前附件。请检查存储权限。")
 
+    def _destination(self):
+        cfg = self.valves
+        base = cfg.base_url.strip().rstrip("/")
+        dest = urlsplit(base)
+        if (not cfg.username or not cfg.password or not dest.hostname or dest.username is not None
+                or dest.password is not None or dest.path or dest.query or dest.fragment
+                or not (dest.scheme == "https" or (dest.scheme == "http" and
+                          dest.hostname in {"127.0.0.1", "::1", "localhost"}))):
+            raise _Selection("请配置受信的独立网页服务根地址和登录账号。MCP 代理无法处理网页登录。")
+        return base
+
+    async def import_bonus_tables(self, filenames: list[str], __files__: Optional[list] = None,
+                                  __metadata__: Optional[dict] = None, __user__: Optional[dict] = None) -> str:
+        """仅上传本条消息指定的 CSV、XLSX 计算原件。制度由 Agent 阅读，参考答案留在核对环节。"""
+        import asyncio
+        try:
+            if not filenames:
+                raise _Selection("请明确列出本次计算需要的数据表。")
+            entries = await self._entries(__user__, __files__, __metadata__, filenames, False)
+            if any(Path(n).suffix.lower() not in {".csv", ".xlsx"} for n, _ in entries):
+                raise _Selection("仅接受 XLSX 和 UTF-8 CSV 数据表。")
+            return await asyncio.to_thread(self._import, entries)
+        except _Selection as exc:
+            return _json(ok=False, error=str(exc))
+        except Exception:
+            return _json(ok=False, error="未取得完整的数据表回执。请按文件名核对，暂勿计算。")
+
+    def _import(self, entries):
+        base = self._destination()
+        route = "/calculations/import"
+        receipts = []
+        with _client(self.valves.timeout_seconds) as session:
+            login = session.post(base + "/login", data={"username": self.valves.username,
+                                 "password": self.valves.password, "next": route}, follow_redirects=False)
+            if (login.status_code != 303 or login.headers.get("location") != route
+                    or "bonus_session" not in session.cookies):
+                raise _Selection("计算服务登录失败。")
+            access = session.get(base + route, follow_redirects=False)
+            if access.status_code != 200:
+                raise _Selection("账号不能导入数据表，请检查计算版本和绑定账号。")
+            csrf = access.json()["csrf"]
+            for name, path in entries:
+                with path.open("rb") as stream:
+                    sha, size = _digest(stream)
+                    response = session.post(base + route, data={"csrf": csrf},
+                                            files={"file": (name, stream, "application/octet-stream")},
+                                            follow_redirects=False)
+                    if response.status_code != 200:
+                        raise _Selection(f"{name} 导入失败，请检查源文件和表格大小。")
+                    info = response.json()
+                    if (info["sha256"] != sha or info["name"] != name
+                            or not re.fullmatch("[0-9a-f]{64}", info["source_id"])):
+                        raise _Selection("上传内容与本地文件不一致，请核对原件。")
+                    receipts.append(dict(name=name, sha256=sha, bytes=size, source_id=info["source_id"],
+                                         sheets=info["sheets"]))
+        return _json(ok=True, tables=receipts)
+
+
+class LegacyTools(Tools):
+    """Historical case bridge for local compatibility tests. Not Open WebUI's Tools class."""
+
     async def upload_chat_files_to_bonus_case(
         self, case_id: str, filenames: Optional[list[str]] = None, area: str = "materials",
         include_history: bool = False, __files__: Optional[list] = None,
@@ -165,13 +226,7 @@ class Tools:
 
     def _send(self, cid, entries):
         cfg = self.valves
-        base = cfg.base_url.strip().rstrip("/")
-        dest = urlsplit(base)
-        if (not cfg.username or not cfg.password or not dest.hostname or dest.username is not None
-                or dest.password is not None or dest.path or dest.query or dest.fragment
-                or not (dest.scheme == "https" or (dest.scheme == "http" and
-                          dest.hostname in {"127.0.0.1", "::1", "localhost"}))):
-            raise _Selection("请配置受信的独立网页服务根地址和登录账号。MCP 代理无法处理网页登录。")
+        base = self._destination()
         route = f"/cases/{cid}"
         with contextlib.ExitStack() as stack:
             expected, parts = [], []

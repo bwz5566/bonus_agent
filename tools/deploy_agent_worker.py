@@ -63,6 +63,8 @@ def check_local(user, data):
     env = data / ".mcp.env"
     if not env.is_file() or env.is_symlink() or env.stat().st_mode & 0o077:
         raise Blocked("请检查数据目录 .mcp.env 是否存在，并将权限设为 600。")
+    if not re.search(r"(?m)^BONUS_CASE_BRIDGE_TOKEN=[a-zA-Z0-9_.~-]{32,}$", env.read_text(encoding="utf8")):
+        raise Blocked("此脚本仅供旧案卷使用，需要独立的 BONUS_CASE_BRIDGE_TOKEN。通用计算服务无需安装旧 worker。")
     state = data / "agent-state"
     if state.is_symlink() or (
         state.exists() and (not state.is_dir() or state.stat().st_mode & 0o077)
@@ -152,7 +154,7 @@ Type=simple
 User={user}
 WorkingDirectory={PROJECT}
 EnvironmentFile={data}/.mcp.env
-UnsetEnvironment=BONUS_DECISION_TOKEN BONUS_OPENWEBUI_USER_ID
+UnsetEnvironment=BONUS_DECISION_TOKEN BONUS_OPENWEBUI_USER_ID BONUS_MCP_TOKEN
 UMask=0077
 ExecStart={PROJECT}/.venv/bin/python -m bonus_agent.agent_worker --watch --model deepseek-flash --author-limit {limit} --state-dir {data}/agent-state{thinking}
 Restart=on-failure
@@ -255,14 +257,14 @@ def rotated_env(raw):
         if line.rstrip().endswith("\\"):
             raise Blocked("请先将环境文件的多行配置改为独立单行。")
         key = line.partition("=")[0].strip()
-        if key not in required:
+        if key not in (*required, "BONUS_CASE_BRIDGE_TOKEN"):
             continue
         if (key in positions or not re.fullmatch(key + r"""=[a-zA-Z0-9_.~-]+""", line.strip())):
             raise Blocked("令牌和用户 ID 需各有且只有一个独立、无引号、非空的配置项。")
         positions[key] = n
-    if set(positions) != set(required):
+    if not set(required) <= set(positions):
         raise Blocked("缺少独立的 MCP、确认令牌或绑定用户配置，不执行轮换。")
-    for key in required[:2]:
+    for key in positions.keys() - {"BONUS_OPENWEBUI_USER_ID"}:
         lines[positions[key]] = key + "=" + secrets.token_urlsafe(48) + "\n"
     return "".join(lines)
 

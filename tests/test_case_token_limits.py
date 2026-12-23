@@ -59,7 +59,7 @@ def test_restart_uses_original_meter_and_aggregate_limit(tmp_path):
     original = ledger.read_bytes(), author.read_bytes()
     for cap, left in [(4500, 900), (3500, 0), (None, 200)]:
         app = create_app(tmp_path, lambda: pytest.fail("no model"), max_tokens=3800, mcp_user="ops",
-                         mcp_token=key, case_token_limits=[f"{cid}={cap}"] if cap else [])
+                         mcp_token=key+"-calc", legacy_case_token=key, case_token_limits=[f"{cid}={cap}"] if cap else [])
         with TestClient(app, base_url="http://127.0.0.1:8080") as http:
             current = Peer(http, key).call("bonus_status", case_id=cid)
             assert current["version"] == sync["version"]

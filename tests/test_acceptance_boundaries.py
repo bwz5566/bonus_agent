@@ -46,19 +46,31 @@ def test_duplicate_agreement_not_counted_twice():
     assert m.ok and m.total == 3
 
 
-def test_round_guard_binds_same_total_different_people_and_rejects_double_click(tmp_path):
+def test_undelivered_round_cannot_be_confirmed_even_with_matching_version(tmp_path):
     r = {"n": 4, "status": "OK", "outputs": {}, "financial_digest": {"A": "800", "B": "200"}}
+    case.save_case(tmp_path, {"rounds": [r]})
+    with pytest.raises(case.DeliveryError, match="校验记录不完整"):
+        case.confirm(tmp_path, "user", save_template=False, expected_version=case.confirmation_version(r))
+    assert not case.load_case(tmp_path).get("confirmed")
+
+
+def test_round_guard_binds_same_total_different_people_and_rejects_double_click(tmp_path):
+    # Keep the same actual summary file and total so only the recipients change.
+    report = tmp_path / "summary.json"
+    report.write_text('{"total": "1000"}', encoding="utf8")
+    r = {"n": 4, "status": "OK", "outputs": case.output_manifest({"summary": report}, {}),
+         "financial_digest": {"A": "800", "B": "200"}}
     case.save_case(tmp_path, {"rounds": [r]})
     old = case.confirmation_version(r)
     r["financial_digest"] = {"A": "200", "B": "800"}
     case.save_case(tmp_path, {"rounds": [r]})
     for version in (old, ""):
-        with pytest.raises(case.ConfirmError):
+        with pytest.raises(case.ConfirmError, match="结果已变化或缺少版本"):
             case.confirm(tmp_path, "user", save_template=False, expected_version=version)
     assert not case.load_case(tmp_path).get("confirmed")
     new = case.confirmation_version(r)
     case.confirm(tmp_path, "user", save_template=False, expected_version=new)
-    with pytest.raises(case.ConfirmError):
+    with pytest.raises(case.ConfirmError, match="本版结果已确认"):
         case.confirm(tmp_path, "user", save_template=False, expected_version=new)
     assert len(case.load_case(tmp_path)["confirmations"]) == 1
 

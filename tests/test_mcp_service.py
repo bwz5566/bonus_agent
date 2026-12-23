@@ -17,6 +17,8 @@ PW = "local-demo-only"
 
 
 class Peer:
+    route = "/internal/cases/mcp"
+
     def __init__(self, http, token):
         self.http = http
         self.headers = {
@@ -26,7 +28,7 @@ class Peer:
 
     def rpc(self, method, params=None):
         r = self.http.post(
-            "/mcp",
+            self.route,
             headers=self.headers,
             json={"jsonrpc": "2.0", "id": 1, "method": method, "params": params or {}},
         )
@@ -52,7 +54,7 @@ def pair(tmp_path):
     def forbidden():
         raise AssertionError("unexpected model request")
 
-    app = create_app(tmp_path, forbidden, mcp_user="ops", mcp_token=key)
+    app = create_app(tmp_path, forbidden, mcp_user="ops", mcp_token=key+"-calc", legacy_case_token=key)
     with TestClient(app, base_url="http://127.0.0.1:8080") as client:
         client.post("/login", data=dict(username="ops", password=PW), follow_redirects=False)
         csrf = store.csrf(client.cookies["bonus_session"])
@@ -204,7 +206,7 @@ def test_agent_upload_requires_exact_manifest_before_start(pair):
     assert not state.service.task(cid)
     # Keep the receipt through a service restart. A change at the same filename invalidates it.
     again = create_app(
-        state.store.root, lambda: None, mcp_user="ops", mcp_token=secrets.token_urlsafe(40)
+        state.store.root, lambda: None, mcp_user="ops", mcp_token=secrets.token_urlsafe(40), legacy_case_token=secrets.token_urlsafe(40)
     )
     assert again.state.agent_cases.status(cid)["status"] == "READY"
     (state.store.dir(cid) / "materials" / "rules.md").write_bytes(b"other")
@@ -290,7 +292,7 @@ def test_opt_in_and_auth(tmp_path, pair):
         ({"Authorization": "Bearer invalid"}, 401),
         ({**peer.headers, "Origin": "https://example.com"}, 403),
     ):
-        assert peer.http.post("/mcp", headers=headers, json={}).status_code == expected
+        assert peer.http.post(peer.route, headers=headers, json={}).status_code == expected
     hello = peer.rpc(
         "initialize",
         {
@@ -369,7 +371,7 @@ def test_mcp_unreadable_user_store_does_not_look_like_an_invalid_token(pair,monk
     peer,_,state=pair
     cid=new(peer)['case_id']
     hits=_deny_reads(monkeypatch,state.store.users.path,5)
-    resp=peer.http.post('/mcp',headers=peer.headers,json={'jsonrpc':'2.0','id':1,'method':'tools/list'})
+    resp=peer.http.post(peer.route,headers=peer.headers,json={'jsonrpc':'2.0','id':1,'method':'tools/list'})
     assert resp.status_code==503 and 'private-server-detail' not in resp.text and len(hits)==1
     assert cid not in state.runner.jobs
 

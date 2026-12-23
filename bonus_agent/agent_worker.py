@@ -1285,7 +1285,7 @@ def main():
                         help="外部编制思考模式。repair 处理业务反例，adaptive 也处理复杂公式和答复绑定。")
     parser.add_argument("--author-limit", type=int, required=True, help="每案本地累计编制 token 额度")
     parser.add_argument("--state-dir", type=Path, default=Path.home() / ".bonus-agent" / "workers")
-    parser.add_argument("--url", default="http://127.0.0.1:18080/mcp")
+    parser.add_argument("--url", default="http://127.0.0.1:18080/internal/cases/mcp")
     parser.add_argument("--allow-lan", action="store_true")
     parser.add_argument("--poll", type=int, default=3, choices=range(1, 61), metavar="1-60")
     args = parser.parse_args()

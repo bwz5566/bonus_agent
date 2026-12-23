@@ -77,8 +77,8 @@ async def approve_synthetic_preview(web, path):
 def test_watcher_recovers_usage_over_mcp_without_starting_a_stopped_case(tmp_path, monkeypatch, serve):
     monkeypatch.setenv("BONUS_AGENT_DISPATCH", "1")
     app, key = setup_case(tmp_path, Script("direct"))
-    monkeypatch.setenv("BONUS_MCP_TOKEN", key)
-    url = serve(app)
+    monkeypatch.setenv("BONUS_CASE_BRIDGE_TOKEN", key)
+    url = serve(app).removesuffix("/mcp") + "/internal/cases/mcp"
     args = Obj(url=url, allow_lan=False, state_dir=tmp_path / "worker", author_limit=300000, poll=0.05)
     monkeypatch.setattr(agent_worker, "build_author", lambda *_: pytest.fail("no model on receipt repair"))
 
@@ -143,8 +143,8 @@ def test_watch_across_review_and_web_approval(tmp_path, monkeypatch, serve, mode
 
     reviewer, agent = Reviewer("direct"), Script("direct")
     app, key = setup_case(tmp_path, reviewer)
-    monkeypatch.setenv("BONUS_MCP_TOKEN", key)
-    url = serve(app)
+    monkeypatch.setenv("BONUS_CASE_BRIDGE_TOKEN", key)
+    url = serve(app).removesuffix("/mcp") + "/internal/cases/mcp"
     args = Obj(
         url=url,
         allow_lan=False,
@@ -224,7 +224,7 @@ def test_watch_across_review_and_web_approval(tmp_path, monkeypatch, serve, mode
         try:
             async with (
                 MCPTransport(url) as observer,
-                httpx2.AsyncClient(base_url=url.removesuffix("/mcp"), trust_env=False, timeout=45) as web,
+                httpx2.AsyncClient(base_url=url.removesuffix("/internal/cases/mcp"), trust_env=False, timeout=45) as web,
             ):
                 preview = await wait_status(observer, "AWAITING_TOTAL_CONFIRMATION")
                 if stay:

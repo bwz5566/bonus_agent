@@ -7,7 +7,7 @@ from contextlib import contextmanager
 
 import pytest
 
-from bonus_agent.mcp.links import add_case_links, public_origin
+from bonus_agent.web_links import add_case_links, public_origin
 
 
 @pytest.mark.parametrize(
@@ -145,7 +145,7 @@ def peer_for(tmp_path):
 
     Store(tmp_path).users.add("ops", PW, ["editor", "approver"])
     token = secrets.token_urlsafe(40)
-    app = create_app(tmp_path, forbidden, mcp_user="ops", mcp_token=token)
+    app = create_app(tmp_path, forbidden, mcp_user="ops", mcp_token=token+"-calc", legacy_case_token=token)
     with TestClient(app, base_url="http://127.0.0.1:8080") as client:
         peer = Peer(client, token)
         peer.headers["X-Forwarded-Host"] = "other.invalid"

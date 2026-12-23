@@ -36,12 +36,13 @@ def _endpoint(url: str, allow_lan: bool) -> str:
         address = ip_address("127.0.0.1" if host == "localhost" else host)
     except ValueError:
         raise invalid from None
-    if parts.scheme not in ("http", "https") or parts.path != "/mcp" or port == 0:
+    bridge = address.is_loopback and parts.path == "/internal/cases/mcp"
+    if parts.scheme not in ("http", "https") or (parts.path != "/mcp" and not bridge) or port == 0:
         raise invalid
     if not address.is_loopback and not (allow_lan and any(address in net for net in _PRIVATE_LAN)):
         raise invalid
     literal = f"[{address}]" if address.version == 6 else str(address)
-    return f"{parts.scheme}://{literal}{':' + str(port) if port else ''}/mcp"
+    return f"{parts.scheme}://{literal}{':' + str(port) if port else ''}{parts.path}"
 
 
 class MCPTransport:
@@ -54,9 +55,10 @@ class MCPTransport:
         if not math.isfinite(timeout) or timeout <= 0:
             raise TransportError("MCP 超时时间需要为正数。")
         self.timeout = timeout
-        token = os.environ.get("BONUS_MCP_TOKEN", "")
+        name = "BONUS_CASE_BRIDGE_TOKEN" if self.url.endswith("/internal/cases/mcp") else "BONUS_MCP_TOKEN"
+        token = os.environ.get(name, "")
         if len(token) < 32 or not token.isascii() or not token.isprintable() or " " in token:
-            raise TransportError("请在运行环境配置有效的 BONUS_MCP_TOKEN。")
+            raise TransportError(f"请在运行环境配置有效的 {name}。")
         self._token = token
         self._http = None
         self._status = None

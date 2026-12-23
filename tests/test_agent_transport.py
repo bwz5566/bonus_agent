@@ -100,8 +100,9 @@ def test_official_client_reconnect_and_errors(tmp_path, monkeypatch, serve):
 
     key = secrets.token_urlsafe(40)
     Store(tmp_path).users.add("ops", secrets.token_urlsafe(20), ["editor", "approver"])
-    url = serve(create_app(tmp_path, no_models, mcp_user="ops", mcp_token=key))
-    monkeypatch.setenv("BONUS_MCP_TOKEN", key)
+    url = serve(create_app(tmp_path, no_models, mcp_user="ops", mcp_token=key+"-calc", legacy_case_token=key))
+    url = url.removesuffix("/mcp") + "/internal/cases/mcp"
+    monkeypatch.setenv("BONUS_CASE_BRIDGE_TOKEN", key)
     monkeypatch.setenv("HTTP_PROXY", "http://127.0.0.1:1")
     monkeypatch.setenv("NO_PROXY", "")
 
@@ -126,7 +127,7 @@ def test_official_client_reconnect_and_errors(tmp_path, monkeypatch, serve):
             assert st["case_id"] == out["case_id"]
             assert st["task"] == {}
         wrong = secrets.token_urlsafe(40)
-        monkeypatch.setenv("BONUS_MCP_TOKEN", wrong)
+        monkeypatch.setenv("BONUS_CASE_BRIDGE_TOKEN", wrong)
         with pytest.raises(TransportError) as err:
             async with MCPTransport(url) as denied:
                 await denied.call("bonus_status", case_id=out["case_id"])

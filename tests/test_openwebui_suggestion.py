@@ -25,7 +25,7 @@ def bridge(tmp_path, monkeypatch):
     key, secret = secrets.token_urlsafe(40), secrets.token_urlsafe(40)
     app = create_app(
         tmp_path, lambda: pytest.fail("unexpected model request"),
-        mcp_user="ops", mcp_token=key, decision_token=secret, decision_user="owner",
+        mcp_user="ops", mcp_token=key+"-calc", legacy_case_token=key, decision_token=secret, decision_user="owner",
     )
     client = httpx.AsyncClient
     transport = httpx.ASGITransport(app=app)

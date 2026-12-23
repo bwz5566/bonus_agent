@@ -1,0 +1,333 @@
+"""Content-addressed calculation snapshots. No jobs, approval state or model routing."""
+
+import base64
+from datetime import date
+from decimal import Decimal
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+from tempfile import NamedTemporaryFile
+
+from bonus_core.calculator.program import compute, distribute
+from bonus_core.calculator.tables import read_tables, require
+
+
+def wire(x):
+    if isinstance(x, date):
+        return x.isoformat()
+    if isinstance(x, Decimal):
+        return format(x, "f")
+    raise TypeError("无法表达该数据类型。")
+
+
+def encode(obj):
+    return json.dumps(
+        obj, ensure_ascii=False, allow_nan=False, default=wire, separators=(",", ":")
+    ).encode()
+
+
+def digest(data):
+    return hashlib.sha256(data).hexdigest()
+
+
+def page(rows, offset, limit):
+    require(
+        type(offset) is int and offset >= 0 and type(limit) is int and 1 <= limit <= 100,
+        "offset 从 0 开始，每次读取 1 至 100 项。",
+    )
+    data = rows[offset : offset + limit]
+    while len(data) > 1 and len(encode(data)) > 49000:
+        data = data[: len(data) // 2]
+    end = offset + len(data)
+    return {"items": data, "count": len(rows), "next_offset": end if end < len(rows) else None}
+
+
+class Snapshots:
+    """The caller supplies only hashes. Private paths are selected by the server."""
+
+    def __init__(self, root, account):
+        self.root = Path(root) / "calculator" / digest(account.encode())
+
+    def _save(self, kind, data):
+        key = digest(data)
+        path = self.root / kind / key
+        path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        if not path.exists():
+            with NamedTemporaryFile(dir=path.parent, delete=False) as stream:
+                tmp = Path(stream.name)
+                stream.write(data)
+            try:
+                os.replace(tmp, path)
+            finally:
+                tmp.unlink(missing_ok=True)
+        require(digest(path.read_bytes()) == key, "存储摘要不一致，请检查文件。")
+        return key
+
+    def _load(self, kind, key):
+        require(isinstance(key, str) and re.fullmatch("[a-f0-9]{64}", key), "请传入完整的 64 位摘要。")
+        path = self.root / kind / key
+        require(not path.is_symlink() and path.is_file(), "当前账号找不到该版本，请核对编号。")
+        data = path.read_bytes()
+        require(digest(data) == key, "文件摘要不一致，已拒绝使用该版本。")
+        return data
+
+    def import_bytes(self, name, raw):
+        source = read_tables(name, raw)
+        source["sha256"] = digest(raw)
+        key = self._save("tables", encode(source))
+        return dict(
+            source_id=key,
+            sha256=source["sha256"],
+            name=name,
+            sheets={sheet: len(rows) for sheet, rows in source["sheets"].items()},
+        )
+
+    def upload(self, name, content_base64):
+        return self.import_bytes(name, base64.b64decode(content_base64, validate=True))
+
+    def source(self, key):
+        return json.loads(self._load("tables", key))
+
+    def inspect(self, source_id, sheet, offset, limit, columns, group_by):
+        source = self.source(source_id)
+        table = source["sheets"].get(sheet)
+        require(table is not None, "请指定实际工作表名。")
+        require(not (columns and group_by), "请分别使用 columns 选列或 group_by 分组。")
+        cols = columns or group_by or []
+        require(
+            len(cols) == len(set(cols))
+            and len(cols) <= 60
+            and all(type(i) is int and 1 <= i <= 16384 for i in cols),
+            "列号从 1 开始，不能重复。",
+        )
+        width = max(map(len, table), default=0)
+        require(all(i <= width for i in cols), "指定列超出实际表宽。")
+
+        def values(row):
+            return [row[i - 1] if i <= len(row) else None for i in cols] if cols else row
+
+        if group_by:
+            groups = {}
+            for i, row in enumerate(table, 1):
+                items = values(row)
+                group = groups.setdefault(encode(items), dict(values=items, count=0, examples=[]))
+                group["count"] += 1
+                if len(group["examples"]) < 5:
+                    group["examples"].append(i)
+            p = page(list(groups.values()), offset, limit)
+        else:
+            p = page(table, offset, limit)
+            p["items"] = [dict(row=i, values=values(row)) for i, row in enumerate(p["items"], offset + 1)]
+        return dict(source_id=source_id, sheet=sheet, columns=cols, source_rows=len(table), **p)
+
+    def _inputs(self):
+        cache = {}
+
+        def fetch(sid, view=None):
+            if view is not None:
+                state, root = self._pair(sid)
+                if view == "objects":
+                    return (
+                        {"key." + k: v for k, v in row["key_values"].items()}
+                        | {"metric." + k: v for k, v in row["metrics"].items()}
+                        | {k: row[k] for k in ("total", "payable", "alloc", "round_delta")}
+                        for row in root["basis"]["projects"].values()
+                    )
+                require(
+                    "settlement" in state and view in ("people", "records"),
+                    "计算结果只能引用 objects，分配结果另可引用 people 或 records。",
+                )
+                return state["settlement"]["people" if view == "people" else "rows"]
+            if sid not in cache:
+                cache[sid] = self.source(sid)
+            return cache[sid]
+
+        return fetch
+
+    def _snapshot(self, result_id):
+        return json.loads(self._load("results", result_id))
+
+    def _record(self, snapshot):
+        key = self._save("results", encode(snapshot))
+        return dict(snapshot["summary"], result_id=key)
+
+    def calculate(self, plan):
+        program, basis = compute(plan, self._inputs())
+        checks = basis["checks"]
+        summary = dict(
+            status="calculated",
+            stage="basis",
+            reviewed=False,
+            period=plan["period"],
+            effective_population=program.population,
+            total=format(basis["totals"]["可分配"], f".{plan['digits']}f"),
+            totals=basis["totals"],
+            sums=basis["sums"],
+            checks={**checks, "excluded": len(checks["excluded"])},
+        )
+        return self._record(
+            dict(
+                summary=summary,
+                plan=plan,
+                basis=basis,
+                dependencies={k: sorted(v) for k, v in program.deps.items()},
+            )
+        )
+
+    def allocate(self, basis_id, allocation):
+        state = self._snapshot(basis_id)
+        require(state["summary"]["stage"] == "basis", "请使用 bonus_calculate 的原始总额编号。")
+        fetch = self._inputs()
+        program, basis = compute(state["plan"], fetch)
+        require(
+            json.loads(encode(basis)) == state["basis"],
+            "本版计算与已保存的原始结果不同。请交给 Agent 核对版本。",
+        )
+        settlement = distribute(program, basis, allocation, fetch)
+        rounding = settlement["rounding"]
+        if rounding["when"] != "none":
+            for person in settlement["people"]:
+                person["amount"] = format(person["amount"], f".{rounding['digits']}f")
+        summary = dict(
+            state["summary"],
+            stage="allocation",
+            basis_id=basis_id,
+            distribution={
+                k: settlement[k] for k in ("allocated", "pending", "residual", "checks", "rounding")
+            },
+        )
+        return self._record(dict(summary=summary, allocation=allocation, settlement=settlement))
+
+    def _pair(self, result_id):
+        obj = self._snapshot(result_id)
+        return obj, (self._snapshot(obj["summary"]["basis_id"]) if "allocation" in obj else obj)
+
+    def read(self, result_id, view, offset, limit):
+        state, root = self._pair(result_id)
+        if view == "summary":
+            return dict(state["summary"], result_id=result_id)
+        basis = root["basis"]
+        if view == "objects":
+            rows = [
+                {
+                    k: r[k]
+                    for k in (
+                        "key",
+                        "key_values",
+                        "metrics",
+                        "total",
+                        "alloc",
+                        "payable",
+                        "destinations",
+                        "round_delta",
+                    )
+                }
+                for r in basis["projects"].values()
+            ]
+        elif view == "excluded":
+            rows = basis["checks"]["excluded"]
+        elif view == "formulas":
+            rows = [
+                dict(
+                    metric=k,
+                    expression=v,
+                    dependencies=root["dependencies"][k],
+                    evidence=root["plan"].get("evidence", {}).get(k, []),
+                )
+                for k, v in root["plan"]["metrics"].items()
+            ]
+        elif view == "plan":
+            raw = encode({"plan": root["plan"], "allocation": state.get("allocation")}).decode()
+            rows = [raw[i : i + 8000] for i in range(0, len(raw), 8000)]
+        else:
+            require(
+                "settlement" in state and view in ("people", "records", "rates"),
+                "请先完成分配，再用本版分配编号查询人员或角色明细。",
+            )
+            rows = state["settlement"][
+                {"people": "people", "records": "rows", "rates": "parameter_evidence"}[view]
+            ]
+        return dict(result_id=result_id, view=view, reviewed=False, **page(rows, offset, limit))
+
+    def trace(self, result_id, key, metric, offset, limit):
+        _, root = self._pair(result_id)
+        basis = root["basis"]
+        row = basis["projects"].get(key)
+        require(row is not None and metric in row["metrics"], "请使用 objects 页的完整 key 和指标名。")
+        visited = set()
+        sources = []
+
+        def visit(mid):
+            if mid in visited:
+                return
+            visited.add(mid)
+            sources.append(
+                {
+                    "metric": mid,
+                    "value": row["metrics"][mid],
+                    "expr": root["plan"]["metrics"][mid],
+                    "evidence": root["plan"].get("evidence", {}).get(mid, []),
+                }
+            )
+            for entry in row["traces"][mid]:
+                if entry["kind"] == "query_ref":
+                    query = basis["trace_pool"][entry["id"]]
+                    sources.append({k: query[k] for k in ("dataset", "aggregate", "selected", "result")})
+                    sources.extend(query["items"])
+                else:
+                    sources.append(entry)
+            for dep in root["dependencies"][mid]:
+                visit(dep)
+
+        visit(metric)
+        return dict(
+            result_id=result_id,
+            key=key,
+            metric=metric,
+            value=row["metrics"][metric],
+            reviewed=False,
+            **page(sources, offset, limit),
+        )
+
+    def workbook(self, result_id):
+        from bonus_core.calculator.report import workbook
+        from bonus_agent.infra.atomic import write_text
+
+        require(
+            isinstance(result_id, str) and re.fullmatch("[a-f0-9]{64}", result_id), "需要有效的计算编号。"
+        )
+        pointer = self.root / "export-v1" / result_id
+        if pointer.is_file():
+            sha = pointer.read_text("ascii")
+            return sha, self._load("reports", sha)
+        state, root = self._pair(result_id)
+        data = workbook(result_id, root, state)
+        sha = self._save("reports", data)
+        write_text(pointer, sha)
+        return sha, data
+
+    def download(self, result_id, sha256):
+        require(
+            isinstance(result_id, str) and re.fullmatch("[a-f0-9]{64}", result_id), "需要有效的计算编号。"
+        )
+        pointer = self.root / "export-v1" / result_id
+        require(pointer.is_file() and pointer.read_text("ascii") == sha256, "文件与计算编号不匹配。")
+        return self._load("reports", sha256)
+
+    def export(self, result_id, offset, origin=None):
+        sha, data = self.workbook(result_id)
+        out = dict(
+            result_id=result_id, reviewed=False, sha256=sha, bytes=len(data), name="bonus-calculation.xlsx"
+        )
+        if origin is not None:
+            out["download_url"] = f"/calculations/{result_id}/{sha}.xlsx"
+            if origin:
+                out["download_link"] = origin + out["download_url"]
+        if offset is not None:
+            require(0 <= offset < len(data), "文件偏移量越界。")
+            chunk = data[offset : offset + 36000]
+            out["content_base64"] = base64.b64encode(chunk).decode()
+            out["next_offset"] = offset + len(chunk) if offset + len(chunk) < len(data) else None
+        return out

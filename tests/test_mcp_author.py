@@ -33,7 +33,7 @@ def setup_case(tmp_path, script, **opts):
         primary.checker_llm = FakeLLM(script.chat, name="example-checker")
         return primary
 
-    app = create_app(tmp_path, factory, mcp_user="ops", mcp_token=key, **opts)
+    app = create_app(tmp_path, factory, mcp_user="ops", mcp_token=key+"-calc", legacy_case_token=key, **opts)
     return app, key
 
 
@@ -590,7 +590,7 @@ def test_bridge_requires_separate_identity(tmp_path):
                 tmp_path,
                 lambda: None,
                 mcp_user="ops",
-                mcp_token=key,
+                mcp_token=key+"-calc", legacy_case_token=key,
                 decision_token=token,
                 decision_user=uid,
             )

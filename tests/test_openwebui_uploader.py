@@ -12,7 +12,7 @@ from integrations import openwebui_bonus_uploader as uploader
 
 @pytest.fixture
 def upload(tmp_path, monkeypatch):
-    plugin = uploader.Tools()
+    plugin = uploader.LegacyTools()
     cfg = plugin.valves
     cfg.openwebui_user_id = "bound"
     cfg.username, cfg.password = "ops", "never-display-this"
@@ -73,7 +73,7 @@ def test_large_attachment_and_real_mcp_finalization(upload, tmp_path, monkeypatc
     store = Store(tmp_path)
     store.users.add("ops", plugin.valves.password, ["editor", "approver"])
     key = secrets.token_urlsafe(40)
-    app = create_app(tmp_path, lambda: pytest.fail("model call"), mcp_user="ops", mcp_token=key)
+    app = create_app(tmp_path, lambda: pytest.fail("model call"), mcp_user="ops", mcp_token=key+"-calc", legacy_case_token=key)
     with TestClient(app, base_url=plugin.valves.base_url) as client:
         monkeypatch.setattr(uploader, "_client", lambda timeout: nullcontext(client))
         peer = Peer(client, key)
@@ -91,3 +91,47 @@ def test_large_attachment_and_real_mcp_finalization(upload, tmp_path, monkeypatc
         duplicate = asyncio.run(plugin.upload_chat_files_to_bonus_case(cid, **args))
         assert not json.loads(duplicate)["ok"]
         assert (store.dir(cid) / "materials" / rec.filename).read_bytes() == data
+
+
+def test_openwebui_import_to_public_calculator_and_no_case(upload,tmp_path,monkeypatch):
+    pytest.importorskip("mcp.server.mcpserver")
+    from fastapi.testclient import TestClient
+    from bonus_agent.web import Store, create_app
+    from tests.test_mcp_service import Peer
+    from tests.test_calculator_protocol import query
+    old,args,rec,f=upload
+    plugin=uploader.Tools()
+    plugin.valves=old.valves
+    assert not hasattr(plugin,"upload_chat_files_to_bonus_case")
+    data="区域,件数\n房间一,6\n房间二,18\n".encode()
+    f.write_bytes(data)
+    store=Store(tmp_path)
+    store.users.add("ops",plugin.valves.password,["editor"])
+    store.users.add("other","other-user-pw",["editor"])
+    key="c"*48
+    app=create_app(tmp_path,lambda:pytest.fail("model call"),mcp_user="ops",mcp_token=key)
+    with TestClient(app,base_url=plugin.valves.base_url) as client:
+        monkeypatch.setattr(uploader,"_client",lambda _:nullcontext(client))
+        receipt=json.loads(asyncio.run(plugin.import_bonus_tables([rec.filename],**args)))
+        assert receipt["ok"],receipt
+        original=receipt["tables"][0]
+        assert original["sha256"]==hashlib.sha256(data).hexdigest()
+        peer=Peer(client,key)
+        peer.route="/mcp"
+        fields={"room":{"kind":"text","column":"区域"},"n":{"kind":"number","column":"件数"}}
+        t={"sheet":"CSV","fields":fields,"source_id":original["source_id"]}
+        plan={"period":"2030","tables":{"t":t},"population":{"dataset":"t","keys":[],"where":True},
+              "metrics":{"n":query("$project","sum","n")},"digits":2,"amount":"n"}
+        result=peer.call("bonus_calculate",plan=plan)
+        assert result["total"]=="24.00" and result["checks"]["projects"]==1
+        plan["population"]["keys"]=["$row"]
+        assert peer.call("bonus_calculate",plan=plan)["checks"]["projects"]==2
+        assert not list((tmp_path/"cases").iterdir())
+        report=peer.call("bonus_export",result_id=result["result_id"])
+        assert client.post("/calculations/import",data={"csrf":"bad"}).status_code==403
+        client.post("/login",data={"username":"other","password":"other-user-pw"})
+        assert client.get(report["download_url"]).status_code==403
+        assert client.get("/calculations/import").status_code==403
+        assert plugin.valves.password not in str(receipt)
+        assert not json.loads(asyncio.run(plugin.import_bonus_tables([rec.filename],__files__=args["__files__"],
+                                                              __user__={"id":"other"})))["ok"]

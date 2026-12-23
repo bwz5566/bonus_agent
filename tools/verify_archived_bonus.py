@@ -244,7 +244,7 @@ def _check_downloads(client, token, cid, expected, *, last=None, target=None):
     headers = {"Accept": "application/json, text/event-stream", "Authorization": "Bearer " + token}
 
     def call(tool, **params):
-        res = client.post("/mcp", headers=headers, json={
+        res = client.post("/internal/cases/mcp", headers=headers, json={
             "jsonrpc": "2.0", "id": 1, "method": "tools/call",
             "params": {"name": tool, "arguments": {"case_id": cid, **params}}})
         if res.status_code != 200 or res.json().get("error"):
@@ -332,7 +332,7 @@ def rehearse_delivery(out, *, scratch=None):
                                award_target=meta.get("award_target"), agent_user=account,
                                organization_scope=meta.get("organization_scope"))
             _copy_round_for_drill(out, store.dir(cid), last)
-            app = create_app(tmp, forbidden, mcp_user=account, mcp_token=token)
+            app = create_app(tmp, forbidden, mcp_user=account, mcp_token=token+"-calc", legacy_case_token=token)
             with TestClient(app, base_url="http://127.0.0.1:8080") as client:
                 login = client.post("/login", data={"username": account, "password": password},
                                     follow_redirects=False)

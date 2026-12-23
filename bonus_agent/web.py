@@ -285,6 +285,7 @@ def create_app(root: str | Path, llm_factory: Callable[[], object], *, max_paral
                unlimited_case_tokens: Iterable[str] = (), case_token_limits: Iterable[str] = (),
                auto_timeout_recovery: bool=False,max_seconds: float=DEFAULT_JOB_SECONDS,
                mcp_user: str | None = None, mcp_token: str | None = None,
+               legacy_case_token: str | None = None,
                decision_token: str | None = None, decision_user: str | None = None):
     """scenario_dirs：另外的场景目录（如财务维护的共享目录）；数据目录下的 scenarios/ 总会用上，规则版本和记忆默认写在那里。"""
     from fastapi import Depends, FastAPI, HTTPException, Request
@@ -310,11 +311,25 @@ def create_app(root: str | Path, llm_factory: Callable[[], object], *, max_paral
     failures: dict[str, list[float]] = {}                   # 用户名 -> 最近登录失败的时间
     app.state.sessions = sessions
     agent = None
+    calculator = None
     if mcp_user is not None:
+        import os
         from bonus_agent.mcp.server import install
-        agent = install(app, service, mcp_user, mcp_token)
-        from bonus_agent.mcp.decisions import install_decisions
-        install_decisions(app, agent, decision_token, decision_user, mcp_token)
+        from bonus_agent.web_links import public_origin
+
+        def authorize_calculator():
+            if "editor" not in store.users.load().get(mcp_user, {}).get("roles", ()):
+                raise PermissionError("计算账号已停用或没有核算权限。")
+
+        calculator = install(app, store.root, mcp_user, mcp_token, authorize_calculator,
+                             origin=public_origin(os.environ.get("BONUS_PUBLIC_WEB_URL", "")))
+    if legacy_case_token:
+        if not calculator or legacy_case_token == mcp_token or decision_token == mcp_token:
+            raise ValueError("旧案卷桥接、计算和本人确认需要独立的访问凭据。")
+        from bonus_agent.legacy_case_bridge import install as install_legacy
+        from bonus_agent.web_decisions import install_decisions
+        agent = install_legacy(app, service, mcp_user, legacy_case_token)
+        install_decisions(app, agent, decision_token, decision_user, legacy_case_token)
     runner.agent = agent
     app.state.agent_cases = agent
 
@@ -392,6 +407,45 @@ def create_app(root: str | Path, llm_factory: Callable[[], object], *, max_paral
     def need(u: dict, role: str):
         if role not in u["roles"]:
             raise HTTPException(403, f"需要角色 {role}（{ROLES[role]}）")
+
+    if calculator:
+        from starlette.concurrency import run_in_threadpool
+        from bonus_core.calculator.tables import MAX_BYTES
+
+        def calculator_access(u):
+            need(u, "editor")
+            if u["name"] != mcp_user:
+                raise HTTPException(403)
+
+        @app.get("/calculations/{result_id}/{sha256}.xlsx")
+        async def calculation_file(result_id: str, sha256: str, u: dict = Depends(user)):
+            calculator_access(u)
+            try:
+                data = await run_in_threadpool(calculator.download, result_id, sha256)
+            except ValueError:
+                raise HTTPException(404, "计算编号或文件摘要有误。") from None
+            return Response(data, media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                            headers={"Content-Disposition":'attachment; filename="bonus-calculation.xlsx"'})
+
+        @app.get("/calculations/import")
+        async def calculation_upload_form(u: dict = Depends(user)):
+            calculator_access(u)
+            return {"csrf": u["csrf"]}
+
+        @app.post("/calculations/import")
+        async def calculation_upload(request: Request, u: dict = Depends(user)):
+            calculator_access(u)
+            form_data = await posted(request, u)
+            upload = form_data.get("file")
+            if not getattr(upload, "filename", ""):
+                raise HTTPException(400, "需要一个数据表。")
+            try:
+                raw = await upload.read(MAX_BYTES + 1)
+                return await run_in_threadpool(calculator.import_bytes, upload.filename, raw)
+            except Exception:
+                raise HTTPException(422, "请检查表格类型、大小和数据是否可读。") from None
+            finally:
+                await upload.close()
 
     def case_dir(cid: str) -> Path:
         try:
@@ -835,7 +889,7 @@ def create_app(root: str | Path, llm_factory: Callable[[], object], *, max_paral
                          "<p>授权后可读取本案业务明细、追溯依据、添加初始材料并使用本案模型预算。"
                          "答复建议不会自动生效，金额仍由你确认。</p>"+panel+"</section>")
             if shared and waiting_questions and (d/'agent_suggestion.json').is_file():
-                from bonus_agent.mcp.decisions import question_suggestion
+                from bonus_agent.web_decisions import question_suggestion
                 if suggestion := question_suggestion(d,service.version(cid),{q['id'] for q in waiting_questions}):
                     qid, suggestion_text = suggestion
                     parts.append(f"<section><h2>Agent 对问题 {e(qid)} 的建议</h2>"
@@ -1832,8 +1886,10 @@ def serve(root: str, host: str = "127.0.0.1", port: int = 8080, model: str | Non
         if host not in ('127.0.0.1', 'localhost', '::1'):
             raise SystemExit('启用 Agent 接口时请绑定本机回环地址。跨机器接入请配置受保护的反向代理。')
         kw['mcp_token'] = os.environ.get('BONUS_MCP_TOKEN')
-        kw['decision_token'] = os.environ.get('BONUS_DECISION_TOKEN')
-        kw['decision_user'] = os.environ.get('BONUS_OPENWEBUI_USER_ID')
+        kw['legacy_case_token'] = os.environ.get('BONUS_CASE_BRIDGE_TOKEN')
+        if kw['legacy_case_token']:
+            kw['decision_token'] = os.environ.get('BONUS_DECISION_TOKEN')
+            kw['decision_user'] = os.environ.get('BONUS_OPENWEBUI_USER_ID')
         try:
             import mcp.server
         except ImportError:
