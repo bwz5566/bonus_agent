@@ -18,6 +18,57 @@ class InvalidReply(ValueError):
         super().__init__(f"{field or '回复'}：{reason}")
 
 
+class FieldErrors(InvalidReply):
+    """A repair boundary. None permits replacing a whole invalid field, never its siblings."""
+    def __init__(self, faults):
+        self.faults = faults
+        self.editable = {}
+        for fault in faults:
+            field, key = fault["field"], fault.get("key")
+            if key is None:
+                self.editable[field] = None
+            else:
+                keys = self.editable.setdefault(field, [])
+                if keys is not None and key not in keys:
+                    keys.append(key)
+        reasons = list(dict.fromkeys(item["reason"] for item in faults))
+        first = " ".join(reasons[:3])
+        super().__init__(", ".join(self.editable), f"发现 {len(faults)} 处问题。{first}")
+
+    def rejected(self, proposal):
+        result = {}
+        for field, keys in self.editable.items():
+            value = proposal.get(field)
+            result[field] = value if keys is None else {k: value.get(k) for k in keys}
+        return result
+
+    def merge(self, proposal, raw):
+        """Accept sparse fixes and identical echoes. A failed merge is atomic."""
+        def locked(a, b):
+            # JSON true and 1 must not compare equal.
+            import json
+            return json.dumps(a, sort_keys=True) == json.dumps(b, sort_keys=True)
+
+        expect(isinstance(raw, dict) and self.editable.keys() <= raw.keys(),
+               self.field, "请在同一回复中提交全部待修字段。")
+        for field in raw.keys() - self.editable.keys():
+            expect(field in proposal and locked(raw[field], proposal[field]), self.field,
+                   "不要改动已核对的其他字段。")
+        combined = dict(proposal)
+        for field, keys in self.editable.items():
+            value = raw[field]
+            if keys is not None:
+                expect(isinstance(value, dict), field, "请按编号提交修订。")
+                required = {f["key"] for f in self.faults if f["field"] == field and f["kind"] != "unknown"}
+                expect(required <= value.keys(), field, "修订不能删掉待核对项。")
+                kept = {k: v for k, v in proposal[field].items() if k not in keys}
+                for k in value.keys() - set(keys):
+                    expect(k in kept and locked(value[k], kept[k]), field, f"不能改动已保留的 {k}。")
+                value = {**kept, **value}
+            combined[field] = value
+        return combined
+
+
 class ScopeError(InvalidReply):
     """Keep all affected metrics together so a repair can preserve unrelated definitions."""
     def __init__(self, defects):
@@ -263,16 +314,23 @@ def check_scope(a, packet):
 def check_metrics(a, field="metrics"):
     metrics = a.get("metrics", {})
     expect(isinstance(metrics, dict), field, "需要指标字典。")
+    faults = []
     for key, desc in metrics.items():
-        expect(
-            text(key) and isinstance(desc, list) and len(desc) == 3 and all(map(text, desc)),
-            field,
-            f"指标 {key} 需要名称、算式和原文依据。",
-        )
         try:
+            expect(text(key) and isinstance(desc, list) and len(desc) == 3 and all(map(text, desc)),
+                   field, "需要名称、算式和原文依据。")
             formula(field, desc[1])
         except InvalidReply as exc:
-            raise InvalidReply(field, f"指标 {key}，{exc.reason}") from exc
+            faults.append(dict(field=field, key=key, reason=f"指标 {key}，{exc.reason}", kind="formula"))
+    if faults:
+        if field == "metrics":
+            # Nothing to preserve inside a wholly invalid dictionary. Aliases
+            # themselves can be wrong, so rebuild this field and check again.
+            if len(faults) == len(metrics):
+                for fault in faults:
+                    fault["key"] = None
+            raise FieldErrors(faults)
+        raise InvalidReply(field, " ".join(x["reason"] for x in faults))
     for key in ("where", "amount", "gross", "net"):
         if key in a:
             expect(text(a[key]), key, "需要非空名称或表达式。")
@@ -408,36 +466,67 @@ def check_line_keys(a, p):
         )
 
 
+class Findings:
+    """Collect independent shape, membership and semantic errors in a single pass."""
+    def __init__(self, answer):
+        self.answer = answer
+        self.faults = []
+
+    def add(self, field, key, kind, reason):
+        self.faults.append(dict(field=field, key=key, kind=kind, reason=reason))
+
+    def entries(self, field, keys):
+        data = self.answer.get(field)
+        if not isinstance(data, dict):
+            self.add(field, None, "shape", f"{field} 需要按编号给出对应关系。")
+            return {}
+        for key in sorted(data.keys() - set(keys)):
+            self.add(field, key, "unknown", f"{field} 多出原表没有要求的编号 {key}。")
+        for key in keys:
+            if key not in data:
+                self.add(field, key, "missing", f"{field} 缺少 {key}。")
+        return {key: data[key] for key in keys if key in data}
+
+    def finish(self):
+        if self.faults:
+            raise FieldErrors(self.faults)
+
+
 def check_rate(a, p):
-    match_keys("columns", a["columns"], p["columns"])
-    match_keys("categories", a["categories"], p["choices"])
-    match_keys("bands", a["bands"], p["columns"])
-    for code, item in p["columns"].items():
-        col = a["columns"][code]
-        expect(
-            type(col) is int and str(col) in item["allowed_columns"],
-            "columns",
-            f"{code} 必须使用实际可选列号 {list(item['allowed_columns'])}。",
-        )
-        groups = [c for c in p["choices"].values() if c["table"] == code]
-        rows = {key for group in groups for key in group["bands"]}
-        match_keys("bands", a["bands"][code], rows)
-        for cond in a["bands"][code].values():
+    from .calculation_semantics import enforce_axes
+    report = Findings(a)
+
+    def condition(field, key, expr):
+        try:
+            formula(field, expr)
+            if p.get("required_axes"):
+                enforce_axes(expr, p["required_axes"], p["metrics"], field, complete=False)
+        except InvalidReply as exc:
+            report.add(field, key, "condition", f"{key or field} {exc.reason}")
+
+    for code, col in report.entries("columns", p["columns"]).items():
+        allowed = p["columns"][code]["allowed_columns"]
+        if type(col) is not int or str(col) not in allowed:
+            report.add("columns", code, "column", f"{code} 必须使用实际可选列号 {list(allowed)}。")
+    for code, group in report.entries("bands", p["columns"]).items():
+        rows = {key for item in p["choices"].values() if item["table"] == code for key in item["bands"]}
+        try:
+            match_keys("bands", group, rows)
+        except InvalidReply as exc:
+            report.add("bands", code, "rows", f"{code} {exc.reason}")
+            continue
+        for cond in group.values():
             if type(cond) is not bool:
-                formula("bands", cond)
-    if "zero_text" in a:
-        expect(
-            isinstance(a["zero_text"], list) and all(map(text, a["zero_text"])),
-            "zero_text",
-            "需要逐字列出的原文列表。",
-        )
-    if a.get("zero_when") not in (None, False):
-        formula("zero_when", a["zero_when"])
-    for cond in a["categories"].values():
-        formula("categories", cond)
-    if p.get("required_axes"):
-        from .calculation_semantics import checked_axes
-        checked_axes(a, p)
+                condition("bands", code, cond)
+    for key, expr in report.entries("categories", p["choices"]).items():
+        condition("categories", key, expr)
+    if "zero_text" in a and not (isinstance(a["zero_text"], list) and all(map(text, a["zero_text"]))):
+        report.add("zero_text", None, "shape", "需要逐字列出的原文列表。")
+    if a.get("zero_when") is not None and a["zero_when"] is not False:
+        condition("zero_when", None, a["zero_when"])
+    if not text(a.get("proof")):
+        report.add("proof", None, "shape", "请给出原表对应依据。")
+    report.finish()
 
 
 def check_roles(a, p):
@@ -501,17 +590,7 @@ def check_people(a, p):
 
 
 def check_category(node, a, p):
-    if node == "physical_classification":
-        match_keys("categories", a["categories"], p["categories"])
-        for pair in a["categories"].values():
-            expect(isinstance(pair, list) and len(pair) == 2, "categories", "需要两种分类编号。")
-            member("categories", pair[0], p["tariffs"])
-            member("categories", pair[1], p["margins"])
-        match_keys("coefficients", a["coefficients"], ["region", "customer", "reserve", "arrears"])
-        for code in a["coefficients"].values():
-            member("coefficients", code, p["coefficients"])
-        expect(set(a["coefficients"].values()) == set(p["coefficients"]), "coefficients", "请逐列核对系数。")
-    elif node == "line_axes":
+    if node == "line_axes":
         if "choice_labels" in p:
             match_keys("categories", a["categories"], p["choice_labels"])
         else:
@@ -570,13 +649,14 @@ def check_sources(node, a, p):
         match_keys("reverse", reverse, p["date_differences"])
         expect(all(type(v) is bool for v in reverse.values()), "reverse", "日期方向需为布尔值。")
     elif node == "bind_rates":
-        match_keys("map", a["map"], p)
-        for key, i in a["map"].items():
-            expect(
-                type(i) is int and i in [c["id"] for c in p[key]["columns"]],
-                "map",
-                f"{key} 须使用原始费率列编号。",
-            )
+        faults = []
+        for key in sorted(a["map"].keys() | p.keys()):
+            i = a["map"].get(key)
+            if key not in p or type(i) is not int or i not in [c["id"] for c in p[key]["columns"]]:
+                faults.append(dict(field="map", key=key, kind="column" if key in p else "unknown",
+                                   reason=f"{key} 须使用原始费率列编号。" if key in p else f"{key} 不是待核对项。"))
+        if faults:
+            raise FieldErrors(faults)
     elif node == "align_choice":
         expect(names(a["choices"]) and a["choices"], "choices", "缺少组合编号或编号重复。")
         for k in a["choices"]:
@@ -636,8 +716,6 @@ def check_outputs(node, a, p):
             member("quote", a.get("quote"), [x["answer"] for x in p["evidence"]])
     elif node == "line_dimensions":
         check_dimensions(a, p)
-    elif node == "line_rate":
-        check_rate(a, p)
 
 
 def validate(node, answer, packet):
@@ -656,7 +734,21 @@ def validate(node, answer, packet):
     if node == "revise" and a.get("binding_error"):
         expect(text(a["binding_error"]), "binding_error", "请说明需要修订的字段和来源。")
         return
-    need(a, SCHEMAS[node])
+    if node == "physical_classification":
+        from .calculation_bands import check_classification
+        return check_classification(a, packet)
+    if node == "line_rate":
+        return check_rate(a, packet)
+    problems = []
+    for key, kind in SCHEMAS[node].items():
+        try:
+            need(a, {key: kind})
+        except InvalidReply as issue:
+            problems.append(issue)
+    if len(problems) > 1 and not node.startswith(REVIEW + ("adjudicate_",)):
+        raise FieldErrors([dict(field=e.field, reason=str(e), kind="shape") for e in problems])
+    if problems:
+        raise problems[0]
     if node == "project_contract" and "objections" in a:
         items = a["objections"]
         expect(type(items) is list and all(text(v) for v in items),

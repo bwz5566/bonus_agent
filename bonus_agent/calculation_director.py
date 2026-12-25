@@ -234,7 +234,8 @@ def recall(node, memory):
         stage = "verification"
     elif node.startswith(("role_", "axis_")) or node == "allocation":
         stage = "distribution"
-    elif node in {"line_rate", "line_axes", "exception_scope", "unlisted_combination", "bind_rates", "ladders"}:
+    elif node in {"line_rate", "line_axes", "exception_scope", "unlisted_combination", "bind_rates", "ladders",
+                  "physical_classification"}:
         stage = "rates"
     elif node in OWNERS["inputs"][1]:
         stage = "inputs"

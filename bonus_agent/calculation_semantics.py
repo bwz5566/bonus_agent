@@ -230,20 +230,6 @@ def enforce_axes(expr, axes, metrics, field="categories", *, complete=True):
             expect(test["use"] in used, field, f"按 {test['ref']} 核实本输出依赖 {test['use']} 的分支。")
 
 
-def checked_axes(a, p):
-    axes = p.get("required_axes", [])
-    if not axes:
-        return
-    for field, expressions in (
-        ("categories", a["categories"].values()),
-        ("bands", [cond for table in a["bands"].values() for cond in table.values()]),
-        ("zero_when", [a.get("zero_when", False)]),
-    ):
-        for raw in expressions:
-            if isinstance(raw, str):
-                enforce_axes(raw, axes, p["metrics"], field, complete=False)
-
-
 def grouped_text(test, direct):
     group = ",".join(f"{direct[k]!r}:M.{k}" for k in test["keys"])
     field = direct[test["measure"]]

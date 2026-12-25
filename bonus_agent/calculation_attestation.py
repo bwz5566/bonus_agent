@@ -81,11 +81,15 @@ async def independent(
         bundle["settlement"] = receipt["distribution"]
         focus = "分配版本。重点核对人员身份、角色比率、份额优先级、同人累计、保留精度、未分配去向、尾差。不得以假设存在的错误组合来否定真实结果。匹配后如确有多名无比例，计算器的single规则已强制拒绝。"
     else:
+        from .calculation_conditions import review_contrasts
         bundle["program"] = d
+        bundle["contrasts"] = review_contrasts(d, inv["scope"].get("period"))
         bundle["examples"] = sample(objects)
         bundle["totals"] = receipt["totals"]
         bundle["actual"] = summarize(d, objects)
         focus = "总额版本。按原文分别核对期间覆盖与排除、聚合粒度、档位与分类、例外条件、金额和舍入。个人分配由后续独立步骤负责。"
+        focus += (" contrasts 是计算引擎对单个条件的假设演示。逐项核对正反方向和边界与原条款是否一致，"
+                  "再查实际公式两侧的去向。演示不代表有这笔业务，也不能代替原件。")
     bundle.update(checks=receipt["checks"], version=tag, result_id=receipt["result_id"])
     spec = (
         """你是独立审核员。对本次 """

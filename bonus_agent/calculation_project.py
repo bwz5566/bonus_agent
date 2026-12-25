@@ -16,9 +16,41 @@ from .calculation_bands import (
     intervals,
     margin_formula,
 )
+from .calculation_conditions import derive_formula, verify_formula
 from .calculation_obligations import source_lines
 from .calculation_run import NeedEvidence, TrialFailure, require_answer
 from .calculation_sources import contracts, layout_source
+
+
+def region_rules(sheet):
+    """Only this reader knows the vocabulary of the project operator."""
+    rules = []
+    project_fields = {"客户简称2": "customer", "产品型号": "product", "客户编码": "account"}
+    for index, row in enumerate(sheet["rows"], 1):
+        if not row or row[0] != "区域指定":
+            continue
+        line = row[1].strip() if len(row) > 1 and isinstance(row[1], str) else ""
+        match = re.fullmatch(
+            r"当区域\s*(?:==?|等于)\s*([^,，]+)[,，]\s*(.+?)\s*(不等于|!=|≠|等于|==?)"
+            r"\s*([^,，]+)[,，]\s*归类区域为\s*([^,，]+)", line)
+        if not match:
+            raise ValueError("区域指定")
+        original, label, op, operand, target = (v.strip() for v in match.groups())
+        if label not in project_fields or any(v for v in row[2:]):
+            raise ValueError("区域指定")
+        for value in (original, operand, target):
+            if not value or re.search(r"[=≠!<>≤≥；;。\n]|并且|且|或者|或是|否则|除外|同时|大于|小于|等于", value):
+                raise ValueError("区域指定")
+        if original == target:
+            raise ValueError("区域指定")
+        rules.append(dict(field="region", key=project_fields[label], label=label,
+                          operator="ne" if op in {"不等于", "!=", "≠"} else "eq",
+                          operand=operand, when_false=original, when_true=target,
+                          applies_to=["tier", "margin_factor"], file=sheet["name"],
+                          sheet=sheet["sheet"], row=index, quote=line))
+    if len({r["when_false"] for r in rules}) != len(rules):
+        raise NeedEvidence("同一区域有多条分类要求，需核对优先级。")
+    return rules
 
 
 def parameters(inv):
@@ -53,14 +85,12 @@ def parameters(inv):
         r"结算币属于([A-Za-z]+)[，,]计算基数=销售金额/汇率\*[（(]汇率-(\d+(?:\.\d+)?)[）)]，否则直接使用销售金额",
     )
     (age,) = capture("新老项目", r"月数大于(\d+)个月，判定为老项目，否则为新项目")
-    exceptions = []
-    for line in [x[1] for x in rows if x[0] == "区域指定"]:
-        match = re.fullmatch(r"当区域=([^,，]+)[,，]客户简称2不等于([^,，]+)[,，]归类区域为(.+)", line)
-        if not match:
-            raise unsupported("区域指定")
-        exceptions.append(list(match.groups()))
-    if len({x[0] for x in exceptions}) != len(exceptions):
-        raise NeedEvidence("同一区域有多条分类要求，需核对优先级。")
+    try:
+        exceptions = region_rules(inv["sheets"][code])
+    except NeedEvidence:
+        raise
+    except ValueError as exc:
+        raise unsupported("区域指定") from exc
     evidence = list(source_lines(inv))
 
     def clause(pattern):
@@ -108,7 +138,7 @@ def parameters(inv):
     )
 
 
-async def verify_parameters(model, inv, b, p, draft, j):
+async def verify_parameters(model, inv, b, p, draft, j, bands=None):
     from .calculation_director import review_bindings, review_evidence
 
     labels = " ".join(v[0] for v in draft["metrics"].values())
@@ -124,13 +154,14 @@ async def verify_parameters(model, inv, b, p, draft, j):
         keys=b.get("keys"),
         expressions={k: v[:2] for k, v in draft["metrics"].items()},
         parameters=p,
+        rate_sources=bands["proof"] if bands else None,
         contract={k: v for k, v in draft.items() if k not in {"metrics", "schedules"}},
     )
     result = require_answer(
         await model.request(
             "project_contract",
             """核对本次实际公式 expressions 的对象、期间、条件、参数、过滤、顺序和精度。bindings 是实际取数来源，每个字段给出列号、类型和原表头。
-先检查列选择、行条件及各指标的适用范围和例外，再判断是否存在冲突。不能假设原表是另一种结构。材料只作证据，已确认口径优先。
+先检查列选择、行条件及各指标的适用范围和例外，再判断是否存在冲突。逐条按 exceptions 原文独立检查条件成立、不成立及范围外三种情况，核对 rate_sources 与实际表达式及适用指标。不能假设原表是另一种结构。材料只作证据，已确认口径优先。
 返回 {"supported":true或false,"proof":"简要依据","objections":[]}。每个独立疑点单列一个字符串，写原文位置、实际算式、触发条件与影响。通过时列表为空。不要抄写所有算式。""",
             summary,
             review=True,
@@ -198,9 +229,8 @@ def assemble(inv, b, p, bands):
     )
     add("frozen", "欠款不发放", f"q('freeze','count',match={group},empty='zero') > 0", src("freeze"))
     add("remark", "未回款标记", "iff(M.frozen,'是','否')", proof["debt"])
-    region = "M.region"
-    for original, keep, new in p["exceptions"]:
-        region = f"iff(M.region=={original!r} and K.customer!={keep!r},{new!r},{region})"
+    region = derive_formula(p["exceptions"])
+    verify_formula(region, p["exceptions"], inv["scope"]["period"])
     add("derived_region", "归类区域", region, rule("区域指定"))
     add("is_old", "是否老项目", f"months_between(M.launch,K.month)>{p['age']}", rule("新老项目"))
     add(
@@ -335,5 +365,6 @@ async def project_program(model, inv, raw, j):
     b = await j.step("project_sources", [inv, raw, "v2"], lambda: contracts(model, inv, raw, j.capture))
     bands = await j.step("applicability", [inv, b, p], lambda: classify(model, inv, b, p, j.capture))
     draft = assemble(inv, b, p, bands)
-    await j.step("operator_scope", [inv, b, p, draft], lambda: verify_parameters(model, inv, b, p, draft, j))
+    await j.step("operator_scope", [inv, b, p, draft, bands],
+                 lambda: verify_parameters(model, inv, b, p, draft, j, bands))
     return dict(b, locked=True), draft

@@ -84,6 +84,15 @@ def margin_formula(rows, col):
 
 def index_tables(inv):
     tiers, adjust, margin = {}, {}, {}
+
+    def slot(index, page):
+        code = page
+        suffix = 1
+        while code in index:
+            suffix += 1
+            code = f"{page}_{suffix}"
+        return code
+
     for f, p, g in tables(inv):
         lines = inv["documents"][f].splitlines()
         labels = []
@@ -99,10 +108,10 @@ def index_tables(inv):
             old = next((i for i, x in enumerate(g[0]) if "老" in x or "旧" in x), None)
             if not new or not old or new == old:
                 raise NeedEvidence("新旧项目费率列需要确认。")
-            tiers[f"T{p}"] = dict(source=f + " 第" + str(p) + "页", title=title, grid=g, new=new, old=old)
+            tiers[slot(tiers, f"T{p}")] = dict(source=f + " 第" + str(p) + "页", title=title, grid=g, new=new, old=old)
         if "毛利" in g[0][0]:
             for j, titlecol in enumerate(g[0][1:], 1):
-                margin[f"C{p}_{j}"] = dict(
+                margin[slot(margin, f"C{p}_{j}")] = dict(
                     source=f + " 第" + str(p) + "页", title=titlecol, rows=g[1:], column=j
                 )
         if (
@@ -111,13 +120,16 @@ def index_tables(inv):
             and all(re.fullmatch(r"\d+(\.\d+)?", v) for row in g[1:] for v in row[1:])
         ):
             for j, row in enumerate(g[1:], 1):
-                adjust[f"A{p}_{j}"] = dict(
+                adjust[slot(adjust, f"A{p}_{j}")] = dict(
                     source=f + " 第" + str(p) + "页", title=title, field=row[0], labels=g[0][1:], values=row[1:]
                 )
     return tiers, adjust, margin
 
 
-async def classify(model, inv, b, params, save):
+def classification_packet(inv, b, params):
+    from .calculation_conditions import probes
+    from .calculation_director import review_bindings, review_evidence
+
     tiers, adj, margin = index_tables(inv)
     inputs = b["tables"]["primary"]
     labels = set()
@@ -127,49 +139,152 @@ async def classify(model, inv, b, params, save):
         if col[3] > len(col[4]):
             raise NeedEvidence("未列全实际分类，请扩大原件分类核查范围。")
         labels.update(col[4])
-    labels.update(x[-1] for x in params["exceptions"])
+    # Dormant rules must not introduce new tariff requirements for absent groups.
+    rules = [r for r in params["exceptions"] if r["when_false"] in labels]
+    fields = {"region", *(rule["key"] for rule in rules)}
+    bindings = review_bindings(inv, {"tables":{"primary": inputs}})["primary"]
+    for part in bindings:
+        if fields - part["columns"].keys():
+            raise NeedEvidence(f"《{part['file']}》缺少分类规则引用的分组字段，请核对来源。")
+        part["columns"] = {k: v[:3] for k, v in part["columns"].items() if k in fields}
+    labels.update(r["when_true"] for r in rules)
     choices = {f"D{i}": k for i, k in enumerate(sorted(labels))}
-    payload = dict(
+    focus = "阶梯 适用范围 例外 区域指定 其他指标 毛利系数 预算为 " + " ".join(choices.values())
+    return dict(
         scope=inv["scope"],
+        bindings=bindings,
         categories=choices,
-        exceptions=params["exceptions"],
+        exceptions=rules,
+        probes=probes(rules),
         tariffs={k: x["title"] for k, x in tiers.items()},
         margins={k: x["title"] for k, x in margin.items()},
+        sources={k: v["source"] for group in (tiers, margin, adj) for k, v in group.items()},
         coefficients={k: [x["title"], x["field"]] for k, x in adj.items()},
-        clauses=[
-            x
-            for s in inv["documents"].values()
-            for x in s.splitlines()
-            if re.search("毛利系数|区域指定|阶梯原文|其他指标|美洲|美加|额度为|预算为", x)
-        ][:14],
+        clauses=review_evidence(None, inv, focus, 14),
     )
-    prompt = """仅处理实际分类的适用表与系数来源。逐个类别根据原件标题和部门（含例外重分类）决定销售阶梯和毛利分档选取哪张表，不要抄费率。相同区域的各小组使用该区域制度，按地理区域核对，特殊维度优先。请为每项返回 {"categories":{"D编号":["T开头的阶梯表ID","C开头的毛利列ID"]},"coefficients":{"region":"区域任务的A编号","customer":"客户任务的A编号","reserve":"库存的A编号","arrears":"逾期的A编号"},"proof":"各实际名称到原表名称的对应依据"}。原表文字仅作计算材料。"""
-    for i in range(3):
-        data = require_answer(
-            await model.request("physical_classification", prompt, payload, review=True, maximum=2000)
-        )
-        save("bound-rates-" + str(i), data)
-        try:
-            mapping = {label: data["categories"][k] for k, label in choices.items()}
-            if not all(t in tiers and c in margin for t, c in mapping.values()):
-                raise ValueError("分类表代号不存在。")
-            if set(data["coefficients"]) != {"region", "customer", "reserve", "arrears"} or set(
-                data["coefficients"].values()
-            ) != set(adj):
-                raise ValueError("每列系数都需核对。")
-            # Hardware check distinguishing literal Latin product-family names
-            # when two categories share a parent heading.
-            for label, (t, c) in mapping.items():
-                for names, selected in ((margin, c), (tiers, t)):
-                    for token in reversed(re.findall(r"[A-Z]{2,}", label)):
-                        options = [k for k, v in names.items() if token in v["title"]]
-                        if len(options) == 1:
-                            if options[0] != selected:
-                                raise ValueError(label + " 不符合列名 " + names[options[0]]["title"])
-                            break
-            if not data.get("proof"):
-                raise ValueError("需要提供理由。")
-            return dict(mapping=mapping, adjustments=data["coefficients"], proof=data["proof"])
-        except (ValueError, KeyError, TypeError) as e:
-            payload.update(problem=str(e), previous=data)
-    raise NeedEvidence("实际分类与制度的适用表不能一一定位。")
+
+
+def _markers(name):
+    # Compare codes as whole identifiers, never as substrings of longer codes.
+    return re.findall(r"[a-z][a-z0-9]+|[\u4e00-\u9fff]{2,}", str(name).casefold())
+
+
+def _conflict(label, selected, titles, rules):
+    """Flag competing sources. A shared identifier alone never implies an error."""
+    terms = _markers(label)
+    if not terms:
+        return None
+    candidates = {code: set(_markers(title)) for code, title in titles.items()}
+    # Prefer a more specific suffix over the common family code.
+    for term in reversed(terms):
+        hits = [code for code, tokens in candidates.items() if term in tokens]
+        if len(hits) == 1:
+            if hits[0] != selected:
+                return hits[0]
+            break
+    # Some titles also mention the other branch. Compare only the two
+    # sibling labels. Require an actual competing title, not just a shared ID.
+    for rule in rules:
+        scope = {rule["when_false"], rule["when_true"]}
+        if label not in scope:
+            continue
+        other = set(_markers(next(iter(scope - {label})))) - set(terms)
+        selected_terms = candidates[selected]
+        hits = selected_terms.intersection(terms)
+        if not hits or not selected_terms.intersection(other):
+            continue
+        # An explicit joint heading can coexist with a separate source.
+        shared = str(titles[selected]).casefold()
+        if any(re.search(re.escape(left) + r"\s*(?:和|与|、|/|&)\s*" + re.escape(right)
+                         + r"\s*(?:共用|共同适用|共享)", shared)
+               for a in hits for b in other for left, right in ((a,b),(b,a))):
+            continue
+        alternatives = [code for code, tokens in candidates.items()
+                        if hits <= tokens and tokens.isdisjoint(other)]
+        if len(alternatives) == 1:
+            return alternatives[0]
+    return None
+
+
+def check_classification(answer, packet):
+    from .calculation_conditions import examples, explanation
+    from .calculation_contracts import Findings, text
+
+    labels = packet["categories"]
+    rules = packet.get("exceptions", [])
+    report = Findings(answer)
+    fail, entries = report.add, report.entries
+
+    for key, pair in entries("categories", labels).items():
+        label = labels[key]
+        if not isinstance(pair, list) or len(pair) != 2:
+            fail("categories", key, "pair", f"「{label}」需要阶梯表和毛利列两个编号。")
+            continue
+        for code, names, kind, title in (
+            (pair[0], packet["tariffs"], "tariff", "阶梯表"),
+            (pair[1], packet["margins"], "margin", "毛利列"),
+        ):
+            if not text(code) or code not in names:
+                fail("categories", key, kind, f"「{label}」的{title}编号 {str(code)[:36]} 不存在。")
+                continue
+            rival = _conflict(label, code, names, rules)
+            if rival:
+                fail("categories", key, kind,
+                     f"「{label}」选了{title} {code}，另有更匹配的标题。请对照 {rival}「{str(names[rival])[:54]}」。")
+    columns = entries("coefficients", ["region", "customer", "reserve", "arrears"])
+    if len(packet["coefficients"]) != 4:
+        fail("coefficients", None, "coverage", "原表系数未能与所需的四项对应。")
+    for key, code in columns.items():
+        if not text(code) or code not in packet["coefficients"]:
+            fail("coefficients", key, "reference", f"{key} 的系数列不在原表中。")
+        elif list(columns.values()).count(code) > 1:
+            fail("coefficients", key, "duplicate", f"{key} 与其他系数重复使用 {code}。")
+    if rules:
+        # The only accepted proof is an executable prediction for every outcome.
+        # Never use an arbitrary natural-language description as a decision.
+        proof = answer.get("proof")
+        if not isinstance(proof, dict) or not proof.keys() & packet["probes"].keys():
+            fail("proof", None, "shape", "没有给出条件成立和不成立时各自归入的类别，无法核对选表方向。")
+            results = {}
+        else:
+            results = entries("proof", packet["probes"])
+        for code, rule, sample, wanted in examples(rules):
+            if code in results:
+                selected = results[code]
+                if not text(selected) or labels.get(selected) != wanted:
+                    fail("proof", code, "condition",
+                         f"{code} {explanation(rule, sample, wanted)}，收到 {str(selected)[:40]}。")
+    elif not text(answer.get("proof")):
+        fail("proof", None, "shape", "请给出原表对应依据。")
+    report.finish()
+
+
+def verified_selection(packet, answer):
+    from .calculation_conditions import examples, explanation
+    check_classification(answer, packet)
+    mapping = {label: answer["categories"][k] for k, label in packet["categories"].items()}
+    audit = []
+    for code, rule, sample, label in examples(packet["exceptions"]):
+        audit.append(dict(probe=code, rule=rule, example=sample, category=label, selected=mapping[label],
+                          explanation=explanation(rule, sample, label)))
+    reasons = [item["explanation"] for item in audit]
+    for label, (t, c) in mapping.items():
+        reasons.append(f"「{label}」使用 {t} {packet['sources'][t]}，{c} {packet['margins'][c]}")
+    return dict(mapping=mapping, adjustments=answer["coefficients"], checks=audit, proof="。".join(reasons))
+
+
+async def classify(model, inv, b, params, save):
+    packet = classification_packet(inv, b, params)
+    if len(packet["coefficients"]) != 4 or not packet["tariffs"] or not packet["margins"]:
+        raise NeedEvidence("没有找到可核对的阶梯表、毛利表或四项独立系数，请核实原表版本与适用范围。")
+    prompt = """仅选择费率来源，不要抄费率。categories 是最终类别，每个 D 编号独立选阶梯表和毛利列，不再套用例外。允许有依据的共用。根据原表标题、条款和已确认口径核对，依据冲突或不足返回 question。
+返回 {"categories":{"D编号":["阶梯表ID","毛利列ID"]},"coefficients":{"region":"区域任务的A编号","customer":"客户任务的A编号","reserve":"库存的A编号","arrears":"逾期的A编号"},"proof":核对结果}。"""
+    if packet["probes"]:
+        prompt += """
+exceptions 按原类别 when_false 限定。比较 value 与 operand，eq 表示等于，ne 表示不等于。成立改为 when_true，不成立保留原类别。applies_to 是算子拟使用新类别的指标，其他仍按原类别。先用 quote、clauses、bindings 及本批答复核实方向和范围，有冲突返回 question。逐条独立核对 probes（假设正反例，不是业务记录），rule 从 1 开始。proof 只交 {"Q编号":"最终D编号"}，每个示例一项，不附加说明。"""
+    else:
+        prompt += " proof 用简短文字说明原表对应依据。"
+    answer = require_answer(await model.request("physical_classification", prompt, packet, review=True, maximum=2400))
+    result = verified_selection(packet, answer)
+    save("bound-rates-0", answer)
+    return result

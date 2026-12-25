@@ -216,3 +216,296 @@ def test_direct_host_surfaces_unresolved_evidence_without_an_approval(tmp_path, 
     assert "accept" not in ask.value.card["choices"]
     assert not host.model.model.calls
     assert not host.j.has("release-check")
+
+
+def routing(operator="不等于"):
+    from bonus_agent.calculation_project import region_rules
+    sheet = dict(name="假设制度.xlsx", sheet="归属", rows=[
+        [], ["区域指定", f"当区域=LAB-RED，客户简称2{operator}松木，归类区域为LAB-BLUE"]])
+    return region_rules(sheet)
+
+
+def rate_packet(operator="不等于"):
+    from bonus_agent.calculation_conditions import probes
+    rules = routing(operator)
+    return dict(scope=dict(period="2042-02"), categories={"u": "LAB-RED", "v": "LAB-BLUE", "w": "北区"},
+                exceptions=rules, probes=probes(rules),
+                tariffs=dict(s="北区", z="LAB (BLUE 负责 RED 渠道)", x="LAB RED"),
+                margins=dict(j="BLUE 系数", k="LAB 系数", l="北区"),
+                coefficients=dict.fromkeys("abcd"))
+
+
+def rate_answer():
+    return dict(categories=dict(u=["x", "k"], v=["z", "j"], w=["s", "l"]),
+                coefficients=dict(region="a", customer="b", reserve="c", arrears="d"),
+                proof={"Q1a": "u", "Q1b": "v"})
+
+
+@pytest.mark.parametrize("op,polarity", [("不等于", "ne"), ("!=", "ne"), ("≠", "ne"),
+                                          ("等于", "eq"), ("=", "eq"), ("==", "eq")])
+def test_conditions_have_locations_and_opposite_probes_even_if_sample_absent(op, polarity):
+    from bonus_agent.calculation_conditions import derive_formula, verify_formula
+    packet = rate_packet(op)
+    rules = packet["exceptions"]
+    rule = rules[0]
+    assert rule["operator"] == polarity and op in rule["quote"]
+    assert rule["row"] == 2 and rule["sheet"] == "归属" and rule["file"] == "假设制度.xlsx"
+    right = rate_answer()
+    wrong = dict(right, proof={"Q1a": "v", "Q1b": "u"})
+    if polarity == "eq":
+        right, wrong = wrong, right
+    validate("physical_classification", right, packet)
+    with pytest.raises(InvalidReply) as error:
+        validate("physical_classification", wrong, packet)
+    assert {x["key"] for x in error.value.faults} == {"Q1a", "Q1b"}
+    verify_formula(derive_formula(rules), rules, "2042-02")
+    with pytest.raises(NeedEvidence):
+        verify_formula(derive_formula(routing("等于" if polarity == "ne" else "≠")), rules, "2042-02")
+
+
+def test_scope_complement_does_not_reclassify_another_category():
+    from bonus_agent.calculation_conditions import verify_formula
+    with pytest.raises(NeedEvidence):
+        verify_formula("iff(K.customer!='松木','LAB-BLUE',M.region)", routing(), "2042-03")
+
+
+def test_reject_uncompiled_business_qualifiers_instead_of_guessing():
+    from bonus_agent.calculation_project import region_rules
+    with pytest.raises(ValueError):
+        routing("不包含")
+    with pytest.raises(ValueError):
+        region_rules(dict(rows=[["区域指定","当区域=A,客户简称2不等于甲且月份大于3,归类区域为B"]]))
+
+
+def test_counterexamples_and_all_sources_checked_before_memoizing(tmp_path):
+    from bonus_agent.calculation_contracts import FieldErrors
+    p = rate_packet()
+    good = rate_answer()
+    bad = dict(good, proof={"理由": "格式正确即可"}, categories=dict(good["categories"], u=["z", "j"]))
+    with pytest.raises(FieldErrors) as raised:
+        validate("physical_classification", bad, p)
+    assert {x["field"] for x in raised.value.faults} == {"categories", "proof"}
+    assert {"tariff", "margin"} <= {x["kind"] for x in raised.value.faults}
+    j = Journal(tmp_path)
+    agent = Replies(bad, dict(proof=good["proof"], categories={"u":["x","k"]}))
+    def run_step():
+        model = CheckedModel(agent, j)
+        model.dialogue = Dialogue(j, p["scope"])
+        model.memory = dict(pins={"rates":{"doc":"类别条款"}, "formulas":{"skip":"另一步"}})
+        return run(model.request("physical_classification", "查来源", p))
+    with pytest.raises(WaitingForUser) as stop:
+        run_step()
+    msg = stop.value.card["message"]
+    assert all(term in msg for term in ["第 2 行", "LAB-RED", "阶梯", "毛利", "不等于"])
+    assert not list(tmp_path.glob("candidate-response-*.json"))
+    assert agent.calls[0][1]["case_evidence"] == {"doc":"类别条款"}
+    with pytest.raises(WaitingForUser):
+        run_step()
+    Dialogue(j, p["scope"]).answer(stop.value.card["issue_id"], "accept")
+    assert run_step() == good == run_step()
+    assert len(agent.calls) == 2
+    fix = agent.calls[1][1]["correction"]
+    assert set(fix["editable"]) == {"categories","proof"} and fix["editable"]["categories"] == ["u"]
+    assert "coefficients" not in fix["editable"]
+
+
+def test_shared_tariff_is_valid_when_original_source_is_common():
+    p, reply = rate_packet(), rate_answer()
+    p["tariffs"] = {"common":"LAB RED 和 BLUE 共用", "s":"北区"}
+    p["margins"] = {"common":"LAB 系数", "l":"北区"}
+    for key in ("u","v"):
+        reply["categories"][key] = ["common","common"]
+    validate("physical_classification", reply, p)
+    with pytest.raises(InvalidReply):
+        validate("physical_classification", dict(reply, proof="已确认"), p)
+
+
+def test_failed_items_cannot_be_used_to_rewrite_passed_items(tmp_path):
+    good = rate_answer()
+    agent = Replies(dict(good, categories=dict(good["categories"], u=["z","j"]), proof="错"),
+                    dict(good, categories=dict(good["categories"], w=["z","j"])),
+                    dict(proof=good["proof"], categories={"u":["x","k"]}))
+    result = run(CheckedModel(agent, Journal(tmp_path)).request("physical_classification","核对",rate_packet()))
+    assert len(agent.calls) == 3 and result == good
+
+
+def test_multiple_independent_rate_column_errors_are_correctable_together(tmp_path):
+    p = {k: {"columns":[{"id":i}]} for i,k in enumerate("abc",1)}
+    agent = Replies({"map":{"a":9, "b":8, "c":3}}, {"map":{"a":1, "b":2}})
+    model = CheckedModel(agent, Journal(tmp_path))
+    model.memory = dict(pins={"rates":{"R1":"工时"}})
+    assert run(model.request("bind_rates","按列选",p)) == {"map":{"a":1,"b":2,"c":3}}
+    assert agent.calls[1][1]["correction"]["editable"] == {"map":["a","b"]}
+
+
+def test_all_live_rows_checked_including_other_labels():
+    from bonus_agent.calculation_conditions import audit_records
+    draft = dict(metrics=dict(region=["来源", "unused"], derived_region=["归属", "unused"]))
+    def row(region, customer, new):
+        return dict(key=customer, key_values=dict(customer=customer), metrics={"来源":region,"归属":new})
+    rows = [row("LAB-RED", "松木","LAB-RED"),row("LAB-RED", "果木","LAB-BLUE"),row("北区","果木","北区")]
+    report = audit_records(draft, routing(), rows)
+    assert (report["checked"],report["reclassified"],report["unchanged"]) == (3,1,2)
+    rows[0]["metrics"]["归属"] = "LAB-BLUE"
+    rows[2]["metrics"]["归属"] = "LAB-BLUE"
+    with pytest.raises(TrialFailure) as bad:
+        audit_records(draft, routing(), rows)
+    assert len(bad.value.errors) == 2
+    rows[0]["key_values"] = {}
+    with pytest.raises(NeedEvidence):
+        audit_records(draft, routing(), rows)
+
+
+def test_distinct_source_rules_do_not_cascade_and_conflicts_require_evidence():
+    from bonus_agent.calculation_conditions import derive_formula, verify_formula
+    from bonus_agent.calculation_project import region_rules
+    base = ["区域指定","当区域=A,客户简称2不等于甲,归类区域为B"]
+    second = ["区域指定","当区域=B,客户简称2不等于乙,归类区域为C"]
+    sheet = dict(name="制度", sheet="政策", rows=[base,second])
+    rules = region_rules(sheet)
+    verify_formula(derive_formula(rules), rules, "2042-03")
+    with pytest.raises(NeedEvidence, match="优先级"):
+        region_rules(dict(sheet, rows=[base,base]))
+
+
+def test_multiple_wrong_fields_cannot_erase_user_question(tmp_path):
+    p, j = rate_packet(), Journal(tmp_path)
+    bad = dict(categories=[],proof=False)
+    actor = Replies(bad, dict(question="两套分档都写了同一个类别，以哪份为准？"))
+    model = CheckedModel(actor,j)
+    model.dialogue = Dialogue(j,p["scope"])
+    with pytest.raises(WaitingForUser) as stop:
+        run(model.request("physical_classification","查表",p))
+    model.dialogue.answer(stop.value.card["issue_id"],"accept")
+    with pytest.raises(WaitingForUser) as objection:
+        run(model.request("physical_classification","查表",p))
+    assert "两套分档" in objection.value.card["message"] and "accept" not in objection.value.card["choices"]
+    assert not list(tmp_path.glob("candidate-response-*.json"))
+
+
+def test_two_malformed_formulas_do_not_make_valid_metric_editable(tmp_path):
+    bad = dict(metrics=dict(a=["时长","M.a+", "原件"], b=["工价","iff(", "原件"], c=["工号","K.uid","名单"]))
+    actor = Replies(bad, dict(metrics=dict(a=["时长","1","原件"],b=["工价","2","原件"])))
+    model = CheckedModel(actor,Journal(tmp_path))
+    result = run(model.request("input_review","核对",dict(key_fields=["uid"])))
+    assert result["metrics"]["c"] == bad["metrics"]["c"]
+    assert actor.calls[-1][1]["correction"]["editable"] == {"metrics":["a","b"]}
+
+
+def test_malformed_case_and_duplicate_coefficient_detected_together():
+    from bonus_agent.calculation_contracts import FieldErrors
+    answer = rate_answer()
+    answer["categories"]["w"] = [[], None]
+    answer["coefficients"]["reserve"] = answer["coefficients"]["customer"]
+    answer["proof"]["Q1b"] = []
+    with pytest.raises(FieldErrors) as error:
+        validate("physical_classification",answer,rate_packet())
+    assert error.value.editable == dict(categories=["w"], coefficients=["customer","reserve"], proof=["Q1b"])
+
+
+def test_independent_contrasts_are_not_tied_to_region_or_text_only():
+    from bonus_agent.calculation_conditions import review_contrasts
+    draft = dict(metrics=dict(
+        level=["等级", "iff(M.hours >= 7.5,'全勤','短时')", "假设工时表"],
+        use=["适用", "K.grade!='访客'", "假设范围"],
+        eligible=["可用", "M.net < -2", "假设扣分"],
+        omitted=["比对", "M.sales < M.target", "需要真实两列"],
+    ))
+    report = review_contrasts(draft,"2042-03")
+    assert set(report) == {"level","use","eligible"}
+    assert [v["matched"] for v in report["level"]["cases"]] == [False, True, True]
+    assert [v["matched"] for v in report["eligible"]["cases"]] == [True, False, False]
+    assert [v["matched"] for v in report["use"]["cases"]] == [False, True]
+    assert report["use"]["cases"][0]["input"] == "访客"
+
+
+def test_original_group_key_can_change_without_rewriting_rule_semantics():
+    from bonus_agent.calculation_project import region_rules
+    from bonus_agent.calculation_conditions import derive_formula, verify_formula
+    rules = region_rules(dict(name="考核",sheet="分类",rows=[
+        ["区域指定","当区域=北部，产品型号等于银，归类区域为银组"],
+        ["区域指定","当区域=南部，客户编码!=002，归类区域为蓝组"]]))
+    formula = derive_formula(rules)
+    assert "K.product" in formula and "K.account" in formula and "customer" not in formula
+    verify_formula(formula,rules,"2042-03")
+
+
+def test_row_rate_simultaneous_column_and_condition_faults_preserve_other_groups(tmp_path):
+    packet = dict(columns={"r":{"allowed_columns":{"1":1}}}, metrics={}, choices={
+        "first":dict(table="r",bands=["h"]), "other":dict(table="r",bands=["h"])},
+        required_axes=[dict(ref="D",use="shift",avoid="status")])
+    bad = dict(columns={"r":2}, categories={"first":"M.status == '0'", "other":"M.shift == '1'"},
+               bands={"r":{"h":"M.status != '0'"}}, proof="")
+    fix = dict(columns={"r":1}, categories={"first":"M.shift == '0'"}, bands={"r":{"h":True}}, proof="按班次")
+    actor = Replies(bad,fix)
+    answer = run(CheckedModel(actor,Journal(tmp_path)).request("line_rate","核对",packet))
+    assert answer["categories"]["other"] == bad["categories"]["other"]
+    assert actor.calls[-1][1]["correction"]["editable"] == {
+        "columns":["r"],"categories":["first"],"bands":["r"],"proof":None}
+
+
+def test_unanswered_invalid_metrics_cannot_vanish_in_a_partial_fix(tmp_path):
+    err = ["数量","M.x +","制度"]
+    good = ["数量","K.qty","制度"]
+    actor = Replies(dict(metrics={"a": err, "b": good}), dict(metrics={}), dict(metrics={"a":good}))
+    result = run(CheckedModel(actor,Journal(tmp_path)).request("input_review","核对",dict(key_fields=["qty"])))
+    assert result["metrics"] == {"a":good, "b":good} and len(actor.calls) == 3
+
+
+def test_shared_source_can_coexist_with_a_separate_title():
+    p, reply = rate_packet(), rate_answer()
+    p["tariffs"]["joint"] = "LAB RED 和 BLUE 共用"
+    for code in ("u","v"):
+        reply["categories"][code][0] = "joint"
+    validate("physical_classification", reply, p)
+
+
+def test_unrelated_sources_with_identical_page_numbers_are_preserved(monkeypatch):
+    from bonus_agent import calculation_bands as bands
+    grid = [["阶梯","新","老"],["100以下","1%","2%"]]
+    docs = {"原文一":"第3页 类别甲","原文二":"第3页 类别乙"}
+    monkeypatch.setattr(bands, "tables", lambda inv: [(name,3,grid) for name in docs])
+    tiers, _, _ = bands.index_tables(dict(documents=docs))
+    assert {item["source"] for item in tiers.values()} == {name+" 第3页" for name in docs}
+
+
+def test_release_waits_for_all_branch_checks_and_refuses_modified_audit(tmp_path, monkeypatch):
+    import base64
+    import hashlib
+    from bonus_agent import calculation_project
+    from bonus_agent.calculation_run import fingerprint
+    class Client:
+        exports = 0
+        async def call(self, tool, **kwargs):
+            assert tool == "bonus_export"
+            self.exports += 1
+            return dict(sha256=hashlib.sha256(b"abc").hexdigest(),
+                        content_base64=base64.b64encode(b"abc").decode(),next_offset=None)
+    host = Workflow(Client(),Replies(),tmp_path,[],{})
+    host.verify_sources = lambda: {"case":"workshop"}
+    inv = {"scope":{}}
+    host.j.put("inventory",inv)
+    monkeypatch.setattr(calculation_project,"parameters",lambda inv: {"exceptions": routing()})
+    async def value():
+        return {"route":"fixed"}
+    host.model.memory = run(host.j.step("mission",host.verify_sources(),value))
+    draft = dict(metrics=dict(region=["区域","M.unit","制度"],derived_region=["归类","M.region","制度"],
+                              pay=["奖金","1","制度"]),amount="pay",digits=2)
+    receipt = dict(result_id="trial",total="1.00",sums=dict(alloc="1"),checks=dict(projects=1))
+    stage = Journal(tmp_path/"basis")
+    stage.put("current",dict(draft=draft))
+    stage.put("basis",receipt)
+    row = dict(key="one",key_values={"customer":"松木"}, metrics={"区域":"LAB-RED","归类":"LAB-BLUE","奖金":"1"},
+               total="1",payable="1",alloc="1",round_delta="0",destinations={})
+    trial = dict(draft=draft,receipt=receipt,objects=[row])
+    with pytest.raises(TrialFailure):
+        run(host._publish(trial))
+    assert not host.j.has("release-check") and not host.client.exports
+    row["metrics"]["归类"] = "LAB-RED"
+    run(host._publish(trial))
+    host.recall()
+    audit = host.j.read("classification-audit")
+    assert fingerprint(audit) == host.j.read("release-check")["classification"]
+    host.j.put("classification-audit",dict(audit,checked=99))
+    with pytest.raises(NeedEvidence,match="归类核对"):
+        host.recall()

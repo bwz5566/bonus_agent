@@ -420,6 +420,14 @@ class Workflow:
                 raise Mismatch(errors, local)
         fact = dict(route=self.model.memory["route"], result=rec["result_id"], identity=identity,
                     tests=fingerprint(tests), revisions=len(route_history(j, spec)))
+        if fact["route"] == "fixed":
+            from .calculation_conditions import audit_records
+            from .calculation_project import parameters
+            policy = parameters(j.read("inventory"))
+            audit = audit_records(final["draft"], policy["exceptions"], final["objects"])
+            audit.update(result=rec["result_id"], rules=policy["exceptions"])
+            j.capture("classification-audit", audit)
+            fact["classification"] = fingerprint(audit)
         j.capture("release-check", fact)
         j.put("release-check-checkpoint", dict(contract=CONTRACT_VERSION,
               input=fingerprint([spec, rec, t.read("current"), self.model.memory]), output=fingerprint(fact)))
@@ -433,6 +441,11 @@ class Workflow:
         t = Journal(self.j.root / "basis")
         rec = t.read("basis")
         gate = self.j.checked("release-check", [spec, rec, t.read("current"), self.model.memory])
+        if self.model.memory["route"] == "fixed" and (
+            not self.j.has("classification-audit")
+            or gate.get("classification") != fingerprint(self.j.read("classification-audit"))
+        ):
+            raise NeedEvidence("归类核对记录缺失或变化，需重新核对本版项目。")
         checks = self.j.read("semantic-checks") if gate["tests"] != fingerprint({}) else {}
         if (gate["result"] != rec["result_id"] or gate["tests"] != fingerprint(checks) or
                 gate["revisions"] != len(route_history(self.j, spec))):

@@ -23,7 +23,7 @@ def present(card):
         lines.append(str(details["impact"]))
     if details.get("example"):
         lines.append("举例　" + str(details["example"]))
-    if details.get("field"):
+    if details.get("field") and not details.get("faults"):
         lines.append("待修字段　" + str(details["field"]))
     for key, tag in (("reason", "核对依据"), ("selected", "建议选项")):
         if details.get(key):
@@ -61,7 +61,11 @@ def present(card):
             lines.append(f"举例　{x.get('key','')} 的实际值为 {actual}，按核对条件应为 {expected}。")
     if details.get("assessment"):
         lines.append("复判　" + str(details["assessment"]["evidence"]))
-    if details.get("issues"):
+    if details.get("faults") and isinstance(details.get("issues"), list):
+        if card["problem"].startswith(str(details["field"]) + "：发现 "):
+            lines[0] = f"「{card['stage']}」有 {len(details['issues'])} 处需要核对。"
+        lines[1:1] = [f"{i}、{reason}" for i, reason in enumerate(details["issues"], 1)]
+    elif details.get("issues"):
         lines.append("待核对　" + str(details["issues"]))
     if details.get("error"):
         lines.append("核对未完成　" + str(details["error"].get("message", "")))
