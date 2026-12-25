@@ -17,23 +17,32 @@ from .calculation_bands import (
     margin_formula,
 )
 from .calculation_obligations import source_lines
-from .calculation_run import NeedEvidence, require_answer
+from .calculation_run import NeedEvidence, TrialFailure, require_answer
 from .calculation_sources import contracts, layout_source
 
 
 def parameters(inv):
     code, rows = layout_source(inv)
 
+    def unsupported(label):
+        # A template has a finite vocabulary. A wording it cannot compile
+        # is not a determination that the original material is wrong.
+        return TrialFailure([dict(problem=f"项目模板无法直接表达「{label}」，需按原件重选工具。")],
+                            dict(tool="fixed", rows=[r for r in rows if r[0] == label]),
+                            owners=("plan",), source_ids=(code,))
+
     def one(label):
         lines = [r[1] for r in rows if r[0] == label]
-        if len(lines) != 1:
-            raise NeedEvidence("缺少唯一的规则说明 " + label)
+        if not lines:
+            raise unsupported(label)
+        if len(lines) > 1:
+            raise NeedEvidence("规则说明有多个版本，需要核对 " + label)
         return lines[0]
 
     def capture(label, pat):
         m = re.search(pat, one(label))
         if not m:
-            raise NeedEvidence(f"{label} 与规则参数格式不符，需重新确认运算方式。")
+            raise unsupported(label)
         return m.groups()
 
     cur, spread = capture(
@@ -45,7 +54,7 @@ def parameters(inv):
     for line in [x[1] for x in rows if x[0] == "区域指定"]:
         match = re.fullmatch(r"当区域=([^,，]+)[,，]客户简称2不等于([^,，]+)[,，]归类区域为(.+)", line)
         if not match:
-            raise NeedEvidence("区域指定含有尚未解释的条件。")
+            raise unsupported("区域指定")
         exceptions.append(list(match.groups()))
     if len({x[0] for x in exceptions}) != len(exceptions):
         raise NeedEvidence("同一区域有多条分类要求，需核对优先级。")
@@ -81,7 +90,7 @@ def parameters(inv):
         "提成总金额": "阶梯提成*区域系数*客户系数*毛利系数",
     }.items():
         if frag not in one(title):
-            raise NeedEvidence(title + " 的运算结构已有变化。")
+            raise unsupported(title)
     return dict(
         source=code,
         spread=str(Decimal(spread)),
@@ -301,8 +310,8 @@ def assemble(inv, b, p, bands):
 
 
 async def project_program(model, inv, raw, j):
-    b = await j.step("project_sources", [inv, raw, "v1"], lambda: contracts(model, inv, raw, j.capture))
     p = parameters(inv)
+    b = await j.step("project_sources", [inv, raw, "v2"], lambda: contracts(model, inv, raw, j.capture))
     await j.step("operator_scope", [inv, b, p], lambda: verify_parameters(model, inv, b, p))
     bands = await j.step("applicability", [inv, b, p], lambda: classify(model, inv, b, p, j.capture))
     return dict(b, locked=True), assemble(inv, b, p, bands)

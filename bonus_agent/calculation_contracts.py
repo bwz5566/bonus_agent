@@ -82,6 +82,7 @@ def declare(nodes, **fields):
 declare("agent_plan", action=str, pages=list, purpose=str, pins=dict)
 declare("semantic_checks", units=list, groups=list, axes=list, examples=list)
 declare("course_correct", action=str, ref=str, reason=str)
+declare("evaluate_options", action=str, option=str, refs=list, reason=str, pages=list)
 declare("bind coverage", tables=dict, primary=str, keys=list)
 declare("bind_fix", tables=dict)
 declare(
@@ -602,6 +603,9 @@ def validate(node, answer, packet):
     if node == "course_correct":
         from .calculation_director import validate_direction
         return validate_direction(a, packet)
+    if node == "evaluate_options":
+        from .calculation_decisions import validate_choice
+        return validate_choice(a, packet)
     if node.startswith(REVIEW):
         expect(
             a["version"] == packet["version"], "version", "核对的版本与当前计算结果不符，必须重新独立核对。"

@@ -16,7 +16,7 @@ from . import calculation_author as author
 from .calculation_attestation import independent
 from .calculation_columns import check_layout, complete_columns, map_columns
 from .calculation_distribution import run_distribution
-from .calculation_director import direct, supervise, route_history
+from .calculation_director import apply_revision, direct, supervise, route_history
 from .calculation_feedback import CONTRACT_VERSION, CheckedModel
 from .calculation_grain import check_calculations, check_grain, harmonize
 from .calculation_materials import import_sheets, inventory
@@ -26,10 +26,12 @@ from .calculation_planner import (
     binding_facts,
     data_bindings,
     packet,
+    period_context,
     repair_binding,
 )
 from .calculation_run import (
     NeedEvidence,
+    TrialFailure,
     fingerprint,
     page_all,
     require_answer,
@@ -68,6 +70,7 @@ class Journal:
         self.put(label, value)
 
     def checked(self, name, context):
+        context = self.context(name, context)
         token = name + "-checkpoint"
         if self.has(token) and self.has(name):
             meta, result = self.read(token), self.read(name)
@@ -76,10 +79,12 @@ class Journal:
                 return result
         raise NeedEvidence(f"「{name}」的输入、审核或校验版本已变化，请重新核对此步骤。")
 
-    async def step(self, name, context, func):
+    def context(self, name, context):
         edits = [v for k, v in self.revisions.items() if k == name or (k.endswith("-") and name.startswith(k))]
-        if edits:
-            context = [context, edits]
+        return [context, edits] if edits else context
+
+    async def step(self, name, context, func):
+        context = self.context(name, context)
         tag = fingerprint(context)
         token = name + "-checkpoint"
         contract = "source" if name in {"inventory", "sources", "measured"} else CONTRACT_VERSION
@@ -122,8 +127,11 @@ async def export(client, version, target):
 
 async def bind(model, inv, sources, save):
     info = packet(inv["scope"], inv)
+    mission = getattr(model, "memory", {})
+    info.update(goal=mission.get("purpose"), route=mission.get("route"),
+                observed_periods=period_context(inv))
     for i in range(3):
-        b = await model.request("bind", BIND, info, maximum=9000)
+        b = require_answer(await model.request("bind", BIND, info, maximum=9000))
         save("bind-" + str(i), b)
         try:
             tables = data_bindings(b, sources)
@@ -132,12 +140,14 @@ async def bind(model, inv, sources, save):
         except (ValueError, KeyError, TypeError) as e:
             info.update(rejected=b, correct=str(e))
             continue
-        require_answer(b)
         err = binding_facts(inv, b)
-        if err:
-            b = await repair_binding(model, inv, b, sources, err)
+        save("binding-observations", dict(defects=err, periods=info["observed_periods"]))
+        # Tools that rebuild their own physical column contract should not
+        # repair a disposable sketch. The actual binding is checked in that tool.
+        if err and mission.get("route") != "fixed":
+            b = await repair_binding(model, inv, b, sources, err, save=save)
         return require_answer(b)
-    raise NeedEvidence("未找到可执行的原表字段。")
+    raise TrialFailure([dict(problem=info["correct"])], {}, owners=("inputs",))
 
 
 async def author_draft(model, inv, b, j):
@@ -214,19 +224,22 @@ class Workflow:
             j.put("complete_inventory", True)
         src = await j.step("sources", spec, lambda: import_sheets(self.client, self.files, inv))
         self.verify_sources()
-        raw = await j.step("binding", [spec, src], lambda: bind(self.model, inv, src, j.capture))
         from .calculation_sources import layout_source
         from .calculation_row_rules import grids, line_pairs, row_inputs
 
         paths = ["general"]
         if layout_source(inv):
-            paths = ["fixed"]
-        elif raw["keys"] == ["$row"] and grids(inv):
-            paths = ["rows", "general"]
-        self.model.memory = await j.step("mission", spec, lambda: direct(self.model, j, inv, raw, paths))
+            paths.append("fixed")
+        if grids(inv):
+            paths.append("rows")
+        departed = self.model.refocus.get("agent_plan", {}).get("route")
+        if departed in paths and len(paths) > 1:
+            paths.remove(departed)
+        self.model.memory = await j.step("mission", spec, lambda: direct(self.model, j, inv, None, paths))
         route = self.model.memory["route"]
         if route not in paths:
             raise NeedEvidence("当前数据粒度与核算计划不一致，请核对主表。")
+        raw = await j.step("binding", [spec, src, self.model.memory], lambda: bind(self.model, inv, src, j.capture))
         if route == "fixed":
             from .calculation_project import project_program
 
@@ -238,7 +251,8 @@ class Workflow:
         b.pop("locked", None)
         if route == "rows":
             if b["keys"] != ["$row"]:
-                raise NeedEvidence("主表已按组取数，不能再套用逐行费率方案。")
+                raise TrialFailure([dict(problem="逐笔费率工具需要每行核算，当前绑定已按组取数。")],
+                                   dict(keys=b["keys"]), owners=("inputs", "plan"))
 
             async def rows():
                 pairs = line_pairs(self.files, inv, b)
@@ -357,9 +371,12 @@ class Workflow:
         rec = final["receipt"]
         identity = reconcile_objects(rec, final["draft"], final["objects"])
         tests = {}
-        if self.model.memory["route"] == "rows" or (
+        check_rows = self.model.memory["route"] == "rows" or (
             self.model.memory["route"] == "general" and final["bindings"]["keys"] == ["$row"]
-        ):
+        )
+        if j.has("semantic-checks") and not check_rows:
+            raise NeedEvidence("本版已有逐行算例，不允许通过更换粒度跳过算例核验。")
+        if check_rows:
             tests = j.read("semantic-checks")
             checkpoint = j.read("semantic-checks-checkpoint")
             if checkpoint["output"] != fingerprint(tests) or checkpoint["contract"] != CONTRACT_VERSION:
@@ -380,7 +397,7 @@ class Workflow:
 
     def recall(self):
         spec = self.verify_sources()
-        route_history(self.j, spec)
+        apply_revision(self.model, self.j, route_history(self.j, spec))
         self.model.memory = self.j.checked("mission", spec)
         t = Journal(self.j.root / "basis")
         rec = t.read("basis")

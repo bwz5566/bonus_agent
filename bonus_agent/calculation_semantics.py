@@ -8,7 +8,7 @@ from decimal import Decimal, ROUND_HALF_UP, InvalidOperation, localcontext
 
 from .calculation_contracts import expect, member, names
 from .calculation_director import evidence_index, field_examples
-from .calculation_run import NeedEvidence, fingerprint, require_answer
+from .calculation_run import NeedEvidence, TrialFailure, fingerprint, require_answer
 
 _NUM = r"[-+]?(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?"
 _PERCENT = re.compile(rf"({_NUM})\s*[%％]")
@@ -180,10 +180,31 @@ async def ordinary_checks(model, j, inv, binding, draft):
     derived = {k: v for k, v in metrics.items() if k not in inputs}
     tests = await obligations(model, j, inv, dict(inputs=dict(metrics=inputs), binding=binding),
                               dict(metrics=derived, outputs=[dict(alias=amount, name=metrics[amount][0])]))
+    return await checked_formulas(model, j, inv, draft, tests, inputs, "formulas")
+
+
+async def checked_formulas(model, j, inv, draft, tests, inputs, owner):
+    """Make executable edits proposals. Keep the author's draft immutable on dissent."""
+    from .calculation_decisions import weigh
+    edits = []
     try:
-        return constrain(draft, tests, inputs, j.capture)
+        revised = constrain(draft, tests, inputs, lambda _, changes: edits.extend(changes))
     except NeedEvidence as error:
-        raise Mismatch([dict(problem=str(error))], derived) from error
+        raise Mismatch([dict(problem=str(error))], draft["metrics"]) from error
+    j.capture("semantic-proposals", edits)
+    if not edits:
+        j.capture("semantic-edits", [])
+        return draft
+    anchors = list(dict.fromkeys(e["ref"] for e in edits))
+    changes = {key: {e["metric"]: data["metrics"][e["metric"]][1] for e in edits}
+               for key, data in (("before", draft), ("after", revised))}
+    await weigh(model, inv, j.capture, label="formulas",
+                purpose="原公式未通过已冻结的原文测试。逐项检查建议变更、原值单位和分组依据。修订不成立则退回重编。",
+                candidates=changes, eligible=["after"], required=anchors, owners=(owner, "inputs"),
+                facts=dict(checks=[t for k in ("groups", "units") for t in tests[k] if t["ref"] in anchors],
+                           inputs={k: v[:2] for k, v in inputs.items()}))
+    j.capture("semantic-edits", edits)
+    return revised
 
 def dependencies(expr, metrics, visiting=()):
     stack, seen = [expr], set(visiting)
@@ -270,13 +291,8 @@ def scale_edits(tree, test):
     return changes, baseline - observed
 
 
-class Mismatch(NeedEvidence):
+class Mismatch(TrialFailure):
     """An executable check failed, without a business question or provider failure."""
-
-    def __init__(self, errors, state):
-        self.errors = errors
-        self.state = state
-        super().__init__(f"实测未通过，已暂停发布。{str(errors[:3])[:460]}")
 
 
 def constrain(base, tests, primary, save):

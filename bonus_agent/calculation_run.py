@@ -16,6 +16,16 @@ class NeedEvidence(ValueError):
     """An unresolved question or a repeated proposal. No earlier stage is invalidated."""
 
 
+class TrialFailure(NeedEvidence):
+    """A reproducible defect in a proposal. Never use for uncertainty or provider errors."""
+
+    def __init__(self, errors, state, *, owners=(), source_ids=(), identity=None):
+        self.errors, self.state = errors, state
+        self.owners, self.source_ids = tuple(owners), tuple(source_ids)
+        self.signature = fingerprint(identity if identity is not None else [errors, state])
+        super().__init__(f"实测未通过，已暂停发布。{str(errors[:3])[:460]}")
+
+
 def fingerprint(value):
     return hashlib.sha256(json.dumps(value, sort_keys=True, ensure_ascii=False).encode()).hexdigest()
 
@@ -96,6 +106,9 @@ async def run_basis(client, model, inv, bindings, sources, draft, save, *, attem
         d = guard_population(b, d)
         key = fingerprint([b["tables"], d])
         if key in attempted:
+            if supervised:
+                raise TrialFailure([dict(problem="修订后取数和算式未改变", error=error)],
+                                   {"table": b["primary"]}, identity=["unchanged", key])
             raise NeedEvidence("同一方案已失败，缺少实质修订。")
         attempted.add(key)
         save("current", dict(bindings=b, draft=d))
@@ -142,14 +155,14 @@ async def run_basis(client, model, inv, bindings, sources, draft, save, *, attem
         if i + 1 == attempts:
             break
         if error.get("kind") == "data" and error.get("table") and "列无法使用" in error["message"]:
-            b = await repair_binding(model, inv, b, sources, error)
+            b = await repair_binding(model, inv, b, sources, error, save=save)
             continue
         mark = fingerprint(error)
         patch = require_answer(await correction(model, inv, b, d, error, review=mark in failed or i >= 2))
         failed.add(mark)
         save(f"repair-{i}", patch)
         if "binding_error" in patch:
-            b = await repair_binding(model, inv, b, sources, patch)
+            b = await repair_binding(model, inv, b, sources, patch, save=save)
         else:
             d = merge(d, patch)
     raise NeedEvidence(f"试算仍有错误。{str(error)[:420]}")

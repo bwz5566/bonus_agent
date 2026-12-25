@@ -409,7 +409,7 @@ def check_repair_expression(text, available, selectors, code):
 
 async def price_rows(model, inv, data, j, *, files):
     from .calculation_director import field_examples
-    from .calculation_semantics import Mismatch, constrain, enforce_axes, obligations
+    from .calculation_semantics import Mismatch, checked_formulas, enforce_axes, obligations
 
     source = data["inputs"]
     material = focused(inv)
@@ -550,10 +550,7 @@ async def price_rows(model, inv, data, j, *, files):
                         token.value.values[i] = ast.parse("M." + raw_columns[key], mode="eval").body
         desc[1] = ast.unparse(body)
     base = merge(base, dict(metrics=targets))
-    try:
-        base = constrain(base, tests, source["metrics"], j.capture)
-    except NeedEvidence as error:
-        raise Mismatch([dict(problem=str(error))], config["metrics"]) from error
+    base = await checked_formulas(model, j, inv, base, tests, source["metrics"], "classify")
     if config["base"] not in base["metrics"]:
         raise NeedEvidence("计算基数未绑定。")
     coverage = CategoryCoverage(files, inv, data["binding"], base, config["base"])
@@ -667,7 +664,9 @@ async def price_rows(model, inv, data, j, *, files):
                     ))
                     continue
                 return dict(expression=compiled, source=rule["proof"], cells=evidence, rule=rule)
-            raise NeedEvidence(f"「{channel['name']}」费率表仍有无法对应的分类。{task['error']}")
+            raise Mismatch([dict(problem=f"「{channel['name']}」费率分类无法对应。{task['error']}")],
+                           {"output": channel, "categories": rule["categories"]},
+                           owners=("rates", "classify", "inputs"))
 
         channel_key = f"channel-{n}"
         context = [copy.deepcopy(task), selected, data["binding"], "checked-labels-v1"]

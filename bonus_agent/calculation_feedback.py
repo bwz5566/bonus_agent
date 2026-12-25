@@ -7,10 +7,10 @@ import hashlib
 import json
 
 from .calculation_contracts import InvalidReply, REVIEW, SCHEMAS, validate
-from .calculation_run import NeedEvidence
+from .calculation_run import NeedEvidence, TrialFailure
 from .calculation_session import ReplyFormatError
 
-CONTRACT_VERSION = "case-evidence-2"
+CONTRACT_VERSION = "agent-deliberation-3"
 MAX_ANSWERS = 3
 
 
@@ -33,6 +33,8 @@ def guidance(node):
 
 def describe(node):
     """Use the same task vocabulary in all pause and repair messages."""
+    if node == "evaluate_options":
+        return "按原件比较候选方案"
     if node in {"agent_plan", "semantic_checks", "course_correct"}:
         return {"agent_plan": "核算规划", "semantic_checks": "原文与算例验证", "course_correct": "错误归因"}[node]
     if node.startswith(REVIEW):
@@ -123,14 +125,14 @@ class CheckedModel:
             evidence = recall(node, self.memory)
             if evidence:
                 original["case_evidence"] = evidence
-            if self.refocus and node in self.refocus["nodes"]:
-                original["recheck"] = self.refocus["feedback"]
+            if node in self.refocus:
+                original["recheck"] = self.refocus[node]
                 instruction += " recheck 是上次实测的缺陷和原文，修订相应逻辑，禁止针对某一行或金额写特例。"
         if options.get("review") and self.memory and (node in {
             "line_inputs", "line_dimensions", "line_aggregates", "line_grouping", "line_rate",
             "project_contract", "physical_classification", "compute_metrics", "revise", "allocation",
             "line_axes", "role_cells", "bind_rates", "independent_basis", "independent_allocation",
-        } or node in self.refocus.get("nodes", ())):
+        } or node in self.refocus):
             options.setdefault("think", True)
             if options["think"]:
                 options["maximum"] = min(65536, options.get("maximum", 8192) + 8192)
@@ -225,9 +227,17 @@ class CheckedModel:
                     if disputed
                     else ("再次收到相同的错误选项" if repeated else "本步修订次数已用完")
                 )
-                raise NeedEvidence(
-                    f"「{describe(node)}」{why}。{reason} 请核对本步对应的原文或字段，未改写其他步骤。"
-                )
+                problem = f"「{describe(node)}」{why}。{reason}"
+                # Only editable compilation nodes may return control to the Agent.
+                # No format retry can erase an objection or re-open an approval.
+                from .calculation_director import OWNERS
+                owners = [key for key, (_, nodes) in OWNERS.items()
+                          if node in nodes and key != "plan"]
+                if self.memory.get("route") and owners and not disputed and issue.field:
+                    raise TrialFailure([dict(node=node, field=issue.field, problem=problem)],
+                                       {"stage": node}, owners=owners,
+                                       identity=["format", node, issue.field, signature])
+                raise NeedEvidence(problem + " 请核对本步对应的原文或字段，未改写其他步骤。")
             log("rejected", reason)
             # A review for another version needs a new review, never a patched version number.
             targeted = (

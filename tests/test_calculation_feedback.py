@@ -231,6 +231,8 @@ def samples():
     add("semantic_checks",dict(units=[], groups=[], axes=[], examples=[]), {})
     add("course_correct",dict(action="inputs", ref="R1", reason="核查日期"),
         dict(actions=["inputs"],evidence={"R1":"日期"}))
+    add("evaluate_options", dict(action="select", option="A", refs=["R1"], reason="逐行", pages=[]),
+        dict(eligible=["A"], evidence={"R1":"原始明细"}, required=[], unread={}))
     return cases
 
 

@@ -37,7 +37,7 @@ jobs:
           python -m pytest -q tests/test_benchmark.py tests/test_quality_gate.py
           tests/test_calculator_generic.py tests/test_calculator_agent.py tests/test_calculator_protocol.py
           tests/test_calculation_contracts.py tests/test_calculation_feedback.py tests/test_shared_model_protocol.py
-          tests/test_calculation_director.py
+          tests/test_calculation_director.py tests/test_calculation_decisions.py
           tests/test_reference_comparison.py tests/test_node_author.py tests/test_author_thinking.py
           tests/test_author_meter.py tests/test_worker_resume_budget.py tests/test_verify_archived_bonus.py tests/test_mcp_dispatch.py
           tests/test_openwebui_uploader.py tests/test_openwebui_suggestion.py tests/test_deploy_agent_worker.py
