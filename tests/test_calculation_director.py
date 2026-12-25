@@ -1,0 +1,266 @@
+"""Synthetic equipment maintenance and travel policies, no reference payout files."""
+import asyncio
+import copy
+
+import pytest
+
+from bonus_agent.calculation_contracts import InvalidReply, validate
+from bonus_agent.calculation_director import direct, evidence_index, supervise
+from bonus_agent.calculation_feedback import CheckedModel
+from bonus_agent.calculation_run import NeedEvidence
+from bonus_agent.calculation_semantics import (
+    Mismatch, constrain, enforce_axes, example_errors, field_examples, obligations, ratio_inputs,
+    reconcile_objects, validate_checks,
+)
+from bonus_agent.calculation_workflow import Journal, Workflow
+
+
+def run(coro):
+    return asyncio.run(coro)
+
+
+class Fake:
+    def __init__(self, *responses):
+        self.responses = iter(responses)
+        self.calls = []
+
+    async def request(self, name, prompt, packet, **opts):
+        self.calls.append((name, packet, opts))
+        return next(self.responses)
+
+
+def material():
+    inv = dict(scope={"period": "2040"},
+               documents={"handbook": "按工厂汇总件数÷4，分成两档\n合格率档位为8%和35%\n"
+                                       "航程用启运日，修理用结单日\n例如第7行修理奖金为 11.235 元，合格率11.00%"},
+               sheets={"src": dict(name="log.xlsx", sheet="Repair", columns=[
+                   [1, "件数", "", 7, ["8"]], [2, "工厂", "", 2, ["X"]],
+                   [3, "合格率", "", 2, ["0.11(Excel比例)"]]])})
+    binding = dict(primary="log", keys=["$row"], tables={"log": dict(source="src", fields={
+        "count": [1, "number"], "site": [2, "id"], "eff": [3, "ratio"]})})
+    metrics = {name: [name, f"q('$project','unique',F.{col})", "source"] for name, col in
+               [("volume", "count"), ("plant", "site"), ("score", "eff")]}
+    computed = {"distance": ["距离", "iff(M.volume >= 8, 'Y', 'N')", "rule"],
+                "rank": ["合格率档", "iff(M.score < 8, 1, iff(M.score < 35, 2, 3))", "rule"],
+                "unrelated": ["扣款", "iff(M.volume < 8,35,8)", "rule"]}
+    checks = dict(groups=[dict(metric="distance", measure="volume", keys=["plant"], divisor=4, ref="R1")],
+                  units=[dict(metric="rank", input="score", limits=["8%", "35%"], ref="R2")],
+                  axes=[], examples=[dict(row=7, metric="pay_1", ref="R4", value="11.235")])
+    return inv, binding, metrics, computed, checks
+
+
+def test_plan_elects_reread_and_recalls_only_original_lines(tmp_path):
+    inv, binding, *_ = material()
+    raw = Fake(dict(action="read", pages=["P1"], purpose="read grouping", pins={}),
+               dict(action="plan", pages=[], route="general", purpose="repair", pins={"formulas": ["R1"]}),
+               dict(metrics={}, proof="none"), dict(metrics={}, proof="none"))
+    j = Journal(tmp_path)
+    model = CheckedModel(raw, j)
+    model.memory = run(direct(model, j, inv, binding, ["general"]))
+    assert model.memory["pins"]["formulas"]["R1"]["text"] == "按工厂汇总件数÷4，分成两档"
+    assert raw.calls[0][2]["think"]
+    assert run(direct(model, j, inv, binding, ["general"])) == model.memory
+    assert len(raw.calls) == 2
+    run(model.request("line_aggregates", "", dict(fields={}), review=True, maximum=900))
+    assert list(raw.calls[-1][1]["case_evidence"]) == ["R1"]
+    assert raw.calls[-1][2]["think"] and raw.calls[-1][2]["maximum"] > 900
+    assert "case_evidence" not in raw.calls[0][1]
+
+
+def test_no_invented_evidence_or_unknown_routes():
+    a = dict(action="plan", pages=[], route="general", purpose="repair", pins={"formulas": ["R9"]})
+    p = dict(routes=["general"], evidence={}, unread={})
+    with pytest.raises(InvalidReply):
+        validate("agent_plan", a, p)
+    with pytest.raises(InvalidReply):
+        validate("agent_plan", dict(a, route="bypass"), p)
+    with pytest.raises(InvalidReply):
+        validate("agent_plan", dict(a, action="read", pages=["P8"]), p)
+
+
+def test_constraints_repair_grain_and_scale_only_in_approved_metrics(tmp_path):
+    inv, b, metrics, derived, checks = material()
+    log = Journal(tmp_path)
+    model = CheckedModel(Fake(checks), log)
+    d = dict(binding=b, inputs=dict(metrics=metrics))
+    c = dict(outputs=[dict(name="修理")], metrics=derived)
+    tests = run(obligations(model, log, inv, d, c))
+    before = dict(metrics={**metrics, **derived})
+    original = copy.deepcopy(before)
+    repaired = constrain(before, tests, metrics, log.capture)
+    assert before == original
+    assert repaired["metrics"]["unrelated"] == derived["unrelated"]
+    grade = repaired["metrics"]["distance"][1]
+    assert "q('$population', 'sum', F.count, match={'site': M.plant}) / 4" in grade
+    assert "0.08" in repaired["metrics"]["rank"][1] and "0.35" in repaired["metrics"]["rank"][1]
+    assert len(log.read("semantic-edits")) == 2
+    assert constrain(repaired, tests, metrics, lambda *a: None) == repaired
+    # A new attempt cannot ask the model to withdraw earlier checks.
+    assert run(obligations(model, log, inv, d, c)) == checks
+
+
+@pytest.mark.parametrize("change", ["no_unit", "bare", "untyped"])
+def test_ratio_must_be_grounded_in_both_input_and_policy(change):
+    inv, b, inputs, _, checks = material()
+    if change == "bare":
+        inv["sheets"]["src"]["columns"][2][4] = ["8"]
+    if change == "untyped":
+        b["tables"]["log"]["fields"]["eff"][1] = "number"
+    if change == "no_unit":
+        inv["documents"]["handbook"] = inv["documents"]["handbook"].replace("8%", "8")
+    samples = field_examples(inv, b)
+    p = dict(evidence=evidence_index(inv), derived=["rank"], ratios=ratio_inputs(inputs, {"$project": samples["log"]}))
+    with pytest.raises(InvalidReply, match="units"):
+        validate_checks(dict(checks, groups=[], examples=[]), p)
+
+
+def test_reject_wrong_divisor_and_fake_sample():
+    inv, b, _, _, tests = material()
+    task = dict(evidence=evidence_index(inv), outputs={"pay_1": "修理"}, derived=["distance"],
+                metrics={}, direct=["plant", "volume"], example_rows=[7], required_rows=[7])
+    tests["units"] = []
+    validate_checks(tests, task)
+    with pytest.raises(InvalidReply, match="groups"):
+        validate_checks(dict(tests, groups=[dict(tests["groups"][0], divisor=2)]), task)
+    for example in ([], [dict(tests["examples"][0], value="20")], [dict(tests["examples"][0], row=9)]):
+        with pytest.raises(InvalidReply, match="examples"):
+            validate_checks(dict(tests, examples=example), task)
+
+
+def test_no_cross_borrowing_through_intermediates():
+    metrics = dict(start=["发车", "1", "dispatch"], end=["结案", "1", "repair"],
+                   kind=["区间", "iff(M.start>1, 'A', 'B')", "guide"])
+    axes = [dict(ref="R3", use="end", avoid="start")]
+    enforce_axes("M.end == 1", axes, metrics)
+    with pytest.raises(InvalidReply, match="start"):
+        enforce_axes("M.end == 1 or M.kind == 'A'", axes, metrics)
+    with pytest.raises(InvalidReply):
+        enforce_axes("True", axes, metrics)
+
+
+def test_example_needs_actual_row_and_exact_rounding_precision():
+    *_, tests = material()
+    draft = dict(metrics=dict(pay_1=["修理", "round(M.base,2)", "rule"]), digits=2)
+    row = dict(source="x/s!7", metrics={"修理": "11.24"})
+    assert not example_errors(tests, draft, [row])
+    for actual in ([], [row, row], [dict(row, metrics={"修理": "11.23"})]):
+        assert example_errors(tests, draft, actual)
+
+
+def test_receipt_reconciliation_handles_no_holds_and_after_sum():
+    objects = [dict(key=str(k), total="0.154", payable="0.154", alloc="0.154", round_delta="0",
+                    destinations={}, metrics={"维修": "0.154"}) for k in range(2)]
+    draft = dict(amount="M.pay", digits=2, metrics={"pay": ["维修", "M.hours", "rule"]})
+    rec = dict(total="0.31", sums=dict(alloc="0.308"), checks=dict(projects=2))
+    assert reconcile_objects(rec, draft, objects)["objects"] == 2
+    with pytest.raises(NeedEvidence):
+        reconcile_objects(dict(rec, total="0.32"), draft, objects)
+    with pytest.raises(NeedEvidence):
+        reconcile_objects(rec, draft, [objects[0], objects[0]])
+    objects[1]["destinations"]["hold"] = "0.01"
+    with pytest.raises(NeedEvidence):
+        reconcile_objects(rec, draft, objects)
+
+
+@pytest.mark.parametrize("repeat", [False, True])
+def test_local_replan_keeps_other_steps_and_stops_repeated_failures(tmp_path, repeat):
+    inv, *_ = material()
+    raw = Fake(dict(action="rates", ref="R3", reason="重查日期"))
+    host = Workflow(None, raw, tmp_path, [], {})
+    host.verify_sources = lambda: {"revision": "a"}
+    host.j.put("inventory", inv)
+    host.model.memory = dict(route="rows")
+    ran = []
+
+    async def tick(key):
+        ran.append(key)
+        return len(ran)
+
+    async def attempt():
+        for key in ("classified", "channel-0"):
+            await host.j.step(key, {}, lambda: tick(key))
+        if repeat or not host.model.refocus:
+            raise Mismatch([dict(ref="R3", actual="1", metric="price")], {"price": "M.hours"})
+        return "ok"
+
+    host._calculate = attempt
+    if repeat:
+        with pytest.raises(NeedEvidence, match="重复"):
+            run(supervise(host))
+        with pytest.raises(NeedEvidence, match="重复"):
+            run(supervise(host))
+    else:
+        assert run(supervise(host)) == "ok"
+        assert run(supervise(host)) == "ok"
+    assert ran == ["classified", "channel-0", "channel-0"]
+    assert [c[0]for c in raw.calls] == ["course_correct"]
+
+
+def test_unknown_business_decision_is_not_a_replanning_opportunity(tmp_path):
+    agent = Workflow(None, Fake(), tmp_path, [], {})
+    agent.verify_sources = lambda: {"revision": "b"}
+
+    async def wait():
+        raise NeedEvidence("谁是受益人")
+    agent._calculate = wait
+    with pytest.raises(NeedEvidence, match="受益人"):
+        run(supervise(agent))
+    assert not agent.model.model.calls
+
+
+def test_late_replacement_cannot_discard_the_verified_classification():
+    from bonus_agent.calculation_semantics import verify_final_checks
+    _, _, inputs, derived, tests = material()
+    tests["examples"] = []
+    before = dict(metrics={**inputs, **derived})
+    revised = constrain(before, tests, inputs, lambda *a: None)
+    assert verify_final_checks(tests, revised, []) == []
+    with pytest.raises(Mismatch):
+        verify_final_checks(tests, before, [])
+    # A correctly expressed percentage-point comparison must not be scaled twice.
+    revised["metrics"]["rank"][1] = "iff(M.score*100 < 8,1,iff(100*M.score<35,2,3))"
+    assert verify_final_checks(tests, revised, []) == []
+
+
+def test_row_checkpoints_refuse_changed_samples_before_any_export(tmp_path):
+    import base64
+    import hashlib
+    from bonus_agent.calculation_contracts import validate
+    rows = [dict(key="line", source="repair!7", metrics={"修理": "11.23"}, total="11.23",
+                 payable="11.23", alloc="11.23", round_delta="0", destinations={})]
+    draft = dict(metrics=dict(pay_1=["修理", "round(M.base,2)", "guide"]), amount="pay_1", digits=2)
+    receipt = dict(result_id="batch", total="11.23", sums=dict(alloc="11.23"), checks=dict(projects=1))
+    tests = dict(material()[-1], groups=[], units=[])
+    validate("semantic_checks", tests, dict(evidence=evidence_index(material()[0]), outputs={"pay_1":"修理"},
+                                           metrics={}, example_rows=[7]))
+    class Client:
+        exports = 0
+        async def call(self, tool, **args):
+            assert tool == "bonus_export"
+            self.exports += 1
+            return dict(sha256=hashlib.sha256(b"abc").hexdigest(),
+                        content_base64=base64.b64encode(b"abc").decode(), next_offset=None)
+    file = tmp_path / "rules.txt"
+    file.write_text("guide")
+    host = Workflow(Client(), Fake(), tmp_path / "result", [file], {})
+    spec = host.verify_sources()
+    j = host.j
+    async def value(x):
+        return x
+    host.model.memory = run(j.step("mission", spec, lambda: value({"route": "rows"})))
+    run(j.step("semantic-checks", {}, lambda: value(tests)))
+    stage = Journal(j.root / "basis")
+    result = dict(receipt=receipt, draft=draft, objects=rows)
+    with pytest.raises(Mismatch):
+        run(host._publish(result))
+    assert not j.has("release-check") and not host.client.exports
+    rows[0].update(total="11.24", alloc="11.24", payable="11.24", metrics={"修理":"11.24"})
+    receipt.update(total="11.24", sums=dict(alloc="11.24"))
+    stage.put("basis", receipt)
+    stage.put("current", draft)
+    run(host._publish(result))
+    assert host.client.exports == 1
+    host.recall()
+    j.put("semantic-checks", dict(tests, examples=[]))
+    with pytest.raises(NeedEvidence):
+        host.recall()

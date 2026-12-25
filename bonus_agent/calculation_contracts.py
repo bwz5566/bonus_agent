@@ -79,6 +79,9 @@ def declare(nodes, **fields):
         SCHEMAS[node] = fields
 
 
+declare("agent_plan", action=str, pages=list, purpose=str, pins=dict)
+declare("semantic_checks", units=list, groups=list, axes=list, examples=list)
+declare("course_correct", action=str, ref=str, reason=str)
 declare("bind coverage", tables=dict, primary=str, keys=list)
 declare("bind_fix", tables=dict)
 declare(
@@ -368,6 +371,9 @@ def check_rate(a, p):
         formula("zero_when", a["zero_when"])
     for cond in a["categories"].values():
         formula("categories", cond)
+    if p.get("required_axes"):
+        from .calculation_semantics import checked_axes
+        checked_axes(a, p)
 
 
 def check_roles(a, p):
@@ -587,6 +593,15 @@ def validate(node, answer, packet):
         expect(text(a["binding_error"]), "binding_error", "请说明需要修订的字段和来源。")
         return
     need(a, SCHEMAS[node])
+    if node == "agent_plan":
+        from .calculation_director import validate_plan
+        return validate_plan(a, packet)
+    if node == "semantic_checks":
+        from .calculation_semantics import validate_checks
+        return validate_checks(a, packet)
+    if node == "course_correct":
+        from .calculation_director import validate_direction
+        return validate_direction(a, packet)
     if node.startswith(REVIEW):
         expect(
             a["version"] == packet["version"], "version", "核对的版本与当前计算结果不符，必须重新独立核对。"

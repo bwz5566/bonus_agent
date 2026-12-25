@@ -16,6 +16,7 @@ from . import calculation_author as author
 from .calculation_attestation import independent
 from .calculation_columns import check_layout, complete_columns, map_columns
 from .calculation_distribution import run_distribution
+from .calculation_director import direct, supervise, route_history
 from .calculation_feedback import CONTRACT_VERSION, CheckedModel
 from .calculation_grain import check_calculations, check_grain, harmonize
 from .calculation_materials import import_sheets, inventory
@@ -44,6 +45,7 @@ class Journal:
     """One local history per run. Only exact inputs can resume a completed step."""
 
     def __init__(self, root):
+        self.revisions = {}
         self.root = Path(root)
         self.root.mkdir(parents=True, exist_ok=True, mode=0o777 if os.name == "nt" else 0o700)
 
@@ -75,6 +77,9 @@ class Journal:
         raise NeedEvidence(f"「{name}」的输入、审核或校验版本已变化，请重新核对此步骤。")
 
     async def step(self, name, context, func):
+        edits = [v for k, v in self.revisions.items() if k == name or (k.endswith("-") and name.startswith(k))]
+        if edits:
+            context = [context, edits]
         tag = fingerprint(context)
         token = name + "-checkpoint"
         contract = "source" if name in {"inventory", "sources", "measured"} else CONTRACT_VERSION
@@ -211,8 +216,18 @@ class Workflow:
         self.verify_sources()
         raw = await j.step("binding", [spec, src], lambda: bind(self.model, inv, src, j.capture))
         from .calculation_sources import layout_source
+        from .calculation_row_rules import grids, line_pairs, row_inputs
 
+        paths = ["general"]
         if layout_source(inv):
+            paths = ["fixed"]
+        elif raw["keys"] == ["$row"] and grids(inv):
+            paths = ["rows", "general"]
+        self.model.memory = await j.step("mission", spec, lambda: direct(self.model, j, inv, raw, paths))
+        route = self.model.memory["route"]
+        if route not in paths:
+            raise NeedEvidence("当前数据粒度与核算计划不一致，请核对主表。")
+        if route == "fixed":
             from .calculation_project import project_program
 
             b, d = await project_program(self.model, inv, raw, j)
@@ -221,9 +236,9 @@ class Workflow:
             "tables", [raw, inv, "physical-markers"], lambda: harmonize(self.model, inv, raw, j.capture)
         )
         b.pop("locked", None)
-        from .calculation_row_rules import grids, line_pairs, row_inputs
-
-        if b["keys"] == ["$row"] and grids(inv):
+        if route == "rows":
+            if b["keys"] != ["$row"]:
+                raise NeedEvidence("主表已按组取数，不能再套用逐行费率方案。")
 
             async def rows():
                 pairs = line_pairs(self.files, inv, b)
@@ -261,9 +276,15 @@ class Workflow:
         return inv, src, b, d
 
     async def calculate(self):
+        return await supervise(self)
+
+    async def _calculate(self):
         j = self.j
         inv, src, b, d = await self.prepare()
         m = self.model
+        if m.memory["route"] == "general" and b["keys"] == ["$row"]:
+            from .calculation_semantics import ordinary_checks
+            d = await ordinary_checks(m, j, inv, b, d)
 
         async def compute(name, b, d):
             stage = Journal(j.root / name)
@@ -277,7 +298,8 @@ class Workflow:
                     src,
                     d,
                     stage.capture,
-                    protected=j.has("line_sources") or b.get("locked", False),
+                    protected=m.memory["route"] == "rows" or b.get("locked", False),
+                    supervised=True,
                 )
                 rows = await page_all(self.client, rec["result_id"], "objects")
                 stage.put("objects", rows)
@@ -288,10 +310,7 @@ class Workflow:
 
         if b.get("locked"):
             final = await compute("basis", b, d)
-            self.verify_sources()
-            rec = final["receipt"]
-            sha = await export(self.client, rec["result_id"], j.root / "basis" / "preview.xlsx")
-            return dict(receipt=rec, preview=sha)
+            return await self._publish(final)
         pre = await compute("preflight", b, d)
         b = pre["bindings"]
         d = pre["draft"]
@@ -306,7 +325,7 @@ class Workflow:
                         break
             return await grounded(m, inv, b, d, pre["plan"], rows, raw, j.capture)
 
-        if not j.has("line_sources"):
+        if m.memory["route"] != "rows":
             d = await j.step("grounded", pre["receipt"], inspect)
             d = await j.step("endpoints", [b, d], lambda: check_outputs(m, inv, b, d, rows, j.capture))
         d = await j.step("completed", [b, d], lambda: complete_columns(m, inv, b, d, j.capture))
@@ -328,13 +347,51 @@ class Workflow:
                 t.capture(label, provisional.read(label))
         else:
             final = await compute("basis", b, d)
-        self.verify_sources()
+        return await self._publish(final)
+
+    async def _publish(self, final):
+        from .calculation_semantics import verify_final_checks, Mismatch, reconcile_objects
+        j = self.j
+        t = Journal(j.root / "basis")
+        spec = self.verify_sources()
         rec = final["receipt"]
+        identity = reconcile_objects(rec, final["draft"], final["objects"])
+        tests = {}
+        if self.model.memory["route"] == "rows" or (
+            self.model.memory["route"] == "general" and final["bindings"]["keys"] == ["$row"]
+        ):
+            tests = j.read("semantic-checks")
+            checkpoint = j.read("semantic-checks-checkpoint")
+            if checkpoint["output"] != fingerprint(tests) or checkpoint["contract"] != CONTRACT_VERSION:
+                raise NeedEvidence("算例版本发生变化，未发布结果。")
+            errors = verify_final_checks(tests, final["draft"], final["objects"])
+            j.capture("example-audit", dict(result=rec["result_id"], count=len(tests["examples"]), errors=errors))
+            if errors:
+                metrics = final["draft"]["metrics"]
+                local = {e["metric"]: metrics.get(e["metric"]) for e in errors}
+                raise Mismatch(errors, local)
+        fact = dict(route=self.model.memory["route"], result=rec["result_id"], identity=identity,
+                    tests=fingerprint(tests), revisions=len(route_history(j, spec)))
+        j.capture("release-check", fact)
+        j.put("release-check-checkpoint", dict(contract=CONTRACT_VERSION,
+              input=fingerprint([spec, rec, t.read("current"), self.model.memory]), output=fingerprint(fact)))
         sha = await export(self.client, rec["result_id"], t.root / "preview.xlsx")
         return dict(receipt=rec, preview=sha)
 
+    def recall(self):
+        spec = self.verify_sources()
+        route_history(self.j, spec)
+        self.model.memory = self.j.checked("mission", spec)
+        t = Journal(self.j.root / "basis")
+        rec = t.read("basis")
+        gate = self.j.checked("release-check", [spec, rec, t.read("current"), self.model.memory])
+        checks = self.j.read("semantic-checks") if gate["tests"] != fingerprint({}) else {}
+        if (gate["result"] != rec["result_id"] or gate["tests"] != fingerprint(checks) or
+                gate["revisions"] != len(route_history(self.j, spec))):
+            raise NeedEvidence("算例校验和本次总额版本不一致。")
+
     async def review(self, *, allocation=False):
-        self.verify_sources()
+        self.recall()
         p = Journal(self.j.root / "basis")
         t = Journal(p.root / "personnel") if allocation else p
         state = p.read("current")
@@ -361,7 +418,7 @@ class Workflow:
         return await t.step("verified", [rec, state, extra], evaluate)
 
     async def allocate(self, approved_id):
-        self.verify_sources()
+        self.recall()
         p = Journal(self.j.root / "basis")
         t = Journal(p.root / "personnel")
         rec = p.read("basis")

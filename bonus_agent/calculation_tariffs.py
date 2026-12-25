@@ -408,8 +408,12 @@ def check_repair_expression(text, available, selectors, code):
 
 
 async def price_rows(model, inv, data, j, *, files):
+    from .calculation_director import field_examples
+    from .calculation_semantics import Mismatch, constrain, enforce_axes, obligations
+
     source = data["inputs"]
     material = focused(inv)
+    material["source_types"] = field_examples(inv, data["binding"])
     available = grids(inv)
     task = dict(
         **material,
@@ -424,7 +428,10 @@ async def price_rows(model, inv, data, j, *, files):
         },
     )
     spec = (
-        _RULES
+        _RULES + """
+    source_types 给出原始列、类型和原值。Excel比例及带百分号的比例按小数存储，比较界限与其同单位。不要缩放普通金额、数量或裸数。
+    若分档取决于跨行合计或均值，直接使用 q('$population','sum',F.字段,match={'分组字段':M.分组指标}) 除以原文除数。
+    每个输出在 axis 中明确唯一适用的指标代号及关联来源。"""
         + """
     只编制逐行的计算基数、各维度判定、等级与分类；暂不取费率也不算奖金。以勾选的答复和补充规则为准。区分同名的不同年龄维度，严格处理负数、边界值、指定优先级和表中例外。不得改变initial中已有代号和取数，若缺失提出问题。标识符精确匹配，遵照输入列编号的实际值（含前导零），若有辅助编码映射使用映射后的真实键。返回 {"metrics":{"新增的指标代号":["中文显示名","表达式","原文位置"]},"base":"后续计算基数代号","tables":["适用的表ID"],"outputs":[{"name":"每个本次完整奖金包中文名","axis":"这个包使用的具体维度，描述所需代号与判断"}],"rounding":{"when":"each或after_sum","digits":2},"evidence":"计算时点依据"}。不要使用未确认的其他奖项、实发规则，不要生成全表汇总。"""
     )
@@ -443,12 +450,14 @@ async def price_rows(model, inv, data, j, *, files):
         raise NeedEvidence(f"费率表及分类未通过核验。{exc}") from exc
     if set(config["metrics"]) & set(source["metrics"]):
         raise NeedEvidence("分类不能覆盖取数。")
+    tests = await obligations(model, j, inv, data, config)
     base = merge(source, dict(metrics=config["metrics"]))
     import copy
 
     async def check_scope():
         summary = dict(
             **material,
+            commitments=tests["groups"],
             fields={
                 k: v
                 for k, v in base["metrics"].items()
@@ -460,14 +469,14 @@ async def price_rows(model, inv, data, j, *, files):
                 "line_aggregates",
                 _RULES
                 + """
-        只核查逐单指标中的跨单汇总。单行数量不能代替整组数量。原文明确要求分组后再除或按有效行汇总时，请按 q('$population','sum',F.数量别名,match={'主表分组列别名':M.该列指标}) / 除数 替换错误指标。使用fields中 $project 查询的英文原表列名，不能用中文表头。禁止改其他指标。返回 {"metrics":{"原有代号":["中文名","完整的表达式","依据"]},"proof":"按原文逐项核对"}。""",
+        只核查逐单指标中的跨单汇总。单行数量不能代替整组数量。原文明确要求分组后再除或按有效行汇总时，请按 q('$population','sum',F.数量别名,match={'主表分组列别名':M.该列指标}) / 除数 替换错误指标。使用fields中 $project 查询的英文原表列名，不能用中文表头。禁止改其他指标。只返回需要实质修改的项目，无需修改时 metrics 必须为空对象。返回 {"metrics":{"原有代号":["中文名","完整的表达式","依据"]},"proof":"按原文逐项核对"}。""",
                 summary,
                 review=True,
                 maximum=1800,
             )
         )
 
-    correction = await j.step("aggregate-check", base, check_scope)
+    correction = await j.step("aggregate-check", [base, tests["groups"]], check_scope)
     # A missing dependency may be supplied, but cannot replace a physical source.
     raw_columns = {}
     for mid, desc in source["metrics"].items():
@@ -484,9 +493,16 @@ async def price_rows(model, inv, data, j, *, files):
     for attempt in range(3):
         extra = set(targets) - set(config["metrics"]) - missing
         unknown = missing - set(targets)
-        if not extra and not unknown:
+        unchanged = [
+            k for k in targets if k in config["metrics"]
+            and ast.dump(ast.parse(targets[k][1], mode="eval")) == ast.dump(ast.parse(config["metrics"][k][1], mode="eval"))
+            and not any(g["metric"] == k for g in tests["groups"])
+        ]
+        if not extra and not unknown and not unchanged:
             break
         if attempt == 2:
+            if unchanged:
+                raise NeedEvidence(f"汇总检查交回了未修改的公式 {unchanged}，不能将原公式当成修订。")
             raise NeedEvidence(f"跨单汇总引用未定义的指标 {sorted(unknown)} 或试图覆盖取数 {sorted(extra)}。")
         # Restrict a failed reviewer to the actual transformation. Replacing the
         # data columns, creating the future payouts or guessing a rate is unsafe.
@@ -496,6 +512,8 @@ async def price_rows(model, inv, data, j, *, files):
             editable=config["metrics"],
             missing=sorted(missing),
             unavailable=sorted(extra),
+            unchanged=unchanged,
+            previous_check=correction.get("proof"),
             grouping=data["binding"].get("filters"),
         )
 
@@ -532,6 +550,10 @@ async def price_rows(model, inv, data, j, *, files):
                         token.value.values[i] = ast.parse("M." + raw_columns[key], mode="eval").body
         desc[1] = ast.unparse(body)
     base = merge(base, dict(metrics=targets))
+    try:
+        base = constrain(base, tests, source["metrics"], j.capture)
+    except NeedEvidence as error:
+        raise Mismatch([dict(problem=str(error))], config["metrics"]) from error
     if config["base"] not in base["metrics"]:
         raise NeedEvidence("计算基数未绑定。")
     coverage = CategoryCoverage(files, inv, data["binding"], base, config["base"])
@@ -580,9 +602,11 @@ async def price_rows(model, inv, data, j, *, files):
             applicable.setdefault(ident, []).append(item)
     out = []
     for n, channel in enumerate(config["outputs"]):
+        required_axes = [x for x in tests["axes"] if x["output"] == f"pay_{n+1}"]
         task = dict(
             **material,
             channel=channel,
+            required_axes=required_axes,
             columns=info,
             choices=selectors,
             metrics={
@@ -596,6 +620,8 @@ async def price_rows(model, inv, data, j, *, files):
         返回 {"columns":{"表ID":列号},"categories":{"C编号":"M.代号组成的布尔条件"},"bands":{"表ID":{"行标号":"M.代号构成的区间布尔表达式"}},"zero_text":["对应原文"],"zero_when":"布尔条件，没有例外则写False","proof":"原件依据及每个例外"}。"""
         )
         prompt += " 核对所有确认问题中勾选或已填写的答案。对原表没有费率的跨分类组合，若文件给出无对应奖励的明确答复，必须在zero_when中补上该类别条件。zero_text 必须是逐字照录的原文。原表‘没有提成’等文字列不要加注解。"
+
+        prompt += " required_axes 的 use 是本输出须依赖的字段，avoid 在任何分支都不能引用，包括通过其他指标间接引用。"
 
         async def bind(task=task, n=n, channel=channel, prompt=prompt):
             rule = None
@@ -715,6 +741,10 @@ async def price_rows(model, inv, data, j, *, files):
                 model, j, n, channel, selectors, selected, detail, base["metrics"],
                 coverage, bound, pred, gaps,
             )
+        try:
+            enforce_axes(bound["expression"], required_axes, base["metrics"])
+        except InvalidReply as error:
+            raise Mismatch([dict(problem=str(error))], {"output": channel}) from error
         rate = "rate_" + str(n + 1)
         amount = "pay_" + str(n + 1)
         if rate in base["metrics"] or amount in base["metrics"]:

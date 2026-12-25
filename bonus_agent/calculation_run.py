@@ -85,7 +85,7 @@ async def page_all(client, rid, view):
     return items
 
 
-async def run_basis(client, model, inv, bindings, sources, draft, save, *, attempts=8, protected=False):
+async def run_basis(client, model, inv, bindings, sources, draft, save, *, attempts=8, protected=False, supervised=False):
     from .calculation_grain import guard_population
 
     attempted = set()
@@ -122,6 +122,13 @@ async def run_basis(client, model, inv, bindings, sources, draft, save, *, attem
                 raise NeedEvidence("没有可核对的计算回执。")
             error = result["error"]
         save(f"failure-{i}", error)
+        if supervised and (protected or i + 1 == attempts) and error.get("kind") in ("compile", "data", "evaluation"):
+            from .calculation_semantics import Mismatch
+            # Escalate only a calculator diagnostic. Provider, approval, and
+            # business uncertainty are never classified as formula failures.
+            mid = error.get("metric")
+            local = {k: entry[:2] for k, entry in d["metrics"].items() if mid in (k, entry[0])}
+            raise Mismatch([dict(problem=str(error)[:550])], local)
         if protected:
             details = error.get("details") or {}
             if details.get("failure_code") == "numeric_null":

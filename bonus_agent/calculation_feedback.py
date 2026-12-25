@@ -10,7 +10,7 @@ from .calculation_contracts import InvalidReply, REVIEW, SCHEMAS, validate
 from .calculation_run import NeedEvidence
 from .calculation_session import ReplyFormatError
 
-CONTRACT_VERSION = "node-outputs-1"
+CONTRACT_VERSION = "case-evidence-2"
 MAX_ANSWERS = 3
 
 
@@ -33,6 +33,8 @@ def guidance(node):
 
 def describe(node):
     """Use the same task vocabulary in all pause and repair messages."""
+    if node in {"agent_plan", "semantic_checks", "course_correct"}:
+        return {"agent_plan": "核算规划", "semantic_checks": "原文与算例验证", "course_correct": "错误归因"}[node]
     if node.startswith(REVIEW):
         return "人员分配独立复核" if node.endswith("_allocation") else "总额独立复核"
     if node.startswith("obligation_"):
@@ -109,11 +111,29 @@ class CheckedModel:
     def __init__(self, model, journal):
         self.model = model
         self.journal = journal
+        self.memory = {}
+        self.refocus = {}
 
     async def request(self, node, instruction, packet, **options):
         if node not in SCHEMAS:
             raise NeedEvidence(f"步骤 {node} 缺少输出校验规则，未调用模型。")
+        from .calculation_director import recall
         original = copy.deepcopy(packet)
+        if isinstance(original, dict):
+            evidence = recall(node, self.memory)
+            if evidence:
+                original["case_evidence"] = evidence
+            if self.refocus and node in self.refocus["nodes"]:
+                original["recheck"] = self.refocus["feedback"]
+                instruction += " recheck 是上次实测的缺陷和原文，修订相应逻辑，禁止针对某一行或金额写特例。"
+        if options.get("review") and self.memory and (node in {
+            "line_inputs", "line_dimensions", "line_aggregates", "line_grouping", "line_rate",
+            "project_contract", "physical_classification", "compute_metrics", "revise", "allocation",
+            "line_axes", "role_cells", "bind_rates", "independent_basis", "independent_allocation",
+        } or node in self.refocus.get("nodes", ())):
+            options.setdefault("think", True)
+            if options["think"]:
+                options["maximum"] = min(65536, options.get("maximum", 8192) + 8192)
         request_id = digest([CONTRACT_VERSION, node, instruction, original, options])
         entry = "validation-" + request_id
         history = []

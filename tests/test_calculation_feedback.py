@@ -226,6 +226,11 @@ def samples():
         dict(action="保留现有算式", evidence="明细", quote="按照工时"),
         dict(facts=["按照工时计奖"], actual_expressions=[], schedules=[]),
     )
+    add("agent_plan",dict(action="plan", route="general", purpose="按单核算", pins={}, pages=[]),
+        dict(routes=["general"], evidence={}, unread={}))
+    add("semantic_checks",dict(units=[], groups=[], axes=[], examples=[]), {})
+    add("course_correct",dict(action="inputs", ref="R1", reason="核查日期"),
+        dict(actions=["inputs"],evidence={"R1":"日期"}))
     return cases
 
 
