@@ -8,6 +8,7 @@ import hashlib
 import json
 import os
 import uuid
+from functools import wraps
 from pathlib import Path
 
 from bonus_core.calculator.tables import read_tables
@@ -186,6 +187,23 @@ async def author_draft(model, inv, b, j):
     return await j.step("group_totals", [b, d], lambda: check_calculations(model, inv, b, d, j.capture))
 
 
+def interactive_stage(stage):
+    """Surface a remaining evidence gap even when the host does not use our CLI."""
+    def decorate(func):
+        @wraps(func)
+        async def invoke(self, *args, **kwargs):
+            try:
+                return await func(self, *args, **kwargs)
+            except NeedEvidence as exc:
+                dialogue = self.model.dialogue
+                if dialogue is not None and not dialogue.pending():
+                    dialogue.ask(stage, str(exc), subject=[stage, str(exc)],
+                                 details=dict(impact="当前步骤尚未通过核验。补充依据后须重新核对，不能直接放行。"))
+                raise
+        return invoke
+    return decorate
+
+
 class Workflow:
     """The caller owns credentials and explicit confirmations, not the model."""
 
@@ -238,14 +256,15 @@ class Workflow:
         from .calculation_sources import layout_source
         from .calculation_row_rules import grids, line_pairs, row_inputs
 
-        paths = ["general"]
+        paths = []
         if layout_source(inv):
             paths.append("fixed")
         if grids(inv):
             paths.append("rows")
-        departed = self.model.refocus.get("agent_plan", {}).get("route")
-        if departed in paths and len(paths) > 1:
-            paths.remove(departed)
+        paths.append("general")
+        paths = [route for route in paths if route not in self.model.departed]
+        if not paths:
+            raise NeedEvidence("已核对所有可用的核算方式，请补充未能覆盖的规则。")
         self.model.memory = await j.step("mission", spec, lambda: direct(self.model, j, inv, None, paths))
         route = self.model.memory["route"]
         if route not in paths:
@@ -300,6 +319,7 @@ class Workflow:
             )
         return inv, src, b, d
 
+    @interactive_stage("核算依据核对")
     async def calculate(self):
         return await supervise(self)
 
@@ -418,6 +438,7 @@ class Workflow:
                 gate["revisions"] != len(route_history(self.j, spec))):
             raise NeedEvidence("算例校验和本次总额版本不一致。")
 
+    @interactive_stage("独立复核")
     async def review(self, *, allocation=False):
         self.recall()
         p = Journal(self.j.root / "basis")
@@ -445,6 +466,7 @@ class Workflow:
 
         return await t.step("verified", [rec, state, extra], evaluate)
 
+    @interactive_stage("人员分配")
     async def allocate(self, approved_id):
         self.recall()
         p = Journal(self.j.root / "basis")

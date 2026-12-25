@@ -18,6 +18,14 @@ class InvalidReply(ValueError):
         super().__init__(f"{field or '回复'}：{reason}")
 
 
+class ScopeError(InvalidReply):
+    """Keep all affected metrics together so a repair can preserve unrelated definitions."""
+    def __init__(self, defects):
+        self.defects = defects
+        example = next(iter(defects.values()))
+        super().__init__("metrics", f"{example} 共 {len(defects)} 个指标需要核对。")
+
+
 def expect(ok, field, reason):
     if not ok:
         raise InvalidReply(field, reason)
@@ -196,6 +204,60 @@ def check_binding(a, p):
     if keys != ["$row"]:
         for key in keys:
             member("keys" if "keys" in a else "tables", key, main.get("parts", [main])[0]["fields"])
+
+
+def scope_faults(tree, keys, tables, primary, row=None):
+    """Walk compiled expressions, distinguishing the query row from the output group."""
+    if not isinstance(tree, dict):
+        return
+    if "field" in tree:
+        name = tree["field"]
+        if row is None:
+            if name in keys:
+                yield f"「{name}」是分组列，请读取本组的值，不能随意选一条明细。"
+            else:
+                yield f"直接取了明细列「{name}」，一组可能有多行。请按原文汇总，或先核实组内只有一个值。"
+        elif row in tables and name not in tables[row]:
+            yield f"表「{row}」没有绑定列「{name}」。"
+    elif "key" in tree and tree["key"] not in keys:
+        yield f"「{tree['key']}」不是分组列。可用分组列为 {'、'.join(keys)}。"
+    elif "query" in tree:
+        query = tree["query"]
+        source = query["dataset"]
+        if source in ("$project", "$population"):
+            source = primary
+        if tables and source not in tables:
+            yield f"查询表「{source}」尚未绑定。"
+        for name, value in query["match"].items():
+            if source in tables and name not in tables[source]:
+                yield f"表「{source}」没有匹配列「{name}」。"
+            yield from scope_faults(value, keys, tables, primary)
+        for name in ("value", "where"):
+            yield from scope_faults(query.get(name), keys, tables, primary, source)
+    else:
+        for value in tree.get("args", []):
+            yield from scope_faults(value, keys, tables, primary, row)
+
+
+def check_scope(a, packet):
+    keys = packet.get("key_fields", packet.get("keys"))
+    if not keys or keys == ["$row"]:
+        return
+    primary = packet.get("primary") or "$main"
+    tables = packet.get("column_names", {})
+    for alias, parts in packet.get("tables", {}).items():
+        if isinstance(parts, list) and parts and isinstance(parts[0], dict) and "columns" in parts[0]:
+            tables = {**tables, alias: parts[0]["columns"]}
+    if a.get("where"):
+        fault = next(scope_faults(formula("where", a["where"]), keys, tables, primary, primary), None)
+        expect(not fault, "where", fault)
+    defects = {}
+    for name, (label, code, *_) in a.get("metrics", {}).items():
+        faults = set(scope_faults(formula("metrics", code), keys, tables, primary))
+        if faults:
+            defects[name] = f"「{label}」" + " ".join(sorted(faults))
+    if defects:
+        raise ScopeError(defects)
 
 
 def check_metrics(a, field="metrics"):
@@ -666,6 +728,12 @@ def validate(node, answer, packet):
             expect(set(a) & EDITABLE, "", "未提出实际修订。")
     if "metrics" in SCHEMAS[node] or node == "revise":
         check_metrics(a)
+    if node in {"source_metrics", "grouped_inputs", "input_review", "missing_inputs", "compute_metrics",
+                "grouped_metrics", "revise", "verify_relations"}:
+        check_scope(a, packet)
+    if node == "grouped_metrics" and packet.get("free_fields"):
+        missing = set(packet["free_fields"]) - a["metrics"].keys()
+        expect(not missing, "metrics", f"仍有未处理的明细引用，请核对 {sorted(missing)[:8]}。")
     if node in ("ladders", "revise", "compute_metrics") and "schedules" in a:
         check_steps(a["schedules"])
     if node == "compute_metrics":

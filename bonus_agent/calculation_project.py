@@ -22,7 +22,10 @@ from .calculation_sources import contracts, layout_source
 
 
 def parameters(inv):
-    code, rows = layout_source(inv)
+    layout = layout_source(inv)
+    if not layout:
+        raise TrialFailure([dict(problem="未找到项目算子需要的规则表。")], {}, owners=("plan",))
+    code, rows = layout
 
     def unsupported(label):
         # A template has a finite vocabulary. A wording it cannot compile
@@ -63,7 +66,10 @@ def parameters(inv):
     def clause(pattern):
         line = next((x for x in evidence if re.search(pattern, x)), None)
         if not line:
-            raise NeedEvidence("材料未充分描述该计算方式，请核查 " + pattern)
+            # An unrecognised wording does not prove that the policy is missing.
+            raise TrialFailure([dict(problem="项目算子无法核实全部所需条款，请按原文核对适用范围。")],
+                               dict(tool="fixed", source=code, check=pattern),
+                               owners=("plan",), source_ids=(code,))
         return line
 
     proof = dict(

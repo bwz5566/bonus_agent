@@ -18,6 +18,7 @@ _FIX = """前一版本出现确切错误。请只返回对当前方案的最小�
 
 
 def context(inv, binding):
+    from .calculation_planner import period_context
     tables = selected_schema(binding, inv)
     original = {}
     for key, t in inv["sheets"].items():
@@ -31,6 +32,7 @@ def context(inv, binding):
         filters=binding.get("filters"),
         tables=tables,
         coverage=binding.get("correction", binding.get("coverage")),
+        observed_periods=period_context(inv),
         documents=inv["documents"],
         small_tables=original,
         distinct={
@@ -123,7 +125,7 @@ async def relationships(model, inv, binding, inputs):
 
 async def ladders(model, inv, binding):
     task = context(inv, binding)
-    task.pop("tables")
+    task["column_names"] = {k: list(v[0]["columns"]) for k, v in task.pop("tables").items()}
     task.pop("distinct")
     return await model.request(
         "ladders",

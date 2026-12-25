@@ -7,7 +7,7 @@ import re
 from .calculation_author import _LOOKUPS, _RULES, merge
 from .calculation_obligations import source_lines
 from .calculation_planner import selected_schema
-from .calculation_run import NeedEvidence, require_answer
+from .calculation_run import NeedEvidence, TrialFailure, require_answer
 
 
 def differing_columns(parts):
@@ -263,6 +263,7 @@ async def audit_relations(model, inv, b, d, save):
     task = dict(
         primary=b["primary"],
         keys=b["keys"],
+        column_names={k: list(v[0]["columns"]) for k, v in schema.items()},
         cols={k: sample(t[0]) for k, t in schema.items()},
         sources=definitions,
         clauses=clauses[:28],
@@ -302,12 +303,11 @@ async def check_grain(model, inv, b, initial, save):
     if not errors and not b["tables"][b["primary"]].get("parts"):
         return draft
     schema = selected_schema(b, inv)
-    keep = {k: v[0]["columns"] for k, v in schema.items()}
     task = dict(
         scope=inv["scope"],
         keys=b["keys"],
         primary=b["primary"],
-        tables=keep,
+        tables=schema,
         rules=compact_rules(inv),
         filters=b.get("filters"),
         existing=draft,
@@ -319,14 +319,20 @@ async def check_grain(model, inv, b, initial, save):
         + """
     当前是按对象聚合核算。请修订基础取数，不能在指标中直接使用F.xxx，必须存为M指标。主表分组内同值非主键用q('$project','unique',F.x,duplicates='identical')。match右侧禁止出现F，必须用K键或已取到的M。不能取名单中的人员或份额（由后续阶段单独处理）。检查输出要求所有原始字段、源币种、金额、汇率、维度和用于每类达成比例的实际分子都有指标。预算对应的分子需按预算的整组匹配维度，使用当月实际金额独立汇总；参考表中的短名称与完整名称不是同一个键。累计至对象月用准确对应的对象名称、有效月份数。是否存在标记直接用exists查询，勿绑定拼接公式。每个指标必须只用tables给定的别名。按已有证据返回完整、替换后的 {"where":"筛选式","metrics":{"代号":["中文列名","表达式","依据"]}}，不含任何奖金公式。"""
     )
-    for i in range(3):
-        a = require_answer(await model.request("grouped_inputs", prompt, task, review=True, maximum=6700))
-        save("grouped-" + str(i), a)
-        illegal = free_fields(a)
-        if not illegal and a.get("where") and a.get("metrics"):
-            return a
-        task.update(existing=a, illegal_free_fields=illegal)
-    raise NeedEvidence("聚合外使用行字段，无法决定应查哪一行。")
+    a = require_answer(await model.request("grouped_inputs", prompt, task, review=True, maximum=6700))
+    save("grouped-0", a)
+    return checked_group(a, b)
+
+
+def checked_group(draft, binding):
+    """Backstop for merged drafts and callers supplying their own model adapter."""
+    from .calculation_contracts import InvalidReply, check_scope
+    try:
+        check_scope(draft, {"keys": binding["keys"]})
+    except InvalidReply as exc:
+        raise TrialFailure([dict(problem=exc.reason)], dict(keys=binding["keys"]),
+                           owners=("inputs", "formulas", "plan")) from exc
+    return draft
 
 
 async def check_calculations(model, inv, b, d, save):
@@ -343,6 +349,7 @@ async def check_calculations(model, inv, b, d, save):
         balances={k: d.get(k) for k in ("amount", "gross", "net", "holds")},
         free_fields=free,
         columns={k: v[0]["columns"] for k, v in schema.items()},
+        column_names={k: list(v[0]["columns"]) for k, v in schema.items()},
         primary=b["primary"],
         rules=compact_rules(inv),
     )
@@ -351,13 +358,6 @@ async def check_calculations(model, inv, b, d, save):
         + """
     对已经取数的成组指标进行逐个代号核对。审核每种比率是否用了正确范围的分子、分母，资金恒等式 gross-所有holds=net，amount 是 net 按本批规则结算。使用已有的取数指标，禁止直接使用 F.字段。若某列缺少，请新增 q('$project','unique',F.原始列名,duplicates='identical') 或 q('$population','sum',F.金额,match={'本表月份':K.月份,'维度':M.分组值}) 的取数指标。分子金额及分母需用同一关联键；同一字段要核实客户名称和简称是否匹配。不要动正确的公式。仅返回 {"metrics":{"需替换或新增的代号":["中文列名","完整表达式","依据"]},"notes":"核对结论"}。资金主项确需更正时在顶层给出gross、net、holds或amount。"""
     )
-    out = d
-    for i in range(2):
-        patch = require_answer(await model.request("grouped_metrics", prompt, task, review=True, maximum=5800))
-        save("grouped-metrics-" + str(i), patch)
-        out = merge(out, patch)
-        bad = free_fields(out)
-        if not bad:
-            return out
-        task.update(existing={k: v[:2] for k, v in out["metrics"].items()}, free_fields=bad)
-    raise NeedEvidence("仍有指标引用了不在聚合范围内的字段。")
+    patch = require_answer(await model.request("grouped_metrics", prompt, task, review=True, maximum=5800))
+    save("grouped-metrics-0", patch)
+    return checked_group(merge(d, patch), b)
