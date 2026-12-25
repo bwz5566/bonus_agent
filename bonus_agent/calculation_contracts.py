@@ -1,0 +1,675 @@
+"""Reply contracts for the host Agent. All candidate sets come from this request.
+
+The calculator still verifies the actual joins, arithmetic and funding invariants.
+These checks run earlier, before accepting a model answer as a reusable step.
+"""
+
+from __future__ import annotations
+
+from decimal import Decimal, InvalidOperation
+
+from .calculation_expression import expression
+
+
+class InvalidReply(ValueError):
+    def __init__(self, field, reason):
+        self.field = field
+        self.reason = reason
+        super().__init__(f"{field or '回复'}：{reason}")
+
+
+def expect(ok, field, reason):
+    if not ok:
+        raise InvalidReply(field, reason)
+
+
+def text(value):
+    return isinstance(value, str) and bool(value.strip())
+
+
+def names(values):
+    return isinstance(values, list) and all(map(text, values)) and len(values) == len(set(values))
+
+
+def member(field, value, options):
+    if not text(value) or value not in options:
+        choices = "、".join(str(k)[:44] for k in list(options)[:12])
+        expect(
+            False, field, f"收到 {str(value)[:72]}，应从本步骤的候选中选取（{choices or '没有可用候选'}）。"
+        )
+
+
+def match_keys(field, actual, expected):
+    expect(isinstance(actual, dict), field, "必须按编号返回对象。")
+    missing = sorted(set(expected) - set(actual))
+    extra = sorted(set(actual) - set(expected))
+    expect(not missing and not extra, field, f"缺少 {missing[:8]}，多出 {extra[:8]}，请逐项对应。")
+
+
+def formula(field, value):
+    expect(text(value), field, "需要表达式文本。")
+    try:
+        return expression(value)
+    except (ValueError, TypeError, ArithmeticError, RecursionError) as exc:
+        raise InvalidReply(field, f"公式语法有误，{str(exc)[:155]}") from exc
+
+
+def need(a, spec):
+    for key, kind in spec.items():
+        expect(key in a, key, "缺少必填项。")
+        v = a[key]
+        if kind is str:
+            expect(text(v), key, "需要非空文字。")
+        else:
+            expect(
+                type(v) is kind,
+                key,
+                "需要" + {dict: "对象", list: "列表", int: "整数", bool: "布尔值"}[kind] + "。",
+            )
+
+
+# Only the current node's fields and options are used in a correction.
+SCHEMAS = {}
+
+
+def declare(nodes, **fields):
+    for node in nodes.split():
+        if node in SCHEMAS:
+            raise ValueError(node)
+        SCHEMAS[node] = fields
+
+
+declare("bind coverage", tables=dict, primary=str, keys=list)
+declare("bind_fix", tables=dict)
+declare(
+    "choose_sources",
+    primary=list,
+    budget_group=str,
+    budget_account=str,
+    reserve=str,
+    arrears=str,
+    freeze=str,
+    profit=str,
+    origin=str,
+    roster=str,
+    evidence=str,
+)
+declare("align_tables align_only_candidates", align=dict, unused=list, evidence=str)
+declare("align_choice", choices=list, proof=str)
+declare("source_metrics grouped_inputs", where=str, metrics=dict)
+declare("missing_inputs input_review columns grouped_metrics", metrics=dict)
+declare("verify_relations line_aggregates line_grouping", metrics=dict, proof=str)
+declare("join_check", metrics=dict)
+declare("revise")
+declare("ladders", schedules=dict)
+declare("compute_metrics", metrics=dict, amount=str, digits=int)
+declare("lookup_columns", links=dict, proof=str)
+declare("bind_rates", map=dict)
+declare("project_contract", supported=bool, proof=str)
+declare("physical_classification", categories=dict, coefficients=dict, proof=str)
+declare("line_keys", links=list, joins=str)
+declare("line_inputs", where=str, fields=dict, metrics=dict)
+declare("line_dimensions", metrics=dict, base=str, tables=list, outputs=list, rounding=dict, evidence=str)
+declare("line_rate", columns=dict, categories=dict, bands=dict, proof=str)
+declare("line_axes", categories=dict)
+declare("exception_scope", outputs=list, proof=str)
+declare("unlisted_combination", predicate=str, proof=str)
+declare("obligation_classification obligation_funding obligation_fallback", patch=dict, checked=str)
+declare("endpoints", end=str, metrics=dict, proof=str)
+declare("layout", metrics=dict, columns=dict, sheets=list)
+declare("check_layout layout_refs", metrics=dict, mapping=dict)
+declare("subtotal_types", balances=dict, evidence=str)
+declare("role_rates", rates=dict, proof=str)
+declare("role_dimensions", dimensions=list, why=str)
+declare("axis_meaning", field=str, reason=str, true=str, false=str)
+declare("axis_counterexample", field=str, proof=str, columns=dict)
+declare("role_cells", tables=dict, map=dict, proof=str)
+declare("allocation", members=dict, rounding=dict)
+declare("adjudicate_basis adjudicate_allocation", action=str, evidence=str, quote=str)
+declare(
+    "independent_basis independent_allocation final_verdict_basis final_verdict_allocation",
+    version=str,
+    verdict=str,
+    evidence=list,
+    issues=list,
+)
+
+REVIEW = ("independent_", "final_verdict_")
+OPTIONAL = {"axis_counterexample", "axis_meaning", "role_dimensions"}
+COL_TYPES = {"id", "month", "money", "date", "text", "number", "ratio", "marker"}
+EDITABLE = {"where", "metrics", "schedules", "digits", "amount", "gross", "net", "holds", "drop", "checks"}
+
+
+def check_binding(a, p):
+    tables = a["tables"]
+    for alias, table in tables.items():
+        expect(text(alias) and isinstance(table, dict), "tables", "表别名和定义无效。")
+        expect("parts" not in table or set(table) == {"parts"}, "tables", f"{alias} 合并表只需填写 parts。")
+        parts = table.get("parts", [table])
+        expect(isinstance(parts, list) and parts, "tables", f"{alias} 未提供来源。")
+        for part in parts:
+            expect(isinstance(part, dict), "tables", f"{alias} 的来源格式不正确。")
+            expect(
+                not set(part) - {"fields", "source", "header", "start", "end"},
+                "tables",
+                f"{alias} 含未定义的绑定选项。",
+            )
+            source = part.get("source")
+            member("tables", source, p["sheets"])
+            sheet = p["sheets"][source]
+            cols = {c[0] for c in sheet.get("columns", [])}
+            if sheet.get("rows"):
+                cols.update(range(1, len(sheet["rows"][0]) + 1))
+            fields = part.get("fields")
+            expect(isinstance(fields, dict) and fields, "tables", f"{alias} 需要字段映射。")
+            for name, pair in fields.items():
+                expect(
+                    text(name)
+                    and isinstance(pair, list)
+                    and len(pair) == 2
+                    and type(pair[0]) is int
+                    and pair[0] > 0
+                    and (not cols or pair[0] in cols)
+                    and text(pair[1])
+                    and pair[1] in COL_TYPES,
+                    "tables",
+                    f"{source}「{sheet.get('sheet', '')}」的 {name} 需要真实列号与有效类型，收到 {str(pair)[:75]}。",
+                )
+            for key in ("header", "start", "end"):
+                if key in part:
+                    expect(
+                        type(part[key]) is int and part[key] > 0, "tables", f"{alias} 的 {key} 要用正整数。"
+                    )
+    if "primary" in p and "tables" in p:
+        tables = {**p["tables"], **tables}
+        primary, keys = p["primary"], p["keys"]
+    else:
+        primary, keys = a["primary"], a["keys"]
+    member("primary" if "primary" in a else "tables", primary, tables)
+    expect(names(keys), "keys", "分组键应为无重复的字段名列表。")
+    main = tables[primary]
+    if keys != ["$row"]:
+        for key in keys:
+            member("keys" if "keys" in a else "tables", key, main.get("parts", [main])[0]["fields"])
+
+
+def check_metrics(a, field="metrics"):
+    metrics = a.get("metrics", {})
+    expect(isinstance(metrics, dict), field, "需要指标字典。")
+    for key, desc in metrics.items():
+        expect(
+            text(key) and isinstance(desc, list) and len(desc) == 3 and all(map(text, desc)),
+            field,
+            f"指标 {key} 需要名称、算式和原文依据。",
+        )
+        try:
+            formula(field, desc[1])
+        except InvalidReply as exc:
+            raise InvalidReply(field, f"指标 {key}，{exc.reason}") from exc
+    for key in ("where", "amount", "gross", "net"):
+        if key in a:
+            expect(text(a[key]), key, "需要非空名称或表达式。")
+    if "where" in a:
+        formula("where", a["where"])
+    if "digits" in a:
+        expect(type(a["digits"]) is int and 0 <= a["digits"] <= 8, "digits", "保留位数需为 0 至 8 的整数。")
+    if "drop" in a:
+        expect(
+            names(a["drop"]) and not set(a["drop"]).intersection(metrics), "drop", "删除清单应与修订项互斥。"
+        )
+    if "holds" in a:
+        expect(
+            isinstance(a["holds"], dict) and all(map(text, a["holds"].values())),
+            "holds",
+            "扣款需要指标到名称的对应。",
+        )
+    if "checks" in a:
+        expect(isinstance(a["checks"], dict), "checks", "检查项需要以名称为键。")
+        for key, check in a["checks"].items():
+            expect(
+                text(key) and isinstance(check, list) and len(check) == 2 and text(check[1]),
+                "checks",
+                "每个核对项需给出 [表达式, 原因]。",
+            )
+            formula("checks", check[0])
+
+
+def verify_dependencies(metrics, previous, field="metrics"):
+    """Only check closed sets. Open stages may explicitly ask for a missing input."""
+    known = set(previous) | set(metrics)
+
+    def dependencies(tree):
+        if isinstance(tree, dict):
+            if set(tree) == {"ref"}:
+                yield tree["ref"]
+            for item in tree.values():
+                yield from dependencies(item)
+        elif isinstance(tree, list):
+            for item in tree:
+                yield from dependencies(item)
+
+    pending = {}
+    for code, desc in metrics.items():
+        needed = set(dependencies(formula(field, desc[1])))
+        unknown = needed - known
+        expect(not unknown, field, f"指标 {code} 引用了未定义的 {sorted(unknown)[:6]}，请核对已有代号。")
+        pending[code] = needed.intersection(metrics)
+    while pending:
+        ready = {k for k, values in pending.items() if not values}
+        expect(ready, field, f"指标存在循环依赖，请检查 {list(pending)[:6]}。")
+        pending = {k: deps - ready for k, deps in pending.items() if k not in ready}
+
+
+def check_steps(schedules):
+    expect(isinstance(schedules, dict), "schedules", "需要分档定义。")
+    for name, table in schedules.items():
+        expect(
+            isinstance(table, dict)
+            and table.get("method") in ("whole", "progressive")
+            and table.get("negative") in ("zero", "signed", "error")
+            and table.get("below", "error") in ("first", "zero", "error")
+            and not set(table) - {"method", "negative", "below", "source", "steps"}
+            and text(table.get("source"))
+            and isinstance(table.get("steps"), list)
+            and table["steps"],
+            "schedules",
+            f"{name} 请核对阶梯类型、负数处理、来源及档位。",
+        )
+        last = None
+        for row in table["steps"]:
+            expect(
+                isinstance(row, list) and len(row) == 3 and type(row[2]) is bool,
+                "schedules",
+                f"{name} 需要 [下界, 费率, 是否含下界]。",
+            )
+            try:
+                low, rate = Decimal(str(row[0])), Decimal(str(row[1]))
+            except InvalidOperation as exc:
+                raise InvalidReply("schedules", f"{name} 的下界或费率不是数字。") from exc
+            expect(
+                low.is_finite()
+                and rate.is_finite()
+                and (
+                    low > last
+                    if last is not None
+                    else row[2] and (table["method"] != "progressive" or low == 0)
+                ),
+                "schedules",
+                f"{name} 档位边界须递增，首档须含下界。",
+            )
+            last = low
+
+
+def check_dimensions(a, p):
+    ids = a["tables"]
+    expect(names(ids) and ids, "tables", "请选择本步需要的费率表编号，不能重复。")
+    for key in ids:
+        member("tables", key, p["grids"])
+    original = p["initial"]["metrics"]
+    expect(not set(a["metrics"]).intersection(original), "metrics", "已有取数指标不能被覆盖。")
+    member("base", a["base"], {**original, **a["metrics"]})
+    expect(
+        a["outputs"]
+        and all(isinstance(c, dict) and text(c.get("name")) and text(c.get("axis")) for c in a["outputs"]),
+        "outputs",
+        "每项结果需要名称与分类维度。",
+    )
+    expect(names([c["name"] for c in a["outputs"]]), "outputs", "同名项目请先核对是否为同一个输出。")
+
+
+def check_line_keys(a, p):
+    chosen = set()
+    for entry in a["links"]:
+        expect(
+            isinstance(entry, dict) and entry.get("primary") == p["main"], "links", "主表别名与本次主表不符。"
+        )
+        alias = entry.get("other")
+        member("links", alias, p["initial_bindings"])
+        expect(alias not in chosen, "links", f"{alias} 重复指定了明细关联。")
+        chosen.add(alias)
+        src = p["initial_bindings"]
+        pairs = [
+            x
+            for x in p["proven_links"]
+            if x["primary"] == src[p["main"]][0]["source"] and x["other"] == src[alias][0]["source"]
+        ]
+        i = entry.get("index")
+        expect(
+            len(pairs) == 1 and type(i) is int and 1 <= i <= len(pairs[0]["verified_one_to_one"]),
+            "links",
+            f"{alias} 第 {i} 个组合不在已逐行验证的一一对应组合内。",
+        )
+
+
+def check_rate(a, p):
+    match_keys("columns", a["columns"], p["columns"])
+    match_keys("categories", a["categories"], p["choices"])
+    match_keys("bands", a["bands"], p["columns"])
+    for code, item in p["columns"].items():
+        col = a["columns"][code]
+        expect(
+            type(col) is int and str(col) in item["allowed_columns"],
+            "columns",
+            f"{code} 必须使用实际可选列号 {list(item['allowed_columns'])}。",
+        )
+        groups = [c for c in p["choices"].values() if c["table"] == code]
+        rows = {key for group in groups for key in group["bands"]}
+        match_keys("bands", a["bands"][code], rows)
+        for cond in a["bands"][code].values():
+            if type(cond) is not bool:
+                formula("bands", cond)
+    if "zero_text" in a:
+        expect(
+            isinstance(a["zero_text"], list) and all(map(text, a["zero_text"])),
+            "zero_text",
+            "需要逐字列出的原文列表。",
+        )
+    if a.get("zero_when") not in (None, False):
+        formula("zero_when", a["zero_when"])
+    for cond in a["categories"].values():
+        formula("categories", cond)
+
+
+def check_roles(a, p):
+    match_keys("map", a["map"], p["groups"])
+    for code, cfg in a["tables"].items():
+        member("tables", code, p["source"])
+        expect(
+            isinstance(cfg, dict) and cfg.get("unit") in ("raw", "percent"), "tables", "需说明本表比例单位。"
+        )
+        match_keys("tables", cfg.get("roles"), p["roles"])
+        limit = len(p["source"][code]["rows"])
+        for row in cfg["roles"].values():
+            expect(type(row) is int and 1 <= row <= limit, "tables", f"{code} 角色行号超出 1 至 {limit}。")
+    for row in a["map"].values():
+        expect(isinstance(row, dict), "map", "需逐组选择表和列。")
+        member("map", row.get("table"), a["tables"])
+        count = len(p["source"][row["table"]]["columns"])
+        expect(
+            type(row.get("column")) is int and 1 <= row["column"] <= count,
+            "map",
+            f"角色比例列超出 1 至 {count}。",
+        )
+        opts = row.get("options", {})
+        expect(
+            isinstance(opts, dict)
+            and all(k in p["roles"] and type(v) is int and v >= 1 for k, v in opts.items()),
+            "map",
+            "多值单元格需按角色指定选项序号。",
+        )
+
+
+def check_people(a, p):
+    match_keys("members", a["members"], p["roles"])
+    for role, row in a["members"].items():
+        expect(isinstance(row, dict), "members", f"{role} 需要人员归属设置。")
+        kind = row.get("kind")
+        if kind == "pending":
+            expect(text(row.get("label")), "members", f"{role} 需要标明待分配去向。")
+            continue
+        member("members", kind, ("rows", "columns"))
+        ds = row.get("dataset")
+        member("members", ds, p["available_tables"])
+        fields = p["available_tables"][ds][1]
+        expect(isinstance(row.get("match"), dict), "members", f"{role} 缺少关联字段。")
+        for field, value in row["match"].items():
+            member("members", field, fields)
+            expect(text(value), "members", "需使用实际的分组键 K.字段。")
+            member("members", value.removeprefix("K."), p["key_fields"])
+        if "text_share" in row:
+            member("members", row["text_share"], fields)
+        expect(
+            isinstance(row.get("pairs"), list) and (row["pairs"] or "text_share" in row),
+            "members",
+            f"{role} 缺少姓名或份额来源。",
+        )
+        for pair in row["pairs"]:
+            expect(isinstance(pair, dict) and "name" in pair, "members", f"{role} 缺少姓名字段。")
+            for key in ("name", "id", "share"):
+                if key in pair:
+                    member("members", pair[key], fields)
+
+
+def check_category(node, a, p):
+    if node == "physical_classification":
+        match_keys("categories", a["categories"], p["categories"])
+        for pair in a["categories"].values():
+            expect(isinstance(pair, list) and len(pair) == 2, "categories", "需要两种分类编号。")
+            member("categories", pair[0], p["tariffs"])
+            member("categories", pair[1], p["margins"])
+        match_keys("coefficients", a["coefficients"], ["region", "customer", "reserve", "arrears"])
+        for code in a["coefficients"].values():
+            member("coefficients", code, p["coefficients"])
+        expect(set(a["coefficients"].values()) == set(p["coefficients"]), "coefficients", "请逐列核对系数。")
+    elif node == "line_axes":
+        if "choice_labels" in p:
+            match_keys("categories", a["categories"], p["choice_labels"])
+        else:
+            expect(a["categories"] and text(a.get("proof")), "categories", "只修订有依据的分类。")
+            for code in a["categories"]:
+                member("categories", code, p["labels"])
+        for value in a["categories"].values():
+            formula("categories", value)
+    elif node == "role_dimensions":
+        expect(names(a["dimensions"]), "dimensions", "维度代号需要唯一。")
+        for code in a["dimensions"]:
+            member("dimensions", code, p["dimensions"])
+    elif node == "axis_meaning":
+        member("field", a["field"], p["fields"])
+        labels = [c for pair in p["headers"] for c in pair]
+        for key in ("true", "false"):
+            member(key, a[key], labels)
+        expect(a["true"] != a["false"], "false", "两个相反的条件不能对应同一个列名。")
+    elif node == "axis_counterexample":
+        member("field", a["field"], p["fields"])
+        match_keys("columns", a["columns"], p["required_columns"])
+        expect(all(type(v) is bool for v in a["columns"].values()), "columns", "原表各列必须使用布尔值。")
+
+
+def check_sources(node, a, p):
+    if node in ("bind", "coverage", "bind_fix"):
+        check_binding(a, p)
+    elif node == "choose_sources":
+        expect(names(a["primary"]) and a["primary"], "primary", "需要无重复的主表编号列表。")
+        for code in a["primary"]:
+            member("primary", code, p["input"])
+        for field in (*SCHEMAS[node], "history"):
+            if field not in ("primary", "evidence") and a.get(field) is not None:
+                member(field, a[field], p["input"])
+    elif node == "line_keys":
+        check_line_keys(a, p)
+    elif node == "line_inputs":
+        cols = p["initial_bindings"][p["main"]][0]["columns"]
+        for name, desc in a["fields"].items():
+            expect(
+                isinstance(desc, list) and len(desc) == 2 and text(desc[0]),
+                "fields",
+                f"{name} 需要显示名和原列别名。",
+            )
+            member("fields", desc[1], cols)
+        expect(not (a["fields"].keys() & a["metrics"].keys()), "metrics", "主表取数代号与查询指标重复。")
+        verify_dependencies(a["metrics"], a["fields"])
+    elif node == "lookup_columns":
+        match_keys("links", a["links"], p["indicators"])
+        for k, links in a["links"].items():
+            expect(isinstance(links, dict), "links", "每项需逐字段对应。")
+            for key, target in links.items():
+                member("links", key, p["indicators"][k]["columns"])
+                member("links", target, p["targets"])
+        reverse = a.get("reverse", {})
+        match_keys("reverse", reverse, p["date_differences"])
+        expect(all(type(v) is bool for v in reverse.values()), "reverse", "日期方向需为布尔值。")
+    elif node == "bind_rates":
+        match_keys("map", a["map"], p)
+        for key, i in a["map"].items():
+            expect(
+                type(i) is int and i in [c["id"] for c in p[key]["columns"]],
+                "map",
+                f"{key} 须使用原始费率列编号。",
+            )
+    elif node == "align_choice":
+        expect(names(a["choices"]) and a["choices"], "choices", "缺少组合编号或编号重复。")
+        for k in a["choices"]:
+            member("choices", k, p["groups"])
+    elif node in ("align_tables", "align_only_candidates"):
+        opts = (
+            p.get("options") if node == "align_only_candidates" else [v["columns"] for v in p["candidates"]]
+        )
+        for cfg in a["align"].values():
+            expect(
+                isinstance(cfg, dict)
+                and isinstance(cfg.get("original"), list)
+                and len(cfg["original"]) == len(opts),
+                "align",
+                "各原表须逐一指定字段。",
+            )
+            member("align", cfg.get("kind"), sorted(COL_TYPES))
+            for cols, item in zip(opts, cfg["original"]):
+                member("align", item, cols)
+
+
+def check_outputs(node, a, p):
+    if node in ("layout", "check_layout", "layout_refs"):
+        field = "columns" if node == "layout" else "mapping"
+        for title, ref in a[field].items():
+            expect(
+                text(title) and text(ref) and ref.startswith(("M.", "K.")),
+                field,
+                f"列 {title} 需要 M.指标或 K.键。",
+            )
+        if node == "layout":
+            expect(names(a["sheets"]) and a["sheets"], "sheets", "需列出工作表名称。")
+            expect(not a["metrics"].keys() & p["metrics"].keys(), "metrics", "不能替换原有指标。")
+    elif node == "endpoints":
+        member("end", a["end"].removeprefix("M."), {**p["columns"], **a["metrics"]})
+    elif node == "subtotal_types":
+        match_keys("balances", a["balances"], p["candidates"])
+        expect(all(type(v) is bool for v in a["balances"].values()), "balances", "每项需为布尔值。")
+    elif node == "role_rates":
+        expect(
+            a["rates"]
+            and all(text(k) and (text(v) or type(v) in (float, int)) for k, v in a["rates"].items()),
+            "rates",
+            "角色需要名称与比例表达式。",
+        )
+    elif node == "role_cells":
+        check_roles(a, p)
+    elif node == "allocation":
+        check_people(a, p)
+    elif node == "exception_scope":
+        expect(names(a["outputs"]) and a["outputs"], "outputs", "须指明本次例外对应的输出。")
+        for code in a["outputs"]:
+            member("outputs", code, p["outputs"])
+    elif node == "unlisted_combination":
+        formula("predicate", a["predicate"])
+        if a["predicate"] != "False":
+            member("quote", a.get("quote"), [x["answer"] for x in p["evidence"]])
+    elif node == "line_dimensions":
+        check_dimensions(a, p)
+    elif node == "line_rate":
+        check_rate(a, p)
+
+
+def validate(node, answer, packet):
+    """Reject malformed fields. A legitimate objection is never a failed formatting test."""
+    a = answer
+    expect(node in SCHEMAS, "", f"未登记输出规范的步骤 {node}。")
+    expect(isinstance(a, dict) and a, "", "需要非空 JSON 对象。")
+    if node in OPTIONAL and "other" in a:
+        expect(type(a["other"]) is bool, "other", "是否无适用项必须以布尔值表示。")
+    if node in OPTIONAL and a.get("other") is True:
+        expect(not (a.keys() & SCHEMAS[node].keys()), "", "无适用项与已选择分类不能同时出现。")
+        return
+    if node == "compute_metrics" and a.get("missing"):
+        expect(text(a["missing"]), "missing", "请说明缺少的字段和原因。")
+        return
+    if node == "revise" and a.get("binding_error"):
+        expect(text(a["binding_error"]), "binding_error", "请说明需要修订的字段和来源。")
+        return
+    need(a, SCHEMAS[node])
+    if node.startswith(REVIEW):
+        expect(
+            a["version"] == packet["version"], "version", "核对的版本与当前计算结果不符，必须重新独立核对。"
+        )
+        member("verdict", a["verdict"], ("pass", "revise", "question"))
+        expect(
+            len(a["evidence"]) >= 3 and all(map(text, a["evidence"])), "evidence", "需要三项具体核对依据。"
+        )
+        expect((a["verdict"] == "pass") == (a["issues"] == []), "issues", "复核结论与问题清单冲突。")
+        return
+    if node.startswith("adjudicate_"):
+        member("action", a["action"], ("保留现有算式", "必须修改算式", "无法核实"))
+        if a["action"] == "保留现有算式":
+            sources = [str(t) for t in packet["facts"] + packet["schedules"]]
+            sources += [str(v) for row in packet["actual_expressions"] for v in row]
+            sources += [str(packet[k]) for k in ("roles", "patterns") if k in packet]
+            expect(
+                len(a["quote"]) >= 4 and any(a["quote"] in s for s in sources),
+                "quote",
+                "必须有原文或算式逐字引文。",
+            )
+        return
+    if node.startswith("obligation_"):
+        patch = a["patch"]
+        expect(not set(patch) - {"metrics"}, "patch", "只能修改本次复核的指标。")
+        check_metrics(patch, "patch")
+        verify_dependencies(patch.get("metrics", {}), packet.get("available", {}), "patch")
+    if node in (
+        "revise",
+        "input_review",
+        "missing_inputs",
+        "grouped_metrics",
+        "columns",
+        "join_check",
+        "compute_metrics",
+    ):
+        scope = {
+            "input_review": {"metrics", "drop", "where"},
+            "missing_inputs": {"metrics", "where"},
+            "columns": {"metrics"},
+            "join_check": {"metrics"},
+            "grouped_metrics": {"metrics", "gross", "net", "holds", "amount"},
+            "compute_metrics": EDITABLE - {"drop", "where"},
+            "revise": EDITABLE,
+        }[node]
+        expect(not set(a) - scope - {"notes", "reason"}, "", f"此步骤只允许修订 {sorted(scope)}。")
+        if node == "revise":
+            expect(set(a) & EDITABLE, "", "未提出实际修订。")
+    if "metrics" in SCHEMAS[node] or node == "revise":
+        check_metrics(a)
+    if node in ("ladders", "revise", "compute_metrics") and "schedules" in a:
+        check_steps(a["schedules"])
+    if node == "compute_metrics":
+        previous = packet["existing"]["metrics"]
+        verify_dependencies(a["metrics"], previous)
+        all_metrics = {**previous, **a["metrics"]}
+        for item in ("amount", "gross", "net"):
+            if item in a:
+                member(item, a[item].removeprefix("M."), all_metrics)
+        for hold in a.get("holds", {}):
+            member("holds", hold, all_metrics)
+        for code in set(previous).intersection(a["metrics"]):
+            expect(previous[code] == a["metrics"][code], "metrics", f"派生公式不能覆盖原始指标 {code}。")
+    if node in ("source_metrics", "grouped_inputs"):
+        expect(a["metrics"], "metrics", "尚未提供任何有效取数指标。")
+        verify_dependencies(a["metrics"], {})
+    if node in ("endpoints", "columns", "layout"):
+        verify_dependencies(a["metrics"], packet["columns" if node == "endpoints" else "metrics"])
+    if node == "join_check":
+        match_keys("metrics", a["metrics"], packet)
+    if node == "verify_relations":
+        for k in a["metrics"]:
+            member("metrics", k, packet["sources"])
+    if "rounding" in SCHEMAS[node]:
+        r = a["rounding"]
+        choices = ("per_record", "after_sum", "none") if node == "allocation" else ("each", "after_sum")
+        member("rounding", r.get("when"), choices)
+        if "digits" in r or r["when"] != "none":
+            expect(
+                type(r.get("digits")) is int and 0 <= r["digits"] <= 8,
+                "rounding",
+                "需指定 0 至 8 的整数位数。",
+            )
+    check_category(node, a, packet)
+    check_sources(node, a, packet)
+    check_outputs(node, a, packet)

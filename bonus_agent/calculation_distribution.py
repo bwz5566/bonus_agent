@@ -201,6 +201,7 @@ async def run_distribution(
     task.pop("other_metrics")
     prompt = """你只负责分配表的人员绑定和舍入。不得改变roles中的角色名称或编写费率。返回 {"members":{"角色名":人员配置对象},"rounding":{"when":"after_sum","digits":2}}。
     按每个角色返回人员配置对象。整项挂账的只给 {"kind":"pending","label":"角色名未分配"}。其他角色必须给 kind 为 columns 或 rows，dataset 为 available_tables 中真实表别名，match 是表内字段别名到 K.分组键名的映射，必须遵照完整分组粒度含期间。pairs 为对象列表，name=姓名字段别名，share=纯数值份额字段别名（不适用请省略），id可选。若列为姓名+百分比文字，只能用 text_share 指出该列别名，绝不能填入 pairs 内的share，回退姓名列放入pairs仅带name。文字存在则由文字决定，空值才回退。还要有 missing_share=single 和 default_share="1"（仅单一姓名确定100%时用）或 missing_share=error/equal/remaining_equal。missing=error/pending，pending时pending_label为该角色对应的未分配去向全名。duplicates=error/identical/sum。原文没有依据不得随意猜测。所有依据来自本批，不按遗漏信息做假设。"""
+    prompt += " 人员舍入按原文选择 after_sum（按人汇总后）、per_record（各记录先舍入）、none（不舍入）。"
     if feedback:
         task["feedback"] = feedback
     seen = set()

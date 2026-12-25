@@ -15,6 +15,23 @@ class SessionStop(RuntimeError):
     """A request cannot be sent or its cost cannot be verified."""
 
 
+def strict_object(content):
+    """Never let the JSON decoder silently overwrite a duplicate field."""
+    from .llm import LLMError, model_json_decoder
+
+    if not isinstance(content, str):
+        raise ReplyFormatError("模型未返回 JSON 文本。")
+    try:
+        value = model_json_decoder().decode(content)
+    except json.JSONDecodeError:
+        raise
+    except (LLMError, RecursionError, ValueError) as exc:
+        raise ReplyFormatError("模型 JSON 字段重复、数值或嵌套层级无效。") from exc
+    if not isinstance(value, dict):
+        raise ReplyFormatError("模型未返回对象。")
+    return value
+
+
 class Meter:
     def __init__(self, path, limit):
         self.path = Path(path)
@@ -108,6 +125,10 @@ class DeepSeekSession:
         self.on_tick = on_tick or (lambda **kwargs: None)
         self.stop = stop or (lambda: False)
 
+    async def request_once(self, node, instruction, packet, *, review=False, maximum=8192, think=False):
+        """A single billable response. The host owns the combined repair limit."""
+        return await self._once(node, instruction, packet, review, maximum, think)
+
     async def request(self, node, instruction, packet, *, review=False, maximum=8192, think=False):
         for attempt in range(3):
             try:
@@ -186,13 +207,18 @@ class DeepSeekSession:
                         seconds=round(seconds, 2),
                     )
                 if not unsent:
-                    choice = data["choices"][0]
-                    if choice.get("finish_reason") != "stop":
+                    choices = data.get("choices")
+                    if not isinstance(choices, list) or not choices or not isinstance(choices[0], dict):
+                        raise ReplyFormatError("模型未返回可用选项。")
+                    choice = choices[0]
+                    if choice.get("finish_reason") == "length":
                         raise ReplyFormatError("模型回答中断或超长，需拆小任务。")
-                    result = json.loads(choice["message"]["content"])
-                    if not isinstance(result, dict):
-                        raise ReplyFormatError("模型未返回对象。")
-                    return result
+                    if choice.get("finish_reason") != "stop":
+                        raise SessionStop("接口未正常结束回复，未采用结果。")
+                    message = choice.get("message")
+                    if not isinstance(message, dict):
+                        raise ReplyFormatError("模型未返回消息。")
+                    return strict_object(message.get("content"))
             if attempt < 2:
                 await asyncio.sleep(2**attempt)
         raise SessionStop("在发送前连续三次连接失败。")

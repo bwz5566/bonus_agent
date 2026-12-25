@@ -34,7 +34,8 @@ def test_json_syntax_repair_does_not_change_strings_fields_or_values():
     assert error.value.json_diagnostic['char_count']>0 and error.value.json_diagnostic['parser_message']
 
 
-def test_repeated_malformed_compile_response_switches_only_current_node_to_reasoning_then_reviews(tmp_path):
+@pytest.mark.parametrize("bad", ['{"metrics":{"unfinished":', '{"value":1,"value":2}', '{"a":1}{"b":2}'])
+def test_repeated_malformed_compile_response_switches_only_current_node_to_reasoning_then_reviews(tmp_path,bad):
     contracts=Contracts();contracts.bad_gross=False;requests=[]
     target='adaptive/project_policy/group/base'
     class BrokenProtocol(FakeLLM):
@@ -45,7 +46,7 @@ def test_repeated_malformed_compile_response_switches_only_current_node_to_reaso
                 if len(requests)<=2:
                     self.last_call={'finish_reason':'stop','status':'completed','actual_input_tokens':100}
                     self.calls.append(messages)
-                    return '{"metrics":{"unfinished":'
+                    return bad
             return super().chat(messages,**kw)
     primary=BrokenProtocol(contracts.primary,name='fixture-flash')
     primary.think_llm=FakeLLM([],name='fixture-reasoning')

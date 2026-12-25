@@ -577,20 +577,48 @@ def _remove_json_trailing_commas(text):
     return ''.join(out),removed
 
 
+def model_json_decoder():
+    """Never select one of two conflicting fields or accept a non-finite number."""
+    def unique(items):
+        result = {}
+        for key, value in items:
+            if key in result:
+                raise LLMError("JSON 解析失败，同一对象重复填写了字段。请只给出唯一值。")
+            result[key] = value
+        return result
+
+    def finite(text):
+        number = float(text)
+        if not math.isfinite(number):
+            raise LLMError("JSON 解析失败，数值不是有限数字。")
+        return number
+
+    return json.JSONDecoder(object_pairs_hook=unique, parse_constant=finite, parse_float=finite)
+
+
 def parse_json(text: str,*,diagnostics=None):
-    """容错解析：去掉代码块围栏，取第一个完整的 JSON 对象。"""
+    """允许原有说明和尾逗号修正，拒绝多个相互冲突的候选。"""
+    if not isinstance(text,str):
+        raise LLMError("模型输出中没有 JSON 对象")
+    decoder = model_json_decoder()
+
+    def read_one(value, start):
+        result, end = decoder.raw_decode(value, start)
+        if re.search(r"[\[{]", value[end:]):
+            raise LLMError("JSON 解析失败，首个结果后还有其他结构，不能替模型选择。")
+        return result
+
     s = text.strip()
     s = re.sub(r"^```(?:json)?\s*|\s*```$", "", s, flags=re.S)
     try:
-        return json.loads(s)
+        return decoder.decode(s)
     except json.JSONDecodeError:
         pass
     start = s.find("{")
     if start < 0:
         raise LLMError("模型输出中没有 JSON 对象")
     try:
-        value,_=json.JSONDecoder().raw_decode(s,start)
-        return value
+        return read_one(s,start)
     except json.JSONDecodeError as exc:
         # A comma immediately before a closing object/array is an
         # unambiguous syntax error; retain every other source character.
@@ -598,7 +626,7 @@ def parse_json(text: str,*,diagnostics=None):
         repaired,count=_remove_json_trailing_commas(s)
         if count:
             try:
-                value,_=json.JSONDecoder().raw_decode(repaired,start)
+                value=read_one(repaired,start)
                 if diagnostics is not None:diagnostics['json_syntax_normalized']={'kind':'trailing_comma','removed':count}
                 return value
             except json.JSONDecodeError:pass

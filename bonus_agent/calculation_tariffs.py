@@ -433,6 +433,14 @@ async def price_rows(model, inv, data, j, *, files):
         return require_answer(await model.request("line_dimensions", spec, task, review=True, maximum=3900))
 
     config = await j.step("classified", task, classify)
+    from .calculation_contracts import InvalidReply, validate
+
+    # A restored checkpoint must satisfy today's actual candidates before any
+    # subsequent request. Direct callers may also supply a custom model.
+    try:
+        validate("line_dimensions", config, task)
+    except InvalidReply as exc:
+        raise NeedEvidence(f"费率表及分类未通过核验。{exc}") from exc
     if set(config["metrics"]) & set(source["metrics"]):
         raise NeedEvidence("分类不能覆盖取数。")
     base = merge(source, dict(metrics=config["metrics"]))

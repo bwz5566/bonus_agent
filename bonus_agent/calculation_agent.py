@@ -10,6 +10,7 @@ import json
 from dataclasses import dataclass
 
 from bonus_agent.agent_transport import TransportError
+from bonus_agent.calculation_session import ReplyFormatError, strict_object
 
 
 def signature(obj):
@@ -26,7 +27,7 @@ def model_adapter(model):
             {"role": "user", "content": json.dumps(packet, ensure_ascii=False)},
         ]
         answer = await asyncio.to_thread(model.chat, messages, json_out=True)
-        return json.loads(answer)
+        return strict_object(answer)
 
     return decide
 
@@ -107,6 +108,8 @@ class CalculationAgent:
         observations = {}
         candidate = result = feedback = None
         reviewing = False
+        rejected = set()
+        correction = None
 
         def pause(reason, **extra):
             return dict(
@@ -121,14 +124,32 @@ class CalculationAgent:
         for _ in range(self.max_turns):
             # Don't merge the transcript, prior reviewer speculation or other cases.
             packet = dict(request, observations=list(observations.values())[-4:], candidate=candidate)
-            if reviewing:
-                packet["result"] = result
-                answer = await self.reviewer(_SHARED + _REVIEW, packet)
-            else:
-                packet.update(capabilities=capabilities, feedback=feedback)
-                answer = await self.author(_SHARED + _AUTHOR, packet)
-            if not isinstance(answer, dict):
-                return pause("Agent 未返回结构化内容。")
+            if correction:
+                packet["correction"] = correction
+            try:
+                if reviewing:
+                    packet["result"] = result
+                    answer = await self.reviewer(_SHARED + _REVIEW, packet)
+                else:
+                    packet.update(capabilities=capabilities, feedback=feedback)
+                    answer = await self.author(_SHARED + _AUTHOR, packet)
+            except (ReplyFormatError, json.JSONDecodeError):
+                answer = None
+            required = "verdict" if reviewing else field
+            if (not isinstance(answer, dict) or not ({"read","question",required} & answer.keys())
+                    or (not reviewing and field in answer and not isinstance(answer[field],dict))):
+                # Never turn an explicit objection into an approval by retrying it.
+                if isinstance(answer, dict) and any(answer.get(k) for k in ("issues","reason","missing")):
+                    return pause("存在待核对的原件或业务问题。", evidence=answer)
+                invalid = (reviewing, required, (result or {}).get("result_id"))
+                if invalid in rejected:
+                    return pause(f"Agent 再次遗漏 {required}，未执行操作。")
+                rejected.add(invalid)
+                correction = f"上次回复结构无效，需要 {required}、read 或 question 中的一项。"
+                continue
+            correction = None
+            if len({"read","question","plan","allocation","verdict"} & answer.keys()) != 1:
+                return pause("一次只能返回一种操作，请核实原答复。")
             if "question" in answer:
                 if not all(str(answer.get(k) or "").strip() for k in ("question", "source", "impact")):
                     return pause("Agent 的问题缺少原件位置或实际影响，需补齐证据。")
@@ -168,7 +189,7 @@ class CalculationAgent:
                 if answer.get("result_id") != rid or not isinstance(evidence, str) or not evidence.strip():
                     return pause("审核意见没有对应本次结果版本或缺少依据。")
                 verdict = answer.get("verdict")
-                if verdict == "pass":
+                if verdict == "pass" and not (answer.get("issues") or answer.get("question")):
                     self.reviews[rid] = Review(stage, rid, parent, evidence, task)
                     return dict(status="agent_reviewed", stage=stage, result=result, evidence=evidence)
                 observation = observations.get(answer.get("observation", ""))

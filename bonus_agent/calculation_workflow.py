@@ -16,6 +16,7 @@ from . import calculation_author as author
 from .calculation_attestation import independent
 from .calculation_columns import check_layout, complete_columns, map_columns
 from .calculation_distribution import run_distribution
+from .calculation_feedback import CONTRACT_VERSION, CheckedModel
 from .calculation_grain import check_calculations, check_grain, harmonize
 from .calculation_materials import import_sheets, inventory
 from .calculation_obligations import check_outputs, check_references, grounded
@@ -64,19 +65,30 @@ class Journal:
             self.put(label + "-previous-" + uuid.uuid4().hex, self.read(label))
         self.put(label, value)
 
+    def checked(self, name, context):
+        token = name + "-checkpoint"
+        if self.has(token) and self.has(name):
+            meta, result = self.read(token), self.read(name)
+            if (meta.get("input") == fingerprint(context) and meta.get("output") == fingerprint(result)
+                    and meta.get("contract") == CONTRACT_VERSION):
+                return result
+        raise NeedEvidence(f"「{name}」的输入、审核或校验版本已变化，请重新核对此步骤。")
+
     async def step(self, name, context, func):
         tag = fingerprint(context)
         token = name + "-checkpoint"
+        contract = "source" if name in {"inventory", "sources", "measured"} else CONTRACT_VERSION
         if self.has(token):
             meta = self.read(token)
             if meta.get("input") == tag and self.has(name):
                 x = self.read(name)
                 if meta.get("output") != fingerprint(x):
                     raise NeedEvidence(f"{name} 检查点内容变化，不能自动复用。")
-                return x
+                if meta.get("contract") == contract or (contract == "source" and "contract" not in meta):
+                    return x
         value = await func()
         self.capture(name, value)
-        self.put(token, dict(input=tag, output=fingerprint(value)))
+        self.put(token, dict(input=tag, output=fingerprint(value), contract=contract))
         return value
 
 
@@ -163,8 +175,8 @@ class Workflow:
 
     def __init__(self, client, model, folder, files, scope, *, decorative=()):
         self.client = client
-        self.model = model
         self.j = Journal(folder)
+        self.model = CheckedModel(model, self.j)
         self.files = [Path(f) for f in files]
         self.scope = copy.deepcopy(scope)
         self.decorative = sorted(decorative)
@@ -193,7 +205,7 @@ class Workflow:
         ):
             inv = await scan()
             j.capture("inventory", inv)
-            j.put("inventory-checkpoint", dict(input=fingerprint(spec), output=fingerprint(inv)))
+            j.put("inventory-checkpoint", dict(input=fingerprint(spec), output=fingerprint(inv), contract="source"))
             j.put("complete_inventory", True)
         src = await j.step("sources", spec, lambda: import_sheets(self.client, self.files, inv))
         self.verify_sources()
@@ -353,7 +365,8 @@ class Workflow:
         p = Journal(self.j.root / "basis")
         t = Journal(p.root / "personnel")
         rec = p.read("basis")
-        verified = p.read("verified")
+        state = p.read("current")
+        verified = p.checked("verified", [rec, state, {}])
         if (
             not approved_id
             or approved_id != rec["result_id"]
@@ -361,7 +374,6 @@ class Workflow:
             or verified.get("status") != "agent_reviewed"
         ):
             raise NeedEvidence("确认版本必须与已复核的总额一致。")
-        state = p.read("current")
 
         async def submit():
             result, roster, plan = await run_distribution(
