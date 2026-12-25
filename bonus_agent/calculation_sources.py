@@ -110,7 +110,13 @@ async def select_source_plan(model, inv, b, selection, save, attempt):
     if not possible:
         return None, trials
     if list(possible) == ["proposed"]:
-        # This is already the Agent's independent choice and no other plan can execute.
+        if "initial" in trials and getattr(model, "dialogue", None):
+            model.dialogue.ask(
+                "明细来源", "原先选用的表无法完成核算。" + trials["initial"]["problem"],
+                subject=[selection, trials], details=dict(trials=trials),
+                suggestion="按核验过的来源继续。原表 " + str(trials["initial"]["primary"])
+                           + "，改用 " + str(selection["primary"]),
+            )
         return possible["proposed"], trials
     choice, why = await weigh(
         model, inv, save, label="sources", purpose="确认本期明细来源，区分计奖对象和仅用于取数的历史资料。",

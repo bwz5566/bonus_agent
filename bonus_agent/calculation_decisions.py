@@ -75,6 +75,9 @@ async def weigh(model, inv, save, *, label, purpose, candidates, eligible, owner
     task = dict(purpose=purpose, scope=inv["scope"], candidates=candidates, eligible=eligible,
                 facts=facts or {}, required=list(required),
                 addresses={k: ["sheet:"+x for x in group] for k, group in (addresses or {}).items()})
+    dialogue = getattr(model, "dialogue", None)
+    if dialogue:
+        dialogue.announce("候选方案复核", purpose)
     # The only way to iterate here is to consume previously unread original pages.
     for i in range(4):
         unread = {p: [next(iter(v.values()))["source"], next(iter(v.values()))["text"][:80]]
@@ -96,5 +99,10 @@ async def weigh(model, inv, save, *, label, purpose, candidates, eligible, owner
         if a["action"] == "rebuild":
             raise TrialFailure([dict(ref=a["refs"][0], problem=a["reason"])], candidates,
                                source_ids=roots, owners=owners, identity=[label, candidates])
+        if dialogue:
+            dialogue.ask("候选方案复核", purpose, subject=[task,a], announce=False,
+                         details=dict(reason=a["reason"], selected=a["option"],
+                                      citations={k: shown[k] for k in a["refs"]}),
+                         suggestion="采用所列候选并复算")
         return a["option"], a["reason"]
     raise NeedEvidence("原件仍不足以作出选择，未更改方案。")

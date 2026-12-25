@@ -7,10 +7,12 @@ import asyncio
 import json
 import re
 import sys
+import uuid
 from pathlib import Path
 
 from .agent_transport import MCPTransport, TransportError
-from .calculation_run import NeedEvidence
+from .calculation_dialog import WaitingForUser
+from .calculation_run import NeedEvidence, fingerprint
 from .calculation_session import DeepSeekSession, Meter, SessionStop
 from .calculation_workflow import Workflow, digest
 from .llm import load_config
@@ -38,7 +40,11 @@ def manifest(path):
     if len({p.name.casefold() for p in files}) != len(files):
         raise ValueError("清单不能有同名原件或重复文件。")
     scope = data.get("scope")
-    if not isinstance(scope, dict) or not isinstance(scope.get("period"), str) or not scope["period"].strip():
+    if (
+        not isinstance(scope, dict)
+        or not isinstance(scope.get("period"), str)
+        or not scope["period"].strip()
+    ):
         raise ValueError("请明确 scope.period。")
     decorative = data.get("decorative", [])
     if not isinstance(decorative, list) or not all(
@@ -106,6 +112,33 @@ async def run(host, approved_id=None):
     )
 
 
+def conversation(client, session, root, files, scope, decorative, *, issue=None, choice=None, note=""):
+    """Walk operator-supplied revisions. Keep all versions on the original budget ledger."""
+    if bool(issue) != bool(choice) or (note and not choice):
+        raise NeedEvidence("请同时提供本次待答复的 --issue 和 --choice。")
+    folder = Path(root)
+    while True:
+        host = Workflow(client, session, folder, files, scope, decorative=decorative)
+        host.identify()
+        dialogue = host.model.dialogue
+        try:
+            revision = dialogue.pending()
+        except WaitingForUser:
+            if not issue:
+                raise
+            dialogue.answer(issue, choice, note)
+            issue, choice, note = None, None, ""
+            revision = dialogue.pending()
+        if not revision:
+            if issue:
+                raise NeedEvidence("当前版本没有这条待确认问题，不能重复提交。")
+            return host
+        card = host.j.read("interaction")
+        context = f"针对「{card['stage']}」问题 {card['problem'][:500]}，经办人确认采用 {revision['note']}"
+        scope = dict(scope, answer=(str(scope.get("answer", "")) + "\n" + context).strip())
+        folder = Path(root) / "versions" / fingerprint([dialogue.context, revision])
+
+
 async def execute(args):
     files, scope, decorative = manifest(args.manifest)
     root = Path(args.work).resolve()
@@ -119,9 +152,40 @@ async def execute(args):
         meter, str(root), load_config(), on_tick=progress, stop=lambda: (root / "STOP").exists()
     )
     async with MCPTransport(args.url, allow_lan=args.allow_lan, timeout=args.timeout) as c:
-        host = Workflow(c, session, root, files, scope, decorative=decorative)
         try:
-            return await run(host, args.confirm)
+            if args.confirm and args.issue:
+                raise NeedEvidence("答复问题和确认总额须分别提交。")
+            host = conversation(
+                c,
+                session,
+                root,
+                files,
+                scope,
+                decorative,
+                issue=args.issue,
+                choice=args.choice,
+                note=args.note,
+            )
+            approved = args.confirm
+            if args.issue and args.choice == "accept" and host.j.has("local-confirmation"):
+                approved = host.j.read("local-confirmation")["basis_id"]
+            try:
+                return await run(host, approved)
+            except NeedEvidence as error:
+                host.model.dialogue.ask("核算核对", str(error), subject=[host.scope, str(error)])
+            except (TransportError, SessionStop) as error:
+                # A retry that fails again is a new incident, even when the tool
+                # never received the request and the token ledger is unchanged.
+                host.model.dialogue.ask(
+                    "调用中止",
+                    str(error),
+                    subject=[uuid.uuid4().hex, host.scope, str(error)],
+                    allow_amend=False,
+                    details={"budget": meter.summary(), "impact": "本次调用未完成，尚未采用其结果。"},
+                    suggestion="核对连接与账本后，从已保存进度重试，保留原额度保护",
+                )
+        except WaitingForUser as pause:
+            return pause.card
         finally:
             progress(budget=meter.summary())
 
@@ -138,6 +202,9 @@ def main():
     parser.add_argument("--ledger", help="多个批次共用的用量账本路径")
     parser.add_argument("--limit", type=int, required=True, help="模型累计 token 上限")
     parser.add_argument("--confirm", help="明确确认预核算版本并要求计算人员，填写完整 basis_id")
+    parser.add_argument("--issue", help="本次待答复的完整 issue_id")
+    parser.add_argument("--choice", choices=("accept", "amend", "pause"), help="采纳建议、补充或暂停")
+    parser.add_argument("--note", default="", help="仅补充或更正时使用，按本批新版本重算")
     args = parser.parse_args()
     try:
         print(json.dumps(asyncio.run(execute(args)), ensure_ascii=False))

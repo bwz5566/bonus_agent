@@ -16,6 +16,7 @@ from . import calculation_author as author
 from .calculation_attestation import independent
 from .calculation_columns import check_layout, complete_columns, map_columns
 from .calculation_distribution import run_distribution
+from .calculation_dialog import Dialogue
 from .calculation_director import apply_revision, direct, supervise, route_history
 from .calculation_feedback import CONTRACT_VERSION, CheckedModel
 from .calculation_grain import check_calculations, check_grain, harmonize
@@ -192,11 +193,12 @@ class Workflow:
         self.client = client
         self.j = Journal(folder)
         self.model = CheckedModel(model, self.j)
+        self.model.client = client
         self.files = [Path(f) for f in files]
         self.scope = copy.deepcopy(scope)
         self.decorative = sorted(decorative)
 
-    def verify_sources(self):
+    def identify(self):
         j = self.j
         spec = dict(
             scope=self.scope, sha256={p.name: digest(p) for p in self.files}, decorative=self.decorative
@@ -205,7 +207,16 @@ class Workflow:
             raise NeedEvidence("需要原件且文件名必须唯一。")
         if j.has("originals") and spec != j.read("originals"):
             raise NeedEvidence("答复、期间、图片分类或原件已改变，需要新建版本。")
+        self.model.dialogue = Dialogue(j, spec, getattr(self.model.model, "on_tick", None))
+        if hasattr(self.model.model, "interactive"):
+            self.model.model.interactive = True
         return j.put("originals", spec)
+
+    def verify_sources(self):
+        spec = self.identify()
+        if self.model.dialogue.pending():
+            raise NeedEvidence("已补充口径。本版不能继续，请从更正后的材料重新核算。")
+        return spec
 
     async def prepare(self, *, inputs_only=False):
         j = self.j

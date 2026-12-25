@@ -39,12 +39,26 @@ bonus-calculate --manifest batch/input.json --work work/quarter --limit 500000 -
 
 最终以状态 `reviewed` 及返回的文件摘要为准。过程中可能已有尚未复核的中间工作簿。工具不发放奖金，也不会向银行或工资系统提交指令。本机确认记录只代表操作者在可信终端的明确操作，不能替代企业财务审批。
 
+## 遇到问题怎样回答
+
+宿主收到 `issue_detected` 立即展示问题。核对期间不改计算版本。出现 `awaiting_user` 时显示 `message` 和 `choices`，详情可查当前版本目录的 `interaction.json`。把下面示例里的编号替换为本次的完整 `issue_id`，根据本人的答复任选一条。
+
+```bash
+bonus-calculate --manifest batch/input.json --work work/quarter --limit 500000 --ledger work/meter.sqlite --issue '待答编号' --choice accept
+bonus-calculate --manifest batch/input.json --work work/quarter --limit 500000 --ledger work/meter.sqlite --issue '待答编号' --choice amend --note '只按本批签收日期计奖，依据为补充说明第3条'
+bonus-calculate --manifest batch/input.json --work work/quarter --limit 500000 --ledger work/meter.sqlite --issue '待答编号' --choice pause
+```
+
+- 只有当前问题列出 `accept` 才能采纳建议。回复不会确认总额。总额确认使用单独的 `--confirm`。暂停后重新提交原命令会显示待答问题。
+- `amend` 将更正写入本批口径，在 `versions/` 下建立独立版本，继续使用同一账本。旧版原文、问题和答复保留，审批不复制。更换原件另建工作目录。
+- 有审核异议时，先查看证据和 `bonus_check_claims` 实测范围，再看 Agent 的复判。存在反例、无适用行或缺少依据时，补充说明或暂停。局部核对通过仍需独立审核。
+
 ## 出错后如何继续
 
 - 原件、期间和答复相同，沿用工作目录重跑同一命令。只有输入和输出摘要一致的已完成检查点可以复用。只改人员归属不能代替确认新金额。
 - 修改材料或业务口径时保留旧目录，使用新目录并共用用量账本，重新核算和核对总额。不能在旧结果上改数字。
 - 需要暂停时在工作目录中创建空文件 `STOP`。后续模型请求会停下，当前请求和本地计算可能仍需收尾。核对后移走该文件再续算。
-- 确定尚未发出的连接错误最多尝试三次。请求已经发送但没有用量回执时保留预留额度并停止，避免重发扣费。先核对服务商账单，保留账本，不要通过新账本绕过。
+- 交互模式遇到连接失败先请求确认。请求已经发送但没有用量回执时保留预留额度并停止，避免重发扣费。先核对服务商账单，保留账本，不要通过新账本绕过。
 - 自动修订只覆盖有原文依据的字段、分组、档位和名单绑定。列名冲突、制度缺档或模型提出实质性异议且无法举证时，查看记录中的原表位置后补充资料。独立复核按证据和样本检查，财务验收应另做逐项对账。
 
 ## 模型答复如何核验
@@ -81,7 +95,7 @@ bonus-calculate --manifest batch/input.json --work work/quarter --limit 500000 -
 
 例如本月的工单用于计件，年初以来的工时仅用于计算平均值。发现材料出现多个期间时，Agent 查看每张表的月份、原始数值列和统计粒度。程序记录这些信息，不能据此把本月明细直接替换成工时对照表。
 
-- 项目工具分别检验初始来源和独立提案，使用相同的其他输入。若独立提案通过且没有可执行的竞争方案，就继续编制。若两个方案都能执行，或要改回原来的来源，Agent 必须核对表头、按需补读原文后作出选择。可查看 `source-trials-*.json`、`source-verdict.json` 和 `decision-sources.json`。
+- 项目工具分别检验初始来源和独立提案，使用相同的其他输入。来源有分歧时，Agent 核对表头、按需补读原文后提出建议。即便只有一套来源可用，切换前也要让用户确认。可查看 `source-trials-*.json`、`source-verdict.json` 和 `decision-sources.json`。
 - 修订字段或按原文检查修改比例、分组公式时，修订先作为候选。Agent 可以核实、拒绝并重编，或提出业务问题。程序检查引用是否存在，执行选定方案，复算后再核对已冻结的检查。可查看 `field-trials.json`、`semantic-proposals.json` 和对应的 `decision-*.json`。
 - 例如两份明细金额列都完整，但一份按出库日、另一份按签收日，材料没有说明归属月份。需要用户确认适用日期。列名、月份样本、模型投票以及与历史底稿金额接近，单独都不能证明适用口径。
 

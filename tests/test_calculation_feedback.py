@@ -131,6 +131,9 @@ def samples():
     )
     add("bind_rates", {"map": {"X": 2}}, {"X": {"columns": [{"id": 2}]}})
     add("project_contract", dict(supported=True, proof="已确认的制度范围"))
+    add("review_probe", dict(reason="按工时计算",view="objects",
+        tests=[dict(ref="R1",quote="每小时两元",when="True",actual="M.pay",expected="M.hours*2")]),
+        dict(fields={"objects":{"hours":"工时","pay":"奖励"}},evidence={"R1":{"text":"每小时两元"}}))
     add(
         "physical_classification",
         dict(
@@ -523,7 +526,9 @@ def test_light_client_can_restore_reply_without_recalculating():
             {} if len(reviews) == 1 else dict(verdict="pass", result_id="current", evidence="按登记工时核实")
         )
 
-    result = asyncio.run(CalculationAgent(Client(), author, reviewer).basis("工时"))
+    async def approve_retry(card):
+        return dict(issue_id=card["issue_id"],action="accept")
+    result = asyncio.run(CalculationAgent(Client(), author, reviewer, ask_user=approve_retry).basis("工时"))
     assert result["status"] == "agent_reviewed"
     assert "correction" in answers[-1] and "correction" in reviews[-1]
     assert tools.count("bonus_calculate") == 1

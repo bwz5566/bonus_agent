@@ -221,6 +221,8 @@ async def supervise(workflow):
             return await workflow._calculate()
         except TrialFailure as issue:
             mark = issue.signature
+            if model.dialogue:
+                model.dialogue.announce("试算与验证", str(issue), errors=issue.errors[:3])
             j.capture(f"observed-failure-{len(history)}", dict(errors=issue.errors, signature=mark))
             if len(history) >= 3 or any(item["signature"] == mark for item in history):
                 reason = "原问题未解决，已停止重复修订。" + str(issue)
@@ -254,6 +256,10 @@ async def supervise(workflow):
             item = dict(direction, signature=mark, citation=evidence[direction["ref"]],
                         route=model.memory["route"],
                         failed=issue.errors[:4])
+            if model.dialogue:
+                model.dialogue.ask("试算与验证", str(issue), subject=item, announce=False,
+                                   details=dict(location=item["citation"], reason=direction["reason"]),
+                                   suggestion="按建议重做出错步骤并重新核验")
             history.append(item)
             record()
             notify = getattr(model.model, "on_tick", None)

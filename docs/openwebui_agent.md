@@ -4,10 +4,16 @@
 
 ## 连接
 
-1. 选择[独立运行或与网页同进程](bonus_mcp.md)。用现有受保护的 `/mcp` 地址与专用 Bearer 凭据连接，刷新工具。新服务名称是 `bonus-calculator`，应列出十个计算工具。若仍能看到 `bonus_start`、`bonus_next_node`，先检查服务版本和缓存。
+1. 选择[独立运行或与网页同进程](bonus_mcp.md)。用现有受保护的 `/mcp` 地址与专用 Bearer 凭据连接，刷新工具。`bonus-calculator` 应列出 11 个工具，包括 `bonus_check_claims`。若仍能看到 `bonus_start`、`bonus_next_node`，先检查服务版本和缓存。
 2. 新聊天模型只绑定这个服务和需要的读文件工具。取消旧版案卷控制、审批弹窗和常驻编制提示。旧模型和旧案卷可在迁移期间独立保留。调用 `bonus_capabilities` 并执行其中的虚构示例，预期总额 28.00，分配给一个编号 E01。
 3. 大表使用与网页同进程的部署，重新导入 [直传工具 2.0](../integrations/openwebui_bonus_uploader.py)。工具设置使用受保护的网页根地址、绑定的 editor 账号、口令和唯一用户 ID。代理若只转发 MCP，请为直传工具提供可信的独立网页入口。直传只发送本条消息中该用户明确选择的 XLSX 和 CSV，按文件摘要返回表编号。文档仍由聊天 Agent 阅读。将 `BONUS_PUBLIC_WEB_URL` 配置为用户可访问的网页根地址后，可在会话展示需要登录的 Excel 链接。
 4. 单独运行的计算模式不提供网页登录。宿主应将 `bonus_export` 的分片解码、核对 SHA-256 后作为附件交付。不要把 Base64 发到聊天正文。
+
+## 在本次聊天中确认问题
+
+在 Open WebUI 的工具管理中创建工具，粘贴 [问题确认工具](../integrations/openwebui_bonus_questions.py) 并保存。给专用模型启用该工具，同步更新下方工作说明。它使用当前会话的输入弹窗，无需密钥。它属于聊天宿主，不计入 11 个 MCP 工具。仅更新服务器不会改变已有聊天模型的工作说明。
+
+收到提示先看原件位置、疑点、影响和例子。输入 `1` 仅采纳显示的建议，输入 `2 以签收日为准，见补充说明第3条` 可以更正口径。没有建议时只能补充或暂停。输入 `3` 或取消会暂停。若客户端无法弹窗，Agent 要在当前聊天提问并等待实际回答。回复只关联当前问题，不产生总额审批。宿主应将问题、结果编号与真实答复同时留档。
 
 ## 换一套制度自测
 
@@ -32,6 +38,8 @@
 >
 > 只用 bonus_capabilities 查当前语法。大表经 import_bonus_tables 按文件名取得 source_id，用 bonus_inspect 确认表头、单位、重复、缺值和关联键。把规则写成可复用表达式，调用 bonus_calculate。核对实际筛选范围、原始行、资金去向和总额。用 bonus_read 和 bonus_trace 查证真实问题，先验反例再局部修订。缺少业务依据时向用户提问，不能自行确认。
 >
+> 任何问题一出现，立即在本对话告诉用户卡在哪里、已知影响和未核实内容，保留现有结果。先只读查证。审核意见用 bonus_check_claims 逐项验证，展示原文、覆盖行数、真实例子和处理建议。收到 interaction 时沿用它的 issue_id。调用 bonus_ask_user 或在对话提问，收到本人对这一版本的明确答复再继续。不得代答。缺依据、无覆盖或实测有反例时不提供直接放行选项。采纳后复核本版，出现新问题再次询问。
+>
 > 总额需用户确认时，列出本版金额、对应编号与影响项并等待明确确认。分配只调用 bonus_allocate 并沿用已确认编号。核对人员、待分配和舍入尾差。分配错误只改分配。目标只要求团队奖金包时跳过人员步骤。相同错误没有新证据就停止重复尝试。根据最终 result_id 调用 bonus_export，给出核对范围、剩余疑义及已授权的报表链接。计算底稿与正式审批分开，不能代用户发放。
 
 ## 宿主开发者
@@ -39,3 +47,5 @@
 [CalculationAgent](../bonus_agent/calculation_agent.py) 提供可选的 Python 调用方式。传入已连接的 MCPTransport、编制函数和独立审核函数，函数接收本阶段指令和本次数据包，返回 JSON 对象。项目模型客户端可以经 model_adapter 包装。调用模型前由宿主落实本批授权、计量和超时策略，连接错误不会由 MCP 自动重试。
 
 宿主先调用 basis，检查 agent_reviewed 或 needs_input。用户确认后，由宿主传入准确的 confirmed_basis_id 调用 allocate。导出时用所需阶段的 result_id。审核建议中的任意步骤名没有控制权。按证据修正时只重新执行当前阶段。出现上游争议时保留原版本，由用户指导下一步。
+
+每个对话分别创建一个 `CalculationAgent`。可传入异步的 `notify(card)` 先发出异议提醒，`ask_user(card)` 再显示查证结果。由可信界面返回 `{"issue_id":"原编号","action":"accept"}`，或用 `amend` 加 `note` 给出新依据。未提供回调时，宿主展示 `needs_input`。对带 `choices` 的问题，等本人回复后调用 `await agent.resume(card["issue_id"], action="amend", note=answer)`。`pause` 保留问题。不可把 resume 暴露给模型。此示例使用进程内会话，重启后需重新核实。

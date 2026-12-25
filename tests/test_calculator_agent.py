@@ -69,7 +69,11 @@ def test_agent_authors_repairs_reviews_and_holds_the_confirmation_boundary(tmp_p
     async def run():
         async with MCPTransport(url) as transport:
             client = Logged(transport)
-            agent = CalculationAgent(client, author, reviewer)
+            confirmations = []
+            async def confirm(card):
+                confirmations.append(card)
+                return dict(issue_id=card["issue_id"], action="accept")
+            agent = CalculationAgent(client, author, reviewer, ask_user=confirm)
             first = await agent.basis("试验室二季度工时")
             assert first["status"] == "agent_reviewed"
             rid = first["result"]["result_id"]
@@ -79,6 +83,7 @@ def test_agent_authors_repairs_reviews_and_holds_the_confirmation_boundary(tmp_p
             final = await agent.allocate("按名单", confirmed_basis_id=rid)
             assert final["status"] == "agent_reviewed" and final["result"]["basis_id"] == rid
             assert tools.count("bonus_calculate") == 2 and tools.count("bonus_allocate") == 2
+            assert [x["stage"] for x in confirmations] == ["basis", "allocation"]
             assert decisions.count(("review", "allocation")) == 1
             report = await agent.export(final["result"]["result_id"])
             assert "download_url" not in report

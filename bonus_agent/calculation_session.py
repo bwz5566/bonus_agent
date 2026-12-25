@@ -124,6 +124,7 @@ class DeepSeekSession:
         self.run = run
         self.on_tick = on_tick or (lambda **kwargs: None)
         self.stop = stop or (lambda: False)
+        self.interactive = False
 
     async def request_once(self, node, instruction, packet, *, review=False, maximum=8192, think=False):
         """A single billable response. The host owns the combined repair limit."""
@@ -219,6 +220,8 @@ class DeepSeekSession:
                     if not isinstance(message, dict):
                         raise ReplyFormatError("模型未返回消息。")
                     return strict_object(message.get("content"))
+            if getattr(self, "interactive", False):
+                raise SessionStop("连接未建立，本次请求没有发出。请确认是否重新连接。")
             if attempt < 2:
                 await asyncio.sleep(2**attempt)
         raise SessionStop("在发送前连续三次连接失败。")

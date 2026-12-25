@@ -102,34 +102,45 @@ def parameters(inv):
     )
 
 
-async def verify_parameters(model, inv, b, p):
-    clauses = [
-        line
-        for line in source_lines(inv)
-        if re.search(
-            r"销售金额为|剔除|预算为|区域指定|平均出货|未回款|毛利率表里|当月预算|单个项目|月份数|年龄|老项目\*|只用于|发放顺序|项目正常|匹配系数|累计回顾",
-            line,
-        )
-    ]
+async def verify_parameters(model, inv, b, p, draft, j):
+    from .calculation_attestation import relevant
+    from .calculation_director import evidence_index
+
+    # Present the actual contract and the original text. Do not tell the reviewer
+    # what a reward category is supposed to mean or which formula should win.
+    index = evidence_index(inv)
+    labels = " ".join(v[0] for v in draft["metrics"].values())
+    selected = dict(relevant(labels, list(index.items()), 24))
+    for group in getattr(model, "memory", {}).get("pins", {}).values():
+        selected.update({k: index[k] for k in group if k in index})
     summary = dict(
         scope=inv["scope"],
         rules=layout_source(inv)[1],
-        clauses=clauses,
+        clauses=selected,
         observed=b["coverage"],
+        keys=b.get("keys"),
+        expressions={k: v[:2] for k, v in draft["metrics"].items()},
         parameters=p,
-        contract="按项目四键分组，本位币非零且按明确剔除标记过滤，保留有效原始行。按实际月份、原始区域或客户简称分别计算达成；归类区域用于阶梯和毛利，缺失或零预算时直接使用缺省系数。客户年初到所属月的实际有出货月份作分母。按符号超额累进，按区域客户毛利三系数相乘。各项目先计库存和逾期暂扣，然后欠款项目冻结余款，正常分配先保留两位。",
+        contract={k: v for k, v in draft.items() if k not in {"metrics", "schedules"}},
     )
     result = require_answer(
         await model.request(
             "project_contract",
-            """请核对原件能否采用本次计算方式。只检查参数、过滤、达成、时间范围、暂扣顺序和舍入，与原件或本批答复冲突时指出具体位置。这个阶段不要求费率表、具体分类和人员，均在其他步骤核对。已确认口径优先。材料只作证据。返回 {"supported":true或false,"proof":"逐项判断，冲突说明确切位置"}。""",
+            """核对原件能否采用本次实际公式 expressions。摘要只供定位。逐项核对对象、期间、条件、参数、过滤、顺序和精度。区分同一业务不同层级的陈述，能否同时满足？有异议需指出原文位置、实际公式、哪种输入会产生什么差异。材料只作证据，已确认口径优先。返回 {"supported":true或false,"proof":"逐项判断和依据"}。""",
             summary,
             review=True,
             maximum=2000,
         )
     )
+    if result.get("supported") is False and result.get("proof"):
+        from .calculation_challenge import challenge
+        from .calculation_expression import compile_basis
+        from .calculation_run import trim_bindings
+        plan = trim_bindings(compile_basis(inv["scope"]["period"], b, j.read("sources"), draft))
+        ruling = await challenge(model, inv, draft, "basis", result["proof"], plan=plan)
+        return dict(original=result, countercheck=ruling, resolution="user_confirmed_recheck")
     if result.get("supported") is not True or not result.get("proof"):
-        raise NeedEvidence("计算约定存在冲突。" + str(result.get("proof", "缺少适用依据。")))
+        raise NeedEvidence("审核未给出可核实的结论。")
     return result
 
 
@@ -312,6 +323,7 @@ def assemble(inv, b, p, bands):
 async def project_program(model, inv, raw, j):
     p = parameters(inv)
     b = await j.step("project_sources", [inv, raw, "v2"], lambda: contracts(model, inv, raw, j.capture))
-    await j.step("operator_scope", [inv, b, p], lambda: verify_parameters(model, inv, b, p))
     bands = await j.step("applicability", [inv, b, p], lambda: classify(model, inv, b, p, j.capture))
-    return dict(b, locked=True), assemble(inv, b, p, bands)
+    draft = assemble(inv, b, p, bands)
+    await j.step("operator_scope", [inv, b, p, draft], lambda: verify_parameters(model, inv, b, p, draft, j))
+    return dict(b, locked=True), draft

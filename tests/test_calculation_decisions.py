@@ -7,6 +7,7 @@ import pytest
 
 from bonus_agent.calculation_contracts import InvalidReply, validate
 from bonus_agent.calculation_director import apply_revision, supervise
+from bonus_agent.calculation_dialog import WaitingForUser
 from bonus_agent.calculation_feedback import CheckedModel
 from bonus_agent.calculation_planner import binding_facts, repair_binding
 from bonus_agent.calculation_run import NeedEvidence, TrialFailure
@@ -177,6 +178,13 @@ def test_tool_reselection_after_wrong_grain_survives_restart(tmp_path, monkeypat
                   dict(plan, route="fixed", purpose="项目"), draft)
     host = Workflow(None, actor, tmp_path / "case", [file], inv["scope"])
     host._calculate = host.prepare
+    with pytest.raises(WaitingForUser) as ask:
+        run(supervise(host))
+    assert [x[0] for x in actor.calls] == ["agent_plan","bind","course_correct"]
+    assert not host.j.has("navigation")
+    with pytest.raises(WaitingForUser):
+        run(supervise(host))
+    host.model.dialogue.answer(ask.value.card["issue_id"],"accept")
     assert run(supervise(host))[-1]["verified"]
     assert [x[0] for x in actor.calls] == ["agent_plan","bind","course_correct","agent_plan","bind"]
     assert "recheck" in actor.calls[3][1]

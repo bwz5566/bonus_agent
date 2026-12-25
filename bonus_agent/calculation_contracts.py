@@ -110,6 +110,7 @@ declare("compute_metrics", metrics=dict, amount=str, digits=int)
 declare("lookup_columns", links=dict, proof=str)
 declare("bind_rates", map=dict)
 declare("project_contract", supported=bool, proof=str)
+declare("review_probe", reason=str, view=str, tests=list)
 declare("physical_classification", categories=dict, coefficients=dict, proof=str)
 declare("line_keys", links=list, joins=str)
 declare("line_inputs", where=str, fields=dict, metrics=dict)
@@ -606,6 +607,10 @@ def validate(node, answer, packet):
     if node == "evaluate_options":
         from .calculation_decisions import validate_choice
         return validate_choice(a, packet)
+    if node == "review_probe":
+        from .calculation_challenge import build_claims
+        build_claims(a, packet)
+        return
     if node.startswith(REVIEW):
         expect(
             a["version"] == packet["version"], "version", "核对的版本与当前计算结果不符，必须重新独立核对。"

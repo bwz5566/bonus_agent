@@ -38,6 +38,7 @@ def test_default_is_a_calculator(calc):
         "bonus_import",
         "bonus_inspect",
         "bonus_calculate",
+        "bonus_check_claims",
         "bonus_allocate",
         "bonus_read",
         "bonus_trace",

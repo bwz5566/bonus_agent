@@ -7,7 +7,6 @@ from collections import Counter
 
 from .calculation_author import context
 from .calculation_evidence import summarize
-from .calculation_obligations import source_lines
 from .calculation_run import NeedEvidence, fingerprint
 from .calculation_session import ReplyFormatError
 
@@ -27,43 +26,9 @@ async def verify_objections(model, inv, bundle, d, stage, review, save):
     issues = review.get("issues")
     if not isinstance(issues, list) or not 1 <= len(issues) <= 6:
         raise NeedEvidence("复核没有给出有限且可查证的争议清单。")
-    formulas = [[k, *value] for k, value in d["metrics"].items()]
-    rules = [s for s in source_lines(inv) if s]
-    history = []
-    for i, issue in enumerate(issues):
-        material = dict(
-            version=bundle["version"],
-            objection=issue,
-            facts=relevant(str(issue), rules, 9),
-            actual_expressions=relevant(str(issue), formulas, 6),
-            schedules=relevant(str(issue), list(d.get("schedules", {}).items()), 2),
-        )
-        if stage == "allocation":
-            material.update(roles=bundle["roles"], patterns=bundle["patterns"], sample=bundle["examples"])
-        result = await model.request(
-            "adjudicate_" + stage,
-            """独立检查实际公式和原文证据，回答算式本身是否必须改动。不能默认上一位审核者或编制者正确。若实际公式已覆盖争议或对方确认边界正确，写明原表达式片段，判定为"保留现有算式"。如问题成立，给出可复现反例，判定为"必须修改算式"。证据不足判定为"无法核实"。返回 {"action":"保留现有算式/必须修改算式/无法核实 三选一","evidence":"实际依据","quote":"从实际公式或规则中逐字摘录至少4个字符的连续片段"}。禁止在quote中拼接文本或加入省略号。不能单凭总额或审核者身份判断。""",
-            material,
-            review=True,
-            maximum=1900,
-        )
-        save(f"objection-check-{stage}-{i}", dict(material=material, decision=result))
-        text = result.get("quote")
-        sources = [str(x) for x in material["facts"]]
-        sources.extend(str(value) for row in material["actual_expressions"] for value in row)
-        sources.extend(str(x) for x in material["schedules"])
-        if stage == "allocation":
-            sources.extend([str(bundle["roles"]), str(bundle["patterns"])])
-        if (
-            result.get("action") != "保留现有算式"
-            or not result.get("evidence")
-            or not isinstance(text, str)
-            or len(text) < 4
-            or not any(text in s for s in sources)
-        ):
-            raise NeedEvidence(f"复核争议未解决，保留当前版本。{issue} 证据 {result.get('evidence')}")
-        history.append(result)
-    return history
+    from .calculation_challenge import challenge
+    return [await challenge(model, inv, d, stage, issue, result_id=bundle["result_id"],
+                            roles=bundle.get("roles")) for issue in issues]
 
 
 def sample(objects, limit=6):
@@ -117,7 +82,7 @@ async def independent(
         bundle["totals"] = receipt["totals"]
         bundle["actual"] = summarize(d, objects)
         focus = "总额版本。按原文分别核对期间覆盖与排除、聚合粒度、档位与分类、例外条件、金额和舍入。个人分配由后续独立步骤负责。"
-    bundle.update(checks=receipt["checks"], version=tag)
+    bundle.update(checks=receipt["checks"], version=tag, result_id=receipt["result_id"])
     spec = (
         """你是独立审核员。对本次 """
         + focus
@@ -176,6 +141,10 @@ async def independent(
             raise NeedEvidence("裁定后的复核版本或依据不完整。")
         review = response
     if review["verdict"] != "pass" or review.get("issues") != []:
+        if getattr(model, "dialogue", None):
+            model.dialogue.ask("独立复核", "复判后仍有未解决的异议，不能发布本版。",
+                               subject=[receipt["result_id"], review], details=dict(
+                                   issues=review.get("issues"), evidence=review.get("evidence")))
         raise NeedEvidence(str(review.get("issues") or review.get("verdict"))[:620])
     audit = dict(
         stage=stage,

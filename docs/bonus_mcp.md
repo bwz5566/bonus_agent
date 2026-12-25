@@ -28,6 +28,7 @@ bonus-mcp --data "$HOME/bonus_calculations" --port 18080
 | 计算 | `bonus_calculate` | 总额、原值、扣项、实际筛选条件、行数、结果编号 |
 | 分配 | `bonus_allocate` | 每人归属、待分配、尾差和新的分配版本 |
 | 追溯 | `bonus_read`、`bonus_trace` | 明细、排除行、规则来源、公式依赖、匹配行及单元格 |
+| 核实审核意见 | `bonus_check_claims` | 只读复算，逐项返回适用数、缺值数、差异数与实例 |
 | 对照 | `amount_reconcile`、`bonus_simulate` | 按舍入时点核对差额或试算不同费率 |
 | 导出 | `bonus_export` | 计算底稿摘要、字节数和分页下载信息 |
 
@@ -44,6 +45,9 @@ async def demo():
         assert spec["protocol"] == "bonus-calculator/1"
         total = await c.call("bonus_calculate", plan=spec["example"])
         assert total["total"] == "28.00"
+        check = await c.call("bonus_check_claims", result_id=total["result_id"],
+                             claims=[spec["claim_check"]["example"]])
+        assert check["status"] == "matched" and not check["reviewed"]
         # 只试算示例，不进行审批。正式工作按用户确认的范围进入人员分配。
         result = await c.call("bonus_allocate", basis_id=total["result_id"],
                               allocation=spec["allocation_example"])
@@ -71,6 +75,29 @@ asyncio.run(demo())
 - 返回 `invalid` 时查看错误类型、对象、来源位置、原始条件和问题字段。先验证反例，再修本阶段。修改计算依据会生成新编号。所有结果均有 `reviewed=false`。业务结论、待确认问题和用户授权在 Agent 侧处理。无相应算子时应明确报告能力缺口，不得给出假定的最终金额。
 - 结果分页从 offset=0 开始，到 next_offset 为 null 结束。有源数据引用的方案可用 `bonus_read(view="plan")` 顺序拼接 JSON 分片。单条明细超长时缩减字段，或改用底稿查看。
 - Excel 用于复核。对象、人员、分配及表达式按快照写入，汇总含 Excel 求和舍入公式和权威金额文本。超过 Excel 有效精度的数字按文本保留。复杂计算表达式保存在计算方案页，不能在 Excel 中通过改动源表自动重算整套规则。
+
+## 如何核实审核意见
+
+公共 MCP 有 11 个工具。调用同一协议的旧服务时，先检查 `bonus_capabilities.claim_check` 以及实际工具清单。只读核对接收 `plan` 或 `result_id` 其中一个。它复算原计划并返回证据，不存新结果，不调用模型。核对分配明细 `records` 或人员汇总 `people` 需要已有的分配结果。默认核对 `objects` 中的每个计算对象。
+
+每次可给出 1 到 12 项独立关系。以下是“单价是否漏乘”的一项核对，字段来自上面的虚构计划。
+
+```json
+{"id":"unit-price","source":"计件规则第 2 条，每件 3.5 元",
+ "actual":{"ref":"amount"},
+ "expected":{"op":"mul","args":[{"ref":"units"},{"num":"3.5"}]}}
+```
+
+`when` 可限定适用条件，省略时检查所有行。先由 Agent 根据本批原文推断待核对关系，再查实际算式。不得用待核对值本身或参考答案作预期值。计算器验证数值关系，原文的真实性、适用期间、条件是否充分由 Agent 与使用者核实。
+
+| 返回值 | Agent 应向用户说明的内容 |
+|---|---|
+| `matched` | 在哪些记录中没有发现这项差异。审核仍需判断核对关系是否切中疑点 |
+| `counterexample` | 差异记录数、示例对象、实际值、预期值及可算出的差额 |
+| `not_covered` | 缺哪些值或没有哪些适用对象。不能据此判定审核错误 |
+| `invalid` | 工具哪个输入或表达式不可用，本次没有得到有效核实结果 |
+
+调用方收到 `interaction`、协议错误或业务异议时，应立即通知使用者并保留上下文。用 `issue_id` 标记问题，显示来源、影响和例子。仅进行只读核实，请本人确认后再修订、重试或继续。服务本身不会发起聊天，也不记用户同意。接入示例见 [Open WebUI](openwebui_agent.md)。
 
 ## 从旧服务迁移
 

@@ -10,7 +10,7 @@ from .calculation_contracts import InvalidReply, REVIEW, SCHEMAS, validate
 from .calculation_run import NeedEvidence, TrialFailure
 from .calculation_session import ReplyFormatError
 
-CONTRACT_VERSION = "agent-deliberation-3"
+CONTRACT_VERSION = "user-reviewed-claims-4"
 MAX_ANSWERS = 3
 
 
@@ -35,6 +35,8 @@ def describe(node):
     """Use the same task vocabulary in all pause and repair messages."""
     if node == "evaluate_options":
         return "按原件比较候选方案"
+    if node == "review_probe":
+        return "核实审核意见"
     if node in {"agent_plan", "semantic_checks", "course_correct"}:
         return {"agent_plan": "核算规划", "semantic_checks": "原文与算例验证", "course_correct": "错误归因"}[node]
     if node.startswith(REVIEW):
@@ -115,6 +117,8 @@ class CheckedModel:
         self.journal = journal
         self.memory = {}
         self.refocus = {}
+        self.dialogue = None
+        self.client = None
 
     async def request(self, node, instruction, packet, **options):
         if node not in SCHEMAS:
@@ -137,7 +141,25 @@ class CheckedModel:
             if options["think"]:
                 options["maximum"] = min(65536, options.get("maximum", 8192) + 8192)
         request_id = digest([CONTRACT_VERSION, node, instruction, original, options])
+        self.last_node = node
         entry = "validation-" + request_id
+        # Resume the exact challenged reply rather than asking again until the
+        # objection disappears. A different version or packet gets a new key.
+        saved_reply = "verified-response-" + request_id
+        if self.dialogue and self.dialogue.pending():
+            raise NeedEvidence("已收到更正，请使用更正后的版本。")
+        if self.dialogue and self.journal.has(saved_reply):
+            cached = self.journal.checked(saved_reply, request_id)
+            decision(node, cached)
+            validate(node, cached, original)
+            return cached
+        if self.dialogue and isinstance(original, dict) and not node.startswith(REVIEW):
+            diagnostic = next((original[k] for k in ("problem", "error", "feedback", "correct")
+                               if original.get(k)), None)
+            if diagnostic:
+                self.dialogue.ask(describe(node), str(diagnostic)[:700], subject=request_id,
+                                  details=dict(failed=original.get("failed")),
+                                  suggestion="保留原始依据，针对当前问题修改并重新检验")
         history = []
         if self.journal.has(entry):
             record = self.journal.read(entry)
@@ -164,7 +186,20 @@ class CheckedModel:
         prompt = base
         proposal = None
         target = ""
-        if history:
+        def confirm_repair(patch, reason):
+            self.dialogue.ask(
+                describe(node), reason, subject=[request_id, history, digest(patch)],
+                suggestion="保留其他字段，只修正这一项并核对" if patch["target"] else "根据原文重新核对这一步",
+                details=dict(field=patch["target"], attempt=len(history)),
+            )
+
+        if history and self.dialogue:
+            patch = self.journal.checked("patch-" + request_id + "-" + str(len(history)), [request_id, history])
+            confirm_repair(patch, record["reason"])
+            target, proposal = patch["target"], patch["proposal"]
+            current = fix_packet(node, original, InvalidReply(target, record["reason"]), proposal)
+            prompt = patch["prompt"]
+        elif history:
             current = dict(task=original, previous_error=record["reason"])
             prompt += " 上次此步骤未通过校验，结合 previous_error 重新核对本步，不修改其他步骤。"
         while len(history) < MAX_ANSWERS:
@@ -174,7 +209,19 @@ class CheckedModel:
                 # provider, budget ledger and stop signal. Never catch transport errors.
                 once = getattr(self.model, "request_once", self.model.request)
                 raw = await once(node, prompt, copy.deepcopy(current), **options)
-                decision(node, raw)
+                try:
+                    decision(node, raw)
+                except NeedEvidence as exc:
+                    if self.dialogue:
+                        self.dialogue.ask(
+                            describe(node), str(exc), subject=request_id,
+                            details=dict(
+                                location=raw.get("source") or raw.get("location"),
+                                example=raw.get("example"),
+                                impact=raw.get("impact") or "缺少明确依据，尚未采用这个答复。",
+                            ),
+                        )
+                    raise
                 try:
                     digest(raw)
                 except (ValueError, TypeError, RecursionError) as exc:
@@ -200,6 +247,12 @@ class CheckedModel:
             else:
                 if history:
                     log("corrected")
+                if self.dialogue and (
+                    not node.startswith(REVIEW) or proposal["verdict"] == "revise"
+                ):
+                    async def remember():
+                        return proposal
+                    await self.journal.step(saved_reply, request_id, remember)
                 return proposal
 
             reason = str(issue)[:460]
@@ -238,7 +291,6 @@ class CheckedModel:
                                        {"stage": node}, owners=owners,
                                        identity=["format", node, issue.field, signature])
                 raise NeedEvidence(problem + " 请核对本步对应的原文或字段，未改写其他步骤。")
-            log("rejected", reason)
             # A review for another version needs a new review, never a patched version number.
             targeted = (
                 isinstance(proposal, dict)
@@ -255,6 +307,15 @@ class CheckedModel:
                 prompt += f" 只返回一个 JSON 对象，唯一字段为 {target}，给出该字段的完整修订值。其他字段由程序保留。"
             else:
                 prompt += " 请根据本次原件重新独立核对，返回本步骤完整结果。不能仅改版本号或删除异议。"
+            if self.dialogue:
+                async def preserve():
+                    return dict(target=target, proposal=proposal if target else None, prompt=prompt)
+                patch = await self.journal.step("patch-" + request_id + "-" + str(len(history)),
+                                                [request_id, history], preserve)
+                log("rejected", reason)
+                confirm_repair(patch, reason)
+            else:
+                log("rejected", reason)
             notify = getattr(self.model, "on_tick", None)
             if notify:
                 notify(node=node, event="output_correction", attempt=len(history), field=target)
