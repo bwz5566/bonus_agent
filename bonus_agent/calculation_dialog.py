@@ -45,6 +45,12 @@ def present(card):
         if pos >= len(comparisons) or not isinstance(comparisons[pos], dict):
             continue
         r = comparisons[pos]
+        if details.get("view") == "bindings" and r.get("location"):
+            lines.append(f"原表回读　{r['location']}，实际表头为「{r.get('actual')}」，"
+                         f"应为「{r.get('expected')}」。此项只核对选列。")
+            if r.get("observed") is not None and r["observed"] != r.get("actual"):
+                lines.append(f"首次读取的表头为「{r['observed']}」，与本次回读不一致。")
+            continue
         if not {"tested", "mismatched", "missing"} <= r.keys():
             continue
         lines.append(f"实测　适用 {r['tested']} 条，差异 {r['mismatched']} 条，缺值 {r['missing']} 条。")

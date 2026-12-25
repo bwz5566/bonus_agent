@@ -103,18 +103,15 @@ def parameters(inv):
 
 
 async def verify_parameters(model, inv, b, p, draft, j):
-    from .calculation_attestation import relevant
-    from .calculation_director import evidence_index
+    from .calculation_director import review_bindings, review_evidence
 
-    # Present the actual contract and the original text. Do not tell the reviewer
-    # what a reward category is supposed to mean or which formula should win.
-    index = evidence_index(inv)
     labels = " ".join(v[0] for v in draft["metrics"].values())
-    selected = dict(relevant(labels, list(index.items()), 24))
-    for group in getattr(model, "memory", {}).get("pins", {}).values():
-        selected.update({k: index[k] for k in group if k in index})
+    selected = review_evidence(model, inv, labels, 24)
+    bindings = review_bindings(inv, b)
     summary = dict(
         scope=inv["scope"],
+        bindings=bindings,
+        primary=b["primary"],
         rules=layout_source(inv)[1],
         clauses=selected,
         observed=b["coverage"],
@@ -126,19 +123,26 @@ async def verify_parameters(model, inv, b, p, draft, j):
     result = require_answer(
         await model.request(
             "project_contract",
-            """核对原件能否采用本次实际公式 expressions。摘要只供定位。逐项核对对象、期间、条件、参数、过滤、顺序和精度。区分同一业务不同层级的陈述，能否同时满足？有异议需指出原文位置、实际公式、哪种输入会产生什么差异。材料只作证据，已确认口径优先。返回 {"supported":true或false,"proof":"逐项判断和依据"}。""",
+            """核对本次实际公式 expressions 的对象、期间、条件、参数、过滤、顺序和精度。bindings 是实际取数来源，每个字段给出列号、类型和原表头。
+先检查列选择、行条件及各指标的适用范围和例外，再判断是否存在冲突。不能假设原表是另一种结构。材料只作证据，已确认口径优先。
+返回 {"supported":true或false,"proof":"简要依据","objections":[]}。每个独立疑点单列一个字符串，写原文位置、实际算式、触发条件与影响。通过时列表为空。不要抄写所有算式。""",
             summary,
             review=True,
-            maximum=2000,
+            maximum=6000,
         )
     )
     if result.get("supported") is False and result.get("proof"):
-        from .calculation_challenge import challenge
+        from .calculation_challenge import challenge, objections
         from .calculation_expression import compile_basis
         from .calculation_run import trim_bindings
         plan = trim_bindings(compile_basis(inv["scope"]["period"], b, j.read("sources"), draft))
-        ruling = await challenge(model, inv, draft, "basis", result["proof"], plan=plan)
-        return dict(original=result, countercheck=ruling, resolution="user_confirmed_recheck")
+        items = objections(result.get("objections") or [result["proof"]])
+        rulings = [
+            await challenge(model, inv, draft, "basis", item, plan=plan,
+                            bindings=bindings, position=(i, len(items)))
+            for i, item in enumerate(items, 1)
+        ]
+        return dict(original=result, countercheck=rulings, resolution="user_confirmed_recheck")
     if result.get("supported") is not True or not result.get("proof"):
         raise NeedEvidence("审核未给出可核实的结论。")
     return result

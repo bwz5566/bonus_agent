@@ -11,7 +11,7 @@ from pathlib import Path
 from tempfile import NamedTemporaryFile
 
 from bonus_core.calculator.program import compute, distribute
-from bonus_core.calculator.tables import read_tables, require
+from bonus_core.calculator.tables import column_spec, read_tables, require, source_columns
 
 
 def wire(x):
@@ -201,6 +201,29 @@ class Snapshots:
         obj = self._snapshot(result_id)
         return obj, (self._snapshot(obj["summary"]["basis_id"]) if "allocation" in obj else obj)
 
+    def _bindings(self, root, state):
+        """Expose selected file columns only. Read from the same immutable inputs as compute."""
+        fetch = self._inputs()
+        for stage, plan in (("basis", root["plan"]), ("allocation", state.get("allocation", {}))):
+            for name, spec in plan.get("tables", {}).items():
+                for i, part in enumerate(spec.get("parts", [spec]), 1):
+                    if "source_id" not in part:
+                        continue
+                    source = fetch(part["source_id"])
+                    sheet = part["sheet"]
+                    rows = source["sheets"][sheet]
+                    fields = {k: column_spec(f) for k, f in part["fields"].items()}
+                    start, end, positions = source_columns(name, part, fields, rows)
+                    header = part.get("header", 1)
+                    titles = rows[header - 1] if header else []
+                    for field, index in positions.items():
+                        yield dict(
+                            stage=stage, table=name, part=i, source_id=part["source_id"], file=source["name"],
+                            sheet=sheet, header_row=header, start=start, end=end, field=field,
+                            column=index + 1, title=titles[index] if index < len(titles) else None,
+                            kind=fields[field]["kind"], unit=fields[field].get("unit", "raw"),
+                        )
+
     def read(self, result_id, view, offset, limit):
         from copy import deepcopy
 
@@ -216,6 +239,10 @@ class Snapshots:
         state, root = self._pair(result_id)
         if view == "summary":
             return dict(state["summary"], result_id=result_id)
+        if view == "bindings":
+            # Do not reuse a cached projection if an original file has disappeared.
+            return dict(result_id=result_id, view=view, reviewed=False,
+                        **page(list(self._bindings(root, state)), offset, limit))
         basis = root["basis"]
         if view == "objects":
             rows = [

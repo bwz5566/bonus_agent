@@ -134,7 +134,9 @@ def conversation(client, session, root, files, scope, decorative, *, issue=None,
                 raise NeedEvidence("当前版本没有这条待确认问题，不能重复提交。")
             return host
         card = host.j.read("interaction")
-        context = f"针对「{card['stage']}」问题 {card['problem'][:500]}，经办人确认采用 {revision['note']}"
+        # Preserve the question in its original journal. Do not present the
+        # reviewer's unverified claim as part of the operator's statement.
+        context = f"「{card['stage']}」问题 {revision['issue_id'][:12]} 经办人答复：{revision['note']}"
         scope = dict(scope, answer=(str(scope.get("answer", "")) + "\n" + context).strip())
         folder = Path(root) / "versions" / fingerprint([dialogue.context, revision])
 
@@ -149,7 +151,8 @@ async def execute(args):
         print(json.dumps(kw, ensure_ascii=False), file=sys.stderr, flush=True)
 
     session = DeepSeekSession(
-        meter, str(root), load_config(), on_tick=progress, stop=lambda: (root / "STOP").exists()
+        meter, str(root), load_config(), on_tick=progress, stop=lambda: (root / "STOP").exists(),
+        retry_format_once=getattr(args, "retry_format_once", False),
     )
     async with MCPTransport(args.url, allow_lan=args.allow_lan, timeout=args.timeout) as c:
         try:
@@ -201,6 +204,8 @@ def main():
     parser.add_argument("--timeout", type=float, default=600, help="单次 MCP 操作超时秒数")
     parser.add_argument("--ledger", help="多个批次共用的用量账本路径")
     parser.add_argument("--limit", type=int, required=True, help="模型累计 token 上限")
+    parser.add_argument("--retry-format-once", action="store_true",
+                        help="仅在获得授权时使用。通知后自动重试一次截断或 JSON 语法错误，不代答业务问题。")
     parser.add_argument("--confirm", help="明确确认预核算版本并要求计算人员，填写完整 basis_id")
     parser.add_argument("--issue", help="本次待答复的完整 issue_id")
     parser.add_argument("--choice", choices=("accept", "amend", "pause"), help="采纳建议、补充或暂停")

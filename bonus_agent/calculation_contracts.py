@@ -595,6 +595,11 @@ def validate(node, answer, packet):
         expect(text(a["binding_error"]), "binding_error", "请说明需要修订的字段和来源。")
         return
     need(a, SCHEMAS[node])
+    if node == "project_contract" and "objections" in a:
+        items = a["objections"]
+        expect(type(items) is list and all(text(v) for v in items),
+               "objections", "请把各项异议分别列为非空文字。")
+        expect(not a["supported"] or not items, "objections", "仍有审核异议，不能判定通过。")
     if node == "agent_plan":
         from .calculation_director import validate_plan
         return validate_plan(a, packet)

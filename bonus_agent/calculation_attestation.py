@@ -26,9 +26,11 @@ async def verify_objections(model, inv, bundle, d, stage, review, save):
     issues = review.get("issues")
     if not isinstance(issues, list) or not 1 <= len(issues) <= 6:
         raise NeedEvidence("复核没有给出有限且可查证的争议清单。")
-    from .calculation_challenge import challenge
+    from .calculation_challenge import challenge, objections
+    items = objections(issues)
     return [await challenge(model, inv, d, stage, issue, result_id=bundle["result_id"],
-                            roles=bundle.get("roles")) for issue in issues]
+                            roles=bundle.get("roles"), bindings=bundle["bindings"], position=(i, len(items)))
+            for i, issue in enumerate(items, 1)]
 
 
 def sample(objects, limit=6):
@@ -60,8 +62,10 @@ async def independent(
         raise NeedEvidence("计算范围与回执不符。")
     stage = receipt["stage"]
     tag = receipt["result_id"][:16]
+    from .calculation_director import review_bindings
     bundle = context(inv, b)
     bundle.pop("tables", None)
+    bundle["bindings"] = review_bindings(inv, b)
     if stage == "allocation":
         if not allocation or len(records) != receipt["distribution"]["checks"]["role_rows"]:
             raise NeedEvidence("名单不完整。")
@@ -120,6 +124,7 @@ async def independent(
             scope=inv["scope"],
             initial=review,
             decisions=adjudication,
+            bindings=bundle["bindings"],
             expressions={k: v[:2] for k, v in d["metrics"].items()},
             checks=receipt["checks"],
         )

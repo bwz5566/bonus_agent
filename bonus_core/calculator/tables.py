@@ -145,6 +145,33 @@ def value_of(value, spec):
     return n.value
 
 
+def source_columns(ds, spec, fields, rows):
+    """Resolve a workbook schema once, for execution and read-only inspection."""
+    header = spec.get("header", 1)
+    start = spec.get("start", header + 1)
+    end = spec.get("end", len(rows))
+    require(
+        all(type(x) is int for x in (header, start, end)) and 0 <= header < start <= end <= len(rows),
+        f"{ds} 指定行区间无效，请核对表头、起止行及实际行数 {len(rows)}。",
+    )
+    titles = rows[header - 1] if header else []
+    positions = {}
+    for k, f in fields.items():
+        col = f.get("column", k)
+        if type(col) is int and 1 <= col <= 16384:
+            positions[k] = col - 1
+        else:
+            require(
+                isinstance(col, str) and titles.count(col) == 1,
+                f"{ds} 在表头第 {header} 行找不到唯一列 {col}，同名列请用从 1 开始的列号。",
+                dataset=ds,
+            )
+            positions[k] = titles.index(col)
+    width = max(map(len, rows))
+    require(all(i < width for i in positions.values()), f"{ds} 指定列超出实际宽度。")
+    return start, end, positions
+
+
 def physical_rows(ds, spec, fields, fetch):
     if "result_id" in spec:
         require(
@@ -168,28 +195,7 @@ def physical_rows(ds, spec, fields, fetch):
     sheet = spec["sheet"]
     rows = source["sheets"].get(sheet)
     require(rows is not None, f"{ds} 找不到工作表 {sheet}，请核对原表。")
-    header = spec.get("header", 1)
-    start = spec.get("start", header + 1)
-    end = spec.get("end", len(rows))
-    require(
-        all(type(x) is int for x in (header, start, end)) and 0 <= header < start <= end <= len(rows),
-        f"{ds} 指定行区间无效，请核对表头、起止行及实际行数 {len(rows)}。",
-    )
-    titles = rows[header - 1] if header else []
-    positions = {}
-    for k, f in fields.items():
-        col = f.get("column", k)
-        if type(col) is int and 1 <= col <= 16384:
-            positions[k] = col - 1
-        else:
-            require(
-                isinstance(col, str) and titles.count(col) == 1,
-                f"{ds} 在表头第 {header} 行找不到唯一列 {col}，同名列请用从 1 开始的列号。",
-                dataset=ds,
-            )
-            positions[k] = titles.index(col)
-    width = max(map(len, rows))
-    require(all(i < width for i in positions.values()), f"{ds} 指定列超出实际宽度。")
+    start, end, positions = source_columns(ds, spec, fields, rows)
     for pos in range(start, end + 1):
         row = rows[pos - 1]
         if all(v in ("", None) for v in row):

@@ -19,16 +19,16 @@ def strict_object(content):
     """Never let the JSON decoder silently overwrite a duplicate field."""
     from .llm import LLMError, model_json_decoder
 
-    if not isinstance(content, str):
-        raise ReplyFormatError("模型未返回 JSON 文本。")
+    if not isinstance(content, str) or not content.strip():
+        raise ReplyFormatError("模型未返回 JSON 文本。", kind="empty_content")
     try:
         value = model_json_decoder().decode(content)
     except json.JSONDecodeError:
         raise
     except (LLMError, RecursionError, ValueError) as exc:
-        raise ReplyFormatError("模型 JSON 字段重复、数值或嵌套层级无效。") from exc
+        raise ReplyFormatError("模型 JSON 字段重复、数值或嵌套层级无效。", kind="invalid_object") from exc
     if not isinstance(value, dict):
-        raise ReplyFormatError("模型未返回对象。")
+        raise ReplyFormatError("模型未返回对象。", kind="non_object")
     return value
 
 
@@ -107,7 +107,7 @@ class Meter:
 class DeepSeekSession:
     """No SDK retries or third-party fallbacks. Model config stays on the host."""
 
-    def __init__(self, meter, run, config, *, on_tick=None, stop=None):
+    def __init__(self, meter, run, config, *, on_tick=None, stop=None, retry_format_once=False):
         from bonus_agent.llm import LLM
 
         flash = LLM.from_config("deepseek-flash", config, "deepseek-v4-pro")
@@ -123,6 +123,7 @@ class DeepSeekSession:
         self.meter = meter
         self.run = run
         self.on_tick = on_tick or (lambda **kwargs: None)
+        self.retry_format_once = retry_format_once is True and on_tick is not None
         self.stop = stop or (lambda: False)
         self.interactive = False
 
@@ -131,11 +132,11 @@ class DeepSeekSession:
         return await self._once(node, instruction, packet, review, maximum, think)
 
     async def request(self, node, instruction, packet, *, review=False, maximum=8192, think=False):
-        for attempt in range(3):
+        for attempt in range(2):
             try:
                 return await self._once(node, instruction, packet, review, maximum, think)
             except (json.JSONDecodeError, ReplyFormatError) as exc:
-                if attempt == 2 or isinstance(exc, ReplyFormatError):
+                if attempt or isinstance(exc, ReplyFormatError) or getattr(self, "interactive", False):
                     raise
                 instruction += (
                     f" 上一轮 {str(exc)[:100]}。请缩短并返回一个紧凑的合法对象。禁止输出多个 JSON 或 Markdown。"
@@ -177,6 +178,8 @@ class DeepSeekSession:
                 seq = self.meter.reserve(self.run, node, provider.model, body)
                 t = time.monotonic()
                 usage = None
+                choices = None
+                finish = None
                 receipt = ""
                 unsent = False
                 try:
@@ -195,6 +198,10 @@ class DeepSeekSession:
                     data = res.json()
                     usage = data.get("usage")
                     receipt = data.get("id", "")
+                    choices = data.get("choices")
+                    if isinstance(choices, list) and choices and isinstance(choices[0], dict):
+                        end = choices[0].get("finish_reason")
+                        finish = end if end in ("length", "stop", "content_filter") else "other"
                 except (httpx.ConnectError, httpx.ConnectTimeout, httpx.PoolTimeout):
                     unsent = True
                 finally:
@@ -206,19 +213,22 @@ class DeepSeekSession:
                         event="unsent" if unsent else "done",
                         used=used,
                         seconds=round(seconds, 2),
+                        finish_reason=finish,
+                        prompt_tokens=usage.get("prompt_tokens") if usage else None,
+                        completion_tokens=usage.get("completion_tokens") if usage else None,
+                        max_tokens=maximum,
                     )
                 if not unsent:
-                    choices = data.get("choices")
                     if not isinstance(choices, list) or not choices or not isinstance(choices[0], dict):
-                        raise ReplyFormatError("模型未返回可用选项。")
+                        raise ReplyFormatError("模型未返回可用选项。", kind="no_choices")
                     choice = choices[0]
                     if choice.get("finish_reason") == "length":
-                        raise ReplyFormatError("模型回答中断或超长，需拆小任务。")
+                        raise ReplyFormatError("模型回复达到输出上限。", kind="length")
                     if choice.get("finish_reason") != "stop":
                         raise SessionStop("接口未正常结束回复，未采用结果。")
                     message = choice.get("message")
                     if not isinstance(message, dict):
-                        raise ReplyFormatError("模型未返回消息。")
+                        raise ReplyFormatError("模型未返回消息。", kind="no_message")
                     return strict_object(message.get("content"))
             if getattr(self, "interactive", False):
                 raise SessionStop("连接未建立，本次请求没有发出。请确认是否重新连接。")
@@ -228,4 +238,6 @@ class DeepSeekSession:
 
 
 class ReplyFormatError(ValueError):
-    pass
+    def __init__(self, message, *, kind="unreadable"):
+        self.kind = kind
+        super().__init__(message)

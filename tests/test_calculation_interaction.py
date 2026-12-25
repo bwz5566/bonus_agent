@@ -206,13 +206,108 @@ def test_counterexample_and_missing_coverage_cannot_be_overridden(
     with pytest.raises(NeedEvidence):
         conversation(*args, issue=card["issue_id"], choice="accept")
     revision = conversation(*args, issue=card["issue_id"], choice="amend", note="按验收工时")
-    assert "按验收工时" in revision.scope["answer"]
+    assert "按验收工时" in revision.scope["answer"] and "怀疑只计白班" not in revision.scope["answer"]
     assert revision.j.root != host.j.root and not revision.j.has("sources")
     assert conversation(*args).j.root == revision.j.root
     assert host.j.has("interaction") and not revision.j.has("local-confirmation")
     args[3][0].write_text("changed")
     with pytest.raises(NeedEvidence):
         conversation(*args)
+
+
+def test_agent_review_can_read_bound_columns_for_merged_reordered_sheets(calc):
+    from bonus_agent.calculation_agent import CalculationAgent
+
+    cap = calc.call("bonus_capabilities")
+    assert cap["source_columns"]["view"] == "bindings"
+    plan = cap["example"]
+    sources, parts = [], []
+    for name, raw, col in [
+        ("day.csv", b"report\nunit,other,hours\nA,900,4\n", 3),
+        ("night.csv", b"report\nhours,unit,other\n2,B,800\n", 1),
+    ]:
+        rec = calc.call("bonus_import", name=name, content_base64=base64.b64encode(raw).decode())
+        sources.append(rec)
+        parts.append(dict(source_id=rec["source_id"], sheet="CSV", header=2, fields={
+            "unit": "text", "score": dict(kind="number", column=col),
+        }))
+    plan["tables"]["t"] = dict(parts=parts)
+
+    async def author(_, packet):
+        return dict(plan=plan)
+
+    async def reviewer(_, packet):
+        data = packet["observations"][0]["data"]
+        assert data["view"] == "bindings" and data["count"] == len(data["items"]) == 4
+        assert [(v["part"], v["column"], v["title"]) for v in data["items"] if v["field"]=="score"] == [
+            (1, 3, "hours"), (2, 1, "hours")
+        ]
+        assert all(v["header_row"] == 2 and v["start"] == v["end"] == 3 for v in data["items"])
+        assert all(v["title"] != "other" for v in data["items"])
+        return dict(verdict="pass", result_id=packet["result"]["result_id"], evidence="已按工时列核对")
+
+    agent = CalculationAgent(Calls(calc), author, reviewer)
+    receipt = run(agent.basis("按工时乘单价", sources))["result"]
+    assert receipt["total"] == "21.00"
+    rid = receipt["result_id"]
+    first = calc.call("bonus_read", result_id=rid, view="bindings", limit=1)
+    assert first["next_offset"] == 1 and first["reviewed"] is False
+    assert calc.call("bonus_read", result_id=rid) == receipt
+    allocation = cap["allocation_example"]
+    members = allocation["tables"]["members"]
+    members.pop("rows")
+    people = calc.call("bonus_import", name="roster.csv", content_base64=base64.b64encode(
+        b"group,id,part\nA,E1,100%\nB,E2,100%\n").decode())
+    members.update(source_id=people["source_id"], sheet="CSV")
+    child = calc.call("bonus_allocate", basis_id=rid, allocation=allocation)
+    assert child["status"] == "calculated"
+    selected = calc.call("bonus_read", result_id=child["result_id"], view="bindings")["items"]
+    assert len(selected) == 7 and len([r for r in selected if r["stage"] == "allocation"]) == 3
+
+
+@pytest.mark.parametrize("automatic", [True, False])
+def test_format_retry_opt_in_cannot_auto_answer_an_objection(tmp_path, automatic):
+    import json
+
+    class Model(Actor):
+        retry_format_once = automatic
+        async def request(self, *args, **kwargs):
+            self.calls.append(args[0])
+            if len(self.calls) == 1:
+                raise json.JSONDecodeError("malformed", "{}", 1)
+            assert self.events[0]["event"] == "issue_detected"
+            return {"question": "用签收日还是发货日？", "source": "订单表第 2 行"}
+
+    doc = tmp_path / "orders.md"
+    doc.write_text("按期结算", encoding="utf8")
+    model = Model()
+    args = (None, model, tmp_path / "orders", [doc], {"period": "2030Q1"}, [])
+    with pytest.raises(WaitingForUser) as err:
+        run(conversation(*args).model.request("project_contract", "test", {}))
+    card = err.value.card
+    if automatic:
+        assert "签收日" in card["message"] and "accept" not in card["choices"]
+        assert len(model.calls) == 2
+    else:
+        assert card["details"]["format_error"] == "malformed_json" and len(model.calls) == 1
+    with pytest.raises(WaitingForUser):
+        conversation(*args)
+    assert len(model.calls) == (2 if automatic else 1)
+
+
+def test_adjacent_policy_is_available_without_crossing_into_another_file():
+    from bonus_agent.calculation_director import review_evidence
+    from bonus_agent.calculation_challenge import objections
+
+    inv = dict(documents={"p.txt": "累计工时计算\n夜间不参与", "q.txt": "无关信息"},
+               sheets={}, scope={"answer": "按当班记录"})
+    chosen = review_evidence(None, inv, "累计工时计算", 1)
+    assert [r["text"] for r in chosen.values()] == ["累计工时计算", "夜间不参与", "按当班记录"]
+    issues = objections(["核对如下\n1. 单价1.5元\n2. 工时口径\n3. 日期归属\n4. 其他"])
+    assert len(issues) == 4 and "1.5元" in issues[0]
+    assert objections(["1.5 元\n2.5 元"]) == ["1.5 元\n2.5 元"]
+    with pytest.raises(InvalidReply):
+        validate("project_contract", dict(supported=True, proof="ok", objections=["有异议"]), {})
 
 
 def test_review_probes_must_cite_supplied_text_and_reject_unknown_aliases():
@@ -556,3 +651,142 @@ def test_business_question_keeps_user_visible_source_example_and_impact(tmp_path
     card = error.value.card
     assert "accept" not in card["choices"]
     assert all(text in card["message"] for text in ["用哪天", "第 9 行", "影响两单", "一单跨月"])
+
+
+def test_review_keeps_bound_headers_and_asks_about_each_objection(tmp_path, calc, monkeypatch):
+    args, h, verify = scenario(tmp_path, calc, monkeypatch)
+    _, probe, keep = list(args[1].answers)
+    heading = dict(view="bindings", reason="回读工时表头", tests=[
+        dict(ref="R1", quote="白班和夜班", table="work", part=1, field="night", expected="night")
+    ])
+    basis = dict(supported=False, proof="两项疑点", objections=["取错班别列", "两班汇总有遗漏"])
+    args[1].answers = iter([basis, heading, dict(keep, quote="白班和夜班"), probe, keep])
+    with pytest.raises(WaitingForUser) as first:
+        verify(h)
+    card = first.value.card
+    assert "取错班别列" in card["message"] and "两班汇总有遗漏" not in card["message"]
+    assert all(s in card["message"] for s in ("time.csv", "night", "第 2 列"))
+    assert args[0].calls == ["bonus_inspect"]
+    for _, packet in args[1].calls:
+        assert packet["bindings"]["work"][0]["columns"]["night"] == [2, "number", "night"]
+    h = conversation(*args, issue=card["issue_id"], choice="accept")
+    with pytest.raises(WaitingForUser) as second:
+        verify(h)
+    other = second.value.card
+    assert card["issue_id"] != other["issue_id"] and "两班汇总有遗漏" in other["message"]
+    assert args[0].calls == ["bonus_inspect", "bonus_check_claims"]
+    with pytest.raises(NeedEvidence):
+        conversation(*args, issue=card["issue_id"], choice="accept")
+    done = verify(conversation(*args, issue=other["issue_id"], choice="accept"))
+    assert len(done["countercheck"]) == 2 and len(args[1].calls) == 5
+    assert len(args[0].calls) == 2 and not h.j.has("local-confirmation")
+
+
+def test_wrong_header_cannot_be_confirmed_as_a_numeric_check(tmp_path, calc, monkeypatch):
+    args, h, verify = scenario(tmp_path, calc, monkeypatch)
+    args[1].answers = iter([
+        dict(supported=False, proof="取错列"),
+        dict(view="bindings", reason="核对晚班", tests=[
+            dict(ref="R1", quote="白班和夜班", table="work", part=1, field="day", expected="night")
+        ]),
+    ])
+    with pytest.raises(WaitingForUser) as err:
+        verify(h)
+    card = err.value.card
+    assert args[0].calls == ["bonus_inspect"]
+    assert "accept" not in card["choices"]
+    assert card["details"]["comparisons"][0]["status"] == "counterexample"
+
+
+def test_format_failures_do_not_mean_a_repeated_business_choice(tmp_path):
+    import json
+    from bonus_agent.calculation_session import ReplyFormatError
+
+    class Broken(Actor):
+        async def request(self, node, prompt, packet, **opts):
+            self.calls.append(opts)
+            if len(self.calls) == 1:
+                raise ReplyFormatError("输出中断", kind="length")
+            raise json.JSONDecodeError("invalid", "private unrelated business data", 3)
+
+    source = tmp_path / "note.txt"
+    source.write_text("规则")
+    args = (None, Broken(), tmp_path / "work", [source], dict(period="2030Q1"), [])
+    def query(host):
+        return run(host.model.request("review_probe", "test", {}, maximum=4096, review=True, think=True))
+    with pytest.raises(WaitingForUser) as first:
+        query(conversation(*args))
+    card = first.value.card
+    assert card["details"]["format_error"] == "length"
+    assert "上限" in card["message"]
+    with pytest.raises(NeedEvidence, match="格式") as err:
+        query(conversation(*args, issue=card["issue_id"], choice="accept"))
+    assert "相同的错误选项" not in str(err.value)
+    assert len(args[1].calls) == 2 and args[1].calls[1]["maximum"] > args[1].calls[0]["maximum"]
+    data = next(args[2].glob("validation-*.json")).read_text("utf8")
+    assert "private" not in data
+    assert [r["format_error"] for r in json.loads(data)["rejections"]] == ["length", "malformed_json"]
+    with pytest.raises(NeedEvidence):
+        query(conversation(*args))
+    assert len(args[1].calls) == 2
+
+
+def test_interrupted_automatic_retry_cannot_send_a_third_request(tmp_path):
+    import json
+    from bonus_agent.calculation_session import SessionStop
+
+    class CutOff(Actor):
+        retry_format_once = True
+        async def request(self, *args, **kwargs):
+            self.calls.append(args[0])
+            if len(self.calls) == 1:
+                raise json.JSONDecodeError("invalid", "input", 0)
+            raise SessionStop("没有收到用量回执")
+
+    guide = tmp_path / "schedule.txt"
+    guide.write_text("ticket", encoding="utf8")
+    ai = CutOff()
+    def execute():
+        h = conversation(None, ai, tmp_path / "work", [guide], {"period": "2030Q1"}, [])
+        return run(h.model.request("project_contract", "review", {}))
+
+    with pytest.raises(SessionStop):
+        execute()
+    with pytest.raises(NeedEvidence, match="不能自动再发"):
+        execute()
+    assert len(ai.calls) == 2
+
+
+def test_explicit_truncation_logged_and_retried_once_without_reply_body(tmp_path, monkeypatch):
+    import httpx
+    import json
+    from types import SimpleNamespace
+    from bonus_agent.calculation_session import DeepSeekSession, Meter
+
+    events, sent = [], []
+    async def send(_, url, **kwargs):
+        sent.append(json.loads(kwargs["content"])["max_tokens"])
+        if len(sent) == 2:
+            assert any(e["event"] == "issue_detected" for e in events)
+        content = "private fragment" if len(sent) == 1 else '{"supported":true,"proof":"ok"}'
+        return httpx.Response(200, json=dict(
+            id=str(len(sent)), usage=dict(prompt_tokens=22, completion_tokens=5),
+            choices=[dict(finish_reason="length" if len(sent) == 1 else "stop", message=dict(content=content))],
+        ))
+
+    monkeypatch.setattr(httpx.AsyncClient, "post", send)
+    ai = object.__new__(DeepSeekSession)
+    ai.meter = Meter(tmp_path / "ledger", 50000)
+    ai.interactive, ai.retry_format_once = True, True
+    ai.models = [SimpleNamespace(model="local", api_key="unused")]
+    ai.stop, ai.on_tick, ai.run = lambda: False, lambda **e: events.append(e), "test"
+    guide = tmp_path / "source.txt"
+    guide.write_text("quarterly", encoding="utf8")
+    h = conversation(None, ai, tmp_path / "run", [guide], {"period": "2030Q1"}, [])
+    assert run(h.model.request("project_contract", "review", {}, maximum=4096))["supported"]
+    assert sent == [4096, 8192] and ai.meter.summary() == dict(calls=2, used=54, reserved=0)
+    receipts = [e for e in events if e["event"] == "done"]
+    assert [e["finish_reason"] for e in receipts] == ["length", "stop"]
+    assert all(e["completion_tokens"] == 5 and e["prompt_tokens"] == 22 for e in receipts)
+    assert "private fragment" not in str(events)
+    assert "private fragment" not in "".join(p.read_text("utf8") for p in h.j.root.glob("*.json"))

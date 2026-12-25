@@ -10,8 +10,19 @@ from .calculation_contracts import InvalidReply, REVIEW, SCHEMAS, validate
 from .calculation_run import NeedEvidence, TrialFailure
 from .calculation_session import ReplyFormatError
 
-CONTRACT_VERSION = "user-reviewed-claims-4"
+CONTRACT_VERSION = "source-bound-review-5"
 MAX_ANSWERS = 3
+
+
+FORMAT_MESSAGES = {
+    "length": "模型回复达到输出上限，内容被截断。可精简本步回答并在原预算内增加输出空间。",
+    "malformed_json": "模型回复的 JSON 语法有误，无法读取完整内容。请只返回一个格式完整的对象。",
+    "empty_content": "模型没有返回可读取的文本。",
+    "no_choices": "接口没有返回可用的回答选项。",
+    "no_message": "接口返回的选项里缺少回答。",
+    "invalid_object": "回复中存在重复字段、非法数值或过深的嵌套，不能采用。",
+    "non_object": "模型返回的内容不是单一 JSON 对象。",
+}
 
 
 def digest(data):
@@ -80,6 +91,8 @@ def decision(node, answer):
         raise NeedEvidence(f"「{describe(node)}」需要业务确认。{str(answer['question'])[:580]}")
     if answer.get("missing") and node != "compute_metrics":
         raise NeedEvidence(f"「{describe(node)}」缺少依据。{str(answer['missing'])[:580]}")
+    if node == "project_contract" and answer.get("objections") and answer.get("supported") is not False:
+        raise NeedEvidence("审核意见仍有疑点，不能按通过处理。" + str(answer["objections"])[:480])
     if answer.get("issues") and not (node.startswith(REVIEW) and answer.get("verdict") == "revise"):
         raise NeedEvidence(f"「{describe(node)}」有待解决的问题。{str(answer['issues'])[:580]}")
     if node.startswith(REVIEW) and answer.get("verdict") == "question":
@@ -187,10 +200,22 @@ class CheckedModel:
         proposal = None
         target = ""
         def confirm_repair(patch, reason):
+            category = history[-1].get("format_error")
+            facts = dict(field=patch["target"], attempt=len(history))
+            if category:
+                facts.update(format_error=category, impact="这次没有读到可用的结果，原有业务意见仍待核实。")
+                if (getattr(self.model, "retry_format_once", False) and len(history) == 1
+                        and category in {"length", "malformed_json"} and self.dialogue.notify):
+                    key = "format-retry-" + request_id
+                    if self.journal.has(key):
+                        raise NeedEvidence("上次格式重试未正常结束。请先核对用量和检查点，不能自动再发。")
+                    self.dialogue.announce(describe(node), reason + " 按授权仅重试本步一次。", **facts)
+                    self.journal.put(key, dict(node=node, format_error=category))
+                    return
             self.dialogue.ask(
                 describe(node), reason, subject=[request_id, history, digest(patch)],
                 suggestion="保留其他字段，只修正这一项并核对" if patch["target"] else "根据原文重新核对这一步",
-                details=dict(field=patch["target"], attempt=len(history)),
+                details=facts,
             )
 
         if history and self.dialogue:
@@ -204,11 +229,16 @@ class CheckedModel:
             prompt += " 上次此步骤未通过校验，结合 previous_error 重新核对本步，不修改其他步骤。"
         while len(history) < MAX_ANSWERS:
             raw = None
+            category = None
             try:
                 # All model calls, including corrections, stay on the original
                 # provider, budget ledger and stop signal. Never catch transport errors.
                 once = getattr(self.model, "request_once", self.model.request)
-                raw = await once(node, prompt, copy.deepcopy(current), **options)
+                request_options = options
+                if history and history[-1].get("format_error") == "length":
+                    limit = options.get("maximum", 8192)
+                    request_options = dict(options, maximum=min(65536, limit + max(limit // 2, 4096)))
+                raw = await once(node, prompt, copy.deepcopy(current), **request_options)
                 try:
                     decision(node, raw)
                 except NeedEvidence as exc:
@@ -219,6 +249,7 @@ class CheckedModel:
                                 location=raw.get("source") or raw.get("location"),
                                 example=raw.get("example"),
                                 impact=raw.get("impact") or "缺少明确依据，尚未采用这个答复。",
+                                original=original.get("objection") if isinstance(original, dict) else None,
                             ),
                         )
                     raise
@@ -238,12 +269,11 @@ class CheckedModel:
                 else:
                     proposal = raw
                 validate(node, proposal, original)
-            except (InvalidReply, ReplyFormatError, json.JSONDecodeError) as exc:
-                issue = (
-                    exc
-                    if isinstance(exc, InvalidReply)
-                    else InvalidReply(target, "响应被截断或 JSON 结构损坏，缩短说明，返回完整的单个对象。")
-                )
+            except InvalidReply as exc:
+                issue = exc
+            except (ReplyFormatError, json.JSONDecodeError) as exc:
+                category = "malformed_json" if isinstance(exc, json.JSONDecodeError) else exc.kind
+                issue = InvalidReply(target, FORMAT_MESSAGES.get(category, "未能读取本步回复。"))
             else:
                 if history:
                     log("corrected")
@@ -258,20 +288,30 @@ class CheckedModel:
             reason = str(issue)[:460]
             # Keep the field, a bounded diagnostic and a fingerprint, never the transcript.
             # Hash only the rejected field so new explanations cannot reset the loop.
-            bad = raw
-            if issue.field and isinstance(raw, dict) and issue.field in raw:
-                bad = raw[issue.field]
-            try:
-                canonical = json.dumps(bad, sort_keys=True, ensure_ascii=False, allow_nan=False)
-                signature = digest([issue.field, canonical])
-            except (ValueError, TypeError, RecursionError):
-                signature = digest([issue.field, "invalid-json"])
-            repeated = any(v["signature"] == signature for v in history)
-            history.append(dict(field=issue.field, signature=signature))
+            repeated = False
+            signature = None
+            if category:
+                # No parsed field exists. Two nulls are not identical business decisions.
+                already_retried = any(v.get("format_error") for v in history)
+                history.append(dict(field=issue.field, format_error=category))
+                if already_retried or len(history) >= MAX_ANSWERS:
+                    reason = f"格式核验仍未通过，已停止重试。{reason} 未改变任何业务意见。"
+                    log("stopped", reason)
+                    raise NeedEvidence(f"「{describe(node)}」{reason}")
+            else:
+                bad = raw.get(issue.field, raw) if issue.field and isinstance(raw, dict) else raw
+                try:
+                    canonical = json.dumps(bad, sort_keys=True, ensure_ascii=False, allow_nan=False)
+                    signature = digest([issue.field, canonical])
+                except (ValueError, TypeError, RecursionError):
+                    signature = digest([issue.field, "invalid-json"])
+                repeated = any(v.get("signature") == signature for v in history)
+                history.append(dict(field=issue.field, signature=signature))
             disputed = isinstance(proposal, dict) and (
                 (node.startswith(REVIEW) and proposal.get("verdict") in ("revise", "question"))
                 or (node.startswith("adjudicate_") and proposal.get("action") in ("必须修改算式", "无法核实"))
                 or (node == "project_contract" and proposal.get("supported") is False)
+                or (node == "project_contract" and proposal.get("objections"))
             )
             if disputed or repeated or len(history) >= MAX_ANSWERS:
                 log("stopped", reason)

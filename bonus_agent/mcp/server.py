@@ -25,6 +25,8 @@ Precision = Annotated[StrictInt, Field(ge=0, le=12)]
 def capabilities():
     return dict(
         protocol="bonus-calculator/1",
+        source_columns=dict(tool="bonus_read", view="bindings",
+                            meaning="按结果编号回读实际选用的原件、工作表、表头、列号、类型和起止行。仅列文件来源，分配版也含总额版。"),
         diagnostics={"numeric_null": ["location", "details.null_metrics"]},
         feedback="出现问题立即把 interaction 或工具错误展示给使用者。Agent 可只读查证，提出建议后等待使用者确认，不得自行批准。",
         claim_check=dict(tool="bonus_check_claims", operators=sorted(OPS), views=VIEWS,
@@ -219,12 +221,12 @@ def build_server(store):
     async def bonus_read(
         result_id: str,
         view: Literal[
-            "summary", "objects", "excluded", "people", "records", "rates", "formulas", "plan"
+            "summary", "objects", "excluded", "people", "records", "rates", "formulas", "plan", "bindings"
         ] = "summary",
         offset: StrictInt = 0,
         limit: StrictInt = 20,
     ) -> dict[str, Any]:
-        """读摘要、对象、排除行、人员、分配明细、比例、公式或方案 JSON 分片。next_offset 为空表示最后一页。"""
+        """读摘要、对象、排除行、人员、分配明细、比例、公式、原表选列 bindings 或方案 JSON 分片。next_offset 为空表示最后一页。"""
         return await run("read", store.read, result_id, view, offset, limit)
 
     @server.tool(structured_output=True)

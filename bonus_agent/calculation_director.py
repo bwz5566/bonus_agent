@@ -45,6 +45,57 @@ def field_examples(inv, binding):
     return result
 
 
+def review_evidence(model, inv, focus, limit, *, stage="basis"):
+    """Include neighbouring clauses of the same document, not just keyword hits."""
+    from .calculation_attestation import relevant
+
+    refs = evidence_index(inv)
+    selected = dict(relevant(focus, list(refs.items()), limit))
+    pins = getattr(model, "memory", {}).get("pins", {})
+    groups = ("inputs", "distribution", "verification") if stage == "allocation" else ("inputs", "formulas", "rates")
+    for key in groups:
+        group = pins.get(key, {})
+        selected.update({k: refs[k] for k in group if k in refs})
+    selected.update({k: r for k, r in refs.items() if r["source"] == "scope" and r["row"] == "answer"})
+    # A qualification on the following line need not repeat its subject. Never
+    # expand across documents, collect business rows or split a clause in half.
+    anchors = {(r["source"], r["row"]) for r in selected.values()}
+    nearby = []
+    for k, r in refs.items():
+        if k in selected or r["source"] not in inv["documents"] or type(r["row"]) is not int:
+            continue
+        if any((r["source"], r["row"] + d) in anchors for d in (-1, 1)):
+            nearby.append((k, r))
+    room = 2400
+    # Rank exceptions using the operator's terms too, without changing the
+    # independent selection of primary clauses or treating a claim as a rule.
+    context = focus + " " + str(inv["scope"].get("answer", ""))
+    for k, r in relevant(context, nearby, 12):
+        if len(r["text"]) <= room:
+            selected[k] = r
+            room -= len(r["text"])
+    return {k: row for k, row in refs.items() if k in selected}
+
+
+def review_bindings(inv, binding):
+    """The actual file, row and column used by the plan. Do not send sample records."""
+    from .calculation_planner import selected_schema
+
+    tables = selected_schema(binding, inv)
+    for name, spec in binding["tables"].items():
+        for part, desc in zip(spec.get("parts", [spec]), tables[name], strict=True):
+            row = desc["header"] = part.get("header", 1)
+            desc.update({key: part[key] for key in ("start", "end") if key in part})
+            if row != 1:
+                # A column profile only describes row 1. Do not present row 1
+                # as the actual header of a sheet with a title above the table.
+                rows = inv["sheets"][part["source"]].get("rows", [])
+                labels = rows[row - 1] if 0 < row <= len(rows) else []
+                for col in desc["columns"].values():
+                    col[2:] = [labels[col[0] - 1] if col[0] <= len(labels) else None]
+    return tables
+
+
 def pages(refs):
     """Retrieve any original passage by its stable page id. Do not truncate a rule."""
     chunks = {}
