@@ -2,11 +2,12 @@
 
 from __future__ import annotations
 
+import ast
 import re
 
 from .calculation_author import _RULES, merge
 from .calculation_expression import expression
-from .calculation_row_rules import focused, grids, percentage
+from .calculation_row_rules import CategoryCoverage, focused, grids, percentage
 from .calculation_run import NeedEvidence, require_answer
 
 
@@ -91,6 +92,50 @@ def exception_enumeration(excerpts, definition, config):
     return "M." + key + " in " + repr(list(terms))
 
 
+def output_labels(text):
+    """Return the closed set of text outputs. A comparison operand is not an output."""
+    def choices(node):
+        if node is None:
+            return set()
+        if isinstance(node, str):
+            return {node}
+        if not isinstance(node, dict):
+            return None
+        op = node.get("op")
+        args = node.get("args", [])
+        if op == "if" and len(args) == 3:
+            args = args[1:]
+        elif op not in ("coalesce", "concat"):
+            return None
+        result = {""} if op == "concat" else set()
+        for arg in args:
+            part = choices(arg)
+            if part is None or (op == "concat" and not part):
+                return None
+            if op == "concat":
+                if len(part) * len(result) > 128:
+                    return None
+                result = {a + b for a in result for b in part}
+            else:
+                result.update(part)
+        return result
+
+    return choices(expression(text))
+
+
+def collapsed_codes(selectors, conditions):
+    """Rows sharing a leading label with a duplicate predicate in the same table."""
+    duplicates = duplicate_categories(conditions)
+    groups = {
+        (s.get("table"), s["category"][0]) for code, s in selectors.items()
+        if code in duplicates and len(s["category"]) == 2
+    }
+    return {
+        code: (s.get("table"), s["category"][0]) for code, s in selectors.items()
+        if len(s["category"]) == 2 and (s.get("table"), s["category"][0]) in groups
+    }
+
+
 def composite_labels(selectors, conditions, metrics):
     """Separate a boolean label prefix from a categorical suffix.
 
@@ -98,20 +143,17 @@ def composite_labels(selectors, conditions, metrics):
     An ordinal such as 1 or 2 is usable only when the label already names
     that ordinal or an explicit duration matches its start year.
     """
-    import ast
-
     flags = {}
     for k, m in metrics.items():
         if m[0].startswith("是否"):
-            if m[0][2:] in flags:
-                raise NeedEvidence("重复的身份字段不能唯一解释分类条件。")
-            flags[m[0][2:]] = k
+            flags.setdefault(m[0][2:], []).append(k)
     result = dict(conditions)
+    collapsed = collapsed_codes(selectors, conditions)
     for code, selector in selectors.items():
         labels = selector["category"]
         if len(labels) != 2:
             continue
-        matches = [(flag, k) for flag, k in flags.items() if labels[1].startswith(flag)]
+        matches = [(flag, k) for flag in flags if flag and labels[1].startswith(flag) for k in flags[flag]]
         if len(matches) != 1:
             continue
         prefix, flag = matches[0]
@@ -137,30 +179,45 @@ def composite_labels(selectors, conditions, metrics):
             and len(x.ops) == 1
             and isinstance(x.ops[0], ast.Eq)
             and isinstance(x.left, ast.Attribute)
+            and isinstance(x.left.value, ast.Name) and x.left.value.id == "M"
             and isinstance(x.comparators[0], ast.Constant)
-            and isinstance(x.comparators[0].value, str)
             and x.left.attr in metrics
-            and repr(tag) in metrics[x.left.attr][1]
+            and isinstance(x.comparators[0].value, str)
+            and (x.comparators[0].value in (tag, prefix + tag) or (
+                code in collapsed
+                and {tag, x.comparators[0].value} <= (output_labels(metrics[x.left.attr][1]) or set())
+            ))
         ]
         if len(eq) != 1:
             continue
         selector_key = eq[0].left.attr
+        values = output_labels(metrics[selector_key][1])
+        full = prefix + tag
+        # Unknown domains and mixed representations cannot justify an automatic edit.
+        if values is None or (tag in values) == (full in values):
+            continue
         others = [x for x in node.values if x != eq[0]]
-        existing = [x for x in others if isinstance(x, ast.Attribute) and x.attr in flags.values()]
+        existing = [x for x in others if isinstance(x, ast.Attribute) and any(x.attr in keys for keys in flags.values())]
         if existing and not all(x.attr == flag for x in existing):
             raise NeedEvidence("分类条件与原表字面身份相反。")
         if len(others) - len(existing) != 1:
             continue
-        terms = [ast.unparse(x) for x in others if x not in existing]
-        result[code] = " and ".join([*terms, "M." + flag, "M." + selector_key + " == " + repr(tag)])
+        literal = eq[0].comparators[0].value
+        if full in values and literal == full:
+            continue
+        if tag in values and existing and literal == tag:
+            continue
+        # Preserve grouping and the other predicates, including OR expressions.
+        eq[0].comparators[0].value = full if full in values else tag
+        if tag in values and not existing:
+            node.values.insert(node.values.index(eq[0]), ast.parse("M." + flag, mode="eval").body)
+        result[code] = ast.unparse(node)
     return result
 
 
-def check_categories(categories):
-    seen = {}
+def duplicate_categories(categories):
+    seen, conflicts = {}, set()
     for code, cond in categories.items():
-        import ast
-
         if not isinstance(cond, str):
             raise NeedEvidence("需要布尔条件。")
         try:
@@ -168,10 +225,17 @@ def check_categories(categories):
         except SyntaxError as e:
             raise NeedEvidence(f"{code} 分类表达式语法错误。") from e
         if normalized in seen:
-            raise NeedEvidence(
-                f"分类 {seen[normalized]} 与 {code} 条件完全相同，后一档永远不会生效。请逐项对应原表每个维度，新老客户和项目状态需分别匹配，不能把客户改变当作项目年份增加。"
-            )
+            conflicts.update((code, seen[normalized]))
         seen[normalized] = code
+    return conflicts
+
+
+def check_categories(categories):
+    conflicts = duplicate_categories(categories)
+    if conflicts:
+        raise NeedEvidence(
+            f"分类 {'、'.join(sorted(conflicts))} 存在完全相同的条件，后一档永远不会生效。请逐项对应原表各维度。"
+        )
 
 
 def bind_grid(tables, detail, rule, metrics):
@@ -246,7 +310,104 @@ def bind_grid(tables, detail, rule, metrics):
     return result, used
 
 
-async def price_rows(model, inv, data, j):
+async def repair_categories(model, j, n, channel, selectors, tables, detail, metrics,
+                            coverage, bound, exception, gaps):
+    """One narrow review. Never let a repair invent rates, exemptions or missing inputs."""
+    rule = bound["rule"]
+    original = rule["categories"]
+    skip = rule.get("zero_when") or "False"
+    if exception not in (None, False, "False"):
+        skip = f"({skip}) or ({exception})"
+    matched = coverage.matches(original, skip)
+    first = gaps["examples"][0]
+    explanation = (
+        f"「{channel['name']}」有 {gaps['missing']} 行未匹配到费率。"
+        f"例如 {first['source']}，实际分类 {first['values']}。"
+    )
+    if matched.get(first["source"]):
+        raise NeedEvidence(explanation + "已有分类，请核实该档的区间和边界，未将空值计为零。")
+    packet = dict(
+        output=channel, original=original, examples=gaps["examples"],
+        labels={k: v["category"] for k, v in selectors.items()},
+        available={k: v[:2] for k, v in metrics.items() if k not in {"line_net"} and not k.startswith(("rate_", "pay_"))},
+    )
+
+    async def repair():
+        return require_answer(await model.request(
+            "line_axes",
+            """只复核未匹配的分类。按 labels 原始类别和 available 的实际输出，核实具体哪一项比较错了。
+            只改比较条件，区分完整标签和分项标签。不得改取数、费率、分档和免奖规则，不得按行号或金额猜测。
+            返回 {"categories":{"需改的类别编号":"包含 M.代号 的布尔条件"},"proof":"对应原表标签和实际输出"}。
+            找不到有依据的修正时返回 {"question":"需核实的表和具体矛盾"}。""",
+            packet, review=True, maximum=1600,
+        ))
+
+    try:
+        result = await j.step(f"category-repair-{n}", packet, repair)
+        edits = result["categories"]
+        if not isinstance(edits, dict) or not edits or edits.keys() - original.keys() or not result.get("proof"):
+            raise NeedEvidence("分类修订缺少依据或越界。")
+        # Only comparisons over identified axes. A catch-all is never a valid repair.
+        for code, text in edits.items():
+            check_repair_expression(text, packet["available"], selectors, code)
+        proposed = {**original, **edits}
+        chosen = coverage.choose(original, proposed, skip,
+                                 lambda r: j.capture(f"category-repair-check-{n}", r))
+        revised = dict(rule, categories=chosen)
+        expr, cells = bind_grid(tables, detail, revised, metrics)
+        if exception not in (None, False, "False"):
+            expr = f"iff({exception},0,{expr})"
+        after = coverage.gaps(expr, chosen)
+        j.capture(f"rate-coverage-recheck-{n}", after)
+        if after["missing"]:
+            raise NeedEvidence("复核后仍有空档，保留原条件。")
+        return dict(expression=expr, source=bound["source"] + "。" + result["proof"],
+                    cells=cells, rule=revised)
+    except (ValueError, TypeError, KeyError) as exc:
+        raise NeedEvidence(explanation + str(exc)[:240]) from exc
+
+
+def check_repair_expression(text, available, selectors, code):
+    """Limit fixes to positive, grounded tests, never a fallback or row-specific rule."""
+    if not isinstance(text, str):
+        raise NeedEvidence("需要原表分类条件。")
+    labels = selectors[code]["category"]
+    parts = set()
+
+    def grounded(word):
+        if not isinstance(word, str) or not word or not any(word in label for label in labels):
+            return False
+        parts.add(word)
+        return True
+
+    def metric(node):
+        return isinstance(node, dict) and set(node) == {"ref"} and node["ref"] in available
+
+    def valid(node):
+        if metric(node):
+            name = available[node["ref"]][0]
+            return name.startswith("是否") and grounded(name[2:])
+        if not isinstance(node, dict):
+            return False
+        op, args = node.get("op"), node.get("args", [])
+        if op == "and":
+            return len(args) > 1 and all(map(valid, args))
+        if op not in ("eq", "in") or len(args) < 2 or not metric(args[0]):
+            return False
+        return all(map(grounded, args[1:]))
+
+    if not valid(expression(text)):
+        raise NeedEvidence("新条件不能由原表的分类和已绑定指标证明，未采用。")
+    for index, label in enumerate(labels):
+        if any(other["category"][index:index + 1] != [label] for other in selectors.values()):
+            remainder = label
+            for part in sorted(parts, key=lambda s: (-len(s), s)):
+                remainder = remainder.replace(part, "")
+            if remainder.strip():
+                raise NeedEvidence(f"修订遗漏了原表分类「{label}」中的区分条件，未采用。")
+
+
+async def price_rows(model, inv, data, j, *, files):
     source = data["inputs"]
     material = focused(inv)
     available = grids(inv)
@@ -300,8 +461,6 @@ async def price_rows(model, inv, data, j):
 
     correction = await j.step("aggregate-check", base, check_scope)
     # A missing dependency may be supplied, but cannot replace a physical source.
-    import ast
-
     raw_columns = {}
     for mid, desc in source["metrics"].items():
         field = re.fullmatch(r"""q\(['"]\$project['"],\s*['"]unique['"],\s*F\.(\w+)\)""", desc[1])
@@ -367,6 +526,7 @@ async def price_rows(model, inv, data, j):
     base = merge(base, dict(metrics=targets))
     if config["base"] not in base["metrics"]:
         raise NeedEvidence("计算基数未绑定。")
+    coverage = CategoryCoverage(files, inv, data["binding"], base, config["base"])
     selected = {t: available[t] for t in config["tables"]}
     selectors, detail = regions(selected)
     info = {
@@ -456,23 +616,31 @@ async def price_rows(model, inv, data, j):
                     )
                 j.capture(f"channel-{n}-{i}", rule)
                 try:
-                    bound_labels = composite_labels(selectors, rule["categories"], config["metrics"])
+                    bound_labels = composite_labels(selectors, rule["categories"], task["metrics"])
                     if bound_labels != rule["categories"]:
+                        bound_labels = coverage.choose(
+                            rule["categories"], bound_labels, rule.get("zero_when"),
+                            lambda report: j.capture(f"category-check-{n}-{i}", report),
+                            collapsed=collapsed_codes(selectors, rule["categories"]),
+                        )
                         rule = dict(rule, categories=bound_labels)
                         j.capture(f"composite-{n}-{i}", bound_labels)
                     compiled, evidence = bind_grid(selected, detail, rule, base["metrics"])
                 except (KeyError, ValueError, TypeError) as binding_error:
                     reason = str(binding_error)
-                    task.update(previous=rule, error=reason[:160], collision="后一档永远不会生效" in reason)
+                    task.update(previous=rule, error=reason[:280], collision=(
+                        "后一档永远不会生效" in reason or "只复核分类维度" in reason
+                    ))
                     continue
-                return dict(expression=compiled, source=rule["proof"], cells=evidence)
-            raise NeedEvidence("费率表仍有无法对应的实际分类。")
+                return dict(expression=compiled, source=rule["proof"], cells=evidence, rule=rule)
+            raise NeedEvidence(f"「{channel['name']}」费率表仍有无法对应的分类。{task['error']}")
 
         channel_key = f"channel-{n}"
-        context = [copy.deepcopy(task), selected, "unique-axis"]
+        context = [copy.deepcopy(task), selected, data["binding"], "checked-labels-v1"]
         bound = await j.step(channel_key, context, bind)
         # Handle an answered, absent combination separately. Do not reinterpret
         # every future failed lookup as zero or flatten the physical matrix.
+        pred = None
         excerpts = applicable.get(f"O{n}", [])
         if excerpts:
             local = dict(
@@ -532,6 +700,13 @@ async def price_rows(model, inv, data, j):
                     expression=f"iff({pred},0,{bound['expression']})",
                     source=bound["source"] + "。" + exc["quote"] + " " + exc["proof"],
                 )
+        gaps = coverage.gaps(bound["expression"], bound["rule"]["categories"])
+        j.capture(f"rate-coverage-{n}", gaps)
+        if gaps["missing"]:
+            bound = await repair_categories(
+                model, j, n, channel, selectors, selected, detail, base["metrics"],
+                coverage, bound, pred, gaps,
+            )
         rate = "rate_" + str(n + 1)
         amount = "pay_" + str(n + 1)
         if rate in base["metrics"] or amount in base["metrics"]:

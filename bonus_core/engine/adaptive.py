@@ -982,7 +982,16 @@ class CalculationProgram:
                         if dtype and d is not None:
                             ok={'number':_number(d),'text':isinstance(d,str),'bool':isinstance(d,bool),'date':isinstance(d,date),'month':isinstance(d,str) and len(d)==6 and d.isdigit()}.get(dtype,False)
                             if not ok:raise ProgramError(f'指标 {name} 类型应为 {dtype}，实际 {d!r}')
-                    except Exception as exc:raise self._context_error(exc,name,identity,metric) from exc
+                    except Exception as exc:
+                        error = self._context_error(exc, name, identity, metric)
+                        if error.details.get("failure_code") == "numeric_null":
+                            if not error.location and len(rows) == 1:
+                                error.location = rows[0].source
+                            error.details["null_metrics"] = sorted(
+                                dep for dep in self.deps[name]
+                                if dep in dctx.metrics and dctx.metrics[dep] is None
+                            )[:12]
+                        raise error from exc
                     dctx.metrics[name]=d;fctx.metrics[name]=f;cross_checks+=1
                     confidence[name]=_metric_confidence(metric,dctx.trace,{dep:confidence[dep]['score'] for dep in self.deps[name]})
                     if confidence[name]['score']<100:risk_index[name].append({'project':identity,**confidence[name]})

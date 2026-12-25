@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import copy
+import hashlib
 import re
-from decimal import Decimal
+from decimal import Decimal, localcontext
+from functools import cached_property
 from itertools import combinations
 
 from bonus_core.calculator.tables import read_tables
@@ -13,6 +15,143 @@ from .calculation_author import _LOOKUPS, _RULES
 from .calculation_grain import free_fields
 from .calculation_planner import selected_schema
 from .calculation_run import NeedEvidence, require_answer
+
+
+class CategoryCoverage:
+    """Compare candidate predicates on the actual population, without publishing a trial.
+
+    Reuse the calculator's parser, field types, joins, filters and aggregation grain.
+    A source row, not an overall match count, is the unit of comparison.
+    """
+
+    def __init__(self, files, inv, binding, draft, base):
+        self.files = {f.name: f for f in files}
+        self.inv = inv
+        self.binding = binding
+        self.draft = copy.deepcopy(draft)
+        self.base = base
+
+    @cached_property
+    def population(self):
+        from bonus_core.calculator.program import compile_plan
+        from bonus_core.engine.adaptive import Context
+
+        from .calculation_expression import compile_basis
+        from .calculation_grain import guard_population
+        from .calculation_run import trim_bindings
+
+        tables = self.inv["sheets"]
+        records = {k: dict(source_id=t["name"], sheet=t["sheet"]) for k, t in tables.items()}
+        cache = {}
+
+        def fetch(name):
+            if name not in cache:
+                raw = self.files[name].read_bytes()
+                sha = hashlib.sha256(raw).hexdigest()
+                if any(t["sha256"] != sha for t in tables.values() if t["name"] == name):
+                    raise NeedEvidence(f"《{name}》已变化，不能沿用先前的分类。")
+                cache[name] = read_tables(name, raw)
+            return cache[name]
+
+        draft = guard_population(self.binding, self.draft)
+        # Use internal aliases while probing. Display names may coincide before export.
+        draft = dict(draft, amount=self.base, digits=2,
+                     metrics={k: [k, *v[1:]] for k, v in draft["metrics"].items()})
+        plan = compile_basis(self.inv["scope"]["period"], self.binding, records, draft)
+        program = compile_plan(trim_bindings(plan), fetch)
+        rows = []
+        with localcontext() as arithmetic:
+            arithmetic.prec = 40
+            groups, _ = program.prepare_population()
+            for key, group in groups.items():
+                ctx = Context(dict(zip(program.keys, key)), {}, tuple(group))
+                for mid in program.order:
+                    try:
+                        ctx.metrics[mid] = program.eval(program.metrics[mid]["expr"], ctx)
+                    except (ValueError, ArithmeticError) as exc:
+                        raise NeedEvidence(
+                            f"{group[0].source} 的「{self.draft['metrics'][mid][0]}」取值失败。{exc}"
+                        ) from exc
+                rows.append((group[0].source, ctx))
+        return program, rows
+
+    def matches(self, conditions, skip="False"):
+        from .calculation_expression import expression
+
+        program, rows = self.population
+        tests = {code: expression(text) for code, text in conditions.items()}
+        exempt = expression(skip or "False")
+        result = {}
+        with localcontext() as arithmetic:
+            arithmetic.prec = 40
+            for source, ctx in rows:
+                try:
+                    if program.eval(exempt, ctx) is True:
+                        continue
+                    hits = set()
+                    for code, test in tests.items():
+                        match = program.eval(test, ctx)
+                        if type(match) is not bool:
+                            raise NeedEvidence(f"分类 {code} 没有给出是否命中的判断。")
+                        if match:
+                            hits.add(code)
+                    result[source] = hits
+                except (ValueError, ArithmeticError, KeyError) as exc:
+                    raise NeedEvidence(f"{source} 分类条件不能核对。{exc}") from exc
+        return result
+
+    def choose(self, original, candidate, skip, save, *, collapsed=None):
+        old = self.matches(original, skip)
+        new = self.matches(candidate, skip)
+        if old.keys() != new.keys():
+            raise NeedEvidence("分类修订改变了纳入范围，不能继续。")
+        lost = [k for k in old if old[k] and not new[k]]
+        # No valid selection exists in a structurally invalid set of duplicate
+        # predicates. Only deterministic reconstruction can resolve that set.
+        groups = collapsed or {}
+        resolved = {k for k in old if old[k] and len(new[k]) == 1 and old[k] != new[k]
+                    and (old[k] | new[k]) <= groups.keys()
+                    and len({groups[c] for c in old[k] | new[k]}) == 1}
+        changed = [k for k in old if len(old[k]) == 1 and new[k] and old[k] != new[k] and k not in resolved]
+        conflicts = [k for k in new if len(new[k]) > 1 or
+                     (len(old[k]) > 1 and not new[k] <= old[k] and k not in resolved)]
+        fixed = sum(len(old[k]) != 1 and len(new[k]) == 1 for k in old)
+        regressions = lost + changed + conflicts
+        save(dict(rows=len(old), lost=len(lost), changed=len(changed), conflicts=len(conflicts),
+                  fixed=fixed, resolved=len(resolved), examples=regressions[:3],
+                  decision="rollback" if regressions else "accept"))
+        if regressions:
+            if all(len(hit) == 1 for hit in old.values()):
+                return original
+            raise NeedEvidence(
+                f"修订后有 {len(lost)} 行丢失、{len(changed)} 行改档、{len(conflicts)} 行冲突。"
+                f"例如 {regressions[0]}，原条件也未全部匹配，请只复核分类维度。"
+            )
+        return candidate
+
+    def gaps(self, rate, categories, limit=3):
+        """Report actual unresolved rows; never treat a missing rate as zero."""
+        from .calculation_expression import expression
+
+        program, rows = self.population
+        calc = expression(rate)
+        used = {k for cond in categories.values() for k in re.findall(r"\bM\.(\w+)", cond)}
+        examples = []
+        count = 0
+        with localcontext() as arithmetic:
+            arithmetic.prec = 40
+            for source, ctx in rows:
+                try:
+                    value = program.eval(calc, ctx)
+                except (ValueError, KeyError, ArithmeticError) as exc:
+                    raise NeedEvidence(f"{source} 无法判断费率。{exc}") from exc
+                if value is None:
+                    count += 1
+                    if len(examples) < limit:
+                        examples.append(dict(source=source, values={
+                            k: str(ctx.metrics[k])[:80] for k in sorted(used) if k in ctx.metrics
+                        }))
+        return dict(checked=len(rows), missing=count, examples=examples)
 
 
 def percentage(s):

@@ -24,6 +24,7 @@ Precision = Annotated[StrictInt, Field(ge=0, le=12)]
 def capabilities():
     return dict(
         protocol="bonus-calculator/1",
+        diagnostics={"numeric_null": ["location", "details.null_metrics"]},
         model_calls=False,
         reviewed=False,
         operators=OPERATORS,

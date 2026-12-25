@@ -225,7 +225,10 @@ class Workflow:
                 return inv, src, b, data["inputs"]
             from .calculation_tariffs import price_rows
 
-            d = await j.step("draft", [data, "unique-grid"], lambda: price_rows(self.model, inv, data, j))
+            d = await j.step(
+                "draft", [data, inv, "checked-labels-v1"],
+                lambda: price_rows(self.model, inv, data, j, files=self.files),
+            )
             return inv, src, b, d
         d = await j.step("draft", [b, "group_scope", inv], lambda: author_draft(self.model, inv, b, j))
         if b["tables"][b["primary"]].get("parts"):

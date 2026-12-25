@@ -123,6 +123,14 @@ async def run_basis(client, model, inv, bindings, sources, draft, save, *, attem
             error = result["error"]
         save(f"failure-{i}", error)
         if protected:
+            details = error.get("details") or {}
+            if details.get("failure_code") == "numeric_null":
+                where = error.get("location") or f"对象 {error.get('key')}"
+                missing = "、".join(details.get("null_metrics", [])) or "参与计算的数值"
+                raise NeedEvidence(
+                    f"{where} 计算「{error.get('metric')}」时，「{missing}」没有值。"
+                    "请核对该行原值和对应的分类、费率或关联条件。系统未把空值按零处理。"
+                )
             raise NeedEvidence("原件已绑定，不能通过重写无关公式解决。" + str(error)[:480])
         if i + 1 == attempts:
             break

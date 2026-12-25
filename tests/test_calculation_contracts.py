@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import json
 from decimal import Decimal
 from types import SimpleNamespace
@@ -19,8 +20,11 @@ from bonus_agent.calculation_matrix import (
     verify_axis,
 )
 from bonus_agent.calculation_run import NeedEvidence
+from bonus_agent.calculation_row_rules import CategoryCoverage
 from bonus_agent.calculation_session import Meter, SessionStop
-from bonus_agent.calculation_tariffs import check_categories, composite_labels
+from bonus_agent.calculation_tariffs import (
+    check_categories, check_repair_expression, composite_labels, output_labels, repair_categories, regions,
+)
 from bonus_agent.calculation_workflow import Journal, Workflow
 from bonus_core.calculator.excel_projection import ProjectionLimit, literal
 
@@ -117,6 +121,112 @@ def test_flattening_two_class_axes_is_rejected_and_literal_prefix_is_restored():
     fixed = composite_labels(selectors, conditions, config)
     check_categories(fixed)
     assert "M.staff" in fixed["A"] and "M.vendor" in fixed["B"]
+
+
+@pytest.mark.parametrize("status,duration", [("内部", "短期"), ("夜班", "加急"), ("Remote", "Gold")])
+def test_predicate_tokens_are_not_classification_outputs(status, duration):
+    full = status + duration
+    metrics = {
+        "flag": ["是否" + status, "M.shift == 'X'"],
+        "label": ["渠道", f'iff(M.term == "{duration}", "{full}", iff(M.flag, "长约", None))'],
+    }
+    selectors = {"a": {"category": ["3", full]}}
+    original = {"a": f"M.level == '3' and M.label == '{full}'"}
+    assert output_labels(metrics["label"][1]) == {full, "长约"}
+    assert composite_labels(selectors, original, metrics) == original
+    short = {"a": f"M.level == '3' and M.label == '{duration}'"}
+    assert composite_labels(selectors, short, metrics) == original
+    assert output_labels("concat(iff(M.day,'早','晚'),'班')") == {"早班", "晚班"}
+
+
+@pytest.mark.parametrize("expr", ["q('d','unique',F.item)", "M.label", "iff(M.ok,'内部短期','短期')"])
+def test_unknown_and_mixed_return_types_do_not_authorize_splitting(expr):
+    dims = {"a": {"category": ["一级", "内部短期"]}}
+    raw = {"a": "M.level == '一级' and M.term == '内部短期'"}
+    metrics = {"flag": ["是否内部", "M.staff"], "term": ["周期", expr]}
+    assert composite_labels(dims, raw, metrics) == raw
+
+
+@pytest.fixture
+def coverage(tmp_path):
+    path = tmp_path / "schedule.csv"
+    path.write_bytes(b"n\n2\n\n3\n6\n")
+    inv = dict(scope=dict(period="2031Q1"), sheets={"a": dict(
+        name=path.name, sheet="CSV", sha256=hashlib.sha256(path.read_bytes()).hexdigest(),
+    )})
+    binding = dict(primary="clock", keys=["$row"], tables=dict(clock=dict(source="a", fields={"n": [1, "number"]})))
+    base = dict(where="F.n > 0", metrics={
+        "days": ["天数", "q('$project','unique',F.n)", "登记"],
+        "internal": ["是否内部", "M.days < 3", "内部条件"],
+        "term": ["阶段", "iff(M.days < 4, '短期', '长期')", "周期规则"],
+    })
+    return CategoryCoverage([path], inv, binding, base, "days")
+
+
+def test_change_can_never_trade_an_earlier_match_for_another_row(coverage):
+    reports = []
+    old = {"A": "M.days <= 3", "B": "M.days > 3"}
+    worse = {"A": "M.days < 3", "B": "M.days > 3"}
+    assert coverage.choose(old, worse, None, reports.append) == old
+    assert reports[-1]["decision"] == "rollback" and reports[-1]["lost"] == 1
+    assert reports[-1]["examples"][0].endswith("!4")
+    swapped = {"B": "M.days <= 3", "A": "M.days > 3"}
+    assert coverage.choose(old, swapped, None, reports.append) == old
+    assert reports[-1]["changed"] == 3
+    with pytest.raises(NeedEvidence, match="1 行丢失"):
+        coverage.choose({"A": "M.days <= 3"}, {"A": "M.days >= 3"}, None, reports.append)
+
+
+def test_proved_overlap_repair_and_explicit_zero(coverage):
+    old = {"A": "M.term == '短期'", "B": "M.term == '短期'"}
+    new = {"A": "M.internal", "B": "not M.internal"}
+    reports = []
+    assert coverage.choose(old, new, "M.days > 3", reports.append) == new
+    assert reports[-1]["fixed"] == 2
+    assert coverage.gaps("iff(M.days > 3, 0, None)", new)["missing"] == 2
+
+
+@pytest.mark.parametrize("text", [
+    "True", "M.internal", "M.days == 2", "M.term == '长期'", "M.term == '短期'",
+    "M.term == '短期' and M.other", "M.term == '短期' or True",
+])
+def test_repairs_cannot_borrow_another_label_or_drop_an_axis(text, coverage):
+    selectors = {"A": {"category": ["内部短期"]}, "B": {"category": ["外部长期"]}}
+    metrics = dict(coverage.draft["metrics"], other=["是否外部", "not M.internal"])
+    with pytest.raises(NeedEvidence):
+        check_repair_expression(text, metrics, selectors, "A")
+    check_repair_expression("M.internal and M.term == '短期'", metrics, selectors, "A")
+
+
+def test_collapsed_groups_do_not_authorize_cross_table_changes(coverage):
+    old = {"A": "M.days < 3", "B": "M.days >= 3"}
+    new = {"A": "M.days > 3", "B": "M.days <= 3"}
+    reports = []
+    assert coverage.choose(old, new, None, reports.append,
+                           collapsed={"A": ("first", "同名"), "B": ("second", "同名")}) == old
+    assert reports[-1]["changed"] == 2
+
+
+def test_review_can_only_repair_the_classification_and_preserves_exemptions(coverage, tmp_path):
+    class AI:
+        async def request(self, node, prompt, packet, **opts):
+            assert node == "line_axes" and opts["review"] is True
+            assert len(packet["examples"]) == 1
+            return {"categories": {"C1": "M.term == '短期'"}, "proof": "第一档只要求短期"}
+
+    tables = {"G": dict(rates=[2], body=[["短期", "标准", "5%"]], source="等级表")}
+    selectors, detail = regions(tables)
+    rule = dict(categories={"C1": "M.internal"}, columns={"G": 3}, bands={"G": {"1": "True"}})
+    original = dict(rule=rule, source="费率表")
+    gaps = coverage.gaps("iff(M.internal, 0.05, iff(M.days>3,0,None))", rule["categories"])
+    new = asyncio.run(repair_categories(
+        AI(), Journal(tmp_path), 0, {"name":"工时奖"}, selectors, tables, detail,
+        coverage.draft["metrics"], coverage, original, "M.days>3", gaps,
+    ))
+    assert new["expression"].startswith("iff(M.days>3,0,")
+    assert new["cells"][0]["raw"] == "5%"
+    assert coverage.gaps(new["expression"], new["rule"]["categories"])["missing"] == 0
+    assert original["rule"]["categories"] == {"C1": "M.internal"}
 
 
 def test_rate_and_unit_boundaries_are_derived_from_table():

@@ -76,6 +76,28 @@ def test_default_is_a_calculator(calc):
     assert split_result["distribution"]["checks"]["people"] == 1
 
 
+def test_missing_rate_identifies_original_row_and_missing_dependency(calc):
+    source = calc.call("bonus_import", name="hours.csv",
+                       content_base64=base64.b64encode(b"time\n0\n\n8\n").decode())
+    contract = dict(
+        period="2030Q4",
+        tables={"t": dict(source_id=source["source_id"], sheet="CSV", fields={"time": "number"})},
+        population=dict(dataset="t", keys=["$row"], where=True),
+        metrics={
+            "time": {"query": dict(dataset="$project", aggregate="sum", value={"field": "time"},
+                                  match={}, empty="error", nulls="error")},
+            "rate": dict(op="if", args=[dict(op="eq", args=[{"ref": "time"}, 0]), 0, None]),
+            "pay": dict(op="mul", args=[{"ref":"time"}, {"ref":"rate"}]),
+        },
+        amount="pay", digits=2,
+    )
+    r = calc.call("bonus_calculate", plan=contract)
+    assert r["status"] == "invalid" and r["error"]["metric"] == "pay"
+    assert r["error"]["location"] == "hours.csv/CSV!4"
+    assert r["error"]["details"]["null_metrics"] == ["rate"]
+    assert "result_id" not in r
+
+
 def test_web_bridge_is_explicit_and_credentials_are_separate(tmp_path):
     Store(tmp_path).users.add("ops", PW, ["editor"])
     token = secrets.token_urlsafe(40)
