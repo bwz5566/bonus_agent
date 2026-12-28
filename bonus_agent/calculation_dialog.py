@@ -18,7 +18,8 @@ def issue_id(card):
 def present(card):
     """A short text fallback for chat hosts without native question controls."""
     details = card["details"]
-    lines = [f"「{card['stage']}」{card['problem']}"]
+    prefix = f"「{card['stage']}」"
+    lines = [prefix + card["problem"].removeprefix(prefix)]
     if details.get("impact"):
         lines.append(str(details["impact"]))
     if details.get("example"):
@@ -45,6 +46,14 @@ def present(card):
         if pos >= len(comparisons) or not isinstance(comparisons[pos], dict):
             continue
         r = comparisons[pos]
+        if details.get("view") == "population" and {"tested", "extra", "missing"} <= r.keys():
+            lines.append(f"对照原表 {r['tested']} 行，按核对条件应计却漏掉 {r['missing']} 行，"
+                         f"应排除却计入 {r['extra']} 行。")
+            if r.get("example"):
+                example = r["example"]
+                action = "应计入，实际被排除" if example["expected"] else "应排除，实际被计入"
+                lines.append(f"例如 {example['source']}，按核对条件{action}。")
+            continue
         if details.get("view") == "bindings" and r.get("location"):
             lines.append(f"原表回读　{r['location']}，实际表头为「{r.get('actual')}」，"
                          f"应为「{r.get('expected')}」。此项只核对选列。")
@@ -66,7 +75,11 @@ def present(card):
             lines[0] = f"「{card['stage']}」有 {len(details['issues'])} 处需要核对。"
         lines[1:1] = [f"{i}、{reason}" for i, reason in enumerate(details["issues"], 1)]
     elif details.get("issues"):
-        lines.append("待核对　" + str(details["issues"]))
+        issues = details["issues"]
+        if isinstance(issues, list):
+            lines.extend(f"{i}、{v}" for i, v in enumerate(issues, 1))
+        else:
+            lines.append("待核对　" + str(issues))
     if details.get("error"):
         lines.append("核对未完成　" + str(details["error"].get("message", "")))
     if card["choices"].get("accept"):
@@ -105,7 +118,8 @@ class Dialogue:
         if (
             reply.get("issue_id") != card["issue_id"]
             or reply.get("choice") not in card["choices"]
-            or reply.get("seal") != fingerprint([card, reply["choice"], reply.get("note")])
+            or reply.get("seal") != fingerprint([card, reply["choice"], reply.get("note")]
+                        + (["allocation"] if reply.get("allocation_only") else []))
         ):
             raise NeedEvidence("问题答复或版本已变化，请重新核对。")
         return reply
@@ -120,7 +134,7 @@ class Dialogue:
                 return reply
         return None
 
-    def answer(self, ident, choice, note=""):
+    def answer(self, ident, choice, note="", *, allocation_only=False):
         card = self._read()
         if not card or card["issue_id"] != ident or self._reply(card):
             raise NeedEvidence("找不到当前待确认的问题，可能已经答复或版本发生变化。")
@@ -130,7 +144,13 @@ class Dialogue:
         if choice not in card["choices"] or (choice == "amend") != bool(note):
             raise NeedEvidence("请按当前问题的选项答复。只有补充或更正时需要填写非空说明。")
         reply = dict(issue_id=ident, choice=choice, note=note, seal=fingerprint([card, choice, note]))
+        if allocation_only:
+            if choice!="amend" or card["stage"] not in ("人员与角色分配","人员分配","人员分配独立复核"):
+                raise NeedEvidence("只改分配仅适用于现有人员分配问题。")
+            reply.update(allocation_only=True,seal=fingerprint([card,choice,note,"allocation"]))
         self.j.put("reply-" + ident, reply)
+        if self._read() != card or self._reply(card) != reply:
+            raise NeedEvidence("未能从原问题读回刚提交的答复。请核对当前版本，尚未继续核算。")
         return reply
 
     def ask(

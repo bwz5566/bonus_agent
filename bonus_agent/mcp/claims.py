@@ -124,6 +124,18 @@ def examine(program, rows, c):
 def verify(store, claims, plan, result_id, view):
     """Recompute without saving anything, including when the proposed plan is wrong."""
     require((plan is None) != (result_id is None), "请只提供 plan 或 result_id 其中之一。")
+    if view == "population":
+        from bonus_core.calculator.membership import Selection
+        require(claims == [], "范围取证只接受空 claims，不能代替金额核对。")
+        if result_id is not None:
+            state, root = store._pair(result_id)
+            plan = root["plan"]
+        selection = Selection(plan, store._inputs())
+        if result_id is not None:
+            selection.check_saved(root["basis"])
+            require(selection.program.population == root["summary"]["effective_population"],
+                    "本版实际筛选条件已变化。")
+        return dict(selection.proof, result_id=result_id)
     require(view in ("objects", *VIEWS), "只能核对对象、分配明细或人员。")
     if result_id is not None:
         state, root = store._pair(result_id)

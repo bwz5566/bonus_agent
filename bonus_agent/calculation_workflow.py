@@ -7,6 +7,7 @@ import copy
 import hashlib
 import json
 import os
+import tempfile
 import uuid
 from functools import wraps
 from pathlib import Path
@@ -45,6 +46,34 @@ def digest(file):
     return hashlib.sha256(file.read_bytes()).hexdigest()
 
 
+def journal_path(root):
+    """Keep the same physical directory, including on Windows with long nested keys."""
+    path = Path(root)
+    if os.name != "nt":
+        return path
+    absolute = os.path.abspath(path)
+    if absolute.startswith(("\\\\?\\", "\\\\.\\")):
+        return Path(absolute)
+    if absolute.startswith("\\\\"):
+        return Path("\\\\?\\UNC\\" + absolute[2:])
+    return Path("\\\\?\\" + absolute)
+
+
+def store_bytes(path, raw):
+    """Publish only complete bytes. A temporary name must not copy the business key."""
+    path = Path(path)
+    fd, name = tempfile.mkstemp(prefix=".b-", dir=path.parent)
+    try:
+        with os.fdopen(fd, "wb") as f:
+            f.write(raw)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(name, path)
+    except BaseException:
+        Path(name).unlink(missing_ok=True)
+        raise
+
+
 class Journal:
     """One local history per run. Only exact inputs can resume a completed step."""
 
@@ -61,9 +90,8 @@ class Journal:
 
     def put(self, name, value):
         path = self.root / (name + ".json")
-        tmp = path.with_suffix(".tmp-" + uuid.uuid4().hex)
-        tmp.write_text(json.dumps(value, ensure_ascii=False, allow_nan=False, indent=1), encoding="utf8")
-        os.replace(tmp, path)
+        raw = json.dumps(value, ensure_ascii=False, allow_nan=False, indent=1).encode("utf8")
+        store_bytes(path, raw)
         return value
 
     def capture(self, label, value):
@@ -109,25 +137,35 @@ class Journal:
 
 
 async def export(client, version, target):
+    from .calculation_run import TechnicalStop
     target = Path(target)
     buf = bytearray()
     offset = 0
     sha = None
+    size = None
     while offset is not None:
         page = await client.call("bonus_export", result_id=version, offset=offset)
-        if sha and page.get("sha256") != sha:
-            raise NeedEvidence("导出文件版本已变化。")
+        if (not isinstance(page,dict) or page.get("result_id") != version
+                or type(page.get("bytes")) is not int or page["bytes"] <= 0
+                or not isinstance(page.get("sha256"), str) or "next_offset" not in page
+                or not isinstance(page.get("content_base64"), str)):
+            raise TechnicalStop("导出凭证不完整或不属于本版结果，原报表未改动。")
+        if size is not None and (page["sha256"] != sha or page["bytes"] != size):
+            raise TechnicalStop("下载过程中报表版本或大小发生变化，原报表未改动。")
         sha = page["sha256"]
-        data = base64.b64decode(page["content_base64"], validate=True)
+        size = page["bytes"]
+        try:
+            data = base64.b64decode(page["content_base64"], validate=True)
+        except ValueError as exc:
+            raise TechnicalStop("报表分块编码损坏，原报表未改动。") from exc
         buf.extend(data)
         offset = page["next_offset"]
-        if offset is not None and (offset != len(buf) or not data):
-            raise NeedEvidence("导出文件分块不连续。")
+        if (not data or len(buf) > size or (offset is None) != (len(buf) == size)
+                or offset is not None and (type(offset) is not int or offset != len(buf))):
+            raise TechnicalStop("导出文件分块不连续或长度不符，原报表未改动。")
     if not sha or sha != hashlib.sha256(buf).hexdigest():
-        raise NeedEvidence("导出文件校验未通过。")
-    tmp = target.with_suffix(".tmp-" + uuid.uuid4().hex)
-    tmp.write_bytes(buf)
-    os.replace(tmp, target)
+        raise TechnicalStop("导出文件校验未通过，原报表未改动。")
+    store_bytes(target, buf)
     return sha
 
 
@@ -166,15 +204,13 @@ group 填 ["$row"] 可逐行核对多个 values 列。可选 blank 和 nonzero �
             except (KeyError, ValueError, ArithmeticError) as exc:
                 raise NeedEvidence(f"无法完整核实取数条件：{exc}") from exc
             save("source-checks", reports)
-            issues = []
-            for report in reports:
-                if not report["hits"]:
-                    continue
-                sample = "，".join(f"{v['location']}第{v['column']}列为「{v['value'][:60]}」"
-                                   for v in report["examples"][0])
-                issues.append(f"{report['test']['reason']}。共 {report['hits']} 组，例如{sample}。")
-            if issues:
-                raise NeedEvidence("原表实际存在多个不同值，请确认这些记录如何处理。\n" + "\n".join(issues))
+            from .calculation_materials import group_conflict, pending_groups
+            pending = pending_groups(b,reports) if getattr(model,"agent_led",False) and mission.get("route") else []
+            problem=group_conflict([r for r in reports if r["test"] not in pending])
+            if problem:
+                raise NeedEvidence(problem)
+            if pending and model.dialogue:
+                model.dialogue.announce("核算范围核对","原表同组存在不同值。试算后按实际计入的原始行重新核对，仍有冲突则暂停。")
         # Tools that rebuild their own physical column contract should not
         # repair a disposable sketch. The actual binding is checked in that tool.
         if err and mission.get("route") != "fixed":
@@ -246,6 +282,9 @@ class Workflow:
         self.files = [Path(f) for f in files]
         self.scope = copy.deepcopy(scope)
         self.decorative = sorted(decorative)
+        self.effective_scope = self.scope
+        self.distribution_root = self.j.root
+        self.dependencies = []
 
     def identify(self):
         j = self.j
@@ -256,7 +295,12 @@ class Workflow:
             raise NeedEvidence("需要原件且文件名必须唯一。")
         if j.has("originals") and spec != j.read("originals"):
             raise NeedEvidence("答复、期间、图片分类或原件已改变，需要新建版本。")
-        self.model.dialogue = Dialogue(j, spec, getattr(self.model.model, "on_tick", None))
+        if self.dependencies:
+            self.check_basis_dependency()
+        self.model.journal=Journal(self.distribution_root) if self.dependencies else j
+        self.model.dialogue = Dialogue(self.model.journal,
+            [spec,self.dependencies,self.effective_scope] if self.dependencies else spec,
+            getattr(self.model.model, "on_tick", None))
         if hasattr(self.model.model, "interactive"):
             self.model.model.interactive = True
         return j.put("originals", spec)
@@ -266,6 +310,174 @@ class Workflow:
         if self.model.dialogue.pending():
             raise NeedEvidence("已补充口径。本版不能继续，请从更正后的材料重新核算。")
         return spec
+
+    def check_basis_dependency(self):
+        p=Journal(self.j.root/"basis")
+        if not all(self.j.has(k) for k in ("awaiting-confirmation","local-confirmation")):
+            raise NeedEvidence("尚无已确认项目版本，不能只改人员分配。")
+        pending=self.j.read("awaiting-confirmation")
+        original=self.j.read("local-confirmation")
+        version=p.read("basis")["result_id"]
+        if (not p.has("verified") or not (p.root/"preview.xlsx").is_file() or
+                not (version==original["basis_id"]==pending["basis_id"]==p.read("verified")["result_id"]) or
+                not (original["sha256"]==pending["sha256"]==p.read("verified").get("workbook_sha256")
+                     ==digest(p.root/"preview.xlsx")) or p.read("verified").get("status")!="agent_reviewed"):
+            raise NeedEvidence("项目核验、预核算表或确认版本已变化，不能复用。")
+        signature=fingerprint([self.j.read("originals"),pending,original,p.read("verified")])
+        if any(v["basis"]!=signature for v in self.dependencies):
+            raise NeedEvidence("人员修订所对应的原始版本已改变。")
+        return signature
+
+    def distribution_version(self, revision, scope):
+        dependency=dict(basis=self.check_basis_dependency(),reply=revision)
+        self.dependencies.append(dependency)
+        self.distribution_root=self.j.root/"allocations"/fingerprint(self.dependencies)
+        self.effective_scope=scope
+        self.identify()
+        self.model.journal.put("dependencies",self.dependencies)
+
+    def personnel_inventory(self):
+        inv=self.j.checked("inventory",self.j.read("originals"))
+        if self.dependencies:
+            inv=dict(inv,scope=self.effective_scope)
+            self.index_documents(inv)
+            self.model.finding_source=self.j
+        return inv
+
+    def recheck_report(self,ident):
+        """Re-open a disputed calculation for a fresh report read, without recording a reply."""
+        from .calculation_feedback import describe
+        from .calculation_challenge import objections
+        dialog=self.model.dialogue
+        card=dialog._read()
+        if (not card or card["issue_id"]!=ident or dialog._reply(card) or "accept" in card["choices"]
+                or not self.model.agent_led or card["stage"] not in
+                (describe("review_probe"),describe("independent_allocation"),"人员归属复核")):
+            raise NeedEvidence("需要尚未答复、确有本版人员报表的审核问题。")
+        version=self.check_basis_dependency()
+        p=Journal(self.j.root/"basis")
+        t=Journal(self.distribution_root/"basis"/"personnel")
+        if (t.has("verified") or t.has("report-recheck") or self.model.journal.has("delivery")
+                or not t.has("independent-allocation-0") or not t.has("export")):
+            raise NeedEvidence("仅可复查已有实测报表、尚未放行的原审核异议。")
+        rid=p.read("basis")["result_id"]
+        rec=t.checked("submitted",[rid,p.read("current"),"physical-dimensions-v2"])
+        issue=t.read("independent-allocation-0")
+        if (rec!=t.read("distribution") or rec["basis_id"]!=rid or issue.get("verdict")!="revise"
+                or issue.get("version")!=rec["result_id"][:16] or not issue.get("issues") or
+                t.read("export")!=dict(result_id=rec["result_id"],sha256=digest(t.root/"result.xlsx"))):
+            raise NeedEvidence("原审核、分配版本或文件指纹不一致，不能重新核对。")
+        if card["stage"]==describe("review_probe") and card["details"].get("original") not in objections(issue["issues"]):
+            raise NeedEvidence("该问题没有对应当前人员复核意见。")
+        if dialog._read()!=card or dialog._reply(card):
+            raise NeedEvidence("当前问题已变化。")
+        t.put("report-recheck",dict(card=card,review=issue,basis=version,result=rec["result_id"]))
+        (dialog.j.root/"interaction.json").replace(dialog.j.root/("archived-"+ident+".json"))
+
+    def recheck_sources(self, ident):
+        """Reopen an incomplete legacy preview for a new independent decision.
+
+        This is a request for evidence, not an answer. Preserve the original
+        question, reject unrelated or answered cards and never grant approval.
+        """
+        from .calculation_director import review_bindings
+        from .calculation_feedback import describe
+        import re
+
+        spec = self.identify()
+        dialogue = self.model.dialogue
+        card = dialogue._read()
+        if (card and card["stage"]==describe("review_probe") and card["issue_id"]==ident
+                and self.model.agent_led and getattr(self.model.model,"verify_membership",False)
+                and not dialogue._reply(card) and "accept" not in card["choices"]):
+            # Only reopen an unapproved, pre-calculation review whose original
+            # objection is still present. A recheck is never a business answer.
+            issue=card.get("details",{}).get("original")
+            if (not issue or any(self.j.has(k) for k in ("operator_scope","scope-recheck",
+                    "release-check","awaiting-confirmation","local-confirmation","delivery","basis-snapshot"))
+                    or not all(self.j.has(k) for k in ("project_sources","applicability"))):
+                raise NeedEvidence("该问题不属于计算前待查的原始范围异议。")
+            self.j.checked("inventory",spec)
+            self.j.checked("sources",spec)
+            notices=[self.j.read(p.stem) for p in self.j.root.glob("challenge-*-notice.json")
+                     if re.fullmatch("challenge-[a-f0-9]{64}-notice",p.stem)]
+            if (not any(n.get("issue")==issue for n in notices)
+                    or dialogue._read()!=card or dialogue._reply(card)):
+                raise NeedEvidence("未找到本版原始审核问题，已保留待确认状态。")
+            self.j.put("scope-recheck",dict(context=dialogue.context,original=issue,issue_id=ident))
+            (self.j.root/"interaction.json").replace(self.j.root/("archived-"+ident+".json"))
+            return
+        if (card and card["issue_id"]==ident and self.model.agent_led and not dialogue._reply(card)
+                and card["stage"]=="核算依据核对" and "accept" not in card["choices"]
+                and self.j.has("source-checks") and not any(self.j.has(x) for x in
+                ("binding","local-confirmation","awaiting-confirmation","delivery"))):
+            from .calculation_materials import inspect_checks, group_conflict, pending_groups
+            inv=self.j.checked("inventory",spec)
+            reports=self.j.read("source-checks")
+            candidates=[self.j.read(path.stem) for path in self.j.root.glob("bind-[0-9]*.json")
+                        if re.fullmatch("bind-[0-9]+",path.stem)]
+            matched=[b for b in candidates if b.get("checks")==[r["test"] for r in reports]]
+            if (len(matched)==1 and card["problem"]==group_conflict(reports) and
+                    card["subject"]==fingerprint([card["stage"],card["problem"]]) and
+                    len(pending_groups(matched[0],reports))==sum(bool(r["hits"]) for r in reports)
+                    and inspect_checks(self.files,inv,matched[0])==reports
+                    and dialogue._read()==card and not dialogue._reply(card)):
+                self.j.put("population-recheck",dict(issue_id=ident,reports=fingerprint(reports)))
+                (self.j.root/"interaction.json").replace(self.j.root/("archived-"+ident+".json"))
+                return
+        if (card and card["issue_id"] == ident and not dialogue._reply(card)
+                and card["stage"] == describe("bind") and "accept" not in card["choices"]):
+            from .calculation_inquiry import verify_retry
+            self.j.checked("inventory", spec)
+            replay = verify_retry(self.j, card, agent_led=self.model.agent_led)
+            if dialogue._read() != card or dialogue._reply(card):
+                raise NeedEvidence("待复查问题已变化。")
+            self.j.put("source-query-replay", replay)
+            (self.j.root/"interaction.json").replace(self.j.root/("archived-"+ident+".json"))
+            return
+        if (not card or card["issue_id"] != ident or dialogue._reply(card)
+                or card["stage"] not in (describe("independent_basis"), describe("independent_allocation"))
+                or "accept" in card["choices"] or "有待解决的问题" not in card["problem"]):
+            raise NeedEvidence("只能复查当前尚未答复、涉及不完整原表摘要的独立复核问题。")
+        p = Journal(self.j.root / "basis")
+        allocation = card["stage"] == describe("independent_allocation")
+        t = Journal(self.distribution_root / "basis" / "personnel") if allocation else p
+        if t.has("verified") or t.has("review-source-request") or self.j.has("delivery"):
+            raise NeedEvidence("该版本已经处理过，不能重复发出原件复查请求。")
+        inv = self.j.checked("inventory", spec)
+        state = p.read("current")
+        rid = p.read("basis")["result_id"]
+        if allocation:
+            if (not self.j.has("local-confirmation") or self.j.read("local-confirmation")["basis_id"] != rid
+                    or self.j.read("awaiting-confirmation")["basis_id"] != rid):
+                raise NeedEvidence("人员复查必须已有同版总额确认。")
+            submitted = t.checked("submitted", [rid, state, "physical-dimensions-v2"])
+            if submitted["basis_id"] != rid or t.read("distribution") != submitted:
+                raise NeedEvidence("原人员分配版本或总额已变化。")
+            rid = submitted["result_id"]
+        elif self.j.has("local-confirmation") or self.j.has("awaiting-confirmation"):
+            raise NeedEvidence("已完成的总额不能用待查问题重新打开。")
+        refs = set(re.findall(r"(?<![A-Za-z0-9_])(T\d+)\s*第\s*(\d+)\s*列", card["problem"]))
+        fields = {}
+        for alias, parts in review_bindings(inv, state["bindings"]).items():
+            for part_no, part in enumerate(parts,1):
+                code = part["source"]
+                for key, (col, *_) in part["columns"].items():
+                    ref = (code, str(col))
+                    if ref not in refs:
+                        continue
+                    for idx, _, _, count, examples in inv["sheets"][code].get("columns", []):
+                        if idx == col and len(examples) < count:
+                            fields.setdefault(ref, []).append(dict(table=alias, part=part_no, field=key))
+        if not refs or set(fields) != refs or any(len(v) != 1 for v in fields.values()) or len(refs) > 8:
+            raise NeedEvidence("无法从原审核问题唯一定位被截短的列，请核对原问题。")
+        request = dict(issue_id=ident, context=dialogue.context, result_id=rid, version=rid[:16],
+                       issues=[card["problem"]], lookups=[v[0] for v in fields.values()])
+        if dialogue._read() != card or dialogue._reply(card):
+            raise NeedEvidence("待复查问题已变化。")
+        t.put("review-source-request", request)
+        # Only retire the obsolete prompt after the replay request was persisted.
+        (self.j.root/"interaction.json").replace(self.j.root/("archived-"+ident+".json"))
 
     def index_documents(self, inv):
         from .calculation_director import evidence_index
@@ -309,6 +521,7 @@ class Workflow:
             raise NeedEvidence("当前数据粒度与核算计划不一致，请核对主表。")
         raw = await j.step("binding", [spec, src, self.model.memory],
                            lambda: bind(self.model, inv, src, j.capture, files=self.files))
+        self.model.binding = raw
         if route == "fixed":
             from .calculation_project import project_program
 
@@ -318,6 +531,7 @@ class Workflow:
             "tables", [raw, inv, "physical-markers"], lambda: harmonize(self.model, inv, raw, j.capture)
         )
         b.pop("locked", None)
+        self.model.binding = b
         if route == "rows":
             if b["keys"] != ["$row"]:
                 raise TrialFailure([dict(problem="逐笔费率工具需要每行核算，当前绑定已按组取数。")],
@@ -330,6 +544,7 @@ class Workflow:
 
             data = await j.step("line_sources", [b, inv], rows)
             b = data["binding"]
+            self.model.binding = b
             b.pop("locked", None)
             if inputs_only:
                 return inv, src, b, data["inputs"]
@@ -369,6 +584,7 @@ class Workflow:
         j = self.j
         inv, src, b, d = await self.prepare()
         m = self.model
+        m.binding = b
         if m.memory["route"] == "general" and b["keys"] == ["$row"]:
             from .calculation_semantics import ordinary_checks
             d = await ordinary_checks(m, j, inv, b, d)
@@ -442,6 +658,7 @@ class Workflow:
         t = Journal(j.root / "basis")
         spec = self.verify_sources()
         rec = final["receipt"]
+        self.model.binding = final.get("bindings")
         identity = reconcile_objects(rec, final["draft"], final["objects"])
         tests = {}
         check_rows = self.model.memory["route"] == "rows" or (
@@ -462,6 +679,21 @@ class Workflow:
                 raise Mismatch(errors, local)
         fact = dict(route=self.model.memory["route"], result=rec["result_id"], identity=identity,
                     tests=fingerprint(tests), revisions=len(route_history(j, spec)))
+        if self.model.agent_led and j.has("binding"):
+            from .calculation_materials import audit_population
+            raw=j.checked("binding",[spec,j.checked("sources",spec),self.model.memory])
+            if raw.get("checks"):
+                reports=j.read("source-checks")
+                if raw["checks"]!=[r["test"] for r in reports]:
+                    raise NeedEvidence("分组检查与取数时的原始问题不一致。")
+                audit=audit_population(self.files,j.checked("inventory",spec),raw,final["bindings"],
+                                       reports,rec,t.read("excluded"))
+                if audit:
+                    j.capture("population-audit",audit)
+                    fact["population"]=fingerprint(audit)
+        if j.has("investigations"):
+            from .calculation_research import agenda
+            fact["investigations"] = fingerprint(agenda(j))
         if fact["route"] == "fixed":
             from .calculation_conditions import audit_records
             from .calculation_project import parameters
@@ -491,6 +723,16 @@ class Workflow:
         t = Journal(self.j.root / "basis")
         rec = t.read("basis")
         gate = self.j.checked("release-check", [spec, rec, t.read("current"), self.model.memory])
+        self.model.binding = t.read("current").get("bindings")
+        if "population" in gate and (not self.j.has("population-audit") or
+                gate["population"]!=fingerprint(self.j.read("population-audit"))):
+            raise NeedEvidence("按实际核算范围复查的结果已经改变。")
+        if "investigations" in gate or self.j.has("investigations"):
+            from .calculation_research import agenda
+            findings = agenda(self.j)
+            if not findings or gate.get("investigations") != fingerprint(findings):
+                raise NeedEvidence("原件查证记录已改变，请重新核对本版总额。")
+            self.model.findings = [item for batch in findings.values() for item in batch.values()]
         if self.model.memory["route"] == "fixed" and (
             not self.j.has("classification-audit")
             or gate.get("classification") != fingerprint(self.j.read("classification-audit"))
@@ -517,14 +759,28 @@ class Workflow:
     async def review(self, *, allocation=False):
         self.recall()
         p = Journal(self.j.root / "basis")
-        t = Journal(p.root / "personnel") if allocation else p
+        t = Journal(self.distribution_root / "basis" / "personnel") if allocation else p
         state = p.read("current")
         rec = t.read("distribution" if allocation else "basis")
+        recheck = None
+        if t.has("review-source-request"):
+            recheck = t.read("review-source-request")
+            if recheck["result_id"] != rec["result_id"] or recheck["context"] != self.model.dialogue.context:
+                raise NeedEvidence("原件复查请求不属于本次核算版本。")
+            self.index_documents(self.j.checked("inventory", self.j.read("originals")))
         objects = p.read("objects")
         plan = p.read("plan")
         extra = dict(worksheet=self.report_evidence(t, rec, objects, plan["digits"], plan))
+        inv=self.personnel_inventory() if allocation else self.j.read("inventory")
         if allocation:
+            from .calculation_research import settle
+            self.model.settled = await settle(self.model, state["bindings"], p.read("basis")["result_id"])
             extra.update(allocation=t.read("roster"), people=t.read("people"), records=t.read("records"))
+            if t.has("display"):
+                from .calculation_report import read_people
+                extra["worksheet"]["pending"]=read_people((t.root/"result.xlsx").read_bytes(),
+                    extra["people"],extra["records"],t.read("display"),plan=plan,objects=objects)
+                t.capture("worksheet",extra["worksheet"])
         active = await self.client.call("bonus_read", result_id=rec["result_id"])
         if active["result_id"] != rec["result_id"] or active["total"] != rec["total"]:
             raise NeedEvidence("复核对象版本已变化。")
@@ -534,29 +790,55 @@ class Workflow:
             previous = t.read(label) if t.has(label) else {}
             concerns = (previous.get("issues") if previous.get("version") == rec["result_id"][:16]
                         and previous.get("verdict") == "revise" else None)
+            if t.has("report-recheck"):
+                prior=t.read("report-recheck")
+                if prior["basis"]!=self.check_basis_dependency() or prior["result"]!=rec["result_id"]:
+                    raise NeedEvidence("复查请求与当前结果不一致。")
+                concerns=prior["review"]["issues"]
             return await independent(
                 self.model,
-                self.j.read("inventory"),
+                inv,
                 state["bindings"],
                 state["draft"],
                 rec,
                 objects,
                 t.capture,
                 earlier_issues=concerns,
+                source_recheck=recheck,
                 **extra,
             )
 
-        return await t.step("verified", [rec, state, extra], evaluate)
+        try:
+            if self.model.agent_led:
+                from .calculation_report import Evidence
+                self.model.report=Evidence((t.root/("result.xlsx" if allocation else "preview.xlsx")).read_bytes(),
+                    extra["worksheet"],objects,extra.get("records"),extra.get("people"))
+            if self.model.agent_led and getattr(self.model.model,"verify_membership",False):
+                from .calculation_membership import verify_selection
+                self.model.selection=await verify_selection(self.model,inv,plan,
+                    result_id=rec["result_id"],receipt=active,objects=objects)
+                prior=self.j.read("membership-preview") if self.j.has("membership-preview") else {}
+                if prior and prior["plan_digest"]==self.model.selection.receipt["plan_digest"] and (
+                        self.model.selection.receipt!=dict(prior,result_id=rec["result_id"])):
+                    from .calculation_run import TechnicalStop
+                    raise TechnicalStop("实际入选范围和审核时的同一方案不一致。")
+                extra["worksheet"]["membership"]=self.model.selection.receipt
+            return await t.step("verified", [rec, state, extra], evaluate)
+        finally:
+            self.model.report=None
+            self.model.selection=None
 
     @interactive_stage("人员分配")
     async def allocate(self, approved_id):
         self.recall()
         p = Journal(self.j.root / "basis")
-        t = Journal(p.root / "personnel")
+        t = Journal(self.distribution_root / "basis" / "personnel")
         rec = p.read("basis")
         state = p.read("current")
         plan = p.read("plan")
         proof = self.report_evidence(p, rec, p.read("objects"), plan["digits"], plan)
+        if p.has("verified") and p.read("verified").get("membership"):
+            proof["membership"]=p.read("verified")["membership"]
         verified = p.checked("verified", [rec, state, dict(worksheet=proof)])
         if (
             not approved_id
@@ -567,11 +849,15 @@ class Workflow:
         ):
             raise NeedEvidence("确认版本必须与已复核的总额一致。")
 
+        from .calculation_research import settle
+        inv=self.personnel_inventory()
+        self.model.settled = await settle(self.model, state["bindings"], approved_id)
+
         async def submit():
             result, roster, plan = await run_distribution(
                 self.client,
                 self.model,
-                self.j.read("inventory"),
+                inv,
                 state["bindings"],
                 self.j.read("sources"),
                 state["draft"],
@@ -585,6 +871,14 @@ class Workflow:
         result = await t.step("submitted", [approved_id, state, "physical-dimensions-v2"], submit)
         for view in ("people", "records"):
             t.put(view, await page_all(self.client, result["result_id"], view))
-        sha = await export(self.client, result["result_id"], t.root / "result.xlsx")
+        project_display=self.model.agent_led and "distribution" in result
+        target=t.root/("source.xlsx" if project_display else "result.xlsx")
+        sha = await export(self.client, result["result_id"], target)
+        if project_display:
+            from .calculation_report import prepare_display
+            content,trace=await prepare_display(self.model,inv,t,result,t.read("roster"),t.read("people"),
+                                                t.read("records"),target.read_bytes())
+            store_bytes(t.root/"result.xlsx",content)
+            sha=trace["sha256"]
         t.capture("export", dict(result_id=result["result_id"], sha256=sha))
         return dict(receipt=result, workbook=sha)

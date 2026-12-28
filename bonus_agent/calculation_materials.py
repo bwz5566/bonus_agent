@@ -41,7 +41,11 @@ def profile(rows):
         return dict(rows=[[strval(v, None) if v is not None else "" for v in r] for r in rows])
     result = []
     for i in range(width):
-        entries = Counter(strval(r[i]) for r in rows[1:] if i < len(r) and r[i] not in (None, ""))
+        # Count the full text before truncating it for the prompt.
+        entries = Counter(
+            (strval(r[i], None) if isinstance(r[i], dict) else str(r[i]))
+            for r in rows[1:] if i < len(r) and r[i] not in (None, "")
+        )
         if not entries and (i >= len(rows[0]) or not rows[0][i]):
             continue
         name = strval(rows[0][i]) if i < len(rows[0]) else ""
@@ -54,8 +58,31 @@ def profile(rows):
         for special in ["(formula)", "(error)"]:
             if special in entries and special not in examples:
                 examples.append(special)
-        result.append([i + 1, name, sum(entries.values()), len(entries), examples])
+        result.append([i + 1, name, sum(entries.values()), len(entries),
+                       [strval(v) for v in examples]])
     return dict(columns=result)
+
+
+def column_evidence(inv):
+    """Never promote a sample to a full list, including in older saved profiles."""
+    complete, partial = {}, {}
+    for code, sheet in inv["sheets"].items():
+        if "columns" not in sheet:
+            continue
+        complete[code] = {}
+        for col, title, filled, count, examples in sheet["columns"]:
+            if not filled:
+                continue
+            label = str(col) + title
+            clipped = any(len(v) >= 65 or v in {"(formula)", "(error)"} for v in examples)
+            if count == len(set(examples)) == len(examples) and not clipped:
+                if 1 < count <= 12:
+                    complete[code][label] = examples
+            else:
+                partial.setdefault(code, {})[label] = dict(
+                    complete=False, distinct_count=count, nonempty=filled, sample=examples[:2],
+                )
+    return complete, partial
 
 
 def inventory(files, *, decorative=()):
@@ -104,7 +131,7 @@ def source_reader(files, inventory):
     return read
 
 
-def inspect_checks(files, inventory, binding):
+def inspect_checks(files, inventory, binding, *, population=None):
     """Check proposed uniqueness assumptions on physical rows, never on samples."""
     from bonus_core.calculator.tables import source_columns, value_of
     from .calculation_run import NeedEvidence
@@ -123,6 +150,7 @@ def inspect_checks(files, inventory, binding):
             names.update(test["group"])
         observed = {}
         eligible = scanned = 0
+        retained,omitted=0,set()
         locations = []
         for part in table.get("parts", [table]):
             source = inventory["sheets"][part["source"]]
@@ -137,6 +165,12 @@ def inspect_checks(files, inventory, binding):
                 row = rows[pos-1]
                 if not any(x is not None and x != "" for x in row):
                     continue
+                if population is not None:
+                    address=f"{name}/{title}!{pos}"
+                    if address in population["excluded"]:
+                        omitted.add(address)
+                        continue
+                    retained+=1
                 location = f"《{name}》{title} 第{pos}行"
                 def cell(f):
                     raw = row[cols[f]] if cols[f] < len(row) else None
@@ -172,9 +206,51 @@ def inspect_checks(files, inventory, binding):
                     if v is not None and len(seen) < 2:
                         seen.setdefault(v, dict(location=location, column=cols[field]+1, value=str(v)))
         hits = [list(seen.values()) for group in observed.values() for seen in group.values() if len(seen) > 1]
+        if population is not None and (retained!=population["included"] or omitted!=population["excluded"]):
+            raise NeedEvidence("核算明细与唯一性核查的原表行范围不一致，不能跳过冲突。")
         reports.append(dict(test=test, sources=locations, scanned=scanned, eligible=eligible,
                             groups=len(observed), hits=len(hits), examples=hits[:2]))
     return reports
+
+
+def group_conflict(reports):
+    issues=[]
+    for report in reports:
+        if report["hits"]:
+            sample="，".join(f"{v['location']}第{v['column']}列为「{v['value'][:60]}」"
+                            for v in report["examples"][0])
+            issues.append(f"{report['test']['reason']}。共 {report['hits']} 组，例如{sample}。")
+    return ("原表实际存在多个不同值，请确认这些记录如何处理。\n"+"\n".join(issues)) if issues else ""
+
+
+def pending_groups(b, reports):
+    """A primary-table group hypothesis is checked on the *computed* population.
+
+    Never defer row-level or reference-table conflicts to a later filtering step.
+    """
+    return [r["test"] for r in reports if r["hits"] and r["test"]["table"]==b["primary"]
+            and r["test"]["group"]!=["$row"]]
+
+
+def audit_population(files,inv,raw,final,reports,receipt,excluded):
+    from .calculation_run import NeedEvidence
+    checks=pending_groups(raw,reports)
+    if not checks:
+        return {}
+    def sources(b):
+        table=b["tables"][b["primary"]]
+        return sorted(p["source"] for p in table.get("parts",[table]))
+    totals=receipt["checks"]
+    if (sources(raw)!=sources(final) or len(set(sources(raw)))!=len(sources(raw))
+            or len(excluded)!=totals["excluded"] or len(set(excluded))!=len(excluded)
+            or totals["population_rows"]<=0):
+        raise NeedEvidence("试算原表、剔除行或保留行与查证范围不一致，请核实原件。")
+    population=dict(included=totals["population_rows"],excluded=set(excluded))
+    actual=inspect_checks(files,inv,dict(raw,checks=checks),population=population)
+    if group_conflict(actual):
+        raise NeedEvidence("按本期核算范围筛选后仍有冲突。"+group_conflict(actual))
+    return dict(result_id=receipt["result_id"],included=population["included"],
+                excluded=len(excluded),reports=actual)
 
 
 async def import_sheets(client, files, inventory):

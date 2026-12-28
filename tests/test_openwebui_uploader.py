@@ -109,6 +109,7 @@ def test_openwebui_import_to_public_calculator_and_no_case(upload,tmp_path,monke
     store.users.add("ops",plugin.valves.password,["editor"])
     store.users.add("other","other-user-pw",["editor"])
     key="c"*48
+    monkeypatch.setenv("BONUS_PUBLIC_WEB_URL", plugin.valves.base_url.rstrip("/") + "/")
     app=create_app(tmp_path,lambda:pytest.fail("model call"),mcp_user="ops",mcp_token=key)
     with TestClient(app,base_url=plugin.valves.base_url) as client:
         monkeypatch.setattr(uploader,"_client",lambda _:nullcontext(client))
@@ -128,6 +129,9 @@ def test_openwebui_import_to_public_calculator_and_no_case(upload,tmp_path,monke
         assert peer.call("bonus_calculate",plan=plan)["checks"]["projects"]==2
         assert not list((tmp_path/"cases").iterdir())
         report=peer.call("bonus_export",result_id=result["result_id"])
+        assert report["download_url"] == report["download_link"] == (
+            plugin.valves.base_url.rstrip("/") + f"/calculations/{result['result_id']}/{report['sha256']}.xlsx")
+        assert report["download_path"].startswith("/calculations/")
         assert client.post("/calculations/import",data={"csrf":"bad"}).status_code==403
         client.post("/login",data={"username":"other","password":"other-user-pw"})
         assert client.get(report["download_url"]).status_code==403

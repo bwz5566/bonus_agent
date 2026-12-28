@@ -1,4 +1,4 @@
-"""Case-local evidence for questions raised before compilation. No financial defaults."""
+"""Case-local, read-only evidence for every checked node. No financial defaults."""
 from __future__ import annotations
 
 import operator
@@ -9,7 +9,7 @@ from bonus_core.calculator.tables import source_columns, value_of
 
 from .calculation_contracts import validate
 from .calculation_materials import source_reader
-from .calculation_run import NeedEvidence
+from .calculation_run import NeedEvidence, TechnicalStop
 
 
 def answer_pairs(refs):
@@ -71,11 +71,11 @@ def answer_context(refs, exchanges):
     return result
 
 
-def _records(read, inv, binding, table, fields):
+def _records(read, inv, binding, table, fields, *, bound=False):
     spec = binding["tables"][table]
     kinds = None
     for part in spec.get("parts", [spec]):
-        _require(not set(part) & {"start", "end"} and part.get("header", 1) == 1,
+        _require(bound or (not set(part) & {"start", "end"} and part.get("header", 1) == 1),
                  "核查需要完整原表，不能按局部行区间排除疑问。")
         source = inv["sheets"][part["source"]]
         rows = read(part["source"])
@@ -93,7 +93,7 @@ def _records(read, inv, binding, table, fields):
             for k, col in cols.items():
                 v = row[col] if col < len(row) else None
                 try:
-                    values[k] = value_of(v.strip() if isinstance(v, str) else v, specs[k])
+                    values[k] = value_of(v.strip() if isinstance(v, str) and not bound else v, specs[k])
                 except (ValueError, ArithmeticError) as exc:
                     raise NeedEvidence(f"{where}第{col+1}列不能核实，{exc}") from exc
             yield where, values
@@ -133,10 +133,11 @@ def _match(values, conditions, location):
 
 
 _COMPARE = {"gt": operator.gt, "ge": operator.ge, "lt": operator.lt, "le": operator.le}
+_KEYS = {"table", "where", "lookup", "gap", "distinct"}
 
 
 def _inspect(read, inv, binding, query):
-    _require(isinstance(query, dict) and not query.keys() - {"table", "where", "lookup", "gap", "distinct"},
+    _require(isinstance(query, dict) and not query.keys() - _KEYS,
              "有无法识别的核查条件。")
     table = query["table"]
     cond = _conditions(query, binding["tables"][table])
@@ -173,6 +174,8 @@ def _inspect(read, inv, binding, query):
         fields.add(gap[0])
     _require(cond or lookup or distinct, "没有可执行的疑问。")
     scanned = eligible = hits = 0
+    audit = {}
+    matched = missing = blank = tested = beyond = 0
     by_source = {}
     groups = set()
     example = None
@@ -199,7 +202,14 @@ def _inspect(read, inv, binding, query):
             _require(None not in key, f"{loc}的关联键不完整。")
             groups.add(key)
             value, ref = index.get(key, (None, None))
+            month = row[gap[0]] if gap else None
+            item = audit.setdefault((key,month), dict(
+                keys={k:str(v) for k,v in zip(keys,key)}, source=loc, rows=0, reference=ref,
+                status="missing" if ref is None else "blank" if value is None else "matched",
+                value=str(value) if value is not None else None))
+            item["rows"] += 1
             if value is not None:
+                matched += 1
                 if not gap:
                     continue
                 period, op, limit = gap
@@ -207,16 +217,30 @@ def _inspect(read, inv, binding, query):
                 _require(isinstance(value, date) and isinstance(month, str) and re.fullmatch(r"\d{6}", month)
                          and 1 <= int(month[4:]) <= 12, f"{loc}无法计算月差。")
                 delta = (int(month[:4])-value.year)*12 + int(month[4:])-value.month
-                if not _COMPARE[op](delta, limit):
+                tested += 1
+                item.update(period=month,months=delta,condition_matched=_COMPARE[op](delta, limit))
+                if not item["condition_matched"]:
                     continue
+                beyond += 1
                 loc += f"与{ref}相差{delta}个月"
             else:
+                missing += int(ref is None)
+                blank += int(ref is not None)
                 loc += "没有匹配值" if ref is None else f"对应的{ref}为空"
         hits += 1
         example = example or loc
     _require(scanned and (not (lookup or distinct) or eligible), "没有可核对的记录，不能用空结果消除疑问。")
-    return dict(query=query, scanned=scanned, eligible=eligible, groups=len(groups), hits=hits,
-                sources=by_source, example=example)
+    report = dict(query=query, scanned=scanned, eligible=eligible, groups=len(groups), hits=hits,
+                  sources=by_source, example=example)
+    if lookup:
+        _require(matched+missing+blank==eligible and (not gap or tested==matched)
+                 and missing+blank+beyond==hits, "关联核查笔数无法对平。")
+        report["coverage"] = dict(reference_rows=len(index), matched=matched, unmatched=missing,
+                                  empty=blank, invalid=0, duplicate_keys=0, checked_dates=tested,
+                                  condition_hits=beyond, groups=len(audit),
+                                  semantics="空键、重复关联键、非法类型或日期会使检查失败。命中数=未关联+空值+满足比较条件。")
+        report["details"] = list(audit.values())
+    return report
 
 
 def inspect_risks(files, inv, binding, queries):
@@ -269,6 +293,352 @@ def _summary(raw):
         if isinstance(x, dict) else str(x)
         for i, x in enumerate(raw.get("issues", []), 1)
     )
+
+
+def _query_error(binding, query):
+    """Only classify malformed specifications here. Never repair a data/coverage failure."""
+    try:
+        if not isinstance(query, dict):
+            return "每项需要一个查询对象。"
+        extra = query.keys() - _KEYS
+        if extra:
+            return "不能识别的属性 " + ", ".join(sorted(extra))[:160]
+        table = binding["tables"][query["table"]]
+        fields = table.get("parts", [table])[0]["fields"]
+        _conditions(query, table)
+        if "lookup" in query:
+            link = query["lookup"]
+            if not isinstance(link, dict) or link.keys() != {"table", "keys", "value"}:
+                return "关联需且仅需 table、keys、value。"
+            ref = binding["tables"][link["table"]]
+            cols = ref.get("parts", [ref])[0]["fields"]
+            if not isinstance(link["keys"], dict) or not link["keys"]:
+                return "keys 需要填本表到关联表的字段映射。"
+            cols[link["value"]]
+            for left, right in link["keys"].items():
+                fields[left], cols[right]
+        if "gap" in query:
+            period, op, limit = query["gap"]
+            fields[period]
+            if op not in _COMPARE or type(limit) is not int or "lookup" not in query:
+                return "gap 需要关联日期、月份、gt/ge/lt/le 和整数界限。"
+        if "distinct" in query:
+            if not isinstance(query["distinct"], list):
+                return "distinct 应为字段代号数组。"
+            for name in query["distinct"]:
+                fields[name]
+    except KeyError as exc:
+        return f"缺少属性或使用了未绑定的表或字段代号 {str(exc)[:100]}。"
+    except (ValueError, IndexError, TypeError, ArithmeticError) as exc:
+        return str(exc)[:180]
+    return ""
+
+
+async def verified_queries(host, tag, task, queries, ask):
+    """One repair budget per request. Keep working queries frozen, never relax predicates."""
+    from .calculation_run import fingerprint
+    binding = task["binding"]
+    questions = task["questions"]
+    _require(isinstance(queries, dict) and queries.keys() == questions.keys()
+             and 1 <= len(queries) <= 8, "原问题和核查项没有逐一对应。")
+    errors = {k: err for k, q in queries.items() if (err := _query_error(binding, q))}
+    if errors:
+        if host.dialogue:
+            host.dialogue.announce("原件查证", "查询格式有误，保留其余核查项，只修正一次。" +
+                                   " ".join(f"{k} {v}" for k,v in errors.items()))
+        packet = dict(task, questions={k: questions[k] for k in errors}, errors=errors,
+                      rejected={k: queries[k] for k in errors})
+        prompt = (_PROBE + "\n只修正 errors 所列编号的技术格式，逐项返回。每项仅允许 table、where、lookup、gap、distinct。"
+                  "保留原表、全部筛选、关联条件和问题范围。解释不得写进查询。不能完整表达或缺少依据时只返回 question。")
+        patch = await ask("inquiry_repair", prompt, packet, True)
+        fixes = patch.get("queries")
+        _require(set(patch) == {"queries"} and isinstance(fixes, dict) and fixes.keys() == errors.keys(),
+                 "修订遗漏了原问题或试图改动已保留的核查项。")
+        for k, fix in fixes.items():
+            problem = _query_error(binding, fix)
+            _require(not problem, f"{k} 查询修订后仍无法执行。{problem}")
+            old = queries[k]
+            if isinstance(old, dict):
+                # Extra annotations must never be used as an excuse to change
+                # a working filter, swap tables, drop a join or flip an endpoint.
+                known = {key:v for key,v in old.items() if key in _KEYS}
+                _require(known.keys() <= fix.keys(), f"{k} 修订丢失核查条件。")
+                if not _query_error(binding, known):
+                    _require(fingerprint(known) == fingerprint({key:fix[key] for key in known}),
+                             f"{k} 修订改变了已有核查条件。")
+                elif isinstance(known.get("table"), str) and known["table"] in binding["tables"]:
+                    _require(known["table"] == fix["table"], f"{k} 修订不能更换原表。")
+        host.journal.capture(tag+"-correction", dict(errors=errors, rejected=packet["rejected"], fixed=fixes))
+        queries = {**queries, **fixes}
+    reports = inspect_risks(host.original_files, host.inventory, binding, queries)
+    host.journal.capture(tag, dict(questions=questions, binding=fingerprint(binding), reports=reports))
+    if host.dialogue:
+        host.dialogue.announce("原件查证", "已核对原件。" + " ".join(
+            f"{k} 扫描 {r['scanned']} 行，符合筛选 {r['eligible']} 行，命中 {r['hits']} 行。"
+            for k,r in reports.items()))
+    return reports
+
+
+def verify_retry(journal, card, *, agent_led=False):
+    """Prove that a pending legacy question really came from an unexecutable query."""
+    from .calculation_run import fingerprint
+    matches = [p.stem[14:] for p in journal.root.glob("inquiry-input-*.json")
+               if re.fullmatch("inquiry-input-[0-9a-f]{64}", p.stem)
+               and fingerprint(p.stem[14:]) == card["subject"]]
+    _require(len(matches) == 1, "找不到本题对应的原始核查请求。")
+    rid, = matches
+    tag = "inquiry-" + rid
+    raw = journal.checked("inquiry-input-" + rid, rid)
+    if agent_led and "重复问题未取得新证据。" in card["problem"]:
+        from .calculation_research import verify_observation_retry
+        return verify_observation_retry(journal,rid,raw,card)
+    if agent_led and "现有证据仍不足以判断。" in card["problem"]:
+        from .calculation_research import reopen_investigation
+        return reopen_investigation(journal, rid, raw, card)
+    if agent_led and journal.has("source-query-replay") and journal.has(tag+"-inquiry_repair"):
+        prior = journal.read("source-query-replay")
+        name = tag+"-inquiry_repair"
+        patch, meta = journal.read(name), journal.read(name+"-checkpoint")
+        original = journal.read(tag+"-inquiry_checks")
+        _require(prior.get("request") == rid and not prior.get("second_issue")
+                 and prior.get("plan") == fingerprint(original)
+                 and journal.has("archived-"+prior["issue_id"])
+                 and meta["contract"] == journal.contract(name) and meta["output"] == fingerprint(patch)
+                 and not any(journal.has(k) for k in ("binding","local-confirmation","awaiting-confirmation",
+                                                      tag+"-inquiry_review","delivery"))
+                 and set(patch) == {"queries"} and isinstance(patch["queries"], dict)
+                 and raw.get("issues") and not raw.get("question"), "该请求不属于未解决的技术查询。")
+        failures = [f"{k} 查询修订后仍无法执行。{error}" for k,query in patch["queries"].items()
+                    if (error := _query_error(raw,query)) and k in original["queries"]]
+        _require(any(card["problem"] == "原件核查还不能解决以下问题。" + reason + "\n" + _summary(raw)
+                     for reason in failures), "不能以复查名义清除业务异议。")
+        return dict(prior, second_issue=card["issue_id"], repair=fingerprint(patch))
+    expected = "原件核查还不能解决以下问题。有无法识别的核查条件。\n" + _summary(raw)
+    _require(card["problem"] == expected and raw.get("issues") and not raw.get("question")
+             and not journal.has(tag+"-inquiry_repair") and not journal.has(tag+"-inquiry_review")
+             and not journal.has("binding") and not journal.has("source-query-replay")
+             and not journal.has("local-confirmation") and not journal.has("awaiting-confirmation"),
+             "只能重新核实尚未处理的查询格式错误，不能清除业务异议。")
+    name = tag+"-inquiry_checks"
+    plan = journal.read(name)
+    meta = journal.read(name+"-checkpoint")
+    _require(meta["contract"] == journal.contract(name) and meta["output"] == fingerprint(plan)
+             and set(plan) == {"queries"} and isinstance(plan["queries"], dict)
+             and any(not isinstance(q, dict) or q.keys() - _KEYS for q in plan["queries"].values()),
+             "原查询已变化或没有格式问题。")
+    return dict(request=rid, issue_id=card["issue_id"], plan=fingerprint(plan))
+
+
+def evidence_hint(host, packet=None):
+    if not host.inventory:
+        return ""
+    parts = []
+    if host.documents:
+        parts.append('"refs":["原文R编号"]')
+    if host.binding and host.original_files:
+        parts.append('"queries":{"Q1":{"table":"表别名","where":[["字段代号","blank"]]}}')
+        if host.client:
+            parts.append('"columns":[{"table":"表别名","part":1,"field":"字段代号"}]')
+    if not parts and getattr(host,"report",None) is None and getattr(host,"selection",None) is None:
+        return ""
+    if getattr(host.model,"agent_led",False):
+        from .calculation_python import trial_formulas
+        direct = ""
+        if host.binding and host.original_files:
+            direct = (" 可在该请求内另填 code 直接写只读 Python，结果只回到本步。用 rows('表代号','列代号')"
+                      "读取全表字典列表，最终赋值 result。不能 import。")
+        if trial_formulas(packet):
+            direct += (" code 还可直接试算本步单个标量表达式，如 result=[trial('指标',{'依赖代号':v}) "
+                       "for v in [None,0,2]]。按实际公式填全部 M 依赖，K 键另传第三个字典。"
+                       "返回 status=value 或 error。模拟仅验证算式，不能代替原表、规则或批准。")
+        if getattr(host,"selection",None) is not None:
+            from .calculation_membership import HELP
+            direct += HELP
+        if getattr(host,"report",None) is not None:
+            direct += (" report_index 是本次结果和工作簿目录。code 可用 results('objects') 等读取已列视图完整字典列表，"
+                       "金额字符串用 Decimal 转换。cells('工作表名','A1:B5') 按行返回各格 cell,value,formula,error。"
+                       "必须用实际结果核实报表内容，不要求使用者重新提供本系统计算或导出的数据。")
+        return (' 若需要查证事实，可以先单独返回 {"evidence_request":{"reason":"具体需要核实什么及为何影响本步"}}。'
+                '你可以在查证中自己写只读Python分析原表，或补读原文。真实业务冲突须保留，不得猜测。'
+                +direct+' 如结果分页，另在请求内填 payload_id 和 page 读后续页。')
+    return (' 仅当本步需要补查原件事实才能判断时，可以先单独返回一次 {"evidence_request":{"reason":"待核实的具体事实",'
+            + ",".join(parts) + '}}，只列需要的项。勿夹带结论。若已有实质冲突，按原任务提出，不能用查证替代业务决定。')
+
+
+async def clarify_report(host, once, node, packet, raw, request_id, options):
+    """Route requests for available results back to the originator, never void an objection."""
+    if not (isinstance(raw,dict) and raw.get("question") and
+            (getattr(host,"report",None) or getattr(host,"selection",None))
+            and not any(raw.get(k) for k in ("issues","objections","verdict","refusal","evidence_request"))):
+        return raw
+    query=dict(question=raw,task=packet)
+    if getattr(host,"report",None):
+        query["report_index"]=host.report.index
+    if getattr(host,"selection",None):
+        query["selection"]=host.selection.index
+    async def check():
+        return await once(node,
+            '检查准备向经办人提的问题。先用已有 selection 查看执行范围。若查本案数据就能回答，请仅返回一个实际取证请求，'
+            '含 code 的 evidence_request。若涉及规则选择、口径冲突或缺少外部材料，'
+            '保持原问题，返回 {"ask":true}。仅缺程序执行信息且工具无法查到时，返回'
+            ' {"technical":"哪项系统信息不可得以及影响"}。本步不能通过审核或改动结果。'
+            +evidence_hint(host,packet),query,**options)
+    proposal=await host.journal.step("report-clarify-"+request_id,query,check)
+    if (isinstance(proposal,dict) and set(proposal)=={"technical"}
+            and isinstance(proposal["technical"],str) and proposal["technical"].strip()):
+        raise TechnicalStop(proposal["technical"].strip())
+    if isinstance(proposal,dict) and set(proposal)=={"evidence_request"}:
+        req=proposal["evidence_request"]
+        if isinstance(req,dict) and set(req)=={"code","reason"}:
+            return proposal
+    return raw
+
+
+async def supplement(host, once, node, instruction, packet, raw, request_id, options):
+    """Return each new finding to the original caller, preserving earlier evidence."""
+    from .calculation_run import fingerprint
+    from itertools import count
+    seen, earlier, payloads = set(), [], {}
+    for step in count():
+        req=raw["evidence_request"]
+        sig=fingerprint({k:v for k,v in req.items() if k!="reason"}
+                        if isinstance(req,dict) and ("code" in req or "payload_id" in req) else raw)
+        if sig in seen and (getattr(host,"report",None) or getattr(host,"selection",None)):
+            raise TechnicalStop("模型重复请求同一份核验数据，未能取得新证据。")
+        _require(sig not in seen, "相同问题未提供新查证方向，请核实本步缺少的具体事实。")
+        seen.add(sig)
+        key = fingerprint([request_id,step,raw]) if step else request_id
+        result, proof = await _supplement(host,once,node,instruction,packet,raw,key,options,list(earlier),payloads)
+        if (getattr(host.model,"agent_led",False) and isinstance(result,dict) and result.get("question")
+                and (getattr(host,"report",None) or getattr(host,"selection",None))):
+            context=dict(original_task=packet,earlier_evidence=earlier,source_evidence=proof)
+            result=await clarify_report(host,once,node,context,result,
+                                        fingerprint([key,"after-evidence",result]),options)
+        if not isinstance(result,dict) or "evidence_request" not in result:
+            if "script_error" in proof and (getattr(host,"report",None) or getattr(host,"selection",None)):
+                raise TechnicalStop("本步只读脚本修订后仍未完成。"+proof["script_error"])
+            if "script_error" in proof and not (isinstance(result,dict) and (
+                result.get("question") or result.get("issues") or result.get("objections")
+                or result.get("verdict") in ("fail","revise","inspect"))):
+                raise NeedEvidence("本步 Python 未完成，不能据此通过。" + proof["script_error"])
+            return result
+        _require(getattr(host.model,"agent_led",False),"已查证一次仍缺少依据，请核实。" + raw["evidence_request"]["reason"])
+        earlier.append(proof)
+        raw=result
+
+
+async def _supplement(host,once,node,instruction,packet,raw,request_id,options,earlier,payloads):
+    from .calculation_challenge import inspect_bound_fields, requested_fields
+    from .calculation_director import evidence_index, review_bindings
+    from .calculation_run import fingerprint
+    req = raw["evidence_request"]
+    direct = (getattr(host.model,"agent_led",False) and isinstance(req,dict)
+              and set(req) in ({"reason","code"},{"reason","payload_id","page"}))
+    _require(set(raw) == {"evidence_request"} and isinstance(req, dict)
+             and (direct or not req.keys() - {"reason", "refs", "columns", "queries"})
+             and isinstance(req.get("reason"), str) and req["reason"].strip()
+             and (len(req)>1 or getattr(host.model,"agent_led",False)),
+             "查证必须单独提交事实问题，不能混入决定或其他意见。")
+    tag = "source-facts-" + request_id
+    evidence = dict(request=req)
+    if direct:
+        from .calculation_research import paginate, read_fragment
+        from .calculation_python import Inspector
+        owner="独立审核" if options.get("review") else "编制"
+        if "code" in req:
+            inspector=Inspector(host.inventory,host.binding or {},source_reader(host.original_files or [],host.inventory),
+                                execution=packet,report=getattr(host,"report",None),selection=getattr(host,"selection",None))
+            try:
+                report=inspector.run(req["code"])
+            except NeedEvidence as exc:
+                if isinstance(exc.__cause__,NeedEvidence):
+                    raise
+                evidence["script_error"]=str(exc)
+                if host.binding:
+                    evidence["fields"]=review_bindings(host.inventory,host.binding)
+            else:
+                report["requested_by"]=owner
+                evidence["python"]=paginate(host.journal,payloads,report,report["digest"])
+                if host.dialogue:
+                    rows=sum(r["count"] for r in report["reads"] if "view" not in r)
+                    values=sum(r["count"] for r in report["reads"] if "view" in r)
+                    host.dialogue.announce("直接查证",f"{owner}读取原表 {rows} 行，结果或报表 {values} 项，模拟试算 {len(inspector.examples)} 次。")
+        else:
+            evidence["fragment"]=read_fragment(payloads,req["payload_id"],req["page"])
+    if set(req) == {"reason"}:
+        from .calculation_research import research
+        context = {k:packet[k] for k in (
+            "program","expressions","schedules","definitions","contract","parameters","worksheet",
+            "earlier_issues","source_observations","case_checks","allocation_checks","rate_sources",
+            "report_index","totals_by_person","settlement","roles","objection","review_evidence","selection"
+        ) if isinstance(packet,dict) and k in packet}
+        evidence["investigation"] = await research(
+            host, once, host.binding or {}, node, dict(detail=req["reason"]), request_id,
+            execution=context,shared_payloads=payloads)
+    if "refs" in req:
+        refs = req["refs"]
+        originals = evidence_index(host.inventory)
+        _require(isinstance(refs, list) and 1 <= len(refs) <= 8
+                 and all(isinstance(k,str) and k in originals for k in refs),
+                 "请求的原文编号缺失或超出本次材料。")
+        evidence["refs"] = {k:originals[k] for k in refs}
+        evidence["answers"] = {a:host.documents[a] for q,a in answer_pairs(host.documents).items() if q in refs}
+    if "columns" in req or "queries" in req:
+        _require(host.original_files and host.binding, "尚未完成原表绑定，不能凭摘要作答。")
+        binding = host.binding
+        schema = review_bindings(host.inventory, binding)
+        evidence["binding"] = fingerprint(binding)
+        if "columns" in req:
+            _require(host.client, "当前没有连接原件核查工具。")
+            cols = req["columns"]
+            try:
+                requested_fields(schema, cols)
+            except NeedEvidence as exc:
+                repair = dict(request=req, error=str(exc), available=schema)
+                async def fix():
+                    return await once("inquiry_repair", "只按原表修正列查证的编号或格式，保留原问题、表、分表和字段含义。"
+                                      "返回单一对象 columns，值是由 table、part（从1开始）、field 组成的列表。"
+                                      "无法唯一确定则返回 question。", repair, review=True, maximum=2048, think=True)
+                result = await host.journal.step(tag+"-columns", repair, fix)
+                _require(_ok(result) and set(result) == {"columns"} and isinstance(cols,list)
+                         and 1 <= len(cols) <= 8 and isinstance(result["columns"],list)
+                         and len(cols) == len(result["columns"]), "未能逐一修正核查列。")
+                requested_fields(schema, result["columns"])
+                for old, new in zip(cols, result["columns"]):
+                    _require(isinstance(old,dict) and old.get("table") == new["table"]
+                             and old.get("field") == new["field"] and str(old.get("part")) == str(new["part"]),
+                             "查证列或分表已改变，请核实原始列。")
+                cols = result["columns"]
+            evidence["columns"] = await inspect_bound_fields(host, host.inventory, schema, cols)
+        if "queries" in req:
+            queries = req["queries"]
+            _require(isinstance(queries, dict) and 1 <= len(queries) <= 8, "请按编号提交 1 至 8 个核查项。")
+            task = dict(questions={k:req["reason"] for k in queries}, binding=binding,
+                        originals=dict(tables=schema, scope=host.inventory.get("scope")))
+            async def ask(label, prompt, task, review):
+                async def correct():
+                    return await once(label, prompt, task, review=review, maximum=4096, think=True)
+                reply = await host.journal.step(tag+"-"+label, [prompt, task, review], correct)
+                _require(_ok(reply), "查证修订仍有疑问。" + _summary(reply if isinstance(reply,dict) else {}))
+                return reply
+            evidence["reports"] = await verified_queries(host, tag, task, queries, ask)
+    host.journal.capture(tag+"-observed", evidence)
+    task = dict(original_task=packet, source_evidence=evidence)
+    prompt = instruction + (" original_task 为原任务。source_evidence 仅作证据。按原格式输出本步完整答复。"
+                            "核实口径和覆盖范围，不能从空值、只查举例、命中数或遗漏的条件推断规则。"
+                            "查证不足或存在矛盾须保留疑问。")
+    if earlier:
+        task["earlier_evidence"]=earlier
+    if getattr(host.model,"agent_led",False):
+        if "script_error" in evidence:
+            prompt += " script_error 表示未得到核查结果，修订脚本或换一种方法再查，不能当成零命中。"
+        prompt += evidence_hint(host,packet)
+    else:
+        prompt += "不许再请求查证。"
+    async def decide():
+        return await once(node, prompt, task, **options)
+    result = await host.journal.step(tag+"-decision", [prompt, task, options], decide)
+    return result,evidence
 
 
 async def investigate(host, once, node, instruction, packet, raw, request_id):
@@ -331,15 +701,28 @@ async def investigate(host, once, node, instruction, packet, raw, request_id):
         originals["tables"] = selected_schema(candidate, host.inventory)
         originals["rules"] = {k: s["rows"] for k, s in packet["sheets"].items() if "rows" in s}
         task = dict(questions=questions, binding=candidate, originals=originals)
-        plan = await ask("inquiry_checks", _PROBE, task, True)
+        agent_led = getattr(host.model,"agent_led",False) and host.dialogue
+        if (log.has("source-query-replay") and log.read("source-query-replay")["request"] == request_id
+                and not log.read("source-query-replay").get("revalidate")):
+            plan = log.checked(tag + "-inquiry_checks", [_PROBE, task, True])
+            _require(fingerprint(plan) == log.read("source-query-replay")["plan"], "复查请求与原查询不符。")
+        elif agent_led:
+            plan = {"queries":{}}
+        else:
+            plan = await ask("inquiry_checks", _PROBE, task, True)
         queries = plan.get("queries")
+        if agent_led:
+            from .calculation_research import bind_issues
+            return await bind_issues(host, once, candidate, questions, request_id, queries)
         _require(set(plan) == {"queries"} and isinstance(queries, dict) and queries.keys() == questions.keys(),
                  "原问题和核查项没有逐一对应。")
-        reports = inspect_risks(host.original_files, host.inventory, candidate, queries)
-        log.capture(tag, dict(questions=questions, binding=fingerprint(candidate), reports=reports))
+        reports = await verified_queries(host, tag, task, queries, ask)
         hits = [f"第{k[1:]}项共 {r['hits']} 行，例如{r['example']}。" for k, r in reports.items() if r["hits"]]
         _require(not hits, "实际命中，仍需确认。" + "\n".join(hits))
-        verdict = await ask("inquiry_review", _RECHECK, dict(task, reports=reports), False)
+        review = dict(task, reports=reports)
+        if log.has(tag + "-correction"):
+            review["query_changes"] = log.read(tag + "-correction")
+        verdict = await ask("inquiry_review", _RECHECK, review, False)
         resolutions = verdict.get("resolved")
         _require(set(verdict) == {"resolved"} and isinstance(resolutions, dict)
                  and resolutions.keys() == questions.keys(), "未逐项核实所有原问题。")
@@ -349,5 +732,9 @@ async def investigate(host, once, node, instruction, packet, raw, request_id):
                      and isinstance(proof["reason"], str) and proof["reason"].strip(),
                      f"{key} 缺少与原表一致的核查结论。")
         return candidate
+    except NeedEvidence as exc:
+        if node == "bind" and getattr(host.model, "agent_led", False) and host.dialogue:
+            raise
+        raise NeedEvidence(f"原件核查还不能解决以下问题。{exc}\n{_summary(raw)}") from exc
     except (ValueError, TypeError, KeyError, IndexError) as exc:
         raise NeedEvidence(f"原件核查还不能解决以下问题。{exc}\n{_summary(raw)}") from exc

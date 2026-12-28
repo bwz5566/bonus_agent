@@ -12,6 +12,13 @@ from .calculation_expression import compile_basis
 from .calculation_planner import repair_binding
 
 
+class TechnicalStop(RuntimeError):
+    """A failed technical check cannot be resolved by a user's business decision."""
+
+    def __init__(self, reason):
+        super().__init__("技术核查未完成。"+str(reason)[:460]+" 已保留进度，无需补充业务口径。")
+
+
 class NeedEvidence(ValueError):
     """An unresolved question or a repeated proposal. No earlier stage is invalidated."""
 
@@ -82,16 +89,23 @@ def trim_bindings(plan):
 async def page_all(client, rid, view):
     offset = 0
     items = []
+    count = None
     while offset is not None:
         p = await client.call("bonus_read", result_id=rid, view=view, offset=offset, limit=100)
-        if p.get("result_id") != rid or p.get("view") != view:
-            raise NeedEvidence(f"{view} 返回内容或版本有误。")
+        if (not isinstance(p,dict) or p.get("result_id") != rid or p.get("view") != view
+                or type(p.get("count")) is not int or p["count"] < 0
+                or not isinstance(p.get("items"),list) or len(p["items"]) > 100 or "next_offset" not in p):
+            raise TechnicalStop(f"{view} 分页回执、行数或版本有误。")
+        if count is None:
+            count = p["count"]
+        if p["count"] != count or offset+len(p["items"])>count:
+            raise TechnicalStop(f"{view} 各页总行数不一致，未拼接不同结果。")
         items.extend(p["items"])
         offset = p["next_offset"]
-        if offset is not None and (offset != len(items) or not p["items"]):
-            raise NeedEvidence("明细分页异常。")
+        if offset is not None and (type(offset) is not int or offset != len(items) or not p["items"] or offset>=count):
+            raise TechnicalStop("明细分页异常。")
     if p["count"] != len(items):
-        raise NeedEvidence("明细不完整。")
+        raise TechnicalStop("明细不完整。")
     return items
 
 

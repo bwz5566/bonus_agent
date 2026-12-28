@@ -32,6 +32,14 @@ bonus-mcp --data "$HOME/bonus_calculations" --port 18080
 | 对照 | `amount_reconcile`、`bonus_simulate` | 按舍入时点核对差额或试算不同费率 |
 | 导出 | `bonus_export` | 计算底稿摘要、字节数和分页下载信息 |
 
+### 在聊天中下载 Excel
+
+文件由哪个站点保存，下载地址就用哪个站点。不要把 MCP 令牌放入链接。
+
+* 奖金服务直链使用 `BONUS_PUBLIC_WEB_URL`，例如 `https://bonus.example.org`。只填浏览器可访问的网站根地址，不加 `/mcp`。重启后 `bonus_export` 返回的 `download_link` 与 `download_url` 都是完整网址。用户仍需登录奖金网页。代理若仅开放 MCP，请使用附件方式。
+* 只有相对路径时，通用计算器把它放在 `download_path`，供同站程序使用。未设置根地址时不返回 `download_url`，旧客户端应优先取 `download_link`，没有时按下文分页取回文件并验证 SHA-256。
+* Open WebUI 独立复核函数会把核对过的字节保存到当前用户的附件中。运行 `python tools/build_openwebui_pipe.py bonus_verified.json --webui-url https://chat.example.org` 生成导入包。替换为实际聊天站点的根地址，含非默认端口。省略参数时使用站点的 `WEBUI_URL`。聊天附件使用该站点的完整 `/api/v1/files/{id}/content?attachment=true` 地址，下载仍需对应账号权限。
+
 连接成功后，用官方 Python SDK 的客户端或项目 `MCPTransport` 做本机验收。示例完全虚构，不产生模型费用。
 
 ```python
@@ -118,3 +126,38 @@ python -m pytest -q tests/test_calculator_generic.py tests/test_calculator_agent
 ```
 
 覆盖真实本机 HTTP 和 MCP 客户端、虚构表格、试算修订、跨表关联、边界、舍入、按人分配、权限和 Excel 回读。模拟模型输出用于验证调用协议，模型理解能力和真实业务口径需要另外验收。
+
+## Open WebUI 的只读查证
+
+编制和独立审核都能请求重新查阅原文、检查原表、编写 Python 数据查询或按页读取结果。调查在 Agent 进程内进行，MCP 仍提供导入、确定性计算、核对和导出工具。调查脚本不能写入正式计划、替人答复或审批金额。
+
+- `calculation_python.Inspector` 解析受限 Python 语法树，逐节点解释允许的运算。只读 `rows` 通过本次绑定的别名和列读取原件，校验文件指纹。可在内存中创建索引和分组。缺少来源、字段未绑定、类型无效、修改原行、导入模块、任意属性访问及超出资源范围都会返回查证反馈。
+- `calculation_research.research` 保存问题、查询代码、实际读取列与行数、完整结果、模型判断和反馈。大结果首屏带有 `payload_id` 和页数，后续用 `page` 请求读取。超过单次可保存容量时拒绝结果，不能把不完整内容当作查证成功。
+- 编制人和审核人也能在当前任务用 `evidence_request` 的 `reason` 和 `code` 自行查证。结果回到同一个模型和步骤。只填 `reason` 仍可发起协作调查。读取后续页必须使用本题实际返回的 `payload_id`，不能引用其他问题或案件的结果。
+- 当前任务已提供标量表达式时，可用 `trial('指标代号', M依赖字典, K键字典)` 逐个试算。代号和表达式取自当前步骤，模型只能提供模拟输入。例如对公式 `M.cost / M.units` 分别输入正常数量和 0，返回计算值和明确的零分母错误。试算单独记录条件、输入、计算值或错误，不检验跨表查询或阶梯表，不代表原件实际命中、口径批准或金额放行。
+- 新的证据可以继续查。重复相同方案且没有新证据时会暂停。模型用量上限、单次程序资源限制、原件和授权校验仍然生效。编制和审核可以用不同形状的结果交叉核对，显式报告的非零命中不得按未命中放行。
+- 主表跨行分组的预查可能包含最终被剔除的行。正式交付前重读原件，按本次结果的剔除行号复查，将保留行数、剔除范围和冲突结果与回执一并校验。逐行互斥或参考表冲突仍在取数时处理。
+- 在原对话使用 `补充 问题编号 具体内容` 记录新业务依据并建版。技术重放使用 `复查原件 问题编号`，只适用于有可验证检查点的未答复问题。两个操作都不会确认总额。模型无权从对话历史或参考结果自动取得审批。
+
+### 范围复查与报表核验（Open WebUI 1.0.16）
+
+先更新 MCP，再从同一提交构建并导入网页函数。服务端的 `bonus_capabilities` 需要返回 `membership.protocol = population/1`。连接的工具数不变。首次切换可用 `检查连接` 验证虚构样例和附件，无需调用编制或审核模型。协议不匹配时，请刷新连接的工具定义并核对服务进程版本。
+
+```bash
+python tools/build_openwebui_pipe.py bonus_verified_1016.json
+```
+
+构建时可用 `--webui-url` 指定浏览器使用的站点根地址。导入后仅管理员账号可在非临时会话中使用。新版本沿用同一账号的用量账本、原件和对话进度。旧版可保留用于查阅。切换版本前先结束本次正在运行的请求。
+
+1. `bonus_check_claims` 选 `view="population"`、`claims=[]` 并只传一个 `plan` 或 `result_id`。返回只读观察记录，覆盖方案、实际筛选条件、物理行、取值、入选或排除、分组和行数。它不能替代审核。Agent 在已绑定原件上复演，核对服务端返回值。正式结果还要核对保存的项目与排除行。
+2. 两个模型都可通过 `population("included", "字段代号")`、`excluded` 或 `all` 取行，按 `_loc`、`_group` 和 `_included` 追查。具名表保留绑定原行，`$project` 和 `$population` 只取已入选行。审核人须引证原文，独立提出可执行条件，逐行核验漏计、多计，再复判。核对范围通过不能证明金额正确。
+3. 在原会话发送 `复查范围 问题编号` 只重开未答复、未确认、保有原异议的计算前检查点。原问题保留，必须逐项处理。业务口径变动仍走新答复。比对失败、凭证变化或缺失时暂停，不自动改变口径。
+4. 导出需核对结果号、每段长度及连续性、整份文件大小和 SHA-256。分月人员矩阵按自身表头和项目月份读取，逐人逐月核对分配原值以及全期金额。按制度额外列出的零余额去向只用于展示。发送 `进度` 可区分活动请求、暂停和上次运行中断。
+
+### 回归
+
+```bash
+python -m pytest -q tests/test_calculation_inquiry.py tests/test_calculation_director.py tests/test_review_sources.py tests/test_webui_host.py tests/test_webui_receipts.py
+```
+
+验收时分别记录编制和独立审核的实际查证次数、是否复用原件及答复、是否有人工干预、服务端用量和对应工作簿指纹。保留旧结果与真实运行的区别。

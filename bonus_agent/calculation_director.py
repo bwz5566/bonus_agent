@@ -212,14 +212,13 @@ async def direct(model, journal, inv, binding, routes):
                         for k, t in inv["sheets"].items()})
     if binding:
         task.update(purpose=binding.get("objective"), primary=binding["primary"], keys=binding["keys"])
-    for i in range(4):
+    from itertools import count
+    for i in count():
         linked = {q: a for q, a in pairs.items() if q in visible or a in visible}
         if linked:
             task["answer_pairs"] = linked
             visible.update({k: refs[k] for k in (*linked, *linked.values())})
         task.update(evidence=visible, unread={p: v for p, v in catalog.items() if chunks[p].keys()-visible.keys()})
-        if i == 3:
-            task["unread"] = {}
         async def decide():
             return require_answer(await model.request(
                 "agent_plan", _PLAN, task, review=True, think=True, maximum=8500,
@@ -427,7 +426,10 @@ async def supervise(workflow):
             item = dict(direction, signature=mark, citation=evidence[direction["ref"]],
                         route=model.memory["route"],
                         failed=issue.errors[:4])
-            if model.dialogue:
+            if model.dialogue and getattr(model, "agent_led", False):
+                model.dialogue.announce("试算与验证", "按原文重新编制并复验。" + direction["reason"],
+                                        owner=item["action"], source=item["citation"])
+            elif model.dialogue:
                 model.dialogue.ask("试算与验证", str(issue), subject=item, announce=False,
                                    details=dict(location=item["citation"], reason=direction["reason"]),
                                    suggestion="按建议重做出错步骤并重新核验")

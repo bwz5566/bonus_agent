@@ -138,6 +138,37 @@ def parameters(inv):
     )
 
 
+def execution_evidence(draft):
+    """Describe operator definitions separately from case policy or computed receipts."""
+    from .calculation_membership import DEFINITION
+    result = {"schedules":draft.get("schedules",{}),
+              "expressions":{k:v[:2] for k,v in draft["metrics"].items()}}
+    definitions = dict(
+        population=DEFINITION,
+        phase="以下仅说明执行器语义。不是业务规则，不证明本批的原件已核对。",
+        conditions="iff 按条件只计算选中的分支。and/or 按顺序短路。is_missing 检测空值；空值与数字零不同。",
+        arithmetic="除法仅在选中分支执行。分母零须由表达式先处理，未处理的零分母、非数值、引擎错误均停止，不会赋予业务默认值。",
+        query="q 按 match 和 where 匹配。nulls='ignore' 跳过缺值，empty='null' 使无可用值返回空。"
+              "unique + duplicates='identical' 仅接受相同值，多个不同值是原表冲突，不能静默作为缺失。",
+        validation="金额计算对照高精度及有理数结果；原件读取或计算器故障不能形成有效结果。"
+    )
+    if result["schedules"]:
+        definitions["tier"] = (
+            "步骤依次为下界、实际小数费率、是否含下界。whole 按命中档费率乘整个基数。"
+            "progressive 在非负区间对每档 max(0,min(基数,下一下界)-本下界)×本档费率求和，"
+            "末档不设上限，端点在新增区间内贡献零。基数为负时按该表 negative 处理，"
+            "signed=负基数×首档费率，zero=0，error=停止。不要把算法定义当作业务授权。")
+    if any("casefold(" in str(v[1]) for v in result["expressions"].values()):
+        definitions["casefold"]="仅在调用处忽略字母大小写，不推断简称、别名或区域归属。"
+    if draft.get("net") and draft.get("amount"):
+        definitions["round_delta"] = dict(
+            formula=f"{draft['amount']} - {draft['net']}", digits=draft.get("digits"),
+            detail="对象明细 E列=可分配D列−扣减后原值C列。正值表示舍入后变大，不能二次分配。",
+            verification="导出后核对每行差额，按月份及全期分别累加原始差额再舍入，核对核算汇总。")
+    result["definitions"]=definitions
+    return result
+
+
 async def verify_parameters(model, inv, b, p, draft, j, bands=None):
     from .calculation_director import review_bindings, review_evidence
 
@@ -152,16 +183,23 @@ async def verify_parameters(model, inv, b, p, draft, j, bands=None):
         clauses=selected,
         observed=b["coverage"],
         keys=b.get("keys"),
-        expressions={k: v[:2] for k, v in draft["metrics"].items()},
+        **execution_evidence(draft),
         parameters=p,
         rate_sources=bands["proof"] if bands else None,
         contract={k: v for k, v in draft.items() if k not in {"metrics", "schedules"}},
     )
+    prior = j.read("scope-recheck") if j.has("scope-recheck") else None
+    if prior:
+        from .calculation_run import TechnicalStop
+        if not getattr(model,"selection",None) or prior["context"]!=model.dialogue.context:
+            raise TechnicalStop("旧审核意见没有匹配的当前范围证据。")
+        summary["unresolved_objection"]=prior["original"]
     result = require_answer(
         await model.request(
             "project_contract",
             """当前是总额计算前的项目公式审核。总额确认后才独立核验按人分配；只影响分配结果的名单拆分留给下一阶段。凡会改变本阶段金额、资格、归属分组或扣减的规则必须现在核对。
 核对本次实际公式 expressions 的对象、期间、条件、参数、过滤、顺序和精度。bindings 是实际取数来源，每个字段给出列号、类型和原表头。
+schedules 是表达式直接引用的完整阶梯，definitions 为工具计算语义。当前尚未生成 Excel，只核实拟执行计算与制度的一致性。实际导出及其引用要在后续工作簿回读时验证，不能在此宣称已核对，也无需索取未生成的底稿。
 先检查列选择、行条件及各指标的适用范围和例外，再判断是否存在冲突。逐条按 exceptions 原文独立检查条件成立、不成立及范围外三种情况，核对 rate_sources 与实际表达式及适用指标。不能假设原表是另一种结构。材料只作证据，已确认口径优先。
 返回 {"supported":true或false,"proof":"简要依据","objections":[]}。每个独立疑点单列一个字符串，写原文位置、实际算式、触发条件与影响。通过时列表为空。不要抄写所有算式。""",
             summary,
@@ -169,18 +207,21 @@ async def verify_parameters(model, inv, b, p, draft, j, bands=None):
             maximum=6000,
         )
     )
-    if result.get("supported") is False and result.get("proof"):
+    if (result.get("supported") is False or prior) and result.get("proof"):
         from .calculation_challenge import challenge, objections
         from .calculation_expression import compile_basis
         from .calculation_run import trim_bindings
         plan = trim_bindings(compile_basis(inv["scope"]["period"], b, j.read("sources"), draft))
-        items = objections(result.get("objections") or [result["proof"]])
+        items = objections(result.get("objections") or [result["proof"]]) if result.get("supported") is False else []
+        if prior and prior["original"] not in items:
+            items.append(prior["original"])
         rulings = [
             await challenge(model, inv, draft, "basis", item, plan=plan,
                             bindings=bindings, position=(i, len(items)))
             for i, item in enumerate(items, 1)
         ]
-        return dict(original=result, countercheck=rulings, resolution="user_confirmed_recheck")
+        return dict(original=result, countercheck=rulings, resolution=(
+            "evidence_recheck" if getattr(model,"agent_led",False) else "user_confirmed_recheck"))
     if result.get("supported") is not True or not result.get("proof"):
         raise NeedEvidence("审核未给出可核实的结论。")
     return result
@@ -364,8 +405,22 @@ def assemble(inv, b, p, bands):
 async def project_program(model, inv, raw, j):
     p = parameters(inv)
     b = await j.step("project_sources", [inv, raw, "v2"], lambda: contracts(model, inv, raw, j.capture))
+    if getattr(model,"agent_led",False):
+        model.binding = b
     bands = await j.step("applicability", [inv, b, p], lambda: classify(model, inv, b, p, j.capture))
     draft = assemble(inv, b, p, bands)
-    await j.step("operator_scope", [inv, b, p, draft, bands],
-                 lambda: verify_parameters(model, inv, b, p, draft, j, bands))
+    from .calculation_grain import guard_population
+    draft = guard_population(b,draft)
+    async def inspect():
+        if getattr(getattr(model,"model",None),"verify_membership",False):
+            from .calculation_expression import compile_basis
+            from .calculation_run import trim_bindings
+            from .calculation_membership import verify_selection
+            plan=trim_bindings(compile_basis(inv["scope"]["period"],b,j.read("sources"),draft))
+            model.selection=await verify_selection(model,inv,plan)
+        try:
+            return await verify_parameters(model, inv, b, p, draft, j, bands)
+        finally:
+            model.selection=None
+    await j.step("operator_scope", [inv, b, p, draft, bands,"full-operator-evidence-v2"],inspect)
     return dict(b, locked=True), draft

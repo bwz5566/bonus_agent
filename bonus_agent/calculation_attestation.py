@@ -145,7 +145,8 @@ async def verify_objections(model, inv, bundle, d, stage, review, save):
         raise NeedEvidence("复核没有给出有限且可查证的争议清单。")
     from .calculation_challenge import challenge, objections
     items = objections(issues)
-    return [await challenge(model, inv, d, stage, issue, result_id=bundle["result_id"],
+    audit={k:bundle[k] for k in ("worksheet","totals_by_person","settlement","checks","earlier_issues") if k in bundle}
+    return [await challenge(model, inv, d, stage, issue, result_id=bundle["result_id"],audit=audit,
                             roles=bundle.get("roles"), bindings=bundle["bindings"], position=(i, len(items)))
             for i, issue in enumerate(items, 1)]
 
@@ -170,7 +171,7 @@ def sample(objects, limit=6):
 
 async def independent(
     model, inv, b, d, receipt, objects, save, *, allocation=None, records=(), people=(), prior=None,
-    worksheet=None, earlier_issues=None,
+    worksheet=None, earlier_issues=None, source_recheck=None,
 ):
     if (
         receipt.get("status") != "calculated"
@@ -184,6 +185,10 @@ async def independent(
     bundle = context(inv, b)
     bundle.pop("tables", None)
     bundle["bindings"] = review_bindings(inv, b)
+    # Physical previews refer to the first row of the entire sheet. The effective
+    # range may start elsewhere. Never present these as filtered project values.
+    bound = {p["source"] for parts in bundle["bindings"].values() for p in parts}
+    bundle["value_samples"] = {k:v for k,v in bundle["value_samples"].items() if k in bound}
     if stage == "allocation":
         if not allocation or len(records) != receipt["distribution"]["checks"]["role_rows"]:
             raise NeedEvidence("名单不完整。")
@@ -200,7 +205,9 @@ async def independent(
         focus = "分配版本。重点核对人员身份、角色比率、份额优先级、同人累计、保留精度、未分配去向、尾差。不得以假设存在的错误组合来否定真实结果。匹配后如确有多名无比例，计算器的single规则已强制拒绝。"
     else:
         from .calculation_conditions import review_contrasts
+        from .calculation_project import execution_evidence
         bundle["program"] = d
+        bundle["definitions"] = execution_evidence(d)["definitions"]
         bundle["contrasts"] = review_contrasts(d, inv["scope"].get("period"))
         bundle["examples"] = sample(objects)
         bundle["totals"] = receipt["totals"]
@@ -213,6 +220,10 @@ async def independent(
         if worksheet["result_id"] != receipt["result_id"] or worksheet["lines"] != len(objects):
             raise NeedEvidence("报表分项与当前结果不是同一版本或范围。")
         bundle["worksheet"] = worksheet
+        if "pending" in worksheet:
+            focus += (" worksheet.pending.rows 是本版 Excel 各待分配角色及其分月值、原值和金额回读。"
+                      "totals_by_person 是引擎实际归属账本。展示行只列空类别，检查报表时要以真实工作表为准。"
+                      "若有疑问请直接查 results 和 cells，不得向使用者索取本系统已有的数据。")
         focus += (" worksheet 是导出文件的回读。metric_subtotals 列出按全量明细复算的分项，"
                   "periods 和 rounding 如有内容，分别是分月对账和项目舍入核对。"
                   "报表分项不一定包含在资金回执 totals 中。按原文核对输出是否齐全，不得凭分项合计代替业务审核。")
@@ -227,6 +238,40 @@ async def independent(
     必须返回 {"version":"原version","verdict":"pass或revise或question","evidence":["列举原文条款与对应执行点","核对实际分类、精度、去向及有效边界","至少一个实际样本核对"],"issues":[]}。有问题需在issues举出实际行或具体原文、错误和影响。没有具体依据不得判定失败。"""
     )
     spec += " 使用简短审计记录。evidence 恰好三条，每条不超过100个汉字；issues最多三条，每条不超过100字。不得重复材料、抄写所有行或长篇推导。"
+    spec += (" distinct 是原表首行以下非空显示值。value_samples 和 examples 仅为举例，"
+             "不能据此推断某项不存在，也不能当作当期范围。"
+             "如需核实原列有哪些值或核对记录与名单是否一致，可返回 verdict=inspect，每次仅提交尚未核实的字段，"
+             "issues 列出疑点，lookups 为待查字段数组，每项含 table（bindings 的别名）、part（分表从1开始）、field（字段代号）。"
+             "真正的业务取舍返回 question。")
+
+    inspected = set()
+    async def inspect(original):
+        from .calculation_challenge import inspect_bound_fields
+        if original.get("version") != tag or not original.get("issues"):
+            raise NeedEvidence("原件查证与当前复核版本不一致。")
+        lookups=original.get("lookups")
+        if not isinstance(lookups,list) or not {fingerprint(x) for x in lookups}-inspected:
+            raise NeedEvidence("没有尚未核实的新字段，已保留原件核对结果和待查疑问。")
+        if getattr(model, "dialogue", None):
+            model.dialogue.announce("原件查证", "正在逐行核对原件和已导入数据。本次不会改变规则或金额。")
+        reports = await inspect_bound_fields(model, inv, bundle["bindings"], original["lookups"],
+                                             records=records, roles=allocation)
+        inspected.update(fingerprint(x) for x in lookups)
+        old=bundle.get("source_observations",{})
+        issues=list(old.get("issues",[]))
+        for issue in original["issues"]:
+            if issue not in issues:
+                issues.append(issue)
+        proof = dict(result_id=receipt["result_id"], issues=issues, observations=old.get("observations",[])+reports)
+        save("source-observations", proof)
+        bundle["source_observations"] = proof
+        bundle["earlier_issues"] = issues
+        return (" 必须逐项复核 earlier_issues。source_observations 为本版原表绑定范围逐行查证。"
+                "complete=false 表示仅展示部分取值。role_checks 仅对应直接姓名和原行，不证明分配金额。"
+                "在 evidence 中引用实际查证结果并复核原有业务规则，原件不足且无法继续查证时返回 question。")
+
+    if source_recheck:
+        spec += await inspect(source_recheck)
     for i in range(3):
         if prior and prior.get("version") == tag and prior.get("verdict") == "revise":
             review = prior
@@ -239,6 +284,12 @@ async def independent(
             bundle["examples"] = bundle["examples"][:2]
             bundle["format_feedback"] = "仅返回简洁的复核证据，超过长度的复核结果无法使用。"
             continue
+        while review.get("verdict") == "inspect":
+            save("source-request", review)
+            addition = await inspect(review)
+            if addition not in spec:
+                spec += addition
+            review = await model.request("independent_" + stage, spec, bundle, review=True, maximum=6500)
         save(f"independent-{stage}-{i}", review)
         if (
             review.get("version") == tag
@@ -262,6 +313,10 @@ async def independent(
         )
         if allocation:
             followup["roles"] = allocation
+            followup["totals_by_person"]=bundle["totals_by_person"]
+            followup["settlement"]=bundle["settlement"]
+        if "source_observations" in bundle:
+            followup["source_observations"] = bundle["source_observations"]
         if worksheet:
             followup["worksheet"] = worksheet
         response = await model.request(
@@ -294,5 +349,7 @@ async def independent(
     )
     if worksheet:
         audit["workbook_sha256"] = worksheet["sha256"]
+        if worksheet.get("membership"):
+            audit["membership"]=worksheet["membership"]
     save(stage + "-verified", audit)
     return audit

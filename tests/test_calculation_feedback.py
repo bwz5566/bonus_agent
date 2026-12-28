@@ -202,6 +202,8 @@ def samples():
     add("endpoints", dict(end="hours", metrics={}, proof="按小时"), dict(columns=metrics))
     add("layout", dict(metrics={}, columns={"时间": "M.hours"}, sheets=["单据"]), dict(metrics=metrics))
     add("layout_refs check_layout", dict(metrics={}, mapping={"时间": "M.hours"}), dict(existing=metrics))
+    add("report_layout",dict(mode="declared",ref="R1",quote="每类列示"),
+        dict(evidence={"R1":{"text":"预留款每类列示一行"}}))
     add("subtotal_types", dict(balances={"hours": True}, evidence="小计"), dict(candidates=metrics))
     add("role_rates", dict(rates={"岗位": "1"}, proof="全额归本人"))
     add("role_dimensions", dict(dimensions=["region"], why="分区"), dict(dimensions={"region": []}))

@@ -44,11 +44,18 @@ def guidance(node):
 
 
 def describe(node):
+    if node.startswith("inquiry_"):
+        if node in {"inquiry_decide", "inquiry_assess"}:
+            return "选择查证方法" if node == "inquiry_decide" else "独立核对查证依据"
+        return {"inquiry_repair":"修正原件查询格式", "inquiry_review":"复核原件覆盖范围",
+                "inquiry_plan":"核对原文与答复"}.get(node, "逐项查证原件")
     """Use the same task vocabulary in all pause and repair messages."""
     if node == "evaluate_options":
         return "按原件比较候选方案"
     if node == "review_probe":
         return "核实审核意见"
+    if node == "report_layout":
+        return "报表列示核对"
     if node in {"agent_plan", "semantic_checks", "course_correct"}:
         return {"agent_plan": "核算规划", "semantic_checks": "原文与算例验证", "course_correct": "错误归因"}[node]
     if node.startswith(REVIEW):
@@ -94,8 +101,13 @@ def decision(node, answer):
         raise NeedEvidence(f"「{describe(node)}」缺少依据。{str(answer['missing'])[:580]}")
     if node == "project_contract" and answer.get("objections") and answer.get("supported") is not False:
         raise NeedEvidence("审核意见仍有疑点，不能按通过处理。" + str(answer["objections"])[:480])
-    if answer.get("issues") and not (node.startswith(REVIEW) and answer.get("verdict") == "revise"):
-        raise NeedEvidence(f"「{describe(node)}」有待解决的问题。{str(answer['issues'])[:580]}")
+    if answer.get("issues") and not (
+        (node.startswith(REVIEW) and answer.get("verdict") == "revise")
+        or (node.startswith("independent_") and answer.get("verdict") == "inspect")
+    ):
+        issues = answer["issues"]
+        detail = "；".join(map(str, issues)) if isinstance(issues, list) else str(issues)
+        raise NeedEvidence(f"「{describe(node)}」有待解决的问题。{detail[:580]}")
     if node.startswith(REVIEW) and answer.get("verdict") == "question":
         raise NeedEvidence(
             f"「{describe(node)}」复核要求确认。{str(answer.get('evidence', '缺少具体依据'))[:480]}"
@@ -181,6 +193,12 @@ class CheckedModel:
         self.documents = {}
         self.inventory = {}
         self.original_files = ()
+        self.binding = None
+        self.report = None
+        self.selection = None
+        self.agent_led = bool(getattr(model,"agent_led",False))
+        self.findings = []
+        self.settled = {}
         self.refocus = {}
         self.departed = set()
         self.dialogue = None
@@ -192,6 +210,19 @@ class CheckedModel:
         from .calculation_director import recall
         original = copy.deepcopy(packet)
         if isinstance(original, dict):
+            if self.report is not None and self.agent_led:
+                original["report_index"]=self.report.index
+            if self.selection is not None and self.agent_led:
+                original["selection"]=self.selection.index
+            if self.findings and node.startswith(REVIEW):
+                original["case_checks"] = [dict(issue=v["issue"], evidence=v["citations"],
+                                              observations=v["observations"], deferred=v["action"]=="defer")
+                                           for v in self.findings]
+                instruction += (" case_checks 是曾提出的疑问和查证记录，独立核对是否错用或遗漏条件。"
+                                "总额复核要确认暂存项确实无关总额，人员复核不可跳过任何暂存项。")
+            if self.settled and (node in ("allocation","role_rates") or node.startswith(REVIEW)):
+                original["allocation_checks"] = list(self.settled.values())
+                instruction += " allocation_checks 为本案分配前的查证记录，按原文核实，不能当成使用者答复。"
             evidence = recall(node, self.memory, original, self.documents)
             if isinstance(original.get("scope"), dict) and original["scope"].get("answer"):
                 evidence = {k: v for k, v in evidence.items()
@@ -228,7 +259,9 @@ class CheckedModel:
         if self.dialogue and isinstance(original, dict) and not node.startswith(REVIEW):
             diagnostic = next((original[k] for k in ("problem", "error", "feedback", "correct")
                                if original.get(k)), None)
-            if diagnostic:
+            if diagnostic and self.agent_led and node in ("allocation","bind","revise","bind_fix"):
+                self.dialogue.announce(describe(node), "将验证失败原因交回本步核查。" + str(diagnostic)[:300])
+            elif diagnostic:
                 self.dialogue.ask(describe(node), str(diagnostic)[:700], subject=request_id,
                                   details=dict(failed=original.get("failed")),
                                   suggestion="保留原始依据，针对当前问题修改并重新检验")
@@ -257,8 +290,10 @@ class CheckedModel:
             )
 
         base = instruction + guidance(node)
+        from .calculation_inquiry import evidence_hint
+        hint = evidence_hint(self, original) if node != "project_contract" or self.agent_led else ""
         current = original
-        prompt = base
+        prompt = base + hint
         proposal = None
         target = ""
         repair = {}
@@ -274,6 +309,27 @@ class CheckedModel:
                 facts.update(repair_context(original, patch["proposal"], patch["repair"]))
             if patch.get("faults"):
                 facts.update(batch_context(original, patch["faults"]))
+            if (self.agent_led and not category and len(history)==1 and patch["target"]
+                    and not node.startswith(REVIEW + ("adjudicate_",)) and node!="project_contract"
+                    and isinstance(patch["proposal"],dict)
+                    and not any(patch["proposal"].get(k) for k in
+                                ("question","issues","objections","refusal","error","verdict","missing"))):
+                ticket = "local-correction-" + request_id
+                if not self.journal.has(ticket):
+                    self.journal.put(ticket,dict(node=node,target=patch["target"],attempt=len(history)))
+                    self.dialogue.announce(describe(node),"只修订未通过验证的字段，再核对完整结果。" + reason, **facts)
+                    return
+            if (getattr(self.model, "correct_structure_once", False) and not category and len(history) == 1
+                    and patch["target"] and not patch.get("repair") and not node.startswith(REVIEW + ("adjudicate_",))
+                    and node != "project_contract" and isinstance(patch["proposal"], dict)
+                    and not any(patch["proposal"].get(k) for k in ("objections","refusal","error","verdict","missing"))
+                    and (all(f["kind"] == "shape" for f in patch["faults"]) if patch["faults"]
+                         else patch["target"] not in patch["proposal"] and patch["target"] in SCHEMAS[node])):
+                key = "structure-retry-" + request_id
+                if not self.journal.has(key):
+                    self.journal.put(key, dict(node=node, field=patch["target"]))
+                    self.dialogue.announce(describe(node), "本步缺少可读取的字段，只补正一次并重新校验。" + reason, **facts)
+                    return
             if category:
                 facts.update(format_error=category, impact="这次没有读到可用的结果，原有业务意见仍待核实。")
                 if (getattr(self.model, "retry_format_once", False) and len(history) == 1
@@ -334,14 +390,31 @@ class CheckedModel:
                 if history and history[-1].get("format_error") == "length":
                     limit = options.get("maximum", 8192)
                     request_options = dict(options, maximum=min(65536, limit + max(limit // 2, 4096)))
-                can_inquire = not history and self.inventory and node in ("agent_plan", "bind")
+                can_inquire = not history and self.inventory and (node in ("agent_plan", "bind") or hint)
+                if (node == "bind" and self.journal.has("source-query-replay")
+                        and not self.journal.has("binding") and not self.journal.has("investigations")):
+                    replay = self.journal.read("source-query-replay")
+                    if replay["request"] != request_id or not can_inquire:
+                        raise NeedEvidence("核查输入与原问题不一致，不能复查。")
+                    self.journal.checked("inquiry-input-" + request_id, request_id)
                 async def first_reply():
                     return await once(node, prompt, copy.deepcopy(current), **request_options)
-                if can_inquire:
+                if can_inquire and (node in ("agent_plan", "bind") or self.journal.has("inquiry-input-"+request_id)):
                     raw = await self.journal.step("inquiry-input-" + request_id, request_id, first_reply)
                 else:
                     raw = await first_reply()
                 try:
+                    if can_inquire and self.agent_led and (self.report is not None or self.selection is not None):
+                        from .calculation_inquiry import clarify_report
+                        raw = await clarify_report(self,once,node,current,raw,request_id,request_options)
+                    if isinstance(raw,dict) and "evidence_request" in raw:
+                        if not hint or not can_inquire:
+                            raise NeedEvidence("该步骤不能重复请求原件，尚未采用这份结果。")
+                        from .calculation_inquiry import supplement
+                        async def preserved():
+                            return raw
+                        await self.journal.step("inquiry-input-"+request_id, request_id, preserved)
+                        raw = await supplement(self, once, node, base, current, raw, request_id, request_options)
                     if can_inquire and isinstance(raw, dict) and (raw.get("issues") or raw.get("question")):
                         from .calculation_inquiry import investigate
                         raw = await investigate(self, once, node, prompt, current, raw, request_id)
@@ -400,7 +473,7 @@ class CheckedModel:
                 if history:
                     log("corrected")
                 if self.dialogue and (
-                    not node.startswith(REVIEW) or proposal["verdict"] == "revise"
+                    not node.startswith(REVIEW) or proposal["verdict"] in ("revise", "inspect")
                 ):
                     async def remember():
                         return proposal

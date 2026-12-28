@@ -109,7 +109,7 @@ async def select_source_plan(model, inv, b, selection, save, attempt):
     save(f"source-trials-{attempt}", trials)
     if not possible:
         return None, trials
-    if list(possible) == ["proposed"]:
+    if list(possible) == ["proposed"] and not ("initial" in trials and getattr(model,"agent_led",False)):
         if "initial" in trials and getattr(model, "dialogue", None):
             model.dialogue.ask(
                 "明细来源", "原先选用的表无法完成核算。" + trials["initial"]["problem"],

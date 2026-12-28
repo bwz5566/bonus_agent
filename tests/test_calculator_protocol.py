@@ -218,9 +218,11 @@ def test_agent_corrects_only_distribution_and_exports(calc):
     assert "rates" in str(trace) and "events" in str(trace)
     export = calc.call("bonus_export", result_id=rid)
     assert export["reviewed"] is False and export["result_id"] == rid
-    assert calc.http.get(export["download_url"], follow_redirects=False).status_code == 303
+    assert "download_url" not in export and "download_link" not in export
+    assert "BONUS_PUBLIC_WEB_URL" in export["download_hint"]
+    assert calc.http.get(export["download_path"], follow_redirects=False).status_code == 303
     calc.http.post("/login", data={"username": "ops", "password": PW})
-    data = calc.http.get(export["download_url"]).content
+    data = calc.http.get(export["download_path"]).content
     assert hashlib.sha256(data).hexdigest() == export["sha256"]
     assert data == base64.b64decode(calc.call("bonus_export", result_id=rid, offset=0)["content_base64"])
     wb = load_workbook(io.BytesIO(data))

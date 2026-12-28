@@ -160,7 +160,7 @@ async def run_distribution(
     task["distribution"] = binding.get("distribution")
     task.pop("coverage", None)
     task["available_metrics"] = {
-        k: [v[0], list(dict.fromkeys(str(obj["metrics"][v[0]]) for obj in objects))[:10]]
+        k: [v[0], list(dict.fromkeys(str(obj["metrics"][v[0]]) for obj in objects))]
         for k, v in draft["metrics"].items()
         if len(set(str(obj["metrics"][v[0]]) for obj in objects)) <= 12
     }

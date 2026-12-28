@@ -479,7 +479,7 @@ def test_release_waits_for_all_branch_checks_and_refuses_modified_audit(tmp_path
         async def call(self, tool, **kwargs):
             assert tool == "bonus_export"
             self.exports += 1
-            return dict(sha256=hashlib.sha256(b"abc").hexdigest(),
+            return dict(result_id=kwargs["result_id"], bytes=3, sha256=hashlib.sha256(b"abc").hexdigest(),
                         content_base64=base64.b64encode(b"abc").decode(),next_offset=None)
     host = Workflow(Client(),Replies(),tmp_path,[],{})
     host.verify_sources = lambda: {"case":"workshop"}

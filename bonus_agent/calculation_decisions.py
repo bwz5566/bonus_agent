@@ -79,9 +79,10 @@ async def weigh(model, inv, save, *, label, purpose, candidates, eligible, owner
     if dialogue:
         dialogue.announce("候选方案复核", purpose)
     # The only way to iterate here is to consume previously unread original pages.
-    for i in range(4):
+    from itertools import count
+    for i in count():
         unread = {p: [next(iter(v.values()))["source"], next(iter(v.values()))["text"][:80]]
-                  for p, v in chunks.items() if v.keys() - shown.keys()} if i < 3 else {}
+                  for p, v in chunks.items() if v.keys() - shown.keys()}
         packet = dict(task, evidence=dict(shown), unread=unread)
         async def choose():
             return require_answer(await model.request(
@@ -99,7 +100,10 @@ async def weigh(model, inv, save, *, label, purpose, candidates, eligible, owner
         if a["action"] == "rebuild":
             raise TrialFailure([dict(ref=a["refs"][0], problem=a["reason"])], candidates,
                                source_ids=roots, owners=owners, identity=[label, candidates])
-        if dialogue:
+        if dialogue and getattr(model, "agent_led", False):
+            dialogue.announce("候选方案复核", "已按原件选取可执行候选，仍需通过后续复算。" + a["reason"],
+                              references=a["refs"], option=a["option"])
+        elif dialogue:
             dialogue.ask("候选方案复核", purpose, subject=[task,a], announce=False,
                          details=dict(reason=a["reason"], selected=a["option"],
                                       citations={k: shown[k] for k in a["refs"]}),

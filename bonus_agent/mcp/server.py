@@ -25,6 +25,8 @@ Precision = Annotated[StrictInt, Field(ge=0, le=12)]
 def capabilities():
     return dict(
         protocol="bonus-calculator/1",
+        membership=dict(tool="bonus_check_claims", view="population", protocol="population/1",
+            meaning="传 claims=[] 和 plan 或 result_id。返回绑定行、筛选结果及分组指纹，observed 不代表批准。"),
         source_columns=dict(tool="bonus_read", view="bindings",
                             meaning="按结果编号回读实际选用的原件、工作表、表头、列号、类型和起止行。仅列文件来源，分配版也含总额版。"),
         diagnostics={"numeric_null": ["location", "details.null_metrics"]},
@@ -206,10 +208,10 @@ def build_server(store):
     @server.tool(structured_output=True)
     async def bonus_check_claims(
         claims: list[dict[str, Any]], plan: dict[str, Any] | None = None, result_id: str | None = None,
-        view: Literal["objects", "records", "people"] = "objects",
+        view: Literal["objects", "records", "people", "population"] = "objects",
     ) -> dict[str, Any]:
         """只读核对。传 plan 或 result_id，按行检验 {id,source,actual,expected,when?}，表达式只用 ref、num、op。
-        返回适用数、差异数与反例。遇到差异或未覆盖请立即交给用户确认。不会创建结果或调用模型。"""
+        view=population 时只传空 claims，回读范围与逐行分组指纹。其他视图返回适用数、差异数与反例。不会创建结果或调用模型。"""
         return await run("check", verify, store, claims, plan, result_id, view)
 
     @server.tool(structured_output=True)
@@ -238,7 +240,7 @@ def build_server(store):
 
     @server.tool(structured_output=True)
     async def bonus_export(result_id: str, offset: StrictInt | None = None) -> dict[str, Any]:
-        """导出未审批的 Excel 计算底稿。offset=0 起按字节分页取 Base64，下载后检查 sha256。"""
+        """导出未审批的 Excel。只展示完整的 download_link，不展示 download_path。无链接时从 offset=0 分页取 Base64，核对 sha256 并交付附件。"""
         return await run("export", store.export, result_id, offset, getattr(store, "origin", None))
 
     @server.tool(structured_output=True)

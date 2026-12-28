@@ -170,6 +170,7 @@ declare("lookup_columns", links=dict, proof=str)
 declare("bind_rates", map=dict)
 declare("project_contract", supported=bool, proof=str)
 declare("review_probe", reason=str, view=str, tests=list)
+declare("report_layout",mode=str)
 declare("physical_classification", categories=dict, coefficients=dict, proof=str)
 declare("line_keys", links=list, joins=str)
 declare("line_inputs", where=str, fields=dict, metrics=dict)
@@ -823,11 +824,25 @@ def validate(node, answer, packet):
         from .calculation_challenge import build_claims
         build_claims(a, packet)
         return
+    if node == "report_layout":
+        expect(set(a) in ({"mode"},{"mode","ref","quote"}) and a["mode"] in {"observed","declared"},
+               "mode","只可选择列示实际项或所有已声明类别。")
+        if a["mode"]=="declared" or a.get("ref","")!="" or a.get("quote","")!="":
+            expect(text(a.get("ref")) and text(a.get("quote")) and a["ref"] in packet["evidence"]
+                   and len(a["quote"].strip())>=4
+                   and a["quote"] in packet["evidence"][a["ref"]]["text"],
+                   "quote","须给出当前原文编号及至少四字连续列示依据。")
+        return
     if node.startswith(REVIEW):
         expect(
             a["version"] == packet["version"], "version", "核对的版本与当前计算结果不符，必须重新独立核对。"
         )
+        if node.startswith("independent_") and a["verdict"] == "inspect":
+            expect(bool(a["issues"]) and all(map(text, a["issues"])), "issues", "请列出需要查原件的具体问题。")
+            expect(isinstance(a.get("lookups"), list) and bool(a["lookups"]), "lookups", "需指定待查的已绑定字段。")
+            return
         member("verdict", a["verdict"], ("pass", "revise", "question"))
+        expect(not a.get("lookups"), "verdict", "还有未执行的原件核对，不能提交最终结论。")
         expect(
             len(a["evidence"]) >= 3 and all(map(text, a["evidence"])), "evidence", "需要三项具体核对依据。"
         )

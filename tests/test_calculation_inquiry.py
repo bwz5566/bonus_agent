@@ -138,6 +138,113 @@ def test_hit_pauses_before_adjudication(tmp_path):
         run_binding(tmp_path, files, dict(b, issues=ISSUES), QUERIES)
 
 
+def test_repair_only_bad_query_and_recheck_every_condition(tmp_path):
+    files, b = materials(tmp_path)
+    bad = dict(queries=dict(QUERIES["queries"], Q1=dict(AGE, comments="extra")))
+    result, actor = run_binding(tmp_path, files, dict(b, issues=ISSUES), bad, dict(queries={"Q1":AGE}), VERDICT)
+    assert result == b
+    assert actor.calls[2][0] == "inquiry_repair"
+    assert actor.calls[2][1]["questions"] == {"Q1":ISSUES[0]}
+    assert "comments" in actor.calls[2][1]["errors"]["Q1"]
+    assert actor.calls[3][1]["reports"]["Q2"]["groups"] == 2
+    assert actor.calls[3][1]["query_changes"]["fixed"] == {"Q1":AGE}
+    assert run_binding(tmp_path, files)[0] == b
+
+
+@pytest.mark.parametrize("replacement", [dict(Q1=dict(AGE, where=[])), dict(Q1=AGE,Q2=EMPTY),
+                                         dict(Q1=dict(AGE, bad=True)), dict(Q1=EMPTY)])
+def test_repair_cannot_weaken_or_change_unrelated_queries(tmp_path, replacement):
+    files, b = materials(tmp_path)
+    bad = dict(queries=dict(QUERIES["queries"], Q1=dict(AGE, comments="extra")))
+    with pytest.raises(NeedEvidence, match="旧设备"):
+        run_binding(tmp_path, files, dict(b, issues=ISSUES), bad, dict(queries=replacement))
+
+
+def test_resume_technical_question_only_never_create_a_user_answer(tmp_path):
+    from bonus_agent.calculation_dialog import WaitingForUser
+    from bonus_agent.calculation_inquiry import _summary
+    from bonus_agent.calculation_feedback import describe
+    files, b = materials(tmp_path)
+    raw = dict(b, issues=ISSUES)
+    bad = dict(queries=dict(QUERIES["queries"], Q1=dict(AGE, comments="extra")))
+    actor = Script(raw, bad)
+    host = Workflow(None, actor, tmp_path / "host", files, {})
+    spec = host.identify()
+    async def scan():
+        return inventory(files)
+    inv = asyncio.run(host.j.step("inventory", spec, scan))
+    host.index_documents(inv)
+    # Recreate the legacy checkpoint just before submitting a repair.
+    async def pause(label, *a, **kw):
+        if label == "inquiry_repair":
+            raise RuntimeError("pause")
+        return await actor.request(label, *a, **kw)
+    actor.request_once = pause
+    with pytest.raises(RuntimeError, match="pause"):
+        asyncio.run(host.model.request("bind","资料",inv))
+    rid = next(p.stem[14:] for p in host.j.root.glob("inquiry-input-*.json") if "checkpoint" not in p.stem)
+    reason = "原件核查还不能解决以下问题。有无法识别的核查条件。\n" + _summary(raw)
+    with pytest.raises(WaitingForUser) as wait:
+        host.model.dialogue.ask(describe("bind"), reason, subject=rid)
+    ident = wait.value.card["issue_id"]
+    with pytest.raises(NeedEvidence):
+        host.recheck_sources("a"*64)
+    host.recheck_sources(ident)
+    assert host.j.has("archived-"+ident) and not host.j.has("reply-"+ident)
+    actor.request_once = Script(dict(queries={"Q1":AGE}),VERDICT).request
+    assert asyncio.run(host.model.request("bind","资料",inv)) == b
+    with pytest.raises(NeedEvidence):
+        host.recheck_sources(ident)
+
+
+@pytest.mark.parametrize("node", ["line_aggregates", "line_grouping"])
+def test_supplement_is_metered_scoped_and_does_not_authorize_an_answer(tmp_path,node):
+    files, b = materials(tmp_path)
+    raw = dict(evidence_request=dict(reason="有无超期",queries={"Q1":AGE}))
+    decision = dict(metrics={},proof="按期内明细核对")
+    actor = Script(raw,decision)
+    host = Workflow(None, actor, tmp_path / "host", files, {})
+    host.identify()
+    host.index_documents(inventory(files))
+    host.model.binding = b
+    assert asyncio.run(host.model.request(node, "检查", {}, review=True)) == decision
+    assert actor.calls[-1][1]["source_evidence"]["reports"]["Q1"]["scanned"] == 2
+    assert all(opt["review"] for _,_,opt in actor.calls)
+    assert asyncio.run(host.model.request(node, "检查", {}, review=True)) == decision
+    assert len(actor.calls) == 2
+    actor.answers = iter([dict(raw,question="另有争议")])
+    from bonus_agent.calculation_dialog import WaitingForUser
+    with pytest.raises(WaitingForUser):
+        asyncio.run(host.model.request(node,"新争议",{},review=True))
+    assert len(actor.calls) == 3
+
+
+def test_user_notice_and_one_repair_of_missing_shape(tmp_path):
+    files, b = materials(tmp_path)
+    actor = Script(dict(metrics={}),dict(proof="没有跨表计算"))
+    actor.correct_structure_once = True
+    host = Workflow(None, actor, tmp_path / "host", files, {})
+    host.identify()
+    host.index_documents(inventory(files))
+    host.model.binding = b
+    assert asyncio.run(host.model.request("line_grouping","聚合",{})) == dict(metrics={},proof="没有跨表计算")
+    assert len(actor.calls) == 2 and host.j.has("issue-notice") and not host.j.has("interaction")
+
+
+def test_question_survives_generic_request_and_second_call_is_bounded(tmp_path):
+    files, b = materials(tmp_path)
+    raw = dict(evidence_request=dict(reason="过保时按哪档", refs=["R1"]))
+    actor = Script(raw,dict(question="制度没有明确过保费率"))
+    host = Workflow(None, actor, tmp_path / "host", files, {})
+    inv = dict(inventory(files),documents={"问卷":"过保时按哪档？\n答复：由当前财务确认"},scope={})
+    host.index_documents(inv)
+    host.model.binding = b
+    for _ in range(2):
+        with pytest.raises(NeedEvidence,match="过保费率"):
+            asyncio.run(host.model.request("line_grouping","查证",{}))
+    assert len(actor.calls)==2 and "R2" in actor.calls[1][1]["source_evidence"]["answers"]
+
+
 @pytest.mark.parametrize("quote", ["段4 0%", "段4 3%"])
 def test_exact_document_quote_and_required_pin(tmp_path, quote):
     form = "段1 残次品如何计奖？\n段2 抽检统计\n段3 请确认：\n段4 0%"
@@ -258,3 +365,469 @@ def test_response_format_from_the_same_document_only():
     assert evidence["instructions"] == {"R1":"答复方式：勾选或直接写明"}
     assert not answer_context(original, [dict(exchange, context=["日班算几小时？"])])
     assert not answer_context(original, [dict(exchange, source="其他")])
+
+
+AGREE = dict(decision="agree",reason="核查项目和影响范围正确")
+LATER = dict(action="defer",reason="安装人只改变归属，不改变项目总额",refs=["R1"])
+CLEAR = dict(action="absent",reason="完整键匹配原始日期，无超期",refs=["R1"])
+
+
+def setup_case(tmp_path, *responses, active=True):
+    files,b = materials(tmp_path)
+    actor = Script(*responses)
+    actor.agent_led = active
+    host = Workflow(None,actor,tmp_path / "host",files,{})
+    spec = host.identify()
+    async def scan():
+        return dict(inventory(files),scope={},documents={"制度":"按工单核算团队金额。安装人信息仅用于后续个人归属。"})
+    inv = asyncio.run(host.j.step("inventory", spec, scan))
+    host.index_documents(inv)
+    return host,actor,inv,b
+
+
+def test_partial_legacy_migration_and_fresh_allocation_gate(tmp_path):
+    from bonus_agent.calculation_dialog import WaitingForUser
+    from bonus_agent.calculation_research import settle, agenda
+    from bonus_agent.calculation_feedback import describe
+    from bonus_agent.calculation_inquiry import _summary
+    host,actor,inv,b = setup_case(tmp_path,active=False)
+    raw=dict(b,issues=[ISSUES[0],dict(detail="安装人身份在哪核查？")])
+    actor.answers=iter([raw,dict(queries={"Q1":AGE,"Q2":None}),dict(queries={"Q2":None})])
+    def execute():
+        return asyncio.run(host.model.request("bind","原表",inv))
+    with pytest.raises(WaitingForUser) as exc:
+        execute()
+    card=exc.value.card
+    assert "Q2 查询修订后仍无法执行" in card["problem"]
+    rid=next(p.stem[14:] for p in host.j.root.glob("inquiry-input-*.json") if "checkpoint" not in p.stem)
+    # Older deployments archived the first format error before issuing this second card.
+    from bonus_agent.calculation_run import fingerprint
+    old={"issue_id":"b"*64}
+    host.j.put("archived-"+old["issue_id"],old)
+    host.j.put("source-query-replay",dict(request=rid,issue_id=old["issue_id"],
+               plan=fingerprint(host.j.read("inquiry-"+rid+"-inquiry_checks"))))
+    actor.agent_led=host.model.agent_led=True
+    with pytest.raises(NeedEvidence):
+        host.recheck_sources("wrong")
+    host.recheck_sources(card["issue_id"])
+    actor.answers=iter([CLEAR,AGREE,LATER,AGREE,dict(action="ask",reason="需要安装人的姓名")])
+    assert execute()==b and execute()==b
+    assert [node for node,_,_ in actor.calls[3:]]==["inquiry_decide","inquiry_assess"]*2
+    assert actor.calls[3][1]["observations"][0]["scanned"]==2
+    assert agenda(host.j)[rid]["Q2"]["action"]=="defer"
+    with pytest.raises(NeedEvidence,match="安装人的姓名"):
+        asyncio.run(settle(host.model,b,"new"))
+    assert not host.j.has("local-confirmation") and not list(host.j.root.glob("reply-*.json"))
+    content=host.j.read("investigations")
+    content["findings"].clear()
+    host.j.put("investigations",content)
+    with pytest.raises(NeedEvidence,match="原件已变化"):
+        agenda(host.j)
+
+
+def test_research_can_change_method_without_changing_originals(tmp_path):
+    from bonus_agent.calculation_research import research
+    host,actor,inv,b = setup_case(tmp_path,
+        dict(action="inspect",query={"table":"unknown"}),dict(action="inspect",query=AGE),
+        CLEAR,dict(decision="investigate",reason="补核关联"),dict(action="inspect",query=dict(table="orders",lookup=LINK)),
+        dict(CLEAR,reason="已核对唯一日期和月差"),AGREE)
+    async def trial():
+        return await research(host.model,actor.request,b,"basis",ISSUES[0],"trial")
+    solved=asyncio.run(trial())
+    assert len(solved["observations"])==2
+    assert "未绑定" in actor.calls[1][1]["previous"][0]["error"]
+    assert asyncio.run(trial())==solved and len(actor.calls)==7
+
+
+def test_sibling_proof_preserved_when_a_business_answer_is_required(tmp_path):
+    from bonus_agent.calculation_research import resolve_group
+    host,actor,inv,b=setup_case(tmp_path,dict(action="ask",reason="分配表缺少工号"),CLEAR,AGREE)
+    with pytest.raises(NeedEvidence,match="已保存 Q2") as exc:
+        asyncio.run(resolve_group(host.model,actor.request,b,dict(Q1=ISSUES[1],Q2=ISSUES[0]),"trial",dict(Q2=AGE)))
+    assert "缺少工号" in str(exc.value) and "旧设备如何处理" not in str(exc.value)
+    assert not host.j.has("investigations")
+
+
+@pytest.mark.parametrize("proposal", [CLEAR, LATER, dict(action="documented",refs=["R999"],reason="不存在")])
+def test_no_auto_resolution_of_unproven_or_deferred_decisions(tmp_path,proposal):
+    from bonus_agent.calculation_research import research
+    host,actor,inv,b=setup_case(tmp_path,proposal,proposal)
+    with pytest.raises(NeedEvidence,match="重复"):
+        asyncio.run(research(host.model,actor.request,b,"allocation",ISSUES[0],"pending",EMPTY))
+    assert len(actor.calls)==2 and all(not o["review"] for _,_,o in actor.calls)
+
+
+def test_stage_fact_request_returns_to_same_compiler_with_separate_review(tmp_path):
+    host,actor,inv,b=setup_case(tmp_path,dict(evidence_request=dict(reason="范围内是否存在过保工单？")),
+        dict(action="inspect",query=AGE),CLEAR,AGREE,dict(metrics={},proof="本批未过保"))
+    host.model.binding=b
+    assert asyncio.run(host.model.request("line_grouping","核查",{},review=True))["proof"]=="本批未过保"
+    assert [o["review"] for _,_,o in actor.calls]==[True,False,False,True,True]
+    assert actor.calls[-1][1]["source_evidence"]["investigation"]["observations"][0]["scanned"]==2
+
+
+
+def test_raw_report_retains_auditable_join_details(tmp_path):
+    files,b=materials(tmp_path)
+    report=check(files,b,AGE)["0"]
+    assert [x["months"] for x in report["details"]]==[0,3]
+    assert [x["value"] for x in report["details"]]==["2025-05-01","2025-02-28"]
+    assert report["coverage"]["checked_dates"]==2 and report["coverage"]["unmatched"]==0
+    files[2].write_text("id,first\nA,\n",encoding="utf8")
+    report=check(files,b,AGE)["0"]
+    assert report["coverage"]["empty"]==report["coverage"]["unmatched"]==1
+    assert [x["status"] for x in report["details"]]==["blank","missing"] and report["hits"]==2
+
+
+PY_JOIN="""first={d['key']:d['first'] for d in rows('dates')}
+parsed=[]
+for x in rows('orders','item','month','n'):
+    if x['n']==0:
+        continue
+    start=first.get(x['item'])
+    parsed.append(month_diff(x['month'],start) if start else None)
+result={'hits':sum(x is None or x>3 for x in parsed),'months':parsed}
+"""
+PY_REVIEW="""orders=rows('orders')
+index={}
+for x in rows('dates'):
+    index[x['key']]=x['first']
+n=0
+for x in orders:
+    if x['n'] and (not index.get(x['item']) or month_diff(x['month'],index[x['item']])>3):
+        n+=1
+result={'hits':n,'records':len(orders),'unique':len(index)}
+"""
+
+
+def drive(host,actor,b,seed=None):
+    from bonus_agent.calculation_research import research
+    return asyncio.run(research(host.model,actor.request,b,"basis",ISSUES[0],"case",seed))
+
+
+def test_both_parties_program_and_review_progress_not_steps(tmp_path):
+    actions=[dict(action="python",code=f"result={{'count':sum(r['n'] for r in rows('orders','n'))*{i}}}")
+             for i in range(1,8)]
+    host,actor,inv,b=setup_case(tmp_path,*actions,dict(action="python",code=PY_JOIN),CLEAR,
+        dict(action="python",code=PY_REVIEW), AGREE)
+    proof=drive(host,actor,b)
+    assert len(actor.calls)==11
+    author,reviewer=proof["observations"][-2:]
+    assert author["requested_by"]=="编制" and reviewer["requested_by"]=="独立审核"
+    assert author["output"]==dict(hits=0,months=[0,3]) and reviewer["output"]==dict(hits=0,records=2,unique=2)
+    assert len(reviewer["reads"][0]["sources"])==2 and reviewer["reads"][0]["count"]==2
+    assert [x[2]["review"] for x in actor.calls[-3:]]==[False,True,True]
+    assert actor.calls[-1][1]["observations"][-1]==reviewer
+    assert drive(host,actor,b)==proof and len(actor.calls)==11
+
+
+def test_conflicting_python_observation_blocks_release(tmp_path):
+    probe=dict(action="python",code="result={'hits':sum(x['agent'] is None for x in rows('orders'))}")
+    host,actor,inv,b=setup_case(tmp_path,probe,CLEAR,dict(action="ask",reason="证明不一致"))
+    with pytest.raises(NeedEvidence,match="证明不一致"):
+        drive(host,actor,b,AGE)
+    assert "零命中" in actor.calls[-1][1]["previous"][-1]["error"]
+
+
+def test_evidence_repeat_does_not_continue_charging(tmp_path):
+    probe=dict(action="python",code=PY_JOIN)
+    host,actor,inv,b=setup_case(tmp_path,probe,probe,probe)
+    with pytest.raises(NeedEvidence,match="相同方案|重复问题"):
+        drive(host,actor,b)
+    assert len(actor.calls)==3
+
+
+@pytest.mark.parametrize("code",[
+    "import os", "result=open('example')", "result=rows.__globals__", "result=eval('1')",
+    "rows('orders')[0]['n']=0", "rows('orders').append(0)", "result=(lambda:1)()",
+    "a=[]\na.append(a)\nresult=a", "result=10**5000","while True: pass",
+    "result=rows('not_bound')","result=rows('orders','invented')","result='s'*500000000",
+    "result=Decimal('NaN')", "result=__import__('os')"])
+def test_python_does_not_run_host_or_edit_data(tmp_path,code):
+    from bonus_agent.calculation_python import Inspector
+    from bonus_agent.calculation_materials import source_reader
+    files,b=materials(tmp_path)
+    inv=inventory(files)
+    read=source_reader(files,inv)
+    with pytest.raises(NeedEvidence):
+        Inspector(inv,b,read).run("result=rows('orders')\n"+code)
+    assert Inspector(inv,b,read).run(PY_JOIN)["output"]["months"]==[0,3]
+
+
+def test_python_preserves_tuple_keys_precision_and_limits(tmp_path):
+    from bonus_agent.calculation_python import Inspector
+    from bonus_agent.calculation_materials import source_reader
+    files,b=materials(tmp_path)
+    inv=inventory(files)
+    read=source_reader(files,inv)
+    raw=Inspector(inv,b,read).run("result={'rows':{(d['item'],d['month']):d['n']*0.1234567890123456789 for d in rows('orders')}}")
+    assert raw["output"]["rows"][0]==[["A","202505"],"0.2469135780246913578"]
+    p=Inspector(inv,b,read)
+    p.fuel=1
+    with pytest.raises(NeedEvidence,match="资源"):
+        p.run(PY_JOIN)
+
+
+def test_supplement_continues_with_new_questions_on_same_caller(tmp_path):
+    host,a,inv,b=setup_case(tmp_path,dict(evidence_request=dict(reason="核实期限")),
+        dict(action="inspect",query=AGE),CLEAR,AGREE,dict(evidence_request=dict(reason="核实角色依据")),
+        dict(action="documented",refs=["R1"],reason="制度已说明"),AGREE,dict(metrics={},proof="查完"))
+    host.model.binding=b
+    r=asyncio.run(host.model.request("line_grouping","核查",{},review=True))
+    assert r["proof"]=="查完" and a.calls[-1][1]["earlier_evidence"][0]["request"]["reason"]=="核实期限"
+
+
+def test_pages_of_complete_output_reassembled_without_clipping(tmp_path):
+    from bonus_agent.calculation_run import fingerprint
+    from bonus_agent.calculation_python import Inspector
+    from bonus_agent.calculation_materials import source_reader
+    import json
+    code="result={'hits':0,'data':[r['owner'] for r in rows('orders')],'label':'"+"团"*6950+"'}"
+    host,a,inv,b=setup_case(tmp_path)
+    expected=Inspector(inv,b,source_reader(host.model.original_files,inv)).run(code)
+    ident=fingerprint(expected["digest"])
+    a.answers=iter([dict(action="python",code=code),CLEAR,dict(action="page",payload_id=ident,page=2),AGREE])
+    proof=drive(host,a,b,AGE)
+    original=proof["observations"][1]
+    assert original["hits"]==0
+    assert json.loads(original["output"]["json_fragment"]+proof["observations"][2]["json_fragment"])==expected["output"]
+    assert host.j.read("payload-"+ident)["content"]==expected["output"]
+
+
+
+def test_verified_old_research_reopens_only_outstanding_evidence(tmp_path):
+    from bonus_agent.calculation_dialog import WaitingForUser
+    from bonus_agent.calculation_feedback import describe
+    from bonus_agent.calculation_run import fingerprint
+    from bonus_agent.calculation_research import agenda
+    host,a,inv,b=setup_case(tmp_path,active=False)
+    raw=dict(b,issues=[dict(ISSUES[0],source="文件1"),ISSUES[1]])
+    plan=dict(queries={"Q1":AGE,"Q2":None})
+    a.answers=iter([raw,plan,dict(queries={"Q2":None})])
+    def run():
+        return asyncio.run(host.model.request("bind","原表",inv))
+    with pytest.raises(WaitingForUser):
+        run()
+    j=host.j
+    rid=next(p.stem[14:] for p in j.root.glob("inquiry-input-*.json") if "checkpoint" not in p.stem)
+    (j.root/"interaction.json").replace(j.root/"archived-old.json")
+    j.put("source-query-replay",dict(request=rid,plan=fingerprint(plan),issue_id="old",second_issue="second"))
+    async def stored(name,data):
+        async def produce():
+            return data
+        await j.step(name,{},produce)
+    review=dict(decision="investigate",reason="缺少记录来源")
+    for i,item in enumerate(raw["issues"],1):
+        tag="research-"+fingerprint([[rid,"Q"+str(i)],"basis",b,item])
+        asyncio.run(stored(tag+"-4-inquiry_assess",review if i==1 else AGREE))
+        if i==2:
+            asyncio.run(stored(tag+"-4-inquiry_decide",LATER))
+            j.put(tag+"-finding",dict(issue=item,action=LATER["action"],review=AGREE["reason"],reason=LATER["reason"]))
+    a.agent_led=host.model.agent_led=True
+    with pytest.raises(WaitingForUser) as exc:
+        host.model.dialogue.ask(describe("bind"),"已保存 Q2 的核查结果。\n文件1 旧设备如何处理？。现有证据仍不足以判断。缺少记录来源",subject=rid)
+    host.recheck_sources(exc.value.card["issue_id"])
+    a.answers=iter([CLEAR,AGREE])
+    assert run()==b
+    assert len(a.calls)==5
+    assert a.calls[-2][1]["previous"][0]=={"previous_review":"缺少记录来源"}
+    assert len(a.calls[-2][1]["observations"][0]["details"])==2
+    assert agenda(j)[rid]["Q2"]["action"]=="defer"
+    assert not j.has("local-confirmation") and not list(j.root.glob("reply-*.json"))
+
+
+def test_followup_can_return_facts_to_caller_with_real_schedule(tmp_path):
+    from bonus_agent.calculation_project import execution_evidence
+    schedule=dict(method="progressive",negative="signed",steps=[["0","0.02",True],["25","0.03",False]])
+    d=dict(metrics=dict(value=["金额","tier('rate',M.qty)"],net=["原值","M.value"]),
+           net="net",amount="value",schedules={"rate":schedule})
+    host,a,inv,b=setup_case(tmp_path,dict(evidence_request=dict(reason="核实费率、是否有反例")),
+        dict(action="python",code="result=min(r['n'] for r in rows('orders'))"),
+        dict(action="facts",reason="最小数量为1",refs=[]),dict(supported=True,proof="已核实",objections=[]))
+    host.model.binding=b
+    packet=execution_evidence(d)
+    assert packet["definitions"]["round_delta"]["formula"]=="value - net"
+    reply=asyncio.run(host.model.request("project_contract","复核",packet,review=True))
+    assert reply["supported"]
+    assert a.calls[1][1]["execution"]["schedules"]=={"rate":schedule}
+    assert a.calls[-1][1]["source_evidence"]["investigation"]["action"]=="facts"
+    assert a.calls[-1][2]["review"]
+    assert not host.j.has("local-confirmation")
+
+
+def test_local_index_lists_mutable_source_lists_not_mutable(tmp_path):
+    from bonus_agent.calculation_python import Inspector
+    from bonus_agent.calculation_materials import source_reader
+    files,b=materials(tmp_path)
+    inv=inventory(files)
+    read=source_reader(files,inv)
+    local="""g={}
+for r in rows('orders','item','n'):
+    g.setdefault(r['item'],[0])[0]+=r['n']
+result=g"""
+    assert Inspector(inv,b,read).run(local)["output"]=={"A":["2"],"B":["1"]}
+    with pytest.raises(NeedEvidence):
+        Inspector(inv,b,read).run("data=rows('orders')\ndata[0]=None\nresult=data")
+
+
+
+def test_revalidate_independent_custom_shape_without_more_api_calls(tmp_path,monkeypatch):
+    from bonus_agent import calculation_research as rc
+    from bonus_agent.calculation_dialog import WaitingForUser
+    grouped="""s={}
+for r in rows('orders'):
+    k=((r['item'],r['month']),r['n'])
+    s[k]=s.get(k,0)+1
+"""+PY_REVIEW.replace("'hits':n","'异常数':n,'by_key':s")
+    host,actor,inv,b=setup_case(tmp_path,dict(bypass=False))
+    raw=dict(b,issues=[ISSUES[0],dict(detail="安装人身份在哪核查？")])
+    actor.answers=iter([raw,dict(action="python",code=PY_JOIN),CLEAR,dict(action="python",code=grouped),
+        AGREE,dict(AGREE,reason="组别与日期已全量核实"),LATER,AGREE])
+    def run():
+        return asyncio.run(host.model.request("bind","原表",inv))
+    original=rc._require
+    def legacy(test,message):
+        if str(message).startswith("请独立查证相同"):
+            raise NeedEvidence("请独立用 Python 复算原表命中数 hits 或直接查询原表。")
+        return original(test,message)
+    with monkeypatch.context() as m:
+        m.setattr(rc,"_require",legacy)
+        with pytest.raises(WaitingForUser) as wait:
+            run()
+    assert "已保存 Q2" in wait.value.card["problem"]
+    host.recheck_sources(wait.value.card["issue_id"])
+    assert run()==b
+    assert len(actor.calls)==8
+    items=next(iter(rc.agenda(host.j).values()))
+    assert items["Q1"]["observations"][1]["output"]["异常数"]==0
+    assert items["Q2"]["action"]=="defer" and not host.j.has("local-confirmation")
+
+
+def test_unverified_answer_does_not_become_proof(tmp_path):
+    host,actor,inv,b=setup_case(tmp_path,dict(action="python",code=PY_JOIN),CLEAR,
+        AGREE,dict(action="ask",reason="未复算，待核实"))
+    with pytest.raises(NeedEvidence,match="未复算"):
+        drive(host,actor,b)
+    assert not host.j.has("local-confirmation")
+
+
+
+def test_conflict_follows_same_population_and_cannot_skip_true_hits(tmp_path):
+    from bonus_agent.calculation_materials import inspect_checks, audit_population, group_conflict, pending_groups
+    from bonus_agent.calculation_dialog import WaitingForUser
+    host,actor,inv,b=setup_case(tmp_path)
+    test=dict(table="orders",group=["month"],values=["owner","n"],reason="同组属性不一致")
+    b=dict(b,checks=[test])
+    reports=inspect_checks(host.files,inv,b)
+    assert reports[0]["hits"]==2 and pending_groups(b,reports)==[test]
+    inv0=inv["sheets"]["T1"]
+    address=inv0["name"]+"/"+inv0["sheet"]+"!2"
+    receipt=dict(result_id="r",checks=dict(excluded=1,population_rows=1))
+    audit=audit_population(host.files,inv,b,b,reports,receipt,[address])
+    assert audit["reports"][0]["hits"]==0 and audit["reports"][0]["eligible"]==1
+    with pytest.raises(NeedEvidence,match="范围"):
+        audit_population(host.files,inv,b,b,reports,receipt,["wrong"])
+    with pytest.raises(NeedEvidence,match="仍有冲突"):
+        audit_population(host.files,inv,b,b,reports,dict(receipt,checks=dict(excluded=0,population_rows=2)),[])
+    for test2 in (dict(test,group=["$row"]),dict(test,table="dates")):
+        assert not pending_groups(b,[dict(test=test2,hits=1)])
+    host.j.put("bind-0",b)
+    host.j.put("source-checks",reports)
+    why=group_conflict(reports)
+    stage="核算依据核对"
+    with pytest.raises(WaitingForUser) as w:
+        host.model.dialogue.ask(stage,why,subject=[stage,why])
+    host.recheck_sources(w.value.card["issue_id"])
+    assert host.j.has("population-recheck") and not host.j.has("local-confirmation")
+
+
+@pytest.mark.parametrize("denominator,expected",[(None,1),(0,1),(50,2),(-50,-2)])
+def test_guarded_ratio_does_not_mask_unrelated_failures(denominator,expected):
+    from decimal import Decimal
+    from bonus_agent.calculation_conditions import _interpreter
+    from bonus_agent.calculation_expression import expression
+    from bonus_core.engine.adaptive import Context, ProgramError
+    engine=_interpreter("202702",["key"])
+    expr=expression("iff(is_missing(M.d) or M.d==0,1,M.n/M.d)")
+    ctx=Context(metrics={"n":Decimal("100"),"d":Decimal(denominator) if denominator is not None else None})
+    for exact in (False,True):
+        assert engine.eval(expr,ctx,exact=exact)==expected
+        with pytest.raises(ProgramError):
+            engine.eval(expression("M.n/0"),ctx,exact=exact)
+
+
+@pytest.mark.parametrize("review",[True,False])
+def test_same_requester_corrects_its_own_python_and_uses_original_scalar_formula(tmp_path,review):
+    code=("n=sum(row['n'] for row in rows('orders','n'))\n"
+          "result=[trial('unit_price',{'count':c,'total':n}) for c in [None,0,2,-2]]")
+    host,a,inv,b=setup_case(tmp_path,
+        dict(evidence_request=dict(reason="读取原表",code="result=rows('orders','unknown')")),
+        dict(evidence_request=dict(reason="实际表达式怎样处理不同件数",code=code)),
+        dict(metrics={},proof="实际读取两行，虚构对照不代表原表"))
+    host.model.binding=b
+    inv["scope"]["period"]="202505"
+    metric="iff(is_missing(M.count) or M.count==0,None,M.total/M.count)"
+    packet={"expressions":[["unit_price","单价",metric]]}
+    answer=asyncio.run(host.model.request("line_grouping","检查计算",packet,review=review))
+    assert answer["proof"].startswith("实际读取")
+    assert [o["review"] for _,_,o in a.calls]==[review]*3
+    assert "script_error" in a.calls[1][1]["source_evidence"]
+    proof=a.calls[-1][1]["source_evidence"]["python"]
+    assert proof["requested_by"]==("独立审核" if review else "编制")
+    assert proof["reads"][0]["count"]==2
+    assert [x["value"] for x in proof["output"]["result"]]==[None,None,"1.5","-1.5"]
+    assert all(x["expression"]==metric for x in proof["output"]["simulations"])
+    assert not host.j.has("local-confirmation")
+
+
+def test_trial_keeps_errors_and_separates_keys_from_metrics(tmp_path):
+    from bonus_agent.calculation_python import Inspector
+    d={"metrics":{"x":["均价","iff(K.kind=='退货',-M.total/M.count,M.total/M.count)","出处"]}}
+    def run(code):
+        return Inspector({"scope":{"period":"202505"}}, {}, None, execution={"program":d}).run(code)
+    report=run("result=[trial('x',{'total':7,'count':v},{'kind':'退货'}) for v in [0,2]]")
+    assert not report["reads"]
+    assert report["output"]["result"][0]["status"]=="error"
+    assert report["output"]["result"][1]==dict(status="value",value="-3.5")
+    with pytest.raises(NeedEvidence,match="实际公式"):
+        run("result=trial('x',{'total':2})")
+    with pytest.raises(NeedEvidence,match="实际提供"):
+        run("result=trial('M.total+1',{})")
+    with pytest.raises(NeedEvidence,match="跨表"):
+        Inspector({}, {}, None,execution={"expressions":{"x":["工单数","q('orders','count')"]}}).run(
+            "result=trial('x',{})")
+    with pytest.raises(NeedEvidence,match="未提供实际表达式"):
+        Inspector({}, {}, None).run("result=trial('x',{})")
+
+
+def test_direct_pages_round_trip_only_inside_request(tmp_path):
+    from bonus_agent.calculation_python import Inspector
+    from bonus_agent.calculation_materials import source_reader
+    import json
+    host,a,inv,b=setup_case(tmp_path)
+    host.model.binding=b
+    code="result=[rows('orders','n'),'"+'甲'*7600+"']"
+    data=Inspector(inv,b,source_reader(host.model.original_files,inv)).run(code)
+    req=dict(evidence_request=dict(reason="继续看完整记录",payload_id=data["digest"],page=2))
+    a.answers=iter([dict(evidence_request=dict(reason="查看原表",code=code)),req,dict(metrics={},proof="有两行")])
+    asyncio.run(host.model.request("line_grouping","查证",{},review=True))
+    first=a.calls[-1][1]["earlier_evidence"][0]["python"]["output"]
+    last=a.calls[-1][1]["source_evidence"]["fragment"]
+    assert json.loads(first["json_fragment"]+last["json_fragment"])==data["output"]
+    assert host.j.read("payload-"+data["digest"])["content"]==data["output"]
+    a.answers=iter([req])
+    from bonus_agent.calculation_dialog import WaitingForUser
+    with pytest.raises(WaitingForUser) as exc:
+        asyncio.run(host.model.request("line_grouping","下一题",{},review=True))
+    assert "不属于本题" in exc.value.card["problem"]
+
+
+def test_script_failure_never_counts_as_verified(tmp_path):
+    host,a,inv,b=setup_case(tmp_path,dict(evidence_request=dict(reason="核对",code="result=0")),
+                            dict(metrics={},proof="没问题"))
+    host.model.binding=b
+    from bonus_agent.calculation_dialog import WaitingForUser
+    with pytest.raises(WaitingForUser) as exc:
+        asyncio.run(host.model.request("line_grouping","核对",{},review=True))
+    assert "不能据此通过" in exc.value.card["problem"]
+    assert not host.j.has("local-confirmation")

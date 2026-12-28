@@ -365,9 +365,13 @@ class Snapshots:
             result_id=result_id, reviewed=False, sha256=sha, bytes=len(data), name="bonus-calculation.xlsx"
         )
         if origin is not None:
-            out["download_url"] = f"/calculations/{result_id}/{sha}.xlsx"
+            out["download_path"] = f"/calculations/{result_id}/{sha}.xlsx"
             if origin:
-                out["download_link"] = origin + out["download_url"]
+                from bonus_agent.web_links import public_origin
+                out["download_link"] = out["download_url"] = public_origin(origin) + out["download_path"]
+            elif offset is None:
+                out["download_hint"] = ("奖金网页未配置 BONUS_PUBLIC_WEB_URL。请从 offset=0 开始分页取文件，"
+                                        "核对 sha256 后作为聊天附件交付。请勿把 download_path 当作聊天链接。")
         if offset is not None:
             require(0 <= offset < len(data), "文件偏移量越界。")
             chunk = data[offset : offset + 36000]

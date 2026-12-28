@@ -81,7 +81,7 @@ def period_context(inv):
     by_sheet = {}
     for code, t in inv["sheets"].items():
         for ix, title, n, distinct, sample in t.get("columns", []):
-            if sample and all(re.fullmatch(r"(?:19|20)\d\d(?:0[1-9]|1[012])", s) for s in sample):
+            if sample and len(set(sample)) == distinct and all(re.fullmatch(r"(?:19|20)\d\d(?:0[1-9]|1[012])", s) for s in sample):
                 by_sheet.setdefault(code, []).append([ix, title, distinct, sample])
     return by_sheet
 

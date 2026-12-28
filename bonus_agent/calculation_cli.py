@@ -12,7 +12,7 @@ from pathlib import Path
 
 from .agent_transport import MCPTransport, TransportError
 from .calculation_dialog import WaitingForUser
-from .calculation_run import NeedEvidence, fingerprint
+from .calculation_run import NeedEvidence, TechnicalStop, fingerprint
 from .calculation_session import DeepSeekSession, Meter, SessionStop
 from .calculation_workflow import Workflow, digest
 from .llm import load_config
@@ -58,6 +58,10 @@ async def run(host, approved_id=None):
     """A separate, explicit call is required to approve a reviewed version."""
     root = host.j.root
     preview = root / "basis" / "preview.xlsx"
+    if getattr(host,"dependencies",None):
+        host.check_basis_dependency()
+        if not approved_id:
+            approved_id=host.j.read("local-confirmation")["basis_id"]
     if not approved_id:
         calc = await host.calculate()
         rec = calc["receipt"]
@@ -91,7 +95,7 @@ async def run(host, approved_id=None):
     calc = await host.allocate(approved_id)
     rec = calc["receipt"]
     result = await host.review(allocation=True)
-    file = root / "basis" / "personnel" / "result.xlsx"
+    file = host.distribution_root / "basis" / "personnel" / "result.xlsx"
     if (
         rec["basis_id"] != approved_id
         or result["result_id"] != rec["result_id"]
@@ -100,7 +104,7 @@ async def run(host, approved_id=None):
     ):
         raise NeedEvidence("分配版本、复核结果或导出文件已经发生变化。")
     host.verify_sources()
-    return host.j.put(
+    return host.model.journal.put(
         "delivery",
         dict(
             status="reviewed",
@@ -112,33 +116,49 @@ async def run(host, approved_id=None):
     )
 
 
-def conversation(client, session, root, files, scope, decorative, *, issue=None, choice=None, note=""):
+def conversation(client, session, root, files, scope, decorative, *, issue=None, choice=None, note="", recheck=None,
+                 report_recheck=None, allocation_only=False):
     """Walk operator-supplied revisions. Keep all versions on the original budget ledger."""
-    if bool(issue) != bool(choice) or (note and not choice):
+    if (bool(issue) != bool(choice) or (note and not choice) or sum(map(bool,(recheck,report_recheck,issue)))>1
+            or (allocation_only and choice!="amend")):
         raise NeedEvidence("请同时提供本次待答复的 --issue 和 --choice。")
     folder = Path(root)
+    host=None
     while True:
-        host = Workflow(client, session, folder, files, scope, decorative=decorative)
-        host.identify()
+        if host is None:
+            host = Workflow(client, session, folder, files, scope, decorative=decorative)
+            host.identify()
         dialogue = host.model.dialogue
         try:
             revision = dialogue.pending()
         except WaitingForUser:
+            if report_recheck:
+                host.recheck_report(report_recheck)
+                return host
+            if recheck:
+                host.recheck_sources(recheck)
+                return host
             if not issue:
                 raise
-            dialogue.answer(issue, choice, note)
+            if allocation_only:
+                host.check_basis_dependency()
+            dialogue.answer(issue, choice, note,allocation_only=allocation_only)
             issue, choice, note = None, None, ""
             revision = dialogue.pending()
         if not revision:
-            if issue:
+            if issue or recheck or report_recheck:
                 raise NeedEvidence("当前版本没有这条待确认问题，不能重复提交。")
             return host
-        card = host.j.read("interaction")
+        card = dialogue.j.read("interaction")
         # Preserve the question in its original journal. Do not present the
         # reviewer's unverified claim as part of the operator's statement.
         context = f"「{card['stage']}」问题 {revision['issue_id'][:12]} 经办人答复：{revision['note']}"
         scope = dict(scope, answer=(str(scope.get("answer", "")) + "\n" + context).strip())
+        if revision.get("allocation_only"):
+            host.distribution_version(revision,scope)
+            continue
         folder = Path(root) / "versions" / fingerprint([dialogue.context, revision])
+        host=None
 
 
 async def execute(args):
@@ -225,7 +245,7 @@ def main():
     args = parser.parse_args()
     try:
         print(json.dumps(asyncio.run(execute(args)), ensure_ascii=False))
-    except (ValueError, SessionStop, TransportError, FileNotFoundError) as e:
+    except (ValueError, TechnicalStop, SessionStop, TransportError, FileNotFoundError) as e:
         print(json.dumps(dict(status="paused", reason=str(e)), ensure_ascii=False), file=sys.stderr)
         raise SystemExit(2) from None
 

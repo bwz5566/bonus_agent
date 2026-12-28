@@ -332,7 +332,7 @@ def test_row_checkpoints_refuse_changed_samples_before_any_export(tmp_path):
         async def call(self, tool, **args):
             assert tool == "bonus_export"
             self.exports += 1
-            return dict(sha256=hashlib.sha256(b"abc").hexdigest(),
+            return dict(result_id=args["result_id"], bytes=3, sha256=hashlib.sha256(b"abc").hexdigest(),
                         content_base64=base64.b64encode(b"abc").decode(), next_offset=None)
     file = tmp_path / "rules.txt"
     file.write_text("guide")

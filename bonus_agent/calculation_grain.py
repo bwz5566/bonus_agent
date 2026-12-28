@@ -186,7 +186,17 @@ def guard_population(b, d):
         raise NeedEvidence("标记列代号无效。")
     guard = f"F.{alias} != {item['value']!r}"
     out = copy.deepcopy(d)
-    if guard not in out["where"]:
+    def mandatory(node):
+        if isinstance(node, ast.BoolOp) and isinstance(node.op, ast.And):
+            return any(mandatory(child) for child in node.values)
+        return ast.dump(node) == required
+
+    required = ast.dump(ast.parse(guard, mode="eval").body)
+    try:
+        present = mandatory(ast.parse(out["where"].strip(), mode="eval").body)
+    except (SyntaxError, TypeError, AttributeError, RecursionError):
+        raise NeedEvidence("主表行条件不是有效表达式，未执行筛选。") from None
+    if not present:
         out["where"] = f"({out['where']}) and ({guard})"
     return out
 
