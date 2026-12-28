@@ -252,11 +252,16 @@ def focused(inv):
     for file, txt in inv["documents"].items():
         lines = txt.splitlines()
         if len(txt) > 5000:
+            from .calculation_inquiry import answer_pairs
+
+            refs = {n: dict(source=file, text=line) for n, line in enumerate(lines, 1)}
+            pairs = answer_pairs(refs)
+            keep = set(pairs) | set(pairs.values())
             words = inv["scope"].get("award", "")
             lines = [
                 x
-                for x in lines
-                if (words and words in x) or "☑" in x or re.search("负数|负毛利|亏损|没有奖金|无对应|不计奖", x)
+                for n, x in enumerate(lines, 1)
+                if n in keep or (words and words in x) or "☑" in x or re.search("负数|负毛利|亏损|没有奖金|无对应|不计奖", x)
             ]
         evidence[file] = [x for x in lines if "☐" not in x and "|" not in x]
     return dict(

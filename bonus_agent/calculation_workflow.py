@@ -143,7 +143,9 @@ async def bind(model, inv, sources, save, *, files=()):
 可选 checks 示例 [{"table":"表别名","group":["分组字段别名"],"values":["要检查的字段别名"],"reason":"若出现多个不同值对哪项计算有影响"}]。
 group 填 ["$row"] 可逐行核对多个 values 列。可选 blank 和 nonzero 均填同表字段别名数组，分别限制全部为空、全部非零。
 可选 equals 为字段别名到原始取值的映射，按字段类型精确筛选，例如限定期间。多期表查当期时必须限定范围。
-仅在制度确实要求唯一且本次需要该检查时填写。超出这些检查能力的实质疑义请明确提出。"""
+仅在制度确实要求唯一且本次需要该检查时填写。超出这些检查能力的实质疑义请明确提出。
+若疑问涉及原表数据是否存在，仍请给出完整取数草案，包括核查必需的键、人员、日期与筛选字段。
+程序会用这份草案核查，不能按样例推断本批情况，不能因存在未决问题自行填入假设规则。"""
         b = require_answer(await model.request("bind", prompt, info, maximum=9000))
         save("bind-" + str(i), b)
         try:
@@ -267,6 +269,8 @@ class Workflow:
 
     def index_documents(self, inv):
         from .calculation_director import evidence_index
+        self.model.inventory = inv
+        self.model.original_files = tuple(self.files)
         self.model.documents = evidence_index(dict(documents=inv["documents"], sheets={}, scope={}))
 
     async def prepare(self, *, inputs_only=False):

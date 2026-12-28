@@ -4,6 +4,7 @@ from __future__ import annotations
 import re
 
 from .calculation_contracts import expect, member, names, text
+from .calculation_inquiry import answer_pairs
 from .calculation_run import NeedEvidence, TrialFailure, fingerprint, require_answer
 
 STAGES = ("inputs", "formulas", "rates", "distribution", "verification")
@@ -180,11 +181,14 @@ tools 给出通过初筛的能力。先选能覆盖本批规则的已有算子�
 独立选择哪些原文需带到取数、计算、费率、人员和检验步骤，优先已答复的例外和实测算例。
 需要重读时返回 {"action":"read","pages":["P编号"],"purpose":"核实什么","pins":{}}，只能选 unread 中的页，一次最多4页。
 就绪后返回 {"action":"plan","pages":[],"grain":"group或row","route":"路径名","purpose":"目标","pins":{"inputs":["R编号"],"formulas":[],"rates":[],"distribution":[],"verification":[]}}。
-pins 每项至多6个已读编号，不必重复材料。实质歧义用 question 说明位置、冲突及影响。"""
+pins 每项至多6个已读编号，不必重复材料。answer_pairs 是同一份原件中的题号和可能答复编号。
+请逐字核对两端的对象与条件。明确的文字答复（包括零）也可有效，算例、未选项和占位符不算答复。
+已核实的答复请在适用阶段引用，范围不明或与其他条款冲突仍用 question 说明位置、冲突及影响。"""
 
 
 async def direct(model, journal, inv, binding, routes):
     refs = evidence_index(inv)
+    pairs = answer_pairs({k: r for k, r in refs.items() if r["source"] in inv["documents"]})
     chunks = pages(refs)
     catalog = {page: [next(iter(v.values()))["source"], next(iter(v.values()))["text"][:70]]
                for page, v in chunks.items()}
@@ -195,6 +199,12 @@ async def direct(model, journal, inv, binding, routes):
             sum(len(x["text"]) for x in visible.values()) + len(row["text"]) < 4800
         ):
             visible[code] = row
+    room = 4800 - sum(len(x["text"]) for x in visible.values())
+    for q, a in pairs.items():
+        size = sum(len(refs[k]["text"]) for k in (q, a) if k not in visible)
+        if size <= room:
+            visible.update({q: refs[q], a: refs[a]})
+            room -= size
     tools = capabilities(inv, routes)
     task = dict(scope=inv["scope"], routes=routes, tools=tools,
                 tables={k: dict(material=t["name"], sheet=t["sheet"],
@@ -203,6 +213,10 @@ async def direct(model, journal, inv, binding, routes):
     if binding:
         task.update(purpose=binding.get("objective"), primary=binding["primary"], keys=binding["keys"])
     for i in range(4):
+        linked = {q: a for q, a in pairs.items() if q in visible or a in visible}
+        if linked:
+            task["answer_pairs"] = linked
+            visible.update({k: refs[k] for k in (*linked, *linked.values())})
         task.update(evidence=visible, unread={p: v for p, v in catalog.items() if chunks[p].keys()-visible.keys()})
         if i == 3:
             task["unread"] = {}
@@ -290,7 +304,12 @@ def recall(node, memory, packet=None, refs=None):
     linked = {}
     if stage != "inputs" and isinstance(packet, dict):
         linked = related_fields(packet, pins.get("inputs", {}), refs or {})
-    return {**linked, **pins.get(stage, {}), **memory.get("answers", {})}
+    selected = {**linked, **pins.get(stage, {}), **memory.get("answers", {})}
+    if selected and refs:
+        for q, a in answer_pairs(refs).items():
+            if q in selected or a in selected:
+                selected.update({q: refs[q], a: refs[a]})
+    return selected
 
 
 def validate_direction(a, p):

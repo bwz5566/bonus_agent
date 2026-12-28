@@ -176,6 +176,8 @@ class CheckedModel:
         self.journal = journal
         self.memory = {}
         self.documents = {}
+        self.inventory = {}
+        self.original_files = ()
         self.refocus = {}
         self.departed = set()
         self.dialogue = None
@@ -325,8 +327,17 @@ class CheckedModel:
                 if history and history[-1].get("format_error") == "length":
                     limit = options.get("maximum", 8192)
                     request_options = dict(options, maximum=min(65536, limit + max(limit // 2, 4096)))
-                raw = await once(node, prompt, copy.deepcopy(current), **request_options)
+                can_inquire = not history and self.inventory and node in ("agent_plan", "bind")
+                async def first_reply():
+                    return await once(node, prompt, copy.deepcopy(current), **request_options)
+                if can_inquire:
+                    raw = await self.journal.step("inquiry-input-" + request_id, request_id, first_reply)
+                else:
+                    raw = await first_reply()
                 try:
+                    if can_inquire and isinstance(raw, dict) and (raw.get("issues") or raw.get("question")):
+                        from .calculation_inquiry import investigate
+                        raw = await investigate(self, once, node, prompt, current, raw, request_id)
                     decision(node, raw)
                 except NeedEvidence as exc:
                     if self.dialogue:

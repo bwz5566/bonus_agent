@@ -84,6 +84,26 @@ def inventory(files, *, decorative=()):
     return dict(documents=docs, sheets=sheets)
 
 
+def source_reader(files, inventory):
+    """One verified workbook per original for a batch of physical checks."""
+    from .calculation_run import NeedEvidence
+
+    sources = {Path(path).name: Path(path) for path in files}
+    cache = {}
+
+    def read(code):
+        source = inventory["sheets"][code]
+        name = source["name"]
+        if name not in cache:
+            raw = sources[name].read_bytes()
+            if hashlib.sha256(raw).hexdigest() != source["sha256"]:
+                raise NeedEvidence(f"《{name}》已变更，不能沿用原检查范围。")
+            cache[name] = read_tables(name, raw)["sheets"]
+        return cache[name][source["sheet"]]
+
+    return read
+
+
 def inspect_checks(files, inventory, binding):
     """Check proposed uniqueness assumptions on physical rows, never on samples."""
     from bonus_core.calculator.tables import source_columns, value_of
@@ -91,8 +111,7 @@ def inspect_checks(files, inventory, binding):
     from .calculation_contracts import check_probes
 
     check_probes(binding)
-    sources = {Path(path).name: Path(path) for path in files}
-    cache = {}
+    read = source_reader(files, inventory)
     reports = []
     for test in binding.get("checks", []):
         alias = test["table"]
@@ -108,12 +127,7 @@ def inspect_checks(files, inventory, binding):
         for part in table.get("parts", [table]):
             source = inventory["sheets"][part["source"]]
             name, title = source["name"], source["sheet"]
-            if name not in cache:
-                raw = sources[name].read_bytes()
-                if hashlib.sha256(raw).hexdigest() != source["sha256"]:
-                    raise NeedEvidence(f"《{name}》已变更，不能沿用原检查范围。")
-                cache[name] = read_tables(name, raw)["sheets"]
-            rows = cache[name][title]
+            rows = read(part["source"])
             fields = {f: dict(column=part["fields"][f][0], kind=part["fields"][f][1]) for f in names}
             start, end, cols = source_columns(alias, part, fields, rows)
             equals = {f: value_of(value, fields[f]) for f, value in test.get("equals", {}).items()}
