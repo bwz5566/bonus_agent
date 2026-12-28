@@ -175,15 +175,20 @@ class Snapshots:
             )
         )
 
-    def allocate(self, basis_id, allocation):
-        state = self._snapshot(basis_id)
-        require(state["summary"]["stage"] == "basis", "请使用 bonus_calculate 的原始总额编号。")
+    def _replay_basis(self, state):
+        """Recover original scalar types lost when Decimal is serialized as text."""
         fetch = self._inputs()
         program, basis = compute(state["plan"], fetch)
         require(
             json.loads(encode(basis)) == state["basis"],
             "本版计算与已保存的原始结果不同。请交给 Agent 核对版本。",
         )
+        return program, basis, fetch
+
+    def allocate(self, basis_id, allocation):
+        state = self._snapshot(basis_id)
+        require(state["summary"]["stage"] == "basis", "请使用 bonus_calculate 的原始总额编号。")
+        program, basis, fetch = self._replay_basis(state)
         settlement = distribute(program, basis, allocation, fetch)
         rounding = settlement["rounding"]
         if rounding["when"] != "none":
@@ -337,19 +342,20 @@ class Snapshots:
         from bonus_core.calculator.report import workbook
 
         require(isinstance(result_id, str) and re.fullmatch("[a-f0-9]{64}", result_id), "需要有效的计算编号。")
-        pointer = self.root / "export-v4" / result_id
+        pointer = self.root / "export-v6" / result_id
         if pointer.is_file():
             sha = pointer.read_text("ascii")
             return sha, self._load("reports", sha)
         state, root = self._pair(result_id)
-        data = workbook(result_id, root, state)
+        _, basis, _ = self._replay_basis(root)
+        data = workbook(result_id, root, state, typed_projects=basis["projects"])
         sha = self._save("reports", data)
         write_text(pointer, sha)
         return sha, data
 
     def download(self, result_id, sha256):
         require(isinstance(result_id, str) and re.fullmatch("[a-f0-9]{64}", result_id), "需要有效的计算编号。")
-        pointers = [self.root / rev / result_id for rev in ("export-v4", "export-v3", "export-v2", "export-v1")]
+        pointers = [self.root / f"export-v{rev}" / result_id for rev in range(6, 0, -1)]
         require(any(p.is_file() and p.read_text("ascii") == sha256 for p in pointers), "文件与计算编号不匹配。")
         return self._load("reports", sha256)
 

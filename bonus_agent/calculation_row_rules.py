@@ -363,3 +363,80 @@ async def row_inputs(model, inv, b, pairs, save):
         except (ValueError, KeyError, TypeError) as e:
             task.update(previous=answer, error=str(e))
     raise NeedEvidence("需要重新核实原件行号关联。")
+
+
+def reconcile_unique_inputs(files, inv, binding, draft):
+    """Distinguish a unique lookup value from a unique physical row.
+
+    Only for a declared functional dependency. Never touch the counted rows,
+    change an aggregation or combine heterogeneous values.
+    """
+    import ast
+    from .calculation_expression import expression
+    from .calculation_inquiry import _records
+    from .calculation_materials import source_reader
+
+    revised, proofs = copy.deepcopy(draft), []
+    read = source_reader(files, inv)
+    metrics = draft["metrics"]
+    for mid, (_, expr, *_) in metrics.items():
+        if "unique" not in expr:
+            continue
+        tree = ast.parse(expr, mode="eval").body
+        if not (isinstance(tree, ast.Call) and ast.unparse(tree.func) == "iff" and len(tree.args) == 3
+                and ast.unparse(tree.args[2]) == "None" and isinstance(tree.args[1], ast.Call)):
+            continue
+        guard, call, _ = tree.args
+        if ast.unparse(call.func) != "q":
+            continue
+        query = expression(ast.unparse(call)).get("query", {})
+        if (query.get("aggregate") != "unique" or not query["match"] or query.get("where") is not None
+                or query["dataset"] not in binding["tables"] or query["dataset"] == binding["primary"]
+                or any(k.arg == "duplicates" for k in call.keywords)
+                or not isinstance(query.get("value"), dict) or "field" not in query["value"]):
+            continue
+        table, fields, value = query["dataset"], list(query["match"]), query["value"]["field"]
+        if not any(t["table"] == table and set(t["group"]) == set(fields) and value in t["values"]
+                   and not any(t.get(k) for k in ("blank", "nonzero", "equals"))
+                   for t in binding.get("checks", [])):
+            continue
+        terms = guard.values if isinstance(guard, ast.BoolOp) and isinstance(guard.op, ast.And) else [guard]
+        candidates = [x for x in terms if isinstance(x, ast.Compare) and len(x.ops) == 1
+                      and isinstance(x.ops[0], ast.Eq) and ast.unparse(x.comparators[0]) == "1"
+                      and isinstance(x.left, ast.Attribute) and ast.unparse(x.left).startswith("M.")]
+        if len(candidates) != 1:
+            continue
+        test = candidates[0]
+        name = test.left.attr
+        if name not in metrics or any(t is not test and ast.unparse(t) != f"not is_missing(M.{name})"
+                                      for t in terms):
+            continue
+        counter = expression(metrics[name][1])
+        if isinstance(counter, dict) and counter.get("op") == "if" and len(counter["args"]) == 3:
+            yes, no = counter["args"][1:]
+            if yes is None or no is None:
+                counter = no if yes is None else yes
+        count = counter.get("query", {}) if isinstance(counter, dict) else {}
+        if (count.get("aggregate") != "count" or count["dataset"] != table or count["match"] != query["match"]
+                or "where" in count or "value" in count):
+            continue
+        spec = binding["tables"][table]
+        if any("start" in part or "end" in part or part.get("header", 1) != 1
+               for part in spec.get("parts", [spec])):
+            continue
+        observed, scanned = {}, 0
+        for loc, row in _records(read, inv, binding, table, [*fields, value]):
+            key = tuple(row[f] for f in fields)
+            if None in key or row[value] is None or observed.setdefault(key, row[value]) != row[value]:
+                raise NeedEvidence(f"{loc}的关联键或{value}为空、或同键存在不同值，不能按相同值取数。")
+            scanned += 1
+        if scanned == len(observed):
+            continue
+        test.ops = [ast.GtE()]
+        call.keywords.append(ast.keyword(arg="duplicates", value=ast.Constant(value="identical")))
+        after = ast.unparse(tree)
+        expression(after)
+        revised["metrics"][mid][1] = after
+        proofs.append(dict(metric=mid, table=table, keys=fields, value=value, rows=scanned,
+                           groups=len(observed), before=expr, after=after))
+    return revised, proofs

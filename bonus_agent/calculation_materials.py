@@ -163,12 +163,15 @@ def inspect_checks(files, inventory, binding):
                 if None in key:
                     raise NeedEvidence(f"{location}的分组键缺值，无法核实「{test['reason']}」。")
                 eligible += 1
-                seen = observed.setdefault(key, {})
+                group = observed.setdefault(key, {})
                 for field in test["values"]:
+                    # A row checks alternative columns. Across rows each column
+                    # has its own domain (a person's name is not their share).
+                    seen = group.setdefault(None if per_row else field, {})
                     v = cell(field)
                     if v is not None and len(seen) < 2:
                         seen.setdefault(v, dict(location=location, column=cols[field]+1, value=str(v)))
-        hits = [list(seen.values()) for seen in observed.values() if len(seen) > 1]
+        hits = [list(seen.values()) for group in observed.values() for seen in group.values() if len(seen) > 1]
         reports.append(dict(test=test, sources=locations, scanned=scanned, eligible=eligible,
                             groups=len(observed), hits=len(hits), examples=hits[:2]))
     return reports

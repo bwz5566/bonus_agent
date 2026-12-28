@@ -202,3 +202,59 @@ def test_source_question_cannot_reopen_business_approval(tmp_path):
     files, b = materials(tmp_path)
     with pytest.raises(NeedEvidence, match="业务确认"):
         run_binding(tmp_path, files, dict(b, question="哪个部门承担？"))
+
+
+
+def test_group_check_all_parts_including_nonblank_normal_flags(tmp_path):
+    files, b = materials(tmp_path)
+    q = dict(table="orders", where=[["n", "nonzero"], ["agent", "ne", "exclude"]], distinct=["owner"])
+    assert check(files, b, q)["0"]["hits"] == 0
+    with files[1].open("a", encoding="utf8") as f:
+        f.write("A,202505,X,乙,2\n")
+    assert check(files, b, q)["0"]["hits"] == 1
+    with pytest.raises(NeedEvidence):
+        check(files, b, dict(q, where=[["owner", "eq", "甲"]]))
+
+
+def test_multiple_group_fields_have_separate_domains(tmp_path):
+    from bonus_agent.calculation_materials import inspect_checks
+    files, b = materials(tmp_path)
+    b["checks"] = [dict(table="orders", group=["item"], values=["month", "owner"], reason="核查")]
+    assert inspect_checks(files, inventory(files), b)[0]["hits"] == 0
+    with files[1].open("a", encoding="utf8") as f:
+        f.write("A,202505,X,乙,2\n")
+    assert inspect_checks(files, inventory(files), b)[0]["hits"] == 1
+
+
+def test_only_identical_reference_values_with_an_explicit_dependency(tmp_path):
+    from bonus_agent.calculation_row_rules import reconcile_unique_inputs
+    files, b = materials(tmp_path, extra="A,2025-05-01\n")
+    draft = dict(metrics={
+        "n": ["条数", "iff(is_missing(M.item),None,q('dates','count',match={'key':M.item}))", "来源"],
+        "day": ["日期", "iff(not is_missing(M.n) and M.n == 1,q('dates','unique',F.first,match={'key':M.item}),None)", "来源"],
+    })
+    def run():
+        return reconcile_unique_inputs(files, inventory(files), b, draft)
+    assert run()[1] == []
+    b["checks"] = [dict(table="dates", group=["key"], values=["first"], reason="日期唯一")]
+    result, proofs = run()
+    assert proofs[0]["groups"] == 2 and proofs[0]["rows"] == 3
+    assert result["metrics"]["n"] == draft["metrics"]["n"]
+    assert "duplicates='identical'" in result["metrics"]["day"][1]
+    assert "duplicates" not in draft["metrics"]["day"][1]
+    with files[2].open("a", encoding="utf8") as f:
+        f.write("A,2024-05-01\n")
+    with pytest.raises(NeedEvidence, match="同键"):
+        run()
+
+
+
+def test_response_format_from_the_same_document_only():
+    from bonus_agent.calculation_inquiry import answer_context
+    original = refs("答复方式：勾选或直接写明\n夜班算几小时？\n请确认：\n8小时\n其他：……")
+    original["R6"] = dict(source="其他", row=1, text="填写说明：仅接受盖章")
+    exchange = dict(source="问卷", context=["夜班算几小时？", "请确认："], answer="8小时")
+    evidence, = answer_context(original, [exchange])
+    assert evidence["instructions"] == {"R1":"答复方式：勾选或直接写明"}
+    assert not answer_context(original, [dict(exchange, context=["日班算几小时？"])])
+    assert not answer_context(original, [dict(exchange, source="其他")])

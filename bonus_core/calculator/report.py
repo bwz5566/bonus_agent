@@ -12,7 +12,7 @@ from bonus_core.calculator.excel_projection import Projection, formula
 from bonus_core.calculator.tables import require
 
 
-def workbook(result_id, root, state):
+def workbook(result_id, root, state, *, typed_projects):
     buf = BytesIO()
     plan = root["plan"]
     basis = root["basis"]
@@ -69,6 +69,7 @@ def workbook(result_id, root, state):
             + ["指标 · " + m for m in metrics],
         )
         projection = Projection(root, book, tab)
+        records = None
         for i, row in enumerate(basis["projects"].values(), 1):
             for j, k in enumerate(cols):
                 put(objects, i, j, row[k], j != 0)
@@ -76,7 +77,7 @@ def workbook(result_id, root, state):
                 put(objects, i, j, row["key_values"][k])
             for j, m in enumerate(metrics, len(cols) + len(keys)):
                 put(objects, i, j, row["metrics"][m])
-            projection.project(objects, i, row)
+            projection.project(objects, i, row, typed_projects[row["key"]]["metrics"])
         n = len(basis["projects"])
         objects.autofilter(0, 0, n, len(cols) + len(keys) + len(metrics) - 1)
 
@@ -181,7 +182,14 @@ def workbook(result_id, root, state):
                 overview.write_string(i, 0, desc)
                 put(overview, i, 1, settlement[k], True)
             projection.allocation(records, people, state, settlement, overview, 11 + len(plan.get("holds", {})))
+            projection.role_columns(objects, settlement["rows"], title)
             people.set_tab_color("#008876")
+        periods = projection.period_summary(tab, title, money, settlement, records)
+        if periods:
+            book.worksheets_objs.sort(key=lambda s: 0 if s is objects else 1 if s is periods else 2)
+            for index, sheet in enumerate(book.worksheets_objs):
+                sheet.index = index
+            objects.activate()
         objects.set_tab_color("#175B87")
         overview.set_tab_color("#008876")
         overview.write_row(

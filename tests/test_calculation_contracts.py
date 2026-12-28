@@ -74,6 +74,33 @@ def test_cell_options_are_classes_not_rates(value, opt, expected):
     assert resolve_option("16 甲 17.8 乙", {"area": value}, None, groups) is None
 
 
+@pytest.mark.parametrize("side", ["axis_meaning", "axis_counterexample"])
+def test_abstention_rechecks_only_one_direction_without_revealing_other(side):
+    calls = []
+
+    class Model:
+        async def request(self, node, prompt, data, **opts):
+            calls.append(node)
+            if node == side:
+                if calls.count(node) == 1:
+                    return {"other": True}
+                assert "independent proof" not in str(data)
+                assert data["original_tables"][0]["page"] == 1
+                example = data["comparison_examples"]["off"]
+                assert [c["matched"] for c in example["cases"]] == [False, True, True]
+                assert example["hypothetical_result_of"] == "M.absent + M.leave"
+            if node == "axis_meaning":
+                return {"reason": "independent proof", "field": "off", "true": "离岗", "false": "在岗*"}
+            return {"proof": "independent proof", "field": "off", "columns": {"离岗": True, "在岗*": False}}
+
+    axis = asyncio.run(verify_axis(
+        Model(), {"scope": {"period": "2031Q2"}, "documents": {}, "sheets": {}},
+        {"off": ["是否离岗", "M.absent + M.leave >= 7", [True, False]]},
+        {"g": {"off": True}}, tables(), ["柜员", "店长"], lambda *_: None))
+    assert axis["false"] == "在岗*"
+    assert calls == ["axis_meaning", "axis_counterexample", side]
+
+
 def test_incomplete_reverse_review_gets_one_targeted_retry_and_conflict_fails():
     class AI:
         def __init__(self, wrong=False):
@@ -363,6 +390,105 @@ def test_named_percentages_follow_their_role_after_reordering():
     assert not named_shares(schema, inv)
     sample[0] = "处理中的金额"
     assert not named_shares(schema, inv)
+
+
+def test_monthly_output_follows_typed_key_and_keeps_unrounded_people(tmp_path):
+    from io import BytesIO
+    from openpyxl import load_workbook
+    from bonus_agent.calculation_run import NeedEvidence
+    from bonus_agent.calculation_attestation import worksheet_summary
+    from bonus_agent.mcp.calculator import Snapshots
+    from bonus_core.calculator.excel_projection import month_key
+    from tests.test_calculator_protocol import lab_plan, split
+
+    snap = Snapshots(tmp_path, "demo")
+    plan = lab_plan()
+    source = plan["tables"]["events"]
+    source["fields"]["cycle"] = {"kind": "month"}
+    plan["population"]["keys"].append("cycle")
+    for row in source["rows"]:
+        row["cycle"] = row["date"][:7]
+    assert month_key(plan, ["team", "cycle"]) == "cycle"
+    assert month_key(plan, ["team"]) is None
+    ambiguous = {**source, "fields": {**source["fields"], "team": "month"}}
+    assert month_key(dict(plan, tables={"events": ambiguous}), ["team", "cycle"]) is None
+    rec = snap.calculate(plan)
+    rows = snap.read(rec["result_id"], "objects", 0, 10)["items"]
+    final = snap.allocate(rec["result_id"], split())
+    for item in (rec, final):
+        data = snap.workbook(item["result_id"])[1]
+        sheet = worksheet_summary(data, item, rows, 2, plan)
+        assert [r[4] for r in sheet["periods"]["rows"]] == ["42.00", "50.00", "6.00", "98.00"]
+        book = load_workbook(BytesIO(data), read_only=True, data_only=True)
+        assert book.sheetnames[:2] == ["对象明细", "核算汇总"]
+        assert book.active.title == "对象明细"
+        if item is final:
+            assert sheet["periods"]["allocation_header"]
+            assert list(book["对象明细"].values)[1][-1] == 0
+            ledger = list(book["核算汇总"].values)
+            assert ledger[-2][2:7] == (42, 50, 6, 98, 98)
+        book.close()
+    rows[0]["alloc"] = "0"
+    with pytest.raises(NeedEvidence, match="明细独立累加"):
+        worksheet_summary(data, final, rows, 2, plan)
+
+
+def test_review_reads_subtotals_from_same_export_and_recomputes_all_rows(tmp_path):
+    from bonus_agent.calculation_run import NeedEvidence
+    from bonus_agent.calculation_workflow import Workflow, Journal
+    from bonus_agent.mcp.calculator import Snapshots
+    from tests.test_calculator_protocol import lab_plan, op
+    snap = Snapshots(tmp_path, "demo")
+    plan = lab_plan()
+    plan["metrics"]["flat"] = 3
+    plan["metrics"]["sum"] = op("add", {"ref": "pay"}, {"ref": "flat"})
+    plan["amount"] = "sum"
+    receipt = snap.calculate(plan)
+    rid = receipt["result_id"]
+    rows = snap.read(rid, "objects", 0, 10)["items"]
+    sha, content = snap.workbook(rid)
+    t = Journal(tmp_path / "proof")
+    t.put("export", dict(result_id=rid, sha256=sha))
+    (t.root / "preview.xlsx").write_bytes(content)
+    report = Workflow.report_evidence(t, receipt, rows, 2)
+    assert report["sha256"] == sha and report["lines"] == 2
+    assert [(x["metric"], x["amount"]) for x in report["metric_subtotals"]] == [
+        ("pay", "98.00"), ("flat", "6.00")
+    ]
+    with pytest.raises(NeedEvidence, match="精度"):
+        Workflow.report_evidence(t, receipt, rows, 3)
+    rows[-1]["metrics"]["flat"] = "0"
+    with pytest.raises(NeedEvidence, match="全量明细"):
+        Workflow.report_evidence(t, receipt, rows, 2)
+    (t.root / "preview.xlsx").write_bytes(b"wrong")
+    with pytest.raises(NeedEvidence, match="回执"):
+        Workflow.report_evidence(t, receipt, rows, 2)
+
+
+def test_export_cache_respects_actual_type_per_branch_and_reference(tmp_path):
+    from io import BytesIO
+    import openpyxl
+    from bonus_agent.mcp.calculator import Snapshots
+    from tests.test_calculator_protocol import lab_plan, op
+
+    snap = Snapshots(tmp_path, "demo")
+    plan = lab_plan()
+    plan["metrics"].update({
+        "band": op("if", op("lt", {"ref": "n"}, 5), "2", {"num": "2"}),
+        "alias": {"ref": "band"},
+        "code": op("if", op("eq", {"ref": "band"}, "2"), "002", "001"),
+    })
+    rid = snap.calculate(plan)["result_id"]
+    old = snap.root / "export-v4" / rid
+    old.parent.mkdir(parents=True, exist_ok=True)
+    old.write_text(snap._save("reports", b"old"), encoding="ascii")
+    xlsx = snap.workbook(rid)[1]
+    assert snap.download(rid, old.read_text("ascii")) == b"old"
+    book = openpyxl.load_workbook(BytesIO(xlsx), data_only=True)
+    rows = list(book["对象明细"].values)
+    assert rows[1][-3:] == ("2", "2", "002")
+    assert rows[2][-3:] == (2, 2, "001")
+    book.close()
 
 
 def test_long_decimal_total_stays_a_formula_and_query_cache_is_read_only(tmp_path):

@@ -160,7 +160,7 @@ def composite_labels(selectors, conditions, metrics):
         tag = labels[1][len(prefix) :].strip()
         if not tag:
             continue
-        parts = re.split(r"\s*[（(]", tag, 1)
+        parts = re.split(r"\s*[（(]", tag, maxsplit=1)
         if len(parts) == 2:
             years = re.match(r"(?:满)?(\d+)年(?:[-至]|以上)", parts[1])
             if not years:
@@ -329,7 +329,8 @@ async def repair_categories(model, j, n, channel, selectors, tables, detail, met
     packet = dict(
         output=channel, original=original, examples=gaps["examples"],
         labels={k: v["category"] for k, v in selectors.items()},
-        available={k: v[:2] for k, v in metrics.items() if k not in {"line_net"} and not k.startswith(("rate_", "pay_"))},
+        available={k: v[:2] for k, v in metrics.items()
+                   if k != "line_net" and not re.fullmatch(r"(?:rate|pay)_\d+", k)},
     )
 
     async def repair():
@@ -553,6 +554,11 @@ async def price_rows(model, inv, data, j, *, files):
     base = await checked_formulas(model, j, inv, base, tests, source["metrics"], "classify")
     if config["base"] not in base["metrics"]:
         raise NeedEvidence("计算基数未绑定。")
+    if files:
+        from .calculation_row_rules import reconcile_unique_inputs
+        base, proofs = reconcile_unique_inputs(files, inv, data["binding"], base)
+        if proofs:
+            j.capture("lookup-proofs", proofs)
     coverage = CategoryCoverage(files, inv, data["binding"], base, config["base"])
     selected = {t: available[t] for t in config["tables"]}
     selectors, detail = regions(selected)
@@ -620,6 +626,14 @@ async def price_rows(model, inv, data, j, *, files):
 
         prompt += " required_axes 的 use 是本输出须依赖的字段，avoid 在任何分支都不能引用，包括通过其他指标间接引用。"
 
+        from .calculation_inquiry import answer_context
+        answers = answer_context(getattr(model, "documents", {}), applicable.get(f"O{n}", []))
+        if answers:
+            task["answer_context"] = answers
+            prompt += (" answer_context 给出本输出原题、原答复和同一份表的作答说明。逐字核对有效的作答方式。"
+                       "若说明允许直接写明选择，已写明的单一文字答复与有效勾选具有同等效力。空白占位不能推翻已填写的答复。"
+                       "只按原题范围处理，证据冲突、未选备选或没有明确答复仍应提问。请在 proof 中写明依据。")
+
         async def bind(task=task, n=n, channel=channel, prompt=prompt):
             rule = None
             for i in range(3):
@@ -679,6 +693,7 @@ async def price_rows(model, inv, data, j, *, files):
             local = dict(
                 channel=channel["name"],
                 evidence=excerpts,
+                answer_context=answers,
                 expressions={
                     k: v[:2] for k, v in config["metrics"].items() if any(c in v[1] for c in ["'", "concat("])
                 },

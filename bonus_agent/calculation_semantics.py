@@ -8,6 +8,7 @@ from decimal import Decimal, ROUND_HALF_UP, InvalidOperation, localcontext
 
 from .calculation_contracts import expect, member, names
 from .calculation_director import evidence_index, field_examples
+from .calculation_examples import quantity, validate_examples
 from .calculation_run import NeedEvidence, TrialFailure, fingerprint, require_answer
 
 _NUM = r"[-+]?(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?"
@@ -57,7 +58,7 @@ def ratio_inputs(metrics, samples):
 
 
 def validate_checks(a, p):
-    for label in ("units", "groups", "axes", "examples"):
+    for label in ("units", "groups", "axes"):
         seen = set()
         for test in a[label]:
             expect(isinstance(test, dict), label, "检查项需为对象。")
@@ -70,14 +71,6 @@ def validate_checks(a, p):
                     member(label, test.get(tag), p["metrics"])
                 expect(test["use"] != test["avoid"], label, "适用字段和禁止借用的字段必须不同。")
                 key = (test["output"], test["avoid"])
-            elif label == "examples":
-                member(label, mid, p["metrics"] | p["outputs"])
-                row, value = test.get("row"), test.get("value")
-                expect(type(row) is int and row > 0 and str(row) in _ROW.findall(line), label,
-                       "必须能从原文定位单一的实测行号。")
-                expect(isinstance(value, str) and value in literals(line), label, "必须逐字引用该行的数值和百分号。")
-                expect(row in p["example_rows"], label, "此行不属于可逐行核验的实际明细。")
-                key = (row, mid)
             else:
                 member(label, mid, p["derived"])
                 key = mid
@@ -101,6 +94,7 @@ def validate_checks(a, p):
                     expect(test["measure"] not in keys, label, "不能把汇总数量本身作为分组键。")
             expect(key not in seen, label, "不可用多条相互竞争的约束覆盖同一条件。")
             seen.add(key)
+    validate_examples(a["examples"], p)
     for row in p.get("required_rows", []):
         rows = {v["metric"] for v in a["examples"] if v["row"] == row}
         expect(bool(rows) and (not p["outputs"] or bool(rows & p["outputs"].keys())), "examples",
@@ -117,14 +111,13 @@ _TESTS = """作为独立核算 Agent，先从本案原文制定程序能执行�
 examples仅限原文明示、可在同一张主表定位的实单，不用假设或说明性举例。核对required_rows，提取该行每项有明确金额的输出及可确定的原始比率、计算基数，绝不把未绑定的统计量当成本行字段。引用一个R编号，值要原文照录。若资料矛盾请返回question。"""
 
 
-async def obligations(model, j, inv, data, config):
+def check_task(memory, inv, data, config):
     refs = evidence_index(inv)
     fields = field_examples(inv, data["binding"])
     inputs = data["inputs"]["metrics"]
     primary = fields.get(data["binding"]["primary"], {})
     ratios = ratio_inputs(inputs, dict(fields, **{"$project": primary}))
     outputs = {x.get("alias", f"pay_{i+1}"): x["name"] for i, x in enumerate(config["outputs"])}
-    memory = getattr(model, "memory", {})
     evidence = {}
     for s in ("formulas", "rates", "verification"):
         evidence.update(memory.get("pins", {}).get(s, {}))
@@ -162,12 +155,127 @@ async def obligations(model, j, inv, data, config):
                 metrics={k: d[0] for k, d in {**inputs, **config["metrics"]}.items()},
                 derived=list(config["metrics"]), outputs=outputs, example_rows=sorted(set(example_rows)),
                 required_rows=sorted(set(required)))
+    table = data["binding"]["tables"][data["binding"]["primary"]]
+    if "parts" not in table:
+        task["example_columns"] = {k: table["fields"][field][0] for k, field in task["direct"].items()
+                                   if field in table["fields"]}
+    return task
+
+
+async def recover_group_check(host):
+    """Retire a stale replan suggestion only after proving the unchanged draft."""
+    from .calculation_author import merge
+    from .calculation_director import evidence_index, route_history
+
+    j = host.j
+    if not j.has("interaction"):
+        return False
+    spec = host.identify()
+    dialogue = host.model.dialogue
+    card = dialogue._read()
+    if (card["stage"] != "试算与验证" or "accept" not in card["choices"] or dialogue._reply(card)
+            or not all(j.has(k) for k in ("line_sources", "classified", "aggregate-check", "semantic-checks"))):
+        return False
+    i = len(route_history(j, spec))
+    if not j.has(f"direction-{i}") or not j.has(f"observed-failure-{i}"):
+        return False
+    choice = j.read(f"direction-{i}")
+    failure = j.read(f"observed-failure-{i}")
+    if choice.get("action") != "classify" or len(failure["errors"]) != 1:
+        return False
+    inv = j.checked("inventory", spec)
+    refs = evidence_index(inv)
+    tests = j.checked("semantic-checks", dict(inputs=inv["scope"], evidence=fingerprint(refs)))
+    groups = [g for g in tests["groups"] if g["ref"] == choice["ref"]]
+    if not groups or choice["ref"] not in refs:
+        return False
+    data, config = j.read("line_sources"), j.read("classified")
+    base = merge(data["inputs"], dict(metrics=config["metrics"]))
+    if fingerprint([failure["errors"], base["metrics"]]) != failure["signature"]:
+        return False
+    item = dict(choice, signature=failure["signature"], citation=refs[choice["ref"]],
+                route=j.checked("mission", spec)["route"], failed=failure["errors"])
+    if card["subject"] != fingerprint(item) or item["route"] != "rows":
+        return False
+    review = j.checked("aggregate-check", [base, tests["groups"]])
+    if review["metrics"]:
+        return False
+    direct = direct_fields(data["inputs"]["metrics"])
+    if not any(failure["errors"] == [dict(problem=f"{g['ref']} 的 {g['metric']} 未落实汇总。应检查分组键和除数，取值应为 {grouped_text(g, direct)}。")]
+               for g in groups):
+        return False
+    if constrain(base, tests, data["inputs"]["metrics"], lambda *_: None) != base:
+        return False
+    if dialogue._read() != card or dialogue._reply(card):
+        return False
+    j.capture("revalidated-"+failure["signature"], dict(issue=card["issue_id"], groups=groups,
+                                                       draft=fingerprint(base), proof=review["proof"]))
+    (j.root/"interaction.json").replace(j.root/("archived-"+card["issue_id"]+".json"))
+    return True
+
+
+async def recover_examples(host):
+    """Revalidate a saved, unanswered technical objection. Never answer on behalf of a user."""
+    from .calculation_feedback import CONTRACT_VERSION, decision, digest, describe
+    from .calculation_contracts import validate
+
+    j = host.j
+    if not j.has("interaction"):
+        return False
+    spec = host.identify()
+    dialogue = host.model.dialogue
+    card = dialogue._read()
+    node = "semantic_checks"
+    if (card["stage"] != describe(node) or card.get("details", {}).get("field") != "examples"
+            or dialogue._reply(card) or "accept" not in card["choices"]
+            or not all(j.has(k) for k in ("mission", "classified", "line_sources", "inventory"))):
+        return False
+    inv, memory = j.checked("inventory", spec), j.checked("mission", spec)
+    for name in ("line_sources", "classified"):
+        if (not j.has(name+"-checkpoint") or
+                fingerprint(j.read(name)) != j.read(name+"-checkpoint")["output"]):
+            return False
+    task = check_task(memory, inv, j.read("line_sources"), j.read("classified"))
+    options = dict(review=True, think=True, maximum=10500)
+
+    def key(packet):
+        return digest([CONTRACT_VERSION, dialogue.context, node, _TESTS, packet, options])
+
+    # Older packets did not include the original column positions.
+    for rid in dict.fromkeys([key(task), key({k: v for k, v in task.items() if k != "example_columns"})]):
+        if not j.has("validation-"+rid):
+            continue
+        record = j.read("validation-"+rid)
+        history = record["rejections"]
+        if record["status"] != "rejected" or len(history) != 1 or history[0]["field"] != "examples":
+            continue
+        patch = j.checked("patch-"+rid+"-1", [rid, history])
+        if patch.get("target") != "examples" or card["subject"] != fingerprint([rid, history, digest(patch)]):
+            continue
+        original = patch["proposal"]
+        decision(node, original)
+        validate(node, original, task)
+        async def unchanged():
+            return original
+        new = key(task)
+        cached = await j.step("candidate-response-"+new, new, unchanged)
+        if cached != original or dialogue._read() != card or dialogue._reply(card):
+            raise NeedEvidence("原始算例或确认状态有变化，请重新核实。")
+        j.capture("revalidated-"+rid, dict(issue=card["issue_id"], request=new,
+                                         examples=len(original["examples"]), proof=digest(original)))
+        (j.root/"interaction.json").replace(j.root/("archived-"+card["issue_id"]+".json"))
+        return True
+    return False
+
+
+async def obligations(model, j, inv, data, config):
+    task = check_task(getattr(model, "memory", {}), inv, data, config)
     async def decide():
         return require_answer(await model.request("semantic_checks", _TESTS, task,
                                                   review=True, think=True, maximum=10500))
     # The same decision cannot be allowed to rewrite its own tests after
     # a failed trial. The journal is already isolated by the input manifest.
-    pinned = dict(inputs=inv["scope"], evidence=fingerprint(refs))
+    pinned = dict(inputs=inv["scope"], evidence=fingerprint(evidence_index(inv)))
     tests = await j.step("semantic-checks", pinned, decide)
     validate_checks(tests, task)
     return tests
@@ -243,6 +351,69 @@ def signature(expr):
     return ast.dump(ast.parse(expr, mode="eval").body, include_attributes=False)
 
 
+def verifies_group(key, metrics, test, direct):
+    """Trace the actual expression graph, including separately named sums and averages.
+
+    The calculator compiler supplies defaults for query flags and preserves
+    filters. A good subtree cannot mask a second, incompatible use of the measure.
+    """
+    from .calculation_expression import expression
+
+    total = expression(grouped_text(dict(test, divisor=1), direct))
+    field = {"field": direct[test["measure"]]}
+    divisor = test["divisor"]
+    pending, memo = set(), {}
+
+    def metric(name):
+        if name in pending or name not in metrics:
+            return "bad"
+        if name not in memo:
+            pending.add(name)
+            memo[name] = trace(expression(metrics[name][1]))
+            pending.remove(name)
+        return memo[name]
+
+    def trace(node):
+        if not isinstance(node, dict):
+            return None
+        if "ref" in node:
+            return metric(node["ref"])
+        if node == total:
+            return "value" if divisor == 1 else "total"
+        if node == field:
+            return "bad"
+        if "query" in node:
+            q = node["query"]
+            if q.get("value") == field:
+                return "bad"
+            return "bad" if any(trace(n) for n in [q.get("value"), q.get("where"), *q["match"].values()]) else None
+        op, args = node.get("op"), node.get("args", [])
+        kinds = [trace(n) for n in args]
+        if not any(kinds):
+            return None
+        if (op == "div" and kinds == ["total", None] and type(args[1]) is int
+                and args[1] == divisor):
+            return "value"
+        if "bad" in kinds or "total" in kinds:
+            return "bad"
+        if op == "is_missing":
+            return "guard"
+        if op in ("lt", "le", "eq", "ne", "ge", "gt", "in") and "value" in kinds:
+            return "classification"
+        if op in ("if", "and", "or", "not"):
+            if "classification" in kinds:
+                return "classification"
+            if op == "if" and "value" in kinds[1:]:
+                return "value"
+            return "guard"
+        return "bad"
+
+    try:
+        return metric(key) in ("classification", "value")
+    except (ValueError, RecursionError):
+        return False
+
+
 def scale_edits(tree, test):
     """Only simple comparisons on the cited Excel ratio. Never infer '%' from magnitude."""
     baseline = {decimal(v) for v in test["limits"]}
@@ -301,15 +472,11 @@ def constrain(base, tests, primary, save):
                     continue
             else:
                 grouping = grouped_text(test, direct)
-                wanted = signature(grouping)
                 measure = "M."+test["measure"]
                 refs = [node for node in ast.walk(tree) if isinstance(node, ast.Attribute)
                         and ast.unparse(node) == measure]
                 if not refs:
-                    # Allow an existing equivalent intermediate, not a single-row alias.
-                    bodies = [tree] + [ast.parse(metrics[k][1], mode="eval") for k in dependencies(prev, metrics)
-                                       if k in metrics]
-                    if not any(ast.dump(n) == wanted for body in bodies for n in ast.walk(body)):
+                    if not verifies_group(key, metrics, test, direct):
                         raise NeedEvidence(f"{test['ref']} 的 {key} 未落实汇总。应检查分组键和除数，取值应为 {grouping}。")
                     continue
                 operands = {x for n in ast.walk(tree) if isinstance(n, ast.Compare)
@@ -328,6 +495,8 @@ def constrain(base, tests, primary, save):
             if signature(prev) == signature(after):
                 raise NeedEvidence(f"{key} 修订没有改变算式。")
             metrics[key][1] = after
+            if kind == "groups" and not verifies_group(key, metrics, test, direct):
+                raise NeedEvidence(f"{key} 有其他未通过核对的分组或取数条件。")
             repairs.append(dict(kind=kind, metric=key, ref=test["ref"], before=prev, after=after, edits=changes))
     save("semantic-edits", repairs)
     return result
@@ -342,7 +511,7 @@ def example_errors(tests, draft, objects):
             by_row.setdefault(int(loc), []).append(record)
     failures = []
     for sample in tests["examples"]:
-        mid, n, expected = sample["metric"], sample["row"], decimal(sample["value"])
+        mid, n, expected = sample["metric"], sample["row"], quantity(sample["value"])
         row = by_row.get(n, [])
         col = draft["metrics"].get(mid, [None])[0]
         obs = row[0]["metrics"].get(col) if len(row) == 1 else None

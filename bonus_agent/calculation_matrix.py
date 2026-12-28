@@ -127,11 +127,12 @@ async def verify_axis(model, inv, dimensions, groups, matrices, roles, save):
     other = dict(payload, headers=[list(reversed(h)) for h in headers])
     labels = list(dict.fromkeys(col for cols in other["headers"] for col in cols))
     other["required_columns"] = labels
+    reverse_prompt = """只验证分类边界。从中文制度解释原表的每列条件，在严格不等式的等号处代入判定。required_columns 中每个原列名（含星号）都必须在 columns 作为键出现一次，分别对应 JSON 布尔值，不得遗漏 false。只返回 {"proof":"两个相反的具体代入例子及各自选取列","field":"唯一适用的字段代号","columns":{"完整原列名一":true,"完整原列名二":false}}。示例值不决定真实顺序，请根据表达式独立判断。如果没有适用分类则返回 {"other":true}。"""
     for attempt in range(3):
         reverse = require_answer(
             await model.request(
                 "axis_counterexample",
-                """只验证分类边界。从中文制度解释原表的每列条件，在严格不等式的等号处代入判定。required_columns 中每个原列名（含星号）都必须在 columns 作为键出现一次，分别对应 JSON 布尔值，不得遗漏 false。只返回 {"proof":"两个相反的具体代入例子及各自选取列","field":"唯一适用的字段代号","columns":{"完整原列名一":true,"完整原列名二":false}}。示例值不决定真实顺序，请根据表达式独立判断。如果没有适用分类则返回 {"other":true}。""",
+                reverse_prompt,
                 other,
                 review=True,
                 maximum=1300,
@@ -144,6 +145,30 @@ async def verify_axis(model, inv, dimensions, groups, matrices, roles, save):
             break
         save("axis-incomplete-" + str(attempt), reverse)
         other["error"] = "只修复漏列或类型错误。需逐列输出所有列名和布尔值。"
+    if (direct.get("other") is True) != (reverse.get("other") is True):
+        # Abstention differs from a contrary mapping. Recheck the abstaining
+        # direction once with original sources, keeping the other verdict blind.
+        from .calculation_conditions import review_contrasts
+        forward = direct.get("other") is True
+        node, prompt, inputs = (("axis_meaning", spec, payload) if forward
+                                else ("axis_counterexample", reverse_prompt, other))
+        sources = [{k: m.get(k) for k in ("file", "page", "headings", "columns")}
+                   for m in matrices.values() if m["columns"] in headers]
+        exprs = {k: v for k, v in fields.items() if len(v) > 1 and isinstance(v[1], str)}
+        examples = review_contrasts({"metrics": exprs}, inv["scope"].get("period"), computed=True)
+        retry = dict(inputs, original_tables=sources, comparison_examples=examples)
+        save("axis-abstention", dict(meaning=direct, counterexample=reverse, retry=node, examples=examples))
+        prompt += (" 上次没有找到对应关系。仅核对 original_tables 的实际列名和 fields 中的表达式，"
+                   "不要把其他表中的近似列名并入。comparison_examples 是左侧表达式结果的假设值及比较结果，"
+                   "不能替代制度。不能确定对应关系仍返回 other，存在制度冲突返回 question。")
+        if forward:
+            direct = require_answer(
+                await model.request("axis_meaning", prompt, retry, review=True, maximum=1800)
+            )
+        else:
+            reverse = require_answer(
+                await model.request("axis_counterexample", prompt, retry, review=True, maximum=1800)
+            )
     save("axis-evidence", dict(meaning=direct, counterexample=reverse))
     if direct.get("other") and reverse.get("other"):
         return None
@@ -159,7 +184,10 @@ async def verify_axis(model, inv, dimensions, groups, matrices, roles, save):
         or reverse.get("columns", {}).get(direct["true"]) is not True
         or reverse.get("columns", {}).get(direct["false"]) is not False
     ):
-        raise NeedEvidence("分类与原表列名的正反验证不一致，暂不按列号猜测比例。")
+        raise NeedEvidence(
+            f"分类与原表列名的正反验证不一致。原列名为{labels}。"
+            f"按表达式选列得到{direct}，从原表反查得到{reverse}。请核对条件和两列的含义。"
+        )
     return direct
 
 

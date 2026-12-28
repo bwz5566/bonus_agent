@@ -107,6 +107,9 @@ def fix_packet(node, packet, issue, rejected):
     key = issue.field
     previous = rejected.get(key) if key and isinstance(rejected, dict) else None
     detail = dict(field=key, problem=issue.reason[:360])
+    if node == "semantic_checks" and key == "examples" and isinstance(previous, list):
+        detail.update(received=previous, problem=issue.reason,
+                      preserve="保持行号、指标和数值含义，保留已通过项。只能修正引用及原文写法，不可删除检查。")
     if isinstance(issue, FieldErrors):
         detail.update(faults=issue.faults, editable=issue.editable, received=issue.rejected(rejected))
         return dict(task=packet, correction=detail)
@@ -263,6 +266,10 @@ class CheckedModel:
         def confirm_repair(patch, reason):
             category = history[-1].get("format_error")
             facts = dict(field=patch["target"], attempt=len(history))
+            if (node == "semantic_checks" and patch["target"] == "examples" and not category
+                    and len(history) == 1 and isinstance(patch["proposal"].get("examples"), list)):
+                self.dialogue.announce(describe(node), "正在按原文修正算例引用和单位。" + reason, **facts)
+                return
             if patch.get("repair"):
                 facts.update(repair_context(original, patch["proposal"], patch["repair"]))
             if patch.get("faults"):
@@ -366,6 +373,9 @@ class CheckedModel:
                     ):
                         raise InvalidReply(target, "修订碰到了其他已保留项，已拒绝。只允许修订指定字段。")
                     value = raw[target]
+                    if node == "semantic_checks" and target == "examples":
+                        from .calculation_examples import protect_examples
+                        protect_examples(proposal[target], value, packet)
                     if repair:
                         if not isinstance(value, dict):
                             raise InvalidReply(target, "需提交待修订的指标字典。")

@@ -14,7 +14,7 @@ from pathlib import Path
 from bonus_core.calculator.tables import read_tables
 
 from . import calculation_author as author
-from .calculation_attestation import independent
+from .calculation_attestation import independent, worksheet_summary
 from .calculation_columns import check_layout, complete_columns, map_columns
 from .calculation_distribution import run_distribution
 from .calculation_dialog import Dialogue
@@ -360,6 +360,9 @@ class Workflow:
 
     @interactive_stage("核算依据核对")
     async def calculate(self):
+        from .calculation_semantics import recover_examples, recover_group_check
+        await recover_examples(self)
+        await recover_group_check(self)
         return await supervise(self)
 
     async def _calculate(self):
@@ -471,6 +474,7 @@ class Workflow:
         j.put("release-check-checkpoint", dict(contract=CONTRACT_VERSION,
               input=fingerprint([spec, rec, t.read("current"), self.model.memory]), output=fingerprint(fact)))
         sha = await export(self.client, rec["result_id"], t.root / "preview.xlsx")
+        t.capture("export", dict(result_id=rec["result_id"], sha256=sha))
         return dict(receipt=rec, preview=sha)
 
     def recall(self):
@@ -497,6 +501,18 @@ class Workflow:
                 gate["revisions"] != len(route_history(self.j, spec))):
             raise NeedEvidence("算例校验和本次总额版本不一致。")
 
+    @staticmethod
+    def report_evidence(t, rec, objects, digits, plan=None):
+        target = t.root / ("preview.xlsx" if rec["stage"] == "basis" else "result.xlsx")
+        if not t.has("export") or not target.exists():
+            raise NeedEvidence("缺少本版报表或导出回执，请从当前计算快照重新导出。")
+        content = target.read_bytes()
+        if t.read("export") != dict(result_id=rec["result_id"], sha256=hashlib.sha256(content).hexdigest()):
+            raise NeedEvidence("报表文件与本版导出回执不一致，请重新导出。")
+        proof = worksheet_summary(content, rec, objects, digits, plan)
+        t.capture("worksheet", proof)
+        return proof
+
     @interactive_stage("独立复核")
     async def review(self, *, allocation=False):
         self.recall()
@@ -504,22 +520,29 @@ class Workflow:
         t = Journal(p.root / "personnel") if allocation else p
         state = p.read("current")
         rec = t.read("distribution" if allocation else "basis")
-        extra = {}
+        objects = p.read("objects")
+        plan = p.read("plan")
+        extra = dict(worksheet=self.report_evidence(t, rec, objects, plan["digits"], plan))
         if allocation:
-            extra = dict(allocation=t.read("roster"), people=t.read("people"), records=t.read("records"))
+            extra.update(allocation=t.read("roster"), people=t.read("people"), records=t.read("records"))
         active = await self.client.call("bonus_read", result_id=rec["result_id"])
         if active["result_id"] != rec["result_id"] or active["total"] != rec["total"]:
             raise NeedEvidence("复核对象版本已变化。")
 
         async def evaluate():
+            label = "independent-" + rec["stage"] + "-0"
+            previous = t.read(label) if t.has(label) else {}
+            concerns = (previous.get("issues") if previous.get("version") == rec["result_id"][:16]
+                        and previous.get("verdict") == "revise" else None)
             return await independent(
                 self.model,
                 self.j.read("inventory"),
                 state["bindings"],
                 state["draft"],
                 rec,
-                p.read("objects"),
+                objects,
                 t.capture,
+                earlier_issues=concerns,
                 **extra,
             )
 
@@ -532,12 +555,15 @@ class Workflow:
         t = Journal(p.root / "personnel")
         rec = p.read("basis")
         state = p.read("current")
-        verified = p.checked("verified", [rec, state, {}])
+        plan = p.read("plan")
+        proof = self.report_evidence(p, rec, p.read("objects"), plan["digits"], plan)
+        verified = p.checked("verified", [rec, state, dict(worksheet=proof)])
         if (
             not approved_id
             or approved_id != rec["result_id"]
             or verified.get("result_id") != approved_id
             or verified.get("status") != "agent_reviewed"
+            or verified.get("workbook_sha256") != proof["sha256"]
         ):
             raise NeedEvidence("确认版本必须与已复核的总额一致。")
 
@@ -560,4 +586,5 @@ class Workflow:
         for view in ("people", "records"):
             t.put(view, await page_all(self.client, result["result_id"], view))
         sha = await export(self.client, result["result_id"], t.root / "result.xlsx")
+        t.capture("export", dict(result_id=result["result_id"], sha256=sha))
         return dict(receipt=result, workbook=sha)

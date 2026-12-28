@@ -104,7 +104,7 @@ def audit_records(draft, rules, objects, *, source="region", output="derived_reg
     return dict(checked=len(objects), reclassified=changed, unchanged=len(objects) - changed, coverage=counts)
 
 
-def review_contrasts(draft, period, limit=12):
+def review_contrasts(draft, period, limit=12, *, computed=False):
     """Illustrate actual comparison semantics. Samples never establish the policy or a payout."""
     import ast
     from decimal import Decimal
@@ -129,6 +129,13 @@ def review_contrasts(draft, period, limit=12):
         if tree.get("op") not in ("eq", "ne", "lt", "le", "gt", "ge"):
             continue
         variable, literal = tree["args"]
+        # Test the comparison on the result of an expression, without inventing
+        # the operand rows or claiming that a synthetic boundary occurred.
+        operand = None
+        if computed and isinstance(variable, dict) and variable.get("op"):
+            operand = ast.get_source_segment(source.strip(), node.left)
+            variable = {"ref": "observed"}
+            tree = {"op": tree["op"], "args": [variable, literal]}
         if not isinstance(variable, dict) or set(variable) not in ({"ref"}, {"key"}):
             continue
         if isinstance(literal, str) and tree["op"] in ("eq", "ne"):
@@ -159,6 +166,8 @@ def review_contrasts(draft, period, limit=12):
             cases.append(dict(input=str(value) if isinstance(value, Decimal) else value,
                               matched=program.eval(tree, ctx)))
         report[metric] = dict(comparison=code, cases=cases)
+        if operand:
+            report[metric]["hypothetical_result_of"] = operand
         if len(report) >= limit:
             break
     return report

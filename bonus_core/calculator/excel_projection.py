@@ -4,7 +4,8 @@ Queries use the exact matched physical rows captured at calculation time. No
 external data, arbitrary formula strings or model-provided functions execute.
 """
 
-from decimal import Decimal, InvalidOperation
+from collections import defaultdict
+from decimal import Decimal, InvalidOperation, ROUND_HALF_UP, localcontext
 
 from xlsxwriter.utility import xl_col_to_name as col
 
@@ -13,6 +14,18 @@ from .tables import require
 
 class ProjectionLimit(ValueError):
     pass
+
+
+def month_key(plan, keys):
+    """Only group by a uniquely typed population dimension, never by an ID's spelling."""
+    spec = plan["tables"][plan["population"]["dataset"]]
+    candidates = set(keys)
+    for part in spec.get("parts", [spec]):
+        candidates &= {
+            name for name, attr in part["fields"].items()
+            if (attr if isinstance(attr, str) else attr.get("kind")) == "month"
+        }
+    return next(iter(candidates)) if len(candidates) == 1 else None
 
 
 def literal(value):
@@ -257,7 +270,7 @@ class Projection:
             return f"(({y2}-{y})*12+{m2}-{m})"
         raise ProjectionLimit()
 
-    def project(self, sheet, i, row):
+    def project(self, sheet, i, row, typed_metrics):
         p = self.plan
         for j, key in enumerate(("gross", "net", "amount"), 1):
             ref = self.ref[p.get(key, p["amount"])]
@@ -269,19 +282,125 @@ class Projection:
             value = row["metrics"][name]
             try:
                 expr = self.compile(node, i + 1, refs)
-                numeric = not isinstance(value, bool) and value is not None
-                if isinstance(value, str):
-                    try:
-                        number(value)
-                    except (InvalidOperation, ProjectionLimit):
-                        numeric = False
-                    if "key" in node or node.get("op") in ("concat", "year_month"):
-                        numeric = False
-                    if refs and not any(self.trace[x][1] for x in refs):
-                        numeric = False
+                # Both Decimal("2") and the label "2" have the same JSON
+                # representation. Use the actual evaluated branch, not its spelling.
+                numeric = type(typed_metrics[name]) in (Decimal, int, float)
                 formula(sheet, i, j, expr, value, self.raw if numeric else None, numeric)
             except (ProjectionLimit, InvalidOperation):
                 self.fixed.append([row["key"], name, "保留引擎原值，原表匹配请查计算方案"])
+
+    def role_columns(self, sheet, rows, title):
+        """Mirror the actual recipients, including repeated roles and unassigned shares."""
+        slots = {}
+        by_project = defaultdict(dict)
+        for line, row in enumerate(rows, 2):
+            group = by_project[row["project"]]
+            role = row["role_id"]
+            recipients = group.setdefault(role, [])
+            recipients.append((line, row))
+            slots.setdefault((role, len(recipients)), row["role"])
+        start = 5 + len(self.keys) + len(self.metrics)
+        end = start + len(slots) * 2
+        if not slots or end >= 16384 or len(slots) * len(self.index) > 1000000:
+            return  # the long form is always complete
+        for pos, ((role, index), name) in enumerate(slots.items()):
+            tag = f"{name} {index}" if (role, 2) in slots else name
+            sheet.write_row(0, start + 2 * pos, [tag + " · 姓名或去向", tag + " · 原值"], title)
+        sheet.write_string(0, end, "分配核对差额", title)
+        sheet.set_column(start, end, 24)
+        for project, i in self.index.items():
+            values = by_project[project]
+            gross = Decimal(self.basis["projects"][project]["alloc"])
+            raw = Decimal(0)
+            for j, (role, idx) in enumerate(slots):
+                if len(values.get(role, [])) < idx:
+                    continue
+                line, row = values[role][idx - 1]
+                sheet.write_string(i - 1, start + j * 2, row["name"])
+                expr = f"D{i}*'分配明细'!E{line}*'分配明细'!F{line}"
+                formula(sheet, i - 1, start + j * 2 + 1, expr, row["raw"], self.raw)
+                raw += Decimal(row["raw"])
+            digits = self.plan["digits"]
+            delta = (gross - raw).quantize(Decimal(1).scaleb(-digits), rounding=ROUND_HALF_UP)
+            expr = f"ROUND(D{i}-SUM({col(start)}{i}:{col(end-1)}{i}),{digits})"
+            formula(sheet, i - 1, end, expr, delta, self.raw)
+
+    def period_summary(self, tab, title, money, settlement, records):
+        """Sum original rows for each period and again for the full range, without double rounding."""
+        key = month_key(self.plan, self.keys)
+        if not key or not self.index:
+            return None
+        projects = self.basis["projects"]
+        periods = defaultdict(list)
+        for entry in projects.values():
+            periods[entry["key_values"][key]].append(entry)
+        months = sorted(periods)
+        digits = self.plan["digits"]
+        holds = self.plan.get("holds", {})
+        headers = ["月份", "项目数", "总额", "扣减后原值", "可分配", "项目舍入差额", *holds.values()]
+        sh = tab("核算汇总", headers)
+        sh.set_column(0, 0, 24)
+        sh.set_column(1, 1, 12)
+        sh.set_column(2, len(headers) - 1, 23)
+        sources = [("B", "total"), ("C", "payable"), ("D", "alloc"), ("E", "round_delta")]
+        sources.extend((self.ref[field], field) for field in holds)
+        end = len(projects) + 1
+        period = self.key[key]
+        match = f"'对象明细'!${period}$2:${period}${end}"
+        for i, name in enumerate(months + [None], 1):
+            group = projects.values() if name is None else periods[name]
+            sh.write_string(i, 0, name or "全期合计", title if name is None else None)
+            count = f"COUNTA({match})" if name is None else f"COUNTIF({match},$A{i+1})"
+            formula(sh, i, 1, count, len(group))
+            for j, (c, field) in enumerate(sources, 2):
+                span = f"'对象明细'!{c}2:{c}{end}"
+                fn = f"SUM({span})" if name is None else f"SUMIF({match},$A{i+1},{span})"
+                with localcontext() as ctx:
+                    ctx.prec = 50
+                    value = sum(Decimal((r["metrics"] if j >= 6 else r)[field]) for r in group)
+                    value = value.quantize(Decimal(1).scaleb(-digits), rounding=ROUND_HALF_UP)
+                formula(sh, i, j, f"ROUND({fn},{digits})", value, money if name is None else self.raw)
+        sh.merge_range(len(months)+3, 0, len(months)+3, len(headers)-1,
+                       "全期按原值汇总。项目舍入差额 = 可分配 − 扣减后原值，已含在可分配中。")
+        if settlement and settlement["rows"] and len(months) <= 16378:
+            self._period_people(sh, months, key, settlement, records, title, money)
+        return sh
+
+    def _period_people(self, sh, months, key, settlement, records, title, money):
+        offset = len(months) + 5
+        members = settlement["people"]
+        if offset + len(members) + 3 >= 1048576 or len(months) * len(members) > 1000000:
+            return
+        records.write_string(0, 12, "归属月份", title)
+        amounts = defaultdict(Decimal)
+        for i, r in enumerate(settlement["rows"], 1):
+            m = self.basis["projects"][r["project"]]["key_values"][key]
+            expr = f"'对象明细'!{self.key[key]}{self.index[r['project']]}"
+            formula(records, i, 12, expr, m, numeric=False)
+            amounts[r["destination"], r["person_id"], m] += Decimal(r["raw"])
+        sh.write_row(offset, 0, ["姓名或去向", "类型", *months, "全期原值", "归属金额"], title)
+        sh.set_column(2, len(months)+3, 21)
+        last = len(settlement["rows"]) + 1
+        for pos, p in enumerate(members, 2):
+            line = offset + pos - 1
+            sh.write_string(line, 0, p["name"])
+            sh.write_string(line, 1, "个人" if p["destination"] == "person" else "待分配")
+            for j, m in enumerate(months, 2):
+                fn = (f"SUMIFS('分配明细'!$G$2:$G${last},'分配明细'!$K$2:$K${last},{pos},"
+                      f"'分配明细'!$M$2:$M${last},{col(j)}${offset+1})")
+                formula(sh, line, j, fn, amounts[p["destination"], p["id"], m], self.raw)
+            formula(sh, line, len(months)+2, f"'人员汇总'!D{pos}", p["raw"], self.raw)
+            formula(sh, line, len(months)+3, f"'人员汇总'!E{pos}", p["amount"], money)
+        foot = offset + len(members) + 1
+        sh.write_string(foot, 0, "人员及待分配合计", title)
+        for j, m in enumerate(months + [None, None], 2):
+            total = (sum(v for (_, _, when), v in amounts.items() if when == m) if m else
+                     sum(Decimal(p["raw" if j == len(months)+2 else "amount"]) for p in members))
+            formula(sh, foot, j, f"SUM({col(j)}{offset+2}:{col(j)}{foot})", total, self.raw)
+        sh.write_string(foot+1, 0, "人员舍入尾差", title)
+        d = self.plan["digits"]
+        formula(sh, foot+1, len(months)+3, f"ROUND(E{len(months)+2}-{col(len(months)+3)}{foot+1},{d})",
+                settlement["residual"], money)
 
     def allocation(self, records, people, result, settlement, overview, first):
         identities = {(x["destination"], x["id"]): i for i, x in enumerate(settlement["people"], 2)}

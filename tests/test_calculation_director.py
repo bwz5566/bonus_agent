@@ -169,6 +169,30 @@ def test_constraints_repair_grain_and_scale_only_in_approved_metrics(tmp_path):
     assert run(obligations(model, log, inv, d, c)) == checks
 
 
+def test_grouping_proof_through_separate_metrics():
+    from bonus_agent.calculation_semantics import direct_fields, verifies_group
+    _, _, inputs, _, tests = material()
+    test = tests["groups"][0]
+    fields = direct_fields(inputs)
+    query = "q('$population','sum',F.count,match={'site':M.plant},nulls='error',empty='error')"
+
+    def valid(total=query, avg="M.total / 4", rank="iff(is_missing(M.avg),None,M.avg >= 50)"):
+        metrics = dict(inputs, total=["总量", total], avg=["季度均量", avg], rank=["评级", rank])
+        return verifies_group("rank", metrics, test, fields)
+
+    assert valid()
+    assert valid(rank="iff(M.plant == 'X','A',iff(M.avg >= 30,'B','C'))")
+    for bad in [query.replace("'site'", "'workshop'"), query.replace("M.plant", "M.volume"),
+                query.replace("nulls='error'", "nulls='ignore'"), query.replace("empty='error'", "empty='zero'"),
+                query.replace("$population", "$project"), query.replace("sum", "avg"),
+                query[:-1]+",where=F.count>0)", "M.avg"]:
+        assert not valid(total=bad)
+    for bad in ["M.total/5", "M.total", "M.total/4+1", "M.total/4/2", "M.volume / 4"]:
+        assert not valid(avg=bad)
+    for bad in ["is_missing(M.avg)", "iff(M.avg > 1, M.volume, 2)", "M.avg * 0 > 5", "M.avg/2 > 5"]:
+        assert not valid(rank=bad)
+
+
 @pytest.mark.parametrize("change", ["no_unit", "bare", "untyped"])
 def test_ratio_must_be_grounded_in_both_input_and_policy(change):
     inv, b, inputs, _, checks = material()

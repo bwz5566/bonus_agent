@@ -3,12 +3,129 @@
 from __future__ import annotations
 
 import re
-from collections import Counter
+from collections import Counter, defaultdict
+from decimal import Decimal, ROUND_HALF_UP, localcontext
+from hashlib import sha256
+from io import BytesIO
 
 from .calculation_author import context
 from .calculation_evidence import summarize
 from .calculation_run import NeedEvidence, fingerprint
 from .calculation_session import ReplyFormatError
+
+
+def _period_evidence(summary, objects, plan, digits):
+    from bonus_core.calculator.excel_projection import month_key
+
+    key = month_key(plan, objects[0]["key_values"]) if plan and objects else None
+    if not key:
+        if summary:
+            raise NeedEvidence("存在分月报表，但未能唯一定位分组月份。")
+        return {}
+    groups = defaultdict(list)
+    for obj in objects:
+        groups[obj["key_values"][key]].append(obj)
+    labels = ["月份", "项目数", "总额", "扣减后原值", "可分配", "项目舍入差额", *plan.get("holds", {}).values()]
+    if not summary or list(summary[0][:len(labels)]) != labels or len(summary) < len(groups) + 2:
+        raise NeedEvidence("核算汇总缺失或没有覆盖明细中的全部月份和资金列。")
+    actual = []
+    for i, month in enumerate(sorted(groups) + ["全期合计"], 1):
+        subset = groups[month] if month in groups else objects
+        if summary[i][:2] != (month, len(subset)):
+            raise NeedEvidence(f"核算汇总第{i+1}行的月份或对象数量不一致。")
+        values = [month, len(subset)]
+        for j, field in enumerate(["total", "payable", "alloc", "round_delta", *plan.get("holds", {})], 2):
+            with localcontext() as ctx:
+                ctx.prec = 50
+                total = sum(Decimal(str((row if j < 6 else row["metrics"])[field])) for row in subset)
+                expect = total.quantize(Decimal(1).scaleb(-digits), rounding=ROUND_HALF_UP)
+            cached = summary[i][j]
+            if type(cached) not in (float, int) or Decimal(str(cached)) != expect:
+                raise NeedEvidence(f"核算汇总{month}的{labels[j]}与明细独立累加结果不同。")
+            values.append(str(expect))
+        actual.append(values)
+    proof = dict(sheet="核算汇总", key=key, columns=labels, checked_months=len(groups),
+                 calculation="每月和全期分别从项目明细累加后舍入。分月人员列保留原值。")
+    proof["rows"] = actual if len(actual) <= 36 else [actual[0], *actual[-2:]]
+    if len(summary) > len(groups) + 5 and summary[len(groups)+5][0] == "姓名或去向":
+        proof["allocation_header"] = f"核算汇总第{len(groups)+6}行"
+    return proof
+
+
+def worksheet_summary(content, receipt, objects, digits, plan=None):
+    """Read the delivered workbook, not an inferred list of what it ought to contain."""
+    from openpyxl import load_workbook
+    from openpyxl.utils import column_index_from_string
+
+    def read(cached):
+        book = load_workbook(BytesIO(content), read_only=True, data_only=cached)
+        try:
+            summary = list(book["汇总"].iter_rows(max_col=2, values_only=True))
+            detail = book["对象明细"]
+            periods = []
+            if cached and "核算汇总" in book:
+                tab = book["核算汇总"]
+                from bonus_core.calculator.excel_projection import month_key
+                key = month_key(plan, objects[0]["key_values"]) if plan and objects else None
+                months = len({obj["key_values"].get(key) for obj in objects})
+                periods = list(tab.iter_rows(max_row=min(tab.max_row, months+6),
+                                              max_col=6+len((plan or {}).get("holds", {})), values_only=True))
+            return summary, next(detail.values), detail.max_row, periods
+        finally:
+            book.close()
+
+    values, header, length, periods = read(True)
+    formulas, _, _, _ = read(False)
+    version = receipt["result_id"]
+    if (length != len(objects) + 1 or values[3][1] != version or
+            Decimal(str(values[7][1])) != Decimal(receipt["total"])):
+        raise NeedEvidence("导出表的版本、行数或可分配金额与本次计算不一致。")
+    parts = []
+    for i, (label, formula) in enumerate(formulas[10:], 11):
+        if not isinstance(formula, str) or not formula.startswith("="):
+            continue
+        match = re.fullmatch(r"=ROUND\(SUM\('对象明细'!([A-Z]+)2:\1(\d+)\),(\d+)\)", formula)
+        if not match:
+            # Other formula families, e.g. personal rounding, are not metric subtotals.
+            if "'对象明细'!" in formula:
+                raise NeedEvidence(f"汇总 B{i} 的明细范围或求和公式无法核实。")
+            continue
+        column, last, precision = match.groups()
+        col = column_index_from_string(column)
+        if (int(last) != length or int(precision) != digits or col > len(header) or
+                not str(header[col - 1]).startswith("指标 · ")):
+            raise NeedEvidence(f"汇总 B{i} 的明细行、指标列或舍入精度不符。")
+        field = header[col - 1].removeprefix("指标 · ")
+        with localcontext() as ctx:
+            ctx.prec = 50
+            total = sum((Decimal(str(row["metrics"][field])) for row in objects), Decimal(0))
+            value = total.quantize(Decimal(1).scaleb(-digits), rounding=ROUND_HALF_UP)
+        actual = values[i - 1][1]
+        if (type(actual) not in (int, float) or not value.is_finite() or Decimal(str(actual)) != value):
+            raise NeedEvidence(f"汇总 B{i}「{label}」金额与全量明细按列汇总不一致。")
+        parts.append(dict(cell=f"汇总!B{i}", title=label, metric=field, formula=formula, amount=str(value)))
+    proof = dict(sha256=sha256(content).hexdigest(), result_id=version, lines=len(objects),
+                 total=receipt["total"], metric_subtotals=parts)
+    if plan and plan.get("holds") and objects:
+        expected_formula = f"=ROUND(SUM('对象明细'!E2:E{length}),{digits})"
+        if formulas[9][1] != expected_formula or header[4] != "舍入差额":
+            raise NeedEvidence("未找到完整引用逐项舍入差额的汇总公式。")
+        with localcontext() as ctx:
+            ctx.prec = 50
+            delta = Decimal(0)
+            for row in objects:
+                change = Decimal(str(row["alloc"])) - Decimal(str(row["payable"]))
+                if abs(change - Decimal(str(row["round_delta"]))) > Decimal("1e-20"):
+                    raise NeedEvidence("项目舍入差额与可分配减扣减后原值不一致。")
+                delta += change
+            cash = delta.quantize(Decimal(1).scaleb(-digits), rounding=ROUND_HALF_UP)
+            if Decimal(str(values[9][1])) != cash:
+                raise NeedEvidence("项目舍入差额汇总与全量逐项差额不一致。")
+        proof["rounding"] = dict(cell="汇总!B10", formula=expected_formula, checked=len(objects),
+                                 meaning="可分配减扣减后原值，已计入可分配，对账还原时扣回。",
+                                 amount=str(cash), unrounded=str(delta), sums=receipt["sums"])
+    proof["periods"] = _period_evidence(periods, objects, plan, digits)
+    return proof
 
 
 def relevant(issue, rows, n):
@@ -52,7 +169,8 @@ def sample(objects, limit=6):
 
 
 async def independent(
-    model, inv, b, d, receipt, objects, save, *, allocation=None, records=(), people=(), prior=None
+    model, inv, b, d, receipt, objects, save, *, allocation=None, records=(), people=(), prior=None,
+    worksheet=None, earlier_issues=None,
 ):
     if (
         receipt.get("status") != "calculated"
@@ -91,6 +209,16 @@ async def independent(
         focus += (" contrasts 是计算引擎对单个条件的假设演示。逐项核对正反方向和边界与原条款是否一致，"
                   "再查实际公式两侧的去向。演示不代表有这笔业务，也不能代替原件。")
     bundle.update(checks=receipt["checks"], version=tag, result_id=receipt["result_id"])
+    if worksheet:
+        if worksheet["result_id"] != receipt["result_id"] or worksheet["lines"] != len(objects):
+            raise NeedEvidence("报表分项与当前结果不是同一版本或范围。")
+        bundle["worksheet"] = worksheet
+        focus += (" worksheet 是导出文件的回读。metric_subtotals 列出按全量明细复算的分项，"
+                  "periods 和 rounding 如有内容，分别是分月对账和项目舍入核对。"
+                  "报表分项不一定包含在资金回执 totals 中。按原文核对输出是否齐全，不得凭分项合计代替业务审核。")
+        if earlier_issues:
+            bundle["earlier_issues"] = earlier_issues
+            focus += " 对照新增报表证据逐条复核 earlier_issues，说明采纳或排除的事实依据，有未解决异议不得通过。"
     spec = (
         """你是独立审核员。对本次 """
         + focus
@@ -134,6 +262,8 @@ async def independent(
         )
         if allocation:
             followup["roles"] = allocation
+        if worksheet:
+            followup["worksheet"] = worksheet
         response = await model.request(
             "final_verdict_" + stage,
             spec + " 逐一核对 initial 的意见和 decisions 的反证，给出当前版本最终独立结论。",
@@ -162,5 +292,7 @@ async def independent(
         input_sha=fingerprint(bundle),
         status="agent_reviewed",
     )
+    if worksheet:
+        audit["workbook_sha256"] = worksheet["sha256"]
     save(stage + "-verified", audit)
     return audit
