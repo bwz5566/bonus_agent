@@ -11,7 +11,7 @@ from .calculation_contracts import FieldErrors, InvalidReply, REVIEW, SCHEMAS, S
 from .calculation_run import NeedEvidence, TrialFailure
 from .calculation_session import ReplyFormatError
 
-CONTRACT_VERSION = "scoped-calculation-7"
+CONTRACT_VERSION = "scoped-calculation-8"
 MAX_ANSWERS = 3
 
 
@@ -175,6 +175,7 @@ class CheckedModel:
         self.model = model
         self.journal = journal
         self.memory = {}
+        self.documents = {}
         self.refocus = {}
         self.departed = set()
         self.dialogue = None
@@ -186,12 +187,13 @@ class CheckedModel:
         from .calculation_director import recall
         original = copy.deepcopy(packet)
         if isinstance(original, dict):
-            evidence = recall(node, self.memory)
+            evidence = recall(node, self.memory, original, self.documents)
             if isinstance(original.get("scope"), dict) and original["scope"].get("answer"):
                 evidence = {k: v for k, v in evidence.items()
                             if k not in self.memory.get("answers", {})}
             if evidence:
                 original["case_evidence"] = evidence
+                instruction += " case_evidence 是本案原文和答复。按来源、列号和原表头核实字段别名，优先查阅已有定义，实质冲突仍须提出。"
             if node in self.refocus:
                 original["recheck"] = self.refocus[node]
                 instruction += " recheck 是上次实测的缺陷和原文，修订相应逻辑，禁止针对某一行或金额写特例。"
@@ -285,6 +287,22 @@ class CheckedModel:
             patch = self.journal.checked("patch-" + request_id + "-" + str(len(history)), [request_id, history])
             confirm_repair(patch, record["reason"])
             target, proposal = patch["target"], patch["proposal"]
+            # Re-check an intact, user-authorized field proposal before paying
+            # for a rewrite. A validator may have been fixed during the pause.
+            if (target and isinstance(proposal, dict) and not node.startswith(REVIEW)
+                    and not patch.get("faults") and not patch.get("repair")
+                    and not any(item.get("format_error") for item in history)):
+                decision(node, proposal)
+                try:
+                    validate(node, proposal, packet)
+                except InvalidReply:
+                    pass
+                else:
+                    async def original_reply():
+                        return proposal
+                    checked = await self.journal.step(saved_reply, request_id, original_reply)
+                    log("revalidated", record["reason"])
+                    return checked
             repair = patch.get("repair", {})
             batch = FieldErrors(patch["faults"]) if patch.get("faults") else None
             failure = batch or (ScopeError(repair) if repair else InvalidReply(target, record["reason"]))

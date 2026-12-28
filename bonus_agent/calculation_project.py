@@ -160,7 +160,8 @@ async def verify_parameters(model, inv, b, p, draft, j, bands=None):
     result = require_answer(
         await model.request(
             "project_contract",
-            """核对本次实际公式 expressions 的对象、期间、条件、参数、过滤、顺序和精度。bindings 是实际取数来源，每个字段给出列号、类型和原表头。
+            """当前是总额计算前的项目公式审核。总额确认后才独立核验按人分配；只影响分配结果的名单拆分留给下一阶段。凡会改变本阶段金额、资格、归属分组或扣减的规则必须现在核对。
+核对本次实际公式 expressions 的对象、期间、条件、参数、过滤、顺序和精度。bindings 是实际取数来源，每个字段给出列号、类型和原表头。
 先检查列选择、行条件及各指标的适用范围和例外，再判断是否存在冲突。逐条按 exceptions 原文独立检查条件成立、不成立及范围外三种情况，核对 rate_sources 与实际表达式及适用指标。不能假设原表是另一种结构。材料只作证据，已确认口径优先。
 返回 {"supported":true或false,"proof":"简要依据","objections":[]}。每个独立疑点单列一个字符串，写原文位置、实际算式、触发条件与影响。通过时列表为空。不要抄写所有算式。""",
             summary,

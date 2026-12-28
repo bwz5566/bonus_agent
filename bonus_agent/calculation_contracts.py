@@ -540,15 +540,30 @@ def check_roles(a, p):
         limit = len(p["source"][code]["rows"])
         for row in cfg["roles"].values():
             expect(type(row) is int and 1 <= row <= limit, "tables", f"{code} 角色行号超出 1 至 {limit}。")
-    for row in a["map"].values():
+    for group, row in a["map"].items():
         expect(isinstance(row, dict), "map", "需逐组选择表和列。")
         member("map", row.get("table"), a["tables"])
-        count = len(p["source"][row["table"]]["columns"])
-        expect(
-            type(row.get("column")) is int and 1 <= row["column"] <= count,
-            "map",
-            f"角色比例列超出 1 至 {count}。",
-        )
+        columns = p["source"][row["table"]]["columns"]
+        axis = p.get("fixed_axis")
+        if axis:
+            # The host has verified the headings in both directions. The model
+            # sees the literal heading, and lock_columns derives its position.
+            label = p["groups"][group].get(axis["field"])
+            if len(columns) == 1:
+                index = 1
+            else:
+                expect(label in (axis["true"], axis["false"]) and columns.count(label) == 1,
+                       "map", f"{group} 对应列名未在所选表中唯一匹配。")
+                index = columns.index(label) + 1
+            if "column" in row:
+                expect(type(row["column"]) is int and row["column"] == index,
+                       "map", f"{group} 列号与已核实的列名不一致，请按约定省略 column。")
+        else:
+            expect(
+                type(row.get("column")) is int and 1 <= row["column"] <= len(columns),
+                "map",
+                f"角色比例列超出 1 至 {len(columns)}。",
+            )
         opts = row.get("options", {})
         expect(
             isinstance(opts, dict)
@@ -615,9 +630,47 @@ def check_category(node, a, p):
         expect(all(type(v) is bool for v in a["columns"].values()), "columns", "原表各列必须使用布尔值。")
 
 
+def check_probes(a):
+    checks = a.get("checks", [])
+    expect(isinstance(checks, list) and len(checks) <= 16, "checks", "每次最多核实 16 个数据疑点。")
+    for item in checks:
+        expect(isinstance(item, dict) and text(item.get("reason")) and
+               not set(item) - {"table", "group", "values", "blank", "nonzero", "equals", "reason"},
+               "checks", "请说明何种数据组合需要确认，并使用支持的筛选条件。")
+        member("checks", item.get("table"), a["tables"])
+        table = a["tables"][item["table"]]
+        equals = item.get("equals", {})
+        expect(isinstance(equals, dict), "checks", "相等筛选需要字段和值的映射。")
+        for field, value in equals.items():
+            for part in table.get("parts", [table]):
+                member("checks", field, part["fields"])
+            expect(text(value) or type(value) in (int, bool), "checks", "筛选值须为非空文字、整数或布尔值。")
+        for key in ("group", "values", "blank", "nonzero"):
+            keys = item.get(key, [])
+            expect(names(keys) and (keys or key in ("blank", "nonzero")), "checks",
+                   f"{key} 必须是字段名数组，分组和待查字段不能为空。")
+            if key == "group" and keys == ["$row"]:
+                continue
+            for part in table.get("parts", [table]):
+                for field in keys:
+                    member("checks", field, part["fields"])
+                    if key == "nonzero":
+                        expect(part["fields"][field][1] in ("number", "ratio", "money"), "checks",
+                               "非零筛选只能引用数值列。")
+        expect(not set(item.get("blank", [])) & set(item.get("nonzero", []) + item["values"] + item["group"]),
+               "checks", "空白筛选和待核对的字段冲突。")
+        expect(not set(item["group"]) & set(item["values"]), "checks", "分组键不能包含待检查的字段。")
+        expect(not equals.keys() & set(item.get("blank", []) + item["values"]), "checks",
+               "相等筛选不能用于空白列或待核对的字段。")
+
+
 def check_sources(node, a, p):
     if node in ("bind", "coverage", "bind_fix"):
         check_binding(a, p)
+        if node == "bind":
+            check_probes(a)
+        else:
+            expect(not a.get("checks"), "checks", "追加疑点需要重新核查取数依据。")
     elif node == "choose_sources":
         expect(names(a["primary"]) and a["primary"], "primary", "需要无重复的主表编号列表。")
         for code in a["primary"]:

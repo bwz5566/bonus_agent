@@ -293,9 +293,8 @@ async def resolve(model, inv, rates, d, objects, roles, save):
         and any(all(type(g[k]) is bool for g in groups.values()) for k in chosen)
     ):
         raise NeedEvidence("原表的两列与新旧分类尚未对应。")
-    spec = """只做制度表的物理位置选择。根据 source 标题和部门，逐个判断 groups 的实际分类该用哪张表、哪一列。布尔值请核对生成表达式，True是算式成立。不要自行计算或抄写任何费率。返回
-    {"tables":{"表ID":{"unit":"percent或raw","roles":{"角色名":行号}}},"map":{"组ID":{"table":"表ID","column":列号,"options":{"同格多值的角色名":选项序号}}},"proof":"逐类选择依据"}。
-    表ID用S开头，组ID用G开头。每张表roles是全部角色中文名到rows中一基行号（不含标题行）的映射。column为columns中从1开始的下标（不含角色名列）。options仅在单格有两种或多种比例时填写，按文字从左至右的数字顺序，从1开始编选项序号。每个多值单元格都必须独立选，不漏组。不把比例数字当成序号。unit按原文，制度裸值以百分数为单位时选percent。"""
+    spec = """只做制度表的物理位置选择。根据 source 标题和部门逐个判断 groups 应用哪张表。不要自行计算或抄写费率。
+    表ID用S开头，组ID用G开头。每张表roles是全部角色中文名到rows中一基行号（不含标题行）的映射。options仅在单格有两种或多种比例时填写，按文字从左至右的数字顺序，从1开始编选项序号。每个多值单元格都必须独立选，不漏组。不把比例数字当成序号。unit按原文，制度裸值以百分数为单位时选percent。"""
     if axis:
         task["fixed_axis"] = axis
         task["groups"] = {
@@ -303,6 +302,15 @@ async def resolve(model, inv, rates, d, objects, roles, save):
             for i, g in groups.items()
         }
         spec += " 列名已按制度核定，groups 内已是精确列名，省略 column。只选表、行和格内选项。"
+    else:
+        spec += " 逐组填写 column，为 columns 中从 1 开始的下标（不含角色名列）。布尔值 True 表示表达式成立。"
+    selection = {"table": "表ID"}
+    if not axis:
+        selection["column"] = 1
+    selection["options"] = {"同格多值的角色名": 1}
+    spec += " 返回如下结构，序号为示例：" + json.dumps(
+        dict(tables={"表ID": dict(unit="percent或raw", roles={"角色名": 1})},
+             map={"组ID": selection}, proof="逐类选择依据"), ensure_ascii=False)
     for i in range(3):
         mapping = require_answer(await model.request("role_cells", spec, task, review=True, maximum=4600))
         save(f"role-matrix-{i}", dict(groups=groups, selection=mapping))

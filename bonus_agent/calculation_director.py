@@ -227,7 +227,52 @@ async def direct(model, journal, inv, binding, routes):
     raise NeedEvidence("核算路径尚未确定，未开始计算。")
 
 
-def recall(node, memory):
+def related_fields(packet, pins, refs):
+    """Find definitions of the actual bound columns without copying a whole prior stage."""
+    headers = set()
+
+    def scan(value):
+        if isinstance(value, list):
+            for part in value:
+                scan(part)
+        elif isinstance(value, dict):
+            columns = value.get("columns")
+            if isinstance(columns, dict):
+                for field in columns.values():
+                    if isinstance(field, (list, tuple)) and len(field) >= 3 and type(field[0]) is int:
+                        label = field[2]
+                        if isinstance(label, str) and len(label.strip()) >= 2:
+                            headers.add(label.strip().casefold())
+            else:
+                for part in value.values():
+                    scan(part)
+
+    for key in ("bindings", "initial_bindings", "schema", "available_tables"):
+        scan(packet.get(key))
+    if not headers:
+        return {}
+    existing = packet.get("clauses", {})
+    candidates = {}
+    for code, item in {**refs, **pins}.items():
+        if not isinstance(item, dict) or not isinstance(item.get("text"), str):
+            continue
+        if isinstance(existing, dict) and existing.get(code) == item:
+            continue
+        line = item["text"].casefold()
+        count = sum(header in line for header in headers)
+        if count:
+            candidates[code] = (code in pins, count, item)
+    selected, room = {}, 1600
+    for code, (_, _, row) in sorted(candidates.items(), key=lambda kv: kv[1][:2], reverse=True):
+        if len(row["text"]) <= room:
+            selected[code] = row
+            room -= len(row["text"])
+        if len(selected) == 6:
+            break
+    return selected
+
+
+def recall(node, memory, packet=None, refs=None):
     if node in {"agent_plan", "semantic_checks", "course_correct", "evaluate_options"} or not memory:
         return {}
     if node.startswith(("independent_", "final_verdict_", "adjudicate_")):
@@ -241,7 +286,11 @@ def recall(node, memory):
         stage = "inputs"
     else:
         stage = "formulas"
-    return {**memory.get("pins", {}).get(stage, {}), **memory.get("answers", {})}
+    pins = memory.get("pins", {})
+    linked = {}
+    if stage != "inputs" and isinstance(packet, dict):
+        linked = related_fields(packet, pins.get("inputs", {}), refs or {})
+    return {**linked, **pins.get(stage, {}), **memory.get("answers", {})}
 
 
 def validate_direction(a, p):

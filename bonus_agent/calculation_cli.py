@@ -150,7 +150,18 @@ async def execute(args):
     def progress(**kw):
         print(json.dumps(kw, ensure_ascii=False), file=sys.stderr, flush=True)
 
-    session = DeepSeekSession(
+    provider = getattr(args, "provider", "deepseek")
+    adapter = DeepSeekSession
+    if provider == "openai":
+        from .calculation_openai import OpenAISession
+        adapter = OpenAISession
+    binding = root / "provider.txt"
+    if not binding.exists():
+        with binding.open("x", encoding="ascii") as f:
+            f.write("deepseek" if (root / "originals.json").exists() else provider)
+    if binding.read_text(encoding="ascii") != provider:
+        raise SessionStop("更换服务商请使用新工作目录，避免复用其他模型的审核记录。")
+    session = adapter(
         meter, str(root), load_config(), on_tick=progress, stop=lambda: (root / "STOP").exists(),
         retry_format_once=getattr(args, "retry_format_once", False),
     )
@@ -195,8 +206,9 @@ async def execute(args):
 
 def main():
     parser = argparse.ArgumentParser(
-        description="由本机 Agent 读取本批材料并使用通用计算 MCP。需明确授权 DeepSeek 调用。"
+        description="由本机 Agent 读取本批材料并使用通用计算 MCP。需明确授权所选服务商。"
     )
+    parser.add_argument("--provider", choices=("deepseek", "openai"), default="deepseek")
     parser.add_argument("--manifest", required=True, help="输入 JSON 清单，不能放入参考答案")
     parser.add_argument("--work", required=True, help="一个批次一个受保护目录，续算沿用")
     parser.add_argument("--url", default="http://127.0.0.1:18080/mcp")

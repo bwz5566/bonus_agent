@@ -11,6 +11,27 @@ from bonus_agent.calculation_session import SessionStop, strict_object, ReplyFor
 from bonus_agent.calculation_workflow import Workflow
 
 
+def test_locked_matrix_column_is_derived_after_validation():
+    from bonus_agent.calculation_contracts import check_roles
+    from bonus_agent.calculation_matrix import lock_columns
+
+    axis = {"field": "night", "true": "晚班", "false": "日班"}
+    table = {"rows": [["岗位", "5", "10"]], "columns": ["晚班", "日班"]}
+    packet = dict(groups={"A": {"night": "日班"}}, roles=["岗位"], source={"T": table}, fixed_axis=axis)
+    answer = dict(tables={"T": dict(unit="percent", roles={"岗位": 1})}, map={"A": {"table": "T"}})
+    check_roles(answer, packet)
+    locked = lock_columns({"A": {"night": False}}, packet["source"], answer, axis)
+    assert locked["map"]["A"]["column"] == 2
+    for invalid in (None, 1, True, 3):
+        with pytest.raises(InvalidReply):
+            check_roles(dict(answer, map={"A": {"table": "T", "column": invalid}}), packet)
+    for labels in (["晚班", "晚班"], ["日班", "日班"]):
+        with pytest.raises(InvalidReply):
+            check_roles(answer, dict(packet, source={"T": dict(table, columns=labels)}))
+    with pytest.raises(InvalidReply):
+        check_roles(answer, dict(packet, fixed_axis=None))
+
+
 class Replies:
     def __init__(self, *answers):
         self.answers = iter(answers)

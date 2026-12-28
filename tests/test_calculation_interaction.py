@@ -497,6 +497,33 @@ def test_after_human_reply_only_the_rejected_field_can_change(tmp_path):
     assert ask(conversation(*args)) == result and len(model.calls) == 2
 
 
+def test_resumed_original_checked_after_validator_fix(tmp_path, monkeypatch):
+    from bonus_agent import calculation_feedback as feedback
+    from tests.test_calculation_feedback import trips, dimensions
+
+    guide = tmp_path / "guide.txt"
+    guide.write_text("里程", encoding="utf8")
+    answer = dict(dimensions(), tables=["road"])
+    model = Actor(answer)
+    args = (None, model, tmp_path / "client", [guide], {"period": "2030Q4"}, [])
+
+    def ask(h):
+        return run(h.model.request("line_dimensions", "核对表", trips()))
+
+    def old_validator(*args):
+        raise feedback.InvalidReply("tables", "旧校验拒绝了有效字段")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(feedback, "validate", old_validator)
+        with pytest.raises(WaitingForUser) as first:
+            ask(conversation(*args))
+    with pytest.raises(WaitingForUser):
+        ask(conversation(*args))
+    assert ask(conversation(*args, issue=first.value.card["issue_id"], choice="accept")) == answer
+    assert ask(conversation(*args)) == answer
+    assert len(model.calls) == 1
+
+
 def test_interactive_connect_error_stops_before_retry_and_releases_reservation(tmp_path, monkeypatch):
     import httpx
     from types import SimpleNamespace

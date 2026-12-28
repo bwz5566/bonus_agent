@@ -29,6 +29,76 @@ class Fake:
         return next(self.responses)
 
 
+def test_raw_hypotheses_scan_every_row_without_asking_on_absent_cases(tmp_path):
+    from bonus_agent.calculation_materials import inventory, inspect_checks
+    from bonus_agent.calculation_contracts import validate
+
+    file = tmp_path / "machines.csv"
+    file.write_text("batch,line,lead,backup,split,hours\n"
+                    "A,west,J,,,2\nA,east,J,K,50%,0\nB,east,Q,Q,,1\n", encoding="utf8")
+    inv = inventory([file])
+    fields = {name: [i, "number" if name == "hours" else "text"] for i, name in enumerate(
+        ["batch", "line", "lead", "backup", "split", "hours"], 1)}
+    checks = [dict(table="t", group=["$row"], values=["lead", "backup"], blank=["split"],
+                   reason="两个不同操作员却没有份额"),
+              dict(table="t", group=["batch"], values=["line"], nonzero=["hours"],
+                   reason="一个批次横跨不同产线")]
+    b = dict(tables={"t": dict(source="T1", fields=fields)}, primary="t", keys=["batch"], checks=checks)
+    validate("bind", b, inv)
+    reports = inspect_checks([file], inv, b)
+    assert [r["scanned"] for r in reports] == [3, 3]
+    assert [r["eligible"] for r in reports] == [2, 2]
+    assert not any(r["hits"] for r in reports)
+    with file.open("a", encoding="utf8") as stream:
+        stream.write("A,east,J,K,,2\n")
+    with pytest.raises(NeedEvidence):
+        inspect_checks([file], inv, b)
+    reports = inspect_checks([file], inventory([file]), b)
+    assert [r["hits"] for r in reports] == [1, 1]
+    assert "5" in str(reports[0]["examples"]) and "2" in str(reports[1]["examples"])
+    filtered = dict(b, checks=[dict(test, equals={"batch": "B"}) for test in checks])
+    reports = inspect_checks([file], inventory([file]), filtered)
+    assert [r["eligible"] for r in reports] == [1, 1] and not any(r["hits"] for r in reports)
+    for broken in (dict(values=["unknown"]), dict(group=[]), dict(unknown=True), dict(nonzero=["lead"])):
+        with pytest.raises(InvalidReply):
+            validate("bind", dict(b, checks=[dict(checks[0], **broken)]), inv)
+
+
+def test_checked_bind_blocks_examples_only_after_counting(tmp_path):
+    from bonus_agent.calculation_workflow import bind
+    from bonus_agent.calculation_materials import inventory
+
+    file = tmp_path / "courses.csv"
+    def attempt(line):
+        file.write_text("class,subject\n1,A\n2,B\n1," + line + "\n", encoding="utf8")
+        inv = dict(inventory([file]), scope={"period": "2040"})
+        response = dict(primary="c", keys=["class_id"], tables={"c":dict(source="T1", fields={
+            "class_id": [1, "text"], "subject": [2, "text"]})},
+            checks=[dict(table="c", group=["class_id"], values=["subject"], reason="同班存在不同科目")])
+        journal = Journal(tmp_path / line)
+        model = CheckedModel(Fake(response), journal)
+        return run(bind(model, inv, {"T1": {}}, journal.capture, files=[file]))
+
+    assert attempt("A")["keys"] == ["class_id"]
+    with pytest.raises(NeedEvidence, match="第2行.*第4行"):
+        attempt("C")
+    assert Journal(tmp_path / "C").read("source-checks")[0]["hits"] == 1
+
+
+def test_evidence_follows_referenced_columns_with_no_historical_answers():
+    from bonus_agent.calculation_director import recall
+    memory = dict(pins={"inputs": {
+        "R1": dict(source="entry", row=2, text="工厂代号取入库表第七列的工厂，非填报工厂"),
+        "R2": dict(source="entry", row=4, text="员工工时从工时登记提取"),
+    }, "rates": {"R4": dict(source="policy", row=3, text="满足条件按8%")}})
+    packet = dict(bindings=[dict(file="entry", columns={"plant": [7, "text", "工厂"]})])
+    assert set(recall("physical_classification", memory, packet)) == {"R1", "R4"}
+    assert set(recall("physical_classification", memory, {})) == {"R4"}
+    assert "R1" not in recall("physical_classification", memory, dict(packet, clauses={"R1": memory["pins"]["inputs"]["R1"]}))
+    assert not recall("physical_classification", {}, packet)
+
+
+
 def material():
     inv = dict(scope={"period": "2040"},
                documents={"handbook": "按工厂汇总件数÷4，分成两档\n合格率档位为8%和35%\n"

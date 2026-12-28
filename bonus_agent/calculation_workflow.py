@@ -77,7 +77,7 @@ class Journal:
         if self.has(token) and self.has(name):
             meta, result = self.read(token), self.read(name)
             if (meta.get("input") == fingerprint(context) and meta.get("output") == fingerprint(result)
-                    and meta.get("contract") == CONTRACT_VERSION):
+                    and meta.get("contract") == self.contract(name)):
                 return result
         raise NeedEvidence(f"「{name}」的输入、审核或校验版本已变化，请重新核对此步骤。")
 
@@ -85,11 +85,15 @@ class Journal:
         edits = [v for k, v in self.revisions.items() if k == name or (k.endswith("-") and name.startswith(k))]
         return [context, edits] if edits else context
 
+    @staticmethod
+    def contract(name):
+        return "source" if name in {"inventory", "sources", "measured"} else CONTRACT_VERSION
+
     async def step(self, name, context, func):
         context = self.context(name, context)
         tag = fingerprint(context)
         token = name + "-checkpoint"
-        contract = "source" if name in {"inventory", "sources", "measured"} else CONTRACT_VERSION
+        contract = self.contract(name)
         if self.has(token):
             meta = self.read(token)
             if meta.get("input") == tag and self.has(name):
@@ -127,13 +131,20 @@ async def export(client, version, target):
     return sha
 
 
-async def bind(model, inv, sources, save):
+async def bind(model, inv, sources, save, *, files=()):
     info = packet(inv["scope"], inv)
     mission = getattr(model, "memory", {})
     info.update(goal=mission.get("purpose"), route=mission.get("route"),
                 observed_periods=period_context(inv))
     for i in range(3):
-        b = require_answer(await model.request("bind", BIND, info, maximum=9000))
+        prompt = BIND + """
+区分已发生的业务冲突与尚未验证的数据假设。对需要同组唯一、或同一行多个候选列只能有一个不同非空值的要求，
+用 checks 交给本机程序逐行验证，不要仅因摘要未展示全部行就提出假设题。只有真实疑义或无法验证的必要条件才写 issues。
+可选 checks 示例 [{"table":"表别名","group":["分组字段别名"],"values":["要检查的字段别名"],"reason":"若出现多个不同值对哪项计算有影响"}]。
+group 填 ["$row"] 可逐行核对多个 values 列。可选 blank 和 nonzero 均填同表字段别名数组，分别限制全部为空、全部非零。
+可选 equals 为字段别名到原始取值的映射，按字段类型精确筛选，例如限定期间。多期表查当期时必须限定范围。
+仅在制度确实要求唯一且本次需要该检查时填写。超出这些检查能力的实质疑义请明确提出。"""
+        b = require_answer(await model.request("bind", prompt, info, maximum=9000))
         save("bind-" + str(i), b)
         try:
             tables = data_bindings(b, sources)
@@ -144,6 +155,24 @@ async def bind(model, inv, sources, save):
             continue
         err = binding_facts(inv, b)
         save("binding-observations", dict(defects=err, periods=info["observed_periods"]))
+        if b.get("checks"):
+            from .calculation_materials import inspect_checks
+            try:
+                reports = inspect_checks(files, inv, b)
+            except NeedEvidence:
+                raise
+            except (KeyError, ValueError, ArithmeticError) as exc:
+                raise NeedEvidence(f"无法完整核实取数条件：{exc}") from exc
+            save("source-checks", reports)
+            issues = []
+            for report in reports:
+                if not report["hits"]:
+                    continue
+                sample = "，".join(f"{v['location']}第{v['column']}列为「{v['value'][:60]}」"
+                                   for v in report["examples"][0])
+                issues.append(f"{report['test']['reason']}。共 {report['hits']} 组，例如{sample}。")
+            if issues:
+                raise NeedEvidence("原表实际存在多个不同值，请确认这些记录如何处理。\n" + "\n".join(issues))
         # Tools that rebuild their own physical column contract should not
         # repair a disposable sketch. The actual binding is checked in that tool.
         if err and mission.get("route") != "fixed":
@@ -236,6 +265,10 @@ class Workflow:
             raise NeedEvidence("已补充口径。本版不能继续，请从更正后的材料重新核算。")
         return spec
 
+    def index_documents(self, inv):
+        from .calculation_director import evidence_index
+        self.model.documents = evidence_index(dict(documents=inv["documents"], sheets={}, scope={}))
+
     async def prepare(self, *, inputs_only=False):
         j = self.j
         spec = self.verify_sources()
@@ -253,6 +286,7 @@ class Workflow:
             j.put("complete_inventory", True)
         src = await j.step("sources", spec, lambda: import_sheets(self.client, self.files, inv))
         self.verify_sources()
+        self.index_documents(inv)
         from .calculation_sources import layout_source
         from .calculation_row_rules import grids, line_pairs, row_inputs
 
@@ -269,7 +303,8 @@ class Workflow:
         route = self.model.memory["route"]
         if route not in paths:
             raise NeedEvidence("当前数据粒度与核算计划不一致，请核对主表。")
-        raw = await j.step("binding", [spec, src, self.model.memory], lambda: bind(self.model, inv, src, j.capture))
+        raw = await j.step("binding", [spec, src, self.model.memory],
+                           lambda: bind(self.model, inv, src, j.capture, files=self.files))
         if route == "fixed":
             from .calculation_project import project_program
 
@@ -438,6 +473,13 @@ class Workflow:
         spec = self.verify_sources()
         apply_revision(self.model, self.j, route_history(self.j, spec))
         self.model.memory = self.j.checked("mission", spec)
+        self.model.documents = {}
+        if "evidence_hash" in self.model.memory:
+            from .calculation_director import evidence_index
+            inv = self.j.checked("inventory", spec)
+            if self.model.memory["evidence_hash"] != fingerprint(evidence_index(inv)):
+                raise NeedEvidence("计划中的规则原文与本次材料不一致，请重新核对取数依据。")
+            self.index_documents(inv)
         t = Journal(self.j.root / "basis")
         rec = t.read("basis")
         gate = self.j.checked("release-check", [spec, rec, t.read("current"), self.model.memory])

@@ -2,7 +2,17 @@
 
 在受信任的主机安装 `python -m pip install -e ".[agent,mcp]"`。原有独立网页继续使用 `bonus-agent serve`。只提供通用工具的服务使用 [bonus-mcp](bonus_mcp.md)，无需模型配置。需要让本机 Agent 编制时才使用下方命令。不要让两个服务占用同一监听端口。
 
-本机 Agent 读取用户选定的制度、业务表和答复，将必要内容交给配置中的 DeepSeek Flash 和 Pro。调用前确认材料可用于该接口，配置独立的模型密钥和环境变量 `BONUS_MCP_TOKEN`。密钥不放进清单、工作簿或聊天。账本、材料和输出目录仅向核算人员开放。一个工作目录只运行一个任务。
+本机 Agent 读取用户选定的制度、业务表和答复，将必要内容交给所选模型。默认使用 DeepSeek Flash 和 Pro。调用前确认材料可用于该接口，配置独立的模型密钥和环境变量 `BONUS_MCP_TOKEN`。密钥不放进清单、工作簿或聊天。账本、材料和输出目录仅向核算人员开放。一个工作目录只运行一个任务。
+
+## 本机使用 OpenAI
+
+在本机设置 `OPENAI_API_KEY` 或填写 `config/secrets.yaml` 的 `providers.openai.api_key`。命令增加 `--provider openai`，后续答复和确认也带上同一个参数。更换服务商时使用新的工作目录，避免复用其他模型的判断。MCP 服务无需保存 OpenAI 密钥。
+
+```bash
+bonus-calculate --provider openai --manifest batch/input.json --work work/openai-quarter --limit 500000
+```
+
+本机将编制请求交给 GPT-6.2 Sol，标为复核的请求（含规划和选表）交给 GPT-6.3 Astra。仅使用 OpenAI 官方 Responses API，设置 `store=false`，不自动切换到其他服务商。项目公式审核使用严格 JSON Schema，动态字段通过 JSON 对象和本地校验处理。预算累计输入与输出 token，包含推理用量，不是金额上限。收到未能核实用量的响应时保留预留并停止。
 
 ## 选择输入
 

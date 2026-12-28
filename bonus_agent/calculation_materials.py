@@ -84,6 +84,82 @@ def inventory(files, *, decorative=()):
     return dict(documents=docs, sheets=sheets)
 
 
+def inspect_checks(files, inventory, binding):
+    """Check proposed uniqueness assumptions on physical rows, never on samples."""
+    from bonus_core.calculator.tables import source_columns, value_of
+    from .calculation_run import NeedEvidence
+    from .calculation_contracts import check_probes
+
+    check_probes(binding)
+    sources = {Path(path).name: Path(path) for path in files}
+    cache = {}
+    reports = []
+    for test in binding.get("checks", []):
+        alias = test["table"]
+        table = binding["tables"][alias]
+        per_row = test["group"] == ["$row"]
+        names = set(test["values"] + test.get("blank", []) + test.get("nonzero", []))
+        names.update(test.get("equals", {}))
+        if not per_row:
+            names.update(test["group"])
+        observed = {}
+        eligible = scanned = 0
+        locations = []
+        for part in table.get("parts", [table]):
+            source = inventory["sheets"][part["source"]]
+            name, title = source["name"], source["sheet"]
+            if name not in cache:
+                raw = sources[name].read_bytes()
+                if hashlib.sha256(raw).hexdigest() != source["sha256"]:
+                    raise NeedEvidence(f"《{name}》已变更，不能沿用原检查范围。")
+                cache[name] = read_tables(name, raw)["sheets"]
+            rows = cache[name][title]
+            fields = {f: dict(column=part["fields"][f][0], kind=part["fields"][f][1]) for f in names}
+            start, end, cols = source_columns(alias, part, fields, rows)
+            equals = {f: value_of(value, fields[f]) for f, value in test.get("equals", {}).items()}
+            locations.append(dict(file=name, sheet=title, start=start, end=end, fields=fields))
+            for pos in range(start, end + 1):
+                scanned += 1
+                row = rows[pos-1]
+                if not any(x is not None and x != "" for x in row):
+                    continue
+                location = f"《{name}》{title} 第{pos}行"
+                def cell(f):
+                    raw = row[cols[f]] if cols[f] < len(row) else None
+                    if isinstance(raw, str):
+                        raw = raw.strip()
+                    if f in test.get("blank", []) and raw not in (None, "") and (
+                        not isinstance(raw, dict) or set(raw) == {"excel_ratio"}
+                    ):
+                        return True
+                    try:
+                        return value_of(raw, fields[f])
+                    except (ValueError, ArithmeticError) as exc:
+                        raise NeedEvidence(f"{location}第{cols[f]+1}列不能核实：{exc}") from exc
+
+                if any(cell(f) != value for f, value in equals.items()):
+                    continue
+                if any(cell(f) is not None for f in test.get("blank", [])):
+                    continue
+                if any(cell(f) == 0 for f in test.get("nonzero", [])):
+                    continue
+                if any(cell(f) is None for f in test.get("nonzero", [])):
+                    raise NeedEvidence(f"{location}非零筛选列缺值，无法判断是否计入。")
+                key = (part["source"], pos) if per_row else tuple(cell(f) for f in test["group"])
+                if None in key:
+                    raise NeedEvidence(f"{location}的分组键缺值，无法核实「{test['reason']}」。")
+                eligible += 1
+                seen = observed.setdefault(key, {})
+                for field in test["values"]:
+                    v = cell(field)
+                    if v is not None and len(seen) < 2:
+                        seen.setdefault(v, dict(location=location, column=cols[field]+1, value=str(v)))
+        hits = [list(seen.values()) for seen in observed.values() if len(seen) > 1]
+        reports.append(dict(test=test, sources=locations, scanned=scanned, eligible=eligible,
+                            groups=len(observed), hits=len(hits), examples=hits[:2]))
+    return reports
+
+
 async def import_sheets(client, files, inventory):
     by_name = {Path(p).name: Path(p) for p in files}
     seen = {}

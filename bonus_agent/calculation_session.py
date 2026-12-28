@@ -1,4 +1,4 @@
-"""Host-side opt-in DeepSeek adapter. A single ledger covers all runs in a campaign."""
+"""Host-side model adapters. A single ledger covers all runs in a campaign."""
 
 from __future__ import annotations
 
@@ -62,7 +62,9 @@ class Meter:
 
     def reserve(self, run, node, model, body):
         # One UTF-8 byte per token, plus envelope overhead and the full response allowance.
-        amount = len(body) + 2048 + json.loads(body)["max_tokens"]
+        spec = json.loads(body)
+        allowance = spec["max_tokens"] if "max_tokens" in spec else spec["max_output_tokens"]
+        amount = len(body) + 2048 + allowance
         with closing(self._open()) as c, c:
             c.execute("BEGIN IMMEDIATE")
             limit = c.execute("SELECT tokens FROM cap WHERE id=1").fetchone()[0]
@@ -104,22 +106,10 @@ class Meter:
         return used
 
 
-class DeepSeekSession:
-    """No SDK retries or third-party fallbacks. Model config stays on the host."""
+class ModelSession:
+    """Shared host budget, interrupt and format recovery policy."""
 
-    def __init__(self, meter, run, config, *, on_tick=None, stop=None, retry_format_once=False):
-        from bonus_agent.llm import LLM
-
-        flash = LLM.from_config("deepseek-flash", config, "deepseek-v4-pro")
-        self.models = (flash, flash.checker_llm)
-        for model, expected in zip(self.models, ("deepseek-flash", "deepseek-v4-pro")):
-            if (
-                not model
-                or model.model != expected
-                or model.base_url.rstrip("/") != "https://api.deepseek.com/v1"
-                or not model.api_key
-            ):
-                raise SessionStop("请核对本机 DeepSeek 接口与模型配置。")
+    def __init__(self, meter, run, *, on_tick=None, stop=None, retry_format_once=False):
         self.meter = meter
         self.run = run
         self.on_tick = on_tick or (lambda **kwargs: None)
@@ -144,6 +134,25 @@ class DeepSeekSession:
                 self.on_tick(
                     node=node, event="format_correction", attempt=attempt + 1, error=type(exc).__name__
                 )
+
+
+class DeepSeekSession(ModelSession):
+    """No SDK retries or third-party fallbacks. Model config stays on the host."""
+
+    def __init__(self, meter, run, config, *, on_tick=None, stop=None, retry_format_once=False):
+        from bonus_agent.llm import LLM
+
+        flash = LLM.from_config("deepseek-flash", config, "deepseek-v4-pro")
+        self.models = (flash, flash.checker_llm)
+        for model, expected in zip(self.models, ("deepseek-flash", "deepseek-v4-pro")):
+            if (
+                not model
+                or model.model != expected
+                or model.base_url.rstrip("/") != "https://api.deepseek.com/v1"
+                or not model.api_key
+            ):
+                raise SessionStop("请核对本机 DeepSeek 接口与模型配置。")
+        super().__init__(meter, run, on_tick=on_tick, stop=stop, retry_format_once=retry_format_once)
 
     async def _once(self, node, instruction, packet, review, maximum, think):
         import httpx
