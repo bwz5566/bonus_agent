@@ -54,6 +54,8 @@ class InquiryQuestion(NeedEvidence):
         super().__init__(question)
         self.trace = dict(reply=reply, observations=packet["observations"],
                           evidence=packet["evidence"], previous=packet["previous"])
+        if packet.get("page_refs"):
+            self.trace["page_refs"]=packet["page_refs"]
 
 
 def inquiry_question(reply):
@@ -67,6 +69,24 @@ def inquiry_question(reply):
     else:
         return None
     return text if isinstance(text,str) and text.strip() else None
+
+
+_OLD_READ_ERROR = "请选择尚未读取的材料页。"
+
+
+def resolve_pages(catalog, ids):
+    """Resolve stable page IDs or exact passage IDs. Never drop missing items."""
+    _require(isinstance(ids,list) and ids and all(isinstance(k,str) for k in ids),
+             "请使用原件目录里的页号列表。")
+    by_ref={ref:page for page,rows in catalog.items() for ref in rows}
+    result=[]
+    for k in ids:
+        page=k if k in catalog else by_ref.get(k)
+        if page is None:
+            raise NeedEvidence(f"本案原件目录里找不到编号 {k[:60]}。请核对原文目录及段落编号。")
+        if page not in result:
+            result.append(page)
+    return result
 
 
 def _pages(data):
@@ -153,6 +173,10 @@ async def research(host, once, binding, stage, item, key, seed=None, *, defer=Fa
     inv, j = host.inventory, host.journal
     tag = "probe-" + fingerprint([key, stage, binding, item])
     catalog = pages(evidence_index(inv))
+    page_refs={}
+    # An older request can have a subsequent saved reply bound to the old
+    # rejection text. Preserve the original packet until its checkpoint verifies.
+    saved_feedback=j.read(tag+"-feedback") if j.has(tag+"-feedback") else []
     shown = review_evidence(host, inv, str(item), 16, stage=stage)
     schema = review_bindings(inv, binding) if binding else {}
     read = source_reader(host.original_files, inv)
@@ -204,11 +228,19 @@ async def research(host, once, binding, stage, item, key, seed=None, *, defer=Fa
             record(read_fragment(payloads,ident,number,host=host,packet=execution),owner)
         elif action == "read":
             ids=proposal.get("pages")
-            _require(isinstance(ids,list) and ids and all(isinstance(k,str) and k in unread for k in ids),
-                     "请选择尚未读取的材料页。")
-            for page in ids:
+            old=dict(rejected=proposal,error=_OLD_READ_ERROR,by=owner)
+            if (saved_feedback[:len(history)+1]==history+[old]
+                    and j.has(tag+f"-{step+1}-inquiry_decide-checkpoint")):
+                raise NeedEvidence(_OLD_READ_ERROR)
+            selected=resolve_pages(catalog,ids)
+            repeat=any(k not in unread for k in ids)
+            for page in selected:
                 shown.update(catalog[page])
-            errors.clear()
+            if any(page in unread for page in selected):
+                errors.clear()
+            if repeat:
+                page_refs.update({p:list(catalog[p]) for p in selected})
+                notice("正在从本案原件重新提供已读内容，同批请求的未读内容也会一并核对。")
         else:
             inspect(proposal.get("query"),owner)
 
@@ -229,9 +261,22 @@ async def research(host, once, binding, stage, item, key, seed=None, *, defer=Fa
         # Only an intermediate fact request may return to its issuer. Direct
         # objections, unresolved tool errors and independent vetoes stay open.
         question=inquiry_question(answer)
-        if (execution is not None and not review and not errors and rejected_at is None
+        if (execution is not None and not review and rejected_at is None
                 and question and getattr(host.model,"agent_led",False)):
-            raise InquiryQuestion(question, packet, answer)
+            if not errors:
+                raise InquiryQuestion(question, packet, answer)
+            if (errors=={fingerprint([owner,_OLD_READ_ERROR])} and history
+                    and history[-1].get("error")==_OLD_READ_ERROR):
+                # The old "ask" reply and its parent have now been replayed.
+                # Read every requested page from this inventory, not the old text.
+                rejected=history[-1]["rejected"]
+                selected=resolve_pages(catalog,rejected.get("pages"))
+                restored=dict(packet["evidence"])
+                for page in selected:
+                    restored.update(catalog[page])
+                reads={p:list(catalog[p]) for p in selected}
+                notice("已核对旧版未返回的原件页，交回发起方重新判断。")
+                raise InquiryQuestion(question,dict(packet,evidence=restored,page_refs=reads),answer)
         _require(_ok(answer), message(answer))
         return answer
 
@@ -249,6 +294,9 @@ async def research(host, once, binding, stage, item, key, seed=None, *, defer=Fa
                       scope=inv.get("scope", {}), evidence=dict(shown), sources=schema,
                       primary=binding.get("primary"), keys=binding.get("keys"),
                       observations=list(observed), previous=history[-4:], unread=unread)
+        if page_refs:
+            packet["page_refs"]=dict(page_refs)
+            page_refs.clear()
         review = reviewing is not None
         owner = "独立审核" if review else "编制"
         if review:
@@ -273,7 +321,11 @@ async def research(host, once, binding, stage, item, key, seed=None, *, defer=Fa
         action = proposal.get("decision") or proposal.get("action")
         if action == "ask":
             raise NeedEvidence(message(proposal))
-        signature = fingerprint([owner, proposal, sorted(shown), observed])
+        identity=proposal
+        if action=="read" and isinstance(proposal.get("pages"),list) and all(
+                isinstance(k,str) and k in catalog for k in proposal["pages"]):
+            identity=dict(action="read",pages=sorted(set(proposal["pages"])))
+        signature = fingerprint([owner, identity, sorted(shown), observed])
         _require(signature not in tried, "同一证据下重复了相同方案，已停止。" + message(proposal))
         tried.add(signature)
         try:

@@ -999,6 +999,83 @@ def form_case(tmp_path, *answers):
     return host,a
 
 
+@pytest.mark.parametrize("ids",[["P1"],["P1","P1"],["R5"]])
+def test_delegated_repeat_read_not_a_failed_lookup(tmp_path,ids):
+    host,a=form_case(tmp_path,dict(evidence_request=dict(reason="工单月份")),
+                     dict(action="read",pages=ids),dict(action="ask",reason=ASK_FORM["question"]),SOLVE_FORM)
+    assert asyncio.run(host.model.request("line_grouping","核对归属",{},review=True))==SOLVE_FORM["response"]
+    assert not a.calls[2][1]["previous"]
+    assert "R5" in a.calls[2][1]["page_refs"]["P1"] and "R5" in a.calls[2][1]["evidence"]
+    assert len(a.calls)==4 and not host.j.has("interaction")
+
+
+def test_mixed_seen_and_new_page_preserves_each_source():
+    from bonus_agent.calculation_research import resolve_pages
+    catalog={"P1":{"R1":{"source":"甲"}},"P2":{"R2":{"source":"乙"}}}
+    assert resolve_pages(catalog,["P1","P2","R2"])==["P1","P2"]
+    with pytest.raises(NeedEvidence,match="P404"):
+        resolve_pages(catalog,["P1","P404"])
+    with pytest.raises(NeedEvidence):
+        resolve_pages(catalog,[])
+
+
+def test_repeated_reads_cannot_loop_by_changing_reason(tmp_path):
+    from bonus_agent.calculation_dialog import WaitingForUser
+    host,a=form_case(tmp_path,dict(evidence_request=dict(reason="确认适用月份")),
+                     dict(action="read",pages=["P1"],reason="第一次"),
+                     dict(action="read",pages=["P1","P1"],reason="更换表达"))
+    with pytest.raises(WaitingForUser) as stopped:
+        asyncio.run(host.model.request("line_grouping","查证",{},review=True))
+    assert "同一证据" in stopped.value.card["problem"]
+    assert len(a.calls)==3
+
+
+@pytest.mark.parametrize("page",["P1","P404"])
+def test_recover_legacy_page_rejection_only_after_resolving_original_ids(tmp_path,monkeypatch,page):
+    from bonus_agent.calculation_dialog import WaitingForUser
+    from bonus_agent import calculation_research as research
+    host,a=form_case(tmp_path,dict(evidence_request=dict(reason="原件说明")),
+                     dict(action="read",pages=[page]),dict(action="ask",reason=ASK_FORM["question"]),SOLVE_FORM)
+    def run():
+        return asyncio.run(host.model.request("line_grouping","查证",{},review=True))
+    def old(*args):
+        raise NeedEvidence("请选择尚未读取的材料页。")
+    with monkeypatch.context() as m:
+        m.setattr(research,"resolve_pages",old)
+        m.setattr(research,"inquiry_question",lambda x:None)
+        with pytest.raises(WaitingForUser) as stopped:
+            run()
+    card=stopped.value.card
+    assert len(a.calls)==3 and card["problem"]==ASK_FORM["question"]
+    host.recheck_sources(card["issue_id"])
+    if page=="P1":
+        assert run()==SOLVE_FORM["response"]
+        assert len(a.calls)==4 and a.calls[-1][0]=="line_grouping"
+        proof=a.calls[-1][1]["prior_checks"][0]["investigation_question"]
+        assert "R5" in proof["page_refs"][page] and "R5" in proof["evidence"]
+        assert not host.j.has("interaction")
+    else:
+        with pytest.raises(WaitingForUser):
+            run()
+        assert "P404" in host.model.form_status and len(a.calls)==3
+        assert host.j.read("interaction")==card
+    assert not list(host.j.root.glob("reply-*"))
+
+
+@pytest.mark.parametrize("broken",["page","script"])
+def test_invalid_page_or_unresolved_script_is_not_evidence(tmp_path,broken):
+    from bonus_agent.calculation_dialog import WaitingForUser
+    request=(dict(action="read",pages=["P1","P404"]) if broken=="page"
+             else dict(action="python",code="result=rows('nonexistent')"))
+    host,a=form_case(tmp_path,dict(evidence_request=dict(reason="确认适用月份")),request,
+                     dict(action="read",pages=["P1"]),dict(action="ask",reason=ASK_FORM["question"]))
+    with pytest.raises(WaitingForUser):
+        asyncio.run(host.model.request("line_grouping","查证",{},review=True))
+    assert len(a.calls)==4 and not list(host.j.root.glob("form-evidence*"))
+    if broken=="page":
+        assert "P404" in a.calls[2][1]["previous"][0]["error"]
+
+
 @pytest.mark.parametrize("review", [False,True])
 @pytest.mark.parametrize("question", [ASK_FORM,dict(action="ask",reason=ASK_FORM["question"])])
 def test_delegated_filled_exchange_returns_to_original_caller(tmp_path,review,question):
