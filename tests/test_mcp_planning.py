@@ -205,8 +205,11 @@ def test_planner_preserves_first_question_across_unrelated_pivots_and_sends_only
             assert i >= 3 and "ask_user" in offered
             context = host.dump(request["input"])
             assert "夜间往返需要核实" in context and "请保留班次说明" in context
-            result = json.loads(state["history"][-1]["output"])["result_id"]
-            output = [tool("ask_user", questions=[NIGHT, RATE]), tool("bonus_export", result_id=result)]
+            assert "bonus_export" not in offered  # intermediate quantity is not the fee
+            output = [
+                tool("ask_user", questions=[NIGHT, RATE]),
+                tool("bonus_draft", revision=state["inputs"]["revision"], execute=True),
+            ]
         elif not list(work.glob("*.xlsx")):
             prior = json.loads(state["history"][-1]["output"]) if "output" in state["history"][-1] else {}
             if prior.get("total") == "16.00":
@@ -230,6 +233,7 @@ def test_planner_preserves_first_question_across_unrelated_pivots_and_sends_only
     asyncio.run(host.run(args))
     state = json.loads((work / "chat.json").read_bytes())
     assert state["pending"] and len(state["discussions"][0]["questions"]) == 2
+    assert json.loads(state["history"][-2]["output"])["status"] == "invalid"
     assert not list(work.glob("*.xlsx"))
     assert state["synced"] == len(state["history"])
     args.files = args.request = None

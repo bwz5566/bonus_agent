@@ -13,6 +13,7 @@ def test_unclassified_subtotal_and_mislinked_result_cannot_be_reported_as_verifi
     header = send(calc, "mileage.csv", b"day,qty\n2030-10-02,8\n")["source_id"]
     origin = calc.call("bonus_draft", sources={"S1": header})["revision"]
     patch = calc.call("bonus_capabilities")["workpaper"]["example"]
+    patch.pop("target", None)  # pre-target client wrote this snapshot
     patch["amount"] = "qty"
     before = calc.call("bonus_draft", revision=origin, patch=patch, execute=True)
     target = calc.call("bonus_draft", revision=before["revision"], patch={"target": "pay"}, execute=True)
@@ -28,7 +29,11 @@ def test_unclassified_subtotal_and_mislinked_result_cannot_be_reported_as_verifi
             events=pair("go", "bonus_draft", {"revision": origin, "execute": True}, **r),
         )
 
-    assert observe(before)["outcome"]["stage"] == "identify"
+    legacy = observe(before)
+    assert legacy["outcome"]["stage"] == "identify"
+    assert legacy["outcome"]["trial_id"] == before["result_id"]
+    assert legacy["current_result"] is None
+    assert "bonus_export" not in legacy["allowed"] and "bonus_rollup" in legacy["allowed"]
     mid = observe(target)
     assert mid["outcome"]["trial_id"] == target["result_id"]
     assert mid["current_result"] is None and "bonus_export" not in mid["allowed"]
@@ -54,6 +59,36 @@ def test_repeated_input_stops_only_identical_dead_ends():
     assert not Memory(h).repeat_failure()
     h += [host.message("user", "已核对原件")]
     assert not Memory(h).repeat_failure()
+
+
+def test_question_takes_priority_even_when_a_real_export_was_available():
+    state = {"history": []}
+    asks = {"questions": [{"source": "运单", "question": "是否计返程？", "impact": "去程1次，往返2次"}]}
+    host.pause_for_user(
+        state,
+        {"revision": "v", "current_result": "r"},
+        [pair("q", "ask_user", asks)[0], pair("x", "bonus_export", {"result_id": "r"})[0]],
+        [],
+    )
+    assert state["pending"] and state["discussions"][-1]["questions"] == asks["questions"]
+    assert state["history"][-2]["call_id"] == "x" and '"invalid"' in state["history"][-2]["output"]
+
+
+def test_observation_delta_changes_with_physical_evidence_not_request_spelling():
+    from tests.test_tool_memory import page
+
+    known = [[1, "标准甲"], [2, "标准乙"]]
+    h = [host.message("user", "核算工时")] + page("one", "work", known, limit=2)
+    h += page("repeat", "work", known[1:], offset=1, limit=5)
+    view = planning.Memory(h).lookups
+    assert view[-1]["added"] == 0 and view[-1]["overlap"] == 1
+    h += page("partial", "work", known[1:] + [[3, "标准乙"]], offset=1, limit=10)
+    h += page("another", "other", known, limit=2)
+    view = planning.Memory(h).lookups
+    assert view[-2]["added"] == 1 and view[-2]["overlap"] == 1
+    assert view[-1]["added"] == 2 and view[-1]["overlap"] == 0
+    h += [host.message("user", "改成按里程")]
+    assert not planning.Memory(h).lookups
 
 
 def test_later_checks_do_not_lose_the_current_attachment():
@@ -197,6 +232,34 @@ def test_technical_text_or_unverified_claim_is_not_a_question(tmp_path):
         host.finish_text(state, {"revision": "abc", "current_result": None}, [text], tmp_path)
         assert not state["pending"] and not state.get("discussions")
         assert state["status"] == "incomplete"
+
+
+def test_brief_reuses_only_visible_identical_blocks_from_same_document(calc):
+    a = send(calc, "new.md", "同一用语\n工时费标准每小时三元\n同一用语".encode())
+    b = send(calc, "old.md", "同一用语\n工时费标准每小时四元".encode())
+    rev = calc.call("bonus_draft", sources={"A": a["source_id"], "B": b["source_id"]})["revision"]
+    args = dict(revision=rev, source="A", limit=2)
+    receipt = calc.call("bonus_source", **args)
+    params = dict(revision=rev, goal="核算工时费", view="agent", available=["bonus_source", "bonus_draft"])
+
+    def turn():
+        batch = pair("r", "bonus_source", args)
+        batch[-1]["output"] = host.dump(receipt)
+        return batch
+
+    events = turn()
+    frame = calc.call("bonus_plan", events=events, **params)
+    text = host.dump(frame["context"])
+    assert text.count("工时费标准每小时三元") == 1
+    assert text.count("同一用语") == 3 and text.count("工时费标准每小时四元") == 1
+    assert frame["trace"]["coverage"] == {"A": "complete", "B": "complete"}
+    receipt["items"][1][2] = "另一种说法"
+    other = calc.call("bonus_plan", events=turn(), **params)
+    assert "工时费标准每小时三元" in host.dump(other["context"])
+    more = events + pair("extra", "bonus_read", {}, result_id="x", unrelated=" " * 35000)
+    short = calc.call("bonus_plan", events=more, **params)
+    assert host.dump(short["context"]).count("工时费标准每小时三元") == 1
+    assert host.dump(short["context"]).count("同一用语") == 3
 
 
 def test_verified_local_attachment_is_required_for_completion(tmp_path):

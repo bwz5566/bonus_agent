@@ -144,6 +144,7 @@ class Memory:
         batch = []
         seen = set()
         self.turns = []
+        self.lookups = deque(maxlen=8)
         self.batch_signatures = []
         self.decisions = Decisions()
         for pos, item in enumerate(history):
@@ -152,6 +153,7 @@ class Memory:
                 if item.get("role") == "user":
                     self.last_user = pos
                     self.turns.clear()
+                    self.lookups.clear()
                     self.batch_signatures.clear()
                     self.decisions.reply(pos)
                 continue
@@ -178,6 +180,21 @@ class Memory:
                 new_page = False
                 for receipt in batch:
                     keys = {hashlib.sha256(encode(f)).digest() for f in receipt.facts()}
+                    if receipt.writes and receipt.result.get("status") != "invalid":
+                        self.lookups.clear()
+                    elif keys and (
+                        receipt.name in READS or receipt.name in {"bonus_capabilities", "bonus_draft"}
+                    ):
+                        fresh = len((keys - seen) - facts)
+                        self.lookups.append(
+                            dict(
+                                tool=receipt.name,
+                                source=receipt.result.get("source"),
+                                sheet=receipt.result.get("sheet"),
+                                added=fresh,
+                                overlap=len(keys) - fresh,
+                            )
+                        )
                     if (
                         receipt.page
                         and receipt.result["items"]

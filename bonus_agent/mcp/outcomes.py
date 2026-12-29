@@ -4,6 +4,7 @@ No inference about which column, policy, date, rate or rounding choice is correc
 The calculation engine remains the sole authority on execution.
 """
 
+from collections import Counter
 from graphlib import CycleError, TopologicalSorter
 from bonus_agent.calculation_expression import metric_refs
 from .calculator import encode
@@ -76,8 +77,20 @@ def progress(draft, *, calculated=False, error=False):
     )
 
 
-def catalog(store, paper, limit=48000):
+def catalog(store, paper, limit=48000, *, visible_pages=()):
     """Preserve full small documents and numbered table headers. Never imply full coverage of samples."""
+    # Only subtract blocks actually visible in this exact view, never merely read in the past.
+    # The encoded block includes physical location, kind, and unmodified text or table cells.
+    visible = Counter(
+        (page["source"], page["source_id"], encode(row))
+        for page in visible_pages
+        if isinstance(page.get("source"), str)
+        and page["source"] in paper["sources"]
+        and paper["sources"][page["source"]] == page.get("source_id")
+        and page.get("status") != "invalid"
+        and not page.get("sheet")
+        for row in page["items"]
+    )
     budget = limit
     result = {}
     for code, sid in paper["sources"].items():
@@ -115,17 +128,25 @@ def catalog(store, paper, limit=48000):
             continue
         raw = store.source(paper["sources"][code])
         rows = []
-        used = 120
+        used = 180
+        reused = 0
         for block in raw["blocks"]:
-            used += len(encode(block)) + 1
+            key = (code, paper["sources"][code], encode(block))
+            if visible[key]:
+                reused += 1
+                visible[key] -= 1
+                continue
+            used += len(key[2]) + 1
             if used > budget:
                 break
             rows.append(block)
+        cursor = len(rows) + reused
         data = dict(
             text=rows,
-            complete=len(rows) == len(raw["blocks"]) and not raw["images"],
+            already_visible=reused,
+            complete=cursor == len(raw["blocks"]) and not raw["images"],
             image_count=len(raw["images"]),
-            next_offset=len(rows) if len(rows) < len(raw["blocks"]) else None,
+            next_offset=cursor if cursor < len(raw["blocks"]) else None,
         )
         result[code] = data
         budget -= len(encode(data)) + 16
