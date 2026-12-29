@@ -111,6 +111,46 @@ def inventory(files, *, decorative=()):
     return dict(documents=docs, sheets=sheets)
 
 
+def word_reader(files, refs, hashes):
+    """Read paragraph structure from the same bytes and block IDs as the inventory."""
+    from .calculation_run import NeedEvidence
+    sources={Path(p).name:Path(p) for p in files if Path(p).suffix.lower()==".docx"}
+    if not sources:
+        return None
+    cache={}
+
+    def read(ref):
+        if not isinstance(ref,str) or ref not in refs or refs[ref]["source"] not in sources:
+            raise ValueError("word 需要本案 Word 原文的 R 编号。")
+        row=refs[ref]
+        name=row["source"]
+        path=sources[name]
+        data=path.read_bytes()
+        sha=hashlib.sha256(data).hexdigest()
+        if sha!=hashes.get(name):
+            raise NeedEvidence(f"《{name}》已变更，不能沿用原件记录。")
+        if name not in cache:
+            facts={}
+            parsed=parse_docx(path,paragraph_facts=facts,source_bytes=data)
+            parsed.require_complete_structures()
+            index={}
+            offset=0
+            for k,block in enumerate(parsed.blocks,1):
+                if block.image or not block.text:
+                    continue
+                line=f"段{k} "+block.text.replace("\v"," ")
+                lines=line.splitlines()
+                if k in facts and len(lines)==1:
+                    index[offset+1]=dict(facts[k],text=line,document_checkboxes=facts["checkbox_count"])
+                offset+=len((line+"\n").splitlines())
+            cache[name]=index
+        record=cache[name].get(row["row"])
+        if not record or record["text"].strip()!=row["text"]:
+            raise ValueError(f"{ref} 不是可逐字核对的独立 Word 段落。请查阅对应原文或表格。")
+        return dict(record,source=name,sha256=sha,reference=ref)
+    return read
+
+
 def source_reader(files, inventory):
     """One verified workbook per original for a batch of physical checks."""
     from .calculation_run import NeedEvidence

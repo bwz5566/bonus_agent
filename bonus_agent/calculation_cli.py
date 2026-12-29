@@ -117,10 +117,10 @@ async def run(host, approved_id=None):
 
 
 def conversation(client, session, root, files, scope, decorative, *, issue=None, choice=None, note="", recheck=None,
-                 report_recheck=None, allocation_only=False):
+                 report_recheck=None, allocation_only=False, recheck_layout=False):
     """Walk operator-supplied revisions. Keep all versions on the original budget ledger."""
     if (bool(issue) != bool(choice) or (note and not choice) or sum(map(bool,(recheck,report_recheck,issue)))>1
-            or (allocation_only and choice!="amend")):
+            or (allocation_only and choice!="amend") or (recheck_layout and not recheck)):
         raise NeedEvidence("请同时提供本次待答复的 --issue 和 --choice。")
     folder = Path(root)
     host=None
@@ -136,7 +136,7 @@ def conversation(client, session, root, files, scope, decorative, *, issue=None,
                 host.recheck_report(report_recheck)
                 return host
             if recheck:
-                host.recheck_sources(recheck)
+                host.recheck_sources(recheck,recheck_layout=recheck_layout)
                 return host
             if not issue:
                 raise

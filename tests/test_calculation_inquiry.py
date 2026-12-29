@@ -1003,6 +1003,135 @@ FORM_DOUBT = dict(ask=True,ref="R5",quote="按实际签收月份",
                   reason="原答复没有区分分批签收。",missing="分两次签收的工单按哪次签收月份归属？")
 
 
+def word_case(tmp_path,*responses,box=None):
+    from docx import Document
+    from docx.oxml import parse_xml
+    from docx.oxml.ns import nsdecls
+    word=tmp_path/"跨季工单说明.docx"
+    document=Document()
+    for n,line in enumerate(FORM.splitlines(),1):
+        p=document.add_paragraph()
+        text=line.split(" ",1)[1]
+        if n==5 and box is not None:
+            p._p.append(parse_xml(f'<w:sdt {nsdecls("w","w14")}><w:sdtPr><w14:checkbox>'
+                f'<w14:checked w14:val="{box}"/></w14:checkbox></w:sdtPr>'
+                '<w:sdtContent><w:r><w:t>☑</w:t></w:r></w:sdtContent></w:sdt>'))
+        if n==6:
+            p._p.append(parse_xml(f'<w:sdt {nsdecls("w")}><w:sdtPr><w:text/></w:sdtPr>'
+                f'<w:sdtContent><w:r><w:t>{text}</w:t></w:r></w:sdtContent></w:sdt>'))
+        else:
+            p.add_run(text).bold=(n==5)
+    document.save(word)
+    actor=Script(*responses)
+    actor.agent_led=True
+    host=Workflow(None,actor,tmp_path/"journal",[word],{})
+    spec=host.identify()
+    async def scan():
+        return dict(inventory([word]),scope={})
+    host.index_documents(asyncio.run(host.j.step("inventory",spec,scan)))
+    return host, actor, word
+
+
+@pytest.mark.parametrize("review",[False,True])
+def test_word_structure_at_recheck_and_followup_python(tmp_path,review):
+    lookup=dict(evidence_request=dict(reason="答复与备选栏是否同属文本控件",
+                code="result=[word(k)['controls'] for k in ['R5','R6']]"))
+    host,a,_=word_case(tmp_path,ASK_FORM,lookup,SOLVE_FORM)
+    def run():
+        return asyncio.run(host.model.request("line_grouping","按工单汇总",{},review=review))
+    assert run()==SOLVE_FORM["response"]
+    layout=a.calls[1][1]["word_layout"]
+    assert layout["R5"]["controls"]==[] and layout["R5"]["bold_runs"]==1
+    assert layout["R6"]["controls"]==[dict(kind="text")]
+    assert "R7" not in layout and "R1" in layout
+    last=a.calls[2][1]["source_evidence"]["python"]
+    assert last["output"]==[[],[dict(kind="text")]]
+    assert [r["reference"] for r in last["reads"]]==["R5","R6"]
+    assert all(r["view"]=="word" and r["sha256"]==host.j.read("originals")["sha256"]["跨季工单说明.docx"]
+               for r in last["reads"])
+    assert run()==SOLVE_FORM["response"] and len(a.calls)==3
+    assert all(call[2]["review"]==review for call in a.calls)
+    assert not host.j.has("interaction") and not list(host.j.root.glob("reply-*"))
+
+
+@pytest.mark.parametrize("box,expected",[("1",True),("0",False),("weird",None)])
+def test_word_structure_reads_control_not_glyph(tmp_path,box,expected):
+    host,a,_=word_case(tmp_path,dict(evidence_request=dict(reason="读取控件",code="result=word('R5')")),
+                      SOLVE_FORM["response"],box=box)
+    asyncio.run(host.model.request("line_grouping","工单",{},review=True))
+    result=a.calls[1][1]["source_evidence"]["python"]["output"]
+    assert result["controls"]==[dict(kind="checkbox",checked=expected)]
+    assert "☑" in result["text"]
+
+
+def test_word_structure_immutable_and_rechecks_hash(tmp_path):
+    from bonus_agent.calculation_python import Inspector
+    host,_,path=word_case(tmp_path,box="1")
+    def run(code):
+        return Inspector(host.model.inventory,{},None,word=host.model.word).run(code)
+    for code in ("result=word('../outside.docx')","result=word('R55')",
+                 "x=word('R5'); x['controls'][0]['checked']=False; result=x"):
+        with pytest.raises(NeedEvidence):
+            run(code)
+    assert run("result=word('R5')['controls'][0]['checked']")["output"] is True
+    path.write_bytes(path.read_bytes()+b"modified")
+    with pytest.raises(NeedEvidence,match="已变更"):
+        run("result=word('R5')")
+
+
+def test_word_structure_disagreement_does_not_resolve_question(tmp_path):
+    from bonus_agent.calculation_dialog import WaitingForUser
+    host,a,_=word_case(tmp_path,ASK_FORM,dict(SOLVE_FORM,resolution=dict(
+        SOLVE_FORM["resolution"],quote="☑按实际签收月份")),box="0")
+    with pytest.raises(WaitingForUser) as stopped:
+        asyncio.run(host.model.request("line_grouping","工单",{},review=True))
+    assert len(a.calls)==1
+    assert "控件" in stopped.value.card["message"] and not list(host.j.root.glob("reply-*"))
+
+
+@pytest.mark.parametrize("change",["accepted","declined","tampered","followup","objection","changed_file","interrupted"])
+def test_word_structure_only_by_explicit_request_once(tmp_path,monkeypatch,change):
+    from bonus_agent import calculation_inquiry as inquiry
+    from bonus_agent.calculation_dialog import WaitingForUser
+    old=FORM_DOUBT if change=="objection" else dict(ask=True)
+    new={"declined":FORM_DOUBT,"followup":dict(evidence_request=dict(
+         reason="再查一次",code="result=word('R1')"))}.get(change,SOLVE_FORM)
+    host,a,path=word_case(tmp_path,ASK_FORM,old,new)
+    def run():
+        return asyncio.run(host.model.request("line_grouping","工单",{},review=True))
+    with monkeypatch.context() as m:
+        m.setattr(inquiry,"FORM_CLARIFY",inquiry.LEGACY_ASK)
+        m.setattr(host.model,"word",None)
+        with pytest.raises(WaitingForUser) as stopped:
+            run()
+    card=stopped.value.card
+    issue=card["issue_id"]
+    host.recheck_sources(issue)
+    with pytest.raises(WaitingForUser):
+        run()
+    assert len(a.calls)==2
+    host.recheck_sources(issue,recheck_layout=True)
+    saved=next(host.j.root.glob("form-evidence-*-checkpoint.json")).stem.removesuffix("-checkpoint")
+    if change=="tampered":
+        host.j.put(saved,dict(ask=False))
+    if change=="interrupted":
+        host.j.put(saved.replace("form-evidence-","form-layout-")+"-requested",dict(issue=issue))
+    if change=="changed_file":
+        path.write_bytes(path.read_bytes()+b"changed")
+    if change=="accepted":
+        assert run()==SOLVE_FORM["response"] and run()==SOLVE_FORM["response"]
+        assert host.j.read("archived-"+issue)==card
+        assert len(a.calls)==3 and a.calls[2][1]["previous_review"]==old
+        assert a.calls[2][1]["word_layout"]["R5"]["document_checkboxes"]==0
+    else:
+        for _ in range(2):
+            with pytest.raises(WaitingForUser):
+                run()
+        assert host.j.read("interaction")==card
+        assert len(a.calls)==(3 if change in ("declined","followup") else 2)
+    assert not host.j.has("reply-"+issue) and not host.j.has("local-confirmation")
+
+
 @pytest.mark.parametrize("review", [False, True])
 def test_form_doubt_shows_evidence_and_keeps_original_card(tmp_path,review):
     from bonus_agent.calculation_dialog import WaitingForUser

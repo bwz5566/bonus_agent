@@ -63,15 +63,48 @@ def md_table(rows: list[list]) -> str:
     return "\n".join(lines)
 
 
-def parse_docx(path: Path, *, reader_version=CURRENT_SOURCE_READER) -> ParsedDoc:
+def parse_docx(path: Path, *, reader_version=CURRENT_SOURCE_READER, paragraph_facts=None, source_bytes=None) -> ParsedDoc:
+    import io
     import docx
     from docx.oxml.ns import qn
 
-    d = docx.Document(str(path))
+    d = docx.Document(str(path) if source_bytes is None else io.BytesIO(source_bytes))
     out = ParsedDoc(path.name)
     strict=reader_version==CURRENT_SOURCE_READER
     if reader_version not in (CURRENT_SOURCE_READER,LEGACY_SOURCE_READER):raise ValueError('不支持的原件读取版本')
     original_locations={};seen_paragraphs=set();seen_tables=set();seen_images=set();issue_keys=set()
+    before_flatten={}
+
+    def direct_facts(p):
+        # Raw properties only. Absence of a checkbox or direct formatting
+        # cannot decide whether a line is a business answer.
+        def flag(el):
+            if el is None:
+                return None
+            v=next((value for key,value in el.attrib.items() if key.endswith('}val')),None)
+            if v in ('true','1','on'):
+                return True
+            if v in ('false','0','off'):
+                return False
+            return None
+        controls=[]
+        for sdt in p.iter(qn('w:sdt')):
+            props=sdt.find(qn('w:sdtPr'))
+            if props is None:
+                continue
+            check=props.find(qn('w14:checkbox'))
+            if check is not None:
+                controls.append(dict(kind="checkbox",checked=flag(check.find(qn("w14:checked")))))
+            elif props.find(qn('w:text')) is not None:
+                controls.append(dict(kind="text"))
+            else:
+                controls.append(dict(kind="other"))
+        for check in p.iter(qn('w:checkBox')):
+            controls.append(dict(kind="checkbox",checked=flag(check.find(qn('w:checked')))))
+        runs=[r for r in p.iter(qn('w:r')) if any(t.text for t in r.iter(qn('w:t')))]
+        bold=[r.find(qn('w:rPr')+'/'+qn('w:b')) for r in runs]
+        return dict(controls=controls,text_runs=len(runs),
+                    bold_runs=sum(b is not None and (not b.attrib or flag(b) is True) for b in bold))
     def physical_location(el):
         return original_locations.get(el) or el.getroottree().getpath(el)
     def issue(el,reason,where=None):
@@ -128,6 +161,8 @@ def parse_docx(path: Path, *, reader_version=CURRENT_SOURCE_READER) -> ParsedDoc
             style = (p.style.name or "") if p.style is not None else ""
             prefix = "#" * int(style[-1]) + " " if style.startswith("Heading") and style[-1:].isdigit() else ""
             out.blocks.append(Block(path.name, None, "text", prefix + txt, where=where))
+            if paragraph_facts is not None and el in before_flatten:
+                paragraph_facts[len(out.blocks)]=before_flatten[el]
         pictures(el, parent, where)
 
     def walk_cell(tc, parent, where, *, emit_text):
@@ -172,6 +207,12 @@ def parse_docx(path: Path, *, reader_version=CURRENT_SOURCE_READER) -> ParsedDoc
                     issue(node,'Word存在尚未明确接受/拒绝的修订；不能自行决定有效制度版本')
                 elif node.tag in (qn('w:altChunk'),qn('w:object'),qn('w:footnoteReference'),qn('w:endnoteReference')):
                     issue(node,'Word含需展开的嵌入材料、对象或脚注；请提供可核对的完整原件')
+            if paragraph_facts is not None:
+                paragraph_facts["checkbox_count"]=(paragraph_facts.get("checkbox_count",0)
+                    +sum(1 for node in root.iter() if node.tag in (qn("w14:checkbox"),qn("w:checkBox"))))
+                for p in root.iter(qn('w:p')):
+                    if not any(a.tag==qn('w:sdt') for a in p.iterancestors()):
+                        before_flatten[p]=direct_facts(p)
             flatten_visible_controls(root)
         for i,el in enumerate(root.iterchildren(),1):
             if el.tag==qn('w:p'):

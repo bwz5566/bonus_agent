@@ -170,6 +170,40 @@ def _pending_form_reason(form, result):
     return source+"复查未取得可核实的引文和完整说明，尚未采用新结论。"
 
 
+def _word_layout(host,form):
+    """Facts about the identified passage only. Never infer intent from style."""
+    word=getattr(host,"word",None)
+    if not word or not form["source"].lower().endswith(".docx"):
+        return {}
+    layout={}
+    for ref in {**form["instructions"],**form["passage"]}:
+        try:
+            row=word(ref)
+        except NeedEvidence:
+            raise
+        except ValueError:
+            # Tables, multiline and unsupported containers have no paragraph proof.
+            continue
+        layout[ref]={k:row[k] for k in ("controls","text_runs","bold_runs","document_checkboxes")}
+    return layout
+
+
+def _control_problem(form,layout):
+    for ref,meta in layout.items():
+        if ref not in form["passage"]:
+            continue
+        boxes=[c["checked"] for c in meta["controls"] if c["kind"]=="checkbox"]
+        if not boxes:
+            continue
+        text=form["passage"][ref]
+        checked=boxes==[True]
+        if (len(boxes)!=1 or boxes[0] is None or checked!=(ref==form["answer_ref"])
+                or (checked and any(v in text for v in ("☐","□")))
+                or (not checked and any(v in text for v in ("☑","✅")))):
+            return f"《{form['source']}》的「{text}」中，复选框控件状态与可见答复无法相互核实，请确认实际选择。"
+    return ""
+
+
 async def reread_form(host, once, node, instruction, packet, raw, request_id, options, checks):
     """The original caller must prove applicability and still pass its full task contract."""
     from .calculation_contracts import InvalidReply, validate
@@ -205,22 +239,68 @@ forms 是可能相关的原题、同一材料的填写说明和完整题段，�
         guidance += (" investigation_question 是查证助手提出的疑问，保留原始读取结果。请对照原件作答说明、原题、全部选项和实际填写内容，"
                    "逐项验证委托查证的问题。不得把提问、推测或缺少勾选当作答复。证据仍不完整或相互冲突时返回 ask。")
     prompt=instruction+guidance
+    form=forms[0]
+    layout=_word_layout(host,form)
+    conflict=_control_problem(form,layout)
+    if conflict:
+        host.form_status=conflict
+        return raw
+    record=label
+    legacy=host.journal.has(label) or host.journal.has(label+"-checkpoint")
+    explicit=bool(host.checking_form() and host.recheck_layout)
+    if explicit:
+        _require(legacy and form["answer_ref"] in layout,
+                 "找不到旧复查记录或当前答复的段落结构。未发送请求。")
+        # Only a verified, reasonless legacy ask is eligible. Never ask again
+        # to overturn a real objection, or if the earlier response was invalid.
+        old_prompt=instruction+guidance.replace(FORM_CLARIFY,LEGACY_ASK,1)
+        old=host.journal.checked(label,[old_prompt,task,options])
+        _require(isinstance(old,dict) and set(old)=={"ask"} and old["ask"] is True,
+                 "旧复查另有结论或异议，不能按未提供结构处理。未发送请求。")
+        task=dict(task,previous_review=old)
+    if layout and (explicit or not legacy):
+        from .calculation_python import WORD_HELP
+        # A separate namespace preserves the original replay contract, including
+        # an unresolved legacy review, without treating it as a new assignment.
+        record="form-layout-"+request_id
+        task=dict(task,word_layout=layout)
+        prompt+=(" word_layout 仅记录可逐段对照的原件结构，未列出的行没有结构证据。"
+                 "document_checkboxes 是整份 Word 的复选框控件总数，controls 是该段内实际控件，"
+                 "kind=text 为文字控件，checkbox 的 checked 为原始状态，空列表表示该段内未见控件。"
+                 "text_runs 和 bold_runs 分别是有文字的片段数和其中直接加粗的片段数。"
+                 "请结合填写说明、原文和控件判断。缺少控件、加粗或占位本身都不能证明作答或未作答。")
+        if explicit:
+            prompt+=" 上次只留下待确认标记。本次只补核结构，若仍有疑问请保留并说明，不再请求查证。"
+        else:
+            prompt+=" 若还需查证，可单独返回 evidence_request 的 reason 和 code，赋值 result。"+WORD_HELP
     host.form_status=f"已回读 {len(checks)} 条查证记录，正在核实原题。"
     async def check():
+        if explicit:
+            _require(host.checking_form() and not host.journal.has(record+"-requested"),
+                     "当前问题已经发起过结构复查或已变化，未重复请求。")
+            host.journal.put(record+"-requested",dict(issue=host.form_retry["issue_id"],
+                                                       input=fingerprint(context)))
         if host.dialogue:
             host.dialogue.announce("原件答复复查","发现相关原题和填写记录，正在核对作答方式及适用范围。")
         return await once(node,prompt,task,**options)
     context=[prompt,task,options]
-    if host.journal.has(label) or host.journal.has(label+"-checkpoint"):
+    if host.journal.has(record) or host.journal.has(record+"-checkpoint"):
         # A prompt upgrade is not permission to pay for another recheck. Both
         # formats must match the original task, options, output and contract.
         try:
-            result=host.journal.checked(label,context)
+            result=host.journal.checked(record,context)
         except NeedEvidence:
+            if record!=label:
+                raise
             previous=instruction+guidance.replace(FORM_CLARIFY,LEGACY_ASK,1)
             result=host.journal.checked(label,[previous,task,options])
     else:
-        result = await host.journal.step(label,context,check)
+        result = await host.journal.step(record,context,check)
+    if record!=label and not explicit and isinstance(result,dict) and set(result)=={"evidence_request"}:
+        followups=[]
+        result=await supplement(host,once,node,prompt,task,result,fingerprint([record,context]),options,
+                                checks=followups,script_only=True)
+        task=dict(task,followups=followups)
     if not isinstance(result,dict) or set(result)!={"resolution","response"}:
         host.form_status=_pending_form_reason(forms[0],result)
         return raw
@@ -665,13 +745,16 @@ async def clarify_report(host, once, node, packet, raw, request_id, options):
     return raw
 
 
-async def supplement(host, once, node, instruction, packet, raw, request_id, options, *, checks=None):
+async def supplement(host, once, node, instruction, packet, raw, request_id, options, *, checks=None,script_only=False):
     """Return each new finding to the original caller, preserving earlier evidence."""
     from .calculation_run import fingerprint
     from itertools import count
     seen, earlier, payloads = set(), [], {}
     for step in count():
         req=raw["evidence_request"]
+        if script_only:
+            _require(isinstance(req,dict) and set(req) in ({"reason","code"},{"reason","payload_id","page"}),
+                     "原题复查只允许直接查证或读取查证结果分页，其他疑问仍需本人确认。")
         sig=fingerprint({k:v for k,v in req.items() if k!="reason"}
                         if isinstance(req,dict) and ("code" in req or "payload_id" in req) else raw)
         if sig in seen and (getattr(host,"report",None) or getattr(host,"selection",None)):
@@ -720,6 +803,7 @@ async def _supplement(host,once,node,instruction,packet,raw,request_id,options,e
         owner="独立审核" if options.get("review") else "编制"
         if "code" in req:
             inspector=Inspector(host.inventory,host.binding or {},source_reader(host.original_files or [],host.inventory),
+                                word=getattr(host,"word",None),
                                 execution=packet,report=getattr(host,"report",None),selection=getattr(host,"selection",None))
             try:
                 report=inspector.run(req["code"])
@@ -734,8 +818,10 @@ async def _supplement(host,once,node,instruction,packet,raw,request_id,options,e
                 evidence["python"]=paginate(host.journal,payloads,report,report["digest"])
                 if host.dialogue:
                     rows=sum(r["count"] for r in report["reads"] if "view" not in r)
-                    values=sum(r["count"] for r in report["reads"] if "view" in r)
-                    host.dialogue.announce("直接查证",f"{owner}读取原表 {rows} 行，结果或报表 {values} 项，模拟试算 {len(inspector.examples)} 次。")
+                    values=sum(r["count"] for r in report["reads"] if "view" in r and r["view"]!="word")
+                    words=sum(r["count"] for r in report["reads"] if r.get("view")=="word")
+                    extra=f"Word 原文 {words} 段，" if words else ""
+                    host.dialogue.announce("直接查证",f"{owner}读取原表 {rows} 行，{extra}结果或报表 {values} 项，模拟试算 {len(inspector.examples)} 次。")
         else:
             evidence["fragment"]=read_fragment(payloads,req["payload_id"],req["page"],host=host,packet=packet)
     if set(req) == {"reason"}:

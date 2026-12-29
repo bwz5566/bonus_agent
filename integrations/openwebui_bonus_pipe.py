@@ -1,7 +1,7 @@
 """
 title: 奖金核算与独立复核
 requirements: openpyxl~=3.1.5,python-docx~=1.1,python-pptx~=1.0
-version: 1.0.26
+version: 1.0.27
 description: 读取本次核算包，站内双模型编制和独立审核，交付本人可下载的 Excel。不发放。
 """
 from __future__ import annotations
@@ -168,6 +168,9 @@ def question(card):
 
 
 def action(text):
+    layout=re.fullmatch(r"复查结构 ([a-f0-9]{64})",text)
+    if layout:
+        return dict(recheck=layout[1],recheck_layout=True),None
     report=re.fullmatch(r"复查报表 ([a-f0-9]{64})",text)
     if report:
         return dict(report_recheck=report[1]),None

@@ -192,6 +192,7 @@ class CheckedModel:
         self.journal = journal
         self.memory = {}
         self.documents = {}
+        self.word = None
         self.inventory = {}
         self.original_files = ()
         self.binding = None
@@ -205,6 +206,7 @@ class CheckedModel:
         self.dialogue = None
         self.client = None
         self.form_retry = None
+        self.recheck_layout = False
         self.form_status = ""
 
     def checking_form(self):
@@ -423,7 +425,11 @@ class CheckedModel:
                         raise NeedEvidence("核查输入与原问题不一致，不能复查。")
                     self.journal.checked("inquiry-input-" + request_id, request_id)
                 async def first_reply():
-                    return await once(node, prompt, copy.deepcopy(current), **request_options)
+                    extra=""
+                    if self.agent_led and self.word and can_inquire:
+                        from .calculation_python import WORD_HELP
+                        extra=" 可单独返回 evidence_request 的 reason 和 code，赋值 result。"+WORD_HELP
+                    return await once(node, prompt+extra, copy.deepcopy(current), **request_options)
                 stored_input = self.journal.has("inquiry-input-"+request_id)
                 if rechecking and not stored_input:
                     saved_question=self.form_retry["problem"].removeprefix(f"「{describe(node)}」需要业务确认。")

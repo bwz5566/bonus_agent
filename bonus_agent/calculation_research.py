@@ -4,7 +4,7 @@ from __future__ import annotations
 import json
 from itertools import count
 from .calculation_run import NeedEvidence, TechnicalStop, fingerprint
-from .calculation_python import Inspector
+from .calculation_python import Inspector, WORD_HELP
 from .calculation_inquiry import _query_error, _require, _inspect, _ok, _summary
 from .calculation_materials import source_reader
 from .calculation_director import evidence_index, review_bindings, review_evidence, pages
@@ -218,8 +218,9 @@ async def research(host, once, binding, stage, item, key, seed=None, *, defer=Fa
     def observe(action, proposal, owner, unread):
         if action == "python":
             report=getattr(host,"report",None) if execution is not None else None
-            _require((binding and host.original_files) or report,"尚未绑定原表。请先查阅已提供的原件和原文。")
-            result = Inspector(inv,binding,read,report=report,execution=execution,
+            word=getattr(host,"word",None)
+            _require((binding and host.original_files) or report or word,"尚未绑定原表。请先查阅已提供的原件和原文。")
+            result = Inspector(inv,binding,read,report=report,execution=execution,word=word,
                                selection=getattr(host,"selection",None)).run(proposal.get("code"))
             record(result,owner)
             notice(f"{owner} 使用只读 Python 查证，读取 {sum(x['count'] for x in result['reads'])} 项，完整结果已保存。")
@@ -254,9 +255,16 @@ async def research(host, once, binding, stage, item, key, seed=None, *, defer=Fa
         notice("正在根据核查反馈改换方法。" + reason[:160])
 
     async def call(label, prompt, packet, review):
+        step_name=tag + f"-{step}-{label}"
+        if getattr(host,"word",None):
+            # Keep the exact old prompt when resuming a previously billed probe.
+            checkpoint=step_name+"-checkpoint"
+            if not j.has(checkpoint) or j.read(checkpoint)["input"]!=fingerprint(
+                    j.context(step_name,[prompt,packet,review])):
+                prompt+=WORD_HELP if binding else _PYTHON+WORD_HELP
         async def perform():
             return await once(label, prompt, packet, review=review, maximum=4096, think=True)
-        answer = await j.step(tag + f"-{step}-{label}", [prompt, packet, review], perform)
+        answer = await j.step(step_name, [prompt, packet, review], perform)
         _require(isinstance(answer, dict), "调查没有返回可核对的结果。")
         # Only an intermediate fact request may return to its issuer. Direct
         # objections, unresolved tool errors and independent vetoes stay open.
@@ -369,6 +377,7 @@ async def research(host, once, binding, stage, item, key, seed=None, *, defer=Fa
                     # Results may be tables, grouped counts, or a scalar. Only
                     # a verified full read, returned data and review are evidence.
                     probes = {r["requested_by"] for r in observed if r.get("reads") and
+                              any(s.get("view")!="word" for s in r["reads"]) and
                               all(s.get("count",0)>0 for s in r["reads"]) and
                               r.get("output") not in (None,"",{},[]) and type(r["output"]) is not bool}
                     _require("编制" in probes,"没有全量零命中证据，不能排除问题。")

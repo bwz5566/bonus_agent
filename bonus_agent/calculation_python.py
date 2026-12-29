@@ -113,9 +113,15 @@ def trial_formulas(packet):
     return {}
 
 
+WORD_HELP = (" 可在只读 Python 中用 word('R编号') 核实本案 Word 独立段落，返回 text、controls、"
+             "text_runs、bold_runs。控件 kind 为 checkbox 时 checked 是原始状态，None 表示未知。"
+             "段内无控件、加粗或占位文字都不能单独证明已选择。")
+
+
 class Inspector:
-    def __init__(self, inv, binding, read, *, execution=None, report=None, selection=None):
+    def __init__(self, inv, binding, read, *, execution=None, report=None, selection=None, word=None):
         self.inv, self.binding, self.read = inv, binding, read
+        self.word=word
         self.report=report
         self.selection=selection
         self.formulas=trial_formulas(execution)
@@ -288,6 +294,16 @@ class Inspector:
         name=f.id
         if name=="rows":
             return self.rows(*args)
+        if name=="word":
+            require(self.word and len(args)==1 and type(args[0]) is str,"word 需要本案 Word 段落的 R 编号。")
+            key=("word",args[0])
+            if key not in self.source:
+                row=self.word(args[0])
+                self.cost(len(row["controls"])+len(row["text"]),256+160*len(row["controls"])+4*len(row["text"]))
+                self.source[key]=row
+                self.coverage[len(self.source)]=dict(view="word",count=1,source=row["source"],
+                                                     reference=args[0],sha256=row["sha256"])
+            return self.source[key]
         if name=="population":
             require(self.selection is not None and args,"当前还没有已核对的筛选结果。")
             fields=tuple(args[1]) if len(args)==2 and type(args[1]) in (list,tuple) else tuple(args[1:])

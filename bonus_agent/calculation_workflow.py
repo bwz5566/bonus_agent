@@ -375,7 +375,7 @@ class Workflow:
         t.put("report-recheck",dict(card=card,review=issue,basis=version,result=rec["result_id"]))
         (dialog.j.root/"interaction.json").replace(dialog.j.root/("archived-"+ident+".json"))
 
-    def recheck_sources(self, ident):
+    def recheck_sources(self, ident, *, recheck_layout=False):
         """Reopen an incomplete legacy preview for a new independent decision.
 
         This is a request for evidence, not an answer. Preserve the original
@@ -403,8 +403,11 @@ class Workflow:
             # Keep the card live until the exact requesting stage has validated
             # its new candidate. This permission exists only on this Workflow.
             self.model.form_retry=card
+            self.model.recheck_layout=recheck_layout
             self.model.form_status="已找到填写记录，尚未恢复到原提问节点。"
             return
+        if recheck_layout:
+            raise NeedEvidence("当前问题不能复查 Word 结构，请核实问题编号和待答状态。")
         if (card and card["stage"]==describe("review_probe") and card["issue_id"]==ident
                 and self.model.agent_led and getattr(self.model.model,"verify_membership",False)
                 and not dialogue._reply(card) and "accept" not in card["choices"]):
@@ -499,9 +502,12 @@ class Workflow:
 
     def index_documents(self, inv):
         from .calculation_director import evidence_index
+        from .calculation_materials import word_reader
         self.model.inventory = inv
         self.model.original_files = tuple(self.files)
         self.model.documents = evidence_index(dict(documents=inv["documents"], sheets={}, scope={}))
+        self.model.word = word_reader(self.files,self.model.documents,
+                                      self.j.read("originals")["sha256"] if self.j.has("originals") else {})
 
     async def prepare(self, *, inputs_only=False):
         j = self.j
