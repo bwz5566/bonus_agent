@@ -1,7 +1,7 @@
 """
 title: 奖金核算与独立复核
 requirements: openpyxl~=3.1.5,python-docx~=1.1,python-pptx~=1.0
-version: 1.0.19
+version: 1.0.20
 description: 读取本次核算包，站内双模型编制和独立审核，交付本人可下载的 Excel。不发放。
 """
 from __future__ import annotations
@@ -32,7 +32,7 @@ GRANT = None
 HELP = ("没有识别出本条核算指令。新批次请在同一条消息附一份包含 input.json 与原件的 ZIP，输入「开始核算」。\n\n"
         "发送「检查连接」不会请求模型。"
         "每个对话只处理一批材料。回复「进度」查看状态，输入「继续」从已验证步骤恢复。"
-        "遇到问题请按本条编号答复。筛选范围待查时可用「复查范围 问题编号」，不会代替业务答复。"
+        "遇到问题请按本条编号答复。筛选范围待查时可用「复查范围 问题编号」。原件已有答复时可用「复查原件 问题编号」，不会代替业务答复。"
         "只有明确确认本版总额才会进行人员试算。")
 
 
@@ -431,6 +431,10 @@ async def handle(text, root, owner, client, files, get_file, send, complete, pro
         # Python use from a proposal or display raw customer/employee rows.
         scripts = {}
         active = getattr(getattr(getattr(host,"model",None),"journal",None),"root",root/"run")
+        for path in sorted(active.glob("form-evidence-*-verified.json")):
+            proof=json.loads(path.read_bytes())
+            message += (f"\n\n已回查《{proof['source']}》的原题。"
+                        f"原答复为「{proof['exchange'][proof['resolution']['ref']]}」。未新增用户答复。")
         for path in active.glob("probe-*-observations.json"):
             for entry in json.loads(path.read_bytes()):
                 if entry.get("reads") and entry.get("code"):

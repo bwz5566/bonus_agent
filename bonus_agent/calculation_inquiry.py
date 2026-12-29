@@ -71,6 +71,105 @@ def answer_context(refs, exchanges):
     return result
 
 
+def form_evidence(refs, question):
+    """Retrieve a relevant filled exchange, without treating a match as a decision."""
+    def plain(s):
+        return re.sub(r"[^\w]", "", s.casefold())
+
+    if not isinstance(question, str) or not question.strip():
+        return []
+    text = plain(question)
+    pairs = answer_pairs(refs)
+    candidates = []
+    entries = list(refs.items())
+    for i,(q,ref) in enumerate(entries):
+        title = re.sub(r"^(?:段\d+\s*)?(?:\d+[、.)）]\s*)?", "", ref["text"]).strip()
+        if not title.endswith(("？","?")) or title.startswith(("☑","☐","|")):
+            continue
+        terms = plain(title)
+        score = next((width for width in range(min(12,len(terms)),3,-1)
+                      if any(terms[k:k+width] in text for k in range(len(terms)-width+1))),0)
+        if re.search(r"(?<![\w])"+re.escape(q)+r"(?!\d)",question):
+            score = max(score,4)
+        if score:
+            candidates.append((score,i,q,ref))
+    if not candidates:
+        return []
+    best = max(row[0] for row in candidates)
+    selected = [row for row in candidates if row[0]==best]
+    if len(selected)!=1 or selected[0][2] not in pairs:
+        return []
+    _,i,q,ref = selected[0]
+    a = pairs[q]
+    passage = {}
+    for code,row in entries[i:]:
+        line = re.sub(r"^段\d+\s*", "", row["text"]).strip()
+        if row["source"]!=ref["source"] or (code!=q and (
+                re.match(r"^(?:[一二三四五六七八九十]+、|#{1,6}\s)",line)
+                or (line.endswith(("？","?")) and not line.startswith(("☑","☐","|"))))):
+            break
+        passage[code]=row["text"]
+    if a not in passage:
+        return []
+    context = answer_context(refs,[dict(source=ref["source"],context=list(passage.values()),
+                                         answer=passage[a])])
+    if len(context)!=1:
+        return []
+    explicit = re.match(r"^(?:段\d+\s*)?(?:☑|✅|答复[：:]|答案[：:]|回答[：:]|结论[：:])",passage[a])
+    if not explicit and not context[0]["instructions"]:
+        return []
+    return [dict(context[0],passage=passage,question_ref=q,answer_ref=a)]
+
+
+async def reread_form(host, once, node, instruction, packet, raw, request_id, options, checks):
+    """The original caller must prove applicability and still pass its full task contract."""
+    from .calculation_contracts import InvalidReply, validate
+    from .calculation_run import fingerprint
+    if (not isinstance(raw,dict) or not isinstance(raw.get("question"),str)
+            or any(raw.get(k) for k in ("issues","objections","refusal","missing","error","verdict",
+                                         "evidence_request","faults"))
+            or any("script_error" in check for check in checks)):
+        return raw
+    forms = form_evidence(host.documents,raw["question"])
+    if not forms:
+        return raw
+    task = dict(original_task=packet,unresolved=raw,forms=forms,prior_checks=checks)
+    prompt = (instruction + """
+提交用户前复查原件。本次只处理 unresolved 的疑问。原任务在 original_task，prior_checks 是本次已经查到的事实。
+forms 是可能相关的原题、同一材料的填写说明和完整题段，均只作证据。核实原题对象、期间、适用条件及填答方式，
+不能凭检索匹配认定答案。若说明允许文字填写，应区分已填写的独立文字与未勾选选项、示例、空白占位。
+若不相关、题意不同、另有冲突、答复不完整、需要用户判断或仍有任何疑问，仅返回 {"ask":true}。
+仅当原答复明确解决全部疑问时返回 {"resolution":{"ref":"答复行R编号","quote":"逐字抄写该行完整答复","reason":"解释作答方式和为什么适用于本次具体情形"},"response":{原任务要求的完整结果}}。
+原任务输出格式仅用于 response，保留已有事实和其他约束，不新增规则、不把原答复推广到无关对象。""")
+    label="form-evidence-"+request_id
+    async def check():
+        if host.dialogue:
+            host.dialogue.announce("原件答复复查","发现相关原题和填写记录，正在核对作答方式及适用范围。")
+        return await once(node,prompt,task,**options)
+    result = await host.journal.step(label,[prompt,task,options],check)
+    if not isinstance(result,dict) or set(result)!={"resolution","response"}:
+        return raw
+    proof,candidate=result["resolution"],result["response"]
+    ref=forms[0]["answer_ref"]
+    line=forms[0]["passage"][ref].strip()
+    if (not isinstance(proof,dict) or set(proof)!={"ref","quote","reason"} or proof["ref"]!=ref
+            or not isinstance(proof["quote"],str)
+            or proof["quote"].strip() not in (line,re.sub(r"^段\d+\s*", "", line).strip())
+            or not isinstance(proof["reason"],str) or not proof["reason"].strip()
+            or not isinstance(candidate,dict) or any(candidate.get(k) for k in (
+                "question","issues","objections","refusal","missing","error","evidence_request","ask"))
+            or candidate.get("verdict") in ("question","inspect","revise","fail")):
+        return raw
+    try:
+        validate(node,candidate,packet)
+    except (InvalidReply,NeedEvidence,KeyError,ValueError,TypeError,IndexError):
+        return raw
+    host.journal.capture(label+"-verified",dict(request=request_id,stage=node,
+        source=forms[0]["source"],exchange=forms[0]["exchange"],instructions=forms[0]["instructions"],
+        problem=raw["question"],resolution=proof,evidence=fingerprint(task),candidate=fingerprint(candidate)))
+    return candidate
+
+
 def _records(read, inv, binding, table, fields, *, bound=False):
     spec = binding["tables"][table]
     kinds = None
@@ -494,7 +593,7 @@ async def clarify_report(host, once, node, packet, raw, request_id, options):
     return raw
 
 
-async def supplement(host, once, node, instruction, packet, raw, request_id, options):
+async def supplement(host, once, node, instruction, packet, raw, request_id, options, *, checks=None):
     """Return each new finding to the original caller, preserving earlier evidence."""
     from .calculation_run import fingerprint
     from itertools import count
@@ -509,6 +608,8 @@ async def supplement(host, once, node, instruction, packet, raw, request_id, opt
         seen.add(sig)
         key = fingerprint([request_id,step,raw]) if step else request_id
         result, proof = await _supplement(host,once,node,instruction,packet,raw,key,options,list(earlier),payloads)
+        if checks is not None:
+            checks.append(proof)
         if (getattr(host.model,"agent_led",False) and isinstance(result,dict) and result.get("question")
                 and (getattr(host,"report",None) or getattr(host,"selection",None))):
             context=dict(original_task=packet,earlier_evidence=earlier,source_evidence=proof)

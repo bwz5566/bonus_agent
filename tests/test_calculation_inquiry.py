@@ -971,3 +971,133 @@ def test_nested_check_can_reopen_and_verify_full_table_pages(tmp_path):
     proof=asyncio.run(check())
     assert json.loads("".join(x["json_fragment"] for x in [report["details"],*proof["observations"]]))==data
     assert asyncio.run(check())==proof and len(a.calls)==3
+
+
+FORM = """段1 答复方式：可勾选或直接填写文字。
+段2 3. 跨季度加急工单应归属哪个月？
+段3 | 样例工单 | 四月 |
+段4 请确认：
+段5 按实际签收月份
+段6 另定说明：……
+段7 4. 转岗人员如何分配？
+段8 请确认：
+段9 在此填写"""
+ASK_FORM = dict(question="跨季度加急工单的归属月份没有打勾，请确认。")
+SOLVE_FORM = dict(resolution=dict(ref="R5",quote="按实际签收月份",reason="原件允许文字答复，签收月只用于加急单。"),
+                  response=dict(metrics={},proof="按签收月汇总"))
+
+
+def form_case(tmp_path, *answers):
+    host,a,inv,b=setup_case(tmp_path,*answers)
+    inv=dict(inv,documents={"结算说明":FORM})
+    host.j.put("inventory",inv)
+    from bonus_agent.calculation_run import fingerprint
+    meta=host.j.read("inventory-checkpoint")
+    host.j.put("inventory-checkpoint",dict(meta,output=fingerprint(inv)))
+    host.index_documents(inv)
+    host.model.binding=b
+    return host,a
+
+
+@pytest.mark.parametrize("review",[False,True])
+def test_written_answer_checked_after_python_without_user_decision(tmp_path,review):
+    host,a=form_case(tmp_path,dict(evidence_request=dict(reason="计算日期",code=PY_JOIN)),ASK_FORM,SOLVE_FORM)
+    def run():
+        return asyncio.run(host.model.request("line_grouping","按工单汇总",{},review=review))
+    assert run()==SOLVE_FORM["response"]
+    assert len(a.calls)==3 and all(c[2]["review"]==review for c in a.calls)
+    task=a.calls[-1][1]
+    assert task["prior_checks"][0]["python"]["output"]["hits"]==0
+    assert task["forms"][0]["instructions"]["R1"].startswith("段1")
+    assert "R6" in task["forms"][0]["passage"] and "R7" not in task["forms"][0]["passage"]
+    assert run()==SOLVE_FORM["response"] and len(a.calls)==3
+    assert not host.j.has("interaction") and not host.j.has("local-confirmation")
+    assert not list(host.j.root.glob("reply-*.json"))
+
+
+@pytest.mark.parametrize("bad",[dict(ask=True),dict(resolution=SOLVE_FORM["resolution"]),
+    dict(SOLVE_FORM,resolution=dict(SOLVE_FORM["resolution"],quote="按发货月")),
+    dict(SOLVE_FORM,resolution=dict(SOLVE_FORM["resolution"],ref="R1")),
+    dict(SOLVE_FORM,response=dict(SOLVE_FORM["response"],question="还有别的疑问")),
+    dict(SOLVE_FORM,response=dict(SOLVE_FORM["response"],issues=["证据矛盾"])),
+    dict(SOLVE_FORM,refusal="未解决"),dict(SOLVE_FORM,response={"proof":"遗漏字段"})])
+def test_uncertain_recheck_keeps_original_question(tmp_path,bad):
+    from bonus_agent.calculation_dialog import WaitingForUser
+    host,a=form_case(tmp_path,ASK_FORM,bad)
+    with pytest.raises(WaitingForUser) as e:
+        asyncio.run(host.model.request("line_grouping","核实",{}))
+    assert ASK_FORM["question"] in e.value.card["problem"] and len(a.calls)==2
+    assert not list(host.j.root.glob("candidate-response-*"))
+
+
+def test_ambiguous_or_unrelated_form_is_not_a_decision():
+    from bonus_agent.calculation_inquiry import form_evidence
+    ask=ASK_FORM["question"]
+    assert form_evidence(refs(FORM),ask)
+    assert not form_evidence(refs(FORM),"办理请假单需要哪个审批人？")
+    for alt in ["☐ 按实际签收月份","待填写","……","按签收月份\n按发货月份"]:
+        assert not form_evidence(refs(FORM.replace("按实际签收月份",alt)),ask)
+    inv=dict(documents={"一":FORM,"二":FORM.replace("按实际签收月份","按下单月份")},scope={},sheets={})
+    assert not form_evidence(evidence_index(inv),ask)
+
+
+def test_old_question_recheck_only_reopens_same_task_and_keeps_python(tmp_path, monkeypatch):
+    from bonus_agent.calculation_dialog import WaitingForUser
+    from bonus_agent import calculation_inquiry as inquiry
+    host,a=form_case(tmp_path,dict(evidence_request=dict(reason="核查",code=PY_JOIN)),ASK_FORM,SOLVE_FORM)
+    def run(instruction="查证"):
+        return asyncio.run(host.model.request("line_grouping",instruction,{},review=True))
+    with monkeypatch.context() as m:
+        m.setattr(inquiry,"form_evidence",lambda *_:[])
+        with pytest.raises(WaitingForUser) as stopped:
+            run()
+    card=stopped.value.card
+    with pytest.raises(NeedEvidence):
+        host.recheck_sources("f"*64)
+    host.recheck_sources(card["issue_id"])
+    with pytest.raises(WaitingForUser):
+        run("另外一个问题")
+    assert host.j.read("interaction")==card and len(a.calls)==2
+    assert run()==SOLVE_FORM["response"] and len(a.calls)==3
+    assert host.j.read("archived-"+card["issue_id"])==card
+    assert not host.j.has("interaction") and not host.j.has("reply-"+card["issue_id"])
+    assert host.verify_sources()==host.j.read("originals")
+
+
+@pytest.mark.parametrize("change",["direct","answered","already_computed","different_request","refused"])
+def test_rescan_uses_original_card_and_never_creates_a_user_reply(tmp_path,monkeypatch,change):
+    from bonus_agent.calculation_dialog import WaitingForUser
+    from bonus_agent import calculation_inquiry as inquiry
+    host,a=form_case(tmp_path,ASK_FORM,dict(ask=True) if change=="refused" else SOLVE_FORM)
+    def run():
+        return asyncio.run(host.model.request("line_grouping","查证",{},review=True))
+    with monkeypatch.context() as m:
+        m.setattr(inquiry,"form_evidence",lambda *_:[])
+        with pytest.raises(WaitingForUser) as stopped:
+            run()
+    card=stopped.value.card
+    ident=card["issue_id"]
+    if change in {"answered","already_computed"}:
+        if change=="answered":
+            host.model.dialogue.answer(ident,"amend","用户补录")
+        else:
+            host.j.put("draft",{})
+        with pytest.raises(NeedEvidence):
+            host.recheck_sources(ident)
+        assert len(a.calls)==1
+        return
+    host.recheck_sources(ident)
+    if change=="different_request":
+        with pytest.raises(WaitingForUser):
+            asyncio.run(host.model.request("line_grouping","查证",{"extra":True},review=True))
+        assert len(a.calls)==1
+    elif change=="refused":
+        for _ in range(2):
+            with pytest.raises(WaitingForUser):
+                run()
+        assert len(a.calls)==2
+    else:
+        assert run()==SOLVE_FORM["response"] and len(a.calls)==2
+        assert not host.j.has("interaction")
+        return
+    assert host.j.read("interaction")==card and not host.j.has("reply-"+ident)

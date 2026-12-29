@@ -8,7 +8,7 @@ import json
 import re
 
 from .calculation_contracts import FieldErrors, InvalidReply, REVIEW, SCHEMAS, ScopeError, validate
-from .calculation_run import NeedEvidence, TrialFailure
+from .calculation_run import NeedEvidence, TrialFailure, fingerprint
 from .calculation_session import ReplyFormatError
 
 CONTRACT_VERSION = "scoped-calculation-8"
@@ -204,6 +204,12 @@ class CheckedModel:
         self.departed = set()
         self.dialogue = None
         self.client = None
+        self.form_retry = None
+
+    def checking_form(self):
+        card = self.form_retry
+        return (card is not None and self.dialogue and self.dialogue._read()==card
+                and not self.dialogue._reply(card))
 
     async def request(self, node, instruction, packet, **options):
         if node not in SCHEMAS:
@@ -250,13 +256,18 @@ class CheckedModel:
         # objection disappears. A different version or packet gets a new key.
         # This reply passes local checks only. It is never a calculation receipt.
         saved_reply = "candidate-response-" + request_id
-        if self.dialogue and self.dialogue.pending():
+        rechecking = self.checking_form()
+        if self.dialogue and not rechecking and self.dialogue.pending():
             raise NeedEvidence("已收到更正，请使用更正后的版本。")
-        if self.dialogue and self.journal.has(saved_reply):
+        target_card = rechecking and self.form_retry["subject"]==fingerprint(request_id)
+        if self.dialogue and self.journal.has(saved_reply) and not target_card:
             cached = self.journal.checked(saved_reply, request_id)
             decision(node, cached)
             validate(node, cached, packet)
             return cached
+        if rechecking:
+            if not target_card or self.form_retry["stage"]!=describe(node):
+                self.dialogue.pending()
         if self.dialogue and isinstance(original, dict) and not node.startswith(REVIEW):
             diagnostic = next((original[k] for k in ("problem", "error", "feedback", "correct")
                                if original.get(k)), None)
@@ -387,6 +398,14 @@ class CheckedModel:
                 # All model calls, including corrections, stay on the original
                 # provider, budget ledger and stop signal. Never catch transport errors.
                 once = getattr(self.model, "request_once", self.model.request)
+                billable = once
+                if rechecking:
+                    async def only_saved(*args,**kwargs):
+                        # Reconstruct the original question with its exact evidence.
+                        # A cache miss must not silently commission another version.
+                        self.dialogue.pending()
+                        raise NeedEvidence("原查证步骤已变化。")
+                    once = only_saved
                 request_options = options
                 if history and history[-1].get("format_error") == "length":
                     limit = options.get("maximum", 8192)
@@ -400,12 +419,19 @@ class CheckedModel:
                     self.journal.checked("inquiry-input-" + request_id, request_id)
                 async def first_reply():
                     return await once(node, prompt, copy.deepcopy(current), **request_options)
-                if can_inquire and (node in ("agent_plan", "bind") or self.journal.has("inquiry-input-"+request_id)):
+                stored_input = self.journal.has("inquiry-input-"+request_id)
+                if rechecking and not stored_input:
+                    saved_question=self.form_retry["problem"].removeprefix(f"「{describe(node)}」需要业务确认。")
+                    if len(saved_question)>=580 or history:
+                        self.dialogue.pending()
+                    raw = dict(question=saved_question)
+                elif can_inquire and (node in ("agent_plan", "bind") or stored_input):
                     raw = await self.journal.step("inquiry-input-" + request_id, request_id, first_reply)
                 else:
                     raw = await first_reply()
                 try:
-                    if can_inquire and self.agent_led and (self.report is not None or self.selection is not None):
+                    checks = []
+                    if not rechecking and can_inquire and self.agent_led and (self.report is not None or self.selection is not None):
                         from .calculation_inquiry import clarify_report
                         raw = await clarify_report(self,once,node,current,raw,request_id,request_options)
                     if isinstance(raw,dict) and "evidence_request" in raw:
@@ -415,7 +441,17 @@ class CheckedModel:
                         async def preserved():
                             return raw
                         await self.journal.step("inquiry-input-"+request_id, request_id, preserved)
-                        raw = await supplement(self, once, node, base, current, raw, request_id, request_options)
+                        raw = await supplement(self, once, node, base, current, raw, request_id, request_options,
+                                               checks=checks)
+                    if rechecking and (not isinstance(raw,dict) or not raw.get("question") or
+                            self.form_retry["problem"]!=f"「{describe(node)}」需要业务确认。{str(raw['question'])[:580]}"):
+                        self.dialogue.pending()
+                    if (self.agent_led and can_inquire and isinstance(raw,dict) and raw.get("question")
+                            and node!="agent_plan" and not node.startswith(("adjudicate_","final_verdict_"))):
+                        from .calculation_inquiry import reread_form
+                        raw = await reread_form(self,billable,node,base,current,raw,request_id,request_options,checks)
+                    if rechecking and raw.get("question"):
+                        self.dialogue.pending()
                     if can_inquire and isinstance(raw, dict) and (raw.get("issues") or raw.get("question")):
                         from .calculation_inquiry import investigate
                         raw = await investigate(self, once, node, prompt, current, raw, request_id)
@@ -478,7 +514,18 @@ class CheckedModel:
                 ):
                     async def remember():
                         return proposal
-                    await self.journal.step(saved_reply, request_id, remember)
+                    if rechecking:
+                        proof=self.journal.read("form-evidence-"+request_id+"-verified")
+                        if (not self.checking_form() or proof["request"]!=request_id
+                                or proof["candidate"]!=fingerprint(proposal)):
+                            raise NeedEvidence("待核原题或复查结果已变化。")
+                    stored = await self.journal.step(saved_reply, request_id, remember)
+                    if rechecking:
+                        if stored!=proposal or not self.checking_form():
+                            raise NeedEvidence("查证期间原候选或原问题已变化，未采用结论。")
+                        root=self.dialogue.j.root
+                        (root/"interaction.json").replace(root/("archived-"+self.form_retry["issue_id"]+".json"))
+                        self.form_retry=None
                 return proposal
 
             reason = str(issue)[:460]

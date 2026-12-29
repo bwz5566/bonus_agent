@@ -145,7 +145,9 @@ class Models(ModelSession):
         # Never pass the parent conversation, attachments, MCP handles or credentials.
         # A closed verdict cannot carry a request to see evidence. Keep the
         # same local contract check for the final answer after investigation.
-        fmt = {"type":"json_object"} if node=="project_contract" and '"evidence_request"' in instruction else chat_format(node)
+        open_reply = (node=="project_contract" and ('"evidence_request"' in instruction
+                      or (isinstance(packet,dict) and {"unresolved","forms","prior_checks"}<=packet.keys())))
+        fmt = {"type":"json_object"} if open_reply else chat_format(node)
         form = dict(model=model, stream=True, stream_options=dict(include_usage=True),
                     max_tokens=maximum, response_format=fmt,
                     messages=[dict(role="system", content=instruction + " 只输出单个 JSON 对象。"),
