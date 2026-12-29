@@ -1,7 +1,7 @@
 """
 title: 奖金核算与独立复核
 requirements: openpyxl~=3.1.5,python-docx~=1.1,python-pptx~=1.0
-version: 1.1.2
+version: 1.1.6
 description: 读取本次核算包，站内双模型编制和独立审核，交付本人可下载的 Excel。不发放。
 """
 from __future__ import annotations
@@ -160,9 +160,12 @@ def usage(meter, case):
 def budget(owner, chat=None):
     if CASE_BUDGET and chat and CASE_BUDGET["chat"] == fingerprint(chat):
         # Separate, durable ledger for one explicitly budgeted trial. No reset on upgrade.
-        return Meter(owner / ("case-"+CASE_BUDGET["chat"]+".sqlite"), CASE_BUDGET["tokens"])
+        meter = Meter(owner / ("case-"+CASE_BUDGET["chat"]+".sqlite"), CASE_BUDGET["tokens"])
+        meter.use_registered(GRANT)
+        return meter
     meter = Meter(owner / "budget.sqlite", LIMIT)
-    meter.use_registered(GRANT)
+    if not CASE_BUDGET:
+        meter.use_registered(GRANT)
     return meter
 
 
@@ -396,7 +399,7 @@ async def handle(text, root, owner, client, files, get_file, send, complete, pro
                 if registered["sha256"] != repeated["sha256"]:
                     raise NeedEvidence("续算附件与原批次不同，已停止。换材料请新开对话。")
         registered = state.read("package")
-        if GRANT:
+        if GRANT and (not CASE_BUDGET or GRANT["chat"]==fingerprint(chat)):
             package=state.read("package")["sha256"]
             if GRANT["chat"]==fingerprint(chat) or starting or meter.ceiling(case)>LIMIT:
                 meter.campaign(GRANT,case,package)
@@ -474,6 +477,8 @@ async def handle(text, root, owner, client, files, get_file, send, complete, pro
                             message += f"「{role}」按原行核对{stats['checked']}条姓名，未发现差异。"
         except WaitingForUser as exc:
             message = question(exc.card)
+            if host and getattr(host.model,"probe_retry",None)==exc.card:
+                message += "\n\n原件复查记录　" + (host.model.probe_status or "仍未核实原读取错误，未使用新的业务口径。")
             if (host and getattr(host.model,"form_retry",None)==exc.card
                     and host.model.form_status and host.model.form_status not in message):
                 message += "\n\n原件复查记录　" + host.model.form_status

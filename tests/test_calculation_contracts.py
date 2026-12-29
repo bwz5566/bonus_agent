@@ -256,6 +256,80 @@ def test_review_can_only_repair_the_classification_and_preserves_exemptions(cove
     assert original["rule"]["categories"] == {"C1": "M.internal"}
 
 
+def test_only_confirmed_percentage_occurrences_are_selectable():
+    from bonus_agent.calculation_tariffs import confirmed_percentages
+    answer = ("计算 30% 方案\n模型建议 50%\n「工时」问题 123456789abc 经办人答复："
+              "夜班 2％，特勤 2%，免奖 0%，排除 -7%、120% 和裸数 17。")
+    values = confirmed_percentages({"scope":{"answer":answer}})
+    assert [x["value"] for x in values.values()] == ["0.02","0.02","0"]
+    assert values["U1"]["offset"] != values["U2"]["offset"]
+
+
+@pytest.mark.parametrize("mode",["normal","unknown","wrong_card","reopen"])
+def test_operator_supplement_only_fills_missing_not_existing_or_zero(coverage,tmp_path,mode):
+    from bonus_agent.calculation_dialog import WaitingForUser
+    from bonus_agent.calculation_contracts import InvalidReply
+    from bonus_agent.calculation_expression import expression
+    calls=[]
+    class Agent:
+        agent_led=True
+        async def request(self,node,prompt,packet,**opts):
+            calls.append(node)
+            if node=="line_axes":
+                return dict(question="原表没有外部短期这一档。")
+            assert node=="supplemental_rates" and opts["review"]
+            if "correction" in packet and mode=="unknown":
+                return dict(assignments={"X1":dict(rate_id="U8",why="坚持不存在的来源")},proof="不通过")
+            assert list(packet["slots"])==["X1"]
+            slot=packet["slots"]["X1"]
+            assert slot["values"]=={"internal":False,"term":"短期"} and slot["count"]==1
+            assert slot["bands"]==[["3天及以上"]]
+            return dict(assignments={"X1":dict(rate_id="U8" if mode=="unknown" else "U1",
+                                               why="经办人确认外部短期")},proof="工时奖")
+    answer="「工时」问题 123456789abc 经办人答复：外部短期三天起给 1.75%。"
+    h=Workflow(None,Agent(),tmp_path/"calc",list(coverage.files.values()),dict(answer=answer))
+    spec=h.identify()
+    selectors={"C1":dict(category=["内部短期"],table="T",bands={"1":["3天及以上"]})}
+    rule=dict(categories={"C1":"M.internal and M.term == '短期'"},bands={"T":{"1":"M.days >= 3"}})
+    bound=dict(expression="iff(M.internal,0.05,iff(M.days>3,0,None))",rule=rule,source="时长表")
+    gaps=coverage.gaps(bound["expression"],rule["categories"])
+    h.j.capture("rate-coverage-0",gaps)
+    def attempt():
+        return asyncio.run(repair_categories(h.model,h.j,0,dict(name="工时奖"),selectors,{}, {},
+                          coverage.draft["metrics"],coverage,bound,None,gaps))
+    if mode in ("reopen","wrong_card"):
+        with pytest.raises(WaitingForUser) as e:
+            attempt()
+        card=e.value.card
+        assert calls==["line_axes"]
+    coverage.inv["scope"]["answer"]=answer
+    if mode in ("reopen","wrong_card"):
+        async def inventory():
+            return coverage.inv
+        asyncio.run(h.j.step("inventory",spec,inventory))
+        h.j.put("classified",{})
+        h.recheck_sources(card["issue_id"])
+        if mode=="wrong_card":
+            selectors["C1"]["category"]=["不同档位"]
+            with pytest.raises(WaitingForUser):
+                attempt()
+            assert h.j.read("interaction")==card and calls==["line_axes"]
+            return
+    if mode=="unknown":
+        with pytest.raises((InvalidReply,NeedEvidence,WaitingForUser)):
+            attempt()
+        assert not h.j.has("confirmed-rates-check-0")
+        return
+    new=attempt()
+    program,rows=coverage.population
+    assert [program.eval(expression(new["expression"]),ctx) for _,ctx in rows]==[
+        Decimal("0.05"),Decimal("0.0175"),Decimal("0")]
+    assert h.j.read("confirmed-rates-check-0")["unchanged"]==2
+    assert attempt()==new and calls.count("supplemental_rates")==1
+    if mode=="reopen":
+        assert h.j.read("archived-"+card["issue_id"])==card and not h.j.has("interaction")
+
+
 def test_rate_and_unit_boundaries_are_derived_from_table():
     grid = [["7-11万", "3%"], ["11万以上", "1.2%"], ["7万以下", "5%"]]
     steps = amount_steps(grid, 1)

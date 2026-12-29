@@ -1218,6 +1218,123 @@ def test_repeated_reads_cannot_loop_by_changing_reason(tmp_path):
     assert len(a.calls)==3
 
 
+def rate_grid_case(tmp_path,*answers):
+    from docx import Document
+    word=tmp_path/"设备检修.docx"
+    d=Document()
+    d.add_paragraph("维修工单以季度结案量计奖")
+    t=d.add_table(rows=4,cols=2)
+    for i,pair in enumerate([("类别","单价"),("",""),("小修","8元"),("中修","16元")]):
+        for c,text in zip(t.rows[i].cells,pair):
+            c.text=text
+    d.save(word)
+    a=Script(*answers)
+    a.agent_led=True
+    host=Workflow(None,a,tmp_path/"journal",[word],{})
+    spec=host.identify()
+    async def scan():
+        return dict(inventory([word]),scope={})
+    host.index_documents(asyncio.run(host.j.step("inventory",spec,scan)))
+    return host,a
+
+
+def test_word_table_evidence_is_not_paragraph_control_proof(tmp_path):
+    from bonus_agent.calculation_inquiry import _word_layout
+    host,a=rate_grid_case(tmp_path)
+    reader=host.model.word
+    assert reader("R3")["kind"]=="table_separator"
+    row=reader("R4")
+    assert row["row"]==3 and row["cells"]==["小修","8元"] and row["headings"]==["类别","单价"]
+    assert "小修" in row["text"] and reader("R5")["cells"]==["中修","16元"]
+    assert _word_layout(host.model,dict(source=row["source"],passage={"R4":"小修"},instructions={}))=={}
+    host.model.documents["R4"]["text"]="小修 80元"
+    with pytest.raises(ValueError):
+        reader("R4")
+
+
+@pytest.mark.parametrize("change",["first","archived","tamper"])
+def test_direct_failure_preceding_delegated_read_loop(tmp_path,change):
+    from bonus_agent.calculation_dialog import WaitingForUser
+    req=dict(evidence_request=dict(reason="查核单价",code="result=word('R4')"))
+    retry=dict(evidence_request=dict(reason="按类别查核单价"))
+    page=dict(action="read",pages=["P1"])
+    reply=dict(metrics={},proof="已核对原表")
+    host,a=rate_grid_case(tmp_path,req,retry,page,page,reply)
+    orig=host.model.word
+    def legacy(ref):
+        raise ValueError(f"{ref} 不是可逐字核对的独立 Word 段落。请查阅对应原文或表格。")
+    host.model.word=legacy
+    def run():
+        return asyncio.run(host.model.request("line_grouping","查证检修类别",{},review=True))
+    with pytest.raises(WaitingForUser) as stopped:
+        run()
+    card=stopped.value.card
+    assert "同一证据" in card["problem"] and len(a.calls)==4
+    host.model.word=orig
+    if change=="archived":
+        path=next(host.j.root.glob("source-facts-*-observed.json"))
+        host.j.capture(path.stem,dict(request=req["evidence_request"],python={}))
+    if change=="tamper":
+        name=next(host.j.root.glob("source-facts-*-decision.json")).stem
+        host.j.put(name,dict(question="哪种单价？"))
+    host.recheck_sources(card["issue_id"])
+    if change=="tamper":
+        with pytest.raises(WaitingForUser):
+            run()
+        assert len(a.calls)==4 and host.j.read("interaction")==card
+        return
+    assert run()==reply and len(a.calls)==5 and a.calls[-1][2]["review"]
+    assert a.calls[-1][1]["source_evidence"]["python"]["output"]["cells"]==["小修","8元"]
+    assert host.j.read("archived-"+card["issue_id"])==card and not host.j.has("local-confirmation")
+
+
+@pytest.mark.parametrize("change",["fixed","unavailable","tamper","objection"])
+def test_read_loop_after_table_error_replays_verified_probe_only(tmp_path,change):
+    from bonus_agent.calculation_dialog import WaitingForUser
+    req=dict(evidence_request=dict(reason="查检修类别的单价"))
+    script=dict(action="python",code="result=word('R4')")
+    page=dict(action="read",pages=["P1"])
+    reply=dict(metrics={},proof="依据检修表小修单价8元")
+    host,a=rate_grid_case(tmp_path,req,script,page,page,page,page,
+                         dict(question="两类设备都要归在小修吗？") if change=="objection" else reply)
+    orig=host.model.word
+    def legacy(ref):
+        raise ValueError(f"{ref} 不是可逐字核对的独立 Word 段落。请查阅对应原文或表格。")
+    host.model.word=legacy
+    def run():
+        return asyncio.run(host.model.request("line_grouping","查证检修类别",{},review=True))
+    with pytest.raises(WaitingForUser) as stopped:
+        run()
+    card=stopped.value.card
+    assert "同一证据" in card["problem"] and len(a.calls)==4
+    if change=="tamper":
+        p=next(host.j.root.glob("inquiry-input-*-checkpoint.json"))
+        host.j.put(p.stem,dict(host.j.read(p.stem),output="changed"))
+        with pytest.raises(NeedEvidence):
+            host.recheck_sources(card["issue_id"])
+        assert len(a.calls)==4 and host.j.read("interaction")==card
+        return
+    host.recheck_sources(card["issue_id"])
+    if change=="unavailable":
+        with pytest.raises(WaitingForUser):
+            run()
+        assert host.j.read("interaction")==card and len(a.calls)==4
+        return
+    host.model.word=orig
+    if change=="objection":
+        with pytest.raises(WaitingForUser) as ask:
+            run()
+        assert "小修" in ask.value.card["problem"]
+    else:
+        assert run()==reply and run()==reply and not host.j.has("interaction")
+    assert host.j.read("archived-"+card["issue_id"])==card
+    assert not host.j.has("local-confirmation") and not list(host.j.root.glob("reply-*"))
+    assert len(a.calls)==7 and a.calls[-1][2]["review"] is True
+    facts=a.calls[-1][1]["source_evidence"]["investigation"]
+    assert facts["action"]=="facts" and facts["observations"][0]["output"]["cells"]==["小修","8元"]
+    assert "小修" in facts["citations"]["R4"]["text"]
+
+
 @pytest.mark.parametrize("page",["P1","P404"])
 def test_recover_legacy_page_rejection_only_after_resolving_original_ids(tmp_path,monkeypatch,page):
     from bonus_agent.calculation_dialog import WaitingForUser

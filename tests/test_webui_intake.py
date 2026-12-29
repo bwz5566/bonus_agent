@@ -90,6 +90,35 @@ def test_scoped_budget_is_durable_and_not_a_reset(tmp_path,monkeypatch):
         m.reserve("t","apply","fake",b'{"max_tokens":49000}')
 
 
+def test_single_case_extension_keeps_original_ledger_and_excludes_other_cases(tmp_path,monkeypatch):
+    from tools.build_openwebui_pipe import build
+    chat="test-conversation"
+    monkeypatch.setattr(ui,"CASE_BUDGET",dict(chat=fingerprint(chat),tokens=50000))
+    pkg=fingerprint("case-input")
+    meter=ui.budget(tmp_path,chat)
+    rid=meter.reserve("trial","classify","fake",b'{"max_tokens":100}')
+    meter.finish(rid,dict(prompt_tokens=21,completion_tokens=4),"ack",1)
+    grant=dict(chat=fingerprint(chat),package=pkg,previous=50000,ceiling=75000,
+               used=25,reserved=0,calls=1,next={})
+    monkeypatch.setattr(ui,"GRANT",grant)
+    assert ui.budget(tmp_path,chat).ceiling("trial")==50000
+    root=tmp_path/"trial"
+    ui.Journal(root).put("package",dict(sha256=pkg))
+    def activate(c):
+        return asyncio.run(ui.handle("登记额度 75000",root,tmp_path,None,[],None,None,None,None,chat=c))
+    with pytest.raises(SessionStop):
+        activate("other")
+    assert "74,975" in activate(chat)
+    assert ui.budget(tmp_path,chat).ceiling("trial")==75000
+    assert ui.budget(tmp_path,chat).summary()["used"]==25
+    assert ui.budget(tmp_path,"other").ceiling("trial")==ui.LIMIT
+    with pytest.raises(SessionStop):
+        activate(chat)
+    for invalid in [dict(grant,chat=fingerprint("other")),dict(grant,next={pkg:1})]:
+        with pytest.raises(ValueError):
+            build(grant=invalid,case_chat=chat,case_tokens=50000)
+
+
 def test_natural_ask_answer_resume_never_invents_decisions(tmp_path,monkeypatch):
     events=[]
     target=tmp_path/"chat"

@@ -184,6 +184,8 @@ def _word_layout(host,form):
         except ValueError:
             # Tables, multiline and unsupported containers have no paragraph proof.
             continue
+        if row.get("kind") in ("table","table_separator"):
+            continue  # A table row has no paragraph-level checkbox proof.
         layout[ref]={k:row[k] for k in ("controls","text_runs","bold_runs","document_checkboxes")}
     return layout
 
@@ -783,6 +785,51 @@ async def supplement(host, once, node, instruction, packet, raw, request_id, opt
         raw=result
 
 
+_SCRIPT_FAILED = " script_error 表示未得到核查结果，修订脚本或换一种方法再查，不能当成零命中。"
+
+
+def restored_direct_read(host,tag,base,hint,task,options):
+    """An earlier failed direct probe can succeed before the delegated retry.
+
+    Bind the error to an intact cached next lookup (never a verdict), the same
+    script, previous observations and the exact document actually read now.
+    """
+    from .calculation_run import fingerprint
+    j=host.journal
+    new=task["source_evidence"]
+    if not getattr(host,"probe_retry",None) or not host.checking_probe() or "python" not in new:
+        return
+    refs={r["reference"]:r for r in new["python"]["reads"] if r.get("view")=="word"}
+    if not refs:
+        return
+    for path in j.root.glob(tag+"-observed-previous-*.json"):
+        old=j.read(path.stem)
+        if old.get("request")!=new["request"] or "script_error" not in old:
+            continue
+        match=re.search(r"(R[0-9]+) 不是可逐字核对的独立 Word 段落",old["script_error"])
+        if not match or match[1] not in refs:
+            continue
+        row=host.word(match[1])
+        if row.get("kind")!="table" or row["sha256"]!=refs[match[1]]["sha256"]:
+            continue
+        try:
+            follow=j.checked(tag+"-decision",[base+_SCRIPT_FAILED+hint,
+                             dict(task,source_evidence=old),options])
+        except NeedEvidence:
+            continue
+        if not (isinstance(follow,dict) and set(follow)=={"evidence_request"}
+                and isinstance(follow["evidence_request"],dict)
+                and follow["evidence_request"].get("reason")):
+            continue
+        card=host.probe_retry
+        j.put("repaired-read-"+card["issue_id"],dict(probe=tag,previous=fingerprint(old),
+              reference=match[1],source=row["sha256"],evidence=fingerprint(new)))
+        (j.root/"interaction.json").replace(j.root/("archived-"+card["issue_id"]+".json"))
+        host.probe_retry=None
+        host.dialogue.announce("直接查证","原审核的表格读取已恢复，将新证据交还原模型。")
+        return
+
+
 async def _supplement(host,once,node,instruction,packet,raw,request_id,options,earlier,payloads):
     from .calculation_challenge import inspect_bound_fields, requested_fields
     from .calculation_director import evidence_index, review_bindings
@@ -896,9 +943,11 @@ async def _supplement(host,once,node,instruction,packet,raw,request_id,options,e
     if earlier:
         task["earlier_evidence"]=earlier
     if getattr(host.model,"agent_led",False):
+        hint=evidence_hint(host,packet)
+        restored_direct_read(host,tag,prompt,hint,task,options)
         if "script_error" in evidence:
-            prompt += " script_error 表示未得到核查结果，修订脚本或换一种方法再查，不能当成零命中。"
-        prompt += evidence_hint(host,packet)
+            prompt += _SCRIPT_FAILED
+        prompt += hint
     else:
         prompt += "不许再请求查证。"
     async def decide():

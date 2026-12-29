@@ -1,4 +1,4 @@
-"""Multi-axis percentage tables. Values are loaded only from physical cells."""
+"""Multi-axis rates from physical cells and explicitly attributed operator replies."""
 
 from __future__ import annotations
 
@@ -310,8 +310,134 @@ def bind_grid(tables, detail, rule, metrics):
     return result, used
 
 
+def confirmed_percentages(inv):
+    """Index literal percentages by occurrence, never by a number in a model objection."""
+    from decimal import Decimal
+    rates = {}
+    text = inv.get("scope", {}).get("answer", "")
+    for line in text.splitlines():
+        reply = re.fullmatch(r"「[^」]+」问题 ([a-f0-9]{12}) 经办人答复：(.+)", line)
+        if not reply:
+            continue
+        for m in re.finditer(r"(?<![0-9.%％+\-−负])\d+(?:\.\d+)?\s*[%％]", reply[2]):
+            if reply[2][:m.start()].rstrip().endswith(("+","-","−","负")):
+                continue
+            number = percentage(m[0])
+            if number and Decimal(number) <= 1:
+                rates[f"U{len(rates)+1}"] = dict(
+                    answer=reply[1], literal=m[0], value=number, offset=m.start(),
+                    context=reply[2][max(0, m.start()-52):m.start()]+"【"+m[0]+"】"+reply[2][m.end():m.end()+12])
+    return rates
+
+
+def uncovered_slots(coverage, bound, selectors):
+    """Group only unresolved rows by actual channel axes and existing band truth values."""
+    from decimal import localcontext
+    program, rows = coverage.population
+    rule = bound["rule"]
+    axes = sorted({k for test in rule["categories"].values() for k in metric_refs(test)})
+    if not axes:
+        return {}, {}
+    bands = {}
+    for choice in selectors.values():
+        for row, label in choice["bands"].items():
+            test = rule["bands"][choice["table"]].get(row)
+            if label and test and test not in ("True", "False", True):
+                bands.setdefault(test, label)
+    tests = {k:expression(k) for k in bands}
+    old = expression(bound["expression"])
+    groups = {}
+    with localcontext() as arithmetic:
+        arithmetic.prec = 40
+        for source, ctx in rows:
+            if program.eval(old, ctx) is not None:
+                continue
+            values = {k:ctx.metrics[k] for k in axes}
+            # Raw amounts, dates and row ids must not become generated selectors.
+            if not all(type(v) is bool or (type(v) is str and v.strip()) for v in values.values()):
+                return {}, {}
+            results = {k:program.eval(test, ctx) for k, test in tests.items()}
+            if any(type(v) is not bool for v in results.values()):
+                raise NeedEvidence(f"{source} 原表分档无法判断，未采用补充费率。")
+            key = tuple(values.values()), tuple(results.values())
+            if key not in groups:
+                parts = [f"{reference('M',k)} == {v!r}" for k,v in values.items()]
+                parts += [f"({k})" if hit else f"not ({k})" for k,hit in results.items()]
+                groups[key] = dict(values=values, bands=[bands[k] for k,v in results.items() if v],
+                                   predicate=" and ".join(parts), count=0, example=source)
+            groups[key]["count"] += 1
+    slots = {f"X{i}":group for i, group in enumerate(groups.values(),1)}
+    return slots, {k:coverage.draft["metrics"][k][:2] for k in axes}
+
+
+async def supplemental_rates(model, j, n, coverage, bound, packet, selectors, axes, gaps, rates, identify):
+    from .calculation_contracts import validate
+    from .calculation_run import fingerprint
+    slots, fields = uncovered_slots(coverage, bound, selectors)
+    if not slots or sum(s["count"] for s in slots.values()) != gaps["missing"]:
+        return None
+    evidence = dict(output=packet["output"], required_axes=axes, labels=packet["labels"], fields=fields,
+                    slots=slots, rates=rates, scope=coverage.inv["scope"], original=packet["original"])
+    card = getattr(model,"rate_retry",None)
+    if card:
+        if (not model.checking_rates() or await identify(_identify=True) != card["subject"]
+                or j.read(f"rate-coverage-{n}") != gaps):
+            model.dialogue.pending()
+            raise NeedEvidence("未还原同一条缺档问题，未发起复查。")
+        evidence["objection"] = card["problem"]
+        j.put(f"reopen-rates-{n}",dict(issue=card["issue_id"],context=fingerprint(evidence)))
+        (j.root/"interaction.json").replace(j.root/("archived-"+card["issue_id"]+".json"))
+        model.rate_retry=None
+    elif j.has(f"reopen-rates-{n}"):
+        previous = j.read(f"reopen-rates-{n}")
+        evidence["objection"] = j.read("archived-"+previous["issue"])["problem"]
+        if previous["context"] != fingerprint(evidence):
+            evidence.pop("objection")
+
+    async def assign():
+        return require_answer(await model.request(
+            "supplemental_rates",
+            """只核对 output 未被原费率表覆盖的实际组合 slots。经办人答复在 scope.answer，rates 每个编号对应答复里的一个百分比，【】标出具体位置。objection 是旧模型疑问，不是补充规则。
+            先核对本输出、项目维度、类别及分档，再对每个 X 编号选择恰好一项适用的 U 编号。按原文次序和档位对应，同值也须选择正确的出处。明确全档一致可重复引用。禁止套用其他团队或把区间界限当作费率。原表未列的新类别由程序编号，无须用户提供编号。
+            返回 {"assignments":{"X1":{"rate_id":"U1","why":"答复中的适用范围、团队与档位依据"}},"proof":"总体依据"}。若全属原表分类比较错误，没有补充费率适用，返回 {"assignments":{},"classification_only":true,"proof":"原因"}。缺少有效答复或仍有冲突才问用户具体业务口径，举出一行。不要猜费率。""",
+            evidence, review=True, think=True, maximum=7200))
+
+    reply = await j.step(f"confirmed-rates-{n}",evidence,assign)
+    validate("supplemental_rates",reply,evidence)
+    if not reply["assignments"]:
+        return None
+    fallback = "None"
+    audit = []
+    for key, slot in slots.items():
+        pick = reply["assignments"][key]
+        item = rates[pick["rate_id"]]
+        fallback = f"iff({slot['predicate']},{item['value']},{fallback})"
+        audit.append(f"{key} 答复{item['answer']}第{item['offset']+1}字符 {item['literal']} {pick['why']}")
+    expr = f"coalesce({bound['expression']},{fallback})"
+    program, rows = coverage.population
+    old, new = expression(bound["expression"]), expression(expr)
+    from decimal import Decimal, localcontext
+    checks = {key:expression(slot["predicate"]) for key,slot in slots.items()}
+    filled = 0
+    with localcontext() as arithmetic:
+        arithmetic.prec = 40
+        for source,ctx in rows:
+            before, after = program.eval(old,ctx), program.eval(new,ctx)
+            if before is not None:
+                if before != after:
+                    raise NeedEvidence(f"{source} 已有费率发生变化，未采用补充费率。")
+                continue
+            hits = [k for k,test in checks.items() if program.eval(test,ctx) is True]
+            if len(hits)!=1 or after!=Decimal(rates[reply["assignments"][hits[0]]["rate_id"]]["value"]):
+                raise NeedEvidence(f"{source} 没有唯一对应的补充费率。")
+            filled += 1
+    j.capture(f"confirmed-rates-check-{n}",dict(rows=len(rows),filled=filled,unchanged=len(rows)-filled,
+                                              evidence=evidence,decision=reply))
+    return dict(bound,expression=expr,source="。".join([bound["source"],reply["proof"],*audit]))
+
+
 async def repair_categories(model, j, n, channel, selectors, tables, detail, metrics,
-                            coverage, bound, exception, gaps):
+                            coverage, bound, exception, gaps, axes=()):
     """One narrow review. Never let a repair invent rates, exemptions or missing inputs."""
     rule = bound["rule"]
     original = rule["categories"]
@@ -333,15 +459,25 @@ async def repair_categories(model, j, n, channel, selectors, tables, detail, met
                    if k != "line_net" and not re.fullmatch(r"(?:rate|pay)_\d+", k)},
     )
 
-    async def repair():
-        return require_answer(await model.request(
+    async def original_request(**options):
+        return await model.request(
             "line_axes",
             """只复核未匹配的分类。按 labels 原始类别和 available 的实际输出，核实具体哪一项比较错了。
             只改比较条件，区分完整标签和分项标签。不得改取数、费率、分档和免奖规则，不得按行号或金额猜测。
             返回 {"categories":{"需改的类别编号":"包含 M.代号 的布尔条件"},"proof":"对应原表标签和实际输出"}。
             找不到有依据的修正时返回 {"question":"需核实的表和具体矛盾"}。""",
-            packet, review=True, maximum=1600,
-        ))
+            packet, review=True, maximum=1600, **options,
+        )
+
+    async def repair():
+        return require_answer(await original_request())
+
+    rates = confirmed_percentages(coverage.inv)
+    if rates and not j.has(f"category-repair-{n}"):
+        supplemented = await supplemental_rates(
+            model,j,n,coverage,bound,packet,selectors,axes,gaps,rates,original_request)
+        if supplemented:
+            return supplemented
 
     try:
         result = await j.step(f"category-repair-{n}", packet, repair)
@@ -835,11 +971,15 @@ async def price_rows(model, inv, data, j, *, files):
                     source=bound["source"] + "。" + exc["quote"] + " " + exc["proof"],
                 )
         gaps = coverage.gaps(bound["expression"], bound["rule"]["categories"])
-        j.capture(f"rate-coverage-{n}", gaps)
+        if getattr(model,"rate_retry",None):
+            if not j.has(f"rate-coverage-{n}") or j.read(f"rate-coverage-{n}") != gaps:
+                model.dialogue.pending()
+        else:
+            j.capture(f"rate-coverage-{n}", gaps)
         if gaps["missing"]:
             bound = await repair_categories(
                 model, j, n, channel, selectors, selected, detail, base["metrics"],
-                coverage, bound, pred, gaps,
+                coverage, bound, pred, gaps, required_axes,
             )
         try:
             enforce_axes(bound["expression"], required_axes, base["metrics"])

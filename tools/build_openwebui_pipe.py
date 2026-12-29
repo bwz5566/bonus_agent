@@ -90,9 +90,9 @@ def build(webui_url="", grant=None, *, case_chat=None, case_tokens=None):
     entry = modules.pop(ENTRY)
     if case_chat is not None or case_tokens is not None:
         from hashlib import sha256
-        if (grant is not None or not isinstance(case_chat,str) or not case_chat.strip()
+        if (not isinstance(case_chat,str) or not case_chat.strip()
                 or type(case_tokens) is not int or not 0 < case_tokens < 2**63):
-            raise ValueError("Specify one chat and a positive case budget without a campaign grant")
+            raise ValueError("Specify one chat and its original positive case budget")
         case = sha256(json.dumps(case_chat, ensure_ascii=False).encode()).hexdigest()
         target, = [s for s in entry.body if "CASE_BUDGET" in names(s)]
         target.value = ast.parse(repr(dict(chat=case,tokens=case_tokens)),mode="eval").body
@@ -106,6 +106,8 @@ def build(webui_url="", grant=None, *, case_chat=None, case_tokens=None):
                            for x in (grant["chat"],grant["package"],*grant["next"]))
                 or not all(type(x) is int and x>0 for x in grant["next"].values())):
             raise ValueError("invalid deployment grant")
+        if case_chat is not None and (grant["chat"]!=case or grant["next"] or grant["previous"]<case_tokens):
+            raise ValueError("Case budget extension must belong exclusively to that original chat")
         target, = [s for s in entry.body if "GRANT" in names(s)]
         target.value = ast.parse(repr(grant),mode="eval").body
     if webui_url:

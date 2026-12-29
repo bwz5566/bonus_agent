@@ -77,6 +77,7 @@ def describe(node):
             "line_keys line_inputs source_metrics lookup_columns join_check verify_relations input_review missing_inputs",
         ),
         ("分档与费率选择", "physical_classification bind_rates ladders line_dimensions line_axes line_rate"),
+        ("核对本案补充费率", "supplemental_rates"),
         ("例外适用范围", "unlisted_combination exception_scope"),
         (
             "公式与分组计算",
@@ -208,6 +209,9 @@ class CheckedModel:
         self.dialogue = None
         self.client = None
         self.form_retry = None
+        self.probe_retry = None
+        self.rate_retry = None
+        self.probe_status = ""
         self.recheck_layout = False
         self.form_status = ""
 
@@ -216,7 +220,17 @@ class CheckedModel:
         return (card is not None and self.dialogue and self.dialogue._read()==card
                 and not self.dialogue._reply(card))
 
-    async def request(self, node, instruction, packet, **options):
+    def checking_probe(self):
+        card = self.probe_retry
+        return (card is not None and self.dialogue and self.dialogue._read()==card
+                and not self.dialogue._reply(card))
+
+    def checking_rates(self):
+        card = self.rate_retry
+        return (card is not None and self.dialogue and self.dialogue._read()==card
+                and not self.dialogue._reply(card))
+
+    async def request(self, node, instruction, packet, *, _identify=False, **options):
         if node not in SCHEMAS:
             raise NeedEvidence(f"步骤 {node} 缺少输出校验规则，未调用模型。")
         from .calculation_director import recall
@@ -255,6 +269,8 @@ class CheckedModel:
                 options["maximum"] = min(65536, options.get("maximum", 8192) + 8192)
         case = self.dialogue.context if self.dialogue else None
         request_id = digest([CONTRACT_VERSION, case, node, instruction, original, options])
+        if _identify:
+            return fingerprint(request_id)
         self.last_node = node
         entry = "validation-" + request_id
         # Resume the exact challenged reply rather than asking again until the
@@ -262,7 +278,7 @@ class CheckedModel:
         # This reply passes local checks only. It is never a calculation receipt.
         saved_reply = "candidate-response-" + request_id
         rechecking = self.checking_form()
-        if self.dialogue and not rechecking and self.dialogue.pending():
+        if self.dialogue and not rechecking and not self.checking_probe() and not self.checking_rates() and self.dialogue.pending():
             raise NeedEvidence("已收到更正，请使用更正后的版本。")
         target_card = rechecking and self.form_retry["subject"]==fingerprint(request_id)
         if self.dialogue and self.journal.has(saved_reply) and not target_card:
@@ -270,6 +286,16 @@ class CheckedModel:
             decision(node, cached)
             validate(node, cached, packet)
             return cached
+        if self.rate_retry:
+            self.dialogue.pending()
+            raise NeedEvidence("补充费率复查期间不能另行发起其他请求。")
+        if self.checking_probe():
+            card = self.probe_retry
+            if (card["subject"]!=fingerprint(request_id) or card["stage"]!=describe(node)
+                    or not self.journal.has("inquiry-input-"+request_id)):
+                self.probe_status=f"尚未匹配到原查证请求，停在 {describe(node)}。"
+                self.dialogue.pending()
+            self.journal.checked("inquiry-input-"+request_id,request_id)
         if rechecking:
             if not target_card or self.form_retry["stage"]!=describe(node):
                 self.form_status = f"当前恢复到 {node}，任务输入与原提问版本不同。未重发。"
@@ -407,6 +433,17 @@ class CheckedModel:
                 # provider, budget ledger and stop signal. Never catch transport errors.
                 once = getattr(self.model, "request_once", self.model.request)
                 billable = once
+                if self.checking_probe():
+                    async def replay_until_repaired(*args,**kwargs):
+                        if self.probe_retry is not None:
+                            proof=args[2].get("source_evidence",{}) if len(args)>2 and isinstance(args[2],dict) else {}
+                            words=[x["reference"] for x in proof.get("python",{}).get("reads",[])
+                                   if x.get("view")=="word"]
+                            self.probe_status=(f"恢复到 {describe(args[0])}，有 {len(words)} 段 Word 读取，"
+                                      "尚未匹配原查证记录，未重发。"+str(proof.get("script_error",""))[:180])
+                            self.dialogue.pending()
+                        return await billable(*args,**kwargs)
+                    once = replay_until_repaired
                 if rechecking:
                     async def only_saved(*args,**kwargs):
                         # Reconstruct the original question with its exact evidence.

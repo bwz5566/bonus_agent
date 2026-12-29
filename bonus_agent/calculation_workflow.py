@@ -307,7 +307,8 @@ class Workflow:
 
     def verify_sources(self):
         spec = self.identify()
-        if not self.model.checking_form() and self.model.dialogue.pending():
+        if (not self.model.checking_form() and not self.model.checking_probe()
+                and not self.model.checking_rates() and self.model.dialogue.pending()):
             raise NeedEvidence("已补充口径。本版不能继续，请从更正后的材料重新核算。")
         return spec
 
@@ -390,6 +391,22 @@ class Workflow:
         dialogue = self.model.dialogue
         card = dialogue._read()
         if (card and card["issue_id"]==ident and self.model.agent_led and not dialogue._reply(card)
+                and not recheck_layout and "accept" not in card["choices"] and not self.dependencies
+                and not any(self.j.has(k) for k in ("release-check","awaiting-confirmation",
+                    "local-confirmation","delivery","basis-snapshot","draft"))
+                and card["problem"]=="同一证据下重复了相同方案，已停止。缺少判断依据。"):
+            self.j.checked("inventory",spec)
+            for path in self.j.root.glob("inquiry-input-*.json"):
+                token = path.stem.removeprefix("inquiry-input-")
+                if re.fullmatch("[a-f0-9]{64}",token) and fingerprint(token)==card["subject"]:
+                    original=self.j.checked(path.stem,token)
+                    if isinstance(original,dict) and set(original)=={"evidence_request"}:
+                        # No paid call and no dismissal here. Only the identical,
+                        # now successful read may retire this technical stop.
+                        self.model.probe_retry=card
+                        return
+            raise NeedEvidence("原查证请求或其检查点不完整，未重新请求模型。")
+        if (card and card["issue_id"]==ident and self.model.agent_led and not dialogue._reply(card)
                 and "accept" not in card["choices"] and not self.dependencies
                 and not any(self.j.has(k) for k in ("release-check","awaiting-confirmation",
                     "local-confirmation","delivery","basis-snapshot","draft"))
@@ -397,6 +414,15 @@ class Workflow:
                      or saved_delegated_question(self.j,card))):
             from .calculation_director import evidence_index
             inv=self.j.checked("inventory",spec)
+            if not recheck_layout and card["stage"] == describe("line_axes") and self.j.has("classified"):
+                from .calculation_tariffs import confirmed_percentages
+                if confirmed_percentages(inv) and any(
+                        self.j.read(p.stem).get("missing") for p in self.j.root.glob("rate-coverage-*.json")
+                        if re.fullmatch(r"rate-coverage-\d+",p.stem)):
+                    # No answer, approval or model call here. Reconstruct the original
+                    # question's exact input and verify the uncovered rows first.
+                    self.model.rate_retry=card
+                    return
             refs=evidence_index(dict(documents=inv["documents"],sheets={},scope={}))
             if not form_evidence(refs,card["problem"]):
                 raise NeedEvidence("原件没有与当前问题明确关联的单一填答记录，仍须本人答复。")
@@ -609,7 +635,7 @@ class Workflow:
         j = self.j
         inv, src, b, d = await self.prepare()
         m = self.model
-        if m.form_retry:
+        if m.form_retry or m.probe_retry or m.rate_retry:
             m.dialogue.pending()
             raise NeedEvidence("没有到达原提问步骤，不能继续计算。")
         m.binding = b

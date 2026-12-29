@@ -190,6 +190,8 @@ def samples():
         ),
     )
     add("line_axes", dict(categories={"x": "M.paid"}), dict(choice_labels={"x": "在职"}))
+    add("supplemental_rates", dict(assignments={"X1":dict(rate_id="U1",why="用户明确夜班")},proof="夜班"),
+        dict(slots={"X1":{}},rates={"U1":"2%"}))
     add("exception_scope", dict(outputs=["plan"], proof="原件第5条"), dict(outputs={"plan": "差旅费"}))
     add(
         "unlisted_combination",

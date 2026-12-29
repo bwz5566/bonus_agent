@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import re
 from itertools import count
 from .calculation_run import NeedEvidence, TechnicalStop, fingerprint
 from .calculation_python import Inspector, WORD_HELP
@@ -220,6 +221,28 @@ async def research(host, once, binding, stage, item, key, seed=None, *, defer=Fa
             report=getattr(host,"report",None) if execution is not None else None
             word=getattr(host,"word",None)
             _require((binding and host.original_files) or report or word,"尚未绑定原表。请先查阅已提供的原件和原文。")
+            if word and execution is not None and getattr(host,"probe_retry",None):
+                # The request, step, prompt and stored output passed replay before
+                # entering here. Check the former unreadable reference itself.
+                for failure in saved_feedback:
+                    if failure.get("rejected")!=proposal or failure.get("by")!=owner:
+                        continue
+                    match=re.search(r"(R[0-9]+) 不是可逐字核对的独立 Word 段落",failure.get("error",""))
+                    if not match or not host.checking_probe():
+                        continue
+                    try:
+                        reread=word(match[1])
+                    except ValueError:
+                        continue
+                    if reread.get("kind")!="table" or reread.get("reference")!=match[1]:
+                        continue
+                    card=host.probe_retry
+                    j.put("repaired-read-"+card["issue_id"],dict(probe=tag,step=step,
+                          reference=match[1],source=reread["sha256"],evidence=fingerprint(reread)))
+                    (j.root/"interaction.json").replace(j.root/("archived-"+card["issue_id"]+".json"))
+                    host.probe_retry=None
+                    notice("原件表格行已与原文逐字核对，继续原查证。业务口径和审核结论尚未改变。")
+                    break
             result = Inspector(inv,binding,read,report=report,execution=execution,word=word,
                                selection=getattr(host,"selection",None)).run(proposal.get("code"))
             record(result,owner)
@@ -334,6 +357,21 @@ async def research(host, once, binding, stage, item, key, seed=None, *, defer=Fa
                 isinstance(k,str) and k in catalog for k in proposal["pages"]):
             identity=dict(action="read",pages=sorted(set(proposal["pages"])))
         signature = fingerprint([owner, identity, sorted(shown), observed])
+        if (signature in tried and action=="read" and execution is not None and not review
+                and rejected_at is None and not errors and observed
+                and getattr(host.model,"agent_led",False) and not set(proposal)-{"action","pages","reason"}):
+            # A delegated reader has no decision authority. Give the requested
+            # evidence to the original decision maker, never an invented verdict.
+            selected=resolve_pages(catalog,proposal["pages"])
+            citations={r:row for page in selected for r,row in catalog[page].items()}
+            if citations and all(shown.get(r)==row for r,row in citations.items()):
+                proof=dict(issue=item,action="facts",reason="查证助手重复索取相同原文，未给出结论。"
+                           "请根据实际原文自行核实，依据不足须提出具体疑问。",
+                           citations=citations,
+                           observations=observed)
+                j.capture(tag+"-finding",proof)
+                notice("已将重复请求的原文交回原模型核实，没有代替审核。")
+                return proof
         _require(signature not in tried, "同一证据下重复了相同方案，已停止。" + message(proposal))
         tried.add(signature)
         try:

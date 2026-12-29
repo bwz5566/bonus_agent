@@ -142,11 +142,26 @@ def word_reader(files, refs, hashes):
                 lines=line.splitlines()
                 if k in facts and len(lines)==1:
                     index[offset+1]=dict(facts[k],text=line,document_checkboxes=facts["checkbox_count"])
+                elif block.kind=="table" and block.cells:
+                    # Match md_table's nonempty logical rows. The second line is
+                    # a Markdown separator and must never become a business row.
+                    rows = [(n, row) for n,row in enumerate(block.cells,1)
+                            if any(v not in (None,"") for v in row)]
+                    if rows and len(lines)==len(rows)+1:
+                        for pos, text in enumerate(lines):
+                            item = dict(kind="table", text=text, block=k,
+                                        headings=list(rows[0][1]), controls=None)
+                            if pos==1:
+                                item.update(kind="table_separator", cells=[], row=None)
+                            else:
+                                n,cells=rows[pos if pos==0 else pos-1]
+                                item.update(row=n,cells=list(cells))
+                            index[offset+pos+1]=item
                 offset+=len((line+"\n").splitlines())
             cache[name]=index
         record=cache[name].get(row["row"])
         if not record or record["text"].strip()!=row["text"]:
-            raise ValueError(f"{ref} 不是可逐字核对的独立 Word 段落。请查阅对应原文或表格。")
+            raise ValueError(f"{ref} 无法与原件中的段落或表格行逐字核对，请按原文编号查证。")
         return dict(record,source=name,sha256=sha,reference=ref)
     return read
 

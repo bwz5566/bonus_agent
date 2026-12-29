@@ -299,7 +299,10 @@ class Inspector:
             key=("word",args[0])
             if key not in self.source:
                 row=self.word(args[0])
-                self.cost(len(row["controls"])+len(row["text"]),256+160*len(row["controls"])+4*len(row["text"]))
+                extra = sum(len(str(v))+12 for k in ("cells","headings") for v in row.get(k,[]))
+                size = len(row["text"])+extra
+                controls = len(row["controls"] or [])
+                self.cost(controls+size,256+160*controls+4*size)
                 self.source[key]=row
                 self.coverage[len(self.source)]=dict(view="word",count=1,source=row["source"],
                                                      reference=args[0],sha256=row["sha256"])

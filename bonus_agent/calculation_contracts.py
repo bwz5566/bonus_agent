@@ -177,6 +177,7 @@ declare("line_inputs", where=str, fields=dict, metrics=dict)
 declare("line_dimensions", metrics=dict, base=str, tables=list, outputs=list, rounding=dict, evidence=str)
 declare("line_rate", columns=dict, categories=dict, bands=dict, proof=str)
 declare("line_axes", categories=dict)
+declare("supplemental_rates", assignments=dict, proof=str)
 declare("exception_scope", outputs=list, proof=str)
 declare("unlisted_combination", predicate=str, proof=str)
 declare("obligation_classification obligation_funding obligation_fallback", patch=dict, checked=str)
@@ -606,6 +607,16 @@ def check_people(a, p):
 
 
 def check_category(node, a, p):
+    if node == "supplemental_rates":
+        if not a["assignments"]:
+            expect(a.get("classification_only") is True, "assignments", "没有补充费率时须明确仅复核原表分类。")
+            return
+        expect(not a.get("classification_only"), "assignments", "不能既补费率又指定只修订分类。")
+        match_keys("assignments", a["assignments"], p["slots"])
+        for key, row in a["assignments"].items():
+            expect(isinstance(row, dict) and set(row)=={"rate_id", "why"} and text(row.get("why")),
+                   "assignments", f"{key} 只允许答复中的费率编号和适用理由。")
+            member("assignments", row["rate_id"], p["rates"])
     if node == "line_axes":
         if "choice_labels" in p:
             match_keys("categories", a["categories"], p["choice_labels"])

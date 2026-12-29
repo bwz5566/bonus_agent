@@ -292,7 +292,7 @@ def recall(node, memory, packet=None, refs=None):
         stage = "verification"
     elif node.startswith(("role_", "axis_")) or node == "allocation":
         stage = "distribution"
-    elif node in {"line_rate", "line_axes", "exception_scope", "unlisted_combination", "bind_rates", "ladders",
+    elif node in {"line_rate", "line_axes", "supplemental_rates", "exception_scope", "unlisted_combination", "bind_rates", "ladders",
                   "physical_classification"}:
         stage = "rates"
     elif node in OWNERS["inputs"][1]:
@@ -344,8 +344,8 @@ OWNERS = {
                 "lookup_columns", "grouped_inputs", "missing_inputs", "align_only_candidates")),
     "classify": (("draft", "classified", "aggregate-check", "applicability", "compare-formulas-"),
                  ("line_dimensions", "line_aggregates", "line_grouping", "physical_classification")),
-    "rates": (("draft", "channel-", "exception-", "category-repair-", "applicability", "ladders"),
-              ("line_rate", "line_axes", "unlisted_combination", "bind_rates", "physical_classification", "ladders",
+    "rates": (("draft", "channel-", "exception-", "category-repair-", "confirmed-rates-", "applicability", "ladders"),
+              ("line_rate", "line_axes", "supplemental_rates", "unlisted_combination", "bind_rates", "physical_classification", "ladders",
                "axis_counterexample", "exception_scope")),
     "formulas": (("draft", "compute-", "group_totals", "operator_scope", "compare-formulas-"),
                  ("compute_metrics", "grouped_metrics", "project_contract", "revise")),
