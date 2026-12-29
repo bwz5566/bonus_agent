@@ -10,6 +10,7 @@ from bonus_agent.calculation_expression import metric_refs
 from .calculator import encode
 
 REQUIRED = {"period", "tables", "primary", "keys", "where", "metrics", "amount", "digits"}
+SMALL_TABLE_ROWS = 32
 
 
 def progress(draft, *, calculated=False, error=False):
@@ -123,7 +124,7 @@ def catalog(store, paper, limit=48000, *, visible_pages=(), terms=(), document_f
             first = rows[0] if rows else []
             headings = [[n, cell] for n, cell in enumerate(first, 1) if cell not in (None, "")]
             entry = dict(rows=len(rows), first_row=headings)
-            if len(rows) <= 32:
+            if len(rows) <= SMALL_TABLE_ROWS:
                 entry = dict(rows=len(rows), values=rows)
             if len(encode(entry)) > min(6000, budget - 128):
                 entry = dict(rows=len(rows), first_row=headings)

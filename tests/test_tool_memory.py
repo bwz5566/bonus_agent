@@ -58,6 +58,64 @@ def test_repeated_evidence_not_pagination_or_new_business_replies():
     assert planning.Memory(h).mode == "normal"
 
 
+def test_checkpoint_prefers_the_question_sources_without_erasing_other_receipts():
+    originals = {
+        "tasks": {"sheets": {"工单": [["真实运距", None, "退货标志"]] + [[10, None, False]] * 80}},
+        "tariff": {"sheets": {"工单": [["费率依据"], ["旧费率"], ["最新费率"]]}},
+        "backup": {"sheets": {"工单": [["天气"]]}},
+    }
+
+    class Delivery(planning.SnapshotReader):
+        def __init__(self):
+            self.store = SimpleNamespace(source=originals.__getitem__)
+
+        async def call(self, *a, **kw):
+            s = await Reader().call(*a, **kw)
+            s["draft"]["sources"] = {"S1": "tasks", "S10": "tariff", "S3": "backup"}
+            s["files"] = {
+                k: {"name": n, "sheets": {"工单": len(originals[s["draft"]["sources"][k]]["sheets"]["工单"])}}
+                for k, n in [("S1", "运单.csv"), ("S10", "价格档案.csv"), ("S3", "历史天气.csv")]
+            }
+            return s
+
+    h = [host.message("user", "核算运输补贴")]
+    h += page("src", "S10", ["费率依据"], sid="tariff")
+    h += page("job", "S1", ["真实运距"], sid="tasks")
+    h += page("other", "S3", ["干扰记录" * 600], sid="backup")
+    h += pair(
+        "calc", "bonus_draft", {"execute": True}, revision="new", result_id="trial", status="calculated"
+    )
+    questions = [
+        dict(source="S10 表头", question="单价含税吗", impact="影响单价"),
+        dict(source="《运单.csv》第7行", question="退件计费吗", impact="影响数量"),
+    ]
+    h += pair("ask", "ask_user", dict(questions=questions), status="forwarded")
+    h += [host.message("assistant", "单价含税吗、退件计费吗"), host.message("user", "单价含税，退件待查")]
+
+    def load():
+        trace = {}
+        result = asyncio.run(planning.messages(Delivery(), h, checkpoint=True, compact=True, record=trace))
+        return host.dump(result), trace
+
+    scoped, trace = load()
+    assert "真实运距" in scoped and "费率依据" in scoped and "干扰记录" not in scoped
+    assert "退货标志" in scoped and "最新费率" in scoped
+    assert "单价含税，退件待查" in scoped and "previous_only" in scoped and "历史天气.csv" in scoped
+    assert trace["reply_sources"] == ["S1", "S10"]
+    originals["tariff"]["sheets"]["工单"].append(["超长附件" * 9000])
+    assert "reply_sources" not in load()[1]
+    originals["tariff"]["sheets"]["工单"].pop()
+    h[-4]["arguments"] = host.dump(dict(questions=questions[:1]))
+    assert load()[1]["reply_sources"] == ["S10"]
+    h[-4]["arguments"] = host.dump(dict(questions=[questions[0], dict(questions[1], source="业务另行决定")]))
+    broad, trace = load()
+    assert "干扰记录" in broad and "reply_sources" not in trace
+    h[-4]["arguments"] = host.dump(dict(questions=questions))
+    h += page("more", "S3", ["复查新事实"], sid="backup")
+    restored, trace = load()
+    assert "复查新事实" in restored and "reply_sources" not in trace
+
+
 def test_read_context_does_not_mix_versions_or_hide_small_source():
     h = page("x", "A", ["失效的费率"], sid="previous")
     h += page("s", "B", ["单价-原表"])

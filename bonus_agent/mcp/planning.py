@@ -5,7 +5,7 @@ import json
 from ..calculation_session import SessionStop
 from .tool_memory import Memory, edited
 from .native_decisions import ASK, PLAN_STEP, READS, WRITES, validate_step
-from .outcomes import catalog, progress
+from .outcomes import SMALL_TABLE_ROWS, catalog, progress
 from .workpaper import syntax_feedback, workpaper, load
 from .calculator import encode
 from bonus_core.calculator.tables import require
@@ -146,9 +146,22 @@ async def messages(
     refs = " ".join(m["content"] for m in result) + " " + dump(bundle.get("latest_edit", {}).get("draft", {}))
     tables, consumed = mem.referenced_tables(sources, refs, int(size * 0.8))
     bundle["cited_rows"] = tables
-    pages, omitted = mem.evidence(
-        sources, size - len(dump(tables).encode()), keep_latest=keep_latest, exclude=consumed
-    )
+    sample_size = size - len(dump(tables).encode())
+    index = {}
+    if checkpoint and compact and anchor and not consult and isinstance(client, SnapshotReader):
+        scope = mem.reply_sources(sources, snapshot["files"])
+        index = client.reply_index(scope, snapshot["files"], sample_size)
+    if index:
+        # The last page a model happened to scroll to need not contain the
+        # fields it asked about. Use the bound originals on this turn only.
+        record["reply_sources"] = sorted(index)
+        bundle["reply_focus"] = dict(
+            originals=index,
+            note="仅展示问题涉及的小表和宽表首行，已省略历史样本。请逐题核对答复，未答的仍待确认。明细或其他依据用 bonus_source 回查。",
+        )
+        pages, omitted = [], None
+    else:
+        pages, omitted = mem.evidence(sources, sample_size, keep_latest=keep_latest, exclude=consumed)
     record.update(
         cited=[{"calls": t["call_ids"], "rows": len(t["items"])} for t in tables],
         view="compact" if compact else "evidence",
@@ -283,6 +296,23 @@ class SnapshotReader:
             "草稿与计划的原件范围不同。",
         )
         return workpaper(self.store, revision, None, {}, False, show)
+
+    def reply_index(self, scope, files, budget):
+        """Prefer a complete small table or the full first row over arbitrary old pages."""
+        if not scope or any(not files[k].get("sheets") or files[k].get("blocks") for k in scope):
+            return {}
+        paper = dict(sources=scope, files={k: files[k] for k in scope})
+        index = catalog(self.store, paper, limit=budget)
+        for code, meta in paper["files"].items():
+            sheets = index.get(code, {}).get("sheets", {})
+            if set(sheets) != set(meta["sheets"]):
+                return {}
+            for values in sheets.values():
+                if not values["complete"] and (
+                    values["rows"] <= SMALL_TABLE_ROWS or not values.get("first_row")
+                ):
+                    return {}
+        return index
 
 
 def instructions(memory, allocation):

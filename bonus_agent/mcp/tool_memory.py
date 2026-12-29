@@ -13,7 +13,7 @@ from dataclasses import dataclass
 from collections import deque
 
 from ..calculation_session import SessionStop, strict_object
-from .native_decisions import Decisions, READS
+from .native_decisions import Decisions, READS, questions
 
 
 def encode(value):
@@ -322,6 +322,40 @@ class Memory:
             pages.append(ref)
             rows_used.update((sid, encode(v)) for v in ref["items"])
         return pages, rows_used
+
+    def reply_sources(self, sources, files):
+        """Only the first view after a forwarded question may focus the older page samples."""
+        if not sources or self.last_user != len(self.history) - 1 or self.last_user <= self.last_edit:
+            return {}
+        cursor = self.last_user - 1
+        if cursor >= 0 and self.history[cursor].get("role") == "assistant":
+            cursor -= 1
+        selected = {}
+        for rec in reversed(self.receipts):
+            if rec.pos != cursor:
+                break
+            cursor -= 1
+            if rec.name != "ask_user" or rec.result.get("status") != "forwarded":
+                continue
+            try:
+                batch = questions(rec.call)
+            except ValueError:
+                return {}
+            for item in batch:
+                # Exact source references are retrieval hints only. Never bind or
+                # resolve a field by string matching. Fall back for unnamed sources.
+                where = item["source"].casefold()
+                matched = []
+                for code in sources:
+                    filename = files.get(code, {}).get("name")
+                    if (filename and filename.casefold() in where) or re.search(
+                        r"(?<![a-z0-9_])" + re.escape(code.casefold()) + r"(?![a-z0-9_])", where
+                    ):
+                        matched.append(code)
+                if not matched:
+                    return {}
+                selected.update((code, sources[code]) for code in matched)
+        return selected
 
     def evidence(self, sources, limit, *, keep_latest=True, exclude=()):
         """Each source/sheet gets a turn before a second page from another.
