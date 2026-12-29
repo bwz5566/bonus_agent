@@ -404,6 +404,7 @@ async def request_from_plan(api, ledger, key, client, state, tools, args):
         except ReservationTooLarge:
             saved = local_export(frame, args.work.resolve())
             if saved:
+                finish_text(state, frame, [], args.work.resolve())
                 print("已取回附件，余额不足，未生成后续说明。文件仍需核对。", saved)
                 return None
             view = frame["next_view"]
@@ -483,7 +484,24 @@ async def run(args):
         async with httpx.AsyncClient(timeout=httpx.Timeout(600, connect=25), follow_redirects=False) as api:
             while not state["pending"]:
                 history = state["history"]
-                turn = await request_from_plan(api, ledger, key, client, state, tools, args)
+                try:
+                    turn = await request_from_plan(api, ledger, key, client, state, tools, args)
+                except ReservationTooLarge as exc:
+                    # All presentations were refused before transmission. Persist the
+                    # acknowledged journal cursor, especially after a user response.
+                    usage = ledger.summary()
+                    state["budget_stop"] = dict(
+                        **usage,
+                        limit=args.limit,
+                        left=args.limit - usage["used"] - usage["reserved"],
+                        reason=str(exc),
+                    )
+                    state["status"] = "budget_exhausted"
+                    save(path, state)
+                    raise
+                state.pop("budget_stop", None)
+                if state.get("status") == "budget_exhausted":
+                    state["status"] = "running"
                 if turn is None:
                     save(path, state)
                     return

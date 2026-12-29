@@ -4,6 +4,8 @@ import asyncio
 import json
 from types import SimpleNamespace
 
+import pytest
+
 from tests.test_calculator_protocol import calc as _fixture
 from tests.test_native_mcp_client import pair
 from tests.test_workpaper_mcp import send
@@ -133,7 +135,8 @@ def test_parallel_tools_are_one_read_turn_and_a_forged_note_is_ignored():
     assert next_decision(Memory(history)) == (None, 0)
 
 
-def test_native_checkpoint_asks_once_then_returns_to_execution(tmp_path, monkeypatch):
+@pytest.mark.parametrize("exhausted", [False, True])
+def test_native_checkpoint_asks_once_then_returns_to_execution(tmp_path, monkeypatch, exhausted):
     from bonus_agent.mcp.server import capabilities
 
     work = tmp_path / "cold"
@@ -196,6 +199,8 @@ def test_native_checkpoint_asks_once_then_returns_to_execution(tmp_path, monkeyp
             call = action("bonus_export", result_id=result["result_id"])
         else:
             assert i == 6
+            if exhausted:
+                raise host.ReservationTooLarge("offline attachment")
             call = {"type": "message", "content": [{"type": "output_text", "text": "已导出"}]}
         return dict(id=str(i), model="offline", usage={}, output=[call])
 
@@ -204,7 +209,30 @@ def test_native_checkpoint_asks_once_then_returns_to_execution(tmp_path, monkeyp
     assert len(turns) == 4 and not list(work.glob("*.xlsx"))
     args.request = args.files = None
     args.reply = "每件3元"
+    if exhausted:
+
+        async def insufficient(api, ledger, request, key):
+            ledger.reserve(
+                "direct",
+                "tools",
+                "offline",
+                host.dump({"input": "x" * args.limit, "max_output_tokens": 256}).encode(),
+            )
+            pytest.fail("over-limit request was accepted")
+
+        monkeypatch.setattr(host, "complete", insufficient)
+        with pytest.raises(host.ReservationTooLarge):
+            asyncio.run(host.run(args))
+        stopped = json.loads((work / "chat.json").read_bytes())
+        assert stopped["status"] == "budget_exhausted" and not stopped["pending"]
+        assert stopped["synced"] == len(stopped["history"]) and stopped["history"][-1]["content"] == "每件3元"
+        assert stopped["budget_stop"]["left"] == args.limit and stopped["budget_stop"]["reserved"] == 0
+        assert len(turns) == 4
+        args.reply = None
+        monkeypatch.setattr(host, "complete", fake)
     asyncio.run(host.run(args))
     state = json.loads((work / "chat.json").read_bytes())
     assert state["status"] == "exported" and len(state["discussions"]) == 1
     assert len(list(work.glob("*.xlsx"))) == 1
+    assert state["artifact"]["saved_attachment"] and "budget_stop" not in state
+    assert sum(t.get("content") == "每件3元" for t in state["history"]) == 1
