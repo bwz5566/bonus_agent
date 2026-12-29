@@ -1,7 +1,7 @@
 """
 title: 奖金核算与独立复核
 requirements: openpyxl~=3.1.5,python-docx~=1.1,python-pptx~=1.0
-version: 1.0.29
+version: 1.1.2
 description: 读取本次核算包，站内双模型编制和独立审核，交付本人可下载的 Excel。不发放。
 """
 from __future__ import annotations
@@ -22,6 +22,7 @@ from bonus_agent.calculation_run import NeedEvidence, TechnicalStop, fingerprint
 from bonus_agent.calculation_session import SessionStop
 from bonus_agent.calculation_workflow import Journal, export, journal_path
 from bonus_agent.webui_host import Models, ToolsClient, WebMeter as Meter, attachment, deliver, unpack
+from bonus_agent.webui_intake import check_submission, receive, resolve_scope
 
 WRITER = "gpt-6.2-sol"
 REVIEWER = "gpt-6.3-astra"
@@ -29,7 +30,8 @@ CONNECTOR = "bonus_calculator"
 WEBUI_ORIGIN = ""
 LIMIT = 3000000
 GRANT = None
-HELP = ("没有识别出本条核算指令。新批次请在同一条消息附一份包含 input.json 与原件的 ZIP，输入「开始核算」。\n\n"
+CASE_BUDGET = None
+HELP = ("请附上本批原件并写明想算什么，例如「算一下上季度工单奖金」。可直接上传多份原件或一个 ZIP。\n\n"
         "发送「检查连接」不会请求模型。"
         "每个对话只处理一批材料。回复「进度」查看状态，输入「继续」从已验证步骤恢复。"
         "遇到问题请按本条编号答复。筛选范围待查时可用「复查范围 问题编号」。原件已有答复时可用「复查原件 问题编号」，不会代替业务答复。"
@@ -59,8 +61,11 @@ def current_turn(body, meta, files, uid, chat):
     if turn is None:
         if meta.get("user_message_id"):
             raise NeedEvidence("本次原始消息缺失，不能从附件内容推断操作。")
-        # Older hosts expose just the verbatim last turn.
-        return latest(body), files or []
+        # Never attribute inherited attachments to a natural-language turn.
+        text = latest(body)
+        if files and text not in {"开始核算", "检查附件"}:
+            raise NeedEvidence("站点未提供当前消息的原始附件清单，不能混入旧文件。请在新对话提交。")
+        return text, files or []
     if (not isinstance(turn, dict) or turn.get("role") != "user" or not turn.get("id")
             or turn["id"] != meta.get("user_message_id", turn["id"])
             or turn.get("user_id", uid) != uid):
@@ -70,8 +75,8 @@ def current_turn(body, meta, files, uid, chat):
     if not isinstance(selected, list) or not all(isinstance(f, dict) for f in selected):
         raise NeedEvidence("本条消息附件格式无效。")
     # __files__ can include attachments inherited from earlier turns.
-    if selected and text != "开始核算" and text != "检查附件":
-        raise NeedEvidence("本条消息含新附件。核算请使用「开始核算」，答复和确认请不要附带新文件。")
+    if selected:
+        check_submission(text)
     return text, selected
 
 
@@ -152,7 +157,10 @@ def usage(meter, case):
             f"可用 {max(0,limit-all_runs['used']-all_runs['reserved']):,}。")
 
 
-def budget(owner):
+def budget(owner, chat=None):
+    if CASE_BUDGET and chat and CASE_BUDGET["chat"] == fingerprint(chat):
+        # Separate, durable ledger for one explicitly budgeted trial. No reset on upgrade.
+        return Meter(owner / ("case-"+CASE_BUDGET["chat"]+".sqlite"), CASE_BUDGET["tokens"])
     meter = Meter(owner / "budget.sqlite", LIMIT)
     meter.use_registered(GRANT)
     return meter
@@ -323,7 +331,7 @@ async def handle(text, root, owner, client, files, get_file, send, complete, pro
             if last_node:
                 lines+="\n最后记录的模型节点为 "+last_node+"。"
         return lines
-    meter = budget(owner)
+    meter = budget(owner,chat)
     state = Journal(root)
     if text == "进度":
         saved = state.read("state") if state.has("state") else {"message": "尚未开始。"}
@@ -345,18 +353,21 @@ async def handle(text, root, owner, client, files, get_file, send, complete, pro
             return ("本批额度已登记，保留原用量和预留。未调用模型，未确认金额。"
                     "请核对余额后单独发送「继续」。\n\n"+usage(meter,case))
         if text == "检查附件":
-            if len(files) != 1:
-                raise NeedEvidence("请随本条消息上传一个核算包。")
             with tempfile.TemporaryDirectory(dir=owner) as tmp:
-                sha = unpack(await get_file(files[0]), Path(tmp) / "probe")
-            return "已核实本条消息的附件及清单，未启动核算。包 SHA-256 " + sha + "\n\n" + usage(meter, case)
+                received = await receive(files,get_file,Path(tmp)/"probe",text,unpack)
+            return "已核实本条消息的附件及清单，未启动核算。SHA-256 " + received["sha256"] + "\n\n" + usage(meter, case)
         hold = re.fullmatch(r"保留预留 ([1-9][0-9]{0,8}) ([1-9][0-9]{0,8}) ([a-z0-9.-]+)", text)
         if hold and hold[3] in {WRITER, REVIEWER}:
             meter.withhold(case, int(hold[1]), int(hold[2]), hold[3])
             return ("已保留整笔预留，实际用量仍未知。未改写用量或重发请求。\n\n" + usage(meter, case))
         if text == "检查连接" or re.fullmatch("验证答复 [0-9a-f]{64}", text):
             return await check(client, send, root, text)
-        args, approved = action(text)
+        starting = bool(files) and not state.has("package")
+        if starting:
+            check_submission(text)
+            args, approved = {}, None
+        else:
+            args, approved = action(text)
         if meter.blocked():
             raise SessionStop("有尚未核实用量的请求，请先查验账本。")
         if isinstance(client,ToolsClient):
@@ -365,29 +376,29 @@ async def handle(text, root, owner, client, files, get_file, send, complete, pro
                 raise TechnicalStop("奖金 MCP 尚不支持范围查证，请更新服务并刷新工具。未发送任何模型请求。")
         folder = root / "input"
         if not state.has("package"):
-            if text not in ("开始核算", "虚构试算"):
-                raise NeedEvidence("此对话还没有本次原件，请使用新对话开始核算。")
-            if text == "开始核算" and len(files) != 1:
-                raise NeedEvidence("请在本条消息附一份带 input.json 的 ZIP 核算包。")
+            if not starting and text != "虚构试算":
+                raise NeedEvidence("还没收到原件。请在一条消息里附上材料和核算需求。")
             with tempfile.TemporaryDirectory(dir=root) as tmp:
                 tmpdir = Path(tmp) / "input"
                 if text == "虚构试算":
-                    sha = sample(tmpdir)
+                    received = dict(sha256=sample(tmpdir), command=text)
                 else:
-                    sha = unpack(await get_file(files[0]), tmpdir)
+                    received = await receive(files,get_file,tmpdir,text,unpack)
                 tmpdir.rename(folder)
-            state.put("package", dict(sha256=sha, command=text))
+            state.put("package",received)
         else:
             if text in ("开始核算", "虚构试算"):
                 raise NeedEvidence("已有批次。要从头核算请新开对话，恢复原案请发送“继续”。")
             if files:
                 registered = state.read("package")
-                if (len(files) != 1 or registered["sha256"] != hashlib.sha256(await get_file(files[0])).hexdigest()):
+                with tempfile.TemporaryDirectory(dir=root) as tmp:
+                    repeated = await receive(files,get_file,Path(tmp)/"probe",text,unpack)
+                if registered["sha256"] != repeated["sha256"]:
                     raise NeedEvidence("续算附件与原批次不同，已停止。换材料请新开对话。")
-        paths, scope, decorative = manifest(folder / "input.json")
+        registered = state.read("package")
         if GRANT:
             package=state.read("package")["sha256"]
-            if GRANT["chat"]==fingerprint(chat) or text=="开始核算" or meter.ceiling(case)>LIMIT:
+            if GRANT["chat"]==fingerprint(chat) or starting or meter.ceiling(case)>LIMIT:
                 meter.campaign(GRANT,case,package)
         queued = []
 
@@ -407,6 +418,19 @@ async def handle(text, root, owner, client, files, get_file, send, complete, pro
             await progress(line)
 
         session = Models(meter, case, complete, notify, tick, WRITER, REVIEWER)
+        if registered.get("kind") == "originals":
+            if approved and not state.has("intake"):
+                raise NeedEvidence("还没有可确认的总额。")
+            publish(f"已收到 {len(registered['files'])} 份原件，正在核实本次请求和材料。")
+            resolved = await resolve_scope(session,state,folder,registered,args,send=send)
+            if isinstance(resolved,str):
+                state.put("state",dict(message=resolved))
+                return resolved + "\n\n" + usage(meter,case)
+            paths,scope,decorative = resolved
+        else:
+            paths,scope,decorative = manifest(folder / "input.json")
+            if registered.get("kind")=="manifest" and registered["command"]!="开始核算":
+                scope=dict(scope,request=registered["command"])
         host = None
         try:
             publish("正在核对原件和已完成步骤。")
@@ -525,16 +549,16 @@ class Pipe:
             result = await handle(text, root, owner, ToolsClient(__tools__, CONNECTOR),
                                   files, lambda item: attachment(item, user), send, complete, progress,chat=__chat_id__)
         except (TransportError, SessionStop, NeedEvidence, TechnicalStop) as exc:
-            result = "**已暂停**\n\n" + str(exc) + "\n\n" + usage(budget(owner), root.name)
+            result = "**已暂停**\n\n" + str(exc) + "\n\n" + usage(budget(owner,__chat_id__), root.name)
         except FileNotFoundError as exc:
             result = "**已暂停，未自动重试**\n\n" + missing_file(exc) + "\n\n" + usage(
-                budget(owner), root.name)
+                budget(owner,__chat_id__), root.name)
         except SyntaxError as exc:
             from bonus_agent.calculation_tariffs import syntax_location
-            result = "**已暂停，未自动重试**\n\n" + syntax_location(exc) + "\n\n" + usage(budget(owner), root.name)
+            result = "**已暂停，未自动重试**\n\n" + syntax_location(exc) + "\n\n" + usage(budget(owner,__chat_id__), root.name)
         except Exception as exc:
             result = ("**已暂停，未自动重试**\n\n" + type(exc).__name__ + "。请核对连接、附件和当前步骤。"
-                      + "\n\n" + usage(budget(owner), root.name))
+                      + "\n\n" + usage(budget(owner,__chat_id__), root.name))
             if isinstance(exc, ImportError) and re.fullmatch(r"[a-zA-Z_0-9.]+", exc.name or ""):
                 result += " 缺少依赖 " + exc.name
         await progress("已返回本次核算状态。", True)

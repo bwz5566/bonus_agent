@@ -320,13 +320,16 @@ async def attachment(item, user):
     from open_webui.storage.provider import Storage
     key = item.get("id") or (item.get("file") or {}).get("id")
     if not key or item.get("machine_id") or item.get("type") == "filesystem":
-        raise NeedEvidence("请选择自己上传的核算包。")
+        raise NeedEvidence("请选择本人在这条消息上传的文件。")
     record = await Files.get_file_by_id(key)
-    if not record or record.user_id != user.id or record.id != key or not record.filename.lower().endswith(".zip"):
-        raise NeedEvidence("无法确认本条消息附件的归属或格式，需本人上传一个 ZIP 核算包。")
+    if not record or record.user_id != user.id or record.id != key or not record.filename:
+        raise NeedEvidence("无法确认本条消息附件的归属，请使用本人上传的原件。")
+    if not record.filename.lower().endswith(".zip"):
+        from .webui_intake import safe_name
+        safe_name(record.filename)
     path = Path(await asyncio.to_thread(Storage.get_file, record.path))
     with path.open("rb") as fp:
-        return fp.read(64 * 1024**2 + 1)
+        return record.filename, fp.read(64 * 1024**2 + 1)
 
 
 def attachment_origin(request, configured=""):
@@ -351,7 +354,12 @@ async def deliver(request, user, data, expected, filename, *, webui_url=""):
     origin = attachment_origin(request, webui_url)
     if hashlib.sha256(data).hexdigest() != expected:
         raise NeedEvidence("下载文件和独立审核的版本不同。")
+    preview = re.fullmatch(r"source-[a-f0-9]{16}\.(png|jpg)", filename)
     mime = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+    if preview:
+        mime = "image/png" if preview[1] == "png" else "image/jpeg"
+    elif not filename.endswith(".xlsx"):
+        raise NeedEvidence("不支持该附件格式。")
     upload = UploadFile(BytesIO(data), filename=filename, size=len(data), headers=Headers({"content-type": mime}))
     obj = await upload_file_handler(request=request, file=upload, metadata={}, process=False,
                                     process_in_background=False, user=user, background_tasks=None, db=None)
@@ -363,5 +371,8 @@ async def deliver(request, user, data, expected, filename, *, webui_url=""):
         raise NeedEvidence("无法确认导出文件的归属。")
     path = Path(await asyncio.to_thread(Storage.get_file, saved.path))
     if hashlib.sha256(path.read_bytes()).hexdigest() != expected:
-        raise NeedEvidence("站点保存的 Excel 和已审核文件不一致。")
+        raise NeedEvidence("站点保存的附件和发送前的内容不一致。")
+    if preview:
+        url = f"{origin}/api/v1/files/{key}/content"
+        return f"![原件图片]({url})\n\n[打开原图]({url})"
     return f"[下载 {filename}]({origin}/api/v1/files/{key}/content?attachment=true)"

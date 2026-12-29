@@ -45,6 +45,8 @@ def guidance(node):
 
 
 def describe(node):
+    if node == "intake":
+        return "理解核算请求，核对原件与待确认事项"
     if node.startswith("inquiry_"):
         if node in {"inquiry_decide", "inquiry_assess"}:
             return "选择查证方法" if node == "inquiry_decide" else "独立核对查证依据"

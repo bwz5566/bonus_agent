@@ -1,0 +1,233 @@
+"""A natural request with several originals, no case manifest or legacy ledger."""
+import asyncio
+import io
+import json
+from types import SimpleNamespace
+from zipfile import ZipFile
+
+import pytest
+
+from bonus_agent.calculation_run import NeedEvidence, fingerprint
+from bonus_agent.calculation_session import SessionStop
+from integrations import openwebui_bonus_pipe as ui
+
+
+def originals():
+    return [("工单.csv", "日期,工单,件数\n2031-05-03,N,15\n".encode()),
+            ("制度.md", "2031年修理补贴。每件2元，重复返工由车间确认。".encode())]
+
+
+@pytest.mark.parametrize("reply", ["不影响核算", "图中文字 每个合格工单另奖一元"])
+def test_picture_decision_is_owner_bound_and_reaches_scope(tmp_path,reply):
+    import re
+    import docx
+    from PIL import Image
+    from bonus_agent.calculation_workflow import Journal
+    from bonus_agent.webui_intake import resolve_scope,receive
+    photo=io.BytesIO()
+    Image.new("RGB",(12,12),"red").save(photo,"PNG")
+    doc=docx.Document()
+    doc.add_paragraph("2031年5月维修奖")
+    for _ in range(2):
+        doc.add_picture(io.BytesIO(photo.getvalue()))
+    raw=io.BytesIO()
+    doc.save(raw)
+    async def read(_):
+        return "修理.docx",raw.getvalue()
+    sent=[]
+    async def send(data,sha,name):
+        assert data==photo.getvalue() and name.endswith(".png")
+        sent.append(sha)
+        return "预览本图"
+    class Agent:
+        async def request(self,node,prompt,packet,**kw):
+            assert packet["exchanges"][0]["answer"]==reply
+            assert "2031年5月维修奖" in packet["documents"]["修理.docx"]
+            return dict(action="calculate",period="2031-05",
+                        evidence=[dict(source="修理.docx",quote="维修奖")])
+    folder=tmp_path/"folder"
+    state=Journal(tmp_path/"log")
+    pkg=asyncio.run(receive([1],read,folder,"本月核算",ui.unpack))
+    def step(text):
+        return asyncio.run(resolve_scope(Agent(),state,folder,pkg,ui.action(text)[0],send=send))
+    prompt=step("继续")
+    assert "预览本图" in prompt and "2 处" in prompt and "修理.docx" in prompt
+    assert prompt==step("继续") and len(sent)==1
+    ident=re.search("补充 ([0-9a-f]{64})",prompt)[1]
+    with pytest.raises(NeedEvidence):
+        step("补充 "+"f"*64+" 不影响核算")
+    assert step("采纳 "+ident)==prompt and step("补充 "+ident+" 不确定")==prompt
+    result=step("补充 "+ident+" "+reply)
+    assert result==step("继续") and result[2]==sent and reply in result[1]["answer"]
+
+
+def raw(text, names=None):
+    turn = dict(role="user", content=text, id="m", files=[dict(id=str(i),name=n) for i,n in
+                enumerate(names or ("工单.csv","制度.md"))])
+    return ui.current_turn({},dict(user_message=turn, chat_id="x", user_id="a"),[{"id":"old"}],"a","x")
+
+
+def test_natural_start_excludes_history_and_decisions():
+    for request in ("帮我算五月的修理补贴", "计算Q3总额", "How much is owed for these work orders?"):
+        text,files=raw(request)
+        assert text==request and [f["id"] for f in files]==["0","1"]
+    for verb in ("确认总额 "+"1"*64,"补充 "+"a"*64+" 10元","采纳 "+"1"*64, "继续"):
+        with pytest.raises(NeedEvidence):
+            raw(verb)
+
+
+def test_scoped_budget_is_durable_and_not_a_reset(tmp_path,monkeypatch):
+    monkeypatch.setattr(ui,"CASE_BUDGET",dict(chat=fingerprint("chat"),tokens=50000))
+    def meter(chat):
+        return ui.budget(tmp_path,chat)
+    m=meter("chat")
+    seq=m.reserve("t","classify","fake",b'{"max_tokens":100}')
+    m.finish(seq,dict(prompt_tokens=100,completion_tokens=25),"r",1)
+    assert meter("chat").summary()["used"]==125
+    assert meter("chat").ceiling("t")==50000
+    assert meter("other").ceiling("t")==ui.LIMIT and not meter("other").summary()["used"]
+    with pytest.raises(SessionStop):
+        m.reserve("t","apply","fake",b'{"max_tokens":49000}')
+
+
+def test_natural_ask_answer_resume_never_invents_decisions(tmp_path,monkeypatch):
+    events=[]
+    target=tmp_path/"chat"
+    issued=dict(action="ask",question="工单.csv 第2行有15件，若全部为返工则金额不同。是否含返工？",
+                evidence=[dict(source="制度.md",quote="重复返工由车间确认")])
+    outcome=dict(action="calculate",period="2031-05",award="修理补贴",organization="",
+                 evidence=[dict(source="制度.md",quote="2031年修理补贴")])
+    async def complete(form):
+        events.append(form)
+        answer=issued if len(events)==1 else outcome
+        return dict(model=form["model"],usage=dict(prompt_tokens=90,completion_tokens=18),
+                    choices=[dict(message=dict(role="assistant",content=json.dumps(answer)),finish_reason="stop")])
+    async def get(f):
+        return originals()[int(f["id"])]
+    async def quiet(*_): pass
+    seen=[]
+    class ReachedWorkflow(Exception): pass
+    def end(client,session,root,files,scope,decorative,**kw):
+        seen.append((scope,[f.name for f in files],kw))
+        raise ReachedWorkflow()
+    monkeypatch.setattr(ui,"conversation",end)
+    def call(text,files=()):
+        return asyncio.run(ui.handle(text,target,tmp_path,SimpleNamespace(),files,get,
+                                     quiet,complete,quiet,chat="chat"))
+    msg=call(*raw("算一下五月的修理补贴"))
+    assert "返工" in msg and "等待" in msg
+    import re
+    ident=re.search("补充 ([0-9a-f]{64})",msg)[1]
+    assert "返工" in call("继续") and len(events)==1
+    with pytest.raises(NeedEvidence):
+        call("补充 "+"f"*64+" 不含返工")
+    with pytest.raises(ReachedWorkflow):
+        call("补充 "+ident+" 本月工单均为新维修")
+    assert len(events)==2 and "本月工单均为新维修" in events[-1]["messages"][1]["content"]
+    data=json.loads(events[-1]["messages"][1]["content"].split("\n",1)[1])
+    assert data["exchanges"][0]["source"]=="reply1" and "reply1" in data["source_ids"]
+    scope,names,kw=seen[-1]
+    assert names==["工单.csv","制度.md"] and not kw and scope["period"]=="2031-05"
+    assert "本月工单均为新维修" in scope["answer"] and "算一下五月的修理补贴" in scope["answer"]
+    assert "全部为返工" not in scope["answer"]
+    with pytest.raises(ReachedWorkflow):
+        call("继续")
+    assert len(events)==2 and seen[0]==seen[1]
+    (target/"input"/"制度.md").write_bytes(b"changed")
+    with pytest.raises(NeedEvidence,match="变化|不一致"):
+        call("继续")
+    assert len(events)==2
+
+
+@pytest.mark.parametrize("name",["archive.zip","../outside.csv","a\\pat.csv",".x.csv","b.py","nul.txt","rule.xlsm"])
+def test_unsafe_names_cannot_cross_cases(name,tmp_path):
+    from bonus_agent.webui_intake import receive
+    async def read(_):
+        return name, b"text"
+    with pytest.raises(NeedEvidence):
+        asyncio.run(receive([1],read,tmp_path/"input","帮我核对",ui.unpack))
+    assert not (tmp_path/"input").exists()
+
+
+def test_zip_without_manifest_and_multiple_originals_are_equivalent(tmp_path):
+    from bonus_agent.webui_intake import receive
+    buf=io.BytesIO()
+    with ZipFile(buf,"w") as z:
+        for n,v in originals():
+            z.writestr(n,v)
+    async def read(i):
+        return originals()[i] if i<2 else ("工单.zip",buf.getvalue())
+    def register(files,path):
+        return asyncio.run(receive(files,read,tmp_path/path,"计算补贴",ui.unpack))
+    assert register([0,1],"loose")==register([2],"archive")
+    for files in ([0,0],[1,2]):
+        with pytest.raises(NeedEvidence):
+            register(files,"bad")
+
+
+def test_file_identity_comes_from_authenticated_storage(monkeypatch,tmp_path):
+    import sys
+    from bonus_agent.webui_host import attachment
+    file=tmp_path/"test"
+    file.write_bytes(b"x")
+    record=SimpleNamespace(id="my-id",filename="real.xlsx",user_id="me",path=str(file))
+    async def lookup(key): return record
+    monkeypatch.setitem(sys.modules,"open_webui.models.files",
+                        SimpleNamespace(Files=SimpleNamespace(get_file_by_id=lookup)))
+    monkeypatch.setitem(sys.modules,"open_webui.storage.provider",
+                        SimpleNamespace(Storage=SimpleNamespace(get_file=lambda n:n)))
+    def get(owner):
+        return asyncio.run(attachment(dict(id="my-id",name="wrong.zip"),SimpleNamespace(id=owner)))
+    assert get("me")==("real.xlsx",b"x")
+    with pytest.raises(NeedEvidence):
+        get("other")
+
+
+def test_missing_or_unquoted_evidence_does_not_start_a_case():
+    from bonus_agent.webui_intake import check_scope
+    packet=dict(request="核算上半年",sheets={},exchanges=[],documents={"f":"2032维修奖"})
+    base=dict(action="calculate",period="2032-01~2032-06",award="维修奖",evidence=[dict(source="f",quote="维修奖")])
+    check_scope(base,packet)
+    for delta in [dict(award="考核奖"),dict(period="2033Q2"),dict(evidence=[]),
+                  dict(evidence=[dict(source="f",quote="不存在")]),dict(action="approve")]:
+        with pytest.raises(ValueError):
+            check_scope(dict(base,**delta),packet)
+
+
+def test_source_identifiers_are_visible_and_profiles_are_not_evidence():
+    from bonus_agent.webui_intake import check_scope
+    packet=dict(request="核算上半年", sheets={"T9":dict(name="资料.csv",sheet="工单",
+                columns=[[1,"入库日期",101,27,["2032-01-01"]]],sha256="invented")},
+                exchanges=[dict(answer="不影响核算"),dict(question="多少件",answer="只算已签收")],
+                documents={})
+    def check(*items):
+        check_scope(dict(action="ask",question="谁签收？",evidence=[dict(source=k,quote=v)
+                    for k,v in items]),packet)
+    check(("T9","入库日期"),("reply2","只算已签收"),("资料.csv","2032-01-01"))
+    with pytest.raises(ValueError,match="第1条.*reply2.*第2条.*第3条"):
+        check(("reply1","只算已签收"),("T9","invented"),("reply2","多少件"))
+
+
+def test_built_integration_preserves_scope_and_isolation(tmp_path):
+    from tools.build_openwebui_pipe import build
+    from types import ModuleType
+    bundle=ModuleType("fixture_direct")
+    code=build(case_chat="original",case_tokens=100000)
+    exec(compile(code,"fixture.py","exec",dont_inherit=True),bundle.__dict__)
+    service=bundle._agent_service()
+    assert service.budget(tmp_path,"original").ceiling("x")==100000
+    assert service.budget(tmp_path,"foreign").ceiling("x")==service.LIMIT
+    with pytest.raises(ValueError):
+        build(case_chat="bad",case_tokens=-1)
+    async def read(i):
+        return originals()[i]
+    async def end(*a): pass
+    async def send(form):
+        return dict(model=form["model"],usage=dict(prompt_tokens=33,completion_tokens=20),
+                    choices=[dict(finish_reason="stop",message=dict(role="assistant",content=json.dumps(
+                        dict(action="ask",question="是否有返工？",evidence=[dict(source="制度.md",quote="返工")]))))])
+    def ask(text,files):
+        return asyncio.run(service.handle(text,tmp_path/"chat",tmp_path,None,files,read,end,send,end,chat="original"))
+    assert "返工" in ask("计算修理补贴",[0,1])
+    assert "返工" in ask("进度",[])
+    assert service.budget(tmp_path,"original").summary()["calls"]==1

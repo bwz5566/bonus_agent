@@ -80,7 +80,7 @@ class LocalImports(ast.NodeTransformer):
         return statements
 
 
-def build(webui_url="", grant=None):
+def build(webui_url="", grant=None, *, case_chat=None, case_tokens=None):
     pending, modules = {ENTRY}, {}
     while pending:
         mod = min(pending)
@@ -88,6 +88,14 @@ def build(webui_url="", grant=None):
         if mod not in modules:
             modules[mod] = LocalImports(mod, pending).visit(source(mod))
     entry = modules.pop(ENTRY)
+    if case_chat is not None or case_tokens is not None:
+        from hashlib import sha256
+        if (grant is not None or not isinstance(case_chat,str) or not case_chat.strip()
+                or type(case_tokens) is not int or not 0 < case_tokens < 2**63):
+            raise ValueError("Specify one chat and a positive case budget without a campaign grant")
+        case = sha256(json.dumps(case_chat, ensure_ascii=False).encode()).hexdigest()
+        target, = [s for s in entry.body if "CASE_BUDGET" in names(s)]
+        target.value = ast.parse(repr(dict(chat=case,tokens=case_tokens)),mode="eval").body
     if grant is not None:
         fields = {"chat","package","previous","ceiling","used","reserved","calls","next"}
         amounts = ("previous","ceiling","used","reserved","calls")
@@ -152,8 +160,11 @@ def main():
     ap.add_argument("out", type=Path)
     ap.add_argument("--webui-url", default="", help="Open WebUI browser origin. Defaults to the site's WEBUI_URL.")
     ap.add_argument("--budget-grant",type=Path,help="Local approved scope and ledger snapshot. No API keys.")
+    ap.add_argument("--case-chat", help="Existing WebUI chat identifier for an explicitly budgeted trial")
+    ap.add_argument("--case-tokens", type=int, help="Independent cumulative ceiling for that chat only")
     args = ap.parse_args()
-    content = build(args.webui_url, json.loads(args.budget_grant.read_bytes()) if args.budget_grant else None)
+    content = build(args.webui_url, json.loads(args.budget_grant.read_bytes()) if args.budget_grant else None,
+                    case_chat=args.case_chat,case_tokens=args.case_tokens)
     version = re.search(r"^version: (\d+\.\d+\.\d+)$", content, re.M)[1]
     package = [{"id": "bonus_verified_" + version.replace(".", ""), "name": "奖金核算与独立复核 " + version,
                 "type": "pipe", "content": content,
