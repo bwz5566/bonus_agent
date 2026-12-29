@@ -234,6 +234,25 @@ def test_transport_never_reduces_review_or_budget(tmp_path,mode):
     assert meter.summary()==dict(calls=1,used=16,reserved=0)
 
 
+@pytest.mark.parametrize("packet,keyword",[
+    (dict(original_task={},source_evidence={"hidden":"private"}),"查证结果"),
+    (dict(source_observations={"source":"private"}),"原表字段"),
+    (dict(forms=["private"],unresolved={}),"填写记录"),
+    (dict(correction={"secret":"private"}),"修订"),
+])
+def test_review_progress_explains_next_call_without_raw_evidence(tmp_path,packet,keyword):
+    events=[]
+    async def never(*args):
+        pytest.fail("budget check must precede provider")
+    meter=Meter(tmp_path/"budget",1)
+    m=Models(meter,"case",never,quiet,lambda **kw:events.append(kw),ui.WRITER,ui.REVIEWER)
+    with pytest.raises(SessionStop):
+        asyncio.run(m.request_once("independent_basis","review",packet,review=True))
+    assert len(events)==1 and events[0]["event"]=="review_context"
+    assert keyword in events[0]["problem"] and "private" not in repr(events)
+    assert meter.summary()["calls"]==0
+
+
 def test_no_conversion_for_mixed_headers():
     from bonus_agent.webui_host import compact_review
     item=_large_review()

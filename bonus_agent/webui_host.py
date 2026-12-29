@@ -166,6 +166,18 @@ class Models(ModelSession):
         if node.startswith(("independent_", "final_verdict_")) and not review:
             raise SessionStop("复核请求未交给独立模型。")
         model = self.models[int(review)]
+        if node.startswith("independent_") and isinstance(packet,dict):
+            reason=""
+            if "source_evidence" in packet and "original_task" in packet:
+                reason="已取得本步查证结果，交回原模型复核。"
+            elif "source_observations" in packet:
+                reason="已按复核意见核对原表字段，正在复核补查结果。"
+            elif "forms" in packet and "unresolved" in packet:
+                reason="正在核对原件中的题目和填写记录。"
+            elif "format_feedback" in packet or "correction" in packet or "previous_error" in packet:
+                reason="上一份复核答复未通过校验，正在核对修订内容。"
+            if reason:
+                self.on_tick(event="review_context",model=model,node=node,problem=reason)
         await self.notify(node, model)
         def encode(x):
             return json.dumps(x, ensure_ascii=False, allow_nan=False, separators=(",", ":"))

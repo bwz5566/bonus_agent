@@ -1,7 +1,7 @@
 """
 title: 奖金核算与独立复核
 requirements: openpyxl~=3.1.5,python-docx~=1.1,python-pptx~=1.0
-version: 1.0.23
+version: 1.0.24
 description: 读取本次核算包，站内双模型编制和独立审核，交付本人可下载的 Excel。不发放。
 """
 from __future__ import annotations
@@ -369,7 +369,7 @@ async def handle(text, root, owner, client, files, get_file, send, complete, pro
         queued = []
 
         def tick(**event):
-            if event.get("event") in {"issue_detected", "output_correction", "format_correction"}:
+            if event.get("event") in {"issue_detected", "output_correction", "format_correction", "review_context"}:
                 queued.append(str(event.get("problem") or event.get("field") or "正在核对修订内容")[:240])
             logged = {k: event[k] for k in ("event", "model", "node", "used", "stage", "attempt", "seq") if k in event}
             with (root / "timeline.jsonl").open("a", encoding="utf8") as fp:
