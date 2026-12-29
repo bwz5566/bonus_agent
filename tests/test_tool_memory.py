@@ -62,6 +62,25 @@ def test_read_context_does_not_mix_versions_or_hide_small_source():
     assert "单价-原表" in host.dump(pages)
 
 
+def test_cited_work_order_table_keeps_rows_from_both_pages_without_filling_gaps():
+    h = page("start", "A", [["段12 表4/表8 行1", "table", ["工时", "元"]]])
+    h += page("end", "A", [["段12 表4/表8 行3", "table", ["夜班", "6"]]])
+    h += page("old", "A", [["段12 表4/表8 行2", "table", ["白班", "错版本"]]], sid="retired")
+    h += page("different", "B", [["段13 表80 行1", "table", ["不同表"]]])
+    h += page("latest", "A", ["杂项" * 5000])
+    pages, _ = host.Memory(h).referenced_tables({"A": "A", "B": "B"}, "参照表 8 发放", 2000)
+    assert len(pages) == 1 and not pages[0]["consecutive_from_first"]
+    assert [v[2] for v in pages[0]["items"]] == [["工时", "元"], ["夜班", "6"]]
+    assert not host.Memory(h).referenced_tables({}, "参照表4", 2000)[0]
+
+
+def test_reordering_and_subsetting_empty_fields_is_not_progress():
+    h = []
+    for i, k in enumerate(("period", "tables", "metrics")):
+        h += pair(str(i), "bonus_draft", {"show": [k]}, revision="empty", draft={k: None})
+    assert host.Memory(h).mode == "recover"
+
+
 def test_stalled_turn_repair_preserves_choices_and_does_not_approve():
     tools = [{"name": v} for v in ("bonus_source", "bonus_draft", "bonus_check_claims")]
     h = page("first", "A", ["工程量"])

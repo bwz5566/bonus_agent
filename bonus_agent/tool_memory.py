@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import re
 from dataclasses import dataclass
 from collections import deque
 
@@ -85,7 +86,12 @@ class Receipt:
             if edited(self.call):
                 yield (self.name, r.get("revision"), r.get("result_id"))
             elif "draft" in r:
-                yield (self.name, r.get("revision"), r["draft"])
+                # Different subsets of the same blank sheet are still a blank
+                # sheet. A populated field counts once, not once per permutation.
+                yield (self.name, r.get("revision"))
+                for key, value in r["draft"].items():
+                    if value is not None:
+                        yield (self.name, r.get("revision"), key, value)
             return
         if self.name == "bonus_rollup":
             for row in r.get("items", []):
@@ -164,7 +170,63 @@ class Memory:
             return "recover"
         return "notice"
 
-    def evidence(self, sources, limit, *, keep_latest=True):
+    def referenced_tables(self, sources, reference_text, limit):
+        """Collect previously observed table rows by physical location across pages.
+
+        Reference numbers select supporting evidence only. Preserve distinct
+        locations and files, explicitly mark gaps, never fill in missing cells.
+        """
+        pattern = r"(?:表|table)\s*#?\s*([0-9]+)(?![0-9])"
+        refs = set(re.findall(pattern, reference_text, flags=re.I))
+        if not refs:
+            return [], set()
+        groups = {}
+        for rec in reversed(self.receipts):
+            if not rec.page or rec.result.get("status") == "invalid":
+                continue
+            r = rec.result
+            sid = r["source_id"]
+            if sources and sources.get(r.get("source")) != sid:
+                continue
+            for row in r["items"]:
+                if (
+                    not isinstance(row, list)
+                    or len(row) != 3
+                    or row[1] != "table"
+                    or not isinstance(row[0], str)
+                ):
+                    continue
+                loc = re.fullmatch(r"(.+) 行([0-9]+)", row[0])
+                if not loc:
+                    continue
+                labels = re.findall(pattern, loc[1], flags=re.I)
+                if not labels or labels[-1] not in refs:
+                    continue
+                doc = groups.setdefault((sid, loc[1]), {})
+                doc.setdefault(int(loc[2]), (rec, row))
+        pages = []
+        rows_used = set()
+        for (sid, loc), doc in groups.items():
+            positions = sorted(doc)
+            first = doc[positions[0]][0]
+            ref = dict(
+                source=first.result.get("source"),
+                source_id=sid,
+                location=loc,
+                call_ids=list(dict.fromkeys(rec.call["call_id"] for rec, row in doc.values())),
+                partial=True,
+                consecutive_from_first=positions == list(range(1, len(doc) + 1)),
+                items=[doc[k][1] for k in positions],
+            )
+            cost = len(encode(ref))
+            if cost > limit:
+                continue
+            limit -= cost
+            pages.append(ref)
+            rows_used.update((sid, encode(v)) for v in ref["items"])
+        return pages, rows_used
+
+    def evidence(self, sources, limit, *, keep_latest=True, exclude=()):
         """Each source/sheet gets a turn before a second page from another.
 
         Carry complete rows and locations. Never cut a string, join cell fragments,
@@ -186,6 +248,8 @@ class Memory:
             rows = []
             for row in r["items"]:
                 fact = (ident, encode(row))
+                if (sid, fact[1]) in exclude:
+                    continue
                 if fact not in seen:
                     rows.append(row)
                     seen.add(fact)
