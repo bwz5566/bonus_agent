@@ -18,7 +18,7 @@ from .calculation_workflow import digest
 def check_submission(text):
     if not text:
         raise NeedEvidence("请在本条消息写明想核算什么，或发送「检查附件」只检查文件。")
-    if re.search(r"(?m)^\s*(?:确认总额|采纳|暂停|补充|仅改分配|复查(?:原件|报表|范围|结构)|"
+    if re.search(r"(?m)^\s*(?:确认总额|修订总额|采纳|暂停|补充|仅改分配|复查(?:原件|报表|范围|结构)|"
                  r"登记额度|保留预留|验证答复)(?:\s|$)", text) or text in {
                      "进度", "检查连接", "诊断公式", "继续", "虚构试算"}:
         raise NeedEvidence("确认、答复和续算请单独发送，不要带新附件。新批次请另开对话。")

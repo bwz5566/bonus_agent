@@ -379,7 +379,7 @@ async def supplemental_rates(model, j, n, coverage, bound, packet, selectors, ax
     evidence = dict(output=packet["output"], required_axes=axes, labels=packet["labels"], fields=fields,
                     slots=slots, rates=rates, scope=coverage.inv["scope"], original=packet["original"])
     card = getattr(model,"rate_retry",None)
-    if card:
+    if card and not j.has(f"confirmed-rates-{n}-checkpoint"):
         if (not model.checking_rates() or await identify(_identify=True) != card["subject"]
                 or j.read(f"rate-coverage-{n}") != gaps):
             model.dialogue.pending()
@@ -434,6 +434,40 @@ async def supplemental_rates(model, j, n, coverage, bound, packet, selectors, ax
     j.capture(f"confirmed-rates-check-{n}",dict(rows=len(rows),filled=filled,unchanged=len(rows)-filled,
                                               evidence=evidence,decision=reply))
     return dict(bound,expression=expr,source="。".join([bound["source"],reply["proof"],*audit]))
+
+
+async def select_physical_rate(model, j, n, prompt, task):
+    """Tell the author and any delegated investigator which sources will be bound later."""
+    from .calculation_run import fingerprint
+
+    sources = confirmed_percentages(task)
+    options = dict(review=True, maximum=4100)
+    if not sources:
+        return require_answer(await model.request("line_rate",prompt,task,**options))
+    previous = getattr(model,"rate_retry",None)
+    tag = f"reopen-grid-{n}"
+    if previous:
+        original = await model.request("line_rate",prompt,task,_identify=True,**options)
+        if (not model.checking_rates() or original != previous["subject"] or j.has(tag)):
+            model.dialogue.pending()
+            raise NeedEvidence("不是原始选表请求，旧疑问已保留。")
+        j.put(tag,dict(issue=previous["issue_id"],context=fingerprint(task)))
+        (j.root/"interaction.json").replace(j.root/("archived-"+previous["issue_id"]+".json"))
+        model.rate_retry=None
+    evidence = dict(
+        entries=sources,
+        process="当前只编制原表已有分类。计算器随后对未命中组合按本输出维度、原档位与经办人明确答复单独取率并核对每行。"
+                "不需要另一张费率表、外部匹配或用户提供内部编号。不能将专用类别并入普通档或作免奖处理。"
+    )
+    if j.has(tag):
+        record = j.read(tag)
+        if record["context"]==fingerprint(task):
+            evidence["previous_question"] = j.read("archived-"+record["issue"])["problem"]
+    return require_answer(await model.request(
+        "line_rate",prompt+" rate_sources.process 说明本步与下一步的职责。"
+        "仅对经办人已明确给出比例且原表没有的组合，留给下一步按答复匹配，保留其分类与分档指标。"
+        "previous_question 是待核对的旧疑问，不是使用者答复。仍缺业务依据或有冲突要举例提出。",
+        dict(task,rate_sources=evidence),**options))
 
 
 async def repair_categories(model, j, n, channel, selectors, tables, detail, metrics,
@@ -627,6 +661,69 @@ async def diagnose_formulas(j):
     except (ValueError,TypeError,IndexError,KeyError,AttributeError) as err:
         output.append(f"复现止于 {type(err).__name__}。"+(str(err)[:180] if isinstance(err,NeedEvidence) else ""))
     return "\n".join(output)
+
+
+def rounding_effect(config, draft, rows):
+    """Replay both timings on the same unrounded bases and selected output rates."""
+    from decimal import Decimal, ROUND_HALF_UP, localcontext
+    metrics=draft["metrics"]
+    unit=Decimal(1).scaleb(-config["rounding"]["digits"])
+    fields=[(item["name"],metrics[f"rate_{i}"][0],metrics[f"pay_{i}"][0])
+            for i,item in enumerate(config["outputs"],1)]
+    def quantize(amount):
+        return amount.quantize(unit,rounding=ROUND_HALF_UP)
+    with localcontext() as context:
+        context.prec=40
+        raw=[Decimal(0)]*len(fields)
+        each=raw.copy()
+        example=None
+        for row in rows:
+            record=row["metrics"]
+            value=Decimal(str(record[metrics[config["base"]][0]]))
+            for index,(name,rate,pay) in enumerate(fields):
+                amount=value*Decimal(str(record[rate]))
+                rounded=quantize(amount)
+                expected=rounded if config["rounding"]["when"]=="each" else amount
+                if Decimal(str(record[pay]))!=expected:
+                    raise NeedEvidence(f"{row['source']} 的「{name}」与所选舍入顺序不一致，请核对公式。")
+                raw[index]+=amount
+                each[index]+=rounded
+                if not example and rounded!=amount:
+                    example=f"{row['source']} 的「{name}」原值 {amount:.8f} 元，到指定精度为 {rounded} 元。"
+        after=list(map(quantize,raw))
+        return dict(each=str(sum(each)),after_sum=str(quantize(sum(raw))),example=example,
+                    changed=each!=after or sum(each)!=quantize(sum(raw)),
+                    outputs=[dict(name=name,each=str(a),after_sum=str(b))
+                             for (name,_,_),a,b in zip(fields,each,after)])
+
+
+def verify_rounding(model,j,inv,draft,rows):
+    """A model choice cannot resolve a material but unspecified difference in timing."""
+    from .calculation_director import evidence_index
+    config=j.read("classified")
+    result=rounding_effect(config,draft,rows)
+    j.capture("rounding-impact",result)
+    if not result["changed"]:
+        return
+    sources=evidence_index(inv)
+    choices=[]
+    for k,record in sources.items():
+        for line in record["text"].splitlines():
+            if "☐" in line or "？" in line or "?" in line:
+                continue
+            for clause in re.split(r"[。；;]",line):
+                each=re.search(r"(?:逐|每|各单|单)(?:行|笔|单|条).{0,34}?(?:到分|四舍五入|保留两位|保留2位|保留两位小数|舍入到)",clause)
+                after=re.search(r"(?:汇总|合计|合并)(?:后|再|完成后).{0,10}?(?:到分|四舍五入|保留两位|保留2位|舍入到)",clause)
+                if after or each:
+                    choices.append((k,"after_sum" if after else "each"))
+    answers=[mode for k,mode in choices if sources[k]["source"]=="scope" and sources[k]["row"]=="answer"]
+    modes=set(answers or [mode for k,mode in choices])
+    if modes=={config["rounding"]["when"]}:
+        return
+    problem=(f"同一批 {len(rows)} 行，逐行各项先四舍五入再汇总为 {result['each']} 元，"
+             f"保留原值汇总后再四舍五入为 {result['after_sum']} 元。"
+             f"例如{result['example']} 现有材料没有明确支持本次选用的顺序，请说明哪一步保留几位小数。")
+    model.dialogue.ask("奖金舍入时点",problem,subject=[result,choices,config["rounding"]])
 
 
 async def price_rows(model, inv, data, j, *, files):
@@ -878,9 +975,7 @@ async def price_rows(model, inv, data, j, *, files):
                     )
                     rule = dict(rule, categories=revised["categories"])
                 else:
-                    rule = require_answer(
-                        await model.request("line_rate", prompt, task, review=True, maximum=4100)
-                    )
+                    rule = await select_physical_rate(model,j,n,prompt,task)
                 j.capture(f"channel-{n}-{i}", rule)
                 try:
                     bound_labels = composite_labels(selectors, rule["categories"], task["metrics"])

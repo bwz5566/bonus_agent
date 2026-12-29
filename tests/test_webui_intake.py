@@ -17,6 +17,61 @@ def originals():
             ("制度.md", "2031年修理补贴。每件2元，重复返工由车间确认。".encode())]
 
 
+def test_revise_only_reviewed_unapproved_version(tmp_path,monkeypatch):
+    import hashlib
+    from bonus_agent.calculation_cli import conversation
+    file=tmp_path/"jobs.csv"
+    file.write_bytes(originals()[0][1])
+    args=(None,SimpleNamespace(),tmp_path/"work",[file],{"answer":"只算检修奖"},[])
+    h=conversation(*args)
+    rid="a"*64
+    note="每行每项先四舍五入到分，再汇总。"
+    parsed,approve=ui.action(f"修订总额 {rid} {note}")
+    assert parsed==dict(basis_revision=(rid,note)) and approve is None
+    with pytest.raises(NeedEvidence):
+        ui.amend_reviewed_basis(h,rid,note)
+    t=ui.Journal(h.j.root/"basis")
+    data=b"immutable"
+    (t.root/"preview.xlsx").write_bytes(data)
+    sha=hashlib.sha256(data).hexdigest()
+    t.put("verified",dict(status="agent_reviewed",stage="basis",result_id=rid,workbook_sha256=sha,evidence=["a","b","c"]))
+    t.put("basis",dict(result_id=rid,period="2031Q2",total="1.01",checks=dict(projects=2)))
+    prior=h.j.put("awaiting-confirmation",dict(status="awaiting_confirmation",basis_id=rid,sha256=sha))
+    monkeypatch.setattr(h,"recall",lambda:None)
+    with pytest.raises(NeedEvidence):
+        ui.amend_reviewed_basis(h,"b"*64,note)
+    ui.amend_reviewed_basis(h,rid,note)
+    new=conversation(*args)
+    assert new.scope["answer"].endswith(note) and not new.j.has("awaiting-confirmation")
+    assert not new.j.has("local-confirmation") and h.j.read("awaiting-confirmation")==prior
+    assert (t.root/"preview.xlsx").read_bytes()==data and conversation(*args).j.root==new.j.root
+    with pytest.raises(NeedEvidence):
+        ui.amend_reviewed_basis(new,rid,note)
+
+
+def test_missing_rounding_is_raised_only_when_amounts_diverge(tmp_path):
+    from bonus_agent.calculation_tariffs import verify_rounding
+    from bonus_agent.calculation_dialog import WaitingForUser
+    j=ui.Journal(tmp_path)
+    m=SimpleNamespace(dialogue=ui.Dialogue(j,{}))
+    cfg=j.put("classified",dict(base="amt",outputs=[{"name":"工时奖"}],rounding=dict(when="after_sum",digits=2)))
+    draft=dict(metrics=dict(amt=["计奖"],rate_1=["系数"],pay_1=["工时奖"]))
+    inv=dict(documents={},sheets={},scope={"answer":"计算检修奖"})
+    rows=[dict(source=str(i),metrics={"计奖":"1","系数":"0.015","工时奖":"0.015"}) for i in (1,2)]
+    verify_rounding(m,j,inv,draft,rows[:1])
+    with pytest.raises(WaitingForUser) as pending:
+        verify_rounding(m,j,inv,draft,rows)
+    assert all(s in pending.value.card["problem"] for s in ("0.03","0.04"))
+    assert j.read("rounding-impact")["changed"]
+    other=ui.Journal(tmp_path/"new")
+    other.put("classified",dict(cfg,rounding=dict(when="each",digits=2)))
+    for row in rows:
+        row["metrics"]["工时奖"]="0.02"
+    inv["scope"]["answer"]="每行每项分别四舍五入到分，再汇总。"
+    verify_rounding(SimpleNamespace(dialogue=ui.Dialogue(other,{})),other,inv,draft,rows)
+    assert not other.has("interaction")
+
+
 @pytest.mark.parametrize("reply", ["不影响核算", "图中文字 每个合格工单另奖一元"])
 def test_picture_decision_is_owner_bound_and_reaches_scope(tmp_path,reply):
     import re

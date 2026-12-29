@@ -1,7 +1,7 @@
 """
 title: 奖金核算与独立复核
 requirements: openpyxl~=3.1.5,python-docx~=1.1,python-pptx~=1.0
-version: 1.1.6
+version: 1.1.8
 description: 读取本次核算包，站内双模型编制和独立审核，交付本人可下载的 Excel。不发放。
 """
 from __future__ import annotations
@@ -182,6 +182,9 @@ def question(card):
 
 
 def action(text):
+    revision = re.fullmatch(r"修订总额\s+([a-f0-9]{64})\s+(.+)",text,re.S)
+    if revision and revision[2].strip():
+        return dict(basis_revision=(revision[1],revision[2].strip())),None
     layout=re.fullmatch(r"复查结构 ([a-f0-9]{64})",text)
     if layout:
         return dict(recheck=layout[1],recheck_layout=True),None
@@ -272,6 +275,31 @@ def sample(folder):
     return fingerprint(files)
 
 
+def amend_reviewed_basis(host, rid, note):
+    """Bind a user's correction to the exact unapproved, reviewed Excel version."""
+    host.verify_sources()
+    if (not note.strip() or host.dependencies or not host.j.has("awaiting-confirmation")
+            or any(host.j.has(k) for k in ("local-confirmation","delivery"))):
+        raise NeedEvidence("仅可修订已独立复核、尚未确认的当前总额版本。")
+    prior = host.j.read("awaiting-confirmation")
+    if prior.get("status") != "awaiting_confirmation" or prior.get("basis_id") != rid:
+        raise NeedEvidence("修订编号不是当前待确认版本，未更改任何结果。")
+    host.recall()
+    read_report(host, prior)
+    dialog=host.model.dialogue
+    try:
+        dialog.ask("总额口径修订", "经办人要求修订本版，保留原报表，不沿用原版审核。",
+                   subject=[rid,prior["sha256"],note],announce=False)
+    except WaitingForUser as pending:
+        card=pending.card
+        if (card["stage"] != "总额口径修订" or card["subject"]!=fingerprint([rid,prior["sha256"],note])
+                or dialog._reply(card)):
+            raise
+        dialog.answer(card["issue_id"],"amend",note)
+        return
+    raise NeedEvidence("修订未登记，未使用旧版结果。")
+
+
 def read_report(host, outcome):
     allocated = outcome["status"] == "reviewed"
     if outcome["status"] not in ("reviewed", "awaiting_confirmation"):
@@ -311,6 +339,7 @@ def read_report(host, outcome):
                 lines.append("MCP 源表 SHA-256 `"+trace["source_sha256"]+"`")
     lines.extend([f"版本 `{rid}`", f"附件 SHA-256 `{outcome['sha256']}`", "仅供核算，未审批或发放。"])
     if not allocated:
+        lines.append(f"计算口径需要更正时，回复 `修订总额 {rid} 具体更正内容`。保留旧版，重新计算并独立复核。")
         lines.append(f"只算团队奖可在此结束。如需个人试算，请核对附件后回复 `确认总额 {rid}`。")
     return lines, data, ("allocation" if allocated else "basis") + "-" + rid[:12] + ".xlsx"
 
@@ -437,7 +466,11 @@ async def handle(text, root, owner, client, files, get_file, send, complete, pro
         host = None
         try:
             publish("正在核对原件和已完成步骤。")
+            revision = args.pop("basis_revision",None)
             host = conversation(client, session, root / "run", paths, scope, decorative, **args)
+            if revision:
+                amend_reviewed_basis(host,*revision)
+                host = conversation(client,session,root / "run",paths,scope,decorative)
             if host.j.has("local-confirmation") and not approved:
                 approved = host.j.read("local-confirmation")["basis_id"]
             if not approved and host.j.has("awaiting-confirmation"):

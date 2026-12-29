@@ -411,14 +411,16 @@ class Workflow:
                 and not any(self.j.has(k) for k in ("release-check","awaiting-confirmation",
                     "local-confirmation","delivery","basis-snapshot","draft"))
                 and (card["problem"].startswith(f"「{card['stage']}」需要业务确认。")
-                     or saved_delegated_question(self.j,card))):
+                     or saved_delegated_question(self.j,card)
+                     or (not recheck_layout and card["stage"]==describe("line_rate")
+                         and self.j.has("classified") and self.j.has("line_sources")))):
             from .calculation_director import evidence_index
             inv=self.j.checked("inventory",spec)
             if not recheck_layout and card["stage"] == describe("line_axes") and self.j.has("classified"):
                 from .calculation_tariffs import confirmed_percentages
-                if confirmed_percentages(inv) and any(
+                if confirmed_percentages(inv) and (self.j.has("line_sources") or any(
                         self.j.read(p.stem).get("missing") for p in self.j.root.glob("rate-coverage-*.json")
-                        if re.fullmatch(r"rate-coverage-\d+",p.stem)):
+                        if re.fullmatch(r"rate-coverage-\d+",p.stem))):
                     # No answer, approval or model call here. Reconstruct the original
                     # question's exact input and verify the uncovered rows first.
                     self.model.rate_retry=card
@@ -672,6 +674,9 @@ class Workflow:
         b = pre["bindings"]
         d = pre["draft"]
         rows = pre["objects"]
+        if m.agent_led and m.memory["route"]=="rows" and "intake_history" in inv["scope"]:
+            from .calculation_tariffs import verify_rounding
+            verify_rounding(m,j,inv,d,rows)
 
         async def inspect():
             raw = {}

@@ -328,6 +328,32 @@ def test_operator_supplement_only_fills_missing_not_existing_or_zero(coverage,tm
     assert attempt()==new and calls.count("supplemental_rates")==1
     if mode=="reopen":
         assert h.j.read("archived-"+card["issue_id"])==card and not h.j.has("interaction")
+        from bonus_agent.calculation_tariffs import select_physical_rate
+        task=dict(scope=coverage.inv["scope"],channel="第二项",
+                  columns={"day":dict(allowed_columns={"2":"晚班"})},
+                  choices={"x":dict(table="day",bands={"8":[]})})
+        class Second:
+            async def request(self,node,prompt,packet,**kwargs):
+                calls.append(node)
+                assert node=="line_rate"
+                if "rate_sources" not in packet:
+                    return dict(question="缺少补充费率表，是否可以按答复匹配？")
+                sources=packet["rate_sources"]
+                assert sources["entries"]["U1"]["literal"]=="1.75%"
+                assert sources["previous_question"].endswith("按答复匹配？")
+                return dict(columns={"day":2},categories={"x":"M.internal"},bands={"day":{"8":"True"}},proof="原表")
+        h.model.model=Second()
+        with pytest.raises(WaitingForUser) as e2:
+            asyncio.run(h.model.request("line_rate","选表",task,review=True,maximum=4100))
+        h.j.put("line_sources",{})
+        h.recheck_sources(e2.value.card["issue_id"])
+        assert attempt()==new and h.model.checking_rates()
+        with pytest.raises(WaitingForUser):
+            asyncio.run(select_physical_rate(h.model,h.j,1,"选表",dict(task,channel="其他")))
+        assert h.model.checking_rates()
+        rule2=asyncio.run(select_physical_rate(h.model,h.j,1,"选表",task))
+        assert rule2["columns"]=={"day":2} and not h.j.has("interaction")
+        assert calls==["line_axes","supplemental_rates","line_rate","line_rate"]
 
 
 def test_rate_and_unit_boundaries_are_derived_from_table():
