@@ -8,7 +8,8 @@ import json
 
 from bonus_core.calculator.tables import require
 from .calculator import encode, digest
-from .workpaper import load
+from .workpaper import load, compile_paper
+from .outcomes import progress as draft_progress
 from .native_decisions import questions as parse_questions
 
 
@@ -119,7 +120,14 @@ def update_plan(store, *, plan_id=None, goal=None, revision=None, questions=None
                 from .tool_memory import edited
 
                 if edited(call):
-                    _verified_paper(store, result["revision"], state["sources"])
+                    paper = _verified_paper(store, result["revision"], state["sources"])
+                    if result.get("status") == "calculated":
+                        actual = store._snapshot(result.get("result_id"))
+                        require(
+                            actual.get("plan") == json.loads(encode(compile_paper(store, paper)))
+                            and all(result.get(k) == v for k, v in actual["summary"].items()),
+                            "试算回执与该版草稿或金额不同，请核对当前版本。",
+                        )
                     state["revision"] = result["revision"]
         require(not prior, "不能记录半次工具执行。")
         state["length"] += len(events)
@@ -155,18 +163,18 @@ def guide(store, key, state):
         focus, action = "compose", "分清计算基数和用户需要的结果，补齐缺失依据或算式。"
     else:
         focus, action = "verify", "核对当前指标是否实现用户目标。检查范围、关键算例和舍入后再交付。"
-    needs = [
-        k
-        for k in ("period", "tables", "primary", "keys", "where", "metrics", "amount", "digits")
-        if k not in draft
-    ]
-    if focus == "verify" and needs:
-        focus, action = "compose", "方案字段仍有缺失，请核对原件并补齐缺少的字段。"
+    outcome = draft_progress(draft)
+    needs = outcome["missing_fields"]
+    if focus == "verify" and outcome["stage"] in {"compose", "repair"}:
+        focus, action = "compose", "按 outcome 核对缺失依赖、循环和最终目标，分步试算。"
+    if focus == "verify" and outcome["stage"] == "identify":
+        focus, action = "identify", "核对用户原话。为最终目标指定 target，区分试算指标和交付指标。"
     tasks = {
         "clarify": ["bonus_plan"],
         "interpret": ["bonus_plan", "bonus_source", "bonus_draft"],
         "bind": ["bonus_source", "bonus_inspect", "bonus_draft"],
         "compose": ["bonus_source", "bonus_draft"],
+        "identify": ["bonus_draft", "bonus_read"],
         "verify": ["bonus_draft", "bonus_read", "bonus_check_claims", "bonus_rollup", "bonus_trace"],
     }
     progress = {}
@@ -184,7 +192,7 @@ def guide(store, key, state):
                 "decide",
                 "多次查证仍未推进。对照目标和历史疑点，列出待答问题或补交算式。缺证据时先说明会改变哪个判断。",
             )
-            tasks["decide"] = ["bonus_plan", "bonus_draft"]
+            tasks["decide"] = ["bonus_plan", "bonus_draft", "bonus_source", "bonus_check_claims"]
     return dict(
         protocol="bonus-plan/1",
         plan_id=key,
@@ -192,6 +200,7 @@ def guide(store, key, state):
         goal=state["goal"],
         progress=progress,
         missing_fields=needs,
+        outcome=outcome,
         proposed_tools=tasks[focus],
         target=fields.get(metric),
         period=draft.get("period"),

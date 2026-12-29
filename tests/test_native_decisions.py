@@ -41,10 +41,11 @@ def test_changed_groups_do_not_keep_the_research_loop_open():
     tools = [
         {"name": name} for name in ("bonus_draft", "bonus_rollup", "bonus_read", "bonus_trace", "ask_user")
     ]
-    safe, _ = planning.route(mem, tools, "")
+    safe, guidance = planning.route(mem, tools, "")
     assert mem.audit()["decision"] == "act"
     assert {"ask_user", "bonus_draft"} <= {t["name"] for t in safe}
-    assert not {"bonus_rollup", "bonus_read", "bonus_trace"} & {t["name"] for t in safe}
+    assert tools == safe
+    assert "未推进核算" in guidance and "ask_user" in guidance
     assert planning.Memory(h + [host.message("user", "仅计去程")]).audit()["stalled"] == 0
     assert (
         planning.Memory(

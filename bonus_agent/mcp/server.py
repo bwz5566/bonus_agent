@@ -28,6 +28,7 @@ def capabilities():
         planning=dict(protocol="bonus-plan/1",tool="bonus_plan",model_calls=False,
                       usage="用 goal 和 revision 建计划，plan_id 续接。问题按编号保存，答复后核实影响，不是审批。"),
         workpaper=dict(protocol="workpaper/1",tools=["bonus_source","bonus_draft","bonus_rollup"],
+                       target="可提前声明最终目标指标代号 target。amount 为本次试算指标。progress 列出未完成依赖和循环。",
                        documents=["docx","pptx","txt","md"],memory="immutable revision, unverified notes",
                        example=dict(period="2030Q4",primary="jobs",keys=["$row"],where="in_period(F.day)",
                                     tables={"jobs":{"source":"S1","fields":{"day":[1,"date"],"qty":[2,"number"]}}},
@@ -226,7 +227,7 @@ def build_server(store):
     async def bonus_draft(revision: str | None=None, sources: dict[str,str] | None=None,
                           patch: dict[str,Any] | None=None, execute: bool=False,
                           show: list[str] | None=None) -> dict[str, Any]:
-        """新建传 sources={代号:source_id}。续编只传 revision。patch 按项合并 tables/metrics/checks/notes/schedules，null 删项，其他字段整项替换。show 读字段列表。execute=true 计算新版本。失败仍可用返回的 revision 局部修改。未审核。"""
+        """新建传 sources={代号:source_id}。续编传 revision。patch 可先声明最终指标代号 target，amount 为当前试算指标。tables/metrics/checks/notes/schedules 按项合并，null 删项，其他字段整项替换。show 只读。execute=true 试算，按 progress 和错误局部续编。未审核。"""
         from .workpaper import workpaper
         return await run("draft",workpaper,store,revision,sources,patch or {},execute,show)
 

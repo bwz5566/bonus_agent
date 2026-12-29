@@ -24,6 +24,7 @@ import yaml
 from bonus_agent.agent_transport import MCPTransport, TransportError
 from bonus_agent.calculation_session import Meter, SessionStop, ReservationTooLarge, strict_object
 from bonus_agent.mcp.native_decisions import questions, render_questions, evidence_request
+from bonus_agent.mcp.tool_memory import write_conflicts, edited
 from bonus_agent.mcp.server import create_app
 
 
@@ -217,6 +218,8 @@ def message(role, text):
 def pause_for_user(state, frame, calls, texts):
     """Question beats all sibling actions. Only --reply supplies a user turn."""
     asking = [c for c in calls if c["name"] == "ask_user"]
+    if not asking:
+        raise SessionStop("只有明确的业务问题可以等待用户答复。")
     prompts = []
     error = None
     for call in asking:
@@ -239,7 +242,7 @@ def pause_for_user(state, frame, calls, texts):
         if error:
             print(error, flush=True)
             return
-    text = render_questions(prompts) if asking else "\n".join(texts)
+    text = render_questions(prompts)
     if not text.strip():
         raise SessionStop("缺少可读答复，已停止。")
     # The question and reply positions are journal links, not approvals or
@@ -255,6 +258,7 @@ def pause_for_user(state, frame, calls, texts):
     )
     history.append(message("assistant", text))
     state["pending"] = True
+    state["status"] = "awaiting_answer"
     print(text, flush=True)
 
 
@@ -269,6 +273,7 @@ def add_reply(state, reply):
         last["reply_at"] = len(history)
     history.append(message("user", reply))
     state["pending"] = False
+    state["status"] = "running"
 
 
 async def plan_view(client, params):
@@ -347,6 +352,21 @@ def local_export(frame, root):
     return None
 
 
+def finish_text(state, frame, texts, root):
+    """Chat text does not confer business authority or prove delivery."""
+    text = "\n".join(texts).strip()
+    saved = local_export(frame, root)
+    state["pending"] = False
+    state["status"] = "exported" if saved else "incomplete"
+    if text:
+        state["history"].append(message("assistant", text))
+    if saved:
+        state["artifact"] = dict(frame["attachment"], result_id=frame["current_result"])
+        print(text, saved, flush=True)
+    else:
+        print("模型结束了本轮说明，尚无可核验的最新附件。", text, flush=True)
+
+
 async def request_from_plan(api, ledger, key, client, state, tools, args):
     mode = next((m for m in ("consult", "focus", "report") if getattr(args, m)), "default")
     view = "agent"
@@ -356,7 +376,7 @@ async def request_from_plan(api, ledger, key, client, state, tools, args):
         frame = await sync_plan(client, state, view, mode, tools)
         trace = frame["trace"]
         current = [t for t in tools if t["name"] in frame["allowed"]]
-        current.extend(t for t in frame["helpers"] if t["name"] in {"ask_user", "need_evidence"})
+        current.extend(t for t in frame["helpers"] if t["name"] == "ask_user")
         left = args.limit - ledger.summary()["used"]
         request = dict(
             model=args.model,
@@ -367,6 +387,8 @@ async def request_from_plan(api, ledger, key, client, state, tools, args):
             input=frame["context"],
             max_output_tokens=1900 if args.report else min(14000, max(3700, left // 15)),
         )
+        if current and mode == "default" and not local_export(frame, args.work.resolve()):
+            request["tool_choice"] = "required"
         print("context", trace["mode"], trace["view"], "bytes", len(dump(request).encode()), flush=True)
         try:
             response = await complete(api, ledger, request, key)
@@ -441,6 +463,13 @@ async def run(args):
         if state["pending"]:
             print(state["history"][-1]["content"])
             return
+        if state.get("status") == "exported" and not (args.focus or args.report or args.consult):
+            artifact = state["artifact"]
+            saved = local_export(dict(attachment=artifact, current_result=artifact["result_id"]), root)
+            if not saved:
+                raise SessionStop("附件已丢失或变更，请按原结果编号重新下载。")
+            print("已导出", saved)
+            return
         key = credential(args.secrets)
         async with httpx.AsyncClient(timeout=httpx.Timeout(600, connect=25), follow_redirects=False) as api:
             while not state["pending"]:
@@ -469,23 +498,30 @@ async def run(args):
                     dict(model=response["model"], id=response["id"], usage=response["usage"], context=trace)
                 )
                 names = {t["name"] for t in request["tools"]}
-                if not calls or any(c["name"] == "ask_user" for c in calls):
+                if not calls:
+                    finish_text(state, frame, texts, root)
+                elif any(c["name"] == "ask_user" for c in calls):
                     pause_for_user(state, frame, calls, texts)
                 else:
                     if texts:
                         history.append(message("assistant", "\n".join(texts)))
                     state["history"].extend(calls)
+                    conflicts = write_conflicts(calls, frame)
                     for call in calls:
-                        if call["name"] == "need_evidence" and len(calls) != 1:
-                            value = dict(status="invalid", error="补充证据需单独请求，本次未查询。")
+                        if call["call_id"] in conflicts:
+                            value = dict(status="invalid", error=conflicts[call["call_id"]])
                         elif call["name"] == "bonus_export" and (
                             not frame["current_result"]
                             or not same_result(call, frame["current_result"])
-                            or any(c["name"] in frame["writers"] for c in calls)
+                            or any(
+                                edited(c)
+                                or c["name"] in {"bonus_calculate", "bonus_allocate", "bonus_check_claims"}
+                                for c in calls
+                            )
                         ):
                             value = dict(
                                 status="invalid",
-                                error="导出必须用本轮答复后最新的成功结果。请在计算返回后另调导出。",
+                                error="导出必须使用最新结果。先完成本轮编制和核对，再按实际回执导出。",
                             )
                         else:
                             value = await invoke(client, call, names, root, evidence_names=evidence_names)
@@ -500,10 +536,18 @@ async def run(args):
                             flush=True,
                         )
                 save(path, state)
-                if state["pending"] or args.focus or args.report:
+                if trace.get("repeat_failure") and calls and not state["pending"]:
+                    after = await sync_plan(client, state, "agent", "default", tools)
+                    if after["trace"].get("repeat_failure"):
+                        state["status"] = "technical_block"
+                        save(path, state)
+                        raise SessionStop(
+                            "改换方法后仍原样重复同一技术错误，已保留检查点。请核对最后一次工具回执。"
+                        )
+                if not calls or state["pending"] or args.focus or args.report:
                     await sync_plan(client, state, "guide", "default", tools)
                     save(path, state)
-                if args.focus or args.report:
+                if not calls or args.focus or args.report:
                     return
 
 

@@ -47,27 +47,8 @@ ASK = {
 }
 
 
-def evidence_tool(allowed):
-    """One explicit missing observation can be obtained without a manual mode switch."""
-    return {
-        "name": "need_evidence",
-        "strict": False,
-        "type": "function",
-        "description": "若确实还缺一项会改变判断的依据，说明缺口，用原工具参数补查一次。禁止重复已知统计。",
-        "parameters": {
-            "type": "object",
-            "properties": {
-                "question": {"type": "string", "description": "哪项事实能改变哪一个判断？"},
-                "tool": {"type": "string", "enum": sorted(READS & allowed)},
-                "arguments": {"type": "object", "description": "所选工具的原始参数对象"},
-            },
-            "required": ["question", "tool", "arguments"],
-            "additionalProperties": False,
-        },
-    }
-
-
 def evidence_request(args, allowed):
+    """Read a legacy journal request. New agents receive the actual MCP schemas."""
     name = args.get("tool")
     if not isinstance(name, str) or name not in READS or name not in allowed:
         raise ValueError("仅可补查已授权的只读工具。")
@@ -116,7 +97,6 @@ class Decisions:
     def reset(self):
         self.stalled = 0
         self.requests = Counter()
-        self.probed = False
         self.failed_actions = 0
 
     def reply(self, pos):
@@ -163,16 +143,11 @@ class Decisions:
             self.reset()
             return
         self.requests.update(r.name for r in batch)
-        if any(r.call["name"] == "need_evidence" for r in batch):
-            self.probed = True
+        self.failed_actions += sum(r.writes and r.result.get("status") == "invalid" for r in batch)
         if new_page:
             # Genuine new source pages are never limited by an absolute step count.
             self.reset()
         else:
-            if self.mode == "act" and any(
-                r.name in WRITES or r.name in {"ask_user", "bonus_export"} for r in batch
-            ):
-                self.failed_actions += 1
             self.stalled += 1
 
     @property

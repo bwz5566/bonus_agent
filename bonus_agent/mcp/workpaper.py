@@ -10,6 +10,7 @@ from zipfile import ZipFile
 
 from bonus_core.calculator.tables import label, require
 from .calculator import digest, encode, page
+from .outcomes import progress, REQUIRED
 
 
 def document(name, raw):
@@ -104,6 +105,7 @@ def inspect_source(store, revision, source, sheet, view, terms, columns, offset,
 
 
 TOP = {
+    "target",
     "tables",
     "primary",
     "keys",
@@ -140,7 +142,7 @@ def compile_paper(store, paper):
     from bonus_agent.calculation_expression import compile_basis
 
     spec = paper["draft"]
-    missing = {"tables", "primary", "keys", "period", "where", "metrics", "amount", "digits"} - spec.keys()
+    missing = REQUIRED - spec.keys()
     require(not missing, "缺少方案字段 " + str(sorted(missing)))
     tables = {}
     sources = {}
@@ -156,7 +158,9 @@ def compile_paper(store, paper):
         sources[alias] = dict(source_id=sid, sheet=sheet)
         tables[alias] = dict({k: v for k, v in entry.items() if k != "sheet"}, source=alias)
     binding = dict(tables=tables, primary=spec["primary"], keys=spec["keys"])
-    draft = {k: v for k, v in spec.items() if k not in ("period", "tables", "primary", "keys", "notes")}
+    draft = {
+        k: v for k, v in spec.items() if k not in ("period", "tables", "primary", "keys", "notes", "target")
+    }
     return compile_basis(spec["period"], binding, sources, draft)
 
 
@@ -178,6 +182,9 @@ def workpaper(store, revision, sources, patch, execute, show):
             )
         paper = dict(sources=sources, files=items, draft={})
     draft = paper["draft"]
+    if patch.get("target") is not None:
+        require(isinstance(patch["target"], str) and patch["target"].strip(), "target 请填最终所求指标代号。")
+        label(patch["target"])
     require(not patch.keys() - TOP, "不支持的草稿字段 " + str(sorted(patch.keys() - TOP)))
     for key, value in patch.items():
         if value is None:
@@ -234,6 +241,9 @@ def workpaper(store, revision, sources, patch, execute, show):
                 result["syntax_errors"] = issues
                 result["repair_hint"] = "仅修正语法，按已保存的 revision 和指标代号修改，勿改变口径。"
         out.update(result)
+    out["progress"] = progress(
+        draft, calculated=out["status"] == "calculated", error=out["status"] == "invalid"
+    )
     return out
 
 

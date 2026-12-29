@@ -196,11 +196,13 @@ def test_planner_preserves_first_question_across_unrelated_pivots_and_sends_only
                     execute=True,
                 )
             ]
-        elif "bonus_rollup" in offered and not args.reply:
+        elif "未推进核算" not in request["instructions"] and not args.reply:
             assert i < 8
             result = json.loads(state["history"][-1]["output"])["result_id"]
             output = [tool("bonus_rollup", result_id=result, group_by=[], measures=["件数"], digits=i)]
         elif not args.reply:
+            assert "bonus_rollup" in offered and "need_evidence" not in offered
+            assert i >= 3 and "ask_user" in offered
             context = host.dump(request["input"])
             assert "夜间往返需要核实" in context and "请保留班次说明" in context
             result = json.loads(state["history"][-1]["output"])["result_id"]
@@ -235,6 +237,7 @@ def test_planner_preserves_first_question_across_unrelated_pivots_and_sends_only
     asyncio.run(host.run(args))
     final = json.loads((work / "chat.json").read_bytes())
     assert final["discussions"][0]["reply_at"] == state["synced"]
+    assert len(final["discussions"]) == 1 and not final["pending"] and final["status"] == "exported"
     assert len(list(work.glob("*.xlsx"))) == 1
 
     async def recover():

@@ -36,6 +36,24 @@ def edited(call):
     return bool(args.get("execute") or args.get("patch") or args.get("sources"))
 
 
+def write_conflicts(calls, frame):
+    """Parallel observations are safe. Competing edits have no implicit ordering."""
+    edits = [c for c in calls if c["name"] in frame["writers"] and (c["name"] != "bonus_draft" or edited(c))]
+    revision = frame["revision"]
+    if len(edits) > 1:
+        return {
+            c[
+                "call_id"
+            ]: f"同批含多次写入，未执行。请合并为一次修改或依次执行。现在的 revision 为 {revision}。"
+            for c in edits
+        }
+    return {
+        c["call_id"]: f"原件已有工作稿，请用当前 revision {revision} 局部续编。"
+        for c in edits
+        if c["name"] == "bonus_draft" and args_of(c).get("revision") != revision
+    }
+
+
 def recent(history):
     i = len(history)
     while i and history[i - 1]["type"] == "function_call_output":
@@ -66,6 +84,10 @@ class Receipt:
             params = args.get("arguments")
             return params if isinstance(params, dict) else {}
         return args
+
+    @property
+    def writes(self):
+        return edited(self.call) or self.name in ("bonus_calculate", "bonus_allocate")
 
     @property
     def page(self):
@@ -122,6 +144,7 @@ class Memory:
         batch = []
         seen = set()
         self.turns = []
+        self.batch_signatures = []
         self.decisions = Decisions()
         for pos, item in enumerate(history):
             kind = item["type"]
@@ -129,6 +152,7 @@ class Memory:
                 if item.get("role") == "user":
                     self.last_user = pos
                     self.turns.clear()
+                    self.batch_signatures.clear()
                     self.decisions.reply(pos)
                 continue
             cid = item["call_id"]
@@ -144,7 +168,7 @@ class Memory:
             batch.append(rec)
             if rec.result.get("status") != "invalid":
                 self.tools.add(rec.name)
-            if edited(rec.call) or rec.name in ("bonus_calculate", "bonus_allocate"):
+            if rec.writes:
                 self.last_edit = pos
                 if rec.result.get("revision") and edited(rec.call):
                     self.anchor = rec
@@ -163,6 +187,11 @@ class Memory:
                         new_page = True
                     facts.update(keys)
                 self.decisions.observe(batch, new_page)
+                self.batch_signatures.append(
+                    tuple(sorted(encode((r.name, r.args, r.result.get("error"))) for r in batch))
+                    if all(r.result.get("status") == "invalid" for r in batch)
+                    else None
+                )
                 new = len(facts - seen)
                 if new and any(edited(b.call) and b.result.get("status") != "invalid" for b in batch):
                     self.turns.clear()
@@ -171,6 +200,34 @@ class Memory:
                 batch = []
         if calls:
             raise SessionStop("上一次工具执行未完成，请核对回执。")
+
+    def repeat_failure(self):
+        tail = self.batch_signatures[-3:]
+        return bool(len(tail) == 3 and tail[0] and len(set(tail)) == 1)
+
+    def objections(self, result_id):
+        """An unrelated match, another view or re-running an unchanged plan cannot clear an objection."""
+        if not result_id:
+            return []
+        pending = {}
+        for r in self.receipts:
+            if r.name != "bonus_check_claims" or r.result.get("result_id") != result_id:
+                continue
+            view = r.result.get("view", r.args.get("view", "objects"))
+            for report in r.result.get("reports") or []:
+                if not isinstance(report, dict) or not report.get("id"):
+                    continue
+                signature = encode([view, report["id"], report.get("source")])
+                if report.get("status") in ("mismatch", "counterexample"):
+                    pending[signature] = dict(
+                        view=view,
+                        claim=report["id"],
+                        source=report.get("source"),
+                        example=report.get("example"),
+                    )
+                elif report.get("status") == "matched" and report.get("tested", 0) > 0:
+                    pending.pop(signature, None)
+        return list(pending.values())
 
     @property
     def mode(self):
@@ -379,6 +436,7 @@ class Memory:
         return dict(
             mode=self.mode,
             stalled=self.decisions.stalled,
+            failed_writes=self.decisions.failed_actions,
             decision=self.decisions.mode,
             turns=self.turns[-5:],
             user_index=self.last_user,

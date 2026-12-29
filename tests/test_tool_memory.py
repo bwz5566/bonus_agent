@@ -93,10 +93,10 @@ def test_stalled_turn_repair_preserves_choices_and_does_not_approve():
     for i in range(4):
         h += page(str(i), "A", ["工程量"], limit=20 + i)
     current, prompt = planning.route(planning.Memory(h), tools, "")
-    assert {t["name"] for t in current} == {"bonus_draft", "bonus_check_claims"}
+    assert current == tools
     assert "提问" in prompt
     h += page("last", "A", ["工程量"])
-    assert planning.route(planning.Memory(h), tools, "")[0] == []
+    assert planning.route(planning.Memory(h), tools, "")[0] == tools
     h += [host.message("user", "改为按实际装车时间")]
     assert planning.route(planning.Memory(h), tools, "")[0] == tools
     assert planning.current_result(planning.Memory(h)) is None
@@ -187,8 +187,11 @@ def test_live_local_tools_fake_model_resume(tmp_path, monkeypatch):
         if step < 5:
             action = tool("bonus_source", revision=rev, source="S1", view="rows", limit=10 + step)
         elif step == 5:
-            assert "bonus_source" not in {t["name"] for t in request["tools"]}
-            action = say("每件多少钱？")
+            assert "bonus_source" in {t["name"] for t in request["tools"]}
+            assert "未推进核算" in request["instructions"] and request["tool_choice"] == "required"
+            action = tool(
+                "ask_user", questions=[dict(source="运单", question="每件多少钱？", impact="决定补贴")]
+            )
         elif step == 6:
             assert "每件2元" in host.dump(request["input"])
             patch = capabilities()["workpaper"]["example"]
@@ -209,6 +212,10 @@ def test_live_local_tools_fake_model_resume(tmp_path, monkeypatch):
     args.reply = "每件2元"
     asyncio.run(host.run(args))
     assert len(list(work.glob("*.xlsx"))) == 1
+    assert turns == list(range(9))
+    assert json.loads((work / "chat.json").read_bytes())["status"] == "exported"
+    args.reply = None
+    asyncio.run(host.run(args))
     assert turns == list(range(9))
 
 
