@@ -12,6 +12,7 @@ from itertools import combinations
 from bonus_core.calculator.tables import read_tables
 
 from .calculation_author import _LOOKUPS, _RULES
+from .calculation_expression import reference, reference_name
 from .calculation_grain import free_fields
 from .calculation_planner import selected_schema
 from .calculation_run import NeedEvidence, require_answer
@@ -275,6 +276,30 @@ def focused(inv):
     )
 
 
+def project_field(alias):
+    return f"q('$project','unique',{reference('F', alias)})"
+
+
+def executable_inputs(data):
+    """Repair only exact, proven compiler output on a copy. Never rewrite the saved contract."""
+    source = data["inputs"]
+    binding = data["binding"]
+    main = binding["primary"]
+    fields = binding["tables"][main]["fields"]
+    fixed = {}
+    for mid, (title, expr, *proof) in source["metrics"].items():
+        if len(proof) != 1 or not isinstance(proof[0], str):
+            continue
+        prefix = main + " · "
+        col = proof[0].removeprefix(prefix)
+        if (proof[0].startswith(prefix) and col in fields and expr == "q('$project','unique',F." + col + ")"
+                and expr != project_field(col)):
+            fixed[mid] = [title, project_field(col), *proof]
+    if not fixed:
+        return source
+    return dict(source, metrics={**source["metrics"], **fixed})
+
+
 async def row_inputs(model, inv, b, pairs, save):
     task = focused(inv)
     schema = selected_schema(b, inv)
@@ -345,7 +370,7 @@ async def row_inputs(model, inv, b, pairs, save):
             for mid, (title, col) in answer["fields"].items():
                 if col not in b["tables"][b["primary"]]["fields"]:
                     raise ValueError("主表缺少 " + col)
-                ms[mid] = [title, "q('$project','unique',F." + col + ")", b["primary"] + " · " + col]
+                ms[mid] = [title, project_field(col), b["primary"] + " · " + col]
             for name, link in joins.items():
                 for to, orig in link.items():
                     if not any(v[1] == orig for v in answer["fields"].values()):
@@ -382,7 +407,7 @@ def reconcile_unique_inputs(files, inv, binding, draft):
     for mid, (_, expr, *_) in metrics.items():
         if "unique" not in expr:
             continue
-        tree = ast.parse(expr, mode="eval").body
+        tree = ast.parse(expr.strip(), mode="eval").body
         if not (isinstance(tree, ast.Call) and ast.unparse(tree.func) == "iff" and len(tree.args) == 3
                 and ast.unparse(tree.args[2]) == "None" and isinstance(tree.args[1], ast.Call)):
             continue
@@ -403,12 +428,12 @@ def reconcile_unique_inputs(files, inv, binding, draft):
         terms = guard.values if isinstance(guard, ast.BoolOp) and isinstance(guard.op, ast.And) else [guard]
         candidates = [x for x in terms if isinstance(x, ast.Compare) and len(x.ops) == 1
                       and isinstance(x.ops[0], ast.Eq) and ast.unparse(x.comparators[0]) == "1"
-                      and isinstance(x.left, ast.Attribute) and ast.unparse(x.left).startswith("M.")]
+                      and reference_name(x.left, "M") is not None]
         if len(candidates) != 1:
             continue
         test = candidates[0]
-        name = test.left.attr
-        if name not in metrics or any(t is not test and ast.unparse(t) != f"not is_missing(M.{name})"
+        name = reference_name(test.left, "M")
+        if name not in metrics or any(t is not test and ast.unparse(t) != f"not is_missing({reference('M', name)})"
                                       for t in terms):
             continue
         counter = expression(metrics[name][1])

@@ -6,8 +6,8 @@ import ast
 import re
 
 from .calculation_author import _RULES, merge
-from .calculation_expression import expression
-from .calculation_row_rules import CategoryCoverage, focused, grids, percentage
+from .calculation_expression import expression, metric_refs, reference
+from .calculation_row_rules import CategoryCoverage, executable_inputs, focused, grids, percentage
 from .calculation_run import NeedEvidence, require_answer
 
 
@@ -80,7 +80,7 @@ def exception_enumeration(excerpts, definition, config):
                             candidates.add((key, terms))
     if len(paired) == 1 and not candidates:
         status, key, parts = next(iter(paired))
-        return f"M.{status} and M.{key} in {list(parts)!r}"
+        return f"{reference('M', status)} and {reference('M', key)} in {list(parts)!r}"
     if len(candidates) != 1:
         return None
     key, terms = next(iter(candidates))
@@ -89,7 +89,7 @@ def exception_enumeration(excerpts, definition, config):
         t in literals or any(t.startswith(z) and t[len(z) :] in literals for z in literals) for t in terms
     ):
         return None
-    return "M." + key + " in " + repr(list(terms))
+    return reference("M", key) + " in " + repr(list(terms))
 
 
 def output_labels(text):
@@ -167,7 +167,7 @@ def composite_labels(selectors, conditions, metrics):
                 continue
             tag = parts[0] + years[1]
         try:
-            node = ast.parse(conditions[code], mode="eval").body
+            node = ast.parse(conditions[code].strip(), mode="eval").body
         except (SyntaxError, KeyError, TypeError):
             continue
         if not isinstance(node, ast.BoolOp) or not isinstance(node.op, ast.And):
@@ -210,7 +210,7 @@ def composite_labels(selectors, conditions, metrics):
         # Preserve grouping and the other predicates, including OR expressions.
         eq[0].comparators[0].value = full if full in values else tag
         if tag in values and not existing:
-            node.values.insert(node.values.index(eq[0]), ast.parse("M." + flag, mode="eval").body)
+            node.values.insert(node.values.index(eq[0]), ast.parse(reference("M", flag), mode="eval").body)
         result[code] = ast.unparse(node)
     return result
 
@@ -408,17 +408,102 @@ def check_repair_expression(text, available, selectors, code):
                 raise NeedEvidence(f"修订遗漏了原表分类「{label}」中的区分条件，未采用。")
 
 
+def syntax_location(exc):
+    """Show the expression being parsed, never the server path or Python source."""
+    trace=exc.__traceback__
+    route=[]
+    while trace:
+        name=trace.tb_frame.f_code.co_name
+        if name not in ("parse","compile","<module>"):
+            route.append(name)
+        trace=trace.tb_next
+    page=exc.lineno or 1
+    pos=max(0,(exc.offset or 1)-1)
+    text=(exc.text or "") if exc.filename in ("<unknown>","<string>") else ""
+    fragment=re.sub(r"[\x00-\x1f<>]", " ", text[max(0,pos-45):pos+46]).strip()
+    return (f"公式解析在第 {page} 行第 {pos+1} 个字符附近停止。"
+            + (f"附近的写法为「{fragment}」。" if fragment else "")
+            + f"检查位置 {' → '.join(route[-4:])}，{exc.msg[:100]}。")
+
+
+async def diagnose_formulas(j):
+    """Replay the saved formula stage without an agent, an MCP client or a writable journal."""
+    from .calculation_run import fingerprint
+    from .calculation_director import evidence_index
+
+    def saved(k):
+        if not j.has(k) or not j.has(k+"-checkpoint"):
+            raise NeedEvidence(f"没有可核实的 {k} 记录。")
+        value=j.read(k)
+        meta=j.read(k+"-checkpoint")
+        if meta.get("output")!=fingerprint(value) or meta.get("contract")!=j.contract(k):
+            raise NeedEvidence(f"{k} 版本已变化，未采用。")
+        return value
+
+    class OnlySaved:
+        async def step(self,name,context,func):
+            if name not in ("classified","semantic-checks","aggregate-check") and not name.startswith("aggregate-scope-"):
+                raise NeedEvidence("分组已通过，后续步骤未执行。")
+            return j.checked(name,context)
+        async def request(self,*args,**kwargs):
+            raise NeedEvidence("已到需要模型复核的位置，本次没有发起请求。")
+        def capture(self,*args):
+            pass
+
+    inv=j.checked("inventory",j.read("originals"))
+    refs=evidence_index(inv)
+    data=saved("line_sources")
+    output=["只读诊断，未运行模型，未写入核算结果。"]
+    for key in ("line_sources","classified","aggregate-check","aggregate-scope-0",
+                "aggregate-scope-1","aggregate-scope-2"):
+        if not j.has(key):
+            continue
+        reply=saved(key)
+        metrics=(reply["inputs"] if key=="line_sources" else reply)["metrics"]
+        output.append(f"{key} 有 {len(metrics)} 项。")
+        for name,(_,expr,*_) in metrics.items():
+            try:
+                ast.parse(expr.strip(),mode="eval")
+            except SyntaxError as err:
+                output.append(f"异常指标 {name}。"+syntax_location(err))
+    checked=[]
+    for path in j.root.glob("form-evidence-*-verified.json"):
+        proof=j.read(path.stem)
+        ref=proof["resolution"]["ref"]
+        if (ref in refs and refs[ref]["source"]==proof["source"] and
+                refs[ref]["text"]==proof["exchange"][ref]):
+            checked.append(proof["stage"]+" "+ref)
+    if checked:
+        output.append("已验证的原件答复编号为 "+"、".join(sorted(checked))+"。")
+    replay=OnlySaved()
+    replay.memory=saved("mission")
+    try:
+        resolved = executable_inputs(data)
+        for mid, (_, expr, *_) in resolved["metrics"].items():
+            value = expression(expr)
+            if expr != data["inputs"]["metrics"][mid][1]:
+                output.append(f"已核实指标 {mid} 的原列 {value['query']['value']['field']}，"
+                              f"仅在执行副本中转换为「{expr}」。")
+        output.append("取数表达式全部通过解析。")
+        await price_rows(replay,inv,data,replay,files=[])
+    except SyntaxError as err:
+        output.append("已重现原算式处理异常。"+syntax_location(err))
+    except (ValueError,TypeError,IndexError,KeyError,AttributeError) as err:
+        output.append(f"复现止于 {type(err).__name__}。"+(str(err)[:180] if isinstance(err,NeedEvidence) else ""))
+    return "\n".join(output)
+
+
 async def price_rows(model, inv, data, j, *, files):
     from .calculation_director import field_examples
-    from .calculation_semantics import Mismatch, checked_formulas, enforce_axes, obligations
+    from .calculation_semantics import Mismatch, checked_formulas, direct_fields, enforce_axes, obligations
 
-    source = data["inputs"]
+    source = executable_inputs(data)
     material = focused(inv)
     material["source_types"] = field_examples(inv, data["binding"])
     available = grids(inv)
     task = dict(
         **material,
-        initial=source,
+        initial=data["inputs"],
         grids={
             k: dict(
                 source=t["source"],
@@ -438,7 +523,8 @@ async def price_rows(model, inv, data, j, *, files):
     )
 
     async def classify():
-        return require_answer(await model.request("line_dimensions", spec, task, review=True, maximum=3900))
+        return require_answer(await model.request("line_dimensions", spec, dict(task, initial=source),
+                                                  review=True, maximum=3900))
 
     config = await j.step("classified", task, classify)
     from .calculation_contracts import InvalidReply, validate
@@ -451,7 +537,7 @@ async def price_rows(model, inv, data, j, *, files):
         raise NeedEvidence(f"费率表及分类未通过核验。{exc}") from exc
     if set(config["metrics"]) & set(source["metrics"]):
         raise NeedEvidence("分类不能覆盖取数。")
-    tests = await obligations(model, j, inv, data, config)
+    tests = await obligations(model, j, inv, dict(data, inputs=source), config)
     base = merge(source, dict(metrics=config["metrics"]))
     import copy
 
@@ -477,17 +563,17 @@ async def price_rows(model, inv, data, j, *, files):
             )
         )
 
-    correction = await j.step("aggregate-check", [base, tests["groups"]], check_scope)
+    # Keep the checkpoint tied to the original source contract. Only the execution
+    # copy and new model calls use the lossless quoted spelling of old field names.
+    original = base if source is data["inputs"] else merge(data["inputs"], dict(metrics=config["metrics"]))
+    correction = await j.step("aggregate-check", [original, tests["groups"]], check_scope)
     # A missing dependency may be supplied, but cannot replace a physical source.
-    raw_columns = {}
-    for mid, desc in source["metrics"].items():
-        field = re.fullmatch(r"""q\(['"]\$project['"],\s*['"]unique['"],\s*F\.(\w+)\)""", desc[1])
-        if field:
-            raw_columns[field[1]] = mid
+    direct = direct_fields(source["metrics"])
+    raw_columns = {column: mid for mid, column in direct.items()}
     missing = {
         k
         for d in config["metrics"].values()
-        for k in re.findall(r"\bM\.(\w+)", d[1])
+        for k in metric_refs(d[1])
         if k not in base["metrics"]
     }
     targets = copy.deepcopy(correction["metrics"])
@@ -496,7 +582,7 @@ async def price_rows(model, inv, data, j, *, files):
         unknown = missing - set(targets)
         unchanged = [
             k for k in targets if k in config["metrics"]
-            and ast.dump(ast.parse(targets[k][1], mode="eval")) == ast.dump(ast.parse(config["metrics"][k][1], mode="eval"))
+            and ast.dump(ast.parse(targets[k][1].strip(), mode="eval")) == ast.dump(ast.parse(config["metrics"][k][1].strip(), mode="eval"))
             and not any(g["metric"] == k for g in tests["groups"])
         ]
         if not extra and not unknown and not unchanged:
@@ -534,7 +620,7 @@ async def price_rows(model, inv, data, j, *, files):
         correction = await j.step("aggregate-scope-" + str(attempt), feedback, retry)
         targets = copy.deepcopy(correction["metrics"])
     for name, desc in targets.items():
-        body = ast.parse(desc[1], mode="eval")
+        body = ast.parse(desc[1].strip(), mode="eval")
         for q in ast.walk(body):
             if (
                 not isinstance(q, ast.Call)
@@ -548,7 +634,7 @@ async def price_rows(model, inv, data, j, *, files):
                 for i, field in enumerate(token.value.keys):
                     key = ast.literal_eval(field)
                     if key in raw_columns:
-                        token.value.values[i] = ast.parse("M." + raw_columns[key], mode="eval").body
+                        token.value.values[i] = ast.parse(reference("M", raw_columns[key]), mode="eval").body
         desc[1] = ast.unparse(body)
     base = merge(base, dict(metrics=targets))
     base = await checked_formulas(model, j, inv, base, tests, source["metrics"], "classify")
@@ -764,7 +850,7 @@ async def price_rows(model, inv, data, j, *, files):
         if rate in base["metrics"] or amount in base["metrics"]:
             raise NeedEvidence("费率或奖金代号重复。")
         base["metrics"][rate] = [channel["name"] + "比例", bound["expression"], bound["source"]]
-        expr = f"M.{config['base']} * M.{rate}"
+        expr = f"{reference('M', config['base'])} * M.{rate}"
         if config["rounding"]["when"] == "each":
             expr = f"round({expr},{digits})"
         base["metrics"][amount] = [channel["name"], expr, config["evidence"]]
@@ -774,7 +860,8 @@ async def price_rows(model, inv, data, j, *, files):
     # Two schema aliases can point at the same column. Keep the referenced
     # aliases and give distinct headings to separate typed interpretations.
     by_title = {}
-    refs = {r for m in base["metrics"].values() for r in re.findall(r"\bM\.(\w+)", m[1])}
+    refs = {r for m in base["metrics"].values() for r in metric_refs(m[1])}
+    refs.add(config["base"])
     primary = data["binding"]["tables"][data["binding"]["primary"]]["fields"]
     for k, m in base["metrics"].items():
         if k in source["metrics"]:
@@ -782,8 +869,8 @@ async def price_rows(model, inv, data, j, *, files):
     for keys in by_title.values():
         if len(keys) < 2:
             continue
-        fields = [re.search(r"F\.(\w+)", base["metrics"][k][1]) for k in keys]
-        if not all(f and f[1] in primary for f in fields) or len({primary[f[1]][0] for f in fields}) != 1:
+        fields = [direct.get(k) for k in keys]
+        if not all(f in primary for f in fields) or len({primary[f][0] for f in fields}) != 1:
             continue
         ordered = sorted(keys, key=lambda k: k not in refs)
         for k in ordered[1:]:

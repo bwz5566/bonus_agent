@@ -7,9 +7,40 @@ imports, attribute access or a general-purpose formula interpreter.
 from __future__ import annotations
 
 import ast
+import keyword
+import unicodedata
 from decimal import Decimal
 
 from bonus_core.engine.adaptive import AGGREGATES, OPERATORS
+
+
+def reference(namespace, alias):
+    """Render an exact calculator identifier, never interpolate arbitrary source text."""
+    accessor = {"F": "field", "M": "ref", "K": "key", "P": "period"}[namespace]
+    if not isinstance(alias, str) or not alias:
+        raise ValueError("引用必须提供非空的字段或指标代号。")
+    if alias.isidentifier() and not keyword.iskeyword(alias) and unicodedata.normalize("NFKC", alias) == alias:
+        return f"{namespace}.{alias}"
+    return f"{accessor}({alias!r})"
+
+
+def reference_name(node, namespace):
+    """Recognise only a direct reference, including its quoted spelling."""
+    if isinstance(node, ast.Attribute) and isinstance(node.value, ast.Name) and node.value.id == namespace:
+        return node.attr
+    if (isinstance(node, ast.Call) and isinstance(node.func, ast.Name)
+            and node.func.id == {"F": "field", "M": "ref", "K": "key", "P": "period"}[namespace]
+            and not node.keywords and len(node.args) == 1 and isinstance(node.args[0], ast.Constant)
+            and isinstance(node.args[0].value, str)):
+        return node.args[0].value
+    return None
+
+
+def metric_refs(expr):
+    for node in ast.walk(ast.parse(expr.strip(), mode="eval")):
+        name = reference_name(node, "M")
+        if name is not None:
+            yield name
 
 
 def operation(name, *args):

@@ -9,6 +9,7 @@ from decimal import Decimal, ROUND_HALF_UP, InvalidOperation, localcontext
 from .calculation_contracts import expect, member, names
 from .calculation_director import evidence_index, field_examples
 from .calculation_examples import quantity, validate_examples
+from .calculation_expression import metric_refs, reference, reference_name
 from .calculation_run import NeedEvidence, TrialFailure, fingerprint, require_answer
 
 _NUM = r"[-+]?(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?"
@@ -30,9 +31,17 @@ def decimal(value):
 def direct_fields(metrics):
     result = {}
     for k, (_, expr, *_) in metrics.items():
-        match = re.fullmatch(r"""q\(['"]\$project['"],\s*['"]unique['"],\s*F\.(\w+)\)""", expr)
-        if match:
-            result[k] = match[1]
+        try:
+            root = ast.parse(expr.strip(), mode="eval").body
+        except (SyntaxError, ValueError):
+            continue
+        if (isinstance(root, ast.Call) and isinstance(root.func, ast.Name) and root.func.id == "q"
+                and len(root.args) == 3 and not root.keywords
+                and all(isinstance(x, ast.Constant) for x in root.args[:2])
+                and [x.value for x in root.args[:2]] == ["$project", "unique"]):
+            field = reference_name(root.args[2], "F")
+            if field is not None:
+                result[k] = field
     return result
 
 
@@ -40,7 +49,7 @@ def ratio_inputs(metrics, samples):
     ratios = {}
     for k, (_, expr, *_) in metrics.items():
         try:
-            root = ast.parse(expr, mode="eval").body
+            root = ast.parse(expr.strip(), mode="eval").body
         except (TypeError, SyntaxError):
             continue
         if not isinstance(root, ast.Call) or ast.unparse(root.func) != "q" or len(root.args) < 3:
@@ -48,9 +57,9 @@ def ratio_inputs(metrics, samples):
         ds, agg, val = root.args[:3]
         if not (isinstance(ds, ast.Constant) and isinstance(agg, ast.Constant) and
                 agg.value in ("unique", "first", "max", "min", "avg") and
-                isinstance(val, ast.Attribute) and ast.unparse(val.value) == "F"):
+                reference_name(val, "F") is not None):
             continue
-        facts = samples.get(ds.value, {}).get(val.attr, [])
+        facts = samples.get(ds.value, {}).get(reference_name(val, "F"), [])
         if facts and all(f["kind"] == "ratio" and any(
                 re.search(r"Excel比例|[%％]", str(x)) for x in f["raw"]) for f in facts):
             ratios[k] = facts
@@ -317,12 +326,11 @@ async def checked_formulas(model, j, inv, draft, tests, inputs, owner):
 def dependencies(expr, metrics, visiting=()):
     stack, seen = [expr], set(visiting)
     while stack:
-        for node in ast.walk(ast.parse(stack.pop(), mode="eval")):
-            if (isinstance(node, ast.Attribute) and isinstance(node.value, ast.Name)
-                    and node.value.id == "M" and node.attr not in seen):
-                seen.add(node.attr)
-                if node.attr in metrics:
-                    stack.append(metrics[node.attr][1])
+        for name in metric_refs(stack.pop()):
+            if name not in seen:
+                seen.add(name)
+                if name in metrics:
+                    stack.append(metrics[name][1])
     return seen
 
 
@@ -339,9 +347,9 @@ def enforce_axes(expr, axes, metrics, field="categories", *, complete=True):
 
 
 def grouped_text(test, direct):
-    group = ",".join(f"{direct[k]!r}:M.{k}" for k in test["keys"])
+    group = ",".join(f"{direct[k]!r}:{reference('M', k)}" for k in test["keys"])
     field = direct[test["measure"]]
-    query = f"q('$population','sum',F.{field},match={{{group}}})"
+    query = f"q('$population','sum',{reference('F', field)},match={{{group}}})"
     if test["divisor"] != 1:
         query += " / "+str(test["divisor"])
     return query
@@ -427,10 +435,11 @@ def scale_edits(tree, test):
         for col, val in (pair, pair[::-1]):
             if (isinstance(col, ast.BinOp) and isinstance(col.op, ast.Mult)
                     and isinstance(val, ast.Constant) and type(val.value) in (int, float)
-                    and {ast.unparse(col.left), ast.unparse(col.right)} == {"M."+test["input"], "100"}):
+                    and any(reference_name(x, "M") == test["input"] and ast.unparse(y) == "100"
+                            for x, y in [(col.left, col.right), (col.right, col.left)])):
                 observed.add(Decimal(str(val.value)) / 100)
                 continue
-            if not (isinstance(col, ast.Attribute) and ast.unparse(col) == "M."+test["input"] and
+            if not (reference_name(col, "M") == test["input"] and
                     isinstance(val, ast.Constant) and type(val.value) in (float, int)):
                 continue
             number = Decimal(str(val.value))
@@ -462,7 +471,7 @@ def constrain(base, tests, primary, save):
         for test in tests[kind]:
             key = test["metric"]
             prev = metrics[key][1]
-            tree = ast.parse(prev, mode="eval")
+            tree = ast.parse(prev.strip(), mode="eval")
             if kind == "units":
                 changes, missing = scale_edits(tree, test)
                 if missing:
@@ -472,9 +481,8 @@ def constrain(base, tests, primary, save):
                     continue
             else:
                 grouping = grouped_text(test, direct)
-                measure = "M."+test["measure"]
-                refs = [node for node in ast.walk(tree) if isinstance(node, ast.Attribute)
-                        and ast.unparse(node) == measure]
+                measure = reference("M", test["measure"])
+                refs = [node for node in ast.walk(tree) if reference_name(node, "M") == test["measure"]]
                 if not refs:
                     if not verifies_group(key, metrics, test, direct):
                         raise NeedEvidence(f"{test['ref']} 的 {key} 未落实汇总。应检查分组键和除数，取值应为 {grouping}。")
@@ -485,10 +493,10 @@ def constrain(base, tests, primary, save):
                     raise NeedEvidence(f"{test['ref']} 的 {key} 用了复杂单行算式，请核实 {grouping}。")
 
                 class Replace(ast.NodeTransformer):
-                    def visit_Attribute(self, node):
+                    def visit(self, node):
                         if node in refs:
                             return ast.copy_location(ast.parse(grouping, mode="eval").body, node)
-                        return node
+                        return super().visit(node)
                 tree = Replace().visit(tree)
                 changes = [[measure, grouping]]
             after = ast.unparse(tree)

@@ -169,6 +169,102 @@ def test_constraints_repair_grain_and_scale_only_in_approved_metrics(tmp_path):
     assert run(obligations(model, log, inv, d, c)) == checks
 
 
+def test_generated_references_are_lossless_and_closed():
+    import keyword
+    from bonus_agent.calculation_expression import expression, metric_refs, reference
+    from bonus_agent.calculation_grain import free_fields
+    from bonus_agent.calculation_row_rules import project_field
+    from bonus_agent.calculation_semantics import direct_fields, ratio_inputs
+
+    assert project_field("order") == "q('$project','unique',F.order)"
+    for name in [*keyword.kwlist, "site", "组别", "Ｋ", "3a", "a b", "a') + 2 #", "a-b", "a\nb"]:
+        raw = project_field(name)
+        assert expression(raw)["query"]["value"] == {"field": name}
+        assert expression(reference("M", name), {name: "金额"}) == {"ref": "金额"}
+        assert expression(reference("K", name)) == {"key": name}
+        assert list(metric_refs(reference("M", name))) == [name]
+        rows = {"amount": ["金额", raw, "工单"]}
+        assert direct_fields(rows) == {"amount": name}
+        assert not free_fields({"metrics": rows})
+        assert free_fields(dict(metrics={"x": ["x", reference("F", name)]})) == {"x": [name]}
+        sample = [dict(kind="ratio", raw=["6%"])]
+        assert ratio_inputs(rows, {"$project": {name: sample}}) == {"amount": sample}
+    assert not list(metric_refs("'M.invented'"))
+    assert not direct_fields({"x": ["x", "q('$project','unique',field('from'),where=True)"]})
+    with pytest.raises(ValueError):
+        expression("q('$project','unique',F.del)")
+
+
+def test_restored_primary_uses_verified_mapping_only_and_reuses_checks(tmp_path):
+    from bonus_agent.calculation_author import merge
+    from bonus_agent.calculation_expression import expression
+    from bonus_agent.calculation_row_rules import executable_inputs, row_inputs
+    from bonus_agent.calculation_run import fingerprint
+    from bonus_agent.calculation_tariffs import price_rows
+
+    inv, binding, *_ = material()
+    inv["documents"] = {"policy": "按厂区和件数确定工单补贴。"}
+    inv["sheets"]["rates"] = dict(name="rates.xlsx", sheet="费率", rows=[
+        ["工厂", "任务", "补贴", "其他"], ["X", "修理", "3%", "5%"], ["Y", "修理", "4%", "6%"]])
+    binding["tables"]["log"]["fields"] = {"del": [1, "number"], "from": [2, "id"]}
+    model = Fake(dict(links=[], joins="无"), dict(fields={"class": ["厂区", "from"], "del": ["件数", "del"]},
+                                                    metrics={}, where="True"))
+    j = Journal(tmp_path)
+    data = run(row_inputs(model, inv, binding, [], j.capture))
+    assert executable_inputs(data) is data["inputs"]
+    fresh = copy.deepcopy(data)
+    for k, col in (("class", "from"), ("del", "del")):
+        data["inputs"]["metrics"][k][1] = f"q('$project','unique',F.{col})"
+    before = copy.deepcopy(data)
+    assert executable_inputs(data) == fresh["inputs"]
+    wrong = copy.deepcopy(data)
+    wrong["inputs"]["metrics"]["del"][2] = "log · from"
+    wrong["inputs"]["metrics"]["class"][1] += " + 1"
+    assert executable_inputs(wrong) is wrong["inputs"]
+    assert data == before
+    cfg = dict(metrics={"part": ["组件", "ref('del') * 2", "工单"]}, base="del", tables=["G1"],
+               outputs=[dict(name="补贴", axis="厂区")], rounding=dict(when="each", digits=2), evidence="按单")
+    tests = dict(groups=[], units=[], axes=[], examples=[])
+    class AtRate(Exception):
+        pass
+    class Saved:
+        async def step(self, key, context, func):
+            if key == "classified":
+                assert context["initial"] == before["inputs"]
+                return cfg
+            if key == "semantic-checks":
+                return tests
+            if key == "aggregate-check":
+                assert fingerprint(context) == fingerprint([merge(before["inputs"], dict(metrics=cfg["metrics"])), []])
+                return dict(metrics={}, proof="不跨单")
+            return await func()
+        def capture(self, *args):
+            pass
+        async def request(self, node, spec, task, **opts):
+            assert node == "line_rate"
+            for k in ("class", "del"):
+                assert task["metrics"][k] == fresh["inputs"]["metrics"][k]
+                assert expression(task["metrics"][k][1])["query"]["dataset"] == "$project"
+            raise AtRate()
+    saved = Saved()
+    with pytest.raises(AtRate):
+        run(price_rows(saved, inv, data, saved, files=[tmp_path / "log.xlsx"]))
+    assert data == before
+
+
+def test_quoted_names_in_group_repairs_and_axis_checks():
+    from bonus_agent.calculation_semantics import dependencies, direct_fields, verifies_group
+    from bonus_agent.calculation_row_rules import project_field
+
+    source = {"class": ["车间", project_field("from")], "return": ["件数", project_field("yield")]}
+    group = dict(metric="rank", keys=["class"], measure="return", divisor=2, ref="R1")
+    draft = dict(metrics={**source, "rank": ["档次", "iff(ref('return') >= 10, 1, 2)"]})
+    out = constrain(draft, dict(groups=[group], units=[]), source, lambda *_: None)
+    assert verifies_group("rank", out["metrics"], group, direct_fields(source))
+    assert dependencies("M.rank", out["metrics"]) == {"rank", "class"}
+    assert not verifies_group("rank", out["metrics"], dict(group, divisor=3), direct_fields(source))
+
+
 def test_grouping_proof_through_separate_metrics():
     from bonus_agent.calculation_semantics import direct_fields, verifies_group
     _, _, inputs, _, tests = material()

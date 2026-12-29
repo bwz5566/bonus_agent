@@ -1,7 +1,7 @@
 """
 title: 奖金核算与独立复核
 requirements: openpyxl~=3.1.5,python-docx~=1.1,python-pptx~=1.0
-version: 1.0.27
+version: 1.0.29
 description: 读取本次核算包，站内双模型编制和独立审核，交付本人可下载的 Excel。不发放。
 """
 from __future__ import annotations
@@ -135,6 +135,9 @@ def track_progress(state):
                 reason = str(exc)
             elif isinstance(exc, FileNotFoundError):
                 reason = missing_file(exc)
+            elif isinstance(exc, SyntaxError):
+                from bonus_agent.calculation_tariffs import syntax_location
+                reason = syntax_location(exc)
             elif isinstance(exc, Exception):
                 reason = type(exc).__name__ + "。请核对连接、附件和当前步骤。"
             state.put("state", dict(message="已暂停，未自动重试。" + reason, running=False))
@@ -303,6 +306,23 @@ def read_report(host, outcome):
 
 async def handle(text, root, owner, client, files, get_file, send, complete, progress, *, chat=None):
     case = root.name
+    if text=="诊断公式":
+        from bonus_agent.calculation_tariffs import diagnose_formulas
+        if files or not (root/"run"/"originals.json").is_file():
+            raise NeedEvidence("仅能在原核算对话中单独输入诊断公式。")
+        if Journal(root).read("state").get("running"):
+            raise NeedEvidence("当前有任务运行中，请等本次请求返回。")
+        lines=await diagnose_formulas(Journal(root/"run"))
+        last_node = None
+        if (root/"timeline.jsonl").is_file():
+            with (root/"timeline.jsonl").open(encoding="utf8") as stream:
+                for line in stream:
+                    entry=json.loads(line)
+                    if entry.get("node") and re.fullmatch("[a-z0-9_]+",str(entry["node"])):
+                        last_node=entry["node"]
+            if last_node:
+                lines+="\n最后记录的模型节点为 "+last_node+"。"
+        return lines
     meter = budget(owner)
     state = Journal(root)
     if text == "进度":
@@ -509,6 +529,9 @@ class Pipe:
         except FileNotFoundError as exc:
             result = "**已暂停，未自动重试**\n\n" + missing_file(exc) + "\n\n" + usage(
                 budget(owner), root.name)
+        except SyntaxError as exc:
+            from bonus_agent.calculation_tariffs import syntax_location
+            result = "**已暂停，未自动重试**\n\n" + syntax_location(exc) + "\n\n" + usage(budget(owner), root.name)
         except Exception as exc:
             result = ("**已暂停，未自动重试**\n\n" + type(exc).__name__ + "。请核对连接、附件和当前步骤。"
                       + "\n\n" + usage(budget(owner), root.name))

@@ -39,6 +39,35 @@ def bundled():
     return module._agent_service()
 
 
+def test_diagnose_cached_formulas_is_read_only(tmp_path,bundled):
+    root=tmp_path/"chat"
+    api=bundled
+    ops=api.Journal(root/"run")
+    state=api.Journal(root)
+    state.put("state",dict(running=False,message="stopped"))
+    (root/"timeline.jsonl").write_text('{"node":"line_aggregates"}\n',encoding="utf8")
+    original=ops.put("originals",dict(sha256={"source":"x"}))
+    def put(k,context,value):
+        async def prepared():
+            return value
+        return asyncio.run(ops.step(k,context,prepared))
+    put("inventory",original,dict(sheets={},documents={},scope={}))
+    put("mission",original,dict(route="rows"))
+    put("line_sources",{},dict(inputs=dict(metrics={"item":["商品","q('$project','unique',F.class)","来源"]}),
+                               binding=dict(tables={},primary="T")))
+    def hashes():
+        return {p.name:sha256(p.read_bytes()).hexdigest() for p in tmp_path.rglob("*") if p.is_file()}
+    before=hashes()
+    def call():
+        return asyncio.run(api.handle("诊断公式",root,tmp_path,None,[],None,None,None,None))
+    out=call()
+    assert "F.class" in out and "异常指标 item" in out and "line_aggregates" in out
+    assert before==hashes()
+    ops.put("line_sources",{})
+    with pytest.raises(api.NeedEvidence,match="版本已变化"):
+        call()
+
+
 def test_bundle_uses_real_checks_and_keeps_answers_separate(tmp_path, bundled):
     store = Snapshots(tmp_path, "fictional")
     async def simulate(name, **kw):

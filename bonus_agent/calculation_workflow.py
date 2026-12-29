@@ -571,7 +571,8 @@ class Workflow:
             self.model.binding = b
             b.pop("locked", None)
             if inputs_only:
-                return inv, src, b, data["inputs"]
+                from .calculation_row_rules import executable_inputs
+                return inv, src, b, executable_inputs(data)
             from .calculation_tariffs import price_rows
 
             d = await j.step(

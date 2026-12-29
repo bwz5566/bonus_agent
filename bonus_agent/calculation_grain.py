@@ -5,6 +5,7 @@ import copy
 import re
 
 from .calculation_author import _LOOKUPS, _RULES, merge
+from .calculation_expression import reference, reference_name
 from .calculation_obligations import source_lines
 from .calculation_planner import selected_schema
 from .calculation_run import NeedEvidence, TrialFailure, require_answer
@@ -184,7 +185,7 @@ def guard_population(b, d):
     alias = item["column"]
     if not re.fullmatch("[A-Za-z_][A-Za-z_0-9]*", alias):
         raise NeedEvidence("标记列代号无效。")
-    guard = f"F.{alias} != {item['value']!r}"
+    guard = f"{reference('F', alias)} != {item['value']!r}"
     out = copy.deepcopy(d)
     def mandatory(node):
         if isinstance(node, ast.BoolOp) and isinstance(node.op, ast.And):
@@ -206,8 +207,9 @@ def free_fields(draft):
     invalid = {}
 
     def visit(node):
-        if isinstance(node, ast.Attribute) and isinstance(node.value, ast.Name) and node.value.id == "F":
-            yield node.attr
+        alias = reference_name(node, "F")
+        if alias is not None:
+            yield alias
         if isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id == "q":
             for x in node.keywords:
                 if x.arg == "match":
