@@ -187,7 +187,7 @@ def test_live_local_tools_fake_model_resume(tmp_path, monkeypatch):
         if step < 5:
             action = tool("bonus_source", revision=rev, source="S1", view="rows", limit=10 + step)
         elif step == 5:
-            assert "bonus_source" in {t["name"] for t in request["tools"]}
+            assert {"plan_step", "ask_user"} == {t["name"] for t in request["tools"]}
             assert "未推进核算" in request["instructions"] and request["tool_choice"] == "required"
             action = tool(
                 "ask_user", questions=[dict(source="运单", question="每件多少钱？", impact="决定补贴")]

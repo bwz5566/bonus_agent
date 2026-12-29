@@ -47,6 +47,48 @@ ASK = {
 }
 
 
+PLAN_STEP = {
+    "name": "plan_step",
+    "type": "function",
+    "strict": True,
+    "description": "记录当前依据及下一步。只影响下一轮的证据展示，不能代答、改稿或审批。",
+    "parameters": {
+        "type": "object",
+        "additionalProperties": False,
+        "properties": {
+            "finding": {"type": "string", "description": "已查实的事实和原件位置，区分试算与目标"},
+            "remaining": {"type": "string", "description": "具体缺口或下一项需要完成的核算"},
+            "action": {"type": "string", "enum": ["inspect", "compose", "verify"]},
+            "terms": {
+                "type": "array",
+                "items": {"type": "string"},
+                "description": "最多八个原文短语，无需检索时传空数组",
+            },
+        },
+        "required": ["finding", "remaining", "action", "terms"],
+    },
+}
+
+
+def validate_step(args):
+    if not isinstance(args, dict) or set(args) != set(PLAN_STEP["parameters"]["required"]):
+        raise ValueError("仅记录事实、缺口、下一步及检索词。")
+    if args["action"] not in ("inspect", "compose", "verify"):
+        raise ValueError("下一步应选查证、编制或核验。")
+    for key in ("finding", "remaining"):
+        value = args[key]
+        if not isinstance(value, str) or not value.strip() or len(value) > 1200:
+            raise ValueError("请简要写明事实和具体缺口，每项限 1200 字。")
+    terms = args["terms"]
+    if (
+        not isinstance(terms, list)
+        or len(terms) > 8
+        or any(not isinstance(t, str) or not t.strip() or len(t) > 80 for t in terms)
+    ):
+        raise ValueError("请给出最多八个短语，每个不超过 80 字，或传空数组。")
+    return args
+
+
 def evidence_request(args, allowed):
     """Read a legacy journal request. New agents receive the actual MCP schemas."""
     name = args.get("tool")

@@ -28,6 +28,18 @@
 
 原件索引 `originals` 只从本案原件读取。文档块按原件代号、版本、物理位置、类型和原文逐个比对。本轮可见的原件回执已有相同文本块时，索引通过 `already_visible` 标记复用数量，`next_offset` 仍按原件位置计数。曾经查过但已从上下文移除的内容不算本轮可见。
 
+## 连续查证时怎样决定下一步
+
+普通 GPT 客户端使用 `bonus_plan` 的 `agent` 视图。若工作稿只有中间试算，连续两轮查证还没有继续编制，就给模型一次专门的判断机会。其他阶段在连续五轮查证且最近至少两轮没有推进时也可以触发。同一次并行读多个表只算一轮。需要修复算式、存在核验反例或正在等待答复时，先处理原来的问题。
+
+计划的 `deliberate` 标记提示客户端，这一轮只需返回具体业务问题，或给出已知事实、缺口、下一步和原文检索词。前者通过 `ask_user` 等待真实答复。后者通过客户端的 `plan_step` 记录，下一轮自动恢复工具。两者都不会替用户作答。MCP 服务保留原工具清单，使用其他客户端时可按同样思路在聊天中判断。
+
+例如已算出签收件数但缺少夜班单价，Agent 可以查找“夜班”。文档中命中的原句连同相邻段落按原位置展示。检索视图标为 `filtered`，其中的段落不保证连续，不能用它的行数推算原件偏移量。必要时按原件位置读取。没有命中时不能推断单价为零。用户新答复和草稿修改均会结束上一次判断的有效期，模型判断不修改试算、审批及导出资格。
+
+首次选表优先保留列名。返回判断时优先展示制度，给其他文档留出空间。日常查证使用较小的索引，避免每轮回传整套材料。视图过大时保留预算预检，回退到简版或检查点。节选与缺页都不能证明原件没有规定。
+
+判断会多用一次请求。比较成本时应同时记录真实调用数、输入输出用量和耗时。回放历史消息时可以量出新请求体大小，不能据此推算真实模型一定会节省多少费用。
+
 ## 恢复及交付
 
 查证有重合时，计划视图中的 `recent_lookups` 展示最近的查询及新旧记录计数。它比较带出处的实际回执，不靠参数是否相同来判定查证进度。计数仅帮助选择下一步，即使重复也保留原工具。收到新答复或成功写入后清空这组提示。
@@ -43,4 +55,4 @@
 3. 用已验证的历史方案重新导入原件，核对全量明细和 Excel。标注为回放。
 4. 从空案卷运行真实模型时，只提供获授权的原件和用户目标。原答复仅在问题一致后提供。参考答案留在核算进程之外。期间不得改代码或草稿、人工选列、代写公式、切换调试模式。记录每次调用、累计 tokens、问题数、耗时、逐项差异和 Excel 重算结果。四项验证分别报告。
 
-核心回归可运行 `python -m pytest -q tests/test_goal_progress.py tests/test_mcp_planning.py tests/test_tool_memory.py tests/test_native_decisions.py tests/test_native_mcp_client.py tests/test_workpaper_mcp.py tests/test_calculator_protocol.py tests/test_calculator_generic.py`。
+核心回归可运行 `python -m pytest -q tests/test_agent_deliberation.py tests/test_goal_progress.py tests/test_mcp_planning.py tests/test_tool_memory.py tests/test_native_decisions.py tests/test_native_mcp_client.py tests/test_workpaper_mcp.py tests/test_calculator_protocol.py tests/test_calculator_generic.py`。

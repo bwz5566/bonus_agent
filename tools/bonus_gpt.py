@@ -23,7 +23,7 @@ import yaml
 
 from bonus_agent.agent_transport import MCPTransport, TransportError
 from bonus_agent.calculation_session import Meter, SessionStop, ReservationTooLarge, strict_object
-from bonus_agent.mcp.native_decisions import questions, render_questions, evidence_request
+from bonus_agent.mcp.native_decisions import questions, render_questions, evidence_request, validate_step
 from bonus_agent.mcp.tool_memory import write_conflicts, edited
 from bonus_agent.mcp.server import create_app
 
@@ -140,13 +140,16 @@ async def invoke(client, call, names, work, *, evidence_names=frozenset()):
         raise SessionStop("模型请求了未提供的工具。")
     try:
         params = strict_object(call["arguments"])
+        if name == "plan_step":
+            validate_step(params)
+            return dict(status="recorded", notice="仅记录模型判断。下一轮按原件和用户答复执行。")
         if name == "need_evidence":
             name, params = evidence_request(params, evidence_names)
     except ValueError as exc:
         return dict(
             status="invalid",
             error=str(exc)[:250]
-            if name == "need_evidence"
+            if name in ("need_evidence", "plan_step")
             else "工具参数不是唯一、完整的 JSON 对象，请修复参数。",
         )
     if name == "bonus_export":
@@ -377,6 +380,8 @@ async def request_from_plan(api, ledger, key, client, state, tools, args):
         trace = frame["trace"]
         current = [t for t in tools if t["name"] in frame["allowed"]]
         current.extend(t for t in frame["helpers"] if t["name"] == "ask_user")
+        if frame.get("deliberate"):
+            current = [t for t in frame["helpers"] if t["name"] in ("ask_user", "plan_step")]
         left = args.limit - ledger.summary()["used"]
         request = dict(
             model=args.model,
@@ -387,6 +392,10 @@ async def request_from_plan(api, ledger, key, client, state, tools, args):
             input=frame["context"],
             max_output_tokens=1900 if args.report else min(14000, max(3700, left // 15)),
         )
+        if frame.get("deliberate"):
+            request.update(
+                parallel_tool_calls=False, max_output_tokens=min(4200, request["max_output_tokens"])
+            )
         if current and mode == "default" and not local_export(frame, args.work.resolve()):
             request["tool_choice"] = "required"
         print("context", trace["mode"], trace["view"], "bytes", len(dump(request).encode()), flush=True)
