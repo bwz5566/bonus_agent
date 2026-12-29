@@ -1,0 +1,314 @@
+"""Rebuild one conversation's evidence window from its append-only tool journal.
+
+This module knows nothing about awards, input names, business rules or amounts.
+Only original receipts are used. No model summaries are promoted to evidence.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+from dataclasses import dataclass
+from collections import deque
+
+from .calculation_session import SessionStop, strict_object
+
+
+def encode(value):
+    return json.dumps(
+        value, ensure_ascii=False, sort_keys=True, separators=(",", ":"), allow_nan=False
+    ).encode()
+
+
+def args_of(call):
+    try:
+        return strict_object(call["arguments"])
+    except (KeyError, ValueError, TypeError):
+        return {}
+
+
+def edited(call):
+    if call["name"] != "bonus_draft":
+        return False
+    args = args_of(call)
+    return bool(args.get("execute") or args.get("patch") or args.get("sources"))
+
+
+def recent(history):
+    i = len(history)
+    while i and history[i - 1]["type"] == "function_call_output":
+        i -= 1
+    while i and history[i - 1]["type"] == "function_call":
+        i -= 1
+    return i
+
+
+@dataclass
+class Receipt:
+    call: dict
+    result: dict
+    pos: int
+
+    @property
+    def name(self):
+        return self.call["name"]
+
+    @property
+    def args(self):
+        return args_of(self.call)
+
+    @property
+    def page(self):
+        return (
+            self.name in ("bonus_source", "bonus_inspect")
+            and self.result.get("source_id")
+            and isinstance(self.result.get("items"), list)
+        )
+
+    def identity(self):
+        r = self.result
+        return (r["source_id"], r.get("sheet"), r.get("layout"), r.get("columns"), self.args.get("group_by"))
+
+    def facts(self):
+        """An overlapping window isn't new. Preserve row positions, selection and units."""
+        r = self.result
+        if r.get("status") == "invalid":
+            return
+        if self.page:
+            ident = self.identity()
+            if not r["items"]:
+                yield (ident, "empty", self.args.get("terms"), self.args.get("offset", 0))
+            for row in r["items"]:
+                yield (ident, row)
+            return
+        if self.name == "bonus_draft":
+            if edited(self.call):
+                yield (self.name, r.get("revision"), r.get("result_id"))
+            elif "draft" in r:
+                yield (self.name, r.get("revision"), r["draft"])
+            return
+        if self.name == "bonus_rollup":
+            for row in r.get("items", []):
+                yield (self.name, r.get("result_id"), row)
+            return
+        yield (self.name, r)
+
+
+class Memory:
+    def __init__(self, history):
+        self.history = history
+        self.cut = recent(history)
+        self.receipts = []
+        self.anchor = None
+        self.last_edit = -1
+        self.last_user = -1
+        self.tools = set()
+        calls = {}
+        batch = []
+        seen = set()
+        self.turns = []
+        for pos, item in enumerate(history):
+            kind = item["type"]
+            if kind == "message":
+                if item.get("role") == "user":
+                    self.last_user = pos
+                    self.turns.clear()
+                continue
+            cid = item["call_id"]
+            if kind == "function_call":
+                if cid in calls:
+                    raise SessionStop("重复的工具调用编号。")
+                calls[cid] = item
+                continue
+            if cid not in calls:
+                raise SessionStop("缺少工具调用记录。")
+            rec = Receipt(calls.pop(cid), json.loads(item["output"]), pos)
+            self.receipts.append(rec)
+            batch.append(rec)
+            if rec.result.get("status") != "invalid":
+                self.tools.add(rec.name)
+            if edited(rec.call) or rec.name in ("bonus_calculate", "bonus_allocate"):
+                self.last_edit = pos
+                if rec.result.get("revision") and edited(rec.call):
+                    self.anchor = rec
+            if not calls:
+                # A parallel call group is a single observation, even on resume.
+                facts = {hashlib.sha256(encode(f)).digest() for b in batch for f in b.facts()}
+                new = len(facts - seen)
+                if new and any(edited(b.call) and b.result.get("status") != "invalid" for b in batch):
+                    self.turns.clear()
+                self.turns.append((new, len(facts)))
+                seen.update(facts)
+                batch = []
+        if calls:
+            raise SessionStop("上一次工具执行未完成，请核对回执。")
+
+    @property
+    def mode(self):
+        # Do not count the number of steps or penalize truly new pages.
+        turns = self.turns[-5:]
+        if not turns:
+            return "normal"
+        if turns[-1][0]:
+            # Overlapping pages are still progress. Warn on substantial overlap,
+            # but never take a genuine new observation away from the Agent.
+            return (
+                "notice"
+                if all(0 < n * 10 < total for n, total in turns[-2:]) and len(turns) > 1
+                else "normal"
+            )
+        stalls = sum(n == 0 for n, _ in turns)
+        if stalls >= 4 and turns[-2][0] == 0:
+            return "resolve"
+        if stalls >= 2 and (turns[-2][0] == 0 or stalls >= 3):
+            return "recover"
+        return "notice"
+
+    def evidence(self, sources, limit, *, keep_latest=True):
+        """Each source/sheet gets a turn before a second page from another.
+
+        Carry complete rows and locations. Never cut a string, join cell fragments,
+        or present the absence of a row in a shortened page as proof of absence.
+        """
+        buckets = {}
+        seen = set()
+        omitted = 0
+        for rec in reversed(self.receipts):
+            if not rec.page or rec.result.get("status") == "invalid":
+                continue
+            r = rec.result
+            sid = r["source_id"]
+            if sources and (
+                sid not in sources.values() or (r.get("source") and sources.get(r["source"]) != sid)
+            ):
+                continue
+            ident = encode(rec.identity())
+            rows = []
+            for row in r["items"]:
+                fact = (ident, encode(row))
+                if fact not in seen:
+                    rows.append(row)
+                    seen.add(fact)
+            if keep_latest and rec.pos >= self.cut:
+                continue
+            if not rows and r["items"]:
+                continue
+            entry = {
+                k: r[k]
+                for k in (
+                    "source",
+                    "source_id",
+                    "name",
+                    "sheet",
+                    "columns",
+                    "layout",
+                    "images",
+                    "count",
+                    "next_offset",
+                )
+                if k in r
+            }
+            entry.update(
+                request={
+                    k: v for k, v in rec.args.items() if k not in ("revision", "source_id", "source", "sheet")
+                },
+                call_id=rec.call["call_id"],
+                items=rows,
+                partial=len(rows) != len(r["items"]),
+            )
+            buckets.setdefault((sid, r.get("sheet")), deque()).append(entry)
+        # Pass one reserves space for other sheets. Large documents cannot
+        # consume the entire evidence budget before even one row of a smaller
+        # source has been seen. Fill spare space with complete earlier pages.
+        pages = []
+        first = True
+        while buckets:
+            order = list(buckets)
+            for i, key in enumerate(order):
+                page = buckets[key].popleft()
+                if not buckets[key]:
+                    del buckets[key]
+                reserve = min(limit // 2, (len(order) - i - 1) * 1700) if first else 0
+                available = limit - reserve
+                cost = len(encode(page))
+                if cost > available:
+                    rows = page["items"]
+                    page.update(items=[], partial=True)
+                    used = len(encode(page))
+                    for row in rows:
+                        size = len(encode(row)) + 1
+                        if used + size <= available:
+                            page["items"].append(row)
+                            used += size
+                        else:
+                            omitted += 1
+                    cost = len(encode(page))
+                    if not page["items"] or cost > available:
+                        continue
+                pages.append(page)
+                limit -= cost
+            first = False
+        return pages, omitted
+
+    def checks(self, result_id, limit, *, keep_latest):
+        # Never attach a stale result to an edit, a correction or a new user turn.
+        if not result_id or self.last_user > self.last_edit:
+            return []
+        out = []
+        seen = set()
+        for rec in reversed(self.receipts):
+            if rec.pos <= self.last_edit:
+                break
+            r = rec.result
+            if rec.name not in (
+                "bonus_rollup",
+                "bonus_check_claims",
+                "bonus_export",
+                "bonus_read",
+                "bonus_trace",
+            ):
+                continue
+            if r.get("result_id") != result_id or (keep_latest and rec.pos >= self.cut):
+                continue
+            fingerprint = encode(r)
+            if fingerprint in seen:
+                continue
+            seen.add(fingerprint)
+            if len(fingerprint) <= limit:
+                out.append(r)
+                limit -= len(fingerprint)
+            elif rec.name == "bonus_check_claims":
+                out.append(
+                    dict(
+                        status=r.get("status"),
+                        result_id=result_id,
+                        partial=True,
+                        notice="核对详情未展开，存在异议时必须查明，不能据此认定通过。",
+                    )
+                )
+        return out[::-1]
+
+    def audit(self):
+        return dict(
+            mode=self.mode,
+            turns=self.turns[-5:],
+            user_index=self.last_user,
+            edit_index=self.last_edit,
+            revision=self.anchor.result["revision"] if self.anchor else None,
+        )
+
+    def guidance(self):
+        if self.mode == "normal":
+            return ""
+        if self.mode == "notice":
+            return "已有读取或查证发生重叠。检查已读原文及错误回执，勿仅改变页大小或重排分组字段。"
+        if self.mode == "recover":
+            return (
+                "多次查证没有新增证据，已自动合并不同来源原文和当前草稿。"
+                "先判断是否仍有会改变金额的未决问题，有则集中提问。否则根据已有依据推进未完成的计算或核对，"
+                "不要把中间量当作最终金额。只在确有缺页或具体反例时补读。"
+            )
+        return (
+            "重复查证仍未推进。本轮先解决阻塞。若已足够请直接提交局部修正、完成计算或导出；"
+            "若缺失业务依据，指出原件、具体分歧及影响并提问。技术故障说明出错位置和尝试过的动作，不要求用户猜参数。"
+        )
