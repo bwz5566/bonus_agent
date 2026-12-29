@@ -395,6 +395,7 @@ class CheckedModel:
             prompt += " 上次此步骤未通过校验，结合 previous_error 重新核对本步，不修改其他步骤。"
         while len(history) < MAX_ANSWERS:
             raw = None
+            form_note = None
             last_proposal = proposal
             category = None
             try:
@@ -460,7 +461,15 @@ class CheckedModel:
                     if (self.agent_led and can_inquire and isinstance(raw,dict) and raw.get("question")
                             and node!="agent_plan" and not node.startswith(("adjudicate_","final_verdict_"))):
                         from .calculation_inquiry import reread_form
+                        if not rechecking and not self.journal.has("inquiry-input-"+request_id):
+                            # A question may include an example or source location.
+                            # Keep all of it so a recheck can verify the same input.
+                            async def keep_question():
+                                return raw
+                            await self.journal.step("inquiry-input-"+request_id,request_id,keep_question)
                         raw = await reread_form(self,billable,node,base,current,raw,request_id,request_options,checks)
+                        if raw.get("question"):
+                            form_note=self.form_status
                     if rechecking and raw.get("question"):
                         self.dialogue.pending()
                     if can_inquire and isinstance(raw, dict) and (raw.get("issues") or raw.get("question")):
@@ -477,6 +486,7 @@ class CheckedModel:
                                 location=raw.get("source") or raw.get("location"),
                                 example=raw.get("example"),
                                 impact=raw.get("impact") or "缺少明确依据，尚未采用这个答复。",
+                                **({"reason":form_note} if form_note else {}),
                                 original=original.get("objection") if isinstance(original, dict) else None,
                             ),
                         )

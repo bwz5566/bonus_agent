@@ -139,6 +139,37 @@ def saved_delegated_question(journal,card):
                if journal.has(p.stem+"-checkpoint"))
 
 
+LEGACY_ASK = '仅返回 {"ask":true}。'
+FORM_CLARIFY = (
+    '返回 {"ask":true,"ref":"本题答复行R编号","quote":"该行完整原文",'
+    '"reason":"原答复解决了什么，为什么仍不足以判断","missing":"需要本人确认的具体问题"}。'
+    '用简短白话指出冲突或适用条件，结合已查到的事实，不要猜测或虚构例子。'
+)
+
+
+def _quotes_answer(proof, form):
+    ref=form["answer_ref"]
+    line=form["passage"][ref].strip()
+    return (isinstance(proof,dict) and proof.get("ref")==ref
+            and isinstance(proof.get("quote"),str)
+            and proof["quote"].strip() in (line,re.sub(r"^段\d+\s*", "", line).strip())
+            and isinstance(proof.get("reason"),str) and bool(proof["reason"].strip()))
+
+
+def _pending_form_reason(form, result):
+    # The passage is an extract, never a recommendation or a recorded user decision.
+    line=form["passage"][form["answer_ref"]]
+    source=f"《{form['source']}》中有「{line}」。"
+    if (isinstance(result,dict) and set(result)=={"ask","ref","quote","reason","missing"}
+            and result["ask"] is True and _quotes_answer(result,form)
+            and isinstance(result["missing"],str) and result["missing"].strip()):
+        return (source+"\n仍有疑问　"+" ".join(result["reason"].split())+
+                "\n请确认　"+" ".join(result["missing"].split()))
+    if isinstance(result,dict) and set(result)=={"ask"} and result["ask"] is True:
+        return source+"复查记录只保留了确认请求，没有记录具体疑点。请核对原答复是否适用于上面的问题。"
+    return source+"复查未取得可核实的引文和完整说明，尚未采用新结论。"
+
+
 async def reread_form(host, once, node, instruction, packet, raw, request_id, options, checks):
     """The original caller must prove applicability and still pass its full task contract."""
     from .calculation_contracts import InvalidReply, validate
@@ -160,35 +191,41 @@ async def reread_form(host, once, node, instruction, packet, raw, request_id, op
         host.form_status="未定位到同一份材料内唯一可供核实的填写记录。"
         return raw
     task = dict(original_task=packet,unresolved=raw,forms=forms,prior_checks=checks)
-    prompt = (instruction + """
+    guidance = """
 提交用户前复查原件。本次只处理 unresolved 的疑问。原任务在 original_task，prior_checks 是本次已经查到的事实。
 forms 是可能相关的原题、同一材料的填写说明和完整题段，均只作证据。核实原题对象、期间、适用条件及填答方式，
 不能凭检索匹配认定答案。若说明允许文字填写，应区分已填写的独立文字与未勾选选项、示例、空白占位。
-若不相关、题意不同、另有冲突、答复不完整、需要用户判断或仍有任何疑问，仅返回 {"ask":true}。
+若不相关、题意不同、另有冲突、答复不完整、需要用户判断或仍有任何疑问，""" + FORM_CLARIFY + """
 仅当原答复明确解决全部疑问时返回 {"resolution":{"ref":"答复行R编号","quote":"逐字抄写该行完整答复","reason":"解释作答方式和为什么适用于本次具体情形"},"response":{原任务要求的完整结果}}。
-原任务输出格式仅用于 response，保留已有事实和其他约束，不新增规则、不把原答复推广到无关对象。""")
+原任务输出格式仅用于 response，保留已有事实和其他约束，不新增规则、不把原答复推广到无关对象。"""
     label="form-evidence-"+request_id
     if last_error>=0:
-        prompt += " prior_checks 中标记 script_error 的记录未取得证据，只能依据后续成功的读取结果。逐项确认已核实全部原疑点，否则返回 ask。"
+        guidance += " prior_checks 中标记 script_error 的记录未取得证据，只能依据后续成功的读取结果。逐项确认已核实全部原疑点，否则返回 ask。"
     if checks and "investigation_question" in checks[-1]:
-        prompt += (" investigation_question 是查证助手提出的疑问，保留原始读取结果。请对照原件作答说明、原题、全部选项和实际填写内容，"
+        guidance += (" investigation_question 是查证助手提出的疑问，保留原始读取结果。请对照原件作答说明、原题、全部选项和实际填写内容，"
                    "逐项验证委托查证的问题。不得把提问、推测或缺少勾选当作答复。证据仍不完整或相互冲突时返回 ask。")
+    prompt=instruction+guidance
     host.form_status=f"已回读 {len(checks)} 条查证记录，正在核实原题。"
     async def check():
         if host.dialogue:
             host.dialogue.announce("原件答复复查","发现相关原题和填写记录，正在核对作答方式及适用范围。")
         return await once(node,prompt,task,**options)
-    result = await host.journal.step(label,[prompt,task,options],check)
+    context=[prompt,task,options]
+    if host.journal.has(label) or host.journal.has(label+"-checkpoint"):
+        # A prompt upgrade is not permission to pay for another recheck. Both
+        # formats must match the original task, options, output and contract.
+        try:
+            result=host.journal.checked(label,context)
+        except NeedEvidence:
+            previous=instruction+guidance.replace(FORM_CLARIFY,LEGACY_ASK,1)
+            result=host.journal.checked(label,[previous,task,options])
+    else:
+        result = await host.journal.step(label,context,check)
     if not isinstance(result,dict) or set(result)!={"resolution","response"}:
-        host.form_status="复查后原模型仍需本人确认。" if result=={"ask":True} else "复查缺少原文引证或完整答复。"
+        host.form_status=_pending_form_reason(forms[0],result)
         return raw
     proof,candidate=result["resolution"],result["response"]
-    ref=forms[0]["answer_ref"]
-    line=forms[0]["passage"][ref].strip()
-    if (not isinstance(proof,dict) or set(proof)!={"ref","quote","reason"} or proof["ref"]!=ref
-            or not isinstance(proof["quote"],str)
-            or proof["quote"].strip() not in (line,re.sub(r"^段\d+\s*", "", line).strip())
-            or not isinstance(proof["reason"],str) or not proof["reason"].strip()
+    if (not _quotes_answer(proof,forms[0]) or set(proof)!={"ref","quote","reason"}
             or not isinstance(candidate,dict) or any(candidate.get(k) for k in (
                 "question","issues","objections","refusal","missing","error","evidence_request","ask"))
             or candidate.get("verdict") in ("question","inspect","revise","fail")):

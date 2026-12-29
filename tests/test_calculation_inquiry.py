@@ -999,6 +999,65 @@ def form_case(tmp_path, *answers):
     return host,a
 
 
+FORM_DOUBT = dict(ask=True,ref="R5",quote="按实际签收月份",
+                  reason="原答复没有区分分批签收。",missing="分两次签收的工单按哪次签收月份归属？")
+
+
+@pytest.mark.parametrize("review", [False, True])
+def test_form_doubt_shows_evidence_and_keeps_original_card(tmp_path,review):
+    from bonus_agent.calculation_dialog import WaitingForUser
+    host,a=form_case(tmp_path,dict(ASK_FORM,impact="影响归属月份。",example="一笔工单在两个月签收。"),FORM_DOUBT)
+    def run():
+        with pytest.raises(WaitingForUser) as stop:
+            asyncio.run(host.model.request("line_grouping","工单",{},review=review))
+        return stop.value.card
+    card=run()
+    assert ASK_FORM["question"] in card["problem"]
+    for part in ("结算说明","段5 按实际签收月份",FORM_DOUBT["reason"],FORM_DOUBT["missing"],
+                 "影响归属月份。","一笔工单在两个月签收。"):
+        assert part in card["message"]
+    assert "accept" not in card["choices"]
+    host.recheck_sources(card["issue_id"])
+    assert run()==card and FORM_DOUBT["missing"] in host.model.form_status
+    assert len(a.calls)==2 and not list(host.j.root.glob("reply-*"))
+    assert not list(host.j.root.glob("form-evidence-*-verified.json"))
+
+
+@pytest.mark.parametrize("patch",[dict(ref="R7"),dict(quote="按下单月份"),dict(missing=" "),
+                                   dict(ask=1),dict(response=SOLVE_FORM["response"]),dict(reason=[]),
+                                   dict(ref=["R5"]),dict(quote=None)])
+def test_form_doubt_does_not_relay_unchecked_claims(tmp_path,patch):
+    from bonus_agent.calculation_dialog import WaitingForUser
+    host,a=form_case(tmp_path,ASK_FORM,dict(FORM_DOUBT,**patch))
+    with pytest.raises(WaitingForUser) as stop:
+        asyncio.run(host.model.request("line_grouping","工单",{},review=True))
+    card=stop.value.card
+    assert "段5 按实际签收月份" in card["message"]
+    assert "按下单月份" not in card["message"] and FORM_DOUBT["reason"] not in card["message"]
+    assert "accept" not in card["choices"] and len(a.calls)==2
+
+
+@pytest.mark.parametrize("tamper",[False,True])
+def test_form_doubt_legacy_prompt_never_bills_again(tmp_path,monkeypatch,tamper):
+    from bonus_agent.calculation_dialog import WaitingForUser
+    from bonus_agent import calculation_inquiry as inquiry
+    host,a=form_case(tmp_path,ASK_FORM,dict(ask=True))
+    def run():
+        with pytest.raises(WaitingForUser) as stop:
+            asyncio.run(host.model.request("line_grouping","工单",{},review=True))
+        return stop.value.card
+    with monkeypatch.context() as m:
+        m.setattr(inquiry,"FORM_CLARIFY",inquiry.LEGACY_ASK)
+        card=run()
+    if tamper:
+        name=next(host.j.root.glob("form-evidence-*-checkpoint.json")).stem.removesuffix("-checkpoint")
+        host.j.put(name,SOLVE_FORM)
+    host.recheck_sources(card["issue_id"])
+    assert run()==card and len(a.calls)==2
+    assert ("未完成核对" if tamper else "没有记录具体疑点") in host.model.form_status
+    assert not list(host.j.root.glob("candidate-response-*"))
+
+
 @pytest.mark.parametrize("ids",[["P1"],["P1","P1"],["R5"]])
 def test_delegated_repeat_read_not_a_failed_lookup(tmp_path,ids):
     host,a=form_case(tmp_path,dict(evidence_request=dict(reason="工单月份")),
