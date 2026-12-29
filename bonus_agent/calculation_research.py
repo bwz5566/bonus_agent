@@ -3,7 +3,7 @@ from __future__ import annotations
 
 import json
 from itertools import count
-from .calculation_run import NeedEvidence, fingerprint
+from .calculation_run import NeedEvidence, TechnicalStop, fingerprint
 from .calculation_python import Inspector
 from .calculation_inquiry import _query_error, _require, _inspect, _ok, _summary
 from .calculation_materials import source_reader
@@ -48,20 +48,80 @@ def message(response):
     return str(response.get("reason") or _summary(response) or "缺少判断依据。")
 
 
+def _pages(data):
+    raw = json.dumps(data,ensure_ascii=False,allow_nan=False)
+    return [raw[i:i+6400] for i in range(0,len(raw),6400)]
+
+
 def paginate(journal, payloads, report, ident):
     """Publish the complete record locally and only address pages observed in this inquiry."""
     field = "output" if "output" in report else "details"
     data = report.get(field)
-    raw = json.dumps(data,ensure_ascii=False,allow_nan=False)
-    if len(raw)>6400:
-        parts = [raw[i:i+6400] for i in range(0,len(raw),6400)]
+    parts = _pages(data)
+    if len(parts)>1:
         journal.capture("payload-"+ident,dict(field=field,content=data))
         payloads[ident] = parts
         report[field]=dict(payload_id=ident,pages=len(parts),page=1,json_fragment=parts[0])
     return report
 
 
-def read_fragment(payloads, ident, number):
+def _carried_pages(host, packet, ident):
+    """Reopen only an observation explicitly carried into this task by the host.
+
+    Never look up a file using an identifier supplied only by the model. Personnel
+    amendments may inherit source checks from the basis, but settlement evidence
+    always belongs to the current allocation journal.
+    """
+    if not isinstance(packet,dict) or not isinstance(ident,str) or len(ident)!=64:
+        return None
+    for field, findings, source in (
+        ("case_checks", getattr(host,"findings",()), getattr(host,"finding_source",host.journal)),
+        ("allocation_checks", getattr(host,"settled",{}).values(), host.journal),
+    ):
+        visible = packet.get(field)
+        if not isinstance(visible, list):
+            continue
+        for finding in findings:
+            reports = finding.get("observations",[])
+            if not any(isinstance(item,dict) and item.get("observations")==reports
+                       and item.get("issue")==finding.get("issue") for item in visible):
+                continue
+            for report in reports:
+                key = "output" if "output" in report else "details"
+                header = report.get(key)
+                if not isinstance(header,dict) or header.get("payload_id")!=ident:
+                    continue
+                try:
+                    if any(c not in "0123456789abcdef" for c in ident):
+                        raise ValueError()
+                    if key=="output" and fingerprint(report["digest"])!=ident:
+                        raise ValueError()
+                    saved=source.read("payload-"+ident)
+                    data=saved["content"]
+                    parts=_pages(data)
+                    if (saved["field"]!=key or len(parts)<2 or
+                            header!=dict(payload_id=ident,pages=len(parts),page=1,json_fragment=parts[0])):
+                        raise ValueError()
+                    if key=="output":
+                        digest=fingerprint([report["reads"],data])
+                        if digest!=report["digest"]:
+                            raise ValueError()
+                    else:
+                        original={k:v for k,v in report.items() if k not in ("query","requested_by")}
+                        original["details"]=data
+                        if fingerprint(original)!=ident:
+                            raise ValueError()
+                except (OSError,KeyError,ValueError,TypeError,RecursionError) as exc:
+                    raise TechnicalStop("本步引用的查证分页缺失或内容已变化，请核对原记录。未采纳本次结论。") from exc
+                return parts
+    return None
+
+
+def read_fragment(payloads, ident, number, *, host=None, packet=None):
+    if host is not None and isinstance(ident,str) and ident not in payloads:
+        carried = _carried_pages(host,packet,ident)
+        if carried:
+            payloads[ident]=carried
     _require(isinstance(ident,str) and ident in payloads and type(number) is int
              and 1 < number <= len(payloads[ident]), "该页不属于本题已保存的核查记录。")
     return dict(payload_id=ident,page=number,json_fragment=payloads[ident][number-1])
@@ -120,7 +180,7 @@ async def research(host, once, binding, stage, item, key, seed=None, *, defer=Fa
             notice(f"{owner} 使用只读 Python 查证，读取 {sum(x['count'] for x in result['reads'])} 项，完整结果已保存。")
         elif action == "page":
             ident, number = proposal.get("payload_id"), proposal.get("page")
-            record(read_fragment(payloads,ident,number),owner)
+            record(read_fragment(payloads,ident,number,host=host,packet=execution),owner)
         elif action == "read":
             ids=proposal.get("pages")
             _require(isinstance(ids,list) and ids and all(isinstance(k,str) and k in unread for k in ids),
@@ -190,9 +250,9 @@ async def research(host, once, binding, stage, item, key, seed=None, *, defer=Fa
         _require(signature not in tried, "同一证据下重复了相同方案，已停止。" + message(proposal))
         tried.add(signature)
         try:
+            _require(not (proposal.get("action") and proposal.get("decision")
+                          and proposal["action"]!=proposal["decision"]), "查证操作和结论不能同时提交。")
             if action in ("read","inspect","python","page"):
-                _require(not (proposal.get("action") and proposal.get("decision")
-                              and proposal["action"]!=proposal["decision"]), "查证操作和结论不能同时提交。")
                 observe(action,proposal,owner,unread)
                 continue
             if review:

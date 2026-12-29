@@ -564,7 +564,7 @@ async def _supplement(host,once,node,instruction,packet,raw,request_id,options,e
                     values=sum(r["count"] for r in report["reads"] if "view" in r)
                     host.dialogue.announce("直接查证",f"{owner}读取原表 {rows} 行，结果或报表 {values} 项，模拟试算 {len(inspector.examples)} 次。")
         else:
-            evidence["fragment"]=read_fragment(payloads,req["payload_id"],req["page"])
+            evidence["fragment"]=read_fragment(payloads,req["payload_id"],req["page"],host=host,packet=packet)
     if set(req) == {"reason"}:
         from .calculation_research import research
         context = {k:packet[k] for k in (
@@ -642,7 +642,7 @@ async def _supplement(host,once,node,instruction,packet,raw,request_id,options,e
 
 
 async def investigate(host, once, node, instruction, packet, raw, request_id):
-    """At most one plan and one assessment. Never retry away a failed assessment."""
+    """Keep single-query batch limits separate from the Agent's per-issue agenda."""
     if node not in ("bind", "agent_plan") or not isinstance(raw, dict) or not _ok(
         {k: v for k, v in raw.items() if k not in ("issues", "question")}
     ):
@@ -689,8 +689,10 @@ async def investigate(host, once, node, instruction, packet, raw, request_id):
             return candidate
 
         issues = raw.get("issues")
+        agent_led = getattr(host.model,"agent_led",False) and host.dialogue
         if (raw.get("question") or not host.original_files or not isinstance(issues, list)
-                or not 1 <= len(issues) <= 8 or not all(isinstance(x, dict) and x.get("detail") for x in issues)):
+                or not issues or (not agent_led and len(issues)>8)
+                or not all(isinstance(x, dict) and x.get("detail") for x in issues)):
             return raw
         questions = {f"Q{i}": x for i, x in enumerate(issues, 1)}
         candidate = {k: v for k, v in raw.items() if k != "issues"}
@@ -701,7 +703,6 @@ async def investigate(host, once, node, instruction, packet, raw, request_id):
         originals["tables"] = selected_schema(candidate, host.inventory)
         originals["rules"] = {k: s["rows"] for k, s in packet["sheets"].items() if "rows" in s}
         task = dict(questions=questions, binding=candidate, originals=originals)
-        agent_led = getattr(host.model,"agent_led",False) and host.dialogue
         if (log.has("source-query-replay") and log.read("source-query-replay")["request"] == request_id
                 and not log.read("source-query-replay").get("revalidate")):
             plan = log.checked(tag + "-inquiry_checks", [_PROBE, task, True])

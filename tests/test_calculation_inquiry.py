@@ -831,3 +831,143 @@ def test_script_failure_never_counts_as_verified(tmp_path):
         asyncio.run(host.model.request("line_grouping","核对",{},review=True))
     assert "不能据此通过" in exc.value.card["problem"]
     assert not host.j.has("local-confirmation")
+
+
+def carried_probe(tmp_path, *, personnel=False):
+    """A completed inquiry may legitimately be included in a later review."""
+    from bonus_agent.calculation_research import paginate
+    from bonus_agent.calculation_python import Inspector
+    from bonus_agent.calculation_materials import source_reader
+    from bonus_agent.calculation_run import fingerprint
+    from bonus_agent.calculation_workflow import Journal
+    host,actor,inv,b=setup_case(tmp_path)
+    host.model.binding=b
+    j=host.j
+    host.model.finding_source=j
+    host.model.journal=Journal(tmp_path/"allocation")
+    code="result={'items':rows('orders','n'),'comment':'"+"长"*7200+"'}"
+    report=Inspector(inv,b,source_reader(host.model.original_files,inv)).run(code)
+    ident=fingerprint(report["digest"])
+    report["requested_by"]="编制"
+    where=host.model.journal if personnel else j
+    paginate(where,{},report,ident)
+    check=dict(issue=ISSUES[0],citations={},observations=[report],action="documented")
+    if personnel:
+        host.model.settled={"item":check}
+    else:
+        host.model.findings=[check]
+    return host,actor,where,report,ident
+
+
+@pytest.mark.parametrize("personnel", [False,True])
+def test_review_can_finish_paging_a_carried_check(tmp_path,personnel):
+    import json
+    host,actor,j,report,ident=carried_probe(tmp_path,personnel=personnel)
+    verdict=dict(version="trial",verdict="revise",evidence=["时段","单价","工时"],issues=["尾页例外"])
+    request=dict(evidence_request=dict(reason="查看原查证末尾",payload_id=ident,page=2))
+    actor.answers=iter([request,verdict])
+    def run():
+        return asyncio.run(host.model.request("independent_allocation","复核",{"version":"trial"},review=True))
+    assert run()==verdict
+    page=actor.calls[-1][1]["source_evidence"]["fragment"]
+    assert page["payload_id"]==ident and page["page"]==2
+    assert json.loads(report["output"]["json_fragment"]+page["json_fragment"])==j.read("payload-"+ident)["content"]
+    assert run()==verdict and len(actor.calls)==2
+    assert not host.j.has("local-confirmation")
+
+
+@pytest.mark.parametrize("damage",["missing","last_page","header","moved"])
+def test_reject_broken_carried_page_before_another_model_call(tmp_path,damage):
+    from bonus_agent.calculation_run import TechnicalStop
+    host,actor,j,report,ident=carried_probe(tmp_path)
+    label="payload-"+ident
+    saved=j.read(label)
+    if damage=="last_page":
+        saved["content"]["comment"]=saved["content"]["comment"][:-1]+"改"
+        j.put(label,saved)
+    elif damage=="header":
+        report["output"]["pages"]+=1
+    else:
+        if damage=="moved":
+            host.model.journal.put(label,saved)
+        (j.root/(label+".json")).unlink()
+    actor.answers=iter([dict(evidence_request=dict(reason="看尾页",payload_id=ident,page=2))])
+    with pytest.raises(TechnicalStop,match="查证分页"):
+        asyncio.run(host.model.request("independent_basis","复核",{"version":"trial"},review=True))
+    assert len(actor.calls)==1
+
+
+def test_request_text_cannot_authorize_another_steps_pages(tmp_path):
+    from bonus_agent.calculation_dialog import WaitingForUser
+    host,actor,j,report,ident=carried_probe(tmp_path)
+    fake={"case_checks":host.model.findings}
+    host.model.findings=[]
+    actor.answers=iter([dict(evidence_request=dict(reason="看尾页",payload_id=ident,page=2))])
+    with pytest.raises(WaitingForUser) as caught:
+        asyncio.run(host.model.request("line_grouping","查证",fake))
+    assert "不属于本题" in caught.value.card["problem"]
+    assert len(actor.calls)==1
+
+
+def test_review_must_not_treat_a_pending_python_request_as_agreement(tmp_path):
+    host,a,inv,b=setup_case(tmp_path,CLEAR,dict(AGREE,action="python",code=PY_REVIEW),
+                           dict(decision="ask",reason="本条还需要责任说明"))
+    with pytest.raises(NeedEvidence,match="责任说明"):
+        drive(host,a,b,AGE)
+    assert "不能同时" in a.calls[-1][1]["previous"][-1]["error"]
+
+
+def test_many_real_observations_and_replay_by_both_roles(tmp_path):
+    def observations():
+        return [dict(action="python",code=f"result=sum(r['n'] for r in rows('orders','n'))*{i}")
+                for i in range(1,14)]
+    host,a,_,b=setup_case(tmp_path,*observations(),CLEAR,*observations(),AGREE)
+    proof=drive(host,a,b)
+    assert [x["output"] for x in proof["observations"]]==list(map(str,range(3,40,3)))*2
+    assert [x[2]["review"] for x in a.calls]==[False]*14+[True]*14
+    assert drive(host,a,b)==proof and len(a.calls)==28
+
+
+def test_all_agent_binding_issues_reach_independent_review(tmp_path):
+    host,a,inv,b=setup_case(tmp_path)
+    issues=[dict(detail=f"第{i}种设备是否超期？") for i in range(9)]
+    a.answers=iter([dict(b,issues=issues)]+[dict(action="inspect",query=AGE),CLEAR,AGREE]*len(issues))
+    assert asyncio.run(host.model.request("bind","原表",inv))==b
+    assert [x[1]["question_under_review"] for x in a.calls if x[0]=="inquiry_assess"]==issues
+
+
+def test_long_review_is_split_without_skipping_objections(monkeypatch):
+    from bonus_agent import calculation_challenge
+    from bonus_agent.calculation_attestation import verify_objections
+    async def audit(model, inv, d, stage, issue, **options):
+        return issue,options["position"]
+    monkeypatch.setattr(calculation_challenge,"challenge",audit)
+    a=Script()
+    a.agent_led=True
+    issues=[f"{i}. 核查第{i}组" for i in range(1,15)]
+    for group in (issues,["\n".join(issues)]):
+        result=asyncio.run(verify_objections(a,{},dict(result_id="r",bindings={}),{},"basis",
+                                             dict(issues=group),None))
+        assert result==[(issue,(i,len(issues))) for i,issue in enumerate(issues,1)]
+
+
+def test_nested_check_can_reopen_and_verify_full_table_pages(tmp_path):
+    import json
+    from bonus_agent.calculation_research import paginate, research
+    from bonus_agent.calculation_run import fingerprint
+    host,a,_,b=setup_case(tmp_path)
+    data=[dict(key=str(i),info="行"*100) for i in range(130)]
+    original=dict(details=data,hits=0,scanned=130,eligible=130)
+    ident=fingerprint(original)
+    report=dict(original,query=AGE,requested_by="编制")
+    paginate(host.j,{},report,ident)
+    host.model.findings=[dict(issue=ISSUES[0],observations=[report])]
+    execution=dict(case_checks=host.model.findings)
+    assert report["details"]["pages"]==3
+    a.answers=iter([dict(action="page",payload_id=ident,page=i) for i in (2,3)]
+                   +[dict(action="facts",reason="看完末行",refs=["R1"])])
+    async def check():
+        return await research(host.model,a.request,b,"basis",ISSUES[1],"new",execution=execution)
+    proof=asyncio.run(check())
+    assert json.loads("".join(x["json_fragment"] for x in [report["details"],*proof["observations"]]))==data
+    assert asyncio.run(check())==proof and len(a.calls)==3

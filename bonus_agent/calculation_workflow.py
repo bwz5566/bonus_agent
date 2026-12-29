@@ -367,7 +367,8 @@ class Workflow:
                 or issue.get("version")!=rec["result_id"][:16] or not issue.get("issues") or
                 t.read("export")!=dict(result_id=rec["result_id"],sha256=digest(t.root/"result.xlsx"))):
             raise NeedEvidence("原审核、分配版本或文件指纹不一致，不能重新核对。")
-        if card["stage"]==describe("review_probe") and card["details"].get("original") not in objections(issue["issues"]):
+        if (card["stage"]==describe("review_probe") and card["details"].get("original")
+                not in objections(issue["issues"], agent_led=getattr(self.model,"agent_led",False))):
             raise NeedEvidence("该问题没有对应当前人员复核意见。")
         if dialog._read()!=card or dialog._reply(card):
             raise NeedEvidence("当前问题已变化。")

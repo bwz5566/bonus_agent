@@ -212,7 +212,8 @@ schedules 是表达式直接引用的完整阶梯，definitions 为工具计算�
         from .calculation_expression import compile_basis
         from .calculation_run import trim_bindings
         plan = trim_bindings(compile_basis(inv["scope"]["period"], b, j.read("sources"), draft))
-        items = objections(result.get("objections") or [result["proof"]]) if result.get("supported") is False else []
+        items = (objections(result.get("objections") or [result["proof"]], agent_led=getattr(model,"agent_led",False))
+                 if result.get("supported") is False else [])
         if prior and prior["original"] not in items:
             items.append(prior["original"])
         rulings = [

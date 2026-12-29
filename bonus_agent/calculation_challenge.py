@@ -10,7 +10,7 @@ from .mcp.claims import VIEWS, validate_claims
 from .mcp.calculator import digest, encode
 
 
-def objections(items):
+def objections(items, *, agent_led=False):
     """Prefer explicit issues. Preserve a legacy review with numbered paragraphs."""
     if not isinstance(items, list) or not items:
         raise NeedEvidence("审核意见清单为空或格式有误。")
@@ -27,7 +27,7 @@ def objections(items):
             result.extend(item[a:b].strip() for a, b in zip(bounds, bounds[1:]))
         else:
             result.append(item)
-    if len(result) > 12:
+    if not agent_led and len(result) > 12:
         raise NeedEvidence("审核意见超过 12 项，请先按原文核对分组。没有忽略任何一项。")
     return result
 
