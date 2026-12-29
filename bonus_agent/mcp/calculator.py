@@ -73,7 +73,11 @@ class Snapshots:
         return data
 
     def import_bytes(self, name, raw):
-        source = read_tables(name, raw)
+        if Path(name).suffix.lower() in (".docx",".pptx",".txt",".md"):
+            from .workpaper import document
+            source = document(name,raw)
+        else:
+            source = read_tables(name, raw)
         source["sha256"] = digest(raw)
         key = self._save("tables", encode(source))
         return dict(
@@ -81,6 +85,7 @@ class Snapshots:
             sha256=source["sha256"],
             name=name,
             sheets={sheet: len(rows) for sheet, rows in source["sheets"].items()},
+            **(dict(blocks=len(source["blocks"]), images=source["images"]) if "blocks" in source else {}),
         )
 
     def upload(self, name, content_base64):

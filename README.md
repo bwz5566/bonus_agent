@@ -1,5 +1,7 @@
 # 奖金计算智能体（bonus-agent）
 
+直接用普通 GPT 和本机 MCP 核算，请看[从原件到 Excel](docs/native-mcp.md)。可搭配仓库中的 bonus-calculation 技能，支持自然语言和多份原件，不依赖 Open WebUI 的自定义函数。独立网页原入口保留。
+
 为财务部提供季度奖金、年度奖金、过程奖金等场景的计算服务。核心原则：**大模型只负责读懂规则、匹配表头，所有金额由确定性的计算引擎算出**，每一分钱都能追溯到规则原文和数据行。
 
 **通用计算 MCP** 由外部 Agent 主导。Agent 读制度、定义计算对象与算式、核对结果、处理异议，MCP 执行表格运算、分配和导出。计算服务可独立安装，无需模型密钥或预设场景。参见[接口与快速验证](docs/bonus_mcp.md)、[运行本机核算 Agent](docs/agent_calculate.md)、[Agent 核算技能](.agents/skills/bonus-calculation/SKILL.md)和[Open WebUI 接入](docs/openwebui_agent.md)。

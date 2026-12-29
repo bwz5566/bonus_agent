@@ -1,0 +1,109 @@
+"""Simulated host events. The live MCP socket has separate integration tests."""
+
+import asyncio
+import base64
+import hashlib
+import json
+
+import httpx
+import pytest
+
+from tools import bonus_gpt as host
+
+
+class Reader:
+    async def call(self, name, **args):
+        assert name == "bonus_draft"
+        assert args["revision"] == "new"
+        return dict(
+            revision="new",
+            files={},
+            metric_labels={"x": "总金额"},
+            draft={"sources": {"S": "ref"}, "metrics": {"x": ["总金额", "3", "工单"]}},
+        )
+
+
+def pair(cid, name, args, **response):
+    return [
+        dict(type="function_call", call_id=cid, name=name, arguments=host.dump(args)),
+        dict(type="function_call_output", call_id=cid, output=host.dump(response)),
+    ]
+
+
+def events():
+    return (
+        [host.message("user", "算本季")]
+        + pair("1", "bonus_draft", {"execute": True}, result_id="right", revision="new", status="calculated")
+        + pair(
+            "2",
+            "bonus_draft",
+            {"revision": "old", "show": ["sources"]},
+            status="draft",
+            revision="old",
+            extra="a" * 33000,
+        )
+    )
+
+
+def test_reading_history_cannot_move_latest_edit():
+    history = events() + [host.message("assistant", "怎么算"), host.message("user", "每单")]
+    for focus in (True, False):
+        compressed = asyncio.run(host.messages(Reader(), history, checkpoint=focus))
+        assert "每单" in host.dump(compressed)
+        assert "new" in host.dump(compressed) and "old" not in host.dump(compressed)
+    assert len(host.dump(history)) > 33000
+
+
+def test_delivery_cannot_fall_back_to_older_success():
+    out = asyncio.run(host.report_messages(Reader(), events()))
+    assert json.loads(out[-1]["content"])["metric_labels"] == {"x": "总金额"}
+    for update in (
+        [host.message("user", "新规则")],
+        pair("3", "bonus_draft", {"patch": {"amount": "other"}}, status="invalid"),
+    ):
+        with pytest.raises(host.SessionStop):
+            asyncio.run(host.report_messages(Reader(), events() + update))
+
+
+def test_exact_receipt_and_unknown_stop(tmp_path):
+    meter = host.Meter(tmp_path / "usage.sqlite", 40000)
+    request = {"model": "sample", "max_output_tokens": 300}
+
+    async def step(usage):
+        data = dict(status="completed", id="rsp", usage=usage)
+        async with httpx.AsyncClient(
+            transport=httpx.MockTransport(lambda req: httpx.Response(200, json=data))
+        ) as api:
+            return await host.complete(api, meter, request, "fake")
+
+    asyncio.run(step(dict(input_tokens=42, output_tokens=3, total_tokens=45)))
+    assert meter.summary() == dict(calls=1, used=45, reserved=0)
+    with pytest.raises(host.SessionStop):
+        asyncio.run(step({}))
+    with pytest.raises(host.SessionStop):
+        asyncio.run(step({}))
+    assert meter.summary()["calls"] == 2 and meter.summary()["reserved"] > 0
+
+
+def test_download_parts_and_no_payroll_tool(tmp_path):
+    schemas = [
+        dict(name=n, description="", inputSchema={})
+        for n in ("bonus_allocate", "bonus_import", "bonus_export")
+    ]
+    assert [v["name"] for v in host.toolset(schemas, False)] == ["bonus_export"]
+    rid = "a" * 64
+    meta = dict(result_id=rid, sha256=hashlib.sha256(b"AB").hexdigest(), bytes=2)
+
+    class Client:
+        async def call(self, name, result_id, offset):
+            assert name == "bonus_export" and result_id == rid
+            return dict(
+                meta,
+                content_base64=base64.b64encode(b"AB"[offset : offset + 1]),
+                next_offset=1 if offset == 0 else None,
+            )
+
+    path = asyncio.run(host.download(Client(), meta, tmp_path))
+    assert (tmp_path / path).read_bytes() == b"AB"
+    with pytest.raises(host.SessionStop):
+        asyncio.run(host.download(Client(), dict(meta, sha256="0" * 64), tmp_path))

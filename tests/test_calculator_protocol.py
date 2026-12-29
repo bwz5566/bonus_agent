@@ -35,6 +35,9 @@ def test_default_is_a_calculator(calc):
     tools = calc.rpc("tools/list")["tools"]
     assert {t["name"] for t in tools} == {
         "bonus_capabilities",
+        "bonus_source",
+        "bonus_draft",
+        "bonus_rollup",
         "bonus_import",
         "bonus_inspect",
         "bonus_calculate",

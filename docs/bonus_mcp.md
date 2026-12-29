@@ -25,6 +25,9 @@ bonus-mcp --data "$HOME/bonus_calculations" --port 18080
 |---|---|---|
 | 了解语法 | `bonus_capabilities` | 协议、算子、示例计划和分配方法 |
 | 输入和查证 | `bonus_import`、`bonus_inspect` | 表快照、原件摘要、单元格、组合计数与样例行 |
+| 读原件 | `bonus_source` | 按草稿的文件代号读取文档段落、表格、图片位置、字段样本或原行 |
+| 分步编制 | `bonus_draft` | 按名称补写或删除指标和核对项，可回读、局部修正、执行并保留旧版本 |
+| 分项复算 | `bonus_rollup` | 分组小计、逐笔舍入和汇总后舍入对照、样例来源 |
 | 计算 | `bonus_calculate` | 总额、原值、扣项、实际筛选条件、行数、结果编号 |
 | 分配 | `bonus_allocate` | 每人归属、待分配、尾差和新的分配版本 |
 | 追溯 | `bonus_read`、`bonus_trace` | 明细、排除行、规则来源、公式依赖、匹配行及单元格 |
@@ -75,7 +78,7 @@ asyncio.run(demo())
 
 ### 数据、表达式和边界
 
-- 表格用 UTF-8 CSV 或 XLSX。直接 MCP 的 HTTP 请求体上限 6 MiB，较大文件可经网页直传，单文件至多 50 MiB。解析上限为 200 万个单元格。保留空行位置，整行空白不进入表绑定。请选择原始输入列。绑定源公式或错误值时要求补原始数据或重建表达式。PDF、PPT、Word、图片由 Agent 读取和核对。
+- 表格用 UTF-8 CSV 或 XLSX。直接 MCP 的 HTTP 请求体上限 6 MiB，较大表格可经网页直传，单文件至多 50 MiB。解析上限为 200 万个单元格。保留空行位置，整行空白不进入表绑定。请选择原始输入列。绑定源公式或错误值时要求补原始数据或重建表达式。DOCX、PPTX、UTF-8 TXT 和 Markdown 以文档形式导入，保留正文及支持的表格内容。嵌入图片仅返回位置和摘要，须另行核查。PDF 和独立图片须由宿主处理。参见[普通 GPT 调用](native-mcp.md)。
 - 明确给出 period、tables、population、metrics、amount 和汇总 digits。期间支持月、季度、年度、起止区间。用 `where` 选定入账期间。按唯一的 month 型分组键计算时，引擎会加入核算期条件，明确选择了其他入账日期的除外。查看 `effective_population` 核对真实范围。
 - `keys` 支持组合键、整批和逐行。用 `query` 聚合、按多个字段跨表关联、过滤、判断存在和检测重复，`ref` 引用上游指标，`op` 表达算术、条件和日期关系。阶梯显式声明整档或累进、端点和负值策略。对精度敏感的数字传十进制文本，表达式常量用 `{"num":"0.125"}`。舍入为四舍五入，半分向远离零的方向进位。正负金额均检查有理数和十进制结果。
 - 通过 `tables` 内的 `{"result_id":"上一步编号","view":"objects","fields":{"person":{"kind":"id","column":"key.staff"},"pay":{"kind":"money","column":"alloc"}}}` 将上一步产出当作中间表。可进一步计算累计、封顶、不同口径的奖金包和员工汇总。单步最多 200 个指标，嵌套聚合请拆成中间表。
@@ -86,7 +89,7 @@ asyncio.run(demo())
 
 ## 如何核实审核意见
 
-公共 MCP 有 11 个工具。调用同一协议的旧服务时，先检查 `bonus_capabilities.claim_check` 以及实际工具清单。只读核对接收 `plan` 或 `result_id` 其中一个。它复算原计划并返回证据，不存新结果，不调用模型。核对分配明细 `records` 或人员汇总 `people` 需要已有的分配结果。默认核对 `objects` 中的每个计算对象。
+公共 MCP 有 14 个工具。检查 `bonus_capabilities.workpaper`、`bonus_capabilities.claim_check` 及实际工具清单。只读核对接收 `plan` 或 `result_id` 其中一个。它复算原计划并返回证据，不存新结果，不调用模型。核对分配明细 `records` 或人员汇总 `people` 需要已有的分配结果。默认核对 `objects` 中的每个计算对象。
 
 `bonus_capabilities.source_columns.view` 为 `bindings` 时，使用 `bonus_read(result_id=当前编号, view="bindings")` 分页查询该版本绑定的原文件列。每行列出阶段、表别名、分表序号、原件、工作表、表头行、行范围、字段、列号、原表头、类型和单位。分配版本同时返回基础计算和分配的文件列。内联数据与中间结果的来源查看 `view="plan"`。该查询不返回业务明细，不改写结果，不审批金额。
 

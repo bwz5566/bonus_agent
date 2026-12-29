@@ -104,6 +104,16 @@ class MCPTransport:
         http, self._http = self._http, None
         await http.aclose()
 
+    async def tools(self) -> list[dict]:
+        """Discover the actual server schemas for a native tool-calling client."""
+        if self._http is None:
+            raise TransportError("请先连接 MCP。")
+        async with asyncio.timeout(self.timeout):
+            transport = self._stream(self.url, http_client=self._http, terminate_on_close=False)
+            async with self._client(transport, read_timeout_seconds=self.timeout) as client:
+                result = await client.list_tools()
+                return [t.model_dump(by_alias=True,exclude_none=True,mode="json") for t in result.tools]
+
     async def call(self, name: str, /, **params) -> dict:
         if self._http is None:
             raise TransportError("请在 MCP 连接有效期间调用工具。")
