@@ -14,7 +14,7 @@ from zipfile import ZipFile
 from .agent_transport import TransportError
 from .calculation_cli import manifest
 from .calculation_run import NeedEvidence
-from .calculation_session import Meter, ModelSession, SessionStop, strict_object
+from .calculation_session import Meter, ModelSession, ReservationTooLarge, SessionStop, strict_object
 from .web_links import public_origin
 from .webui_receipts import chat_format, envelope, error_tag, token_receipt, verify_result
 
@@ -121,6 +121,33 @@ class WebMeter(Meter):
             db.execute("INSERT INTO held_calls VALUES (?,?)", (seq, time.time()))
 
 
+def compact_review(packet):
+    """Share repeated headers in an audit view. Never shorten or coerce a cell."""
+    if not isinstance(packet,dict):
+        return packet
+    if isinstance(packet.get("original_task"),dict):
+        return dict(packet,original_task=compact_review(packet["original_task"]))
+    view=dict(packet)
+    rows=packet.get("examples")
+    if (isinstance(rows,list) and len(rows)>1 and isinstance(rows[0],dict)
+            and isinstance(rows[0].get("metrics"),dict) and rows[0]["metrics"]
+            and all(isinstance(r,dict) and list(r)==list(rows[0]) and isinstance(r["metrics"],dict)
+                    and list(r["metrics"])==list(rows[0]["metrics"]) for r in rows)):
+        view["examples"]={
+            name: ({k:[r[name][k] for r in rows] for k in rows[0][name]} if name=="metrics"
+                   else [r[name] for r in rows]) for name in rows[0]
+        }
+    profiles=packet.get("value_samples")
+    fields=["complete","distinct_count","nonempty","sample"]
+    if (isinstance(profiles,dict) and profiles and all(isinstance(table,dict)
+            and all(isinstance(v,dict) and list(v)==fields for v in table.values())
+            for table in profiles.values())):
+        tables={sheet:{label:list(v.values()) for label,v in table.items()}
+                for sheet,table in profiles.items()}
+        view["value_samples"]=dict(fields=fields,tables=tables)
+    return view
+
+
 class Models(ModelSession):
     agent_led = True
     verify_membership = True
@@ -152,7 +179,27 @@ class Models(ModelSession):
                     max_tokens=maximum, response_format=fmt,
                     messages=[dict(role="system", content=instruction + " 只输出单个 JSON 对象。"),
                               dict(role="user", content="JSON input:\n" + encode(packet))])
-        seq = self.meter.reserve(self.run, node, model, encode(form).encode())
+        body=encode(form).encode()
+        try:
+            seq = self.meter.reserve(self.run, node, model, body)
+        except ReservationTooLarge:
+            # The first form was never sent. Change only the wire layout of
+            # repeated review fields. Re-reserve the exact body under the same cap.
+            if node not in ("independent_basis","independent_allocation") or not review:
+                raise
+            view=compact_review(packet)
+            if view==packet:
+                raise
+            legend=(" 若 examples 为对象，各列及 metrics 各指标按相同下标对应同一条样本，以 key 和 source 核对。"
+                    "value_samples 若有 fields，tables 中每个字段的数组依 fields 顺序解释。样本不能代表全部。")
+            system,user=form["messages"]
+            smaller=dict(form,messages=[dict(system,content=system["content"]+legend),
+                                        dict(user,content="JSON input:\n"+encode(view))])
+            actual=encode(smaller).encode()
+            if len(actual)>=len(body):
+                raise
+            seq=self.meter.reserve(self.run,node,model,actual)
+            form=smaller
         start = time.monotonic()
         response, usage, info, failure = {}, None, "", ""
         try:

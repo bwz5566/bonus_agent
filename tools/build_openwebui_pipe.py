@@ -24,7 +24,7 @@ ONLY = {
     ),
     "bonus_agent.calculation_openai": "output_format final_message extract ReplyFormatError SessionStop strict_object",
     "bonus_agent.calculation_session": (
-        "closing Path json sqlite3 hashlib time Meter ModelSession SessionStop ReplyFormatError strict_object"
+        "closing Path json sqlite3 hashlib time Meter ModelSession SessionStop ReservationTooLarge ReplyFormatError strict_object"
     ),
     "bonus_core.data.table": "date datetime timedelta unicodedata re _DATE to_date _to_date ConvertError",
     "bonus_core.dsl.models": "Decimal to_decimal",

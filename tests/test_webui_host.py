@@ -160,6 +160,88 @@ def test_models(tmp_path, kind):
             assert not requests
 
 
+def _large_review():
+    return dict(version="test",documents={"A":"答复 🗒️ 不得省略。"},
+                examples=[dict(key=str(i),source=f"页!{i}",
+                               metrics={"指标说明" * 6 + str(k): [None,0,False,"0.050",i,k] for k in range(24)})
+                          for i in range(6)],
+                value_samples={"X":{str(i):dict(complete=False,distinct_count=5,nonempty=7,
+                                                sample=[str(i),"尾行"]) for i in range(32)}})
+
+
+@pytest.mark.parametrize("wrap",[False,True])
+def test_record_layout_preserves_review_bytes_and_identity(wrap):
+    from bonus_agent.webui_host import compact_review
+    body=_large_review()
+    packet=dict(original_task=body,source_evidence={"code":"原始结果"}) if wrap else body
+    original=json.dumps(packet,ensure_ascii=False)
+    reformatted=compact_review(packet)
+    assert original==json.dumps(packet,ensure_ascii=False)
+    assert len(json.dumps(reformatted,ensure_ascii=False))<len(original)
+    view=reformatted["original_task"] if wrap else reformatted
+    if wrap:
+        assert reformatted["source_evidence"]==packet["source_evidence"]
+    assert view["documents"]==body["documents"]
+    examples=view["examples"]
+    expanded=[dict(key=key,source=examples["source"][i],
+                   metrics={name:values[i] for name,values in examples["metrics"].items()})
+              for i,key in enumerate(examples["key"])]
+    assert json.dumps(expanded)==json.dumps(body["examples"])
+    samples=view["value_samples"]
+    assert json.dumps({k:dict(zip(samples["fields"],v,strict=True))
+                       for k,v in samples["tables"]["X"].items()})==json.dumps(body["value_samples"]["X"])
+
+
+@pytest.mark.parametrize("mode",["normal","small","too_small","unknown","other"])
+def test_transport_never_reduces_review_or_budget(tmp_path,mode):
+    import hashlib,sqlite3
+    requests=[]
+    async def complete(form):
+        requests.append(form)
+        return dict(model=form["model"],usage=dict(prompt_tokens=12,completion_tokens=4),
+                    choices=[dict(message=dict(role="assistant",content='{"ok":true}'),finish_reason="stop")])
+    limit={"normal":100000,"too_small":50}.get(mode,15000)
+    meter=Meter(tmp_path/"budget",limit)
+    m=Models(meter,"case",complete,quiet,lambda **kw:None,ui.WRITER,ui.REVIEWER)
+    packet=_large_review()
+    if mode=="unknown":
+        seq=meter.reserve("earlier","bind","other",b'{"max_tokens":32}')
+        with pytest.raises(SessionStop):
+            meter.finish(seq,None,"",0)
+    def invoke():
+        node="bind" if mode=="other" else "independent_basis"
+        return asyncio.run(m.request_once(node,"review",packet,review=True,maximum=2048))
+    if mode in {"too_small","unknown","other"}:
+        with pytest.raises(SessionStop) as stopped:
+            invoke()
+        assert not requests and meter.summary("case")["calls"]==0
+        if mode=="unknown":
+            assert "未回执" in str(stopped.value)
+        return
+    assert invoke()=={"ok":True} and len(requests)==1
+    form=requests[0]
+    assert form["max_tokens"]==2048 and form["model"]==ui.REVIEWER
+    body=json.loads(form["messages"][1]["content"].split("\n",1)[1])
+    if mode=="normal":
+        assert body==packet
+    else:
+        assert body["examples"]["key"]==[x["key"] for x in packet["examples"]]
+        assert "value_samples" in form["messages"][0]["content"]
+    sent=json.dumps(form,ensure_ascii=False,allow_nan=False,separators=(",",":")).encode()
+    with sqlite3.connect(meter.path) as db:
+        assert db.execute("SELECT reserved,request_sha,consumed FROM calls").fetchall()==[
+            (len(sent)+2048+2048,hashlib.sha256(sent).hexdigest(),16)]
+    assert meter.summary()==dict(calls=1,used=16,reserved=0)
+
+
+def test_no_conversion_for_mixed_headers():
+    from bonus_agent.webui_host import compact_review
+    item=_large_review()
+    item["examples"][-1]["metrics"].popitem()
+    item["value_samples"]["X"]["0"]["note"]="完整保留异常"
+    assert compact_review(item)==item
+
+
 def test_archive_identity_and_no_paths(tmp_path):
     def make(name, digest):
         buf = io.BytesIO()
