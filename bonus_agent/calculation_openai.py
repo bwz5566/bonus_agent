@@ -23,21 +23,56 @@ def output_format(node):
                             properties=properties, required=list(properties)))
 
 
+def final_message(messages):
+    """Select by protocol phase, never by which text parses or agrees with a draft."""
+    if not messages:
+        raise ReplyFormatError("接口已返回用量，但没有助手消息。", kind="no_message")
+    for msg in messages:
+        if msg.get("role") != "assistant":
+            raise SessionStop("回复中的消息身份不是助手，未采用结果。")
+        if msg.get("status", "completed") != "completed":
+            raise SessionStop("回复中包含未完成的消息，未采用结果。")
+        if msg.get("tool_calls") or msg.get("function_call"):
+            raise SessionStop("回复中包含工具请求，未采用结果。")
+        if msg.get("refusal"):
+            raise SessionStop("模型拒绝请求，未采用结果。")
+        parts = msg.get("content")
+        if isinstance(parts, list) and (not parts or any(
+            not isinstance(p, dict) or p.get("type") != "output_text"
+            or not isinstance(p.get("text"), str) for p in parts
+        )):
+            raise SessionStop("回复中含拒绝信息或非文本内容，未采用结果。")
+        if msg.get("phase") == "commentary" and not isinstance(parts, (str, list)):
+            raise SessionStop("进度消息的内容异常，未采用结果。")
+    phases = [m.get("phase") for m in messages]
+    # Legacy routes omit phase. Preserve only the unambiguous singleton case.
+    if phases == [None]:
+        return messages[0]
+    if any(p not in ("commentary", "final_answer") for p in phases):
+        raise SessionStop(f"收到 {len(messages)} 条消息，阶段标记缺失或不明，无法识别终稿。")
+    count = phases.count("final_answer")
+    if not count:
+        raise ReplyFormatError("只收到进度说明，没有最终答复。", kind="progress_only")
+    if count > 1:
+        raise SessionStop(f"同时收到 {count} 份终稿，无法确定采用哪一份。")
+    if phases[-1] != "final_answer":
+        raise SessionStop("终稿之后又收到进度说明，无法确认回复顺序。")
+    return messages[-1]
+
+
 def extract(data):
     if data.get("status") == "incomplete" and (
         data.get("incomplete_details") or {}
     ).get("reason") == "max_output_tokens":
         raise ReplyFormatError("模型回复达到输出上限。", kind="length")
-    if data.get("status") != "completed":
+    if data.get("status") != "completed" or data.get("error") or data.get("incomplete_details"):
         raise SessionStop("OpenAI 响应未完成，未使用本次结果。")
     output = data.get("output")
     if not isinstance(output, list) or any(not isinstance(x, dict) or x.get("type")
                                            not in {"reasoning", "message"} for x in output):
         raise SessionStop("OpenAI 返回了非预期输出。")
     messages = [x for x in output if x["type"] == "message"]
-    if len(messages) != 1 or messages[0].get("role") != "assistant":
-        raise SessionStop("未收到唯一的助手回复。")
-    content = messages[0].get("content")
+    content = final_message(messages).get("content")
     if not isinstance(content, list) or len(content) != 1 or not isinstance(content[0], dict) or (
         content[0].get("type") != "output_text"
     ):

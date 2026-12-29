@@ -1,7 +1,7 @@
 """
 title: 奖金核算与独立复核
 requirements: openpyxl~=3.1.5,python-docx~=1.1,python-pptx~=1.0
-version: 1.0.16
+version: 1.0.18
 description: 读取本次核算包，站内双模型编制和独立审核，交付本人可下载的 Excel。不发放。
 """
 from __future__ import annotations
@@ -28,6 +28,7 @@ REVIEWER = "gpt-6.3-astra"
 CONNECTOR = "bonus_calculator"
 WEBUI_ORIGIN = ""
 LIMIT = 3000000
+GRANT = None
 HELP = ("没有识别出本条核算指令。新批次请在同一条消息附一份包含 input.json 与原件的 ZIP，输入「开始核算」。\n\n"
         "发送「检查连接」不会请求模型。"
         "每个对话只处理一批材料。回复「进度」查看状态，输入「继续」从已验证步骤恢复。"
@@ -142,9 +143,16 @@ def track_progress(state):
 
 def usage(meter, case):
     own, all_runs = meter.summary(case), meter.summary()
+    limit = meter.ceiling(case)
     return (f"本案 {own['calls']} 次模型请求，{own['used']:,} tokens。"
-            f"当前账本累计 {all_runs['used']:,}，预留 {all_runs['reserved']:,}，上限 {LIMIT:,}。"
-            f"可用 {max(0,LIMIT-all_runs['used']-all_runs['reserved']):,}。")
+            f"当前账本累计 {all_runs['used']:,}，预留 {all_runs['reserved']:,}，上限 {limit:,}。"
+            f"可用 {max(0,limit-all_runs['used']-all_runs['reserved']):,}。")
+
+
+def budget(owner):
+    meter = Meter(owner / "budget.sqlite", LIMIT)
+    meter.use_registered(GRANT)
+    return meter
 
 
 def question(card):
@@ -290,9 +298,9 @@ def read_report(host, outcome):
     return lines, data, ("allocation" if allocated else "basis") + "-" + rid[:12] + ".xlsx"
 
 
-async def handle(text, root, owner, client, files, get_file, send, complete, progress):
+async def handle(text, root, owner, client, files, get_file, send, complete, progress, *, chat=None):
     case = root.name
-    meter = Meter(owner / "budget.sqlite", LIMIT)
+    meter = budget(owner)
     state = Journal(root)
     if text == "进度":
         saved = state.read("state") if state.has("state") else {"message": "尚未开始。"}
@@ -306,6 +314,13 @@ async def handle(text, root, owner, client, files, get_file, send, complete, pro
                 pass  # Another request still holds the lock.
         return saved["message"] + "\n\n" + usage(meter, case)
     with campaign_lock(owner), track_progress(state) as publish:
+        if text.startswith("登记额度"):
+            if (not GRANT or text != f"登记额度 {GRANT['ceiling']}" or files or not chat
+                    or GRANT["chat"] != fingerprint(chat) or not state.has("package")):
+                raise SessionStop("额度指令、对话或部署授权不匹配，未变更用量。")
+            meter.campaign(GRANT,case,state.read("package")["sha256"],activate=True)
+            return ("本批额度已登记，保留原用量和预留。未调用模型，未确认金额。"
+                    "请核对余额后单独发送「继续」。\n\n"+usage(meter,case))
         if text == "检查附件":
             if len(files) != 1:
                 raise NeedEvidence("请随本条消息上传一个核算包。")
@@ -347,6 +362,10 @@ async def handle(text, root, owner, client, files, get_file, send, complete, pro
                 if (len(files) != 1 or registered["sha256"] != hashlib.sha256(await get_file(files[0])).hexdigest()):
                     raise NeedEvidence("续算附件与原批次不同，已停止。换材料请新开对话。")
         paths, scope, decorative = manifest(folder / "input.json")
+        if GRANT:
+            package=state.read("package")["sha256"]
+            if GRANT["chat"]==fingerprint(chat) or text=="开始核算" or meter.ceiling(case)>LIMIT:
+                meter.campaign(GRANT,case,package)
         queued = []
 
         def tick(**event):
@@ -474,15 +493,15 @@ class Pipe:
             metadata = __metadata__ or getattr(__request__.state, "metadata", None)
             text, files = current_turn(body, metadata, __files__, user.id, __chat_id__)
             result = await handle(text, root, owner, ToolsClient(__tools__, CONNECTOR),
-                                  files, lambda item: attachment(item, user), send, complete, progress)
+                                  files, lambda item: attachment(item, user), send, complete, progress,chat=__chat_id__)
         except (TransportError, SessionStop, NeedEvidence, TechnicalStop) as exc:
-            result = "**已暂停**\n\n" + str(exc) + "\n\n" + usage(Meter(owner / "budget.sqlite", LIMIT), root.name)
+            result = "**已暂停**\n\n" + str(exc) + "\n\n" + usage(budget(owner), root.name)
         except FileNotFoundError as exc:
             result = "**已暂停，未自动重试**\n\n" + missing_file(exc) + "\n\n" + usage(
-                Meter(owner / "budget.sqlite", LIMIT), root.name)
+                budget(owner), root.name)
         except Exception as exc:
             result = ("**已暂停，未自动重试**\n\n" + type(exc).__name__ + "。请核对连接、附件和当前步骤。"
-                      + "\n\n" + usage(Meter(owner / "budget.sqlite", LIMIT), root.name))
+                      + "\n\n" + usage(budget(owner), root.name))
             if isinstance(exc, ImportError) and re.fullmatch(r"[a-zA-Z_0-9.]+", exc.name or ""):
                 result += " 缺少依赖 " + exc.name
         await progress("已返回本次核算状态。", True)

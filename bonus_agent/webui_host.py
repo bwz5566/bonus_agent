@@ -22,6 +22,81 @@ from .webui_receipts import chat_format, envelope, error_tag, token_receipt, ver
 class WebMeter(Meter):
     """An operator can ring-fence an unresolved reservation, never spend or erase it."""
 
+    def _limit(self, db, run):
+        base = super()._limit(db, run)
+        ident = getattr(self, "_campaign", None)
+        if ident is None:
+            return base
+        row = db.execute(
+            "SELECT ceiling FROM budget_grants JOIN budget_cases USING(grant_id) "
+            "WHERE grant_id=? AND run=?", (ident, run)
+        ).fetchone()
+        return row[0] if row else base
+
+    def ceiling(self, run):
+        with closing(self._open()) as db:
+            return self._limit(db, run)
+
+    def campaign(self, grant, run, package, *, activate=False):
+        """Bind a deployment-approved absolute cap to one old run and a finite number of new ones.
+
+        The original cap and calls remain intact. Chat cannot supply a different cap, package,
+        or grant. Reading state never consumes a new slot. All calls count against one ledger.
+        """
+        if not grant:
+            if activate:
+                raise SessionStop("当前部署未配置新增授权。")
+            return
+        data = json.dumps(grant, ensure_ascii=False, sort_keys=True, separators=(",",":"))
+        ident = hashlib.sha256(data.encode()).hexdigest()
+        with closing(self._open()) as db, db:
+            db.execute("BEGIN IMMEDIATE")
+            db.execute("CREATE TABLE IF NOT EXISTS budget_grants (grant_id TEXT PRIMARY KEY, "
+                       "ceiling INTEGER NOT NULL, scope TEXT NOT NULL, registered REAL NOT NULL)")
+            db.execute("CREATE TABLE IF NOT EXISTS budget_cases (grant_id TEXT NOT NULL, run TEXT NOT NULL, "
+                       "package TEXT NOT NULL, initial INTEGER NOT NULL, PRIMARY KEY(grant_id,run))")
+            active = db.execute("SELECT ceiling,scope FROM budget_grants WHERE grant_id=?", (ident,)).fetchone()
+            if activate:
+                if active:
+                    raise SessionStop("本次额度已经登记，不能重复追加。")
+                base = db.execute("SELECT MAX(ceiling) FROM budget_grants").fetchone()[0] or super()._limit(db,run)
+                if package != grant["package"] or base != grant["previous"] or grant["ceiling"] <= base:
+                    raise SessionStop("本次授权与原案、原上限或已有授权不符。")
+                used, held, blocked = db.execute(
+                    "SELECT COALESCE(SUM(consumed),0), COALESCE(SUM(CASE WHEN consumed IS NULL THEN "
+                    "reserved ELSE 0 END),0), COUNT(CASE WHEN consumed IS NULL AND status!='withheld' THEN 1 END) FROM calls"
+                ).fetchone()
+                count = db.execute("SELECT COUNT(*) FROM calls WHERE run=?", (run,)).fetchone()[0]
+                if blocked or not count or (used,held,count) != (grant["used"],grant["reserved"],grant["calls"]):
+                    raise SessionStop("用量、原案请求数或预留不符，请重新核对，额度未改变。")
+                db.execute("INSERT INTO budget_grants VALUES(?,?,?,?)",(ident,grant["ceiling"],data,time.time()))
+                db.execute("INSERT INTO budget_cases VALUES(?,?,?,1)", (ident,run,package))
+            elif not active:
+                return
+            elif active != (grant["ceiling"],data):
+                raise SessionStop("额度登记与当前授权不一致。")
+            else:
+                assigned = db.execute("SELECT package FROM budget_cases WHERE grant_id=? AND run=?",
+                                      (ident,run)).fetchone()
+                if assigned:
+                    if assigned[0] != package:
+                        raise SessionStop("本案材料与额度登记不一致。")
+                else:
+                    slots = grant["next"].get(package,0)
+                    n = db.execute("SELECT COUNT(*) FROM budget_cases WHERE grant_id=? AND package=? AND initial=0",
+                                   (ident,package)).fetchone()[0]
+                    if n >= slots or db.execute("SELECT 1 FROM calls WHERE run=?", (run,)).fetchone():
+                        raise SessionStop("原件不在本次授权范围、不是空案卷或测试次数已用完。未发送请求。")
+                    db.execute("INSERT INTO budget_cases VALUES(?,?,?,0)",(ident,run,package))
+        self._campaign = ident
+
+    def use_registered(self, grant):
+        if grant:
+            data = json.dumps(grant, ensure_ascii=False, sort_keys=True, separators=(",",":"))
+            with closing(self._open()) as db:
+                if db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='budget_grants'").fetchone():
+                    self._campaign = hashlib.sha256(data.encode()).hexdigest()
+
     def blocked(self):
         with closing(self._open()) as db:
             return db.execute(
@@ -99,7 +174,12 @@ class Models(ModelSession):
                     raise SessionStop(f"第 {seq} 次 {model} 请求（{node}）未通过。{failure}。{exc}") from None
                 raise
         self.on_tick(node=node, event="done", model=model, used=used, seq=seq)
-        return verify_result(response, model)
+        try:
+            return verify_result(response, model)
+        except SessionStop as exc:
+            # The usage has already been reconciled. No raw reply or request in the journal.
+            self.on_tick(node=node, event="response_rejected", model=model, seq=seq)
+            raise SessionStop(f"账本第 {seq} 次 {model} 请求（{node}）已记录用量。{exc}") from None
 
 
 class ToolsClient:

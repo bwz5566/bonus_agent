@@ -4,7 +4,7 @@ from __future__ import annotations
 import json
 import re
 
-from .calculation_openai import extract, output_format
+from .calculation_openai import extract, final_message, output_format
 from .calculation_session import ReplyFormatError, SessionStop, strict_object
 
 
@@ -52,7 +52,7 @@ def decode(raw):
 def events(body):
     """Parse complete SSE records, including fragmented UTF-8 and a trailing usage chunk."""
     envelope, parts, role, reason = {}, [], None, None
-    final = None
+    final, phase = None, None
     ended = False
     for record in re.split(r"\n\n+",body.replace("\r\n","\n").replace("\r","\n")):
         data = "\n".join(line[5:].lstrip(" ") for line in record.split("\n") if line.startswith("data:"))
@@ -95,6 +95,10 @@ def events(body):
         if choice.get("index", 0) != 0 or reason is not None or not isinstance(delta, dict):
             raise SessionStop("模型流的候选序号或顺序异常。")
         role = delta.get("role") or role
+        if delta.get("phase") is not None:
+            if phase is not None and phase != delta["phase"]:
+                raise SessionStop("同一条流式回复混合多个阶段，无法确认终稿。")
+            phase = delta["phase"]
         if (role not in (None, "assistant") or delta.get("tool_calls") or delta.get("function_call")
                 or delta.get("refusal") or not isinstance(delta.get("content") or "", str)):
             raise SessionStop("模型流含非助手回复或工具请求。")
@@ -104,7 +108,7 @@ def events(body):
         return final
     if not reason:
         raise SessionStop("模型回复流在结束标志前中断。")
-    envelope["choices"] = [dict(finish_reason=reason, message=dict(role=role, content="".join(parts)))]
+    envelope["choices"] = [dict(finish_reason=reason, message=dict(role=role, phase=phase, content="".join(parts)))]
     return envelope
 
 
@@ -162,4 +166,4 @@ def verify_result(response, model):
             or message.get("role") != "assistant" or message.get("tool_calls")
             or message.get("function_call") or message.get("refusal")):
         raise SessionStop("本次模型回复未正常结束。")
-    return strict_object(message.get("content"))
+    return strict_object(final_message([message]).get("content"))

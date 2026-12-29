@@ -60,6 +60,9 @@ class Meter:
             ).fetchone()
             return dict(calls=n, used=used, reserved=reserved)
 
+    def _limit(self, db, run):
+        return db.execute("SELECT tokens FROM cap WHERE id=1").fetchone()[0]
+
     def reserve(self, run, node, model, body):
         # One UTF-8 byte per token, plus envelope overhead and the full response allowance.
         spec = json.loads(body)
@@ -67,12 +70,16 @@ class Meter:
         amount = len(body) + 2048 + allowance
         with closing(self._open()) as c, c:
             c.execute("BEGIN IMMEDIATE")
-            limit = c.execute("SELECT tokens FROM cap WHERE id=1").fetchone()[0]
+            limit = self._limit(c, run)
             old, unknown = c.execute(
                 "SELECT COALESCE(SUM(COALESCE(consumed,reserved)),0), SUM(status='unknown') FROM calls"
             ).fetchone()
-            if unknown or old + amount > limit:
-                raise SessionStop("存在未回执费用或剩余额度不足，未发送请求。")
+            if unknown:
+                raise SessionStop("存在未回执费用，未发送请求。请先核对用量账本。")
+            if old + amount > limit:
+                raise SessionStop(f"剩余额度不足，未发送请求。{model} 本次需预留 {amount:,} tokens，"
+                                  f"余额 {max(0,limit-old):,}，还差 {amount+old-limit:,}。"
+                                  "这是发送前的预留，未发生这笔费用。")
             return c.execute(
                 """INSERT INTO calls(run,node,model,request_sha,created,reserved,status)
             VALUES(?,?,?,?,?,?,'pending')""",

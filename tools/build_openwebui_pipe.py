@@ -22,7 +22,7 @@ ONLY = {
     "bonus_agent.calculation_cli": (
         "json re Path WaitingForUser NeedEvidence fingerprint Workflow digest run conversation manifest"
     ),
-    "bonus_agent.calculation_openai": "output_format extract ReplyFormatError SessionStop strict_object",
+    "bonus_agent.calculation_openai": "output_format final_message extract ReplyFormatError SessionStop strict_object",
     "bonus_agent.calculation_session": (
         "closing Path json sqlite3 hashlib time Meter ModelSession SessionStop ReplyFormatError strict_object"
     ),
@@ -80,7 +80,7 @@ class LocalImports(ast.NodeTransformer):
         return statements
 
 
-def build(webui_url=""):
+def build(webui_url="", grant=None):
     pending, modules = {ENTRY}, {}
     while pending:
         mod = min(pending)
@@ -88,6 +88,18 @@ def build(webui_url=""):
         if mod not in modules:
             modules[mod] = LocalImports(mod, pending).visit(source(mod))
     entry = modules.pop(ENTRY)
+    if grant is not None:
+        fields = {"chat","package","previous","ceiling","used","reserved","calls","next"}
+        amounts = ("previous","ceiling","used","reserved","calls")
+        if (type(grant) is not dict or set(grant)!=fields or type(grant["next"]) is not dict
+                or not all(type(grant[k]) is int and 0<=grant[k]<2**63 for k in amounts)
+                or not 0<grant["previous"]<grant["ceiling"] or not grant["calls"]
+                or not all(type(x) is str and re.fullmatch("[0-9a-f]{64}",x)
+                           for x in (grant["chat"],grant["package"],*grant["next"]))
+                or not all(type(x) is int and x>0 for x in grant["next"].values())):
+            raise ValueError("invalid deployment grant")
+        target, = [s for s in entry.body if "GRANT" in names(s)]
+        target.value = ast.parse(repr(grant),mode="eval").body
     if webui_url:
         # Reuse the same site validator used by the runtime, even when this
         # build script is launched without an editable installation.
@@ -139,8 +151,9 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("out", type=Path)
     ap.add_argument("--webui-url", default="", help="Open WebUI browser origin. Defaults to the site's WEBUI_URL.")
+    ap.add_argument("--budget-grant",type=Path,help="Local approved scope and ledger snapshot. No API keys.")
     args = ap.parse_args()
-    content = build(args.webui_url)
+    content = build(args.webui_url, json.loads(args.budget_grant.read_bytes()) if args.budget_grant else None)
     version = re.search(r"^version: (\d+\.\d+\.\d+)$", content, re.M)[1]
     package = [{"id": "bonus_verified_" + version.replace(".", ""), "name": "奖金核算与独立复核 " + version,
                 "type": "pipe", "content": content,

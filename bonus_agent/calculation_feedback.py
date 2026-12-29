@@ -21,6 +21,7 @@ FORMAT_MESSAGES = {
     "empty_content": "模型没有返回可读取的文本。",
     "no_choices": "接口没有返回可用的回答选项。",
     "no_message": "接口返回的选项里缺少回答。",
+    "progress_only": "只收到进度说明，未收到终稿。请保留原判断，只返回本步所需的最终 JSON。",
     "invalid_object": "回复中存在重复字段、非法数值或过深的嵌套，不能采用。",
     "non_object": "模型返回的内容不是单一 JSON 对象。",
 }

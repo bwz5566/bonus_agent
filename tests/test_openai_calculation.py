@@ -40,7 +40,7 @@ def test_no_silent_approval(ai, monkeypatch, kind):
     async def post(self, *args, **kwargs):
         return httpx.Response(200, json=dict(
             id="resp", status="incomplete" if kind == "length" else "completed",
-            incomplete_details={"reason":"max_output_tokens"},
+            incomplete_details={"reason":"max_output_tokens"} if kind=="length" else None,
             usage=None if kind == "no_usage" else {"input_tokens": 20, "output_tokens": 5},
             output=[{"type":"message","role":"assistant","content":[
                 {"type":"refusal" if kind == "refusal" else "output_text",
@@ -56,3 +56,11 @@ def test_host_locked(ai):
     with pytest.raises(SessionStop):
         OpenAISession(ai.meter, "other", {"providers":{"openai":{
             "api_key":"fake","base_url":"https://example.org"}}})
+
+
+def test_conflicting_completion_status_rejected():
+    from bonus_agent.calculation_openai import extract
+    with pytest.raises(SessionStop, match="未完成"):
+        extract(dict(status="completed",incomplete_details={"reason":"max_output_tokens"},
+                     output=[dict(type="message",role="assistant",phase="final_answer",
+                                  content=[{"type":"output_text","text":'{"ok":true}'}])]))
