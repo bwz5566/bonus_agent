@@ -12,7 +12,8 @@ import re
 from dataclasses import dataclass
 from collections import deque
 
-from .calculation_session import SessionStop, strict_object
+from ..calculation_session import SessionStop, strict_object
+from .native_decisions import Decisions, READS
 
 
 def encode(value):
@@ -52,11 +53,19 @@ class Receipt:
 
     @property
     def name(self):
+        if self.call["name"] == "need_evidence":
+            target = args_of(self.call).get("tool")
+            if isinstance(target, str) and target in READS:
+                return target
         return self.call["name"]
 
     @property
     def args(self):
-        return args_of(self.call)
+        args = args_of(self.call)
+        if self.call["name"] == "need_evidence":
+            params = args.get("arguments")
+            return params if isinstance(params, dict) else {}
+        return args
 
     @property
     def page(self):
@@ -113,12 +122,14 @@ class Memory:
         batch = []
         seen = set()
         self.turns = []
+        self.decisions = Decisions()
         for pos, item in enumerate(history):
             kind = item["type"]
             if kind == "message":
                 if item.get("role") == "user":
                     self.last_user = pos
                     self.turns.clear()
+                    self.decisions.reply(pos)
                 continue
             cid = item["call_id"]
             if kind == "function_call":
@@ -139,7 +150,19 @@ class Memory:
                     self.anchor = rec
             if not calls:
                 # A parallel call group is a single observation, even on resume.
-                facts = {hashlib.sha256(encode(f)).digest() for b in batch for f in b.facts()}
+                facts = set()
+                new_page = False
+                for receipt in batch:
+                    keys = {hashlib.sha256(encode(f)).digest() for f in receipt.facts()}
+                    if (
+                        receipt.page
+                        and receipt.result["items"]
+                        and not receipt.args.get("group_by")
+                        and len(keys - seen) * 2 > len(keys)
+                    ):
+                        new_page = True
+                    facts.update(keys)
+                self.decisions.observe(batch, new_page)
                 new = len(facts - seen)
                 if new and any(edited(b.call) and b.result.get("status") != "invalid" for b in batch):
                     self.turns.clear()
@@ -355,6 +378,8 @@ class Memory:
     def audit(self):
         return dict(
             mode=self.mode,
+            stalled=self.decisions.stalled,
+            decision=self.decisions.mode,
             turns=self.turns[-5:],
             user_index=self.last_user,
             edit_index=self.last_edit,

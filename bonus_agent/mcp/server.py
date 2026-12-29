@@ -25,6 +25,8 @@ Precision = Annotated[StrictInt, Field(ge=0, le=12)]
 def capabilities():
     return dict(
         protocol="bonus-calculator/1",
+        planning=dict(protocol="bonus-plan/1",tool="bonus_plan",model_calls=False,
+                      usage="用 goal 和 revision 建计划，plan_id 续接。问题按编号保存，答复后核实影响，不是审批。"),
         workpaper=dict(protocol="workpaper/1",tools=["bonus_source","bonus_draft","bonus_rollup"],
                        documents=["docx","pptx","txt","md"],memory="immutable revision, unverified notes",
                        example=dict(period="2030Q4",primary="jobs",keys=["$row"],where="in_period(F.day)",
@@ -191,6 +193,22 @@ def build_server(store):
         return capabilities()
 
     @server.tool(structured_output=True)
+    async def bonus_plan(
+        goal: str | None=None, revision: str | None=None, plan_id: str | None=None,
+        questions: list[dict[str,Any]] | None=None, answers: dict[str,str] | None=None,
+        events: list[dict[str,Any]] | None=None,
+        view: Literal["guide","agent","compact","checkpoint"]="guide",
+        mode: Literal["default","consult","focus","report"]="default",
+        available: list[str] | None=None, frame_id: str | None=None, offset: StrictInt=0,
+    )->dict[str,Any]:
+        """按目标及原件草稿规划、记录疑点并恢复。普通 Agent 用 goal+revision 建立，后续传 plan_id 及新 revision。
+        questions 每项为 source、question、impact；answers 为问题 id 到用户原答复。未审批。
+        events、available 和非 guide 视图供宿主同步对话。大响应按 frame_id 和 next_offset 续读。"""
+        from .planning import plan
+        return await run("plan",plan,store,goal,revision,plan_id,questions,answers,events,
+                         view,mode,available,frame_id,offset)
+
+    @server.tool(structured_output=True)
     async def bonus_import(name: str, content_base64: str) -> dict[str, Any]:
         """保存 CSV/XLSX 或 DOCX/PPTX/TXT/MD 原件快照。只由宿主发送文件字节，返回 source_id、表清单或文档摘要。"""
         return await run("import", store.upload, name, content_base64)
@@ -200,7 +218,7 @@ def build_server(store):
                            view: Literal["auto","profile","text","rows"]="auto",
                            terms: list[str] | None=None, columns: list[StrictInt] | None=None,
                            offset: StrictInt=0, limit: StrictInt=40) -> dict[str, Any]:
-        """按草稿 revision、原件代号查制度段落、表格行、图片清单或列概况。terms 任一词命中。rows 读物理行，可选从 1 开始的列号。offset 从 0 起，limit 1–100。"""
+        """按草稿 revision、原件代号查原文和图片清单。terms 仅用于文档检索，不能与表格 rows 同传。rows 读物理行，列号从 1 开始。offset 从 0 起，limit 1–100。"""
         from .workpaper import inspect_source
         return await run("source",inspect_source,store,revision,source,sheet,view,terms,columns,offset,limit)
 

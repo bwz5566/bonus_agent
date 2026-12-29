@@ -1,6 +1,6 @@
 # 通用奖金计算 MCP
 
-协议 `bonus-calculator/1`。一个请求执行一次明确的运算。服务器没有模型密钥、重试编制、审批或发放操作。制度变化时由调用方重新编写字段绑定和表达式。没有按奖项名称分流的入口。
+协议 `bonus-calculator/1`，规划工具使用 `bonus-plan/1`。服务提供版本化计划、证据整理、恢复建议、算式执行和报表。Agent 依据当前材料选择下一步并解释规则。MCP 不持有模型密钥，不自行调用付费模型，不审批或发放。制度变化时由 Agent 重新编写字段绑定和表达式。
 
 ## 单独运行
 
@@ -24,6 +24,7 @@ bonus-mcp --data "$HOME/bonus_calculations" --port 18080
 | 任务 | 工具 | 返回内容 |
 |---|---|---|
 | 了解语法 | `bonus_capabilities` | 协议、算子、示例计划和分配方法 |
+| 规划和续接 | `bonus_plan` | 目标、当前阶段、待答问题、原答复、缺失字段、建议工具、可续接的 plan_id |
 | 输入和查证 | `bonus_import`、`bonus_inspect` | 表快照、原件摘要、单元格、组合计数与样例行 |
 | 读原件 | `bonus_source` | 按草稿的文件代号读取文档段落、表格、图片位置、字段样本或原行 |
 | 分步编制 | `bonus_draft` | 按名称补写或删除指标和核对项，可回读、局部修正、执行并保留旧版本 |
@@ -34,6 +35,17 @@ bonus-mcp --data "$HOME/bonus_calculations" --port 18080
 | 核实审核意见 | `bonus_check_claims` | 只读复算，逐项返回适用数、缺值数、差异数与实例 |
 | 对照 | `amount_reconcile`、`bonus_simulate` | 按舍入时点核对差额或试算不同费率 |
 | 导出 | `bonus_export` | 计算底稿摘要、字节数和分页下载信息 |
+
+### 不写专用程序，直接使用 Agent
+
+在已连接 MCP 的 Agent 中启用仓库的 `bonus-calculation` Skill。宿主上传原件并用 `bonus_draft` 建立版本后，Agent 可以按以下顺序使用 `bonus_plan`。示例中的版本和问题编号都需替换成工具实际返回值。
+
+1. 传 `{"goal":"算本月配送费","revision":"原件版本"}`，保存返回的 plan_id。根据缺失字段、建议工具和原件编制。每次修订都用最新的 plan_id 和 revision 更新，旧版本仍可查。
+2. 若单价缺失，传 `{"plan_id":"当前计划","questions":[{"source":"计价表第3行","question":"夜班每单按哪档？","impact":"有3单，按2元共6元，按3元共9元。"}]}`。把工具返回的 pending 展示给用户。普通 Agent 通过对话等待用户，MCP 不自行发送消息。
+3. 使用刚返回的计划编号，传 `{"plan_id":"带问题的计划","answers":{"待答编号":"每单按2元"}}`。只登记对应问题的答复。只传 plan_id 可恢复该版本。计划记录的是调用者报告的文本，不具备身份或审批证明效力。
+4. 根据答复修订算式、重新核算。核对分项、舍入、输入范围和目标口径后，再按结果编号导出。试算基数和已审批金额应分别识别。
+
+接入通用模型客户端时，`view=agent` 可返回本轮证据、规划指引与可用工具范围。宿主传 `available` 和自上次同步以来的完整 `events`，核对返回的 `event_count`。只允许用户、助手、工具调用及回执，不可传系统指令、凭据或附件分片。若响应含 `frame_id`，按 `next_offset` 取余下的分片，拼接后验证 SHA-256，再解析 UTF-8 JSON。不同用户使用隔离的存储和凭据。同步的对话、计划和证据也属于敏感业务资料。
 
 ### 在聊天中下载 Excel
 
@@ -89,7 +101,7 @@ asyncio.run(demo())
 
 ## 如何核实审核意见
 
-公共 MCP 有 14 个工具。检查 `bonus_capabilities.workpaper`、`bonus_capabilities.claim_check` 及实际工具清单。只读核对接收 `plan` 或 `result_id` 其中一个。它复算原计划并返回证据，不存新结果，不调用模型。核对分配明细 `records` 或人员汇总 `people` 需要已有的分配结果。默认核对 `objects` 中的每个计算对象。
+公共 MCP 有 15 个工具。检查 `bonus_capabilities.planning`、`bonus_capabilities.workpaper`、`bonus_capabilities.claim_check` 及实际工具清单。只读核对接收 `plan` 或 `result_id` 其中一个。它复算原计划并返回证据，不存新结果，不调用模型。核对分配明细 `records` 或人员汇总 `people` 需要已有的分配结果。默认核对 `objects` 中的每个计算对象。
 
 `bonus_capabilities.source_columns.view` 为 `bindings` 时，使用 `bonus_read(result_id=当前编号, view="bindings")` 分页查询该版本绑定的原文件列。每行列出阶段、表别名、分表序号、原件、工作表、表头行、行范围、字段、列号、原表头、类型和单位。分配版本同时返回基础计算和分配的文件列。内联数据与中间结果的来源查看 `view="plan"`。该查询不返回业务明细，不改写结果，不审批金额。
 

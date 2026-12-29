@@ -5,6 +5,7 @@ from types import SimpleNamespace
 import pytest
 
 from tools import bonus_gpt as host
+from bonus_agent.mcp import planning
 from tests.test_native_mcp_client import Reader, pair
 
 
@@ -37,7 +38,7 @@ def test_both_sources_survive_a_question_and_return_to_old_page():
             return snapshot
 
     for focus, consult in [(False, False), (True, True), (True, False)]:
-        view = host.dump(asyncio.run(host.messages(Both(), h, checkpoint=focus, consult=consult)))
+        view = host.dump(asyncio.run(planning.messages(Both(), h, checkpoint=focus, consult=consult)))
         assert "记录-81" in view and "达标后按工时加付" in view
         assert "只计首次完成" in view and "返工算吗" in view
         assert "不可沿用旧批准" not in view
@@ -47,21 +48,21 @@ def test_repeated_evidence_not_pagination_or_new_business_replies():
     h = [host.message("user", "运费补助")]
     for n in range(8):
         h += page(str(n), "routes", [[n, "终点"]], offset=n)
-        assert host.Memory(h).mode == "normal"
+        assert planning.Memory(h).mode == "normal"
     h += page("a", "routes", [[0, "终点"], [1, "终点"]], limit=2)
     h += page("b", "routes", [[0, "终点"]], limit=1)
-    assert host.Memory(h).mode == "recover"
+    assert planning.Memory(h).mode == "recover"
     h += [host.message("assistant", "问"), host.message("user", "答")]
-    assert host.Memory(h).mode == "normal"
+    assert planning.Memory(h).mode == "normal"
     h += page("next", "routes", [[1, "终点"]], sid="new")
-    assert host.Memory(h).mode == "normal"
+    assert planning.Memory(h).mode == "normal"
 
 
 def test_read_context_does_not_mix_versions_or_hide_small_source():
     h = page("x", "A", ["失效的费率"], sid="previous")
     h += page("s", "B", ["单价-原表"])
     h += page("l", "A", [[i, "示例" * 90] for i in range(100)])
-    pages, skipped = host.Memory(h).evidence({"A": "A", "B": "B"}, 5000, keep_latest=False)
+    pages, skipped = planning.Memory(h).evidence({"A": "A", "B": "B"}, 5000, keep_latest=False)
     assert skipped > 0 and {p["source"] for p in pages} == {"A", "B"}
     assert "失效的费率" not in host.dump(pages)
     assert "单价-原表" in host.dump(pages)
@@ -73,17 +74,17 @@ def test_cited_work_order_table_keeps_rows_from_both_pages_without_filling_gaps(
     h += page("old", "A", [["段12 表4/表8 行2", "table", ["白班", "错版本"]]], sid="retired")
     h += page("different", "B", [["段13 表80 行1", "table", ["不同表"]]])
     h += page("latest", "A", ["杂项" * 5000])
-    pages, _ = host.Memory(h).referenced_tables({"A": "A", "B": "B"}, "参照表 8 发放", 2000)
+    pages, _ = planning.Memory(h).referenced_tables({"A": "A", "B": "B"}, "参照表 8 发放", 2000)
     assert len(pages) == 1 and not pages[0]["consecutive_from_first"]
     assert [v[2] for v in pages[0]["items"]] == [["工时", "元"], ["夜班", "6"]]
-    assert not host.Memory(h).referenced_tables({}, "参照表4", 2000)[0]
+    assert not planning.Memory(h).referenced_tables({}, "参照表4", 2000)[0]
 
 
 def test_reordering_and_subsetting_empty_fields_is_not_progress():
     h = []
     for i, k in enumerate(("period", "tables", "metrics")):
         h += pair(str(i), "bonus_draft", {"show": [k]}, revision="empty", draft={k: None})
-    assert host.Memory(h).mode == "recover"
+    assert planning.Memory(h).mode == "recover"
 
 
 def test_stalled_turn_repair_preserves_choices_and_does_not_approve():
@@ -91,38 +92,38 @@ def test_stalled_turn_repair_preserves_choices_and_does_not_approve():
     h = page("first", "A", ["工程量"])
     for i in range(4):
         h += page(str(i), "A", ["工程量"], limit=20 + i)
-    current, prompt = host.route(host.Memory(h), tools, "")
+    current, prompt = planning.route(planning.Memory(h), tools, "")
     assert {t["name"] for t in current} == {"bonus_draft", "bonus_check_claims"}
     assert "提问" in prompt
     h += page("last", "A", ["工程量"])
-    assert host.route(host.Memory(h), tools, "")[0] == []
+    assert planning.route(planning.Memory(h), tools, "")[0] == []
     h += [host.message("user", "改为按实际装车时间")]
-    assert host.route(host.Memory(h), tools, "")[0] == tools
-    assert host.current_result(host.Memory(h)) is None
+    assert planning.route(planning.Memory(h), tools, "")[0] == tools
+    assert planning.current_result(planning.Memory(h)) is None
 
 
 def test_human_correction_invalidates_result_until_edit_succeeds():
     h = pair("1", "bonus_draft", {"execute": True}, revision="new", result_id="R", status="calculated")
-    assert host.current_result(host.Memory(h)) == "R"
+    assert planning.current_result(planning.Memory(h)) == "R"
     h += [host.message("user", "采用新约定")]
-    assert host.current_result(host.Memory(h)) is None
+    assert planning.current_result(planning.Memory(h)) is None
     h += pair("2", "bonus_draft", {"revision": "new", "show": ["metrics"]}, revision="new", status="draft")
-    assert host.current_result(host.Memory(h)) is None
+    assert planning.current_result(planning.Memory(h)) is None
     h += pair("3", "bonus_draft", {"execute": True}, revision="new2", result_id="R2", status="calculated")
-    assert host.current_result(host.Memory(h)) == "R2"
+    assert planning.current_result(planning.Memory(h)) == "R2"
     h += pair("4", "bonus_draft", {"execute": True}, status="invalid")
-    assert host.current_result(host.Memory(h)) is None
+    assert planning.current_result(planning.Memory(h)) is None
 
 
 def test_duplicate_reads_in_one_parallel_turn_do_not_count_as_many_turns():
     parts = [page(str(i), "A", ["一条事实"]) for i in range(6)]
     h = [p[0] for p in parts] + [p[1] for p in parts]
-    assert host.Memory(h).mode == "normal"
+    assert planning.Memory(h).mode == "normal"
     for n in range(5):
         h += page("old" + str(n), "A", ["一条事实"])
-    assert host.Memory(h).mode == "resolve"
+    assert planning.Memory(h).mode == "resolve"
     h += pair("made", "bonus_draft", {"execute": True}, revision="new", status="calculated", result_id="v")
-    assert host.Memory(h).mode == "normal"
+    assert planning.Memory(h).mode == "normal"
 
 
 def test_nonidentical_turns_same_subtotals_and_separate_dates():
@@ -138,11 +139,11 @@ def test_nonidentical_turns_same_subtotals_and_separate_dates():
             result_id="R",
             items=[{"keys": dict(keys), "count": 11}],
         )
-    assert host.Memory(h).mode == "recover"
+    assert planning.Memory(h).mode == "recover"
     h += pair(
         "4", "bonus_rollup", {}, result_id="R", items=[{"keys": {"班组": "甲", "期间": "12月"}, "count": 11}]
     )
-    assert host.Memory(h).mode == "normal"
+    assert planning.Memory(h).mode == "normal"
 
 
 def test_live_local_tools_fake_model_resume(tmp_path, monkeypatch):
@@ -221,7 +222,7 @@ def test_recover_before_sending_does_not_reuse_subtotal_or_extend_tools(tmp_path
     h += pair(
         "big", "bonus_rollup", {"result_id": "subtotal"}, result_id="subtotal", items=["上次金额" * 10000]
     )
-    mem = host.Memory(h)
+    mem = planning.Memory(h)
     ledger = host.Meter(tmp_path / "offline.sqlite", 12000)
     args = SimpleNamespace(
         limit=12000, work=tmp_path, focus=False, consult=False, report=False, allocation=False
@@ -235,13 +236,37 @@ def test_recover_before_sending_does_not_reuse_subtotal_or_extend_tools(tmp_path
         return {"model": "fake"}
 
     monkeypatch.setattr(host, "complete", stub)
-    req = dict(input=h, max_output_tokens=1200, tools=[dict(name="bonus_draft"), dict(name="bonus_inspect")])
-    trace = {}
-    asyncio.run(host.request_with_memory(None, ledger, req, None, Reader(), mem, trace, args))
-    assert trace["view"] == "checkpoint" and ledger.summary()["calls"] == len(sent) == 1
+
+    async def simulate(client, state, view, mode, tools):
+        trace = mem.audit()
+        trace["view"] = view
+        if view == "checkpoint":
+            context = await planning.messages(
+                Reader(), h, memory=mem, record=trace, compact=True, checkpoint=True
+            )
+        else:
+            context = h
+        return dict(
+            context=context,
+            instructions="compute",
+            allowed=["bonus_draft"],
+            helpers=[],
+            trace=trace,
+            current_result=None,
+            next_view={"agent": "compact", "compact": "checkpoint"}.get(view),
+        )
+
+    monkeypatch.setattr(host, "sync_plan", simulate)
+    args.model = "stub"
+    _, req, trace = asyncio.run(
+        host.request_from_plan(
+            None, ledger, None, Reader(), {}, [dict(name="bonus_draft"), dict(name="bonus_inspect")], args
+        )
+    )
+    assert trace["trace"]["decision"] == mem.decisions.mode and ledger.summary()["calls"] == len(sent) == 1
     view = host.dump(req["input"])
     assert "计续重" in view and "首重单价" in view and "previous_only" in view and "上次金额" not in view
-    assert req["tools"] == [{"name": "bonus_draft"}] and host.current_result(mem) is None
+    assert req["tools"] == [{"name": "bonus_draft"}] and planning.current_result(mem) is None
 
 
 @pytest.mark.parametrize("failure", [host.ReservationTooLarge, host.SessionStop])
@@ -256,10 +281,28 @@ def test_recovery_keeps_objections_and_never_retries_an_unknown_receipt(tmp_path
 
     monkeypatch.setattr(host, "complete", reject)
     args = SimpleNamespace(work=tmp_path, focus=False, consult=False, report=False, allocation=False)
-    with pytest.raises(failure, match="stop"):
-        asyncio.run(
-            host.request_with_memory(None, None, dict(input=h), None, Reader(), host.Memory(h), {}, args)
+    mem = planning.Memory(h)
+    trace = mem.audit()
+    trace["view"] = "compact"
+    assert planning.fallback_view(mem, "default", "compact", trace) is None
+
+    async def frame(*a):
+        return dict(
+            context=h,
+            trace=trace,
+            current_result="R",
+            instructions="verify",
+            allowed=[],
+            helpers=[],
+            next_view=None,
         )
+
+    monkeypatch.setattr(host, "sync_plan", frame)
+    args.model = "stub"
+    ledger = host.Meter(tmp_path / "offline.sqlite", 12000)
+    args.limit = 12000
+    with pytest.raises(failure, match="stop"):
+        asyncio.run(host.request_from_plan(None, ledger, None, Reader(), {}, [], args))
     assert len(attempted) == 1
 
 
@@ -276,10 +319,17 @@ def test_export_receipt_must_be_current_present_and_intact(tmp_path):
         saved_attachment=path.name,
         sha256=hashlib.sha256(b"proof").hexdigest(),
     )
-    assert host.local_export(host.Memory(h), tmp_path) == path
-    assert host.local_export(host.Memory(h + [host.message("user", "修订运费")]), tmp_path) is None
+
+    def get(journal):
+        m = planning.Memory(journal)
+        return host.local_export(
+            dict(current_result=planning.current_result(m), attachment=planning.attachment(m)), tmp_path
+        )
+
+    assert get(h) == path
+    assert get(h + [host.message("user", "修订运费")]) is None
     path.write_bytes(b"changed")
-    assert host.local_export(host.Memory(h), tmp_path) is None
+    assert get(h) is None
 
 
 @pytest.mark.parametrize("label", ["总金额", "保留另一名称"])
@@ -296,7 +346,7 @@ def test_checkpoint_only_deduplicates_identical_label_maps(label):
         result_id="R",
         metric_labels={"x": label},
     )
-    view = asyncio.run(host.messages(Reader(), h, checkpoint=True, compact=True))
+    view = asyncio.run(planning.messages(Reader(), h, checkpoint=True, compact=True))
     bundle = json.loads(view[-1]["content"])
     assert "无关样表" not in host.dump(bundle)
     actual = bundle["latest_edit"]

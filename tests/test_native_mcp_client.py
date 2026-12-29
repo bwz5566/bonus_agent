@@ -9,6 +9,7 @@ import httpx
 import pytest
 
 from tools import bonus_gpt as host
+from bonus_agent.mcp import planning
 
 
 class Reader:
@@ -48,21 +49,21 @@ def events():
 def test_reading_history_cannot_move_latest_edit():
     history = events() + [host.message("assistant", "怎么算"), host.message("user", "每单")]
     for focus in (True, False):
-        compressed = asyncio.run(host.messages(Reader(), history, checkpoint=focus))
+        compressed = asyncio.run(planning.messages(Reader(), history, checkpoint=focus))
         assert "每单" in host.dump(compressed)
         assert "new" in host.dump(compressed) and "old" not in host.dump(compressed)
     assert len(host.dump(history)) > 33000
 
 
 def test_delivery_cannot_fall_back_to_older_success():
-    out = asyncio.run(host.report_messages(Reader(), events()))
+    out = asyncio.run(planning.report_messages(Reader(), events()))
     assert json.loads(out[-1]["content"])["metric_labels"] == {"x": "总金额"}
     for update in (
         [host.message("user", "新规则")],
         pair("3", "bonus_draft", {"patch": {"amount": "other"}}, status="invalid"),
     ):
         with pytest.raises(host.SessionStop):
-            asyncio.run(host.report_messages(Reader(), events() + update))
+            asyncio.run(planning.report_messages(Reader(), events() + update))
 
 
 def test_exact_receipt_and_unknown_stop(tmp_path):
