@@ -1101,3 +1101,21 @@ def test_rescan_uses_original_card_and_never_creates_a_user_reply(tmp_path,monke
         assert not host.j.has("interaction")
         return
     assert host.j.read("interaction")==card and not host.j.has("reply-"+ident)
+
+
+@pytest.mark.parametrize("recovered",[True,False])
+def test_form_review_preserves_failed_probes_but_requires_later_success(tmp_path,recovered):
+    from bonus_agent.calculation_dialog import WaitingForUser
+    broken=dict(evidence_request=dict(reason="检查归属",code="result=rows('nonexistent')"))
+    good=dict(evidence_request=dict(reason="改用已绑定表",code=PY_JOIN))
+    host,a=form_case(tmp_path,broken,*([good] if recovered else []),ASK_FORM,SOLVE_FORM)
+    def run():
+        return asyncio.run(host.model.request("line_grouping","核对归属",{},review=True))
+    if recovered:
+        assert run()==SOLVE_FORM["response"]
+        trail=a.calls[-1][1]["prior_checks"]
+        assert "script_error" in trail[0] and trail[1]["python"]["reads"]
+    else:
+        with pytest.raises(WaitingForUser):
+            run()
+        assert len(a.calls)==2 and "后续成功" in host.model.form_status

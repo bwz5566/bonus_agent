@@ -1,7 +1,7 @@
 """
 title: 奖金核算与独立复核
 requirements: openpyxl~=3.1.5,python-docx~=1.1,python-pptx~=1.0
-version: 1.0.20
+version: 1.0.21
 description: 读取本次核算包，站内双模型编制和独立审核，交付本人可下载的 Excel。不发放。
 """
 from __future__ import annotations
@@ -427,6 +427,8 @@ async def handle(text, root, owner, client, files, get_file, send, complete, pro
                             message += f"「{role}」按原行核对{stats['checked']}条姓名，未发现差异。"
         except WaitingForUser as exc:
             message = question(exc.card)
+            if host and getattr(host.model,"form_retry",None)==exc.card:
+                message += "\n\n原件复查记录　" + host.model.form_status
         # Include actual read-only investigations in the receipt, never infer
         # Python use from a proposal or display raw customer/employee rows.
         scripts = {}

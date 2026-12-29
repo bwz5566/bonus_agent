@@ -205,6 +205,7 @@ class CheckedModel:
         self.dialogue = None
         self.client = None
         self.form_retry = None
+        self.form_status = ""
 
     def checking_form(self):
         card = self.form_retry
@@ -267,7 +268,9 @@ class CheckedModel:
             return cached
         if rechecking:
             if not target_card or self.form_retry["stage"]!=describe(node):
+                self.form_status = f"当前恢复到 {node}，任务输入与原提问版本不同。未重发。"
                 self.dialogue.pending()
+            self.form_status = f"已定位 {node} 的原问题，正在回读原查证记录。"
         if self.dialogue and isinstance(original, dict) and not node.startswith(REVIEW):
             diagnostic = next((original[k] for k in ("problem", "error", "feedback", "correct")
                                if original.get(k)), None)
@@ -403,6 +406,7 @@ class CheckedModel:
                     async def only_saved(*args,**kwargs):
                         # Reconstruct the original question with its exact evidence.
                         # A cache miss must not silently commission another version.
+                        self.form_status = f"{node} 的查证缓存与当前输入不一致，未重发。"
                         self.dialogue.pending()
                         raise NeedEvidence("原查证步骤已变化。")
                     once = only_saved
@@ -423,6 +427,7 @@ class CheckedModel:
                 if rechecking and not stored_input:
                     saved_question=self.form_retry["problem"].removeprefix(f"「{describe(node)}」需要业务确认。")
                     if len(saved_question)>=580 or history:
+                        self.form_status = "原提问已截断或含失败修订，无法还原完整依据。"
                         self.dialogue.pending()
                     raw = dict(question=saved_question)
                 elif can_inquire and (node in ("agent_plan", "bind") or stored_input):
@@ -445,6 +450,7 @@ class CheckedModel:
                                                checks=checks)
                     if rechecking and (not isinstance(raw,dict) or not raw.get("question") or
                             self.form_retry["problem"]!=f"「{describe(node)}」需要业务确认。{str(raw['question'])[:580]}"):
+                        self.form_status = "已保存的查证答复与待答原题不一致，未重新提问。"
                         self.dialogue.pending()
                     if (self.agent_led and can_inquire and isinstance(raw,dict) and raw.get("question")
                             and node!="agent_plan" and not node.startswith(("adjudicate_","final_verdict_"))):
@@ -457,6 +463,8 @@ class CheckedModel:
                         raw = await investigate(self, once, node, prompt, current, raw, request_id)
                     decision(node, raw)
                 except NeedEvidence as exc:
+                    if rechecking:
+                        self.form_status = f"恢复 {node} 的原证据时未完成核对。{str(exc)[:180]}"
                     if self.dialogue:
                         self.dialogue.ask(
                             describe(node), str(exc), subject=request_id,

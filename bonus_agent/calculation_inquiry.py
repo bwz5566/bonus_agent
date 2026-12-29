@@ -125,13 +125,21 @@ async def reread_form(host, once, node, instruction, packet, raw, request_id, op
     """The original caller must prove applicability and still pass its full task contract."""
     from .calculation_contracts import InvalidReply, validate
     from .calculation_run import fingerprint
-    if (not isinstance(raw,dict) or not isinstance(raw.get("question"),str)
-            or any(raw.get(k) for k in ("issues","objections","refusal","missing","error","verdict",
-                                         "evidence_request","faults"))
-            or any("script_error" in check for check in checks)):
+    if not isinstance(raw,dict) or not isinstance(raw.get("question"),str):
+        host.form_status="原问题未保存为可核对的文字。"
+        return raw
+    flags=[k for k in ("issues","objections","refusal","missing","error","verdict",
+                       "evidence_request","faults") if raw.get(k)]
+    if flags:
+        host.form_status="原问题同时包含其他未解决的判断，不能只处理文字答复。"+", ".join(flags)
+        return raw
+    last_error=max((i for i,c in enumerate(checks) if "script_error" in c),default=-1)
+    if last_error>=0 and not any(c.get("python",{}).get("reads") for c in checks[last_error+1:]):
+        host.form_status="原数据查证没有后续成功的读取记录。请先核实查证失败原因。"
         return raw
     forms = form_evidence(host.documents,raw["question"])
     if not forms:
+        host.form_status="未定位到同一份材料内唯一可供核实的填写记录。"
         return raw
     task = dict(original_task=packet,unresolved=raw,forms=forms,prior_checks=checks)
     prompt = (instruction + """
@@ -142,12 +150,16 @@ forms 是可能相关的原题、同一材料的填写说明和完整题段，�
 仅当原答复明确解决全部疑问时返回 {"resolution":{"ref":"答复行R编号","quote":"逐字抄写该行完整答复","reason":"解释作答方式和为什么适用于本次具体情形"},"response":{原任务要求的完整结果}}。
 原任务输出格式仅用于 response，保留已有事实和其他约束，不新增规则、不把原答复推广到无关对象。""")
     label="form-evidence-"+request_id
+    if last_error>=0:
+        prompt += " prior_checks 中标记 script_error 的记录未取得证据，只能依据后续成功的读取结果。逐项确认已核实全部原疑点，否则返回 ask。"
+    host.form_status=f"已回读 {len(checks)} 条查证记录，正在核实原题。"
     async def check():
         if host.dialogue:
             host.dialogue.announce("原件答复复查","发现相关原题和填写记录，正在核对作答方式及适用范围。")
         return await once(node,prompt,task,**options)
     result = await host.journal.step(label,[prompt,task,options],check)
     if not isinstance(result,dict) or set(result)!={"resolution","response"}:
+        host.form_status="复查后原模型仍需本人确认。" if result=={"ask":True} else "复查缺少原文引证或完整答复。"
         return raw
     proof,candidate=result["resolution"],result["response"]
     ref=forms[0]["answer_ref"]
@@ -159,10 +171,12 @@ forms 是可能相关的原题、同一材料的填写说明和完整题段，�
             or not isinstance(candidate,dict) or any(candidate.get(k) for k in (
                 "question","issues","objections","refusal","missing","error","evidence_request","ask"))
             or candidate.get("verdict") in ("question","inspect","revise","fail")):
+        host.form_status="复查引文不一致或仍有异议，未采用新结论。"
         return raw
     try:
         validate(node,candidate,packet)
-    except (InvalidReply,NeedEvidence,KeyError,ValueError,TypeError,IndexError):
+    except (InvalidReply,NeedEvidence,KeyError,ValueError,TypeError,IndexError) as exc:
+        host.form_status="原题复查后，提交的结果仍未通过校验。"+str(exc)[:180]
         return raw
     host.journal.capture(label+"-verified",dict(request=request_id,stage=node,
         source=forms[0]["source"],exchange=forms[0]["exchange"],instructions=forms[0]["instructions"],

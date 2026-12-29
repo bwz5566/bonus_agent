@@ -402,6 +402,7 @@ class Workflow:
             # Keep the card live until the exact requesting stage has validated
             # its new candidate. This permission exists only on this Workflow.
             self.model.form_retry=card
+            self.model.form_status="已找到填写记录，尚未恢复到原提问节点。"
             return
         if (card and card["stage"]==describe("review_probe") and card["issue_id"]==ident
                 and self.model.agent_led and getattr(self.model.model,"verify_membership",False)
