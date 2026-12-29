@@ -999,6 +999,82 @@ def form_case(tmp_path, *answers):
     return host,a
 
 
+@pytest.mark.parametrize("review", [False,True])
+@pytest.mark.parametrize("question", [ASK_FORM,dict(action="ask",reason=ASK_FORM["question"])])
+def test_delegated_filled_exchange_returns_to_original_caller(tmp_path,review,question):
+    host,a=form_case(tmp_path,dict(evidence_request=dict(reason="工单月份按哪天算")),
+                     dict(action="python",code=PY_JOIN),question,SOLVE_FORM)
+    def run():
+        return asyncio.run(host.model.request("line_grouping","核对归属",{},review=review))
+    assert run()==SOLVE_FORM["response"]
+    assert [c[0] for c in a.calls]==["line_grouping","inquiry_decide","inquiry_decide","line_grouping"]
+    assert a.calls[-1][2]["review"]==review
+    task=a.calls[-1][1]
+    assert task["forms"][0]["answer_ref"]=="R5"
+    trace=task["prior_checks"][0]["investigation_question"]
+    assert trace["reply"]==question and trace["observations"][0]["output"]["hits"]==0
+    assert not host.j.has("interaction") and not host.j.has("local-confirmation")
+    assert run()==SOLVE_FORM["response"] and len(a.calls)==4
+
+
+@pytest.mark.parametrize("reason",[
+    dict(action="ask",reason="请问另一张表的说明在哪里？"),
+    dict(action="ask",reason=ASK_FORM["question"],objections=["原件冲突"]),
+    dict(action="ask",reason=ASK_FORM["question"],refusal=True),
+    dict(action="ask",reason=ASK_FORM["question"],error="未读到原件"),
+])
+def test_delegated_refusals_and_unrelated_questions_not_resolved(tmp_path,reason):
+    from bonus_agent.calculation_dialog import WaitingForUser
+    host,a=form_case(tmp_path,dict(evidence_request=dict(reason="工单月份")),reason)
+    with pytest.raises(WaitingForUser):
+        asyncio.run(host.model.request("line_grouping","核对归属",{},review=True))
+    assert len(a.calls)==2 and not list(host.j.root.glob("form-evidence*"))
+    with pytest.raises(NeedEvidence):
+        host.recheck_sources(host.j.read("interaction")["issue_id"])
+
+
+@pytest.mark.parametrize("change", ["unchanged","stale","refused","wrong_source","missing_probe"])
+def test_resume_old_delegated_question_from_exact_saved_probe(tmp_path,monkeypatch,change):
+    from bonus_agent.calculation_dialog import WaitingForUser
+    from bonus_agent import calculation_inquiry as inquiry
+    answer=SOLVE_FORM
+    if change=="refused":
+        answer={"ask":True}
+    elif change=="wrong_source":
+        answer=dict(answer,resolution=dict(answer["resolution"],ref="R7"))
+    host,a=form_case(tmp_path,dict(evidence_request=dict(reason="原件如何作答")),
+                     dict(action="ask",reason=ASK_FORM["question"]),answer)
+    def run():
+        return asyncio.run(host.model.request("line_grouping","核对归属",{},review=True))
+    with monkeypatch.context() as m:
+        m.setattr(inquiry,"form_evidence",lambda *_:[])
+        with pytest.raises(WaitingForUser) as stopped:
+            run()
+    card=stopped.value.card
+    assert card["problem"]==ASK_FORM["question"]
+    if change in ("stale","missing_probe"):
+        probe=next(host.j.root.glob("probe-*-inquiry_decide.json"))
+        if change=="stale":
+            host.j.put(probe.stem,dict(action="ask",reason="新问题"))
+        else:
+            probe.rename(probe.with_suffix(".saved"))
+        with pytest.raises(NeedEvidence):
+            host.recheck_sources(card["issue_id"])
+        assert host.j.read("interaction")==card and len(a.calls)==2
+        return
+    host.recheck_sources(card["issue_id"])
+    if change=="unchanged":
+        assert run()==SOLVE_FORM["response"]
+        assert host.j.read("archived-"+card["issue_id"])==card and not host.j.has("interaction")
+    else:
+        for _ in range(2):
+            with pytest.raises(WaitingForUser):
+                run()
+        assert host.j.read("interaction")==card
+    assert [c[0] for c in a.calls]==["line_grouping","inquiry_decide","line_grouping"]
+    assert not list(host.j.root.glob("reply-*")) and not host.j.has("local-confirmation")
+
+
 @pytest.mark.parametrize("review",[False,True])
 def test_written_answer_checked_after_python_without_user_decision(tmp_path,review):
     host,a=form_case(tmp_path,dict(evidence_request=dict(reason="计算日期",code=PY_JOIN)),ASK_FORM,SOLVE_FORM)

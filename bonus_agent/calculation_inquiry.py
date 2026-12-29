@@ -121,6 +121,24 @@ def form_evidence(refs, question):
     return [dict(context[0],passage=passage,question_ref=q,answer_ref=a)]
 
 
+def saved_delegated_question(journal,card):
+    """Preflight only. Actual replay must revalidate every step and its parent."""
+    from .calculation_research import inquiry_question
+    from .calculation_run import fingerprint
+    for path in journal.root.glob("inquiry-input-*.json"):
+        match=re.fullmatch(r"inquiry-input-([0-9a-f]{64})",path.stem)
+        if match and fingerprint(match[1])==card["subject"]:
+            raw=journal.checked(path.stem,match[1])
+            if not isinstance(raw,dict) or set(raw)!={"evidence_request"}:
+                return False
+            break
+    else:
+        return False
+    return any(inquiry_question(journal.read(p.stem))==card["problem"]
+               for p in journal.root.glob("probe-*-inquiry_decide.json")
+               if journal.has(p.stem+"-checkpoint"))
+
+
 async def reread_form(host, once, node, instruction, packet, raw, request_id, options, checks):
     """The original caller must prove applicability and still pass its full task contract."""
     from .calculation_contracts import InvalidReply, validate
@@ -152,6 +170,9 @@ forms 是可能相关的原题、同一材料的填写说明和完整题段，�
     label="form-evidence-"+request_id
     if last_error>=0:
         prompt += " prior_checks 中标记 script_error 的记录未取得证据，只能依据后续成功的读取结果。逐项确认已核实全部原疑点，否则返回 ask。"
+    if checks and "investigation_question" in checks[-1]:
+        prompt += (" investigation_question 是查证助手提出的疑问，保留原始读取结果。请对照原件作答说明、原题、全部选项和实际填写内容，"
+                   "逐项验证委托查证的问题。不得把提问、推测或缺少勾选当作答复。证据仍不完整或相互冲突时返回 ask。")
     host.form_status=f"已回读 {len(checks)} 条查证记录，正在核实原题。"
     async def check():
         if host.dialogue:
@@ -681,15 +702,22 @@ async def _supplement(host,once,node,instruction,packet,raw,request_id,options,e
         else:
             evidence["fragment"]=read_fragment(payloads,req["payload_id"],req["page"],host=host,packet=packet)
     if set(req) == {"reason"}:
-        from .calculation_research import research
+        from .calculation_research import InquiryQuestion, research
         context = {k:packet[k] for k in (
             "program","expressions","schedules","definitions","contract","parameters","worksheet",
             "earlier_issues","source_observations","case_checks","allocation_checks","rate_sources",
             "report_index","totals_by_person","settlement","roles","objection","review_evidence","selection"
         ) if isinstance(packet,dict) and k in packet}
-        evidence["investigation"] = await research(
-            host, once, host.binding or {}, node, dict(detail=req["reason"]), request_id,
-            execution=context,shared_payloads=payloads)
+        try:
+            evidence["investigation"] = await research(
+                host, once, host.binding or {}, node, dict(detail=req["reason"]), request_id,
+                execution=context,shared_payloads=payloads)
+        except InquiryQuestion as pending:
+            if (node=="agent_plan" or node.startswith(("adjudicate_","final_verdict_"))
+                    or not form_evidence(host.documents,str(pending))):
+                raise
+            evidence["investigation_question"]=pending.trace
+            return dict(question=str(pending)),evidence
     if "refs" in req:
         refs = req["refs"]
         originals = evidence_index(host.inventory)

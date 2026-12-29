@@ -383,6 +383,7 @@ class Workflow:
         """
         from .calculation_director import review_bindings
         from .calculation_feedback import describe
+        from .calculation_inquiry import form_evidence, saved_delegated_question
         import re
 
         spec = self.identify()
@@ -390,10 +391,10 @@ class Workflow:
         card = dialogue._read()
         if (card and card["issue_id"]==ident and self.model.agent_led and not dialogue._reply(card)
                 and "accept" not in card["choices"] and not self.dependencies
-                and card["problem"].startswith(f"「{card['stage']}」需要业务确认。")
                 and not any(self.j.has(k) for k in ("release-check","awaiting-confirmation",
-                    "local-confirmation","delivery","basis-snapshot","draft"))):
-            from .calculation_inquiry import form_evidence
+                    "local-confirmation","delivery","basis-snapshot","draft"))
+                and (card["problem"].startswith(f"「{card['stage']}」需要业务确认。")
+                     or saved_delegated_question(self.j,card))):
             from .calculation_director import evidence_index
             inv=self.j.checked("inventory",spec)
             refs=evidence_index(dict(documents=inv["documents"],sheets={},scope={}))

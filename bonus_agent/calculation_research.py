@@ -48,6 +48,27 @@ def message(response):
     return str(response.get("reason") or _summary(response) or "缺少判断依据。")
 
 
+class InquiryQuestion(NeedEvidence):
+    """Only a delegated fact finder's question, never an audit verdict or an error."""
+    def __init__(self, question, packet, reply):
+        super().__init__(question)
+        self.trace = dict(reply=reply, observations=packet["observations"],
+                          evidence=packet["evidence"], previous=packet["previous"])
+
+
+def inquiry_question(reply):
+    if not isinstance(reply,dict):
+        return None
+    if set(reply)=={"question"}:
+        text=reply["question"]
+    elif (set(reply) in ({"action","reason"},{"decision","reason"})
+          and (reply.get("action") or reply.get("decision"))=="ask"):
+        text=reply["reason"]
+    else:
+        return None
+    return text if isinstance(text,str) and text.strip() else None
+
+
 def _pages(data):
     raw = json.dumps(data,ensure_ascii=False,allow_nan=False)
     return [raw[i:i+6400] for i in range(0,len(raw),6400)]
@@ -205,6 +226,12 @@ async def research(host, once, binding, stage, item, key, seed=None, *, defer=Fa
             return await once(label, prompt, packet, review=review, maximum=4096, think=True)
         answer = await j.step(tag + f"-{step}-{label}", [prompt, packet, review], perform)
         _require(isinstance(answer, dict), "调查没有返回可核对的结果。")
+        # Only an intermediate fact request may return to its issuer. Direct
+        # objections, unresolved tool errors and independent vetoes stay open.
+        question=inquiry_question(answer)
+        if (execution is not None and not review and not errors and rejected_at is None
+                and question and getattr(host.model,"agent_led",False)):
+            raise InquiryQuestion(question, packet, answer)
         _require(_ok(answer), message(answer))
         return answer
 

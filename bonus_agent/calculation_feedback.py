@@ -448,10 +448,15 @@ class CheckedModel:
                         await self.journal.step("inquiry-input-"+request_id, request_id, preserved)
                         raw = await supplement(self, once, node, base, current, raw, request_id, request_options,
                                                checks=checks)
-                    if rechecking and (not isinstance(raw,dict) or not raw.get("question") or
-                            self.form_retry["problem"]!=f"「{describe(node)}」需要业务确认。{str(raw['question'])[:580]}"):
-                        self.form_status = "已保存的查证答复与待答原题不一致，未重新提问。"
-                        self.dialogue.pending()
+                    if rechecking:
+                        question=raw.get("question") if isinstance(raw,dict) else None
+                        matches={f"「{describe(node)}」需要业务确认。{str(question)[:580]}"}
+                        if stored_input and checks and "investigation_question" in checks[-1]:
+                            # Legacy delegated questions kept the original unprefixed text.
+                            matches.add(str(question))
+                        if not question or self.form_retry["problem"] not in matches:
+                            self.form_status = "已保存的查证答复与待答原题不一致，未重新提问。"
+                            self.dialogue.pending()
                     if (self.agent_led and can_inquire and isinstance(raw,dict) and raw.get("question")
                             and node!="agent_plan" and not node.startswith(("adjudicate_","final_verdict_"))):
                         from .calculation_inquiry import reread_form
