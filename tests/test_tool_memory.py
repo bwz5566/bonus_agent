@@ -1,4 +1,9 @@
 import asyncio
+import hashlib
+from types import SimpleNamespace
+
+import pytest
+
 from tools import bonus_gpt as host
 from tests.test_native_mcp_client import Reader, pair
 
@@ -143,7 +148,6 @@ def test_nonidentical_turns_same_subtotals_and_separate_dates():
 def test_live_local_tools_fake_model_resume(tmp_path, monkeypatch):
     """Exercise the default CLI loop and real MCP. Never send to an API."""
     import json
-    from types import SimpleNamespace
     from bonus_agent.mcp.server import capabilities
 
     file = tmp_path / "routes.csv"
@@ -205,3 +209,99 @@ def test_live_local_tools_fake_model_resume(tmp_path, monkeypatch):
     asyncio.run(host.run(args))
     assert len(list(work.glob("*.xlsx"))) == 1
     assert turns == list(range(9))
+
+
+def test_recover_before_sending_does_not_reuse_subtotal_or_extend_tools(tmp_path, monkeypatch):
+    h = [host.message("user", "合计运费")]
+    h += page("src", "S", ["首重单价"], sid="ref")
+    h += pair(
+        "calc", "bonus_draft", {"execute": True}, revision="new", result_id="subtotal", status="calculated"
+    )
+    h += [host.message("assistant", "计续重吗"), host.message("user", "计续重")]
+    h += pair(
+        "big", "bonus_rollup", {"result_id": "subtotal"}, result_id="subtotal", items=["上次金额" * 10000]
+    )
+    mem = host.Memory(h)
+    ledger = host.Meter(tmp_path / "offline.sqlite", 12000)
+    args = SimpleNamespace(
+        limit=12000, work=tmp_path, focus=False, consult=False, report=False, allocation=False
+    )
+    sent = []
+
+    async def stub(api, meter, request, key):
+        ticket = meter.reserve("test", "once", "fake", host.dump(request).encode())
+        sent.append(request)
+        meter.finish(ticket, dict(prompt_tokens=5, completion_tokens=3), "receipt", 0)
+        return {"model": "fake"}
+
+    monkeypatch.setattr(host, "complete", stub)
+    req = dict(input=h, max_output_tokens=1200, tools=[dict(name="bonus_draft"), dict(name="bonus_inspect")])
+    trace = {}
+    asyncio.run(host.request_with_memory(None, ledger, req, None, Reader(), mem, trace, args))
+    assert trace["view"] == "checkpoint" and ledger.summary()["calls"] == len(sent) == 1
+    view = host.dump(req["input"])
+    assert "计续重" in view and "首重单价" in view and "previous_only" in view and "上次金额" not in view
+    assert req["tools"] == [{"name": "bonus_draft"}] and host.current_result(mem) is None
+
+
+@pytest.mark.parametrize("failure", [host.ReservationTooLarge, host.SessionStop])
+def test_recovery_keeps_objections_and_never_retries_an_unknown_receipt(tmp_path, monkeypatch, failure):
+    h = pair("edit", "bonus_draft", {"execute": True}, revision="new", status="calculated", result_id="R")
+    h += pair("check", "bonus_check_claims", {"result_id": "R"}, status="mismatch", error="工时不符")
+    attempted = []
+
+    async def reject(api, ledger, request, key):
+        attempted.append(request)
+        raise failure("stop")
+
+    monkeypatch.setattr(host, "complete", reject)
+    args = SimpleNamespace(work=tmp_path, focus=False, consult=False, report=False, allocation=False)
+    with pytest.raises(failure, match="stop"):
+        asyncio.run(
+            host.request_with_memory(None, None, dict(input=h), None, Reader(), host.Memory(h), {}, args)
+        )
+    assert len(attempted) == 1
+
+
+def test_export_receipt_must_be_current_present_and_intact(tmp_path):
+    rid = "8" * 64
+    path = tmp_path / (rid + ".xlsx")
+    path.write_bytes(b"proof")
+    h = pair("draft", "bonus_draft", {"execute": True}, revision="new", result_id=rid, status="calculated")
+    h += pair(
+        "out",
+        "bonus_export",
+        {"result_id": rid},
+        result_id=rid,
+        saved_attachment=path.name,
+        sha256=hashlib.sha256(b"proof").hexdigest(),
+    )
+    assert host.local_export(host.Memory(h), tmp_path) == path
+    assert host.local_export(host.Memory(h + [host.message("user", "修订运费")]), tmp_path) is None
+    path.write_bytes(b"changed")
+    assert host.local_export(host.Memory(h), tmp_path) is None
+
+
+@pytest.mark.parametrize("label", ["总金额", "保留另一名称"])
+def test_checkpoint_only_deduplicates_identical_label_maps(label):
+    import json
+
+    h = pair("caps", "bonus_capabilities", {}, protocol="v", workpaper={"example": "无关样表"})
+    h += pair(
+        "plan",
+        "bonus_draft",
+        {"execute": True},
+        revision="new",
+        status="calculated",
+        result_id="R",
+        metric_labels={"x": label},
+    )
+    view = asyncio.run(host.messages(Reader(), h, checkpoint=True, compact=True))
+    bundle = json.loads(view[-1]["content"])
+    assert "无关样表" not in host.dump(bundle)
+    actual = bundle["latest_edit"]
+    assert actual["draft"]["metrics"]["x"][0] == "总金额"
+    if label == "总金额":
+        assert "metric_labels" not in actual and "label_source" in actual
+    else:
+        assert actual["metric_labels"]["x"] == label
