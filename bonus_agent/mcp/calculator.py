@@ -366,6 +366,16 @@ class Snapshots:
 
         require(isinstance(result_id, str) and re.fullmatch("[a-f0-9]{64}", result_id), "需要有效的计算编号。")
         state, root = self._pair(result_id)
+        if "python_report" in state:
+            from .python_report import workbook as python_workbook
+            pointer = self.root / "export-v7" / result_id
+            if pointer.is_file():
+                sha = pointer.read_text("ascii")
+                return sha, self._load("reports", sha)
+            data = python_workbook(self, state, result_id)
+            sha = self._save("reports", data)
+            write_text(pointer, sha)
+            return sha, data
         ready(root)
         pointer = self.root / "export-v7" / result_id
         if pointer.is_file():

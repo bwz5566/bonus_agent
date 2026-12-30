@@ -40,13 +40,18 @@ def journal(store, state):
 
 def scoped_answers(store, origin, goal, bank):
     """Caller-selected business answers, never writable by a model event or usable for approval."""
+    docs = [store.source(sid) for sid in origin["sources"].values()]
+    hashes = {d["name"]: d["sha256"] for d in docs}
+    require(len(hashes) == len(docs), "本批原件文件名重复。")
+    return match_answers(hashes, goal, bank)
+
+
+def match_answers(hashes, goal, bank):
     require(
         isinstance(bank, dict) and set(bank) == {"goal", "hashes", "items"} and bank["goal"] == goal,
         "历史答复的核算请求不同。",
     )
-    docs = [store.source(sid) for sid in origin["sources"].values()]
-    hashes = {d["name"]: d["sha256"] for d in docs}
-    require(hashes and len(hashes) == len(docs) and hashes == bank["hashes"], "历史答复与本批原件指纹不符。")
+    require(hashes and hashes == bank["hashes"], "历史答复与本批原件指纹不符。")
     entries = bank["items"]
     require(
         isinstance(entries, list) and len(entries) <= 60 and len(encode(entries)) <= 60000,

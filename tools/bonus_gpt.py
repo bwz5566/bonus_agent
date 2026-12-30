@@ -1,4 +1,4 @@
-"""Reference native tool client. No WebUI, embedded business plan, or model-written Python.
+"""Reference native tool client. The optional Python workspace runs only inside MCP/WASI.
 
 Run from an editable install. A private HTTP server lives only for this invocation.
 The work directory contains sensitive transcripts. Use one private directory per case.
@@ -134,7 +134,7 @@ def toolset(schemas, allocation):
             strict=False,
         )
         for t in schemas
-        if t["name"] not in excluded
+        if t["name"] not in excluded and t["name"] != "bonus_python"
     ]
 
 
@@ -623,11 +623,17 @@ async def run(args):
     if ledger.summary()["reserved"]:
         raise SessionStop("有未结算的模型用量，已停止。")
     async with local_mcp(root / "server") as client:
+        if getattr(args,"python",False):
+            import sys
+            from bonus_agent.mcp.python_client import session
+            return await session(sys.modules[__name__],client,ledger,args,root)
         tools = toolset(await client.tools(), args.allocation)
         if path.exists():
             if args.files or args.request or getattr(args, "answer_bank", None):
                 raise SessionStop("已有原始对话，请通过 --reply 追加答复。")
             state = json.loads(path.read_bytes())
+            if state.get("engine") == "python":
+                raise SessionStop("本案须用 --python 模式恢复。")
             if state.get("requested_model", args.model) != args.model or (
                 "requested_model" not in state and provider_for(args.model) != "openai"
             ):
@@ -869,6 +875,7 @@ def main():
     mode.add_argument("--consult", action="store_true", help="根据最新保存的方案汇总待确认事项，单次请求")
     mode.add_argument("--focus", action="store_true", help="仅续编最新方案及导出，单次请求")
     args.add_argument("--allocation", action="store_true")
+    args.add_argument("--python",action="store_true",help="使用隔离 Python MCP 模式，复核后自动导出试算报表。")
     args.add_argument(
         "--auto-export",
         action="store_true",
