@@ -149,10 +149,15 @@ def compile_paper(store, paper):
     sources = {}
     for alias, entry in spec["tables"].items():
         require(isinstance(entry, dict) and isinstance(entry.get("source"), str), f"{alias} 缺少 source。")
+        require(
+            isinstance(entry.get("fields"), dict) and entry["fields"],
+            f"tables.{alias}.fields 需要非空列定义，例如 {{'qty':[2,'number']}}。",
+        )
         code = entry["source"]
         require(code in paper["sources"], f"{alias} 请用当前原件代号，不要另填路径。")
         sid = paper["sources"][code]
         raw = store.source(sid)
+        require("sheets" in raw, f"tables.{alias}.source={code} 不是原始数据表，请用 bonus_source 核对文档。")
         sheets = raw["sheets"]
         sheet = entry.get("sheet") or (next(iter(sheets)) if len(sheets) == 1 else None)
         require(sheet in sheets, f"{alias} 未找到工作表，请从 {list(sheets)[:12]} 选择。")
@@ -227,7 +232,16 @@ def workpaper(store, revision, sources, patch, execute, show):
         from .server import invalid
 
         try:
-            result = store.calculate(compile_paper(store, paper), paper=paper)
+            plan = compile_paper(store, paper)
+            signature = digest(encode([paper["sources"], {k: v for k, v in draft.items() if k != "notes"}]))
+            previous = store.last_trial
+            if "notes" in patch and previous and previous[0] == signature:
+                snapshot = store._snapshot(previous[1])
+                require(snapshot["plan"] == json.loads(encode(plan)), "工作稿与已验证方案不同，不能复用。")
+                result = dict(snapshot["summary"], result_id=previous[1], reused_calculation=True)
+            else:
+                result = store.calculate(plan, paper=paper)
+                store.last_trial = (signature, result["result_id"])
         except (
             ValueError,
             TypeError,

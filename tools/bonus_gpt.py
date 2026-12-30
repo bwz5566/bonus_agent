@@ -113,7 +113,11 @@ async def download(client, meta, work):
     if len(data) != meta["bytes"] or hashlib.sha256(data).hexdigest() != meta["sha256"]:
         raise SessionStop("附件摘要不一致。")
     name = rid + ".xlsx"
-    (work / name).write_bytes(data)
+    temp = work / (name + ".part")
+    if temp.is_symlink():
+        raise SessionStop("临时附件路径异常。")
+    temp.write_bytes(data)
+    os.replace(temp, work / name)
     return name
 
 
@@ -279,9 +283,25 @@ def add_reply(state, reply):
     state["status"] = "running"
 
 
+async def plan_call(client, **params):
+    # Content-addressed plan changes are immutable and idempotent for the same
+    # parent and event set. This retry never repeats a model or approval request.
+    for attempt in range(3):
+        try:
+            return await client.call("bonus_plan", **params)
+        except TransportError as exc:
+            if not exc.retryable or exc.tool_error or attempt == 2:
+                raise
+        except (ConnectionError, TimeoutError):
+            if attempt == 2:
+                raise
+        print("规划连接中断，保留本轮答复并自动恢复。", flush=True)
+        await asyncio.sleep(0.25 * 2**attempt)
+
+
 async def plan_view(client, params):
     """Assemble a verified MCP response without ever sending attachment bytes to the model."""
-    response = await client.call("bonus_plan", **params)
+    response = await plan_call(client, **params)
     if response.get("frame_id"):
         key = response["frame_id"]
         data = bytearray()
@@ -296,7 +316,7 @@ async def plan_view(client, params):
                 break
             if response["next_offset"] != len(data):
                 raise SessionStop("规划上下文的分页不连续。")
-            response = await client.call("bonus_plan", frame_id=key, offset=len(data))
+            response = await plan_call(client, frame_id=key, offset=len(data))
         if hashlib.sha256(data).hexdigest() != key:
             raise SessionStop("规划上下文摘要不符。")
         response = json.loads(data)
@@ -400,7 +420,39 @@ async def request_from_plan(api, ledger, key, client, state, tools, args):
                 finish_text(state, frame, [], args.work.resolve())
                 return None
             raise SessionStop("导出回执已保存，但本机附件缺失或校验不符。请按原结果编号重新下载。")
+        candidate = frame.get("export_candidate")
+        if (
+            mode == "default"
+            and state.get("auto_export")
+            and candidate
+            and not state["pending"]
+            and candidate["result_id"] == frame["current_result"]
+            and candidate["stage"] == ("allocation" if state["allocation"] else "basis")
+        ):
+            rid = candidate["result_id"]
+            # Record a host action explicitly. No imitation of a user response
+            # and no extra model round to copy a version identifier.
+            cid = "host_export_" + secrets.token_hex(12)
+            call = dict(
+                type="function_call", name="bonus_export", arguments=dump({"result_id": rid}), call_id=cid
+            )
+            value = await invoke(client, call, {"bonus_export"}, args.work.resolve())
+            state["history"].extend(
+                [call, dict(type="function_call_output", call_id=cid, output=dump(value))]
+            )
+            state.setdefault("host_actions", []).append(dict(call_id=cid, **candidate))
+            save(args.work / "chat.json", state)
+            if not value.get("saved_attachment"):
+                raise SessionStop("本版未通过自动导出检查。" + str(value.get("error", ""))[:450])
+            print("MCP 自动导出，等待本地回读", rid, flush=True)
+            tried.clear()
+            continue
         trace = frame["trace"]
+        if state.get("auto_export") and mode == "default":
+            finish = "人员分配" if state["allocation"] else "声明目标的最终试算"
+            frame["instructions"] += (
+                f"本次已要求自动导出。完成原件查证、业务问答和关键核对后，单独提交{finish}。成功后宿主将自动复算并校验 Excel，不再重复交付。存在未决疑义时先问，勿提前提交。"
+            )
         current = [t for t in tools if t["name"] in frame["allowed"]]
         current.extend(t for t in frame["helpers"] if t["name"] in ("ask_user", "recall_answer"))
         if frame.get("deliberate"):
@@ -460,6 +512,8 @@ async def run(args):
             if args.files or args.request or getattr(args, "answer_bank", None):
                 raise SessionStop("已有原始对话，请通过 --reply 追加答复。")
             state = json.loads(path.read_bytes())
+            if getattr(args, "auto_export", False) and not state.get("auto_export"):
+                raise SessionStop("已有案卷不能中途改为自动导出。")
             if state["allocation"] != args.allocation:
                 raise SessionStop("本次会话工具授权范围不同。")
         else:
@@ -468,6 +522,7 @@ async def run(args):
             inputs = await prepare(client, args.files)
             state = dict(
                 inputs=inputs,
+                auto_export=bool(getattr(args, "auto_export", False)),
                 allocation=args.allocation,
                 events=[],
                 pending=False,
@@ -512,7 +567,11 @@ async def run(args):
             while not state["pending"]:
                 history = state["history"]
                 try:
-                    turn = await request_from_plan(api, ledger, key, client, state, tools, args)
+                    if state.get("paid_turn"):
+                        turn = state["paid_turn"]
+                        print("按已核销的模型回执恢复，不重复请求模型。", flush=True)
+                    else:
+                        turn = await request_from_plan(api, ledger, key, client, state, tools, args)
                 except ReservationTooLarge as exc:
                     # All presentations were refused before transmission. Persist the
                     # acknowledged journal cursor, especially after a user response.
@@ -533,6 +592,15 @@ async def run(args):
                     save(path, state)
                     return
                 response, request, frame = turn
+                if not state.get("paid_turn"):
+                    # Keep only the fields used for processing tool calls. The
+                    # API credential and raw prompt are never checkpointed here.
+                    state["paid_turn"] = [
+                        response,
+                        {"tools": [{"name": t["name"]} for t in request["tools"]]},
+                        {k: v for k, v in frame.items() if k not in ("context", "instructions")},
+                    ]
+                    save(path, state)
                 trace = frame["trace"]
                 evidence_names = set(frame["reads"]) & {t["name"] for t in tools}
                 calls = [
@@ -605,6 +673,7 @@ async def run(args):
                             str(value.get("error", ""))[:170],
                             flush=True,
                         )
+                state.pop("paid_turn", None)
                 save(path, state)
                 if trace.get("repeat_failure") and calls and not state["pending"]:
                     after = await sync_plan(client, state, "agent", "default", tools)
@@ -619,6 +688,41 @@ async def run(args):
                     save(path, state)
                 if not calls or args.focus or args.report:
                     return
+
+
+async def resilient_run(args):
+    """Reopen the same local MCP on a transient disconnect, never a new job."""
+    from copy import copy
+
+    existed = (args.work / "chat.json").exists()
+    try:
+        return await run(args)
+    except (TransportError, ConnectionError, TimeoutError) as exc:
+        if isinstance(exc, TransportError) and (not exc.retryable or exc.tool_error):
+            raise
+        path = args.work / "chat.json"
+        if (
+            (existed and (args.files or args.request))
+            or not path.exists()
+            or args.prepare_only
+            or args.focus
+            or args.download
+            or args.report
+            or args.consult
+        ):
+            raise
+        checkpoint = json.loads(path.read_bytes())
+        if checkpoint["pending"] or Meter(args.work / "usage.sqlite", args.limit).summary()["reserved"]:
+            raise
+        if args.reply and not any(
+            t.get("role") == "user" and t.get("content") == args.reply for t in checkpoint["history"][1:]
+        ):
+            raise
+        resume = copy(args)
+        resume.files = resume.request = resume.answer_bank = resume.reply = None
+        print("本机 MCP 临时断开，按已保存的对话和用量恢复一次。", flush=True)
+        await asyncio.sleep(0.5)
+        return await run(resume)
 
 
 def main():
@@ -638,11 +742,16 @@ def main():
     mode.add_argument("--focus", action="store_true", help="仅续编最新方案及导出，单次请求")
     args.add_argument("--allocation", action="store_true")
     args.add_argument(
+        "--auto-export",
+        action="store_true",
+        help="仅新案。目标试算或所需的人员分配通过后，自动复算并回读未审批 Excel。",
+    )
+    args.add_argument(
         "--answer-bank", type=Path, help="可选，仅新案使用经用户同意且目标、原件指纹相同的业务答复清单。"
     )
     logging.basicConfig(level=logging.ERROR)
     try:
-        asyncio.run(run(args.parse_args()))
+        asyncio.run(resilient_run(args.parse_args()))
     except (SessionStop, TransportError) as exc:
         raise SystemExit(str(exc)) from None
 

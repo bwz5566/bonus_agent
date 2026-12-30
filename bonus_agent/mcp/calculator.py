@@ -48,6 +48,7 @@ class Snapshots:
     def __init__(self, root, account):
         self.root = Path(root) / "calculator" / digest(account.encode())
         self._paged = None
+        self.last_trial = None
 
     def _save(self, kind, data):
         key = digest(data)
@@ -363,19 +364,28 @@ class Snapshots:
         require(isinstance(result_id, str) and re.fullmatch("[a-f0-9]{64}", result_id), "需要有效的计算编号。")
         state, root = self._pair(result_id)
         ready(root)
-        pointer = self.root / "export-v6" / result_id
+        pointer = self.root / "export-v7" / result_id
         if pointer.is_file():
             sha = pointer.read_text("ascii")
             return sha, self._load("reports", sha)
-        _, basis, _ = self._replay_basis(root)
+        program, basis, fetch = self._replay_basis(root)
+        if "settlement" in state:
+            actual = distribute(program,basis,state["allocation"],fetch)
+            rule = actual["rounding"]
+            if rule["when"] != "none":
+                for person in actual["people"]:
+                    person["amount"] = format(person["amount"], f".{rule['digits']}f")
+            require(json.loads(encode(actual))==state["settlement"],"分配复算与已存版本不同，未导出。")
         data = workbook(result_id, root, state, typed_projects=basis["projects"])
+        from .delivery import verify_workbook
+        verify_workbook(data, result_id, root, state)
         sha = self._save("reports", data)
         write_text(pointer, sha)
         return sha, data
 
     def download(self, result_id, sha256):
         require(isinstance(result_id, str) and re.fullmatch("[a-f0-9]{64}", result_id), "需要有效的计算编号。")
-        pointers = [self.root / f"export-v{rev}" / result_id for rev in range(6, 0, -1)]
+        pointers = [self.root / f"export-v{rev}" / result_id for rev in range(7, 0, -1)]
         require(any(p.is_file() and p.read_text("ascii") == sha256 for p in pointers), "文件与计算编号不匹配。")
         return self._load("reports", sha256)
 

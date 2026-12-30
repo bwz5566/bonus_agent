@@ -19,6 +19,10 @@ def _verified_paper(store, revision, sources):
     return paper
 
 
+def substantive(draft):
+    return encode({k: v for k, v in draft.items() if k != "notes"})
+
+
 def _add_questions(state, values, revision, at=None):
     items = parse_questions({"arguments": json.dumps({"questions": values})})
     for q in items:
@@ -173,6 +177,15 @@ def update_plan(
 
                 if edited(call):
                     paper = _verified_paper(store, result["revision"], state["sources"])
+                    args = json.loads(call["arguments"])
+                    if (
+                        args.get("revision") == state["revision"]
+                        and "notes" in (args.get("patch") or {})
+                        and state.get("refresh_after", 0) < offset
+                    ):
+                        old_draft = load(store, state["revision"])["draft"]
+                        if substantive(old_draft) == substantive(paper["draft"]):
+                            state.setdefault("annotations", []).append(offset)
                     if result.get("status") == "calculated":
                         actual = store._snapshot(result.get("result_id"))
                         require(
@@ -240,7 +253,7 @@ def guide(store, key, state):
         from ..calculation_session import SessionStop
 
         try:
-            mem = Memory(journal(store, state))
+            mem = Memory(journal(store, state), state.get("annotations", ()))
         except SessionStop as exc:
             raise ValueError(str(exc)) from exc
         progress = mem.audit()

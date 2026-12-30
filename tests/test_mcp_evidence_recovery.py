@@ -194,7 +194,8 @@ def test_normalization_does_not_merge_identifiers(tmp_path):
     assert got["review"]["open"] and got["total"] == "8.00"
 
 
-def test_real_client_recall_repair_and_delivery(tmp_path, monkeypatch):
+@pytest.mark.parametrize("auto", [False, True])
+def test_real_client_recall_repair_and_delivery(tmp_path, monkeypatch, auto):
     """The fake model sees the real MCP protocol and returns tool calls, never amounts."""
     import hashlib
     from types import SimpleNamespace
@@ -222,6 +223,7 @@ def test_real_client_recall_repair_and_delivery(tmp_path, monkeypatch):
         secrets=None,
         model="fake",
         allocation=True,
+        auto_export=auto,
         consult=False,
         focus=False,
         report=False,
@@ -278,9 +280,27 @@ def test_real_client_recall_repair_and_delivery(tmp_path, monkeypatch):
                 basis_id=basis["result_id"],
                 allocation=dict(roles=dict(team=role), rounding=dict(when="after_sum", digits=2)),
             )
-        assert i == 4
+        assert not auto and i == 4
         return call("bonus_export", result_id=json.loads(state["history"][-1]["output"])["result_id"])
 
     monkeypatch.setattr(host, "complete", complete)
-    asyncio.run(host.run(args))
-    assert saved()["status"] == "exported" and len(saved()["events"]) == 5
+    if auto:
+        # Simulate an interruption after the model's answer was received but
+        # before the tool returned. A resume must not ask for that answer twice.
+        real_invoke = host.invoke
+        interrupted = []
+
+        async def interrupt(client, call, *a, **kw):
+            if call["name"] == "bonus_draft" and not interrupted:
+                interrupted.append(saved()["paid_turn"][0]["id"])
+                raise ConnectionError("interrupted")
+            return await real_invoke(client, call, *a, **kw)
+
+        monkeypatch.setattr(host, "invoke", interrupt)
+    asyncio.run(host.resilient_run(args))
+    if auto:
+        assert interrupted == ["1"]
+    assert saved()["status"] == "exported" and len(saved()["events"]) == (4 if auto else 5)
+    if auto:
+        assert saved()["host_actions"][0]["result_id"] == saved()["artifact"]["result_id"]
+        assert saved()["delivery"]["reviewed"] is False

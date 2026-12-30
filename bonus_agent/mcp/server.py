@@ -65,7 +65,7 @@ def capabilities():
         "聚合 {query:{dataset,aggregate,match,where?,value?,empty:error或zero或null,nulls:error或ignore}}。"
         "$project 是组内入选行，$population 是全部入选行。指定原表名读取原表。"
         "unique 必须声明 duplicates=error 或 identical。match 做等值匹配，where 用于筛选。",
-        funding="amount 是可分配指标名。可选 gross、net、holds 逐笔核对 gross=net+各扣项，amount 只可对 net 舍入。"
+        funding="amount 是可分配指标名。有扣项时须同时给 gross、net、holds。holds 用 {扣项指标:显示名称}，工作稿也接受扣项代号列表。逐笔核对 gross=net+各扣项，amount 只可对 net 舍入。"
         "digits 是汇总位数，单笔舍入须用 round。checks 为 {id,expr,message} 数组。evidence 为指标到原文位置列表。",
         schedules="schedules 按名称定义 {method:whole或progressive,negative:error或signed或zero,steps:[{lower,rate,inclusive}]}。"
         "lower 和 rate 直接用数字或小数文本。用 {tier:{schedule:名称,value:表达式,output:amount或rate}} 引用。",
@@ -188,8 +188,10 @@ def build_server(store):
             if stage == "allocation":
                 result["basis_id"] = args[0]
             return result
-        except OSError:
-            raise ToolError("计算文件读写失败，请核对存储空间及权限。") from None
+        except OSError as exc:
+            kind = "文件访问" if exc.filename is not None else "本机运行环境"
+            code = getattr(exc, "winerror", None) or exc.errno
+            raise ToolError(f"{stage} 阶段{kind}异常（{type(exc).__name__}，错误码 {code}）。请从检查点恢复。") from None
 
     @server.tool(structured_output=True)
     async def bonus_capabilities() -> dict[str, Any]:
@@ -210,7 +212,9 @@ def build_server(store):
         questions 每项为 source、question、impact；answers 为问题 id 到用户原答复。未审批。
         events、available 和非 guide 视图供宿主同步对话。大响应按 frame_id 和 next_offset 续读。"""
         from .planning import plan
-        return await run("plan",plan,store,goal,revision,plan_id,questions,answers,events,
+        from functools import partial
+        from anyio import from_thread
+        return await run("plan",partial(plan, frame_runner=from_thread.run),store,goal,revision,plan_id,questions,answers,events,
                          view,mode,available,frame_id,offset,precedents)
 
     @server.tool(structured_output=True)

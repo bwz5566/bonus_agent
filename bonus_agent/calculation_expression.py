@@ -19,7 +19,11 @@ def reference(namespace, alias):
     accessor = {"F": "field", "M": "ref", "K": "key", "P": "period"}[namespace]
     if not isinstance(alias, str) or not alias:
         raise ValueError("引用必须提供非空的字段或指标代号。")
-    if alias.isidentifier() and not keyword.iskeyword(alias) and unicodedata.normalize("NFKC", alias) == alias:
+    if (
+        alias.isidentifier()
+        and not keyword.iskeyword(alias)
+        and unicodedata.normalize("NFKC", alias) == alias
+    ):
         return f"{namespace}.{alias}"
     return f"{accessor}({alias!r})"
 
@@ -28,10 +32,15 @@ def reference_name(node, namespace):
     """Recognise only a direct reference, including its quoted spelling."""
     if isinstance(node, ast.Attribute) and isinstance(node.value, ast.Name) and node.value.id == namespace:
         return node.attr
-    if (isinstance(node, ast.Call) and isinstance(node.func, ast.Name)
-            and node.func.id == {"F": "field", "M": "ref", "K": "key", "P": "period"}[namespace]
-            and not node.keywords and len(node.args) == 1 and isinstance(node.args[0], ast.Constant)
-            and isinstance(node.args[0].value, str)):
+    if (
+        isinstance(node, ast.Call)
+        and isinstance(node.func, ast.Name)
+        and node.func.id == {"F": "field", "M": "ref", "K": "key", "P": "period"}[namespace]
+        and not node.keywords
+        and len(node.args) == 1
+        and isinstance(node.args[0], ast.Constant)
+        and isinstance(node.args[0].value, str)
+    ):
         return node.args[0].value
     return None
 
@@ -184,12 +193,22 @@ def expression(s, aliases=None):
 def schedules(raw):
     result = {}
     for name, s in raw.items():
+        if (
+            not isinstance(s, dict)
+            or not {"method", "steps", "negative"} <= s.keys()
+            or not isinstance(s["steps"], list)
+        ):
+            raise ValueError(f"schedules.{name} 需要 method、negative 和 steps 数组。")
         if set(s) - {"method", "steps", "negative", "below", "source"}:
             raise ValueError(f"{name} 阶梯表存在无法识别的选项。")
         rows = []
-        for row in s["steps"]:
-            if not isinstance(row, list) or len(row) != 3 or type(row[2]) != bool:
-                raise ValueError(f"{name} 各档需要 [数值下界,比率,是否含下界]。")
+        for i, row in enumerate(s["steps"]):
+            if isinstance(row, dict) and set(row) == {"lower", "rate", "inclusive"}:
+                row = [row["lower"], row["rate"], row["inclusive"]]
+            if not isinstance(row, list) or len(row) != 3 or type(row[2]) is not bool:
+                raise ValueError(
+                    f"schedules.{name}.steps 第 {i + 1} 档需要 [数值下界,比率,是否含下界] 或 lower、rate、inclusive 三个字段。不能省略边界归属。"
+                )
             rows.append(dict(lower=row[0], rate=row[1], inclusive=row[2]))
         result[name] = dict(
             method=s["method"], negative=s["negative"], below=s.get("below", "error"), steps=rows
@@ -235,6 +254,13 @@ def compile_basis(period, binding, sources, draft):
         except ValueError as exc:
             raise ValueError(f"{name} 指标 {k} 编写不正确。{exc}") from None
         evidence[name] = [cite]
+
+    def metric_id(path, val):
+        code = val.removeprefix("M.") if isinstance(val, str) else None
+        if code not in labels:
+            raise ValueError(f"{path} 需要已有指标代号，收到 {str(val)[:70]}。可用 {list(labels)[:48]}。")
+        return labels[code]
+
     plan = dict(
         period=period,
         tables=data_bindings(binding, sources),
@@ -242,15 +268,34 @@ def compile_basis(period, binding, sources, draft):
         evidence=evidence,
         population=dict(dataset=binding["primary"], keys=binding["keys"], where=expression(draft["where"])),
         schedules=schedules(draft.get("schedules", {})),
-        amount=labels[draft["amount"].removeprefix("M.")],
+        amount=metric_id("amount", draft["amount"]),
         digits=draft["digits"],
     )
     for k in ["gross", "net"]:
         if k in draft:
-            plan[k] = labels[draft[k].removeprefix("M.")]
+            plan[k] = metric_id(k, draft[k])
     if "holds" in draft:
-        plan["holds"] = {labels[k]: name for k, name in draft["holds"].items()}
+        holds = draft["holds"]
+        if isinstance(holds, list):
+            # A list of existing codes already specifies the metrics. Use their
+            # original display labels, never infer a destination from text.
+            items = [metric_id(f"holds[{i}]", code) for i, code in enumerate(holds)]
+            pairs = [(label, label) for label in items]
+        elif isinstance(holds, dict):
+            pairs = [(metric_id(f"holds.{code}", code), name) for code, name in holds.items()]
+        else:
+            raise ValueError("holds 必须是 {扣项指标代号:显示名称} 或不重复的指标代号列表。")
+        if (
+            len(dict(pairs)) != len(pairs)
+            or not all(isinstance(n, str) and n.strip() for _, n in pairs)
+            or len({n for _, n in pairs}) != len(pairs)
+        ):
+            raise ValueError("holds 扣项代号和显示名称须唯一、非空。")
+        plan["holds"] = dict(pairs)
     if draft.get("checks"):
+        for k, v in draft["checks"].items():
+            if not isinstance(v, list) or len(v) != 2 or not all(isinstance(x, str) and x.strip() for x in v):
+                raise ValueError(f"checks.{k} 需要 [布尔算式,错误说明]。")
         plan["checks"] = [
             dict(id=k, expr=expression(v[0], labels), message=v[1]) for k, v in draft["checks"].items()
         ]

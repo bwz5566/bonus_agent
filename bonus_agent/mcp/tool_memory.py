@@ -68,6 +68,7 @@ class Receipt:
     call: dict
     result: dict
     pos: int
+    annotation: bool = False
 
     @property
     def name(self):
@@ -87,7 +88,9 @@ class Receipt:
 
     @property
     def writes(self):
-        return edited(self.call) or self.name in ("bonus_calculate", "bonus_allocate")
+        return not self.annotation and (
+            edited(self.call) or self.name in ("bonus_calculate", "bonus_allocate")
+        )
 
     @property
     def page(self):
@@ -104,7 +107,7 @@ class Receipt:
     def facts(self):
         """An overlapping window isn't new. Preserve row positions, selection and units."""
         r = self.result
-        if r.get("status") == "invalid":
+        if self.annotation or r.get("status") == "invalid":
             return
         if self.page:
             ident = self.identity()
@@ -132,7 +135,7 @@ class Receipt:
 
 
 class Memory:
-    def __init__(self, history):
+    def __init__(self, history, annotations=()):
         self.history = history
         self.cut = recent(history)
         self.receipts = []
@@ -143,6 +146,8 @@ class Memory:
         calls = {}
         batch = []
         seen = set()
+        annotations = set(annotations)
+        effective = None
         self.turns = []
         self.lookups = deque(maxlen=8)
         self.batch_signatures = []
@@ -166,14 +171,27 @@ class Memory:
             if cid not in calls:
                 raise SessionStop("缺少工具调用记录。")
             rec = Receipt(calls.pop(cid), json.loads(item["output"]), pos)
+            if (
+                pos in annotations
+                and rec.name == "bonus_draft"
+                and effective
+                and effective.pos > self.last_user
+                and effective.result.get("status") == "calculated"
+                and effective.result.get("result_id")
+                and rec.result.get("status") in ("draft", "calculated")
+                and rec.result.get("result_id")
+                in (None, effective.result.get("basis_id") or effective.result["result_id"])
+            ):
+                rec.annotation = True
             self.receipts.append(rec)
             batch.append(rec)
             if rec.result.get("status") != "invalid":
                 self.tools.add(rec.name)
             if rec.writes:
                 self.last_edit = pos
-                if rec.result.get("revision") and edited(rec.call):
-                    self.anchor = rec
+                effective = rec
+            if rec.result.get("revision") and edited(rec.call):
+                self.anchor = rec
             if not calls:
                 # A parallel call group is a single observation, even on resume.
                 facts = set()
@@ -210,7 +228,9 @@ class Memory:
                     else None
                 )
                 new = len(facts - seen)
-                if new and any(edited(b.call) and b.result.get("status") != "invalid" for b in batch):
+                if new and any(
+                    b.writes and edited(b.call) and b.result.get("status") != "invalid" for b in batch
+                ):
                     self.turns.clear()
                 self.turns.append((new, len(facts)))
                 seen.update(facts)
@@ -220,7 +240,33 @@ class Memory:
 
     def repeat_failure(self):
         tail = self.batch_signatures[-3:]
-        return bool(len(tail) == 3 and tail[0] and len(set(tail)) == 1)
+        if len(tail) == 3 and tail[0] and len(set(tail)) == 1:
+            return True
+        # Re-reading documentation, changing a note or minting another revision is not a fix.
+        # Count identical failed writes only, and reset on fresh evidence or a successful edit.
+        if not self.receipts or self.receipts[-1].result.get("status") != "invalid":
+            return False
+        recent_errors = []
+        for r in reversed(self.receipts):
+            if (
+                r.pos <= self.last_user
+                or r.page
+                or r.name in ("bonus_check_claims", "bonus_read", "recall_answer")
+            ):
+                break
+            if not r.writes:
+                continue
+            if r.result.get("status") != "invalid":
+                break
+            inputs = dict(r.args)
+            if r.name == "bonus_draft":
+                inputs.pop("revision", None)
+                if isinstance(inputs.get("patch"), dict):
+                    inputs["patch"] = {k: v for k, v in inputs["patch"].items() if k != "notes"}
+            recent_errors.append(encode([r.name, inputs, r.result.get("error")]))
+            if len(recent_errors) == 5:
+                return recent_errors.count(recent_errors[0]) >= 3
+        return False
 
     def verification(self, result_id):
         """Index completed observations, never infer business approval from their number."""

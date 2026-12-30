@@ -94,7 +94,17 @@ async def messages(
             if labels and labels == data["metric_labels"]:
                 del data["metric_labels"]
                 data["label_source"] = "metric_labels 与 draft.metrics 各项首元素一一相同。"
-        if anchor.pos < mem.last_user or anchor.pos != mem.last_edit:
+        active = next((r for r in reversed(mem.receipts) if r.pos == mem.last_edit), None)
+        if current_result(mem) and active and (active.name == "bonus_allocate" or anchor.annotation):
+            data["active_result"] = {
+                k: active.result[k]
+                for k in ("result_id", "basis_id", "stage", "distribution", "totals")
+                if k in active.result
+            }
+            data["notice"] = (
+                "此处为当前工作稿。active_result 是最新有效试算。补充说明不改变已算金额，不要为重写说明重新分配。"
+            )
+        elif anchor.pos < mem.last_user or anchor.pos != mem.last_edit:
             data["previous_only"] = True
             data["notice"] = "仅为上次草稿。新答复或后续修改还未在该计算中核实，不得据此交付。"
         damaged = (
@@ -121,7 +131,7 @@ async def messages(
             ]
         bundle["latest_edit"] = data
         bundle["checks"] = mem.checks(
-            data.get("result_id"), 2800 if compact else 6100, keep_latest=keep_latest
+            current_result(mem) or data.get("result_id"), 2800 if compact else 6100, keep_latest=keep_latest
         )
     elif checkpoint and not consult:
         raise SessionStop("没有保存过可用的编辑版，请先核对原件。")
@@ -416,6 +426,8 @@ def next_decision(memory):
     for rec in reversed(memory.receipts):
         if rec.pos <= max(memory.last_user, memory.last_edit) or rec.name == "ask_user":
             break
+        if rec.annotation:
+            continue
         if rec.name == "plan_step" and rec.result.get("status") == "recorded":
             try:
                 return validate_step(rec.args), turns
@@ -448,7 +460,7 @@ DECIDE = (
 
 
 async def make_frame(store, state, history, view, mode, available):
-    memory = Memory(history)
+    memory = Memory(history, state.get("annotations", ()))
     step, turns = next_decision(memory)
     visible_pages = []
     trace = memory.audit()
@@ -600,6 +612,8 @@ async def make_frame(store, state, history, view, mode, available):
             "有真实歧义先提问，不能为通过而确认。"
         )
     open_checks = memory.objections(current)
+    if current and latest_write and latest_write.name == "bonus_allocate":
+        open_checks += memory.objections(latest_write.result.get("basis_id"))
     if open_checks:
         outcome.update(
             stage="repair", trial_id=current, open_checks=open_checks[:12], issue_count=len(open_checks)
@@ -657,6 +671,16 @@ async def make_frame(store, state, history, view, mode, available):
                 for s in paper["sources"]
             }
         brief = dict(outcome=outcome, revision=state["revision"], originals=evidence)
+        if current and latest_write:
+            brief["active_result"] = {
+                k: latest_write.result[k]
+                for k in ("stage", "result_id", "basis_id", "total", "totals", "distribution")
+                if k in latest_write.result
+            }
+            if latest_write.name == "bonus_allocate":
+                prompt += "人员分配已完成。仅补充说明时保留本版，不重复编制或分配。实际公式、数据或答复有变化才重算。"
+        if outcome["stage"] in ("compose", "repair", "execute", "bind"):
+            prompt += "含扣项时同时提交 gross=扣前指标代号、net=扣后未舍入代号、holds={扣项代号:显示名称}。阶梯 steps 每档为[下界,比率,是否含下界]，不能猜测端点。"
         if not memory.anchor or review.get("open"):
             from .evidence import period_index
 
@@ -773,7 +797,13 @@ async def make_frame(store, state, history, view, mode, available):
             trace["focus"] = "correct"
             tools = [t for t in tools if t["name"] != "bonus_capabilities"]
             prompt += "连续查询未推进。根据已见事实优先提交修正。若缺一项具体证据，只定向读取缺少的位置，切勿重读工具说明。"
+    from .delivery import export_candidate
+
+    candidate = None
+    if mode == "default" and not saved and "bonus_export" in available and current:
+        candidate = export_candidate(memory, state, outcome, current, "bonus_allocate" in available)
     return dict(
+        export_candidate=candidate,
         context=context,
         deliberate=deliberate,
         instructions=prompt,
@@ -820,6 +850,8 @@ def plan(
     frame_id,
     offset,
     precedents=None,
+    *,
+    frame_runner=None,
 ):
     import asyncio
     from .plan_store import guide, journal, update_plan
@@ -845,7 +877,10 @@ def plan(
         result = guide(store, key, state)
     else:
         try:
-            result = asyncio.run(make_frame(store, state, journal(store, state), view, mode, available or []))
+            args = (store, state, journal(store, state), view, mode, available or [])
+            # The HTTP endpoint already owns an event loop. Do not construct a
+            # new Windows Proactor and socket pair for every planning request.
+            result = frame_runner(make_frame, *args) if frame_runner else asyncio.run(make_frame(*args))
         except SessionStop as exc:
             raise ValueError(str(exc)) from exc
         result.update(protocol="bonus-plan/1", plan_id=key, event_count=state["length"])

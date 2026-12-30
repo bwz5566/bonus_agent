@@ -41,7 +41,7 @@ def references(node, fields, depth=0):
         require(isinstance(value, str) and value in fields, f"核对项引用了不存在的指标 {value}。")
         return {value}
     if set(node) == {"num"}:
-        require(isinstance(node["num"], str), "小数请用十进制文本。")
+        require(isinstance(node["num"], str), '核对式的 num 值必须带引号，例如 {"num":"0.05"}。整数也可直接写 1。')
         return set()
     require(
         set(node) == {"op", "args"} and isinstance(node["op"], str) and node["op"] in OPS,

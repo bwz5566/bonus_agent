@@ -13,6 +13,16 @@ from .calculator import digest, encode
 def resolve_name(root, field):
     if not isinstance(field, str):
         return field
+    if field.startswith("M."):
+        code = field[2:]
+        aliases = root.get("aliases", {})
+        metrics = root["plan"]["metrics"]
+        if code in aliases or code in metrics:
+            require(
+                field not in metrics and field not in aliases,
+                f"{field} 与已有名称冲突，请直接用无歧义的指标名。",
+            )
+            field = code
     label = root.get("aliases", {}).get(field, field)
     require(
         label == field or field not in root["plan"]["metrics"],
@@ -34,8 +44,33 @@ def resolve_refs(root, value):
 
 def resolve_allocation(root, allocation):
     from ..calculation_expression import expression
+    from copy import deepcopy
 
-    result = resolve_refs(root, allocation)
+    result = resolve_refs(root, deepcopy(allocation))
+    require(isinstance(result.get("tables", {}), dict), "allocation.tables 应按表代号声明列。")
+
+    def normalize(table, path):
+        require(isinstance(table, dict), f"{path} 需要对象。")
+        if "parts" in table:
+            require(isinstance(table["parts"], list), f"{path}.parts 需要表数组。")
+            for i, p in enumerate(table["parts"]):
+                normalize(p, f"{path}.parts[{i}]")
+            return
+        fields = table.get("fields", {})
+        require(isinstance(fields, dict), f"{path}.fields 必须是列代号到列定义的对象。")
+        for k, v in fields.items():
+            if isinstance(v, list):
+                require(
+                    len(v) == 2 and type(v[0]) is int and v[0] > 0 and isinstance(v[1], str),
+                    f"{path}.fields.{k} 需要 [列号,类型]，例如 [2,'text']。",
+                )
+                fields[k] = dict(column=v[0], kind=v[1])
+            else:
+                require(isinstance(v, (str, dict)), f"{path}.fields.{k} 需要类型或含 column、kind 的列定义。")
+
+    for k, table in result.get("tables", {}).items():
+        normalize(table, f"allocation.tables.{k}")
+    require(isinstance(result.get("roles", {}), dict), "allocation.roles 需要角色代号到规则的映射。")
     for role in result.get("roles", {}).values():
         if not isinstance(role, dict):
             continue
