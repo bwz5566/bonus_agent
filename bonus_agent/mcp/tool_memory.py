@@ -238,6 +238,41 @@ class Memory:
         if calls:
             raise SessionStop("上一次工具执行未完成，请核对回执。")
 
+    def covered_page(self, params):
+        """Replay a complete subrange from this host's immutable source receipts.
+
+        Never use notes, a sample from the prompt or a row count as data. A
+        partial hit goes back to MCP (including pages split by the byte cap).
+        """
+        start, size = params.get("offset", 0), params.get("limit", 40)
+        if type(start) is not int or start < 0 or type(size) is not int or not 1 <= size <= 100:
+            return None
+
+        def scope(q):
+            return encode({k: v for k, v in q.items() if k not in ("offset", "limit")})
+
+        if not params.get("revision") or not params.get("source"):
+            return None
+        want = scope(params)
+        for rec in reversed(self.receipts):
+            if rec.name != "bonus_source" or not rec.page or rec.result.get("status") == "invalid":
+                continue
+            if rec.result.get("source") != params["source"] or scope(rec.args) != want:
+                continue
+            count = rec.result.get("count")
+            first = rec.args.get("offset", 0)
+            if type(count) is not int or type(first) is not int or not first <= start < count:
+                continue
+            end = min(count, start + size)
+            rows = rec.result["items"]
+            if end <= first + len(rows) <= count:
+                return dict(
+                    rec.result,
+                    items=rows[start - first : end - first],
+                    next_offset=end if end < count else None,
+                )
+        return None
+
     def repeat_failure(self):
         tail = self.batch_signatures[-3:]
         if len(tail) == 3 and tail[0] and len(set(tail)) == 1:

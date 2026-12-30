@@ -240,8 +240,16 @@ def test_live_local_tools_fake_model_resume(tmp_path, monkeypatch):
             return dict(type="function_call", name=name, arguments=host.dump(values), call_id=f"c{step}")
 
         if step < 5:
+            if step in (3, 4):
+                # Simulate a model persisting with the previous turn's schema.
+                offered = {t["name"] for t in request["tools"]}
+                assert "bonus_source" not in offered
+                assert {"plan_step", "ask_user", "bonus_draft"} <= offered
             action = tool("bonus_source", revision=rev, source="S1", view="rows", limit=10 + step)
         elif step == 5:
+            assert log["events"][1]["context"]["reused_pages"] == ["c1"]
+            assert log["events"][2]["context"]["reused_pages"] == ["c2"]
+            assert all(json.loads(log["history"][i]["output"])["status"] == "invalid" for i in (-3, -1))
             assert {"plan_step", "ask_user"} == {t["name"] for t in request["tools"]}
             assert "未推进核算" in request["instructions"] and request["tool_choice"] == "required"
             action = tool(

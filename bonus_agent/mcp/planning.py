@@ -388,7 +388,7 @@ def instructions(memory, allocation):
             "核验符合目标且没有未决疑义后，用最新 result_id 单独调用 bonus_export 完成交付。"
             "先看完查证结果，勿与导出并行。客户端会校验并保存附件，无需导出后再查。不可伪造下载链接。"
         )
-    if not current_result(memory) or memory.decisions.mode == "act":
+    if memory.anchor and (not current_result(memory) or memory.decisions.mode == "act"):
         base += (
             "行字段 F 仅用于 where 和 q。用 M.代号 引用指标，q('$project','unique',F.qty) 取组内值。"
             "q('$population','sum',F.qty,match={'team':M.team}) 汇总入选行。"
@@ -457,6 +457,38 @@ DECIDE = (
     "已有依据选 compose 编制，已有目标结果仍需核对时选 verify；"
     "仅当还有具体可查的事实时选 inspect 并给出原文检索词，勿重复已做的查询。下一轮可继续使用完整工具。"
 )
+
+
+def work_unit(stage, draft):
+    """Ask for the next verifiable increment. The agent chooses all business semantics."""
+    if stage == "bind":
+        return (
+            "当前只定位主数据和分组粒度。先提交一个可修改的 bonus_draft，execute=false。"
+            "可先只填有证据的 period、primary、keys、tables 和最终 target，未知项留待下一步。"
+            "tables 每张表是 {source:原件短代号,sheet:工作表名,fields:{字段别名:[列号,类型]}}。"
+            "keys 是主表字段别名数组。先做这一小步，暂不展开参数表、公式或分配。"
+        )
+    if stage in ("compose", "repair", "execute", "identify"):
+        if stage == "repair":
+            action = "以最近报错的指标和具体参数为范围，只改受影响项并验证。"
+        elif stage == "execute":
+            action = "已有可执行工作稿，先按当前 revision 试算并检查返回的明细。"
+        elif stage == "identify":
+            action = "先核实目标与当前试算的关系。"
+        elif not draft.get("metrics"):
+            action = "先按已选表做第一层基础指标试算，保留与最终目标不同的中间 amount。"
+        else:
+            action = "对照当前草稿和缺失依赖，补齐下一组相互依赖的指标及必要的表。"
+        return action + (
+            "用 bonus_draft 局部续编，每次一组。表按别名整体替换，补列必须带回该表的既有字段。"
+            "缺依赖先 execute=false，能独立试算的一层用 execute=true。不得把中间值当作最终目标。"
+            "工作稿用表达式字符串，非 bonus_calculate 的 plan 对象。K.别名 表示分组键，"
+            "q 的 match 用字段别名，unique 允许同值多行时显式 duplicates='identical'。"
+            "如有阶梯，schedules 每项含 method、negative、steps，rate('代号',值)取率，tier('代号',值)取金额。"
+        )
+    if stage == "allocate":
+        return "总额已有版本，聚焦分配依据、收款人及舍入。确认无未决疑义后只提交本版分配。"
+    return "聚焦当前结果还有哪些实质反例或未核实的交付条件。"
 
 
 async def make_frame(store, state, history, view, mode, available):
@@ -641,13 +673,40 @@ async def make_frame(store, state, history, view, mode, available):
             delivery = dict(result_id=current, total=summary.get("total"), reviewed=False)
     deliberate = False
     if mode == "default" and trace.get("view") != "syntax":
-        deliberate = bool(
+        task = outcome["stage"]
+        if retry_basis or (
+            current
+            and latest_write
+            and latest_write.name != "bonus_allocate"
+            and "bonus_allocate" in available
+        ):
+            task = "allocate"
+        trace["task"] = task
+        # New pages can keep arriving forever. Count *observation turns* since
+        # the last decision/edit separately from coverage of the source.
+        can_focus = (
             not manual_revision
+            and not saved
             and not any("reply" not in q for q in external)
             and not memory.repeat_failure()
-            and not saved
+        )
+        writing = "bonus_allocate" if task == "allocate" else "bonus_draft"
+        commit = (
+            can_focus
+            and task in {"bind", "compose", "identify", "execute", "repair", "allocate"}
+            and any(t["name"] == writing for t in tools)
+            and not (turns >= 5 and memory.decisions.stalled >= 2 and task != "repair")
+            and (
+                turns >= 3
+                or (step and step["action"] == "compose")
+                or (turns >= 2 and memory.decisions.stalled >= 2)
+            )
+        )
+        deliberate = bool(
+            can_focus
+            and not commit
             and outcome["stage"] != "repair"
-            and ((outcome.get("trial_id") and turns >= 2) or (turns >= 5 and memory.decisions.stalled >= 2))
+            and ((outcome.get("trial_id") and turns >= 2) or turns >= 5)
         )
         if deliberate:
             prompt = DECIDE + (
@@ -656,14 +715,32 @@ async def make_frame(store, state, history, view, mode, available):
                 else "本次仅核算总额与分项。"
             )
             tools.append(PLAN_STEP)
+        elif can_focus:
+            prompt += "\n" + work_unit(task, paper["draft"])
+            if commit:
+                trace["focus"] = "commit"
+                tools = [t for t in tools if t["name"] in (writing, "ask_user")]
+                tools.append(PLAN_STEP)
+                prompt += (
+                    "\n已有多轮材料查阅。本轮只交一项最小可验证的进展，不必把整个方案写完。"
+                    "如果缺少关键原文，调用 plan_step(action='inspect') 标明具体缺口、原文位置和检索词，"
+                    "下轮仍可查原件。真实业务选择用 ask_user。不能为推进而猜数。"
+                )
+            elif task in ("bind", "compose") and "bonus_draft" in available:
+                prompt += " 每次最多并行查两项必要证据。bonus_inspect 选列 columns 与分组 group_by 不能同传。"
         trace.update(deliberate=deliberate, observation_turns=turns)
         evidence = {}
         if view == "agent" and "bonus_source" in available and not saved:
             terms = step["terms"] if step and not deliberate else ()
             first = not memory.receipts or memory.last_user == len(history) - 1
-            limit = 48000 if first or deliberate else 18000
+            limit = 48000 if first else (32000 if commit or deliberate else 18000)
             evidence = catalog(
-                store, paper, limit, visible_pages=visible_pages, terms=terms, document_first=deliberate
+                store,
+                paper,
+                limit,
+                visible_pages=visible_pages,
+                terms=terms,
+                document_first=deliberate or bool(commit and task != "bind"),
             )
             trace["reused_blocks"] = sum(v.get("already_visible", 0) for v in evidence.values())
             trace["coverage"] = {
@@ -679,7 +756,7 @@ async def make_frame(store, state, history, view, mode, available):
             }
             if latest_write.name == "bonus_allocate":
                 prompt += "人员分配已完成。仅补充说明时保留本版，不重复编制或分配。实际公式、数据或答复有变化才重算。"
-        if outcome["stage"] in ("compose", "repair", "execute", "bind"):
+        if task in ("compose", "repair", "execute"):
             prompt += "含扣项时同时提交 gross=扣前指标代号、net=扣后未舍入代号、holds={扣项代号:显示名称}。阶梯 steps 每档为[下界,比率,是否含下界]，不能猜测端点。"
         if not memory.anchor or review.get("open"):
             from .evidence import period_index
@@ -691,6 +768,13 @@ async def make_frame(store, state, history, view, mode, available):
             prompt += (
                 "bonus_inspect 的 source_id 需传 source_ids 中完整摘要，bonus_source 和草稿表绑定用短代号。"
             )
+        if task in ("compose", "repair", "execute") and memory.anchor:
+            # A first binding can be very small. Preserve the expression language
+            # example until the agent has actually written a metric.
+            if not paper["draft"].get("metrics"):
+                from .server import capabilities
+
+                brief["example"] = capabilities()["workpaper"]["example"]
         if review:
             brief["review"] = review
             trace["unresolved_relations"] = review["count"]
@@ -738,9 +822,21 @@ async def make_frame(store, state, history, view, mode, available):
             from .server import capabilities
 
             caps = capabilities()
-            brief["dsl"] = {k: caps[k] for k in ("types", "aggregates", "operators")}
+            brief["dsl"] = {
+                k: caps[k] for k in (("types",) if task == "bind" else ("types", "aggregates", "operators"))
+            }
             if not paper["draft"].get("tables"):
                 brief["example"] = caps["workpaper"]["example"]
+        if (
+            not deliberate
+            and task in ("bind", "compose", "execute", "repair")
+            and "bonus_capabilities" in memory.tools
+            and "bonus_draft" in available
+            and memory.decisions.requests["bonus_capabilities"] >= 2
+        ):
+            # The relevant protocol is already in the compressed evidence bundle.
+            tools = [t for t in tools if t["name"] != "bonus_capabilities"]
+            prompt += "工作稿的工具说明见 protocol。不要反复索取同一说明。"
         context.insert(1, message("assistant", dump(brief)))
         if not deliberate:
             prompt += (
@@ -793,7 +889,7 @@ async def make_frame(store, state, history, view, mode, available):
         and not saved
         and (outcome["stage"] == "repair" or (step and step["action"] == "compose"))
     ):
-        if turns >= 3 and memory.decisions.stalled >= 2:
+        if trace.get("focus") != "commit" and turns >= 3 and memory.decisions.stalled >= 2:
             trace["focus"] = "correct"
             tools = [t for t in tools if t["name"] != "bonus_capabilities"]
             prompt += "连续查询未推进。根据已见事实优先提交修正。若缺一项具体证据，只定向读取缺少的位置，切勿重读工具说明。"

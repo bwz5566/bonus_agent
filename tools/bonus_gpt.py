@@ -24,7 +24,7 @@ import yaml
 from bonus_agent.agent_transport import MCPTransport, TransportError
 from bonus_agent.calculation_session import Meter, SessionStop, ReservationTooLarge, strict_object
 from bonus_agent.mcp.native_decisions import questions, render_questions, evidence_request, validate_step
-from bonus_agent.mcp.tool_memory import write_conflicts, edited
+from bonus_agent.mcp.tool_memory import Memory, args_of, write_conflicts, edited
 from bonus_agent.mcp.server import create_app
 
 
@@ -141,6 +141,11 @@ def toolset(schemas, allocation):
 async def invoke(client, call, names, work, *, evidence_names=frozenset()):
     name = call["name"]
     if name not in names:
+        if name in ("bonus_source", "bonus_inspect", "bonus_capabilities") and "plan_step" in names:
+            return dict(
+                status="invalid",
+                error="未执行旧的读取请求。请根据已查原文推进，或用 plan_step 的 inspect 指明仍缺的具体证据。",
+            )
         raise SessionStop("模型请求了未提供的工具。")
     try:
         params = strict_object(call["arguments"])
@@ -221,6 +226,41 @@ def deepseek_input(items):
     return lines
 
 
+class InterruptedTurn(SessionStop):
+    """No output items, including apparently complete calls, survive an incomplete turn."""
+
+    def __init__(self, payload, request, ticket, used):
+        info = payload.get("incomplete_details")
+        reason = info.get("reason") if isinstance(info, dict) else None
+        status = payload.get("status")
+        raw = payload["usage"]
+        limit = request["max_output_tokens"]
+        explicit = reason in ("max_output_tokens", "max_tokens", "length")
+        inferred = (info is None or info == {} or info == {"reason": None}) and raw["output_tokens"] == limit
+        self.retryable = bool(
+            status == "incomplete"
+            and not payload.get("error")
+            and (explicit or inferred)
+            and isinstance(payload.get("id"), str)
+            and payload["id"].strip()
+        )
+        self.record = dict(
+            ticket=ticket,
+            status=status if status in ("incomplete", "failed", "cancelled") else "other",
+            reason=reason
+            if explicit or reason == "content_filter"
+            else ("limit_inferred" if inferred else "other"),
+            limit=limit,
+            input_tokens=raw["input_tokens"],
+            output_tokens=raw["output_tokens"],
+            consumed=used,
+        )
+        super().__init__(
+            f"第 {ticket} 次响应未完成，输出 {raw['output_tokens']}/{limit} tokens，"
+            f"原因 {self.record['reason']}。已记账，未执行该响应的任何工具。"
+        )
+
+
 async def complete(api, meter, request, key):
     deepseek = provider_for(request["model"]) == "deepseek"
     url = "https://api.deepseek.com/v1/responses" if deepseek else "https://api.openai.com/v1/responses"
@@ -253,9 +293,9 @@ async def complete(api, meter, request, key):
         unsent = True
         raise SessionStop("连接未建立。") from None
     finally:
-        meter.finish(ticket, usage, receipt, time.monotonic() - start, not_sent=unsent)
+        used = meter.finish(ticket, usage, receipt, time.monotonic() - start, not_sent=unsent)
     if payload.get("status") != "completed":
-        raise SessionStop("回复未完整生成，已保留用量，不执行任何不完整的调用。")
+        raise InterruptedTurn(payload, request, ticket, used)
     if deepseek:
         # Only tool calls and public messages are part of the durable MCP journal.
         payload["output"] = [
@@ -448,6 +488,36 @@ def finish_text(state, frame, texts, root):
         print("模型结束了本轮说明，尚无可核验的最新附件。", text, flush=True)
 
 
+async def metered_turn(api, ledger, request, key, args, state, trace, mode):
+    """One smaller logical action after a metered length stop, never a partial edit."""
+    boundary = len(state.get("history", []))
+    while True:
+        prior = [i for i in state.get("interruptions", []) if i["boundary"] == boundary]
+        if prior:
+            if len(prior) > 1 or not prior[-1]["recoverable"] or mode != "default":
+                raise SessionStop("这一步的截断恢复已用尽或原因无法核实，未再次付费重发。")
+            left = args.limit - ledger.summary()["used"]
+            request = dict(
+                request,
+                instructions=request["instructions"].rsplit("\n可用额度含输入输出共 ", 1)[0]
+                + "\n上次超长，整次作废。只执行当前任务中最小的一件事，只发一次工具请求。"
+                "大草稿仅补一个表或一个依赖组，未完成可 execute=false。不要重述材料或一次求解全部步骤。"
+                "业务不明仍提问，保留已经核实的条件与范围。" + f"\n可用额度含输入输出共 {left} tokens。",
+                parallel_tool_calls=False,
+                max_output_tokens=min(28000, 2 * request["max_output_tokens"]),
+            )
+            trace["recovering_ticket"] = prior[-1]["ticket"]
+        try:
+            return await complete(api, ledger, request, key)
+        except InterruptedTurn as exc:
+            row = dict(exc.record, boundary=boundary, task=trace.get("task"), recoverable=exc.retryable)
+            state.setdefault("interruptions", []).append(row)
+            save(args.work / "chat.json", state)
+            if not exc.retryable or prior or mode != "default":
+                raise
+            print(str(exc), "将拆小当前步骤并重新预留一次。", flush=True)
+
+
 async def request_from_plan(api, ledger, key, client, state, tools, args):
     mode = next((m for m in ("consult", "focus", "report") if getattr(args, m)), "default")
     view = "agent"
@@ -500,7 +570,7 @@ async def request_from_plan(api, ledger, key, client, state, tools, args):
                 f"本次已要求自动导出。完成原件查证、业务问答和关键核对后，单独提交{finish}。成功后宿主将自动复算并校验 Excel，不再重复交付。存在未决疑义时先问，勿提前提交。"
             )
         current = [t for t in tools if t["name"] in frame["allowed"]]
-        current.extend(t for t in frame["helpers"] if t["name"] in ("ask_user", "recall_answer"))
+        current.extend(t for t in frame["helpers"] if t["name"] in ("ask_user", "recall_answer", "plan_step"))
         if frame.get("deliberate"):
             current = [t for t in current if t["name"] == "bonus_export" and frame["current_result"]] + [
                 t for t in frame["helpers"] if t["name"] in ("ask_user", "plan_step")
@@ -516,14 +586,14 @@ async def request_from_plan(api, ledger, key, client, state, tools, args):
             max_output_tokens=1900 if args.report else min(14000, max(3700, left // 15)),
         )
         if frame.get("deliberate"):
-            request.update(
-                parallel_tool_calls=False, max_output_tokens=min(4200, request["max_output_tokens"])
-            )
+            request.update(parallel_tool_calls=False)
+        if trace.get("focus") == "commit":
+            request["parallel_tool_calls"] = False
         if current and mode == "default" and not local_export(frame, args.work.resolve()):
             request["tool_choice"] = "required"
         print("context", trace["mode"], trace["view"], "bytes", len(dump(request).encode()), flush=True)
         try:
-            response = await complete(api, ledger, request, key)
+            response = await metered_turn(api, ledger, request, key, args, state, trace, mode)
         except ReservationTooLarge:
             saved = local_export(frame, args.work.resolve())
             if saved:
@@ -679,14 +749,13 @@ async def run(args):
                 else:
                     if texts:
                         history.append(message("assistant", "\n".join(texts)))
+                    pages = Memory(history) if any(c["name"] == "bonus_source" for c in calls) else None
                     state["history"].extend(calls)
                     conflicts = write_conflicts(calls, frame)
                     for call in calls:
                         if call["call_id"] in conflicts:
                             value = dict(status="invalid", error=conflicts[call["call_id"]])
                         elif call["name"] == "recall_answer":
-                            from bonus_agent.mcp.tool_memory import args_of
-
                             topics = args_of(call).get("topics")
                             allowed = next(
                                 (
@@ -700,6 +769,13 @@ async def run(args):
                                 value = dict(status="requested", notice="下一轮核实同批原答复后再试算。")
                             else:
                                 value = dict(status="invalid", error="仅可查询列出的未读主题。")
+                        elif (
+                            call["name"] == "bonus_source"
+                            and call["name"] in names
+                            and (cached := pages.covered_page(args_of(call)))
+                        ):
+                            value = cached
+                            trace.setdefault("reused_pages", []).append(call["call_id"])
                         elif call["name"] == "bonus_export" and (
                             not frame["current_result"]
                             or not same_result(call, frame["current_result"])
