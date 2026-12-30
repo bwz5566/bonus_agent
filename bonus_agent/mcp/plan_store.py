@@ -34,8 +34,47 @@ def journal(store, state):
     return history
 
 
-def update_plan(store, *, plan_id=None, goal=None, revision=None, questions=None, answers=None, events=None):
+def scoped_answers(store, origin, goal, bank):
+    """Caller-selected business answers, never writable by a model event or usable for approval."""
+    require(
+        isinstance(bank, dict) and set(bank) == {"goal", "hashes", "items"} and bank["goal"] == goal,
+        "历史答复的核算请求不同。",
+    )
+    docs = [store.source(sid) for sid in origin["sources"].values()]
+    hashes = {d["name"]: d["sha256"] for d in docs}
+    require(hashes and len(hashes) == len(docs) and hashes == bank["hashes"], "历史答复与本批原件指纹不符。")
+    entries = bank["items"]
+    require(
+        isinstance(entries, list) and len(entries) <= 60 and len(encode(entries)) <= 60000,
+        "历史口径清单无效或过大。",
+    )
+    result = {}
+    for item in entries:
+        require(
+            isinstance(item, dict)
+            and set(item) == {"topic", "locator", "answer"}
+            and all(isinstance(x, str) and x.strip() for x in item.values()),
+            "需要答复主题、原始位置和原答复。",
+        )
+        key = item["topic"].strip()
+        require(key not in result and len(key) <= 120, "历史答复主题有歧义，请先核实。")
+        result[key] = item
+    return result
+
+
+def update_plan(
+    store,
+    *,
+    plan_id=None,
+    goal=None,
+    revision=None,
+    questions=None,
+    answers=None,
+    events=None,
+    precedents=None,
+):
     if plan_id:
+        require(precedents is None, "历史答复仅可在创建计划时指定。")
         state = json.loads(store._load("plans", plan_id))
         require(not goal or state["goal"] == goal, "续接时不可替换目标，请另建计划。")
     else:
@@ -51,6 +90,8 @@ def update_plan(store, *, plan_id=None, goal=None, revision=None, questions=None
             length=1,
             earlier_notes=[],
         )
+        if precedents is not None:
+            state["precedents"] = scoped_answers(store, origin, goal, precedents)
     original = state["revision"]
     if revision:
         _verified_paper(store, revision, state["sources"])
@@ -114,6 +155,17 @@ def update_plan(store, *, plan_id=None, goal=None, revision=None, questions=None
             call = prior.pop(cid)
             result = json.loads(event["output"])
             require(isinstance(result, dict), "工具回执必须是对象。")
+            if call["name"] == "recall_answer" and result.get("status") == "requested":
+                topics = json.loads(call["arguments"]).get("topics")
+                require(
+                    isinstance(topics, list)
+                    and topics
+                    and all(isinstance(t, str) and t in state.get("precedents", {}) for t in topics),
+                    "历史口径主题不存在。",
+                )
+                for topic in topics:
+                    state.setdefault("retrieved", {}).setdefault(topic, offset)
+                state["refresh_after"] = max(state.get("refresh_after", 0), *state["retrieved"].values())
             if call["name"] == "ask_user" and result.get("status") == "forwarded":
                 _add_questions(state, parse_questions(call), state["revision"], offset)
             if call["name"] == "bonus_draft" and result.get("revision"):
@@ -125,6 +177,11 @@ def update_plan(store, *, plan_id=None, goal=None, revision=None, questions=None
                         actual = store._snapshot(result.get("result_id"))
                         require(
                             actual.get("plan") == json.loads(encode(compile_paper(store, paper)))
+                            and (
+                                not actual.get("aliases")
+                                or actual["aliases"]
+                                == {k: v[0] for k, v in paper["draft"]["metrics"].items()}
+                            )
                             and all(result.get(k) == v for k, v in actual["summary"].items()),
                             "试算回执与该版草稿或金额不同，请核对当前版本。",
                         )
@@ -187,7 +244,35 @@ def guide(store, key, state):
         except SessionStop as exc:
             raise ValueError(str(exc)) from exc
         progress = mem.audit()
-        if mem.decisions.mode == "act" and focus not in ("clarify", "interpret"):
+        if mem.anchor and mem.anchor.pos > mem.last_user and focus not in ("clarify", "interpret"):
+            review = mem.anchor.result.get("review", {})
+            if review.get("open"):
+                outcome["review"] = review
+                focus, action = (
+                    "compose",
+                    "本版存在未核实的关联或期间，请核对 review.open 的原始值、位置和实际月份，修订后重算。",
+                )
+            elif mem.last_edit > mem.anchor.pos:
+                last = next(r for r in reversed(mem.receipts) if r.writes)
+                if (
+                    last.name == "bonus_allocate"
+                    and last.result.get("status") == "invalid"
+                    and mem.anchor.result.get("result_id")
+                    and mem.anchor.pos >= state.get("refresh_after", 0)
+                    and not mem.objections(mem.anchor.result["result_id"])
+                    and draft_progress(draft, calculated=True)["stage"] == "verify"
+                ):
+                    focus, action = (
+                        "repair_allocation",
+                        "分配没有通过。核对最新错误，用已保存的总额版本重交分配。",
+                    )
+                    outcome.update(basis_id=mem.anchor.result["result_id"], error=last.result.get("error"))
+                    tasks[focus] = ["bonus_allocate", "bonus_source", "bonus_read"]
+        if (
+            mem.decisions.mode == "act"
+            and focus not in ("clarify", "interpret", "repair_allocation")
+            and not outcome.get("review")
+        ):
             focus, action = (
                 "decide",
                 "多次查证仍未推进。对照目标和历史疑点，列出待答问题或补交算式。缺证据时先说明会改变哪个判断。",

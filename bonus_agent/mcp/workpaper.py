@@ -105,6 +105,7 @@ def inspect_source(store, revision, source, sheet, view, terms, columns, offset,
 
 
 TOP = {
+    "resolutions",
     "target",
     "tables",
     "primary",
@@ -159,7 +160,9 @@ def compile_paper(store, paper):
         tables[alias] = dict({k: v for k, v in entry.items() if k != "sheet"}, source=alias)
     binding = dict(tables=tables, primary=spec["primary"], keys=spec["keys"])
     draft = {
-        k: v for k, v in spec.items() if k not in ("period", "tables", "primary", "keys", "notes", "target")
+        k: v
+        for k, v in spec.items()
+        if k not in ("period", "tables", "primary", "keys", "notes", "target", "resolutions")
     }
     return compile_basis(spec["period"], binding, sources, draft)
 
@@ -189,7 +192,7 @@ def workpaper(store, revision, sources, patch, execute, show):
     for key, value in patch.items():
         if value is None:
             draft.pop(key, None)
-        elif key in ("tables", "metrics", "checks", "schedules", "notes"):
+        elif key in ("tables", "metrics", "checks", "schedules", "notes", "resolutions"):
             require(isinstance(value, dict), f"{key} 需要对象，每个键替换一项。")
             dest = draft.setdefault(key, {})
             for k, v in value.items():
@@ -224,7 +227,7 @@ def workpaper(store, revision, sources, patch, execute, show):
         from .server import invalid
 
         try:
-            result = store.calculate(compile_paper(store, paper))
+            result = store.calculate(compile_paper(store, paper), paper=paper)
         except (
             ValueError,
             TypeError,
@@ -252,6 +255,10 @@ def rollup(store, result_id, group_by, measures, digits, offset, limit):
     state = store._snapshot(result_id)
     require(state["summary"]["stage"] == "basis", "请用总额版 result_id。")
     fields = state["plan"]["metrics"]
+    from .evidence import resolve_name
+
+    group_by = [resolve_name(state, k) for k in group_by]
+    measures = [resolve_name(state, k) for k in measures]
     names = group_by + measures
     require(
         len(names) == len(set(names)) and len(names) <= 24 and not set(names) - fields.keys(),

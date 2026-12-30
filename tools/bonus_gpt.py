@@ -313,6 +313,8 @@ async def sync_plan(client, state, view, mode, tools):
         params.update(plan_id=state["plan_id"])
     else:
         params.update(goal=history[0]["content"], revision=state["inputs"]["revision"])
+        if state.get("precedents"):
+            params["precedents"] = state["precedents"]
     # Only complete turns are acknowledged. An old client journal can be
     # migrated without resending the entire transcript on every model call.
     chunks = []
@@ -400,7 +402,7 @@ async def request_from_plan(api, ledger, key, client, state, tools, args):
             raise SessionStop("导出回执已保存，但本机附件缺失或校验不符。请按原结果编号重新下载。")
         trace = frame["trace"]
         current = [t for t in tools if t["name"] in frame["allowed"]]
-        current.extend(t for t in frame["helpers"] if t["name"] == "ask_user")
+        current.extend(t for t in frame["helpers"] if t["name"] in ("ask_user", "recall_answer"))
         if frame.get("deliberate"):
             current = [t for t in current if t["name"] == "bonus_export" and frame["current_result"]] + [
                 t for t in frame["helpers"] if t["name"] in ("ask_user", "plan_step")
@@ -455,7 +457,7 @@ async def run(args):
     async with local_mcp(root / "server") as client:
         tools = toolset(await client.tools(), args.allocation)
         if path.exists():
-            if args.files or args.request:
+            if args.files or args.request or getattr(args, "answer_bank", None):
                 raise SessionStop("已有原始对话，请通过 --reply 追加答复。")
             state = json.loads(path.read_bytes())
             if state["allocation"] != args.allocation:
@@ -471,6 +473,8 @@ async def run(args):
                 pending=False,
                 history=[message("user", args.request)],
             )
+            if getattr(args, "answer_bank", None):
+                state["precedents"] = strict_object(args.answer_bank.read_text(encoding="utf-8-sig"))
             save(path, state)
         print("MCP", len(tools), "files", len(state["inputs"]["files"]), ledger.summary(), flush=True)
         if args.download:
@@ -560,6 +564,22 @@ async def run(args):
                     for call in calls:
                         if call["call_id"] in conflicts:
                             value = dict(status="invalid", error=conflicts[call["call_id"]])
+                        elif call["name"] == "recall_answer":
+                            from bonus_agent.mcp.tool_memory import args_of
+
+                            topics = args_of(call).get("topics")
+                            allowed = next(
+                                (
+                                    t["parameters"]["properties"]["topics"]["items"]["enum"]
+                                    for t in frame["helpers"]
+                                    if t["name"] == "recall_answer"
+                                ),
+                                [],
+                            )
+                            if isinstance(topics, list) and topics and all(t in allowed for t in topics):
+                                value = dict(status="requested", notice="下一轮核实同批原答复后再试算。")
+                            else:
+                                value = dict(status="invalid", error="仅可查询列出的未读主题。")
                         elif call["name"] == "bonus_export" and (
                             not frame["current_result"]
                             or not same_result(call, frame["current_result"])
@@ -617,6 +637,9 @@ def main():
     mode.add_argument("--consult", action="store_true", help="根据最新保存的方案汇总待确认事项，单次请求")
     mode.add_argument("--focus", action="store_true", help="仅续编最新方案及导出，单次请求")
     args.add_argument("--allocation", action="store_true")
+    args.add_argument(
+        "--answer-bank", type=Path, help="可选，仅新案使用经用户同意且目标、原件指纹相同的业务答复清单。"
+    )
     logging.basicConfig(level=logging.ERROR)
     try:
         asyncio.run(run(args.parse_args()))

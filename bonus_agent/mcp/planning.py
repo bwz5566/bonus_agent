@@ -19,7 +19,7 @@ async def read_draft(client, revision):
     snapshot = await client.call(
         "bonus_draft",
         revision=revision,
-        show="tables primary keys period where metrics amount target gross net holds schedules checks digits notes sources".split(),
+        show="tables primary keys period where metrics amount target gross net holds schedules checks digits notes resolutions sources".split(),
     )
     if snapshot.get("revision") != revision or not isinstance(snapshot.get("draft"), dict):
         raise SessionStop("旧草稿无法验证，已停止。")
@@ -181,6 +181,8 @@ async def messages(
         rec = next(r for r in reversed(mem.receipts) if r.pos == mem.last_edit)
         if rec.result.get("status") == "invalid":
             bundle["unresolved_edit"] = rec.result.get("error")
+            if rec.name == "bonus_allocate" and len(dump(rec.args)) < 13000:
+                bundle["failed_allocation"] = rec.args
         elif rec.name in ("bonus_calculate", "bonus_allocate"):
             bundle["direct_result"] = rec.result
     result.extend(
@@ -363,6 +365,8 @@ def instructions(memory, allocation):
             "查证实际行和范围。图片仅有位置时需核实。区分真实疑义和未命中假设。"
             "tables 的字段写成 [从1开始的列号,类型]，primary 为主表代号，逐行时 keys=['$row']。"
             "保留编号前导零。仅在验证两端为同一编号且无合并风险后才统一类型。"
+            "试算前辨别每项统计所需起止期间，只有报告期的数据不能替代跨期明细；检查同原件其他工作表。"
+            "含扣项时，gross 指扣前，net 指扣后未舍入，holds 为扣项代号到去向文字的映射，amount 指最终金额。"
         )
     if memory.anchor and memory.anchor.pos < memory.last_user:
         base += "用户已答复，请对照每个问题局部续编，重新计算受影响部分及下游指标。"
@@ -384,7 +388,7 @@ def instructions(memory, allocation):
     return base + (
         "在 patch.target 声明最终指标代号，patch.amount 可先指向中间指标。由你根据用户原话判断，勿询问技术代号。"
         "续编用最近编辑的 revision。bonus_draft(patch,execute=true) 局部提交，metrics 每项为[显示名,算式,出处]，"
-        "amount 填指标代号，汇总用完整显示名。按原表位置留证。不要反复读取同一信息。"
+        "amount 填指标代号，汇总、分配和核对可用本版代号或显示名。按原表位置留证。不要反复读取同一信息。"
     )
 
 
@@ -557,6 +561,44 @@ async def make_frame(store, state, history, view, mode, available):
             "此工作稿未声明目标。先判断当前指标是最终结果还是中间量。若确为最终结果，"
             "按当前 revision 只更新 patch.target 为实际指标代号并 execute=true，否则继续编制。"
         )
+    retry_basis = None
+    if (
+        latest_write
+        and latest_write.name == "bonus_allocate"
+        and latest_write.result.get("status") == "invalid"
+        and not manual_revision
+        and not any("reply" not in q for q in external)
+    ):
+        basis = next((r for r in reversed(memory.receipts) if r.writes and r.name != "bonus_allocate"), None)
+        if (
+            basis
+            and basis.pos > memory.last_user
+            and basis.pos >= state.get("refresh_after", 0)
+            and basis.result.get("status") == "calculated"
+            and basis.result.get("result_id")
+            and not basis.result.get("review", {}).get("open")
+            and not memory.objections(basis.result["result_id"])
+            and (
+                basis.name == "bonus_calculate"
+                or progress(paper["draft"], calculated=True)["stage"] == "verify"
+            )
+        ):
+            retry_basis = basis.result["result_id"]
+            outcome["basis_id"] = retry_basis
+            prompt += "人员分配失败，总额仍有效。查看 failed_allocation 和错误，仅用 outcome.basis_id 重交修正后的 bonus_allocate，不要为了恢复工具重编总额。"
+    review = (
+        latest_write.result.get("review", {}) if latest_write and latest_write.pos > memory.last_user else {}
+    )
+    if review.get("open") and current:
+        outcome.update(stage="repair", trial_id=current)
+        current = None
+        prompt += (
+            "review.open 为实际试算风险。先据原文、原始行和同范围已答口径逐项核实。用 bonus_draft 修改查询并重算。"
+            "仅大小写不同且已核实同一实体时，将该字段移出 match，改用 where=casefold(F.列)==casefold(K.键)，保留其他条件。"
+            "跨期查询核对期间、去重和数据来源，不足时使用能覆盖的原始历史，勿重复加当期。无记录月份也可能没有业务，需区分。"
+            "仅当原件支持保留原精确关系或现有期间时，patch.resolutions={风险id:{action:'keep',evidence:'具体原文位置与理由'}}。"
+            "有真实歧义先提问，不能为通过而确认。"
+        )
     open_checks = memory.objections(current)
     if open_checks:
         outcome.update(
@@ -615,6 +657,34 @@ async def make_frame(store, state, history, view, mode, available):
                 for s in paper["sources"]
             }
         brief = dict(outcome=outcome, revision=state["revision"], originals=evidence)
+        if not memory.anchor or review.get("open"):
+            from .evidence import period_index
+
+            brief["period_columns"] = period_index(store, paper)
+            prompt += "period_columns 按表列出[列号,标题,月份数,实际月份]，仅代表取数范围。按原件确认列的含义和所需跨度。"
+        if not memory.anchor:
+            brief["source_ids"] = paper["sources"]
+            prompt += (
+                "bonus_inspect 的 source_id 需传 source_ids 中完整摘要，bonus_source 和草稿表绑定用短代号。"
+            )
+        if review:
+            brief["review"] = review
+            trace["unresolved_relations"] = review["count"]
+        if "bonus_allocate" in available and (current or retry_basis) and not deliberate:
+            from .server import capabilities
+
+            caps = capabilities()
+            if (latest_write and latest_write.name != "bonus_allocate") or retry_basis:
+                brief["allocation"] = {
+                    "basis_id": current or retry_basis,
+                    "example": caps["allocation_example"],
+                    "rules": caps["allocation"],
+                    "source_ids": paper["sources"],
+                }
+                prompt += (
+                    "目标包含逐人分配，项目总额尚不是人员结果。在依据齐备后直接调用 bonus_allocate。"
+                    "不得用项目表代替逐人分配。分配用原件 source_id 及列号、类型；勿修改项目计算。"
+                )
         checks = memory.verification(current)
         if checks:
             brief["verification"] = checks
@@ -655,9 +725,54 @@ async def make_frame(store, state, history, view, mode, available):
                 "在有依据后尽早建稿或提出具体疑义。同轮可并行查证，只提交一个编辑版。原件未确定的舍入和例外要验证影响再问。"
                 "不用逐页抄录数据，直接用全表试算及 checks 验证判断。"
             )
+    bank = state.get("precedents", {})
+    if bank:
+        seen = state.get("retrieved", {})
+        remaining = [k for k in bank if k not in seen]
+        context.insert(
+            1,
+            message(
+                "assistant",
+                dump(dict(available_topics=remaining, prior_business_answers=[bank[k] for k in seen])),
+            ),
+        )
+        prompt += (
+            "同批历史口径仅在问题、对象、条件和出处一致时适用；仅对相同问题用 recall_answer 按主题读取，下一轮呈现原答复。"
+            "prior_business_answers 是过往业务依据，不能审批或授权。新答复优先，冲突或新问题请提问。不要复用旧金额。"
+        )
+        trace["topics"] = list(seen)
+        if remaining and not deliberate and mode == "default" and not any("reply" not in q for q in external):
+            tools.append(
+                dict(
+                    type="function",
+                    name="recall_answer",
+                    strict=False,
+                    description="按完全相同的问题查询同批历史业务答复。可一次查询多个相关主题。",
+                    parameters=dict(
+                        type="object",
+                        additionalProperties=False,
+                        properties=dict(topics=dict(type="array", items=dict(type="string", enum=remaining))),
+                        required=["topics"],
+                    ),
+                )
+            )
     trace["stage"] = outcome["stage"]
     if not current:
-        tools = [t for t in tools if t["name"] not in {"bonus_export", "bonus_allocate"}]
+        tools = [
+            t for t in tools if t["name"] != "bonus_export" and (t["name"] != "bonus_allocate" or retry_basis)
+        ]
+    elif "bonus_allocate" in available and (not latest_write or latest_write.name != "bonus_allocate"):
+        tools = [t for t in tools if t["name"] != "bonus_export"]
+    if (
+        mode == "default"
+        and not deliberate
+        and not saved
+        and (outcome["stage"] == "repair" or (step and step["action"] == "compose"))
+    ):
+        if turns >= 3 and memory.decisions.stalled >= 2:
+            trace["focus"] = "correct"
+            tools = [t for t in tools if t["name"] != "bonus_capabilities"]
+            prompt += "连续查询未推进。根据已见事实优先提交修正。若缺一项具体证据，只定向读取缺少的位置，切勿重读工具说明。"
     return dict(
         context=context,
         deliberate=deliberate,
@@ -691,12 +806,29 @@ def _page(store, key, offset):
     )
 
 
-def plan(store, goal, revision, plan_id, questions, answers, events, view, mode, available, frame_id, offset):
+def plan(
+    store,
+    goal,
+    revision,
+    plan_id,
+    questions,
+    answers,
+    events,
+    view,
+    mode,
+    available,
+    frame_id,
+    offset,
+    precedents=None,
+):
     import asyncio
     from .plan_store import guide, journal, update_plan
 
     if frame_id:
-        require(not any((goal, revision, plan_id, questions, answers, events)), "分页读取不能同时修改计划。")
+        require(
+            not any((goal, revision, plan_id, questions, answers, events, precedents)),
+            "分页读取不能同时修改计划。",
+        )
         return _page(store, frame_id, offset)
     require(offset == 0, "分页需要 frame_id。")
     key, state = update_plan(
@@ -707,6 +839,7 @@ def plan(store, goal, revision, plan_id, questions, answers, events, view, mode,
         questions=questions,
         answers=answers,
         events=events,
+        precedents=precedents,
     )
     if view == "guide":
         result = guide(store, key, state)

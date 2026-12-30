@@ -4,7 +4,9 @@ from decimal import Decimal
 
 import docx
 import pytest
-from tests.test_calculator_protocol import calc
+from tests.test_calculator_protocol import calc as calculator_fixture
+
+calc = calculator_fixture
 
 
 def send(peer, name, content):
@@ -70,10 +72,15 @@ def test_multiple_diagnostics_and_read_only_recovery(calc):
         patch={"metrics": {"pay": ["金额", "round(M.qty,2)", "试算"], "tax": None}},
     )
     assert fixed["total"] == "3.00"
-    assert (
-        calc.call("bonus_rollup", result_id=fixed["result_id"], group_by=[], measures=["pay"])["status"]
-        == "invalid"
-    )
+    # A persisted alias now resolves exactly like the label of this revision only.
+    by_code = calc.call("bonus_rollup", result_id=fixed["result_id"], group_by=[], measures=["pay"])
+    by_name = calc.call("bonus_rollup", result_id=fixed["result_id"], group_by=[], measures=["金额"])
+    assert by_code == by_name and Decimal(by_code["items"][0]["sums"]["金额"]) == 3
+    for unknown in ("tax", "unknown"):
+        assert (
+            calc.call("bonus_rollup", result_id=fixed["result_id"], group_by=[], measures=[unknown])["status"]
+            == "invalid"
+        )
 
 
 def test_plain_instructions_and_slides(calc):

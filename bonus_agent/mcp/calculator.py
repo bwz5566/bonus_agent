@@ -157,7 +157,7 @@ class Snapshots:
         key = self._save("results", encode(snapshot))
         return dict(snapshot["summary"], result_id=key)
 
-    def calculate(self, plan):
+    def calculate(self, plan, *, paper=None):
         program, basis = compute(plan, self._inputs())
         checks = basis["checks"]
         summary = dict(
@@ -171,12 +171,20 @@ class Snapshots:
             sums=basis["sums"],
             checks={**checks, "excluded": len(checks["excluded"])},
         )
+        extra = {}
+        if paper is not None:
+            from .evidence import inspect_relations
+            extra["aliases"] = {k: v[0] for k, v in paper["draft"]["metrics"].items()}
+            review = inspect_relations(self, program, basis, plan, paper)
+            if review:
+                summary["review"] = review
         return self._record(
             dict(
                 summary=summary,
                 plan=plan,
                 basis=basis,
                 dependencies={k: sorted(v) for k, v in program.deps.items()},
+                **extra,
             )
         )
 
@@ -191,8 +199,11 @@ class Snapshots:
         return program, basis, fetch
 
     def allocate(self, basis_id, allocation):
+        from .evidence import ready, resolve_allocation
         state = self._snapshot(basis_id)
         require(state["summary"]["stage"] == "basis", "请使用 bonus_calculate 的原始总额编号。")
+        ready(state)
+        allocation = resolve_allocation(state, allocation)
         program, basis, fetch = self._replay_basis(state)
         settlement = distribute(program, basis, allocation, fetch)
         rounding = settlement["rounding"]
@@ -303,7 +314,9 @@ class Snapshots:
         return dict(result_id=result_id, view=view, reviewed=False, **deepcopy(page(rows, offset, limit)))
 
     def trace(self, result_id, key, metric, offset, limit):
+        from .evidence import resolve_name
         _, root = self._pair(result_id)
+        metric = resolve_name(root, metric)
         basis = root["basis"]
         row = basis["projects"].get(key)
         require(row is not None and metric in row["metrics"], "请使用 objects 页的完整 key 和指标名。")
@@ -343,15 +356,17 @@ class Snapshots:
         )
 
     def workbook(self, result_id):
+        from .evidence import ready
         from bonus_agent.infra.atomic import write_text
         from bonus_core.calculator.report import workbook
 
         require(isinstance(result_id, str) and re.fullmatch("[a-f0-9]{64}", result_id), "需要有效的计算编号。")
+        state, root = self._pair(result_id)
+        ready(root)
         pointer = self.root / "export-v6" / result_id
         if pointer.is_file():
             sha = pointer.read_text("ascii")
             return sha, self._load("reports", sha)
-        state, root = self._pair(result_id)
         _, basis, _ = self._replay_basis(root)
         data = workbook(result_id, root, state, typed_projects=basis["projects"])
         sha = self._save("reports", data)

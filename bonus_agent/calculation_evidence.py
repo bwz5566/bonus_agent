@@ -124,7 +124,7 @@ async def bind_schedules(model, inv, draft):
     return d, report
 
 
-def aliases(inv, binding, plan, rows, fetch):
+def aliases(inv, binding, plan, rows, fetch, *, normalize=None):
     """Inspect unmatched unique values. Offer a correction only for unambiguous spellings."""
     by_name = {}
     result = []
@@ -160,13 +160,16 @@ def aliases(inv, binding, plan, rows, fetch):
         records = by_name[ds].rows
         match = list(q["match"])
         lookup = defaultdict(dict)
-        fold = lambda k: tuple(x.casefold() if type(x) == str else x for x in k)
+        def fold(k):
+            return tuple(normalize(x) if normalize else x.casefold() if type(x) == str else x for x in k)
         for rn in records:
             key = tuple(rn.values[f] for f in match)
             lookup[fold(key)][key] = rn.source
         actual = defaultdict(set)
         for row in rows:
             k = tuple(ref(v, row) for v in q["match"].values())
+            if any(isinstance(x, (dict, list)) for x in k):
+                continue
             if None not in k:
                 actual[fold(k)].add(k)
         for normalized, keys in actual.items():

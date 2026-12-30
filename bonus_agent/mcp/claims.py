@@ -145,6 +145,9 @@ def verify(store, claims, plan, result_id, view):
         "核对人员或分配明细需要分配版本。",
     )
     fields = plan["metrics"] if view == "objects" else VIEWS[view]
+    if result_id is not None and view == "objects":
+        from .evidence import resolve_refs
+        claims = resolve_refs(root, claims)
     validate_claims(claims, fields)
     fetch = store._inputs()
     with localcontext() as ctx:

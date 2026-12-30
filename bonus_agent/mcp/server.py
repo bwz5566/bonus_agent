@@ -116,7 +116,10 @@ def capabilities():
         },
         allocation="roles 之和须为 1。支持 rows / columns、pairs、text_share、missing_share "
         "error/single(须给 default_share)/equal/remaining_equal、missing error/pending(附 pending_label)、"
-        "duplicates error/identical/sum。rounding.when 为 after_sum/per_record/none。",
+        "duplicates error/identical/sum。rounding.when 为 after_sum/per_record/none。"
+        "多人分列用 columns，rows 只允许一组 pairs。text_share 指向姓名百分比文字列，空时回退 pairs。"
+        "整项留存 recipients={kind:'pending',label:'去向'}。rate 可填表达式对象或字符串 iff(M.代号,0.1,0.2)。"
+        "ref 可用本版指标代号或唯一显示名，key 用分组字段，field 用表内别名。",
     )
 
 
@@ -201,13 +204,14 @@ def build_server(store):
         view: Literal["guide","agent","compact","checkpoint"]="guide",
         mode: Literal["default","consult","focus","report"]="default",
         available: list[str] | None=None, frame_id: str | None=None, offset: StrictInt=0,
+        precedents: dict[str,Any] | None=None,
     )->dict[str,Any]:
         """按目标及原件草稿规划、记录疑点并恢复。普通 Agent 用 goal+revision 建立，后续传 plan_id 及新 revision。
         questions 每项为 source、question、impact；answers 为问题 id 到用户原答复。未审批。
         events、available 和非 guide 视图供宿主同步对话。大响应按 frame_id 和 next_offset 续读。"""
         from .planning import plan
         return await run("plan",plan,store,goal,revision,plan_id,questions,answers,events,
-                         view,mode,available,frame_id,offset)
+                         view,mode,available,frame_id,offset,precedents)
 
     @server.tool(structured_output=True)
     async def bonus_import(name: str, content_base64: str) -> dict[str, Any]:
@@ -227,14 +231,14 @@ def build_server(store):
     async def bonus_draft(revision: str | None=None, sources: dict[str,str] | None=None,
                           patch: dict[str,Any] | None=None, execute: bool=False,
                           show: list[str] | None=None) -> dict[str, Any]:
-        """新建传 sources={代号:source_id}。续编传 revision。patch 可先声明最终指标代号 target，amount 为当前试算指标。tables/metrics/checks/notes/schedules 按项合并，null 删项，其他字段整项替换。show 只读。execute=true 试算，按 progress 和错误局部续编。未审核。"""
+        """新建传 sources={代号:source_id}。续编传 revision。patch 可先声明最终指标代号 target，amount 为当前试算指标。tables/metrics/checks/notes/schedules/resolutions 按项合并，null 删项，其他字段整项替换。show 只读。execute=true 试算。review.open 需查证修正或按依据保留，未核实不能分配和导出。"""
         from .workpaper import workpaper
         return await run("draft",workpaper,store,revision,sources,patch or {},execute,show)
 
     @server.tool(structured_output=True)
     async def bonus_rollup(result_id:str, group_by:list[str], measures:list[str],
                            digits:Precision=2, offset:StrictInt=0, limit:StrictInt=40) -> dict[str,Any]:
-        """对总额版全部入选行按指标显示名分组。group_by=[] 看全期。measures 为数字指标显示名。sums 原值合计，each 逐行到指定位数再合计，after_sum 汇总后舍入。只能使用记录中精度，查舍入须传未舍入指标。"""
+        """对总额版全部入选行按指标分组。group_by=[] 看全期。measures 为数字指标。本版可用代号或显示名，返回显示名。sums 原值合计，each 逐行到指定位数再合计，after_sum 汇总后舍入。查舍入须传未舍入指标。"""
         from .workpaper import rollup
         return await run("rollup",rollup,store,result_id,group_by,measures,digits,offset,limit)
 
@@ -266,7 +270,7 @@ def build_server(store):
 
     @server.tool(structured_output=True)
     async def bonus_allocate(basis_id: str, allocation: dict[str, Any]) -> dict[str, Any]:
-        """用总额 result_id 和分配方案 roles、rounding、可选新增 tables 计算归属和尾差。保留原总额。"""
+        """用总额 result_id 和分配方案 roles、rounding、可选新增 tables 计算归属和尾差。rate 可用 iff(M.代号,0.1,0.2) 算式字符串。全部留存用 recipients={kind:'pending',label:'去向'}。失败时用同一 basis_id 修正重试。"""
         return await run("allocation", store.allocate, basis_id, allocation)
 
     @server.tool(structured_output=True)
