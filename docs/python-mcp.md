@@ -10,7 +10,7 @@
 python -m pip install -e ".[agent,mcp,python-mcp]"
 $env:BONUS_PYTHON_WASI = Join-Path $env:LOCALAPPDATA "bonus-python-wasi.zip"
 Invoke-WebRequest -Uri 'https://github.com/brettcannon/cpython-wasi-build/releases/download/v3.15.3/python-3.15.3-wasi_sdk-33.zip' -OutFile $env:BONUS_PYTHON_WASI
-python -m pytest tests/test_python_workspace.py -q
+python -m pytest tests/test_python_workspace.py tests/test_python_memory.py -q
 ```
 
 服务启动时检测 BONUS_PYTHON_WASI，首次运行检查发行包的 SHA-256 值，校验失败会终止。使用 [CPython WASI 构建](https://github.com/brettcannon/cpython-wasi-build) 与 [Wasmtime](https://github.com/bytecodealliance/wasmtime-py)。解释器除只读标准库外不映射宿主目录，不继承密钥、网络、系统命令或文件描述符。每次执行使用新实例，输入经标准输入传入。单次内存上限 512 MiB，计时 60 秒，另有指令预算。仅在受控环境启用，生产部署应另配账户隔离、并发与总资源限制。
@@ -22,6 +22,14 @@ python tools/bonus_gpt.py --python --auto-export --allocation --work D:\bonus_da
 ```
 
 仅核算总额可省略 --allocation。可选 --answer-bank 指定经授权且请求和全部文件摘要匹配的历史答复。恢复保持原案目录、模式、模型及额度，省略 --request、--files、--answer-bank。仅在有问题时传 --reply 加原答复。无计费回执时停止，先核对账本。
+
+## Python 客户端的记忆和恢复
+
+客户端在建案时通过 `bonus_source` 读取当前版本的文档、表头和样例，核对每个原件的摘要。索引是有长度上限的摘录，截断部分保留在隔离解释器的原件中。旧对话和其他案卷的材料不会自动加入。历史答复须匹配目标和全套原件，并由模型按主题调取。
+
+每轮保留最近成功的完整程序、产出变量的类型和条数、已确认答复及最近错误。查阅和正式计算分开记录。修改上游单元会使下游的旧回执和自记结论失效，程序仍按原顺序重算。临时查证后仍可看到待修正的代码和错误。
+
+进度按程序结构估计，不能替代结果复核。两次没有进展会提醒模型改用已有证据做最小计算。若连续八次仍未推进，客户端将停止付费调用，在 `chat.json` 保存 `stalled` 和最近进展。重复打开不会自动消费。收到真正的业务问题时，按原案使用 `--reply` 回答。只有预览、复算和工作簿回读成功后才算完成。
 
 ## 普通 Agent 调用
 

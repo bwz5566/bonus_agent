@@ -59,13 +59,24 @@ def plain(o):
 out=io.StringIO()
 response={}
 loc=None
+def bindings():
+    # Return shape only. Do not repr a whole workbook or invoke user-defined __len__.
+    return {k:(type(v).__name__,len(v) if type(v) in (list,dict,set,tuple) else None,id(v))
+            for k,v in env.items() if type(k) is str and not k.startswith('_')}
 try:
     with contextlib.redirect_stdout(out),contextlib.redirect_stderr(out):
         for name,code in packet['cells'].items():
             loc=name
+            start=out.tell()
+            if name in packet['changed']:
+                before=bindings()
             exec(compile(code,'cell:'+name,'exec'),env)
             if name not in packet['changed']:
-                out.seek(0);out.truncate()
+                out.seek(start);out.truncate()
+            else:
+                delta={k:list(v[:2]) for k,v in bindings().items()
+                       if before.get(k)!=v and len(k)<=90}
+                response['bindings']=dict(list(delta.items())[:60])
         if packet['probe']:
             loc='probe'
             exec(compile(packet['probe'],'probe','exec'),env)

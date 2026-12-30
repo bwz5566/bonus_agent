@@ -174,6 +174,20 @@ def test_isolated_guest_no_host_access(tmp_path, monkeypatch):
 
 
 @wasi
+def test_earlier_edit_output_and_real_binding_shapes_survive_replay():
+    got = evaluate(
+        sources={},
+        files={},
+        cells={"first": "units=[1,2,3];print(sum(units))", "second": "print(99)"},
+        changed=["first"],
+        probe="",
+        audit="",
+    )
+    assert got["output"].strip() == "6"
+    assert got["bindings"] == {"units": ["list", 3]}
+
+
+@wasi
 def test_actual_http_recovery_and_export(tmp_path, monkeypatch):
     file = tmp_path / "repairs.csv"
     file.write_text("zone,item,qty\nE,a,3\nE,b,7\nW,c,1\n", encoding="utf8")
@@ -242,6 +256,12 @@ report=dict(projects=projects,total=22,shares=shares,rounding="after_sum")"""
     async def fake(api, meter, req, key):
         st = saved()
         i = len(st["events"])
+        assert "qty" in str(req) and "item" in str(req)
+        if i == 2:
+            assert st["steps"][1]["advance"] and st["outcomes"]["inputs"]["variables"]["weights"] == [
+                "dict",
+                3,
+            ]
         if i:
             assert "fixed amount" in str(req)
         if i >= 5:
@@ -250,6 +270,7 @@ report=dict(projects=projects,total=22,shares=shares,rounding="after_sum")"""
             assert st["cells"]["inputs"] == first and "ZeroDivisionError" in str(req)
         if i == 4:
             assert st["steps"][-1]["feedback"]["output"].strip() == "3"
+            assert "ZeroDivisionError" in str(req)
         if i > 6:
             assert st["steps"][-1]["feedback"]["status"] == "invalid"
         name, vals = steps[i]

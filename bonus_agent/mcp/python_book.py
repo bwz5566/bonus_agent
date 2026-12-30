@@ -158,6 +158,8 @@ def notebook(store, revision, notebook_id, cells, probe, audit, people_required)
         )
     if probe:
         return dict(result, status="observed", notice="临时查证，变量未保存。")
+    if "bindings" in answer:
+        result["bindings"] = answer["bindings"]
     new = dict(revision=revision, cells=program, runtime=SHA)
     if "report" in answer:
         report = answer["report"]
