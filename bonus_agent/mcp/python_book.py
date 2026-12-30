@@ -9,7 +9,7 @@ from bonus_core.calculator.tables import require
 from .calculator import digest, encode
 from .workpaper import load
 from .python_runtime import SHA, evaluate
-from .python_review import plan, progress, review, snapshot
+from .python_review import POLICY, plan, progress, review, snapshot
 
 
 def number(x):
@@ -217,6 +217,8 @@ def notebook(
         sections = plan(bool(sums["share_count"]))
         result.update(
             preview_id=pid,
+            digits=report.get("digits", 2),
+            review_policy=POLICY,
             controls=proof,
             review_id=review_id,
             passed=[c["section"] for c in completed],
@@ -243,6 +245,7 @@ def notebook(
             return outcome
         checks = outcome["checks"]
         snap = dict(
+            review_policy=POLICY,
             python_report=report,
             notebook_id=notebook_id,
             preview_id=pid,
@@ -252,7 +255,13 @@ def notebook(
             audit_output="\n".join(c["section"] + " " + c["output"] for c in checks),
             summary=dict(stage="python", reviewed=False, total=sums["total"]),
         )
-        result.update(output=outcome["output"], passed=sections, next_section=None, section=sections[-1])
+        result.update(
+            output=outcome["output"],
+            passed=sections,
+            next_section=None,
+            section=sections[-1],
+            validation={c["section"]: c["validation"] for c in checks},
+        )
         return dict(result, status="verified", result_id=store._save("results", encode(snap)))
     return dict(
         result,

@@ -117,7 +117,7 @@ def test_isolated_total_only_replay_and_revision_binding(tmp_path):
         return workpaper(store, None, {"S1": sid}, {}, False, None)["revision"]
 
     revision = start(b"12")
-    cell = "a=D(table('S1')[1][1]); report=dict(projects=[dict(key='x',amount=a)],total=a)"
+    cell = "a=D(table('S1')[1][1]); report=dict(projects=[dict(key='A',amount=a)],total=a)"
     got = notebook(store, revision, None, {"run": cell}, "", "", False)
     nid = got["notebook_id"]
     audit = "a=D(table('S1')[1][1]); assert a==D(report['total']); print(a)"
@@ -127,8 +127,18 @@ def test_isolated_total_only_replay_and_revision_binding(tmp_path):
     assert notebook(store, revision, nid, None, "", audit, False)["status"] == "invalid"
     restored = notebook(store, revision, nid, None, "", "", False, restore=True)
     assert restored["preview_id"] == got["preview_id"] and restored["next_section"] == "coverage"
-    partial = notebook(
+    shallow = notebook(
         store, revision, nid, None, "", "assert len(table('S1'))-1==len(report['projects']);print(1)", False
+    )
+    assert shallow["status"] == "invalid" and "key" in shallow["error"]
+    partial = notebook(
+        store,
+        revision,
+        nid,
+        None,
+        "",
+        "assert table('S1')[1][0]==report['projects'][0]['key'];print(1)",
+        False,
     )
     assert partial["status"] == "reviewed" and "result_id" not in partial
     for changed in ({"decision_id": "a" * 64}, {"section": "allocation"}):
@@ -145,25 +155,18 @@ def test_isolated_total_only_replay_and_revision_binding(tmp_path):
                 partial["review_id"],
                 **changed,
             )
-    with pytest.raises(ValueError, match="重复"):
-        notebook(
-            store,
-            revision,
-            nid,
-            None,
-            "",
-            "assert len(table('S1'))-1==len(report['projects']);print(2)",
-            False,
-            partial["preview_id"],
-            partial["review_id"],
-            "rules",
-        )
+    copied = notebook(
+        store, revision, nid, None, "", audit, False, partial["preview_id"], partial["review_id"], "rules"
+    )
+    assert copied["status"] == "invalid" and "expect" in copied["error"]
     with pytest.raises(ValueError):
         store.export(partial["preview_id"], None)
+    audit = "k,a=table('S1')[1];expect(k,a)"
     ok = notebook(
         store, revision, nid, None, "", audit, False, partial["preview_id"], partial["review_id"], "rules"
     )
     assert ok["status"] == "verified"
+    assert ok["validation"]["rules"]["compared"] == 1
     assert store.export(ok["result_id"], None)["sha256"]
     assert store.export(ok["result_id"], None)["sha256"] == store.workbook(ok["result_id"])[0]
 
@@ -296,14 +299,14 @@ report=dict(projects=projects,total=22,shares=shares,rounding="after_sum")"""
             "bonus_python",
             dict(
                 cell="audit",
-                code="assert sum(D(r[2])*2 for r in table('S1')[1:])==D(report['total']);print(len(report['projects']))",
+                code="for r in table('S1')[1:]: expect(r[1],D(r[2])*2)",
             ),
         ),
         (
             "bonus_python",
             dict(
                 cell="audit",
-                code="assert {r[1]:D(r[2])*2 for r in table('S1')[1:]}=={s['key']:D(s['amount'])for s in report['shares']}; print('shares ok')",
+                code="assert {(r[1],'=1+2','service'):D(r[2])*2 for r in table('S1')[1:]}=={(s['key'],s['name'],s['role']):D(s['amount'])for s in report['shares']}; print('shares ok')",
             ),
         ),
     ]

@@ -49,7 +49,8 @@ def D(x):
 def money(x,digits=2):
     return D(x).quantize(Decimal(1).scaleb(-digits),rounding=ROUND_HALF_UP)
 decimal.getcontext().prec=48
-reviewing='review_report' in packet
+blind=packet.get('recount',False)
+reviewing=blind or 'review_report' in packet
 access=set()
 class ReadMap(dict):
     def __init__(self,data,kind):
@@ -72,7 +73,22 @@ if reviewing:
     tables=ReadMap(tables,'source')
     docs=ReadMap(docs,'source')
 env=dict(D=D,Decimal=Decimal,money=money,docs=docs,tables=tables,table=table,files=packet['files'],__name__='__main__')
-if reviewing:
+if blind:
+    # The guest never receives a candidate report during an amount recount.
+    estimates=[]
+    def expect(key,amount):
+        if not access:
+            raise ValueError("请从 table 或 docs 读取原件后再逐项 expect(key, amount)。")
+        if not isinstance(key,str) or not key.strip() or len(key)>512:
+            raise ValueError("expect 首个参数必须是项目 key 字符串。")
+        if len(estimates)>=100000:
+            raise ValueError("最多复算 100000 个项目，请先按项目归集。")
+        num=D(amount)
+        if len(str(num))>100 or num.copy_abs()>=Decimal("1e14") or num.as_tuple().exponent < -95:
+            raise ValueError(f"{key[:80]} 复算金额超出支持范围。")
+        estimates.append([key,str(num)])
+    env['expect']=expect
+elif reviewing:
     env['report']=ReadMap(packet['review_report'],'report')
 def plain(o):
     if isinstance(o, Decimal):
@@ -111,7 +127,8 @@ try:
             import ast
             tree=ast.parse(packet['audit'],'audit')
             if reviewing:
-                original=json.dumps(packet['review_report'],ensure_ascii=False)
+                if not blind:
+                    original=json.dumps(packet['review_report'],ensure_ascii=False)
                 response['proof']=ast.dump(ast.Module(body=[s for s in tree.body if not (
                     isinstance(s,ast.Expr) and isinstance(s.value,ast.Call)
                     and isinstance(s.value.func,ast.Name) and s.value.func.id=='print')],type_ignores=[]))
@@ -126,14 +143,22 @@ try:
             env['_passed']=[]
             env['_evidence']=evidence
             exec(compile(ast.fix_missing_locations(Proof().visit(tree)),'audit','exec'),env)
-            if not env['_passed']:
+            if blind:
+                if not estimates or access!={'source'}:
+                    raise ValueError("未按原件提交复算结果。请对每个项目调用 expect(key, amount)，包括金额为零的项目。")
+                response['estimates']=estimates
+            elif not env['_passed']:
                 raise ValueError('请先读取原件和 report 中本项字段 '+str(packet.get('review_fields',[]))+'，再用实际数据执行 assert 对比。')
-            if reviewing and original!=json.dumps(env.get('report'),ensure_ascii=False,default=plain,allow_nan=False):
+            if reviewing and not blind and original!=json.dumps(env.get('report'),ensure_ascii=False,default=plain,allow_nan=False):
                 raise ValueError('audit changed the report')
             if not reviewing and response.get('report')!=json.loads(json.dumps(env.get('report'),default=plain,allow_nan=False)):
                 raise ValueError('audit changed the report')
 except BaseException as e:
     response={'failed':loc,'error':traceback.format_exc(limit=-6)[-1800:]}
+    if reviewing and not blind and isinstance(e,AssertionError) and access=={'source','report'}:
+        response['rejected_by_assertion']=True
+    if blind and isinstance(e,NameError) and e.name=='report':
+        response['error']="金额独立复算不提供 report。请从 table 或 docs 重新计算，每个项目调用一次 expect(key, amount)。"
 text=out.getvalue()
 response['output']=text if len(text)<=9500 else text[:6500]+'\n... omitted; select a smaller range ...\n'+text[-2500:]
 print(json.dumps(response,ensure_ascii=False,allow_nan=False))

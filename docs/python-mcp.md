@@ -63,7 +63,10 @@ python tools/bonus_gpt.py --python --auto-export --allocation --work D:\bonus_da
 3. 用 cells 字典分段保存代码，同名单元整体替换，null 删除。每次从原件重放。执行异常保留上版，取回错误后修正。按正确的业务粒度独立聚合和交叉核对，有疑义通过宿主向经办人提问。
 4. 保留 report 变量。projects 为有唯一字符串 key、amount 及任意单值列的对象列表。total 是逐对象合计后按 digits 舍入的总额。summary 可选，提供额外数值指标。分配时始终传 people_required=true，shares 每项包含 key、role、name、amount（分配原值）、可选布尔 pending 和其他单值列。必须显式指定 rounding 为 after_sum 或 line。对账要求各对象分配份额原值之和与金额相符。
 5. MCP 对项目、逐项目分配金额、人员和待分配汇总、舍入及尾差执行独立对账。预览以 `preview_id` 保存明细、人员金额和对账结果。答复可通过 `decision_id` 绑定，客户端自动计算该摘要。预览不能直接导出。
-6. 带回原 `revision`、`notebook_id`、`people_required`、`decision_id`、`preview_id` 和最近的 `review_id`，将 `section` 设为 `next_section`。依次提交 `coverage` 对象覆盖、`rules` 金额规则及有分配明细时的 `allocation` 人员归属。每次只提交一个 `audit` 脚本。新解释器中保留原件、`D`、`money` 和预览 `report`，不带入编制变量。先读原件与相应报表字段，用实际数据执行断言并打印结果。金额可能是十进制文本。
+6. 带回原 `revision`、`notebook_id`、`people_required`、`decision_id`、`preview_id` 和最近的 `review_id`，将 `section` 设为 `next_section`。每次只提交一个 `audit` 脚本。每项都有新解释器、原件、`D` 和 `money`，没有编制变量。
+   - `coverage` 从原件重建对象集合，先断言完整键集等于 `report['projects']` 的键集，再逐项查证。
+   - `rules` 不提供 `report`。从原件、制度与确认答复独立计算，按项目调用 `expect(key, amount)`，包含负值和零值。按制度规定的时点舍入。MCP 核对键集和每个原值，允许的十进制运算误差为 1e−18，缺项、多项、重复或金额差异均会拦截。查明原因后修改编制单元或复算脚本，重新提交。
+   - `allocation` 只在需要分配时执行。按原件逐项断言 `report['shares']` 的姓名、角色和原值，先断言归属集合相符再索引。覆盖和分配脚本还须能识别临时副本中单独改错的键、姓名、角色或最小金额单位。临时副本不会进入预览或导出。
 7. `reviewed` 表示单项通过，保存返回的 `review_id`。使用 `restore=true` 可以校验进度。原件、答复或计算程序改变后，需重新生成预览并复核。最后一项通过前还会从原件重放核算程序，检查输出摘要。仅凭 `verified` 返回的 `result_id` 调用 `bonus_export` 分页下载并核实文件摘要。
 
-复算仍由同一 Agent 编写。断言通过只说明实际检查的条件成立。使用前请另行验证数据完整性、分配口径和未经独立核实的业务假设。
+新复核方式标识为 `source-recount-v1`。旧版尚未完成的复核应保留预览，清空旧 `review_id` 从覆盖重审，配套客户端自动执行。复核结果的 `validation` 记录核对范围。复算由同一模型另写脚本，仍可能两次理解错同一条制度。反例用于检查脚本能否发现特定错误，无法保证所有未出现的业务分支都正确。

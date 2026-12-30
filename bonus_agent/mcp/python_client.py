@@ -11,7 +11,7 @@ from ..calculation_session import SessionStop, ReservationTooLarge, strict_objec
 from .native_decisions import ASK
 from .plan_store import match_answers
 from .python_evidence import collect
-from .python_review import TASKS, plan
+from .python_review import POLICY, TASKS, plan
 from .python_memory import REDIRECT, STOP, cached_probe, inspect_code, phase, record, scope, view
 
 PYTHON = dict(
@@ -64,6 +64,14 @@ def instruction(state):
     stage = phase(state)
     if state.get("preview"):
         section = state["preview"]["next_section"]
+        if section == "rules":
+            return (
+                BASE
+                + "\n"
+                + TASKS[section]
+                + "\n只读原件和已确认答复。若需查看少量原始行，用 cell=audit 打印；只有完整 expect 才算完成。"
+                + "技术错误自行修复。若两次计算有差异，按原件判别哪次出错；编制错则用原单元名改正，重新核验。"
+            )
         return (
             BASE
             + "\n"
@@ -122,6 +130,26 @@ def request(host, state, model, left, compact=False):
             for k, v in state["preview"].items()
             if k in ("controls", "example_project", "example_share", "passed", "next_section", "total")
         }
+        if state["preview"]["next_section"] == "rules":
+            # Start the recount without the authoring trace, results or previous
+            # audit output. Only a concrete mismatch opens the repair context.
+            preview = state["preview"]
+            example = preview.get("example_project")
+            obs["preview"] = dict(
+                next_section="rules",
+                key_example=example.get("key") if isinstance(example, dict) else None,
+                digits=preview.get("digits", 2),
+            )
+            obs.pop("outcomes", None)
+            last = state["steps"][-1]["feedback"] if state["steps"] else {}
+            repair = last.get("section") == "rules" and last.get("differences")
+            if not repair:
+                obs.pop("saved_python", None)
+                if last.get("status") != "invalid":
+                    obs["current"] = dict(next_goal="rules")
+                else:
+                    obs["current"]["recent"] = obs["current"]["recent"][-1:]
+                    obs["current"].pop("unresolved_error", None)
     inputs = [state["history"][0]]
     for d in state.get("discussions", []):
         if d["reply_at"] is not None:
@@ -210,6 +238,16 @@ async def act(client, state, call, kind=None):
             stages = plan(bool(current["share_count"]))
             expected = stages[: len(current["passed"]) + 1]
             next_step = None if expected == stages else stages[len(expected)]
+            validation = receipt.get("validation") or {}
+            section = current["next_section"]
+            if status == "verified":
+                if set(validation) != set(stages) or not all(
+                    _validated(s, validation[s], current) for s in stages
+                ):
+                    raise SessionStop("复核证据不完整，未导出。请核对 MCP 版本。")
+                validation = validation[section]
+            if not _validated(section, validation, current):
+                raise SessionStop("未收到本项全量复算或反例验证证据，未导出。请核对 MCP 版本。")
             if (
                 cell != "audit"
                 or receipt.get("preview_id") != current["preview_id"]
@@ -230,6 +268,18 @@ async def act(client, state, call, kind=None):
         return dict(status="invalid", error=str(exc)[:500])
     except (ValueError, KeyError, TypeError) as exc:
         return dict(status="invalid", error=f"参数无效 {str(exc)[:360]}。请用 cell 与 code，完整转义 JSON。")
+
+
+def _validated(section, evidence, preview):
+    if not isinstance(evidence, dict) or preview.get("review_policy") != POLICY:
+        return False
+    if section == "rules":
+        return (
+            evidence.get("compared") == preview["project_count"]
+            and isinstance(evidence.get("amounts_digest"), str)
+            and len(evidence["amounts_digest"]) == 64
+        )
+    return evidence.get("detected") == (["key"] if section == "coverage" else ["name", "role", "amount"])
 
 
 async def step(host, client, state, call):
@@ -385,6 +435,9 @@ async def session(host, client, ledger, args, root):
         host.save(path, state)
     if state.get("preview"):
         current = state["preview"]
+        if current.get("review_id") and current.get("review_policy") != POLICY:
+            # Keep the monetary preview, invalidate only the legacy passes.
+            current = dict(current, review_id=None, passed=[])
         restored = await client.call(
             "bonus_python",
             revision=state["inputs"]["revision"],
