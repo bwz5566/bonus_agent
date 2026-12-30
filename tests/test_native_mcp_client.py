@@ -126,6 +126,24 @@ def test_native_provider_routing_and_usage(tmp_path, model, provider, domain):
     assert meter.summary() == dict(calls=1, used=11, reserved=0)
 
 
+def test_deepseek_reconstructed_observations_are_not_assistant_turns():
+    observations = [
+        host.message("assistant", "catalog"),
+        *pair("f", "bonus_source", {"source": "S1"}, items=["sample"]),
+        host.message("assistant", "Which period?"),
+    ]
+    goal = host.message("user", "fees")
+    answer = host.message("user", "October only")
+    guide = host.message("developer", "look up the previous item")
+    context = [goal, *observations, answer, guide, host.message("assistant", "receipt")]
+    wire = host.deepseek_input(context)
+    assert wire[0] == goal and wire[2:4] == [answer, guide]
+    assert json.loads(wire[1]["content"].split("\n", 1)[1])["context"] == observations
+    assert all(m["role"] in ("user", "developer") and m["type"] == "message" for m in wire)
+    assert context[1:-3] == observations
+    assert host.deepseek_input([goal]) == [goal]
+
+
 def test_native_provider_never_falls_back_to_other_key(tmp_path):
     file = tmp_path / "config.yaml"
     file.write_text("providers:\n  openai: {api_key: openai_demo}\n")
