@@ -12,7 +12,17 @@ from .native_decisions import ASK
 from .plan_store import match_answers
 from .python_evidence import collect
 from .python_review import POLICY, TASKS, plan
-from .python_memory import REDIRECT, STOP, cached_probe, inspect_code, phase, record, scope, view
+from .python_memory import (
+    REDIRECT,
+    STOP,
+    cached_probe,
+    inspect_code,
+    phase,
+    record,
+    scope,
+    view,
+    recount_advance,
+)
 
 PYTHON = dict(
     type="function",
@@ -67,6 +77,30 @@ def _review_workspace(state):
     return saved if saved.get("binding") == binding else dict(binding=binding, code="", excerpts=[])
 
 
+def _restore_review_progress(state):
+    """Reassess a legacy stall only from successful fragments still present in this exact draft."""
+    if state.get("status") != "stalled" or (state.get("preview") or {}).get("next_section") != "rules":
+        return False
+    draft = _review_workspace(state)["code"]
+    if not draft or state.get("paid_turn") or state.get("pending"):
+        return False
+    trail = state["steps"]
+    for pos in range(len(trail) - 1, max(-1, len(trail) - STOP - 1), -1):
+        step = trail[pos]
+        if step.get("scope") != scope(state) or step["feedback"].get("section") != "rules":
+            break
+        if step["seq"] <= state.get("last_advance", 0):
+            break
+        if step["code"] in draft and recount_advance(step, trail[:pos]):
+            state.setdefault("recovered_stalls", []).append(
+                dict(at=len(trail), reason=state.get("stop_reason"), progress=step["seq"])
+            )
+            state.update(status="review_pending", last_advance=step["seq"], idle=len(trail) - step["seq"])
+            state.pop("stop_reason", None)
+            return True
+    return False
+
+
 def _review_tool():
     # Make the action explicit, instead of guessing whether arbitrary Python edits
     # the financial model from variable assignments, imports or a cell name.
@@ -90,12 +124,18 @@ def instruction(state):
     if state.get("preview"):
         section = state["preview"]["next_section"]
         if section == "rules":
+            draft = _review_workspace(state)
             return (
                 BASE
                 + "\n"
                 + TASKS[section]
                 + "\n优先直接完成本项。确需查证才用 cell=audit 分步读取原件。review_workspace.code 是已经成功的查证代码，每次自动从头运行，直接续用变量。未提交 expect 仅算查证；全部 expect 须同次提交。不要重复查询。"
                 + "技术错误自行修复。要从头重写本项用 action=restart。若两次计算有差异，按原件判别哪次出错；确定编制错才用 action=revise 和原单元名改正，重新核验。"
+                + (
+                    "\n查证已多次保存，继续打印表头、样例或原文不能通过。现在基于已有变量一次完成所有项目的公式并逐项 expect。必要的查找和边界处理直接写进本次复算，遇真实业务缺口才提问。"
+                    if len(draft["excerpts"]) >= REDIRECT
+                    else ""
+                )
             )
         return (
             BASE
@@ -482,7 +522,7 @@ async def session(host, client, ledger, args, root):
     print("Python MCP", len(state["inputs"]["files"]), ledger.summary(), flush=True)
     if state.get("verified"):
         return await deliver(host, client, state, root, path)
-    if state.get("status") == "stalled":
+    if state.get("status") == "stalled" and not _restore_review_progress(state):
         raise SessionStop(state["stop_reason"])
     if getattr(args, "retry_section", False):
         restart_section(state)

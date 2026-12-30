@@ -172,6 +172,41 @@ def cached_probe(state, code):
             )
 
 
+def recount_advance(step, trail):
+    """Credit a new executable derivation in the saved source-only workspace once."""
+    f = step["feedback"]
+    if (
+        f.get("section") != "rules"
+        or f.get("status") != "observed"
+        or step.get("kind") != "derive"
+        or not step.get("signature")
+        or f.get("cached")
+    ):
+        return False
+    if any(
+        prev.get("scope") == step["scope"]
+        and prev["feedback"].get("section") == "rules"
+        and prev["feedback"]["status"] == "observed"
+        and (
+            prev.get("signature") == step["signature"]
+            or (
+                f.get("output", "").strip()
+                and prev["feedback"].get("output", "").strip() == f["output"].strip()
+            )
+        )
+        for prev in trail
+    ):
+        return False
+    try:
+        parsed = ast.parse(step["code"])
+    except (SyntaxError, ValueError, RecursionError, OverflowError):
+        return False
+    return any(
+        isinstance(n, (ast.AugAssign, ast.BinOp, ast.DictComp, ast.ListComp, ast.SetComp))
+        for n in ast.walk(parsed)
+    )
+
+
 def record(state, cell, code, receipt, prior, kind, key, note="", goal="", order=None):
     """Record one paid action atomically with its durable notebook or error."""
     trail = state["steps"]
@@ -206,6 +241,12 @@ def record(state, cell, code, receipt, prior, kind, key, note="", goal="", order
         and (kind == "derive" or (status == "preview" and "report" in receipt.get("bindings", {})))
     )
     if status in ("reviewed", "verified"):
+        milestone = True
+    if (
+        status == "observed"
+        and state.get("review_workspace")
+        and recount_advance(dict(feedback=receipt, scope=prior, code=code, signature=key, kind=kind), trail)
+    ):
         milestone = True
     if status == "invalid" and code and cell != "probe":
         state["repair_step"] = seq

@@ -114,6 +114,36 @@ def test_renaming_read_only_scripts_does_not_defeat_pause_or_replay():
     assert c.call.await_count == 1
     assert s["steps"][-1]["feedback"]["same_output_as"] == 1
     assert s["status"] == "stalled" and not s["cells"] and not s["notes"]
+
+
+def test_recount_progress_survives_restart_without_exempting_repeated_queries():
+    from bonus_agent.mcp.python_client import _restore_review_progress
+
+    s = case()
+    s.update(
+        notebook_id="n",
+        preview=dict(next_section="rules", passed=["coverage"], preview_id="p", review_id="c"),
+    )
+    c = AsyncMock()
+    code = "from collections import defaultdict\nx=defaultdict(int)\nfor row in table('X'):\n x[row[0]]+=row[1]\nprint(x)"
+    c.call.return_value = dict(status="observed", section="rules", output="grouped")
+    invoke(s, c, "audit", code)
+    assert s["last_advance"] == 1 and s["idle"] == 0
+    # Prior clients recorded every successful fragment as idle.
+    legacy = json.loads(json.dumps(s))
+    for n in range(STOP - 1):
+        c.call.return_value = dict(status="observed", section="rules", output="rows" + str(n))
+        invoke(legacy, c, "probe", f"print(table('X')[:{n + 1}])")
+    legacy.update(status="stalled", last_advance=0, idle=STOP, stop_reason="old")
+    other = dict(legacy, notebook_id="another")
+    assert not _restore_review_progress(other)
+    assert _restore_review_progress(legacy)
+    assert legacy["status"] == "review_pending" and legacy["idle"] == STOP - 1 and legacy["last_advance"] == 1
+    assert not _restore_review_progress(legacy)
+    for n in range(STOP):
+        c.call.return_value = dict(status="observed", section="rules", output="grouped")
+        invoke(s, c, "probe_" + str(n), code)
+    assert s["status"] == "stalled" and not _restore_review_progress(s)
     assert s["idle"] == STOP and "pretend approval" not in str(view(s))
 
 
