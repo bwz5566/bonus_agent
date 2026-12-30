@@ -349,8 +349,15 @@ def local_export(frame, root):
     if not isinstance(rid, str) or len(rid) != 64 or any(c not in "0123456789abcdef" for c in rid):
         return None
     path = root / (rid + ".xlsx")
+    if meta.get("result_id", rid) != rid or path.is_symlink():
+        return None
     if meta.get("saved_attachment") == path.name and path.is_file():
-        if hashlib.sha256(path.read_bytes()).hexdigest() == meta.get("sha256"):
+        data = path.read_bytes()
+        if (
+            data
+            and len(data) == meta.get("bytes", len(data))
+            and hashlib.sha256(data).hexdigest() == meta.get("sha256")
+        ):
             return path
     return None
 
@@ -365,6 +372,9 @@ def finish_text(state, frame, texts, root):
         state["history"].append(message("assistant", text))
     if saved:
         state["artifact"] = dict(frame["attachment"], result_id=frame["current_result"])
+        if frame.get("delivery"):
+            state["delivery"] = frame["delivery"]
+            print("本版试算合计", frame["delivery"].get("total"), "未审批，已校验文件", flush=True)
         print(text, saved, flush=True)
     else:
         print("模型结束了本轮说明，尚无可核验的最新附件。", text, flush=True)
@@ -377,11 +387,24 @@ async def request_from_plan(api, ledger, key, client, state, tools, args):
     while view and view not in tried:
         tried.add(view)
         frame = await sync_plan(client, state, view, mode, tools)
+        delivery = frame.get("delivery")
+        if (
+            mode == "default"
+            and delivery
+            and delivery["result_id"] == frame["current_result"]
+            and not state["pending"]
+        ):
+            if local_export(frame, args.work.resolve()):
+                finish_text(state, frame, [], args.work.resolve())
+                return None
+            raise SessionStop("导出回执已保存，但本机附件缺失或校验不符。请按原结果编号重新下载。")
         trace = frame["trace"]
         current = [t for t in tools if t["name"] in frame["allowed"]]
         current.extend(t for t in frame["helpers"] if t["name"] == "ask_user")
         if frame.get("deliberate"):
-            current = [t for t in frame["helpers"] if t["name"] in ("ask_user", "plan_step")]
+            current = [t for t in current if t["name"] == "bonus_export" and frame["current_result"]] + [
+                t for t in frame["helpers"] if t["name"] in ("ask_user", "plan_step")
+            ]
         left = args.limit - ledger.summary()["used"]
         request = dict(
             model=args.model,

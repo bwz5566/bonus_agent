@@ -41,7 +41,7 @@ patch 示例见 `bonus_capabilities.workpaper.example`。primary 是表别名。
 
 表达式是封闭算式。指标用 M.代号，组键用 K.代号。行字段只在 where 或 q 内用 F.列。逐行取 q('$project','unique',F.qty)，入选全集 q('$population','sum',F.qty,match={'team':M.team})，查关联表 q('t','unique',F.rate,match={'id':M.id},duplicates='identical')。只有已逐行核实重复值相同时才允许 identical。支持 iff(条件,真值,假值)、and/or/not、in、round(x,2)、days_between(起始,结束)、in_period(F.day)。禁止任意 Python。各奖金项、原值、舍入值、条件和合计分别建指标。checks 为 {代号:[布尔算式,错误说明]}。
 
-交付前用 `bonus_read` 看真实行与绑定，以 `bonus_rollup` 按指标显示名核对组合与小计，用 `bonus_check_claims` 或另一个独立算式验证范围和关键计算。没有适用记录不代表该规则已验证。按最终 result_id 调 `bonus_export`，让宿主保存核对 SHA-256 后的文件，切勿把分片发进聊天。用户只要总额时仅交付总额与分项及 Excel，不擅自分配。
+交付前用 `bonus_read` 看真实行与绑定，以 `bonus_rollup` 按指标显示名核对组合与小计，用 `bonus_check_claims` 或另一个独立算式验证范围和关键计算。没有适用记录不代表该规则已验证。用 `verification` 查看本版已做的核对，只补查尚有疑义的部分。读完核对结果、确认符合目标后，按最终 result_id 单独调用 `bonus_export`。让宿主保存核对 SHA-256 后的文件，切勿把分片发进聊天。附件已核实且没有新问题时即可结束。用户只要总额时仅交付总额与分项及 Excel，不擅自分配。
 
 按当前任务选读所需说明。
 

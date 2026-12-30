@@ -198,10 +198,7 @@ def test_native_checkpoint_asks_once_then_returns_to_execution(tmp_path, monkeyp
             assert result["total"] == "24.00"
             call = action("bonus_export", result_id=result["result_id"])
         else:
-            assert i == 6
-            if exhausted:
-                raise host.ReservationTooLarge("offline attachment")
-            call = {"type": "message", "content": [{"type": "output_text", "text": "已导出"}]}
+            pytest.fail("valid delivery must stop before another reservation")
         return dict(id=str(i), model="offline", usage={}, output=[call])
 
     monkeypatch.setattr(host, "complete", fake)
@@ -233,6 +230,7 @@ def test_native_checkpoint_asks_once_then_returns_to_execution(tmp_path, monkeyp
     asyncio.run(host.run(args))
     state = json.loads((work / "chat.json").read_bytes())
     assert state["status"] == "exported" and len(state["discussions"]) == 1
+    assert len(turns) == 6 and state["synced"] == len(state["history"])
     assert len(list(work.glob("*.xlsx"))) == 1
     assert state["artifact"]["saved_attachment"] and "budget_stop" not in state
     assert sum(t.get("content") == "每件3元" for t in state["history"]) == 1

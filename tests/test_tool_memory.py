@@ -239,9 +239,6 @@ def test_live_local_tools_fake_model_resume(tmp_path, monkeypatch):
         def tool(name, **values):
             return dict(type="function_call", name=name, arguments=host.dump(values), call_id=f"c{step}")
 
-        def say(text):
-            return dict(type="message", content=[dict(type="output_text", text=text)])
-
         if step < 5:
             action = tool("bonus_source", revision=rev, source="S1", view="rows", limit=10 + step)
         elif step == 5:
@@ -260,7 +257,7 @@ def test_live_local_tools_fake_model_resume(tmp_path, monkeypatch):
             assert calc["total"] == "16.00"
             action = tool("bonus_export", result_id=calc["result_id"])
         else:
-            action = say("已导出")
+            raise AssertionError("unnecessary request after verified download")
         return dict(model="stub", id=str(step), usage={}, output=[action])
 
     monkeypatch.setattr(host, "complete", fake)
@@ -270,11 +267,11 @@ def test_live_local_tools_fake_model_resume(tmp_path, monkeypatch):
     args.reply = "每件2元"
     asyncio.run(host.run(args))
     assert len(list(work.glob("*.xlsx"))) == 1
-    assert turns == list(range(9))
+    assert turns == list(range(8))
     assert json.loads((work / "chat.json").read_bytes())["status"] == "exported"
     args.reply = None
     asyncio.run(host.run(args))
-    assert turns == list(range(9))
+    assert turns == list(range(8))
 
 
 def test_recover_before_sending_does_not_reuse_subtotal_or_extend_tools(tmp_path, monkeypatch):

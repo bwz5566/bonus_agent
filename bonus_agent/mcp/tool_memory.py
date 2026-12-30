@@ -222,6 +222,59 @@ class Memory:
         tail = self.batch_signatures[-3:]
         return bool(len(tail) == 3 and tail[0] and len(set(tail)) == 1)
 
+    def verification(self, result_id):
+        """Index completed observations, never infer business approval from their number."""
+        if not result_id or self.last_edit <= self.last_user:
+            return {}
+        seen = {}
+        repeats = 0
+        for r in self.receipts:
+            if r.pos <= self.last_edit or r.name not in READS | {"amount_reconcile", "bonus_check_claims"}:
+                continue
+            args, out = r.args, r.result
+            if out.get("error") or out.get("status") not in (None, "ok", "matched", "observed", "calculated"):
+                continue
+            if r.name == "amount_reconcile":
+                if out.get("matches") is not True:
+                    continue
+            elif r.name not in ("bonus_source", "bonus_inspect"):
+                if args.get("result_id") != result_id or out.get("result_id") != result_id:
+                    continue
+                if r.name == "bonus_check_claims" and out.get("status") != "matched":
+                    continue
+            # An equal subtotal with a different filter or precision isn't a duplicate.
+            key = hashlib.sha256(encode([r.name, args, out])).digest()
+            entry = seen.pop(key, None)
+            if entry:
+                entry["times"] += 1
+                repeats += 1
+            else:
+                label = {
+                    k: args[k]
+                    for k in (
+                        "source",
+                        "sheet",
+                        "view",
+                        "measures",
+                        "group_by",
+                        "metric",
+                        "offset",
+                        "limit",
+                        "digits",
+                        "line_digits",
+                    )
+                    if k in args
+                }
+                entry = dict(tool=r.name, times=1, parameters=encode(label).decode()[:180])
+                if r.name == "amount_reconcile":
+                    entry.update(
+                        amount=str(out.get("amount", ""))[:64], difference=str(out.get("difference", ""))[:64]
+                    )
+            seen[key] = dict(entry, at=r.pos)
+        if not seen:
+            return {}
+        return dict(result_id=result_id, distinct=len(seen), repeats=repeats, recent=list(seen.values())[-6:])
+
     def objections(self, result_id):
         """An unrelated match, another view or re-running an unchanged plan cannot clear an objection."""
         if not result_id:
