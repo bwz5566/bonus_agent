@@ -144,7 +144,7 @@ try:
             env['_evidence']=evidence
             exec(compile(ast.fix_missing_locations(Proof().visit(tree)),'audit','exec'),env)
             if blind:
-                if not estimates or access!={'source'}:
+                if access!={'source'}:
                     raise ValueError("未按原件提交复算结果。请对每个项目调用 expect(key, amount)，包括金额为零的项目。")
                 response['estimates']=estimates
             elif not env['_passed']:

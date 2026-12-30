@@ -198,6 +198,10 @@ print(rows[0],p[0])
 assert len(p)>0 and all('key' in r and 'amount' in r for r in p)"""
     got = review(None, "v", ["rules"], [], "rules", shallow, raw, {}, wrong)
     assert got["status"] == "invalid" and "expect" in got["error"]
+    first = "rows=table('jobs')[1:];print(len(rows))"
+    observed = review(None, "v", ["rules"], [], "rules", first, raw, {}, wrong)
+    assert observed["status"] == "observed" and observed["output"].strip() == "2"
+    assert "result_id" not in observed and "review_id" not in observed
     recount = """for key,qty in table('jobs')[1:]:
     expect(key, D(qty)*10)"""
     got = review(None, "v", ["rules"], [], "rules", recount, raw, {}, wrong)
@@ -210,7 +214,6 @@ assert len(p)>0 and all('key' in r and 'amount' in r for r in p)"""
     "script,term",
     [
         ("expect('u',1)", "原件"),
-        ("table('jobs');print('done')", "expect"),
         ("table('jobs');expect('u',1); expect('u',1)", "重复"),
         ("table('jobs');expect('other',1)", "多出"),
         ("table('jobs');expect('u',1)", "缺少"),

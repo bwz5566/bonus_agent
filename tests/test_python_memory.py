@@ -42,6 +42,66 @@ def ok(version="v", output="3"):
     return dict(status="saved", output=output, notebook_id=version)
 
 
+def test_exploration_while_recounting_cannot_reopen_coverage_or_see_calculation():
+    s = case()
+    s.update(
+        notebook_id="n",
+        cells={"plan": "original_computation"},
+        preview=dict(next_section="rules", passed=["coverage"], preview_id="p", review_id="c"),
+    )
+    c = AsyncMock()
+    c.call.return_value = dict(status="observed", section="rules", output="example-evidence")
+    code = "from collections import Counter\nrows=table('X')\nprint(Counter(map(len,rows)))"
+    invoke(s, c, "explore", code)
+    sent = c.call.await_args.kwargs
+    assert sent.get("audit") == code and "cells" not in sent and sent["review_id"] == "c"
+    assert s["cells"] == {"plan": "original_computation"} and s["preview"]["passed"] == ["coverage"]
+    s = json.loads(json.dumps(s))
+    prompt = str(request(host, s, "fake", 100000))
+    assert "example-evidence" in prompt and "Counter" in prompt and "original_computation" not in prompt
+    c.call.return_value = dict(status="invalid", section="rules", error="test error")
+    invoke(s, c, "audit", "expect('x',len(rows))")
+    assert c.call.await_args.kwargs["audit"].startswith(code)
+    assert "expect('x'" in c.call.await_args.kwargs["audit"]
+    # A failed submission cannot invalidate the saved evidence or extend it.
+    invoke(s, c, "probe", "print(len(rows))")
+    assert "expect(" not in c.call.await_args.kwargs["audit"]
+    assert c.call.await_args.kwargs["audit"].startswith(code)
+    s["preview"]["preview_id"] = "other"
+    assert "example-evidence" not in str(request(host, s, "fake", 100000))
+    invoke(s, c, "audit", "print('new')")
+    assert c.call.await_args.kwargs["audit"] == "print('new')"
+
+
+def test_explicit_revision_is_distinct_from_reused_query_name():
+    s = case()
+    s.update(
+        notebook_id="n",
+        cells={"same": "unchanged"},
+        preview=dict(next_section="rules", preview_id="p", review_id="c", passed=["coverage"]),
+    )
+    c = AsyncMock()
+    c.call.return_value = dict(status="observed", section="rules", output="evidence")
+    invoke(s, c, "same", "rows=table('X')")
+    assert "audit" in c.call.await_args.kwargs and s["cells"]["same"] == "unchanged"
+
+    def ask(action):
+        call = dict(
+            name="bonus_python",
+            call_id="2",
+            type="function_call",
+            arguments=json.dumps(dict(cell="same", code="new_code", action=action)),
+        )
+        return asyncio.run(step(host, c, s, call))
+
+    ask("restart")
+    assert c.call.await_args.kwargs["audit"] == "new_code"
+    c.call.return_value = dict(status="preview", notebook_id="new", passed=[], next_section="coverage")
+    ask("revise")
+    assert c.call.await_args.kwargs["cells"] == {"same": "new_code"}
+    assert "review_workspace" not in s and s["preview"]["passed"] == []
+
+
 def test_renaming_read_only_scripts_does_not_defeat_pause_or_replay():
     s = case()
     c = AsyncMock()

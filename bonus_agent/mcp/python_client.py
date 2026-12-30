@@ -60,6 +60,31 @@ def decision_id(state):
     ).hexdigest()
 
 
+def _review_workspace(state):
+    preview = state["preview"]
+    binding = [preview["preview_id"], preview.get("review_id"), preview["next_section"], decision_id(state)]
+    saved = state.get("review_workspace", {})
+    return saved if saved.get("binding") == binding else dict(binding=binding, code="", excerpts=[])
+
+
+def _review_tool():
+    # Make the action explicit, instead of guessing whether arbitrary Python edits
+    # the financial model from variable assignments, imports or a cell name.
+    params = PYTHON["parameters"]
+    props = dict(params["properties"])
+    props["cell"] = dict(type="string", description="查证或复核均填 audit。只有 revise 时填原编制单元名。")
+    props["action"] = dict(
+        type="string",
+        enum=["audit", "restart", "revise"],
+        description="默认 audit 续核。restart 只重写本项检查。revise 仅在证据表明编制有错时才替换编制单元。",
+    )
+    return dict(
+        PYTHON,
+        description="复核工作区。默认仅执行当前审核，任何查证不改变编制版本。",
+        parameters=dict(params, properties=props),
+    )
+
+
 def instruction(state):
     stage = phase(state)
     if state.get("preview"):
@@ -69,8 +94,8 @@ def instruction(state):
                 BASE
                 + "\n"
                 + TASKS[section]
-                + "\n只读原件和已确认答复。若需查看少量原始行，用 cell=audit 打印；只有完整 expect 才算完成。"
-                + "技术错误自行修复。若两次计算有差异，按原件判别哪次出错；编制错则用原单元名改正，重新核验。"
+                + "\n优先直接完成本项。确需查证才用 cell=audit 分步读取原件。review_workspace.code 是已经成功的查证代码，每次自动从头运行，直接续用变量。未提交 expect 仅算查证；全部 expect 须同次提交。不要重复查询。"
+                + "技术错误自行修复。要从头重写本项用 action=restart。若两次计算有差异，按原件判别哪次出错；确定编制错才用 action=revise 和原单元名改正，重新核验。"
             )
         return (
             BASE
@@ -80,6 +105,7 @@ def instruction(state):
             + section
             + "。"
             + TASKS[section]
+            + "\n先提交本项完整检查。只有编制错误才用 action=revise 和原计算单元名更改计算。"
             + ("\n上一步未通过，只改正当前错误，查看 current 和 rejected_code。" if stage == "repair" else "")
         )
     if stage == "repair":
@@ -101,7 +127,7 @@ def instruction(state):
 
 def request(host, state, model, left, compact=False):
     remaining = [k for k in state["bank"] if k not in state["known"]]
-    tools = [PYTHON, ASK]
+    tools = [_review_tool() if state.get("preview") else PYTHON, ASK]
     if remaining:
         tools.append(
             dict(
@@ -141,11 +167,14 @@ def request(host, state, model, left, compact=False):
                 digits=preview.get("digits", 2),
             )
             obs.pop("outcomes", None)
+            draft = _review_workspace(state)
+            if draft["code"]:
+                obs["review_workspace"] = dict(code=draft["code"], excerpts=draft["excerpts"])
             last = state["steps"][-1]["feedback"] if state["steps"] else {}
             repair = last.get("section") == "rules" and last.get("differences")
             if not repair:
                 obs.pop("saved_python", None)
-                if last.get("status") != "invalid":
+                if last.get("status") != "invalid" or last.get("section") != "rules":
                     obs["current"] = dict(next_goal="rules")
                 else:
                     obs["current"]["recent"] = obs["current"]["recent"][-1:]
@@ -199,7 +228,24 @@ async def act(client, state, call, kind=None):
             raise ValueError("cell、code、note 应为字符串。")
         if not cell.strip():
             raise ValueError("请指定单元名称。")
-        if cell == "audit" and not state.get("preview"):
+        current = state.get("preview")
+        action = params.get("action", "audit")
+        draft = None
+        if current:
+            if action == "revise":
+                if cell not in state["cells"] or not code.strip():
+                    raise ValueError("修改编制需要提供原有单元名及完整代码。")
+            elif action in ("audit", "restart"):
+                cell = "audit"
+                if current["next_section"] == "rules":
+                    draft = _review_workspace(state)
+                    if action == "restart":
+                        draft = dict(binding=draft["binding"], code="", excerpts=[])
+                    if draft["code"] and not code.startswith(draft["code"]):
+                        code = draft["code"] + "\n" + code
+            else:
+                raise ValueError("复核动作须为 audit、restart 或 revise。")
+        if cell == "audit" and not current:
             raise ValueError("请先创建 report 预览。")
         if cell not in state["cells"] and cell != "audit" and (kind or inspect_code(code)[0]) == "display":
             cell = "probe"
@@ -226,6 +272,16 @@ async def act(client, state, call, kind=None):
             **kwargs,
         )
         status = receipt.get("status")
+        if draft is not None and status == "observed" and receipt.get("section") == "rules":
+            # Only successful, source-only fragments survive. No partial estimates
+            # are carried forward, and the final program is re-executed by MCP.
+            excerpt = receipt.get("output", "")[-1800:]
+            state["review_workspace"] = dict(
+                binding=draft["binding"], code=code, excerpts=(draft["excerpts"] + [excerpt])[-3:]
+            )
+            state.pop("repair_step", None)
+        elif status in ("reviewed", "verified", "preview", "saved"):
+            state.pop("review_workspace", None)
         if status in ("saved", "preview"):
             if code:
                 state["cells"][cell] = code

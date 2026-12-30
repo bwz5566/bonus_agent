@@ -198,6 +198,13 @@ def review(store, preview_id, sections, completed, section, audit, sources, file
     if "error" in answer:
         return invalid(answer["error"])
     if blind:
+        if not answer["estimates"]:
+            return dict(
+                status="observed",
+                section=section,
+                output=answer["output"],
+                notice="原件查证成功，未提交任何 expect。当前仍在金额复算，继续按原件逐项提交。",
+            )
         proof = _compare(report["projects"], answer["estimates"])
         if "error" in proof:
             return invalid(**proof)
