@@ -488,29 +488,91 @@ def finish_text(state, frame, texts, root):
         print("模型结束了本轮说明，尚无可核验的最新附件。", text, flush=True)
 
 
+def fit_python_output(request, remaining, retry, override=None):
+    """Use the exact DeepSeek wire format for the same conservative bound as Meter."""
+    ceiling = 384000
+    if override is not None and (type(override) is not int or not 1 <= override <= ceiling):
+        raise SessionStop("--max-output-tokens 应在 1 到 384000 之间。")
+    target = override or (ceiling if retry else request["max_output_tokens"])
+    wire = dict(request, max_output_tokens=target, input=deepseek_input(request["input"]))
+    room = remaining - len(dump(wire).encode()) - Meter.ENVELOPE_TOKENS
+    minimum = min(target, 4096)
+    if room < minimum:
+        raise ReservationTooLarge(
+            f"预留输入后输出预算不足 {minimum:,}，未发送请求。还差 {minimum - room:,} tokens。"
+        )
+    return dict(request, max_output_tokens=min(room, target))
+
+
 async def metered_turn(api, ledger, request, key, args, state, trace, mode):
     """One smaller logical action after a metered length stop, never a partial edit."""
     boundary = len(state.get("history", []))
+    python = trace.get("task") == "python"
+    deep_python = python and provider_for(request["model"]) == "deepseek"
+    section = trace.get("section")
     while True:
-        prior = [i for i in state.get("interruptions", []) if i["boundary"] == boundary]
+        prior = [
+            i
+            for i in state.get("interruptions", [])
+            if i["boundary"] == boundary
+            and (
+                not section
+                or not i.get("recoverable")
+                or (
+                    i.get("section") == section
+                    and i.get("preview_id") == trace.get("preview_id")
+                    and i.get("attempt", 0) == trace.get("attempt", 0)
+                )
+            )
+        ]
         if prior:
             if len(prior) > 1 or not prior[-1]["recoverable"] or mode != "default":
+                if section and len(prior) > 1 and all(row.get("recoverable") for row in prior):
+                    raise SessionStop(
+                        "本项复核已连续两次截断，未自动重发。明确要重试时，原案续跑命令加 --retry-section。"
+                    )
                 raise SessionStop("这一步的截断恢复已用尽或原因无法核实，未再次付费重发。")
             left = args.limit - ledger.summary()["used"]
             request = dict(
                 request,
                 instructions=request["instructions"].rsplit("\n可用额度含输入输出共 ", 1)[0]
                 + "\n上次超长，整次作废。只执行当前任务中最小的一件事，只发一次工具请求。"
-                "大草稿仅补一个表或一个依赖组，未完成可 execute=false。不要重述材料或一次求解全部步骤。"
-                "业务不明仍提问，保留已经核实的条件与范围。" + f"\n可用额度含输入输出共 {left} tokens。",
+                + (
+                    "仅做当前复核项，使用短断言，不重复已通过的检查。"
+                    if section
+                    else "只提交一个能运行的 Python 单元。"
+                    if python
+                    else "大草稿仅补一个表或一个依赖组，未完成可 execute=false。"
+                )
+                + "业务不明仍提问，保留已经核实的条件与范围。"
+                + f"\n可用额度含输入输出共 {left} tokens。",
                 parallel_tool_calls=False,
-                max_output_tokens=min(28000, 2 * request["max_output_tokens"]),
+                max_output_tokens=request["max_output_tokens"]
+                if deep_python
+                else min(28000, 2 * request["max_output_tokens"]),
             )
             trace["recovering_ticket"] = prior[-1]["ticket"]
+        if deep_python:
+            account = ledger.summary()
+            request = fit_python_output(
+                request,
+                args.limit - account["used"] - account.get("reserved", 0),
+                bool(prior),
+                getattr(args, "max_output_tokens", None),
+            )
+            trace["output_limit"] = request["max_output_tokens"]
         try:
             return await complete(api, ledger, request, key)
         except InterruptedTurn as exc:
             row = dict(exc.record, boundary=boundary, task=trace.get("task"), recoverable=exc.retryable)
+            if python:
+                row.update(
+                    section=section, preview_id=trace.get("preview_id"), attempt=trace.get("attempt", 0)
+                )
+                state.update(
+                    status="review_interrupted" if section else "calculation_interrupted",
+                    stop_reason=str(exc),
+                )
             state.setdefault("interruptions", []).append(row)
             save(args.work / "chat.json", state)
             if not exc.retryable or prior or mode != "default":
@@ -825,6 +887,25 @@ async def run(args):
 
 
 async def resilient_run(args):
+    if getattr(args, "retry_section", False) and (
+        not getattr(args, "python", False) or args.files or args.reply
+    ):
+        raise SessionStop("--retry-section 仅用于恢复已两次截断的 Python 复核项。")
+    if getattr(args, "max_output_tokens", None) is not None and (
+        not getattr(args, "python", False) or provider_for(args.model) != "deepseek"
+    ):
+        raise SessionStop("--max-output-tokens 仅用于 DeepSeek 的 Python MCP 模式。")
+    try:
+        return await _run_with_disconnect_recovery(args)
+    except BaseException as exc:
+        if getattr(args, "python", False):
+            from bonus_agent.mcp.python_client import save_interruption
+
+            save_interruption(args, exc, save)
+        raise
+
+
+async def _run_with_disconnect_recovery(args):
     """Reopen the same local MCP on a transient disconnect, never a new job."""
     from copy import copy
 
@@ -854,6 +935,7 @@ async def resilient_run(args):
             raise
         resume = copy(args)
         resume.files = resume.request = resume.answer_bank = resume.reply = None
+        resume.retry_section = False
         print("本机 MCP 临时断开，按已保存的对话和用量恢复一次。", flush=True)
         await asyncio.sleep(0.5)
         return await run(resume)
@@ -863,6 +945,14 @@ def main():
     args = argparse.ArgumentParser(description="OpenAI 或 DeepSeek 直连本机 MCP 的工具客户端")
     args.add_argument("--work", required=True, type=Path)
     args.add_argument("--limit", required=True, type=int)
+    args.add_argument(
+        "--max-output-tokens",
+        type=int,
+        help="DeepSeek Python 模式单次输出目标，最高 384000，仍受累计额度约束。",
+    )
+    args.add_argument(
+        "--retry-section", action="store_true", help="仅在本项复核已连续两次截断时，明确重启该项。"
+    )
     args.add_argument("--secrets", type=Path)
     args.add_argument("--model", default="gpt-6.2-sol")
     args.add_argument("--files", type=Path, nargs="+")

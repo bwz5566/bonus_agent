@@ -37,6 +37,7 @@ def strict_object(content):
 
 
 class Meter:
+    ENVELOPE_TOKENS = 2048
     def __init__(self, path, limit):
         self.path = Path(path)
         if type(limit) is not int or limit < 1:
@@ -71,7 +72,7 @@ class Meter:
         # One UTF-8 byte per token, plus envelope overhead and the full response allowance.
         spec = json.loads(body)
         allowance = spec["max_tokens"] if "max_tokens" in spec else spec["max_output_tokens"]
-        amount = len(body) + 2048 + allowance
+        amount = len(body) + self.ENVELOPE_TOKENS + allowance
         with closing(self._open()) as c, c:
             c.execute("BEGIN IMMEDIATE")
             limit = self._limit(c, run)

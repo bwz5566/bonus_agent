@@ -205,11 +205,11 @@ def record(state, cell, code, receipt, prior, kind, key, note="", goal="", order
         and not duplicate
         and (kind == "derive" or (status == "preview" and "report" in receipt.get("bindings", {})))
     )
-    if status == "verified":
+    if status in ("reviewed", "verified"):
         milestone = True
     if status == "invalid" and code and cell != "probe":
         state["repair_step"] = seq
-    elif accepted or status == "verified":
+    elif accepted or status in ("reviewed", "verified"):
         state.pop("repair_step", None)
     if status == "recalled" and receipt.get("new_topics"):
         # Materially new evidence, not a calculated result.

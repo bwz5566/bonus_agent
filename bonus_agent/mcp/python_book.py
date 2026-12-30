@@ -9,6 +9,7 @@ from bonus_core.calculator.tables import require
 from .calculator import digest, encode
 from .workpaper import load
 from .python_runtime import SHA, evaluate
+from .python_review import plan, progress, review, snapshot
 
 
 def number(x):
@@ -115,9 +116,27 @@ def reconcile(data, people_required):
         )
 
 
-def notebook(store, revision, notebook_id, cells, probe, audit, people_required):
+def notebook(
+    store,
+    revision,
+    notebook_id,
+    cells,
+    probe,
+    audit,
+    people_required,
+    preview_id=None,
+    review_id=None,
+    section=None,
+    decision_id="",
+    restore=False,
+):
     paper = load(store, revision)
-    require(sum((bool(cells), bool(probe), bool(audit))) == 1, "每次提交 cells、probe 或 audit 中的一种。")
+    require(
+        sum((bool(cells), bool(probe), bool(audit), restore)) == 1,
+        "每次仅提交 cells、probe、audit 或 restore 中的一种。",
+    )
+    require(not (section or review_id or preview_id) or audit or restore, "不能将复核进度用于编辑。")
+    require(not decision_id or re.fullmatch("[a-f0-9]{64}", decision_id), "答复版本摘要无效。")
     prior = (
         json.loads(store._load("notebooks", notebook_id))
         if notebook_id
@@ -133,20 +152,40 @@ def notebook(store, revision, notebook_id, cells, probe, audit, people_required)
         else:
             program[name] = code
     require(
-        len(encode([program, audit, probe])) <= 220000 and len(program) <= 120,
+        len(encode([program, audit, probe])) <= 2 * 1024**2 and len(program) <= 120,
         "代码过长，请避免重复附上明细。",
     )
-    if audit:
+    if audit or restore:
         require(prior.get("preview"), "请先运行 cells 并生成 report 预览，再提交独立复核。")
     sources = {k: store.source(sid) for k, sid in paper["sources"].items()}
-    answer = evaluate(
-        sources=sources,
-        files=paper["files"],
-        cells=program,
-        changed=list(cells or {}),
-        probe=probe,
-        audit=audit,
-    )
+    completed = []
+    if preview_id:
+        saved = json.loads(store._load("python_previews", preview_id))
+        require(
+            saved["notebook_id"] == notebook_id
+            and saved["decision_id"] == decision_id
+            and saved["people_required"] == people_required
+            and saved["schema"] == 1,
+            "本次原件、答复或程序与快照不一致。",
+        )
+        require(digest(encode(saved["report"])) == prior["preview"], "预览摘要不符。")
+        sections = plan(bool(saved["report"].get("shares")))
+        completed = progress(store, preview_id, sections, review_id)
+    else:
+        require(not review_id, "续核时必须提供原预览版本。")
+    # Reuse immutable monetary rows during review. Replay the original program
+    # from the sources again before the final check can issue an exportable ID.
+    if preview_id and (restore or len(completed) + 1 < len(sections)):
+        answer = dict(report=saved["report"])
+    else:
+        answer = evaluate(
+            sources=sources,
+            files=paper["files"],
+            cells=program,
+            changed=list(cells or {}),
+            probe=probe,
+            audit="",
+        )
     result = dict(output=answer.get("output", ""), reviewed=False)
     if "error" in answer:
         return dict(
@@ -169,20 +208,55 @@ def notebook(store, revision, notebook_id, cells, probe, audit, people_required)
             return dict(result, status="invalid", error=f"report 对账失败，未提交。{str(exc)[:680]}")
         new["preview"] = digest(encode(report))
         result.update({k: v for k, v in sums.items() if k != "people"}, person_rows=len(sums["people"]))
-    if audit:
+    if audit or restore:
         require(new == prior, "从原件复算的结果与上一版不一致，检查随机数、系统时间或顺序。")
-        require(result["output"].strip(), "请在 audit 中打印实际复算的项目数、金额或差异。")
+    nid = notebook_id if audit or restore else store._save("notebooks", encode(new))
+    if "preview" in new:
+        pid, proof = snapshot(store, nid, decision_id, people_required, report, sums)
+        require(not preview_id or pid == preview_id, "对账重放与已保存试算不一致。")
+        sections = plan(bool(sums["share_count"]))
+        result.update(
+            preview_id=pid,
+            controls=proof,
+            review_id=review_id,
+            passed=[c["section"] for c in completed],
+            next_section=sections[len(completed)],
+            example_project=report["projects"][0],
+            example_share=next(iter(report.get("shares", [])), None),
+        )
+        for key in ("example_project", "example_share"):
+            if len(encode(result[key])) > 4096:
+                result[key] = [str(field)[:24] for field in list(result[key])[:32]]
+    if audit:
+        outcome = review(
+            store,
+            pid,
+            sections,
+            completed,
+            section or sections[len(completed)],
+            audit,
+            sources,
+            paper["files"],
+            report,
+        )
+        if outcome["status"] != "verified":
+            return outcome
+        checks = outcome["checks"]
         snap = dict(
             python_report=report,
             notebook_id=notebook_id,
-            audit=audit,
-            audit_output=result["output"],
+            preview_id=pid,
+            checks=checks,
+            controls=proof,
+            audit="\n".join("# " + c["section"] + "\n" + c["code"] for c in checks),
+            audit_output="\n".join(c["section"] + " " + c["output"] for c in checks),
             summary=dict(stage="python", reviewed=False, total=sums["total"]),
         )
+        result.update(output=outcome["output"], passed=sections, next_section=None, section=sections[-1])
         return dict(result, status="verified", result_id=store._save("results", encode(snap)))
     return dict(
         result,
         status="preview" if new.get("preview") else "saved",
-        notebook_id=store._save("notebooks", encode(new)),
+        notebook_id=nid,
         cells=list(program),
     )

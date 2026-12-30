@@ -246,9 +246,13 @@ def build_server(store):
         async def bonus_python(
             revision: str, notebook_id: str | None = None, cells: dict[str, str | None] | None = None,
             probe: str = "", audit: str = "", people_required: bool = False,
+            preview_id: str | None = None, review_id: str | None = None,
+            section: Literal["coverage","rules","allocation"] | None = None,
+            decision_id: str = "", restore: bool = False,
         ) -> dict[str, Any]:
-            """隔离 CPython。传原件 revision 和上一成功 notebook_id。三选一。probe 临时查证。cells={单元名:完整Python代码} 保存或替换，null 删除，从头重放。audit 单独提交独立 assert 复核并打印结果。内置 table('S1',工作表名) 含表头、docs、files、D、money。report 为含 projects 列表(key,amount)、total、可选 shares 列表(key,role,name,amount,pending)及 rounding='after_sum' 或 'line' 的字典。核对通过后用 bonus_export 取文件。"""
-            return await run("python",notebook,store,revision,notebook_id,cells,probe,audit,people_required)
+            """隔离 CPython。传原件 revision 和上一成功 notebook_id。probe 临时查询，cells={单元名:代码} 保存或替换，null 删除。内置 table('S1',工作表名)、docs、files、D、money。report 含 projects 列表(key,amount)、total、可选 shares 列表(key,role,name,amount,pending)及 rounding='after_sum' 或 'line'。预览后带回 preview_id、review_id，按 next_section 分别核对 coverage 范围、rules 金额规则、有份额时 allocation 分配。audit 在全新解释器中读取原件与 report 并 assert 和 print。restore=true 恢复检查点。decision_id 可绑定答复摘要。只有 verified 才能用 bonus_export 取未审批试算。"""
+            return await run("python",notebook,store,revision,notebook_id,cells,probe,audit,people_required,
+                             preview_id,review_id,section,decision_id,restore)
 
     @server.tool(structured_output=True)
     async def bonus_rollup(result_id:str, group_by:list[str], measures:list[str],

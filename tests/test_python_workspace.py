@@ -120,11 +120,49 @@ def test_isolated_total_only_replay_and_revision_binding(tmp_path):
     cell = "a=D(table('S1')[1][1]); report=dict(projects=[dict(key='x',amount=a)],total=a)"
     got = notebook(store, revision, None, {"run": cell}, "", "", False)
     nid = got["notebook_id"]
-    audit = "assert D(table('S1')[1][1])==report['total']; print(a)"
+    audit = "a=D(table('S1')[1][1]); assert a==D(report['total']); print(a)"
     with pytest.raises(ValueError):
         notebook(store, start(b"120"), nid, None, "", audit, False)
     assert notebook(store, revision, nid, None, "", audit, True)["status"] == "invalid"
-    ok = notebook(store, revision, nid, None, "", audit, False)
+    assert notebook(store, revision, nid, None, "", audit, False)["status"] == "invalid"
+    restored = notebook(store, revision, nid, None, "", "", False, restore=True)
+    assert restored["preview_id"] == got["preview_id"] and restored["next_section"] == "coverage"
+    partial = notebook(
+        store, revision, nid, None, "", "assert len(table('S1'))-1==len(report['projects']);print(1)", False
+    )
+    assert partial["status"] == "reviewed" and "result_id" not in partial
+    for changed in ({"decision_id": "a" * 64}, {"section": "allocation"}):
+        with pytest.raises(ValueError):
+            notebook(
+                store,
+                revision,
+                nid,
+                None,
+                "",
+                audit,
+                False,
+                partial["preview_id"],
+                partial["review_id"],
+                **changed,
+            )
+    with pytest.raises(ValueError, match="重复"):
+        notebook(
+            store,
+            revision,
+            nid,
+            None,
+            "",
+            "assert len(table('S1'))-1==len(report['projects']);print(2)",
+            False,
+            partial["preview_id"],
+            partial["review_id"],
+            "rules",
+        )
+    with pytest.raises(ValueError):
+        store.export(partial["preview_id"], None)
+    ok = notebook(
+        store, revision, nid, None, "", audit, False, partial["preview_id"], partial["review_id"], "rules"
+    )
     assert ok["status"] == "verified"
     assert store.export(ok["result_id"], None)["sha256"]
     assert store.export(ok["result_id"], None)["sha256"] == store.workbook(ok["result_id"])[0]
@@ -242,16 +280,34 @@ report=dict(projects=projects,total=22,shares=shares,rounding="after_sum")"""
         ("bonus_python", dict(cell="audit", code="if False: assert False\nprint('ok')")),
         (
             "bonus_python",
-            dict(cell="audit", code="report['total']=2\nassert report['total']==2\nprint('ok')"),
+            dict(
+                cell="audit",
+                code="report['total']=2\nassert len(report['projects'])==len(table('S1'))-1\nprint('ok')",
+            ),
         ),
         (
             "bonus_python",
             dict(
                 cell="audit",
-                code="assert sum(D(r[2])*2 for r in table('S1')[1:])==report['total']; print(len(projects))",
+                code="assert {r[1] for r in table('S1')[1:]}=={p['key'] for p in report['projects']};print('coverage ok')",
+            ),
+        ),
+        (
+            "bonus_python",
+            dict(
+                cell="audit",
+                code="assert sum(D(r[2])*2 for r in table('S1')[1:])==D(report['total']);print(len(report['projects']))",
+            ),
+        ),
+        (
+            "bonus_python",
+            dict(
+                cell="audit",
+                code="assert {r[1]:D(r[2])*2 for r in table('S1')[1:]}=={s['key']:D(s['amount'])for s in report['shares']}; print('shares ok')",
             ),
         ),
     ]
+    stopped = []
 
     async def fake(api, meter, req, key):
         st = saved()
@@ -271,8 +327,20 @@ report=dict(projects=projects,total=22,shares=shares,rounding="after_sum")"""
         if i == 4:
             assert st["steps"][-1]["feedback"]["output"].strip() == "3"
             assert "ZeroDivisionError" in str(req)
-        if i > 6:
+        if 6 < i <= 9:
             assert st["steps"][-1]["feedback"]["status"] == "invalid"
+        if i == 9:
+            assert "changed the report" in st["steps"][-1]["feedback"]["error"]
+        if i in (10, 11):
+            assert st["steps"][-1]["feedback"]["status"] == "reviewed"
+            assert st["preview"]["next_section"] == ("rules" if i == 10 else "allocation")
+            assert st["steps"][-1]["advance"]
+            assert "saved_python" not in str(req)
+            if i == 10 and not stopped:
+                stopped.append(st["preview"]["review_id"])
+                raise host.SessionStop("offline test interruption")
+            if i == 10:
+                assert st["preview"]["review_id"] == stopped[0]
         name, vals = steps[i]
         return dict(
             id=str(i),
@@ -287,6 +355,11 @@ report=dict(projects=projects,total=22,shares=shares,rounding="after_sum")"""
     assert saved()["pending"] and not list(args.work.glob("*.xlsx"))
     args.request = args.files = args.answer_bank = None
     args.reply = "use 2"
+    with pytest.raises(host.SessionStop, match="offline test interruption"):
+        asyncio.run(host.resilient_run(args))
+    assert saved()["status"] == "review_interrupted" and saved()["preview"]["passed"] == ["coverage"]
+    assert saved()["preview"]["next_section"] == "rules" and not list(args.work.glob("*.xlsx"))
+    args.reply = None
     asyncio.run(host.resilient_run(args))
     meta = saved()["artifact"]
     payload = (args.work / meta["saved_attachment"]).read_bytes()
@@ -300,3 +373,4 @@ report=dict(projects=projects,total=22,shares=shares,rounding="after_sum")"""
     assert wb["人员汇总"]["E2"].value == 22 and wb["核算汇总"]["B5"].value == 0
     wb.close()
     assert saved()["status"] == "exported"
+    assert saved()["verified"]["passed"] == ["coverage", "rules", "allocation"]

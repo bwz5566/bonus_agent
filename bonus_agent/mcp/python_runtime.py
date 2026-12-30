@@ -49,7 +49,31 @@ def D(x):
 def money(x,digits=2):
     return D(x).quantize(Decimal(1).scaleb(-digits),rounding=ROUND_HALF_UP)
 decimal.getcontext().prec=48
+reviewing='review_report' in packet
+access=set()
+class ReadMap(dict):
+    def __init__(self,data,kind):
+        super().__init__(data)
+        self.kind=kind
+    def __getitem__(self,key):
+        value=super().__getitem__(key)
+        if self.kind=='source' or key in packet['review_fields']:
+            access.add(self.kind)
+        return value
+    def get(self,key,default=None):
+        return self[key] if key in self else default
+    def items(self):
+        if self and self.kind=='source':access.add(self.kind)
+        return super().items()
+    def values(self):
+        if self and self.kind=='source':access.add(self.kind)
+        return super().values()
+if reviewing:
+    tables=ReadMap(tables,'source')
+    docs=ReadMap(docs,'source')
 env=dict(D=D,Decimal=Decimal,money=money,docs=docs,tables=tables,table=table,files=packet['files'],__name__='__main__')
+if reviewing:
+    env['report']=ReadMap(packet['review_report'],'report')
 def plain(o):
     if isinstance(o, Decimal):
         if not o.is_finite(): raise ValueError("non-finite decimal")
@@ -80,21 +104,33 @@ try:
         if packet['probe']:
             loc='probe'
             exec(compile(packet['probe'],'probe','exec'),env)
-        if not packet['probe'] and 'report' in env:
+        if not packet['probe'] and 'report' in env and not reviewing:
             response['report']=json.loads(json.dumps(env['report'],default=plain,allow_nan=False))
         if packet['audit']:
             loc='audit'
             import ast
             tree=ast.parse(packet['audit'],'audit')
+            if reviewing:
+                original=json.dumps(packet['review_report'],ensure_ascii=False)
+                response['proof']=ast.dump(ast.Module(body=[s for s in tree.body if not (
+                    isinstance(s,ast.Expr) and isinstance(s.value,ast.Call)
+                    and isinstance(s.value.func,ast.Name) and s.value.func.id=='print')],type_ignores=[]))
+            def evidence():
+                return not reviewing or access=={'source','report'}
             class Proof(ast.NodeTransformer):
                 def visit_Assert(self,node):
-                    log=ast.parse("_passed.append(1)").body[0]
+                    if reviewing and not any(isinstance(n,ast.Name)for n in ast.walk(node.test)):
+                        return node
+                    log=ast.parse("if _evidence(): _passed.append(1)").body[0]
                     return [node,ast.copy_location(log,node)]
             env['_passed']=[]
+            env['_evidence']=evidence
             exec(compile(ast.fix_missing_locations(Proof().visit(tree)),'audit','exec'),env)
             if not env['_passed']:
-                raise ValueError('audit did not run any assert')
-            if response.get('report')!=json.loads(json.dumps(env.get('report'),default=plain,allow_nan=False)):
+                raise ValueError('请先读取原件和 report 中本项字段 '+str(packet.get('review_fields',[]))+'，再用实际数据执行 assert 对比。')
+            if reviewing and original!=json.dumps(env.get('report'),ensure_ascii=False,default=plain,allow_nan=False):
+                raise ValueError('audit changed the report')
+            if not reviewing and response.get('report')!=json.loads(json.dumps(env.get('report'),default=plain,allow_nan=False)):
                 raise ValueError('audit changed the report')
 except BaseException as e:
     response={'failed':loc,'error':traceback.format_exc(limit=-6)[-1800:]}
