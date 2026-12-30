@@ -12,7 +12,7 @@ POLICY = "source-recount-v1"
 TASKS = {
     "coverage": "从原始明细按期间、筛选和分组规则重建应计对象集合，assert 完整键集与 report['projects'] 相等，检查漏计和重复。只比行数不够。不要复算费率或分配。",
     "rules": "只查金额规则。在新解释器独立从原始明细、制度、已确认答复重新推导每个项目金额。没有 report、编制代码或之前变量。用 cell=audit，一次提交完整 Python 复算程序，按示例 key 的格式逐项调用内置 expect(key, amount)，每个项目恰好一次，零值和负值也要提交。MCP 在外部逐键比较。按制度规定的时点和精度处理金额，不要擅自舍入到分。不要用已算结果、总额或差额倒推，不重做人员分配。print 简述依据和检查范围。",
-    "allocation": "只查分配。从名单、原件或制度推导每个项目各角色的姓名或去向、份额和应计原值，assert 对照 report['shares'] 的人员归属和金额。先断言键或姓名相符再索引。不要只比合计，不要重算项目金额。",
+    "allocation": "只查分配。从名单、原件或制度独立推导每个项目各角色的姓名或去向、份额和应计原值。按原件构造完整的期望明细，assert 与 report['shares'] 的项目键、角色、姓名、金额及条数相符，含所有零金额及未分配行。先断言完整键集或多重集合相等再索引，须能识别删去零金额记录。不要只查总额或只遍历已交付的份额，不要重算项目金额。",
 }
 
 
@@ -57,7 +57,7 @@ def controls(report, totals):
         }
         for p in projects:
             require(
-                abs(by_project.pop(p["key"], Decimal(0)) - value(p)) <= Decimal("1e-18"),
+                p["key"] in by_project and abs(by_project.pop(p["key"]) - value(p)) <= Decimal("1e-18"),
                 f"分配与项目 {p['key']} 复算不符。",
             )
         require(not by_project, "存在未归属到有效项目的份额。")
@@ -170,6 +170,10 @@ def _challenges(section, report):
             ctx.prec = 128
             value = Decimal(str(row["amount"])) + Decimal(1).scaleb(-report.get("digits", 2))
         yield "amount", substitute(amount=str(value))
+        if report.get("excel"):
+            zero = next((i for i, r in enumerate(rows) if not Decimal(str(r["amount"]))),None)
+            if zero is not None:
+                yield "zero_row", dict(report, shares=rows[:zero]+rows[zero+1:])
 
 
 def review(store, preview_id, sections, completed, section, audit, sources, files, report):

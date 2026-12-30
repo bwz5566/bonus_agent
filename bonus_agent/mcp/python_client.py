@@ -159,6 +159,12 @@ def instruction(state):
         guide += "\n" + DELIVER
         if state.get("allocation"):
             guide += "\n" + PEOPLE
+            guide += "所有零金额、冻结、负数项目也保留整份名单明细，角色金额为零也不能跳过。"
+        if state.get("formula_required"):
+            guide += "\n先完成 report 原值（Decimal 可用，不降低精度），下一步再补 Excel 公式。保留数值输入列、每个角色的比例和个人份额。"
+        if state.get("excel_sample"):
+            from .python_formulas import GUIDE
+            guide = BASE+"\n"+PROGRAM+"\n"+GUIDE+"\n已保存原值样例："+json.dumps(state["excel_sample"],ensure_ascii=False)[:3800]
     idle = state.get("idle", 0)
     if idle >= REDIRECT:
         guide += f"\n已连续 {idle} 步无新计算成果，尚余 {STOP - idle} 次纠错机会。切换策略：从最近成功变量出发，把缺口检查放进下一段计算并打印差异，先实现最小可验证分组或修正出错单元。不要再提交纯查看或换名重读。若存在会改变金额的规则冲突，向用户说明。"
@@ -308,6 +314,7 @@ async def act(client, state, call, kind=None):
             revision=state["inputs"]["revision"],
             notebook_id=state.get("notebook_id"),
             people_required=state["allocation"],
+            formula_required=state.get("formula_required",False),
             decision_id=decision_id(state),
             **kwargs,
         )
@@ -329,6 +336,10 @@ async def act(client, state, call, kind=None):
                 state["cells"].pop(cell, None)
             state["notebook_id"] = receipt["notebook_id"]
             state["preview"] = receipt if status == "preview" else None
+            if receipt.get("needs_excel"):
+                state["excel_sample"] = [receipt.get("example_project"),receipt.get("example_share")]
+            else:
+                state.pop("excel_sample",None)
         if status in ("reviewed", "verified"):
             current = state["preview"]
             stages = plan(bool(current["share_count"]))
@@ -375,7 +386,10 @@ def _validated(section, evidence, preview):
             and isinstance(evidence.get("amounts_digest"), str)
             and len(evidence["amounts_digest"]) == 64
         )
-    return evidence.get("detected") == (["key"] if section == "coverage" else ["name", "role", "amount"])
+    expected = ["key"] if section=="coverage" else ["name","role","amount"]
+    if section=="allocation" and preview.get("zero_challenge"):
+        expected.append("zero_row")
+    return evidence.get("detected") == expected
 
 
 async def step(host, client, state, call):
@@ -495,6 +509,7 @@ async def session(host, client, ledger, args, root):
         )
         state = dict(
             engine="python",
+            formula_required=True,
             requested_model=args.model,
             allocation=args.allocation,
             inputs=inputs,

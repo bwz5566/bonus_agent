@@ -10,6 +10,7 @@ from .calculator import digest, encode
 from .workpaper import load
 from .python_runtime import SHA, evaluate
 from .python_review import POLICY, plan, progress, review, snapshot
+from .python_formulas import build
 
 
 def number(x):
@@ -49,8 +50,8 @@ def reconcile(data, people_required):
     """Recompute every object balance, then roll up by destination and person."""
     require(
         isinstance(data, dict)
-        and not set(data) - {"projects", "shares", "total", "digits", "rounding", "summary"},
-        "report 应是含 projects、total、可选 shares、summary、digits、rounding 的字典。",
+        and not set(data) - {"projects", "shares", "total", "digits", "rounding", "summary", "excel"},
+        "report 应是含 projects、total、可选 shares、summary、digits、rounding、excel 的字典。",
     )
     projects = rows(data.get("projects"))
     shares = rows(data.get("shares", []))
@@ -95,8 +96,8 @@ def reconcile(data, people_required):
             who[ident] += value
             line[ident] += cash(value)
         if shares:
-            missing = [k for k, v in base.items() if k not in obj and v]
-            require(not missing, f"缺少非零项目的人员或待分配去向，例 {missing[:2]}。")
+            missing = [k for k in base if k not in obj]
+            require(not missing, f"{len(missing)} 个项目缺少分配明细，例 {missing[:2]}。零金额也要逐角色保留名单及份额，不能过滤零值。")
             gaps = [(k, str(v), str(obj[k])) for k, v in base.items() if abs(v - obj[k]) > Decimal("1e-18")]
             require(not gaps, f"有 {len(gaps)} 个项目金额与分配原值不符，示例（key,项目,分配）{gaps[:3]}。")
         people = [
@@ -105,6 +106,8 @@ def reconcile(data, people_required):
         ]
         named = sum((p["amount"] for p in people if not p["pending"]), Decimal(0))
         pending = sum((p["amount"] for p in people if p["pending"]), Decimal(0))
+        if "excel" in data:
+            build(data)
         return dict(
             total=total,
             project_count=len(base),
@@ -129,6 +132,7 @@ def notebook(
     section=None,
     decision_id="",
     restore=False,
+    formula_required=False,
 ):
     paper = load(store, revision)
     require(
@@ -143,6 +147,7 @@ def notebook(
         else dict(revision=revision, cells={})
     )
     require(prior["revision"] == revision, "程序与原件版本不同。")
+    formula_required = formula_required or prior.get("formula_required", False)
     program = prior["cells"].copy()
     for name, code in (cells or {}).items():
         require(_text(name) and len(name) < 100 and name not in ("audit", "probe"), "单元名无效。")
@@ -200,12 +205,22 @@ def notebook(
     if "bindings" in answer:
         result["bindings"] = answer["bindings"]
     new = dict(revision=revision, cells=program, runtime=SHA)
+    if formula_required:
+        new["formula_required"] = True
     if "report" in answer:
         report = answer["report"]
         try:
             sums = reconcile(report, people_required)
         except (ArithmeticError, TypeError, ValueError) as exc:
             return dict(result, status="invalid", error=f"report 对账失败，未提交。{str(exc)[:680]}")
+        if formula_required and "excel" not in report:
+            require(not (restore or audit), "未完成公式编制，不能审核。")
+            result.update(
+                status="saved", notebook_id=store._save("notebooks", encode(new)), cells=list(program),
+                needs_excel=True, example_project=report["projects"][0], example_share=next(iter(report.get("shares", [])),None),
+                notice="原值已保存。下一步用新单元给 report 添加 excel 列公式及输入参数。通过后才可审核。"
+            )
+            return result
         new["preview"] = digest(encode(report))
         result.update({k: v for k, v in sums.items() if k != "people"}, person_rows=len(sums["people"]))
     if audit or restore:
@@ -219,6 +234,7 @@ def notebook(
             preview_id=pid,
             digits=report.get("digits", 2),
             review_policy=POLICY,
+            zero_challenge=bool(report.get("excel") and any(number(s["amount"])==0 for s in report.get("shares",[]))),
             controls=proof,
             review_id=review_id,
             passed=[c["section"] for c in completed],

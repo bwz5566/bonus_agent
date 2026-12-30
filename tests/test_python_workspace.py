@@ -268,7 +268,7 @@ def test_actual_http_recovery_and_export(tmp_path, monkeypatch):
     first = "rows=table('S1')[1:]\nweights={r[1]:D(r[2])for r in rows}\nprint(weights)"
     report = """projects=[dict(key=k,amount=n*2,qty=n)for k,n in weights.items()]
 shares=[dict(key=p["key"],name="=1+2",role="service",amount=p["amount"]) for p in projects]
-report=dict(projects=projects,total=22,shares=shares,rounding="after_sum")"""
+report=dict(projects=projects,total=22,shares=shares,rounding="after_sum",excel=dict(formulas=dict(amount="qty*2"),drivers=["qty"],share="project"))"""
     steps = [
         ("recall_answer", dict(topics=["fees"])),
         ("bonus_python", dict(cell="inputs", code=first)),
