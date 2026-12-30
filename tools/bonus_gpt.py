@@ -169,29 +169,42 @@ async def invoke(client, call, names, work, *, evidence_names=frozenset()):
     return value
 
 
-def credential(path):
+DEEPSEEK = frozenset({"deepseek-flash", "deepseek-v4-pro"})
+
+
+def provider_for(model):
+    if model in DEEPSEEK:
+        return "deepseek"
+    if model.casefold().startswith("deepseek"):
+        raise SessionStop("不支持该 DeepSeek 模型，请指定 deepseek-flash 或 deepseek-v4-pro。")
+    return "openai"
+
+
+def credential(path, name="openai"):
+    env_key = "DEEPSEEK_API_KEY" if name == "deepseek" else "OPENAI_API_KEY"
+    base = "https://api.deepseek.com" if name == "deepseek" else "https://api.openai.com"
     if not path:
-        key = os.environ.get("OPENAI_API_KEY")
+        key = os.environ.get(env_key)
     else:
-        provider = yaml.safe_load(path.read_text(encoding="utf-8-sig"))["providers"]["openai"]
-        if (provider.get("base_url") or "https://api.openai.com/v1").rstrip(
-            "/"
-        ) != "https://api.openai.com/v1":
-            raise SessionStop("此示例只接受官方 OpenAI 接口。")
+        provider = yaml.safe_load(path.read_text(encoding="utf-8-sig"))["providers"].get(name) or {}
+        if (provider.get("base_url") or base + "/v1").rstrip("/") not in (base, base + "/v1"):
+            raise SessionStop(f"此客户端只接受 {name} 官方接口。")
         key = provider.get("api_key")
-    if not key:
-        raise SessionStop("请配置 OPENAI_API_KEY 或显式提供本机 secrets 路径。")
+    if not isinstance(key, str) or not key.strip():
+        raise SessionStop(f"请配置 {env_key} 或本机 secrets 的 providers.{name}.api_key。")
     return key.strip()
 
 
 async def complete(api, meter, request, key):
+    deepseek = provider_for(request["model"]) == "deepseek"
+    url = "https://api.deepseek.com/v1/responses" if deepseek else "https://api.openai.com/v1/responses"
     body = dump(request).encode()
     ticket = meter.reserve("direct", "tools", request["model"], body)
     start = time.monotonic()
     usage, receipt, unsent = {}, "", False
     try:
         res = await api.post(
-            "https://api.openai.com/v1/responses",
+            url,
             headers={"Authorization": "Bearer " + key, "Content-Type": "application/json"},
             content=body,
         )
@@ -215,6 +228,11 @@ async def complete(api, meter, request, key):
         meter.finish(ticket, usage, receipt, time.monotonic() - start, not_sent=unsent)
     if payload.get("status") != "completed":
         raise SessionStop("回复未完整生成，已保留用量，不执行任何不完整的调用。")
+    if deepseek:
+        # Only tool calls and public messages are part of the durable MCP journal.
+        payload["output"] = [
+            v for v in payload.get("output", []) if v.get("type") in ("message", "function_call")
+        ]
     return payload
 
 
@@ -512,6 +530,10 @@ async def run(args):
             if args.files or args.request or getattr(args, "answer_bank", None):
                 raise SessionStop("已有原始对话，请通过 --reply 追加答复。")
             state = json.loads(path.read_bytes())
+            if state.get("requested_model", args.model) != args.model or (
+                "requested_model" not in state and provider_for(args.model) != "openai"
+            ):
+                raise SessionStop("模型与建案时不同，请另建空案卷，避免跨接口转发历史内容。")
             if getattr(args, "auto_export", False) and not state.get("auto_export"):
                 raise SessionStop("已有案卷不能中途改为自动导出。")
             if state["allocation"] != args.allocation:
@@ -522,6 +544,7 @@ async def run(args):
             inputs = await prepare(client, args.files)
             state = dict(
                 inputs=inputs,
+                requested_model=args.model,
                 auto_export=bool(getattr(args, "auto_export", False)),
                 allocation=args.allocation,
                 events=[],
@@ -562,7 +585,8 @@ async def run(args):
                 raise SessionStop("附件已丢失或变更，请按原结果编号重新下载。")
             print("已导出", saved)
             return
-        key = credential(args.secrets)
+        provider = provider_for(args.model)
+        key = credential(args.secrets, provider) if provider == "deepseek" else credential(args.secrets)
         async with httpx.AsyncClient(timeout=httpx.Timeout(600, connect=25), follow_redirects=False) as api:
             while not state["pending"]:
                 history = state["history"]
@@ -726,7 +750,7 @@ async def resilient_run(args):
 
 
 def main():
-    args = argparse.ArgumentParser(description="普通 GPT 的本机 MCP 工具客户端")
+    args = argparse.ArgumentParser(description="OpenAI 或 DeepSeek 直连本机 MCP 的工具客户端")
     args.add_argument("--work", required=True, type=Path)
     args.add_argument("--limit", required=True, type=int)
     args.add_argument("--secrets", type=Path)

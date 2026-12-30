@@ -86,6 +86,58 @@ def test_exact_receipt_and_unknown_stop(tmp_path):
     assert meter.summary()["calls"] == 2 and meter.summary()["reserved"] > 0
 
 
+@pytest.mark.parametrize(
+    "model,provider,domain",
+    [
+        ("deepseek-flash", "deepseek", "api.deepseek.com"),
+        ("deepseek-v4-pro", "deepseek", "api.deepseek.com"),
+        ("gpt-6.2-sol", "openai", "api.openai.com"),
+    ],
+)
+def test_native_provider_routing_and_usage(tmp_path, model, provider, domain):
+    file = tmp_path / "config.yaml"
+    file.write_text("providers:\n  openai: {api_key: openai_demo}\n  deepseek: {api_key: deepseek_demo}\n")
+    meter = host.Meter(tmp_path / "usage.sqlite", 10000)
+
+    def respond(req):
+        assert str(req.url) == f"https://{domain}/v1/responses"
+        assert req.headers["Authorization"] == "Bearer " + provider + "_demo"
+        assert json.loads(req.content)["model"] == model
+        return httpx.Response(
+            200,
+            json=dict(
+                id="r1",
+                status="completed",
+                usage=dict(input_tokens=9, output_tokens=2, total_tokens=11),
+                output=[dict(type="function_call", name="bonus_source")],
+            ),
+        )
+
+    async def run():
+        async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as api:
+            return await host.complete(
+                api,
+                meter,
+                dict(model=model, max_output_tokens=100),
+                host.credential(file, host.provider_for(model)),
+            )
+
+    assert asyncio.run(run())["output"][0]["name"] == "bonus_source"
+    assert meter.summary() == dict(calls=1, used=11, reserved=0)
+
+
+def test_native_provider_never_falls_back_to_other_key(tmp_path):
+    file = tmp_path / "config.yaml"
+    file.write_text("providers:\n  openai: {api_key: openai_demo}\n")
+    with pytest.raises(host.SessionStop):
+        host.credential(file, "deepseek")
+    file.write_text("providers:\n  deepseek: {api_key: demo, base_url: 'https://example.com/v1'}\n")
+    with pytest.raises(host.SessionStop):
+        host.credential(file, "deepseek")
+    with pytest.raises(host.SessionStop):
+        host.provider_for("deepseek-unknown")
+
+
 def test_download_parts_and_no_payroll_tool(tmp_path):
     schemas = [
         dict(name=n, description="", inputSchema={})
