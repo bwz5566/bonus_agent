@@ -1,6 +1,5 @@
 """Immutable evidence and calculation drafts. No LLM, workflow runner, or approval state."""
 
-import ast
 import json
 import re
 from decimal import Decimal, ROUND_HALF_UP, localcontext
@@ -125,15 +124,23 @@ TOP = {
 
 
 def syntax_feedback(draft):
-    """Report malformed expressions together, never guess a replacement."""
+    """Use the runtime grammar, including supported keyword-call spellings."""
+    from ..calculation_expression import expression
+
     errors = {}
-    for key, spec in draft.get("metrics", {}).items():
+    specs = draft.get("metrics", {})
+    aliases = {name: name for name in specs}
+    for key, spec in specs.items():
+        if isinstance(spec, dict) and set(spec) == {"val"}:
+            spec = spec["val"]
         if not isinstance(spec, list) or len(spec) != 3 or not isinstance(spec[1], str):
             continue
         try:
-            ast.parse(spec[1].strip(), mode="eval")
-        except SyntaxError as exc:
-            errors[key] = dict(message=exc.msg, line=exc.lineno, column=exc.offset)
+            expression(spec[1], aliases)
+        except ValueError as exc:
+            errors[key] = dict(message=str(exc)[:400])
+            if isinstance(exc.__context__, SyntaxError):
+                errors[key].update(line=exc.__context__.lineno, column=exc.__context__.offset)
         except RecursionError:
             errors[key] = dict(message="算式嵌套过深，请拆分指标。")
     return errors
@@ -259,7 +266,9 @@ def workpaper(store, revision, sources, patch, execute, show):
                 result["repair_hint"] = "仅修正语法，按已保存的 revision 和指标代号修改，勿改变口径。"
         out.update(result)
     out["progress"] = progress(
-        draft, calculated=out["status"] == "calculated", error=out["status"] == "invalid"
+        draft,
+        calculated=out["status"] == "calculated",
+        error=out["status"] == "invalid" or bool(out.get("review", {}).get("open")),
     )
     return out
 
@@ -269,7 +278,7 @@ def rollup(store, result_id, group_by, measures, digits, offset, limit):
     state = store._snapshot(result_id)
     require(state["summary"]["stage"] == "basis", "请用总额版 result_id。")
     fields = state["plan"]["metrics"]
-    from .evidence import resolve_name
+    from .evidence import repeated_sums, resolve_name
 
     group_by = [resolve_name(state, k) for k in group_by]
     measures = [resolve_name(state, k) for k in measures]
@@ -306,9 +315,11 @@ def rollup(store, result_id, group_by, measures, digits, offset, limit):
                 entry["each"][k] += number.quantize(unit, rounding=ROUND_HALF_UP)
         for g in groups.values():
             g["after_sum"] = {k: v.quantize(unit, rounding=ROUND_HALF_UP) for k, v in g["sums"].items()}
+    warnings = repeated_sums(state["plan"], state["basis"], state.get("aliases", {}), roots=measures)
     return dict(
         result_id=result_id,
         reviewed=False,
         rows=sum(g["count"] for g in groups.values()),
+        **({"warnings": warnings[:5]} if warnings else {}),
         **page(list(groups.values()), offset, limit),
     )

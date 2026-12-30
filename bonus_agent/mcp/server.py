@@ -259,9 +259,9 @@ def build_server(store):
         return await run("inspect", store.inspect, source_id, sheet, offset, limit, columns, group_by)
 
     @server.tool(structured_output=True)
-    async def bonus_calculate(plan: dict[str, Any]) -> dict[str, Any]:
-        """执行 Agent 指定的 period、tables、population、metrics、amount、digits。返回总额、检查计数和 result_id。"""
-        return await run("basis", store.calculate, plan)
+    async def bonus_calculate(plan: dict[str, Any], resolutions: dict[str, Any] | None = None) -> dict[str, Any]:
+        """执行 Agent 指定的 period、tables、population、metrics、amount、digits。核实 review.open 后重算。仅有明确重复计提依据时传 resolutions={风险id:{action:'keep',evidence:'条文位置和依据'}}。"""
+        return await run("basis", store.calculate, plan, resolutions)
 
     @server.tool(structured_output=True)
     async def bonus_check_claims(

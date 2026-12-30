@@ -132,7 +132,9 @@ class Snapshots:
 
         def fetch(sid, view=None):
             if view is not None:
+                from .evidence import ready
                 state, root = self._pair(sid)
+                ready(root)
                 if view == "objects":
                     return (
                         {"key." + k: v for k, v in row["key_values"].items()}
@@ -158,7 +160,9 @@ class Snapshots:
         key = self._save("results", encode(snapshot))
         return dict(snapshot["summary"], result_id=key)
 
-    def calculate(self, plan, *, paper=None):
+    def calculate(self, plan, resolutions=None, *, paper=None):
+        from .evidence import inspect_relations
+
         program, basis = compute(plan, self._inputs())
         checks = basis["checks"]
         summary = dict(
@@ -172,13 +176,12 @@ class Snapshots:
             sums=basis["sums"],
             checks={**checks, "excluded": len(checks["excluded"])},
         )
-        extra = {}
+        extra = {"scope_checked": True}
         if paper is not None:
-            from .evidence import inspect_relations
             extra["aliases"] = {k: v[0] for k, v in paper["draft"]["metrics"].items()}
-            review = inspect_relations(self, program, basis, plan, paper)
-            if review:
-                summary["review"] = review
+        review = inspect_relations(self, program, basis, plan, paper, resolutions=resolutions)
+        if review:
+            summary["review"] = review
         return self._record(
             dict(
                 summary=summary,

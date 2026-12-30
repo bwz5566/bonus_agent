@@ -7,7 +7,9 @@ imports, attribute access or a general-purpose formula interpreter.
 from __future__ import annotations
 
 import ast
+import io
 import keyword
+import tokenize
 import unicodedata
 from decimal import Decimal
 
@@ -45,8 +47,60 @@ def reference_name(node, namespace):
     return None
 
 
+def parse_expression(text):
+    """Accept operator-call spellings from the tool schema without editing literals.
+
+    Keep valid Python expressions unchanged. Only if parsing failed, retokenize
+    reserved names in call position. The same closed AST lowerer still applies.
+    """
+    src = text.strip()
+    try:
+        return src, ast.parse(src, mode="eval")
+    except SyntaxError as original:
+        try:
+            tokens = [
+                t
+                for t in tokenize.generate_tokens(io.StringIO(src).readline)
+                if t.type not in (tokenize.COMMENT, tokenize.NL, tokenize.NEWLINE)
+            ]
+        except (tokenize.TokenError, IndentationError):
+            raise original from None
+        # Replace by same-length identifiers so source offsets (including exact
+        # decimals) stay intact. Restore only calls at these token coordinates.
+        positions = {}
+        lines = src.split("\n")
+        for i, token in enumerate(tokens[:-1]):
+            if token.type != tokenize.NAME or token.string not in {"if", "and", "or", "in"}:
+                continue
+            if tokens[i + 1].string != "(":
+                continue
+            if i:
+                prev = tokens[i - 1]
+                if not (
+                    (prev.type == tokenize.OP and prev.string not in {")", "]", "}", "."})
+                    or (prev.type == tokenize.NAME and prev.string in {"not", "and", "or", "else", "if"})
+                ):
+                    continue
+            row, col = token.start
+            line = lines[row - 1]
+            positions[row, len(line[:col].encode())] = token.string
+            lines[row - 1] = line[:col] + "_" * len(token.string) + line[token.end[1] :]
+        if not positions:
+            raise
+        src = "\n".join(lines)
+        node = ast.parse(src, mode="eval")
+        for call in ast.walk(node):
+            if isinstance(call, ast.Call) and isinstance(call.func, ast.Name):
+                at = (call.func.lineno, call.func.col_offset)
+                if at in positions:
+                    call.func.id = positions.pop(at)
+        if positions:
+            raise original
+        return src, node
+
+
 def metric_refs(expr):
-    for node in ast.walk(ast.parse(expr.strip(), mode="eval")):
+    for node in ast.walk(parse_expression(expr)[1]):
         name = reference_name(node, "M")
         if name is not None:
             yield name
@@ -83,7 +137,7 @@ class Syntax:
 
     def parse(self):
         try:
-            node = ast.parse(self.src, mode="eval")
+            self.src, node = parse_expression(self.src)
             if sum(1 for _ in ast.walk(node)) > 1500:
                 raise ValueError("单个表达式过长，请拆成指标。")
             return self.lower(node.body)
@@ -182,7 +236,17 @@ class Syntax:
             if name == "iff":
                 name = "if"
             if name in OPERATORS:
+                minimum, maximum = OPERATORS[name]
+                if len(a) < minimum or (maximum is not None and len(a) > maximum):
+                    required = str(minimum) if minimum == maximum else f"至少 {minimum}"
+                    raise ValueError(f"{name} 需要 {required} 个参数，实际收到 {len(a)} 个。")
                 return operation(name, *map(sub, a))
+            if name in AGGREGATES:
+                raise ValueError(
+                    f"{name} 未说明统计范围。按组取数用 q('$project','{name}',F.字段)，"
+                    f"全部入选行用 q('$population','{name}',F.字段)。"
+                    "全批合计不能直接对每组再相加。count 和 exists 不需要取值列。"
+                )
         raise ValueError(f"不支持的语法 {ast.get_source_segment(self.src, x)[:130]}。请使用许可算式。")
 
 

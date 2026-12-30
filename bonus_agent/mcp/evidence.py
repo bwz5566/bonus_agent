@@ -1,11 +1,13 @@
 """Evidence from actual query traces. Never silently rewrite a business key or missing value."""
 
-from collections import Counter, defaultdict
+from collections import Counter, defaultdict, deque
 from datetime import date
+from decimal import Decimal, ROUND_HALF_UP, localcontext
 import re
 import unicodedata
 
 from bonus_core.calculator.tables import require
+from bonus_core.engine.adaptive import canonical_expression
 from ..calculation_evidence import aliases
 from .calculator import digest, encode
 
@@ -95,8 +97,13 @@ def resolve_allocation(root, allocation):
 def ready(state):
     review = state["summary"].get("review", {})
     require(
-        not review.get("open"), "本次试算存在未核实的关联键或数据期间，请先核对 review.open，再重新试算。"
+        not review.get("open"), "本次试算的汇总范围、关联键或期间仍需核对。请先查 review.open，再重新试算。"
     )
+    if "scope_checked" not in state and "basis" in state:
+        require(
+            not repeated_sums(state["plan"], state["basis"], state.get("aliases", {})),
+            "旧试算中不同组重复汇总了同一批明细，请使用原方案重新试算并核实汇总范围。",
+        )
 
 
 def candidate(x):
@@ -228,8 +235,169 @@ def _period_issue(program, q, metric):
             )
 
 
-def inspect_relations(store, program, basis, plan, paper):
+def _amount_paths(plan, roots):
+    """Follow additive inputs, not thresholds, denominators or weighted shares."""
+    paths = {}
+    additive_queries = defaultdict(list)
+    seen = set()
+    stack = deque((root, [root]) for root in roots)
+    while stack:
+        name, path = stack.popleft()
+        if name in seen:
+            continue
+        seen.add(name)
+        terms = [canonical_expression(plan["metrics"][name], plan["period"])]
+        while terms:
+            expr = terms.pop()
+            if not isinstance(expr, dict):
+                continue
+            if "ref" in expr:
+                dep = expr["ref"]
+                stack.append((dep, path + [dep]))
+            elif "query" in expr:
+                q = expr["query"]
+                if q["aggregate"] == "sum" and q["dataset"] in ("$population", plan["population"]["dataset"]):
+                    paths.setdefault(name, path)
+                    additive_queries[name].append(q)
+            elif "op" in expr:
+                args = expr["args"]
+                if expr["op"] in ("add", "sub"):
+                    terms.extend(args)
+                elif expr["op"] in ("round", "neg", "abs"):
+                    terms.append(args[0])
+                elif expr["op"] == "mul":
+                    # A group-specific weight can intentionally apportion a common pool.
+                    factors = [a for a in args if isinstance(a, dict) and "num" not in a]
+                    if len(factors) == 1:
+                        terms.extend(factors)
+    return paths, additive_queries
+
+
+def _group_candidate(plan, basis, metric, item, codes):
+    """Look for an existing exact sibling, never manufacture or activate a formula."""
+    query = plan["metrics"][metric].get("query")
+    if not query or query["dataset"] != "$population" or query.get("match") or "where" in query:
+        return None
+    sibling = {"query": dict(query, dataset="$project")}
+    matches = [name for name, expr in plan["metrics"].items() if expr == sibling]
+    if len(matches) != 1:
+        return None
+    other = matches[0]
+
+    def contributions(trace):
+        # Never accept offsetting row differences just because totals happen to agree.
+        return ((v["source"], Decimal(str(v["value"]))) for v in trace["items"])
+
+    remaining = Counter(contributions(item))
+    if not remaining:
+        return None
+    selected = Counter(item["rows"])
+    with localcontext() as ctx:
+        ctx.prec = 200
+        total = Decimal(0)
+        for row in basis["projects"].values():
+            refs = [ref["id"] for ref in row["traces"][other] if ref["kind"] == "query_ref"]
+            if len(refs) != 1 or row["metrics"][other] is None:
+                return None
+            trace = basis["trace_pool"][refs[0]]
+            if trace["dataset"] != "$project" or trace["aggregate"] != "sum":
+                return None
+            remaining.subtract(contributions(trace))
+            selected.subtract(trace["rows"])
+            total += Decimal(str(row["metrics"][other]))
+        # The engine rounds intermediate Decimal operations at a finite precision.
+        # Check identical contributions first, then the actual summary precision.
+        unit = Decimal(1).scaleb(-plan["digits"])
+        if (
+            any(selected.values())
+            or any(remaining.values())
+            or (
+                total.quantize(unit, rounding=ROUND_HALF_UP)
+                != Decimal(str(item["result"])).quantize(unit, rounding=ROUND_HALF_UP)
+            )
+        ):
+            return None
+    return dict(
+        metric=other,
+        metric_code=codes.get(other, other),
+        sum=str(total),
+        groups=len(basis["projects"]),
+        source_rows=item["selected"],
+        note="该指标除统计范围外公式相同，原行、取值和出现次数完全一致，按汇总精度金额相符。仅供核对，未替换公式。",
+    )
+
+
+def repeated_sums(plan, basis, aliases, *, roots=None):
+    """Same nonzero SUM trace including source locations, query, values and result.
+
+    Identical amounts alone are never evidence. Retain only two example keys.
+    """
+    if len(basis["projects"]) < 2:
+        return []
+    if roots is None:
+        roots = [plan[k] for k in ("amount", "gross", "net") if k in plan] + list(plan.get("holds", {}))
+    paths, additive_queries = _amount_paths(plan, roots)
+    if not paths:
+        return []
+    codes = {v: k for k, v in aliases.items()}
+    pool = basis["trace_pool"]
+    counts = Counter()
+    examples = defaultdict(list)
+    for row in basis["projects"].values():
+        for name in paths:
+            trace_ids = {ref["id"] for ref in row["traces"][name] if ref["kind"] == "query_ref"}
+            for tid in sorted(trace_ids):
+                q = pool[tid]
+                if (
+                    q["dataset"] not in ("$population", plan["population"]["dataset"])
+                    or q["aggregate"] != "sum"
+                    or q["query"] not in additive_queries[name]
+                    or not q["selected"]
+                    or q["result"] is None
+                    or Decimal(str(q["result"])) == 0
+                ):
+                    continue
+                pair = name, tid
+                counts[pair] += 1
+                if len(examples[pair]) < 2:
+                    examples[pair].append(row["key"][:200])
+    # Bound diagnostics by formula count even when thousands of subtotals repeat.
+    issues = {}
+    for (name, tid), n in counts.most_common():
+        if n < 2:
+            break
+        if name in issues:
+            issues[name]["repeated_buckets"] += 1
+            continue
+        item = pool[tid]
+        issues[name] = dict(
+            kind="repeated_scope",
+            metric=name,
+            metric_code=codes.get(name, name),
+            path=paths[name],
+            dataset=item["dataset"],
+            keys=basis["key_fields"],
+            groups=n,
+            selected=item["selected"],
+            sample_rows=item["rows"][:2],
+            examples=examples[name, tid],
+            value=str(item["result"]),
+            repeated_buckets=1,
+            message=f"指标「{name}」在 {n} 个组都对相同的 {item['selected']} 行求和，每组均取到 {item['result']}。汇总时会重复计入，请先核对分组和公式。",
+            next_check="每组只算本组用 $project。整批只算一次用 keys=[]。按更大范围分摊时核对完整匹配键和各组权重。不可按同金额去重或直接除以组数。",
+        )
+        alternative = _group_candidate(plan, basis, name, item, codes)
+        if alternative:
+            issues[name]["group_candidate"] = alternative
+    return list(issues.values())
+
+
+def inspect_relations(store, program, basis, plan, paper, *, resolutions=None):
     """Keep the read-only trial available. Surface matched variants before accepting fallbacks."""
+    codes = {k: v[0] for k, v in paper["draft"]["metrics"].items()} if paper else {}
+    issues = repeated_sums(plan, basis, codes)
+    if paper is None:
+        return _review(issues, [], {}, plan, resolutions or {})
     missing = defaultdict(Counter)
     samples = {}
     queries = {}
@@ -249,7 +417,6 @@ def inspect_relations(store, program, basis, plan, paper):
                     continue
                 missing[key]["empty_values" if t["selected"] else "no_rows"] += 1
                 samples.setdefault(key, row["key"][:200])
-    issues = []
     rows = list(basis["projects"].values())
     if missing:
         # Reuse the compiler's candidate search; only consider actual empty lookups.
@@ -302,12 +469,18 @@ def inspect_relations(store, program, basis, plan, paper):
         dict(metric=m, dataset=d, count=sum(z.values()), example=samples[m, d], **z)
         for (m, d), z in missing.items()
     ]
-    scope = digest(encode([paper["sources"], plan]))
+    return _review(issues, absent, paper["sources"], plan, paper["draft"].get("resolutions", {}))
+
+
+def _review(issues, absent, sources, plan, resolutions):
+    if not issues and not absent:
+        return {}
+    scope = digest(encode([sources, plan]))
     opened = []
     resolved = []
     for issue in issues:
         key = digest(encode([scope, issue]))[:20]
-        reply = paper["draft"].get("resolutions", {}).get(key)
+        reply = resolutions.get(key)
         if (
             isinstance(reply, dict)
             and reply.get("action") == "keep"

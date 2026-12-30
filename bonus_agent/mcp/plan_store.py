@@ -261,9 +261,16 @@ def guide(store, key, state):
             review = mem.anchor.result.get("review", {})
             if review.get("open"):
                 outcome["review"] = review
+                first = review["open"][0]
                 focus, action = (
                     "compose",
-                    "本版存在未核实的关联或期间，请核对 review.open 的原始值、位置和实际月份，修订后重算。",
+                    (
+                        first["message"] + first["next_check"]
+                        if first.get("kind") == "repeated_scope"
+                        and first.get("message")
+                        and first.get("next_check")
+                        else "本版存在未核实的关联或期间，请核对 review.open 的原始值、位置和实际月份，修订后重算。"
+                    ),
                 )
             elif mem.last_edit > mem.anchor.pos:
                 last = next(r for r in reversed(mem.receipts) if r.writes)

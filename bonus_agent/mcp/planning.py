@@ -500,8 +500,13 @@ async def make_frame(store, state, history, view, mode, available):
     available = set(available) - {"bonus_plan", "bonus_import", "need_evidence", "ask_user", "plan_step"}
     tools = [dict(name=n) for n in sorted(available)] + [ASK]
     prompt = instructions(memory, "bonus_allocate" in available)
-    syntax_only = history[-1]["type"] == "function_call_output" and bool(
-        json.loads(history[-1]["output"]).get("syntax_errors")
+    # A parallel successful read cannot clear a sibling compile failure.
+    syntax_only = bool(
+        memory.anchor
+        and memory.anchor.pos == memory.last_edit
+        and memory.anchor.pos >= memory.cut
+        and memory.anchor.pos > memory.last_user
+        and memory.anchor.result.get("syntax_errors")
     )
     if mode == "report":
         context = await report_messages(reader, history)
@@ -633,14 +638,27 @@ async def make_frame(store, state, history, view, mode, available):
     review = (
         latest_write.result.get("review", {}) if latest_write and latest_write.pos > memory.last_user else {}
     )
-    if review.get("open") and current:
-        outcome.update(stage="repair", trial_id=current)
+    if review.get("open") and (current or outcome.get("trial_id")):
+        outcome.update(stage="repair", trial_id=current or outcome["trial_id"])
         current = None
+        kinds = {i.get("kind") for i in review["open"]}
+        prompt += "review.open 为实际试算风险。先据原文、原始行和同范围已答口径逐项核实。"
+        if "repeated_scope" in kinds:
+            prompt += (
+                "不同组重复取到同一批行。沿 path 从当前金额回查 metric_code，先对照 examples 和 sample_rows，"
+                "按组汇总用 q('$project','sum',取值表达式)，整批只算一笔才用 keys=[]。"
+                "如有 group_candidate，先核对已编制的组内指标能否作为当前试算 amount，保留最终 target。"
+                "先修正汇总口径并重算，不要先删原始行、机械除以组数或改动共享分母。"
+            )
+        if "key_variant" in kinds:
+            prompt += "仅大小写不同且已核实同一实体时，将该字段移出 match，改用 where=casefold(F.列)==casefold(K.键)，保留其他条件。"
+        if "period_range" in kinds:
+            prompt += "跨期查询核对期间、去重和数据来源，不足时使用能覆盖的原始历史，勿重复加当期。无记录月份也可能没有业务，需区分。"
+        raw = latest_write.name == "bonus_calculate"
+        tool, field = ("bonus_calculate", "resolutions") if raw else ("bonus_draft", "patch.resolutions")
         prompt += (
-            "review.open 为实际试算风险。先据原文、原始行和同范围已答口径逐项核实。用 bonus_draft 修改查询并重算。"
-            "仅大小写不同且已核实同一实体时，将该字段移出 match，改用 where=casefold(F.列)==casefold(K.键)，保留其他条件。"
-            "跨期查询核对期间、去重和数据来源，不足时使用能覆盖的原始历史，勿重复加当期。无记录月份也可能没有业务，需区分。"
-            "仅当原件支持保留原精确关系或现有期间时，patch.resolutions={风险id:{action:'keep',evidence:'具体原文位置与理由'}}。"
+            f"用 {tool} 修改查询并重算。仅当原件明确支持现有处理时，{field}="
+            "{风险id:{action:'keep',evidence:'具体原文位置与理由'}}。"
             "有真实歧义先提问，不能为通过而确认。"
         )
     open_checks = memory.objections(current)
