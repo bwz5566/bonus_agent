@@ -6,7 +6,7 @@ from openpyxl.utils import get_column_letter as col
 from openpyxl import load_workbook
 from io import BytesIO
 from bonus_core.calculator.tables import require
-from .python_formulas import build, columns, num, agree
+from .python_formulas import build, num, agree, needs_literal
 
 
 class Projection:
@@ -24,15 +24,9 @@ class Projection:
             self.bykey[r["key"]].append((j, r))
         self.rownum = {p["key"]: i for i, p in enumerate(self.pr, 2)}
         self.period = self.plan["period"]
-        self.periods = (
-            list(dict.fromkeys(str(p[self.period]) for p in self.pr))
-            if self.period
-            else []
-        )
+        self.periods = list(dict.fromkeys(str(p[self.period]) for p in self.pr)) if self.period else []
         self.metrics = ["amount"] + [k for k in self.plan["totals"] if k != "amount"]
-        self.periodmap = (
-            {p["key"]: str(p[self.period]) for p in self.pr} if self.period else {}
-        )
+        self.periodmap = {p["key"]: str(p[self.period]) for p in self.pr} if self.period else {}
 
     def cash(self, v):
         return num(v).quantize(Decimal(1).scaleb(-self.digits), rounding=ROUND_HALF_UP)
@@ -44,47 +38,31 @@ class Projection:
         require(key not in self.expected, "公式位置重复")
         self.expected[key] = (formula, value)
         cache = float(value) if isinstance(value, Decimal) else value
-        require(
-            ws.write_formula(row - 1, j, formula, style, cache) == 0, "公式写入失败"
-        )
+        require(ws.write_formula(row - 1, j, formula, style, cache) == 0, "公式写入失败")
 
     def bound(self, ws, i, j, value, numeric, style, plain):
         key = ws.name, col(j + 1) + str(i)
         if key in self.plan["formulas"]:
             expr, cached = self.plan["formulas"][key]
-            self.formula(
-                ws, i, j, expr, cached, style if isinstance(cached, Decimal) else None
-            )
+            self.formula(ws, i, j, expr, cached, style if isinstance(cached, Decimal) else None)
         else:
             v = num(value) if numeric and value not in ("", None) else value
-            require(
-                ws.write(i - 1, j, v, plain if numeric else None) == 0, "列值写入失败"
-            )
+            require(ws.write(i - 1, j, v, plain if numeric else None) == 0, "列值写入失败")
 
     def render(self, book, tab, money, raw, rid):
         # Roles need distinct positions even for a repeated name and a zero allocation.
-        pc, sc = columns(self.data)
+        pc, sc = self.plan["pc"], self.plan["sc"]
         slots = {}
-        width = Counter()
         for k, rows in self.bykey.items():
             counts = Counter()
             for j, r in rows:
                 role = r["role"]
                 counts[role] += 1
                 slots[k, role, counts[role]] = j, r
-            width |= counts
-        labels = ["项目编号", "项目金额"] + pc
-        start = len(labels)
-        rolecols = [(r, n) for r, a in width.items() for n in range(1, a + 1)]
-        for role, n in rolecols:
-            lab = role + (f" {n}" if width[role] > 1 else "")
-            labels.extend([lab + " 姓名", lab + " 金额"])
-        if self.sh:
-            labels += ["分配核对差额"]
+        start = 2 + len(pc)
+        labels, rolecols = self.plan["headers"], self.plan["roles"]
         sheet = tab("项目明细", labels, [40, 19])
-        blue = book.add_format(
-            {"font_color": "#15529B", "num_format": "#,##0.00########"}
-        )
+        blue = book.add_format({"font_color": "#15529B", "num_format": "#,##0.00########"})
         for i, p in enumerate(self.pr, 2):
             sheet.write_string(i - 1, 0, p["key"])
             self.bound(sheet, i, 1, p["amount"], True, money, blue)
@@ -98,9 +76,7 @@ class Projection:
                 idx, r = item
                 j = start + 2 * offset
                 self.formula(sheet, i, j, f"='分配明细'!D{idx}", r["name"])
-                self.formula(
-                    sheet, i, j + 1, f"='分配明细'!F{idx}", num(r["amount"]), raw
-                )
+                self.formula(sheet, i, j + 1, f"='分配明细'!F{idx}", num(r["amount"]), raw)
                 refs.append(col(j + 2) + str(i))
             if refs:
                 self.formula(
@@ -123,9 +99,7 @@ class Projection:
             self.outcome["total"],
             money,
         )
-        home.write_string(
-            1, 2, "蓝色为输入或参数。修改参数仅用于试算，不更新原件或复核结论。"
-        )
+        home.write_string(1, 2, "蓝色为输入或参数。修改参数仅用于试算，不更新原件或复核结论。")
         if self.sh:
             n = len(self.ps) + 1
             for i, title, label, k in [
@@ -166,7 +140,72 @@ class Projection:
             self.people(tab, raw, money, blue, sc)
         if self.period:
             self.monthly(tab, raw, money)
+        self.parameters(tab, blue)
         require(set(self.plan["formulas"]) <= set(self.expected), "计算列有遗漏")
+
+    def parameters(self, tab, blue):
+        refs = self.plan["references"]
+        if refs:
+            src = tab("输入参数", ["项目编号", *refs], [40])
+            for i, p in enumerate(self.pr, 1):
+                src.write_string(i, 0, p["key"])
+                for j, k in enumerate(refs, 1):
+                    v = p[k]
+                    require(
+                        src.write(i, j, num(v) if v not in (None, "") else None, blue) == 0, "参数写入失败"
+                    )
+            src.autofilter(0, 0, len(self.pr), len(refs))
+        log = tab(
+            "参数与公式",
+            ["指标", "位置", "性质", "定义或引用", "直接依赖", "原件依据"],
+            [26, 22, 20, 68, 54, 48],
+        )
+        evidence = self.data["excel"].get("evidence", {})
+        exprs = self.data["excel"]["formulas"]
+        for i, (k, l) in enumerate(self.plan["loc"].items(), 1):
+            address = "项目明细 " + l
+            if k in refs:
+                kind = "引用"
+                desc = "输入参数 " + col(refs.index(k) + 2)
+            elif k in exprs:
+                kind = "公式"
+                desc = exprs[k]
+            elif k in self.plan["numeric"]:
+                kind = "数值输入"
+                desc = "蓝色单元格可用于试算"
+            else:
+                kind = "标识或文本"
+                desc = "保留原值"
+            for j, v in enumerate(
+                [
+                    k,
+                    address,
+                    kind,
+                    desc,
+                    "、".join(self.plan["dependencies"].get(k, [])),
+                    evidence.get(k, ""),
+                ]
+            ):
+                require(log.write_string(i, j, v) == 0, "指标说明过长")
+        i = len(self.plan["loc"]) + 1
+        if self.sh:
+            log.write_row(
+                i,
+                0,
+                [
+                    "分配原值",
+                    "分配明细 F",
+                    "公式",
+                    self.data["excel"]["share"],
+                    "、".join(["project", *sorted(self.plan["share_inputs"])]),
+                    evidence.get("share", ""),
+                ],
+            )
+            i += 1
+        for group, fields in self.plan["excluded"].items():
+            for k in fields:
+                log.write_row(i, 0, [k, group, "仅存档", "未绑定到计算或汇总，原值保留在试算版本中"])
+                i += 1
 
     def people(self, tab, raw, money, blue, sc):
         ids = {(r["name"], r["pending"]): i for i, r in enumerate(self.ps, 1)}
@@ -177,20 +216,14 @@ class Projection:
         )
         end = len(self.sh) + 1
         for i, r in enumerate(self.ps, 2):
-            people.write_row(
-                i - 1, 0, [i - 1, r["name"], "待分配" if r["pending"] else "人员"]
-            )
+            people.write_row(i - 1, 0, [i - 1, r["name"], "待分配" if r["pending"] else "人员"])
 
             def roll(k):
-                return (
-                    f"SUMIF('分配明细'!$A$2:$A${end},A{i},'分配明细'!${k}$2:${k}${end})"
-                )
+                return f"SUMIF('分配明细'!$A$2:$A${end},A{i},'分配明细'!${k}$2:${k}${end})"
 
             self.formula(people, i, 3, "=" + roll("F"), r["raw"], raw)
             expr = roll("G") if self.data["rounding"] == "line" else f"D{i}"
-            self.formula(
-                people, i, 4, f"=ROUND({expr},{self.digits})", r["amount"], money
-            )
+            self.formula(people, i, 4, f"=ROUND({expr},{self.digits})", r["amount"], money)
         people.autofilter(0, 0, len(self.ps), 4)
         labels = [
             "人员编号",
@@ -226,37 +259,34 @@ class Projection:
                 money,
             )
             for j, k in enumerate(sc, 7):
-                self.bound(
-                    sheet, i, j, v.get(k), k in self.plan["share_inputs"], raw, blue
-                )
-        sheet.autofilter(0, 0, len(self.sh), len(labels) - 1)
+                self.bound(sheet, i, j, v.get(k), k in self.plan["share_inputs"], raw, blue)
+        sheet.autofilter(0, 0, len(self.sh), len(labels) - 1 + bool(self.period))
 
     def monthly(self, tab, raw, money):
         # Amounts use the configured period. Person columns show raw values across periods.
         months = self.periods
+        literal = len({m.casefold() for m in months}) != len(months) or any(
+            isinstance(r[self.period], str) and needs_literal(r[self.period]) for r in self.pr
+        )
         colperiod = self.plan["loc"][self.period]
         rows = len(self.pr) + 1
         digits = self.digits
-        labels = ["期间", "项目合计", *self.metrics[1:]] + [
-            p["name"] + " · 原值" for p in self.ps
-        ]
+        labels = ["期间", "项目合计", *self.metrics[1:]] + [p["name"] + " · 原值" for p in self.ps]
         sheet = tab("分期汇总", labels, [18])
         dest = defaultdict(Decimal)
         for v in self.sh:
-            dest[self.periodmap[v["key"]], v["name"], v.get("pending", False)] += num(
-                v["amount"]
-            )
+            dest[self.periodmap[v["key"]], v["name"], v.get("pending", False)] += num(v["amount"])
         sharecol = None
         if self.sh:
             dt = self.detail
-            sharecol = col(8 + len(columns(self.data)[1]))
-            dt.write_string(0, dt.dim_colmax + 1, "关联期间")
+            sharecol = col(8 + len(self.plan["sc"]))
+            dt.write_string(0, 7 + len(self.plan["sc"]), "关联期间")
             for i, v in enumerate(self.sh, 2):
                 src = self.rownum[v["key"]]
                 self.formula(
                     dt,
                     i,
-                    dt.dim_colmax,
+                    7 + len(self.plan["sc"]),
                     f"='项目明细'!{colperiod}{src}",
                     self.pr[src - 2][self.period],
                 )
@@ -266,6 +296,8 @@ class Projection:
             for j, k in enumerate(self.metrics, 1):
                 c = self.plan["loc"][k]
                 expression = f"SUMIF('项目明细'!${colperiod}$2:${colperiod}${rows},A{i},'项目明细'!${c}$2:${c}${rows})"
+                if literal:
+                    expression = f"SUMPRODUCT(--EXACT('项目明细'!${colperiod}$2:${colperiod}${rows},A{i}),'项目明细'!${c}$2:${c}${rows})"
                 self.formula(
                     sheet,
                     i,
@@ -277,6 +309,8 @@ class Projection:
             for j, person in enumerate(self.ps, 1):
                 n = len(self.sh) + 1
                 expr = f"=SUMIFS('分配明细'!$F$2:$F${n},'分配明细'!${sharecol}$2:${sharecol}${n},A{i},'分配明细'!$A$2:$A${n},{j})"
+                if literal:
+                    expr = f"=SUMPRODUCT(--EXACT('分配明细'!${sharecol}$2:${sharecol}${n},A{i}),--('分配明细'!$A$2:$A${n}={j}),'分配明细'!$F$2:$F${n})"
                 self.formula(
                     sheet,
                     i,
@@ -292,9 +326,7 @@ class Projection:
             total = self.cash(sum(num(p[k]) for p in self.pr))
             self.formula(sheet, i, j, f"='核算汇总'!B{pos}", total, money)
         for j, p in enumerate(self.ps, 1):
-            self.formula(
-                sheet, i, len(self.metrics) + j, f"='人员汇总'!D{j + 1}", p["raw"], raw
-            )
+            self.formula(sheet, i, len(self.metrics) + j, f"='人员汇总'!D{j + 1}", p["raw"], raw)
 
     def verify(self, binary):
         book = load_workbook(BytesIO(binary), read_only=True, data_only=False)

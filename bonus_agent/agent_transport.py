@@ -46,17 +46,26 @@ def _endpoint(url: str, allow_lan: bool) -> str:
 
 
 class MCPTransport:
-    """Use sequentially via 'async with'. The token is read only from the environment."""
+    """Use sequentially via 'async with'. Only a private loopback server may supply an ephemeral token."""
 
     def __init__(
-        self, url: str = "http://127.0.0.1:18080/mcp", *, allow_lan: bool = False, timeout: float = 60.0
+        self,
+        url: str = "http://127.0.0.1:18080/mcp",
+        *,
+        allow_lan: bool = False,
+        timeout: float = 60.0,
+        loopback_token: str | None = None,
     ):
         self.url = _endpoint(url, allow_lan)
         if not math.isfinite(timeout) or timeout <= 0:
             raise TransportError("MCP 超时时间需要为正数。")
         self.timeout = timeout
         name = "BONUS_CASE_BRIDGE_TOKEN" if self.url.endswith("/internal/cases/mcp") else "BONUS_MCP_TOKEN"
-        token = os.environ.get(name, "")
+        if loopback_token is not None and (
+            allow_lan or not self.url.startswith("http://127.0.0.1:") or name != "BONUS_MCP_TOKEN"
+        ):
+            raise TransportError("临时凭据只能用于本地计算工具。")
+        token = loopback_token if loopback_token is not None else os.environ.get(name, "")
         if len(token) < 32 or not token.isascii() or not token.isprintable() or " " in token:
             raise TransportError(f"请在运行环境配置有效的 {name}。")
         self._token = token

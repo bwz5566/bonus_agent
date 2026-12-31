@@ -368,7 +368,7 @@ class Snapshots:
         state, root = self._pair(result_id)
         if "python_report" in state:
             from .python_report import workbook as python_workbook
-            pointer = self.root / "export-v7" / result_id
+            pointer = self.root / "export-v8" / result_id
             if pointer.is_file():
                 sha = pointer.read_text("ascii")
                 return sha, self._load("reports", sha)
@@ -398,7 +398,7 @@ class Snapshots:
 
     def download(self, result_id, sha256):
         require(isinstance(result_id, str) and re.fullmatch("[a-f0-9]{64}", result_id), "需要有效的计算编号。")
-        pointers = [self.root / f"export-v{rev}" / result_id for rev in range(7, 0, -1)]
+        pointers = [self.root / f"export-v{rev}" / result_id for rev in range(8, 0, -1)]
         require(any(p.is_file() and p.read_text("ascii") == sha256 for p in pointers), "文件与计算编号不匹配。")
         return self._load("reports", sha256)
 

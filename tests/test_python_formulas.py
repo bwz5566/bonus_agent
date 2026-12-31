@@ -208,3 +208,123 @@ def test_missing_numeric_cache_cannot_pass():
             new.writestr(it, block)
     with pytest.raises(ValueError, match="缓存值"):
         plan.verify(tampered.getvalue())
+
+
+def test_snapshot_amounts_are_not_published_as_live_results():
+    d = sample()
+    for p in d["projects"]:
+        p.update(
+            {"worker 金额": str(p["amount"]), "旧合计": str(p["amount"]), "delta": "0.00", "分类": "P"}
+        )
+    for r in d["shares"]:
+        r.update({"重复结算": r["amount"], "raw_fraction": 100 * r["fraction"]})
+    buf, proj = render(d)
+    b = load_workbook(buf)
+    headers = {c.value for c in b["项目明细"][1]}
+    assert not headers & {"worker 金额", "旧合计", "delta"}
+    assert "分类" in headers
+    assert not {c.value for c in b["分配明细"][1]} & {"重复结算", "raw_fraction"}
+    assert set(proj.plan["excluded"]["projects"]) == {"worker 金额", "旧合计", "delta"}
+
+
+def test_editable_references_period_types_and_lineage():
+    d = sample()
+    for p in d["projects"]:
+        p["month"] = "202501" if p["month"] == "A" else "202502"
+    d["excel"]["formulas"]["group"] = "SUMBY(base,month)"
+    for p in d["projects"]:
+        p["group"] = 20 if p["month"] == "202501" else -4
+    d["excel"].update(references=["rate"], required=["rate", "base"])
+    buf, proj = render(d)
+    b = load_workbook(buf)
+    assert b["项目明细"]["D2"].value == "='输入参数'!B2"
+    assert b["输入参数"]["B2"].value == 0.5
+    assert b["项目明细"]["E2"].value == "202501"
+    assert proj.plan["dependencies"]["amount"] == ["base", "rate"]
+    assert set(proj.plan["affected"]["qty"]) == {"base", "amount", "group"}
+    assert "参数与公式" in b.sheetnames
+
+
+def test_no_ambiguous_dynamic_labels():
+    d = sample()
+    d["projects"][0]["worker 1 金额"] = "text"
+    with pytest.raises(ValueError, match="重名"):
+        reconcile(d, True)
+
+
+def test_reject_share_that_is_constant_despite_referencing_project():
+    d = sample()
+    for s in d["shares"]:
+        s["copy"] = s["amount"]
+    d["excel"]["share"] = "project * 0 + copy"
+    with pytest.raises(ValueError, match="联动"):
+        reconcile(d, True)
+
+
+def test_rehearse_recalculates_groups_and_destinations_without_mutation():
+    import copy
+    from bonus_agent.mcp.python_formulas import simulate
+
+    d = sample()
+    d["excel"]["formulas"].update(grouped="SUMBY(qty,month)")
+    for r in d["projects"]:
+        r.update(grouped=10 if r["month"] == "A" else -2)
+    original = copy.deepcopy(d)
+    trial = simulate(d, "x", "qty", "20")
+    assert trial["report"]["projects"][1]["grouped"] == 20
+    assert trial["totals"]["total"] == 18
+    assert trial["totals"]["people"][0]["amount"] == Decimal("4.50")
+    assert set(trial["changes"]) == {"amount", "base", "grouped"}
+    for k in ["missing", "amount", "base", "month"]:
+        with pytest.raises(ValueError):
+            simulate(d, "x", k, "20")
+    assert original == d
+
+
+def test_bad_reference_and_labels_rejected():
+    d = sample()
+    d["excel"]["references"] = ["amount"]
+    with pytest.raises(ValueError):
+        reconcile(d, True)
+    d["excel"].pop("references")
+    d["excel"]["evidence"] = {"amount": "manual, page 2"}
+    d["excel"]["dimensions"] = ["no_such_column"]
+    with pytest.raises(ValueError):
+        reconcile(d, True)
+
+
+def test_literal_groups_are_not_excel_wildcards_or_numbers():
+    d = sample()
+    d["excel"]["formulas"]["billed"] = "SUMBY(qty,month)"
+    for row, tag in zip(d["projects"], ["001", "1", "*"], strict=True):
+        row.update(month=tag, billed=row["qty"])
+    buf, proj = render(d)
+    book = load_workbook(buf)
+    assert "SUMPRODUCT(" in book["项目明细"][proj.plan["loc"]["billed"] + "2"].value
+    assert "EXACT(" in book["分期汇总"]["B2"].value
+    assert "EXACT(" in book["分期汇总"]["D2"].value
+    assert book["项目明细"]["E2"].value == "001"
+    book.close()
+
+
+def test_reference_blank_cannot_act_as_numeric_zero():
+    d = sample()
+    d["projects"][1]["rate"] = None
+    d["excel"]["references"] = ["rate"]
+    with pytest.raises(ValueError, match="引用列 rate"):
+        render(d)
+
+
+def test_impact_tool_cannot_overwrite_the_verified_result(tmp_path):
+    from bonus_agent.mcp.calculator import Snapshots, encode
+    from bonus_agent.mcp.python_formulas import impact
+
+    store = Snapshots(tmp_path, "private")
+    data = sample()
+    raw = encode(dict(python_report=data))
+    rid = store._save("results", raw)
+    result = impact(store, rid, "x", "qty", "20")
+    assert result["status"] == "simulated" and result["approved"] is False
+    assert Decimal(result["total"]) == 18 and result["changed_rows"]["amount"] == 1
+    assert list((store.root / "results").iterdir()) == [store.root / "results" / rid]
+    assert store._load("results", rid) == raw

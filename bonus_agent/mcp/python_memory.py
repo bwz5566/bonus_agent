@@ -215,7 +215,8 @@ def record(state, cell, code, receipt, prior, kind, key, note="", goal="", order
     accepted = status in ("saved", "preview")
     previous = state.setdefault("outcomes", {})
     duplicate = any(
-        s.get("signature") == key and s["feedback"]["status"] in ("saved", "preview") for s in trail
+        s.get("signature") == key and s["feedback"]["status"] in ("saved", "preview")
+        for s in trail[state.get("context_start", 0) :]
     )
     if accepted:
         # Downstream code was replayed, but old outputs and conclusions were not
@@ -266,7 +267,7 @@ def record(state, cell, code, receipt, prior, kind, key, note="", goal="", order
         identical = next(
             (
                 s
-                for s in trail
+                for s in trail[state.get("context_start", 0) :]
                 if s["feedback"]["status"] == "observed"
                 and s.get("scope") == prior
                 and s["feedback"].get("output", "").strip() == output
@@ -301,7 +302,8 @@ def phase(state):
     if state.get("status") == "stalled":
         return "stalled"
     if state.get("repair_step") or (
-        state.get("steps") and state["steps"][-1]["feedback"]["status"] == "invalid"
+        len(state.get("steps", [])) > state.get("context_start", 0)
+        and state["steps"][-1]["feedback"]["status"] == "invalid"
     ):
         return "repair"
     if state.get("preview"):
@@ -315,7 +317,7 @@ def view(state, compact=False):
     """Questions and verified answers are separate messages. Never compact them into a model note."""
     trail = state["steps"]
     recent = []
-    for step in reversed(trail[-3:]):
+    for step in reversed(trail[max(0, len(trail) - 3, state.get("context_start", 0)) :]):
         f = step["feedback"]
         status = f["status"]
         item = {

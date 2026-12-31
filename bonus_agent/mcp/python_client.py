@@ -12,6 +12,7 @@ from .native_decisions import ASK
 from .plan_store import match_answers
 from .python_evidence import collect
 from .python_review import POLICY, TASKS, plan
+from .python_session import bind_models, current_model, amend, amend_reply, failure_memory, retire
 from .python_memory import (
     REDIRECT,
     STOP,
@@ -68,6 +69,10 @@ def decision_id(state):
             [state["history"][0], state["known"], replies], sort_keys=True, ensure_ascii=False
         ).encode()
     ).hexdigest()
+
+
+def correct(state, topic, answer, version):
+    amend(state, topic, answer, version, decision_id)
 
 
 def _review_workspace(state):
@@ -146,7 +151,11 @@ def instruction(state):
             + "。"
             + TASKS[section]
             + "\n先提交本项完整检查。只有编制错误才用 action=revise 和原计算单元名更改计算。"
-            + ("\n上一步未通过，只改正当前错误，查看 current 和 rejected_code。" if stage == "repair" else "")
+            + (
+                "\n上一步未通过，只改正当前错误，查看 current 和 rejected_code。"
+                if stage == "repair"
+                else ""
+            )
         )
     if stage == "repair":
         task = "先读最后的错误和 rejected_code。按 failed 指出的单元和行号修复真实原因，不重复原调用。旧版仍有效。"
@@ -164,7 +173,16 @@ def instruction(state):
             guide += "\n先完成 report 原值（Decimal 可用，不降低精度），下一步再补 Excel 公式。保留数值输入列、每个角色的比例和个人份额。"
         if state.get("excel_sample"):
             from .python_formulas import GUIDE
-            guide = BASE+"\n"+PROGRAM+"\n"+GUIDE+"\n已保存原值样例："+json.dumps(state["excel_sample"],ensure_ascii=False)[:3800]
+
+            guide = (
+                BASE
+                + "\n"
+                + PROGRAM
+                + "\n"
+                + GUIDE
+                + "\n已保存原值样例："
+                + json.dumps(state["excel_sample"], ensure_ascii=False)[:3800]
+            )
     idle = state.get("idle", 0)
     if idle >= REDIRECT:
         guide += f"\n已连续 {idle} 步无新计算成果，尚余 {STOP - idle} 次纠错机会。切换策略：从最近成功变量出发，把缺口检查放进下一段计算并打印差异，先实现最小可验证分组或修正出错单元。不要再提交纯查看或换名重读。若存在会改变金额的规则冲突，向用户说明。"
@@ -174,6 +192,8 @@ def instruction(state):
 def request(host, state, model, left, compact=False):
     remaining = [k for k in state["bank"] if k not in state["known"]]
     tools = [_review_tool() if state.get("preview") else PYTHON, ASK]
+    if state.get("revision_request") and state.get("preview"):
+        tools[0]["parameters"]["properties"]["action"]["enum"] = ["revise", "return"]
     if remaining:
         tools.append(
             dict(
@@ -225,6 +245,21 @@ def request(host, state, model, left, compact=False):
                 else:
                     obs["current"]["recent"] = obs["current"]["recent"][-1:]
                     obs["current"].pop("unresolved_error", None)
+    issues = failure_memory(state)
+    if issues:
+        obs["current"]["失败记录"] = issues
+        guide += "\n同类错误先对照原件和失败行，找最早出错的输入或条件，再修改有问题的步骤。不得删减断言或调整目标金额。"
+        if any(i["类型"] == "IndexError" for i in issues):
+            guide += " 检查每行实际长度。区分空白尾行、缺列和缺失的必要数据，不可跳过有效明细。"
+    if state.get("revision_request"):
+        obs["revision_request"] = state["revision_request"]
+        obs["saved_python"] = state["cells"]
+        guide = (
+            BASE
+            + "\n审核方提出了编制异议。先核实原文；有依据才用 revise 修改原单元，或用 action=return、cell=audit、code 为空、note 写清原文依据退回复核。不能代审核方通过。"
+        )
+    elif state.get("review_return"):
+        obs["author_evidence"] = state["review_return"]
     inputs = [state["history"][0]]
     for d in state.get("discussions", []):
         if d["reply_at"] is not None:
@@ -247,6 +282,46 @@ def request(host, state, model, left, compact=False):
     )
 
 
+def _script_scope(state, preview, section):
+    domain = preview.get("audit_domains", {}).get(section)
+    if section not in ("coverage", "rules") or not domain or preview.get("review_policy") != POLICY:
+        return None
+    return [
+        POLICY,
+        state["inputs"]["revision"],
+        decision_id(state),
+        state.get("review_model", state.get("requested_model")),
+        section,
+        domain,
+    ]
+
+
+def _recheck(state):
+    """Only replay executable intermediate checks. Never copy a pass or skip the last audit."""
+    preview = state.get("preview") or {}
+    if state.get("revision_request") or state.get("review_workspace"):
+        return None
+    section = preview.get("next_section")
+    if section not in state.get("recheck", []):
+        return None
+    saved = state.get("review_scripts", {}).get(section)
+    if (
+        not saved
+        or section == plan(bool(preview["share_count"]))[-1]
+        or saved["preview_id"] == preview["preview_id"]
+        or not saved["binding"]
+        or saved["binding"] != _script_scope(state, preview, section)
+    ):
+        state.pop("recheck", None)
+        return None
+    return dict(
+        type="function_call",
+        name="bonus_python",
+        call_id="recheck-" + str(len(state["steps"])),
+        arguments=json.dumps(dict(cell="audit", action="audit", code=saved["code"])),
+    )
+
+
 async def act(client, state, call, kind=None):
     try:
         params = strict_object(call["arguments"])
@@ -257,7 +332,7 @@ async def act(client, state, call, kind=None):
             new_topics = [t for t in topics if t not in state["known"]]
             state["known"].update({t: state["bank"][t] for t in topics})
             if new_topics and state.get("preview"):
-                state["preview"] = None
+                retire(state)
                 state["next_goal"] = "依据新增答复重新核对计算程序并提交 report。"
             return dict(status="recalled", topics=topics, new_topics=new_topics)
         if call["name"] != "bonus_python":
@@ -278,7 +353,19 @@ async def act(client, state, call, kind=None):
         action = params.get("action", "audit")
         draft = None
         if current:
+            if state.get("revision_request"):
+                if action == "return" and note.strip():
+                    state["review_return"] = note[:700]
+                    state.pop("revision_request")
+                    return dict(status="observed", notice="已将依据交回复核。")
+                if action != "revise":
+                    raise ValueError("编制方不能代审核。仅可修订原单元或退回依据。")
             if action == "revise":
+                if state.get("review_model") and current_model(state) != state.get("requested_model"):
+                    state["revision_request"] = dict(
+                        cell=cell, note=note[:700], section=current["next_section"]
+                    )
+                    return dict(status="observed", notice="已转交编制方核实。原始计算和版本保持不变。")
                 if cell not in state["cells"] or not code.strip():
                     raise ValueError("修改编制需要提供原有单元名及完整代码。")
             elif action in ("audit", "restart"):
@@ -314,7 +401,7 @@ async def act(client, state, call, kind=None):
             revision=state["inputs"]["revision"],
             notebook_id=state.get("notebook_id"),
             people_required=state["allocation"],
-            formula_required=state.get("formula_required",False),
+            formula_required=state.get("formula_required", False),
             decision_id=decision_id(state),
             **kwargs,
         )
@@ -329,6 +416,9 @@ async def act(client, state, call, kind=None):
             state.pop("repair_step", None)
         elif status in ("reviewed", "verified", "preview", "saved"):
             state.pop("review_workspace", None)
+        if status in ("saved", "preview", "reviewed", "verified"):
+            state.pop("revision_request", None)
+            state.pop("review_return", None)
         if status in ("saved", "preview"):
             if code:
                 state["cells"][cell] = code
@@ -336,10 +426,13 @@ async def act(client, state, call, kind=None):
                 state["cells"].pop(cell, None)
             state["notebook_id"] = receipt["notebook_id"]
             state["preview"] = receipt if status == "preview" else None
+            state.pop("recheck", None)
+            if status == "preview" and current and action == "revise" and current.get("passed"):
+                state["recheck"] = list(current["passed"])
             if receipt.get("needs_excel"):
-                state["excel_sample"] = [receipt.get("example_project"),receipt.get("example_share")]
+                state["excel_sample"] = [receipt.get("example_project"), receipt.get("example_share")]
             else:
-                state.pop("excel_sample",None)
+                state.pop("excel_sample", None)
         if status in ("reviewed", "verified"):
             current = state["preview"]
             stages = plan(bool(current["share_count"]))
@@ -365,7 +458,15 @@ async def act(client, state, call, kind=None):
                 or (status == "verified" and (next_step or not receipt.get("result_id")))
             ):
                 raise SessionStop("MCP 复核回执与当前步骤或版本不符，未导出。")
-            state["preview"] = {**current, **{k: receipt[k] for k in ("passed", "review_id", "next_section")}}
+            binding = _script_scope(state, current, section)
+            if status == "reviewed" and binding:
+                state.setdefault("review_scripts", {})[section] = dict(
+                    preview_id=current["preview_id"], binding=binding, code=code
+                )
+            state["preview"] = {
+                **current,
+                **{k: receipt[k] for k in ("passed", "review_id", "next_section")},
+            }
         if status == "verified":
             state["verified"] = receipt
         return receipt
@@ -374,7 +475,9 @@ async def act(client, state, call, kind=None):
             raise
         return dict(status="invalid", error=str(exc)[:500])
     except (ValueError, KeyError, TypeError) as exc:
-        return dict(status="invalid", error=f"参数无效 {str(exc)[:360]}。请用 cell 与 code，完整转义 JSON。")
+        return dict(
+            status="invalid", error=f"参数无效 {str(exc)[:360]}。请用 cell 与 code，完整转义 JSON。"
+        )
 
 
 def _validated(section, evidence, preview):
@@ -386,8 +489,8 @@ def _validated(section, evidence, preview):
             and isinstance(evidence.get("amounts_digest"), str)
             and len(evidence["amounts_digest"]) == 64
         )
-    expected = ["key"] if section=="coverage" else ["name","role","amount"]
-    if section=="allocation" and preview.get("zero_challenge"):
+    expected = ["key"] if section == "coverage" else ["name", "role", "amount"]
+    if section == "allocation" and preview.get("zero_challenge"):
         expected.append("zero_row")
     return evidence.get("detected") == expected
 
@@ -509,6 +612,7 @@ async def session(host, client, ledger, args, root):
         )
         state = dict(
             engine="python",
+            loopback_mcp=getattr(args, "loopback_mcp", None),
             formula_required=True,
             requested_model=args.model,
             allocation=args.allocation,
@@ -523,13 +627,18 @@ async def session(host, client, ledger, args, root):
             pending=False,
             status="ready",
         )
+        bind_models(host, state, args, new=True)
+        host.save(path, state)
+    bind_models(host, state, args)
+    if getattr(args, "correct_reply", None):
+        amend_reply(state, *args.correct_reply, decision_id)
+        host.save(path, state)
+    if getattr(args, "correct_topic", None):
+        correct(state, *args.correct_topic)
         host.save(path, state)
     if args.reply:
         host.add_reply(state, args.reply)
-        state["status"] = "ready"
-        state["preview"] = None
-        state["idle"] = 0
-        state["next_goal"] = ""
+        retire(state)
         host.save(path, state)
     if state["pending"]:
         print(state["history"][-1]["content"], flush=True)
@@ -588,6 +697,21 @@ async def session(host, client, ledger, args, root):
     ) as api:
         while not state["pending"]:
             if "paid_turn" not in state:
+                replay = _recheck(state)
+                if replay:
+                    previous = state["preview"]
+                    section = previous["next_section"]
+                    old = state["review_scripts"][section]["preview_id"]
+                    result = await step(host, client, state, replay)
+                    state["steps"][-1].update(origin="local_recheck", prior_preview=old)
+                    if result["status"] == "reviewed":
+                        state["recheck"].remove(section)
+                    else:
+                        state.pop("recheck", None)
+                    host.save(path, state)
+                    if state["status"] == "stalled":
+                        raise SessionStop(state["stop_reason"])
+                    continue
                 trace = {"task": "python", "phase": phase(state), "idle": state.get("idle", 0)}
                 if state.get("preview"):
                     trace.update(
@@ -597,7 +721,15 @@ async def session(host, client, ledger, args, root):
                     )
                 for small in (False, True):
                     left = args.limit - ledger.summary()["used"]
-                    req = request(host, state, args.model, left, small)
+                    active = current_model(state)
+                    trace.update(
+                        model=active,
+                        decision_id=decision_id(state),
+                        actor="review"
+                        if state.get("preview") and not state.get("revision_request")
+                        else "author",
+                    )
+                    req = request(host, state, active, left, small)
                     try:
                         res = await host.metered_turn(api, ledger, req, key, args, state, trace, "default")
                         break
@@ -610,6 +742,8 @@ async def session(host, client, ledger, args, root):
                         )
                         host.save(path, state)
                         raise
+                if state["review_model"] != state["requested_model"] and res.get("model") != active:
+                    raise SessionStop("回执的模型与指定模型不符，未采纳本次内容。请核查服务商路由。")
                 calls = [
                     {k: c[k] for k in ("name", "type", "call_id", "arguments")}
                     for c in res["output"]
@@ -640,7 +774,8 @@ async def session(host, client, ledger, args, root):
             else:
                 if len(calls) != 1:
                     failure = dict(
-                        status="invalid", error="这轮未收到唯一工具调用，未执行。请只调用一个工具，分段执行。"
+                        status="invalid",
+                        error="这轮未收到唯一工具调用，未执行。请只调用一个工具，分段执行。",
                     )
                     state["history"].append(host.message("assistant", failure["error"]))
                     record(state, "protocol", "", failure, scope(state), "protocol", "")

@@ -15,10 +15,13 @@ from .python_formulas import build
 
 def number(x):
     require(
-        type(x) in (str, int, float, Decimal) and len(str(x)) <= 100, f"金额应为十进制数，收到 {str(x)[:80]}"
+        type(x) in (str, int, float, Decimal) and len(str(x)) <= 100,
+        f"金额应为十进制数，收到 {str(x)[:80]}",
     )
     v = Decimal(str(x))
-    require(v.is_finite() and abs(v) < Decimal("1e14") and v.as_tuple().exponent >= -95, "金额超出支持范围。")
+    require(
+        v.is_finite() and abs(v) < Decimal("1e14") and v.as_tuple().exponent >= -95, "金额超出支持范围。"
+    )
     return v
 
 
@@ -59,7 +62,9 @@ def reconcile(data, people_required):
     require(type(digits) is int and 0 <= digits <= 6 and projects, "请给出非空项目明细及有效小数位。")
     mode = data.get("rounding")
     require(not people_required or shares, "本次还需要分配明细 shares，不能用总额作为人员结果。")
-    require(not shares or mode in ("line", "after_sum"), "请按业务依据声明 rounding='line' 或 'after_sum'。")
+    require(
+        not shares or mode in ("line", "after_sum"), "请按业务依据声明 rounding='line' 或 'after_sum'。"
+    )
     summary = data.get("summary", {})
     require(
         isinstance(summary, dict) and len(summary) <= 120 and all(_text(k) for k in summary),
@@ -78,7 +83,8 @@ def reconcile(data, people_required):
         require(len(base) == len(projects), "项目 key 重复。请检查分组和连接是否产生多行。")
         total = cash(sum(base.values()))
         require(
-            number(data.get("total")) == total, f"逐项目汇总为 {total}，不等于申报 total。请查源数据和舍入。"
+            number(data.get("total")) == total,
+            f"逐项目汇总为 {total}，不等于申报 total。请查源数据和舍入。",
         )
         obj = defaultdict(Decimal)
         who = defaultdict(Decimal)
@@ -97,7 +103,10 @@ def reconcile(data, people_required):
             line[ident] += cash(value)
         if shares:
             missing = [k for k in base if k not in obj]
-            require(not missing, f"{len(missing)} 个项目缺少分配明细，例 {missing[:2]}。零金额也要逐角色保留名单及份额，不能过滤零值。")
+            require(
+                not missing,
+                f"{len(missing)} 个项目缺少分配明细，例 {missing[:2]}。零金额也要逐角色保留名单及份额，不能过滤零值。",
+            )
             gaps = [(k, str(v), str(obj[k])) for k, v in base.items() if abs(v - obj[k]) > Decimal("1e-18")]
             require(not gaps, f"有 {len(gaps)} 个项目金额与分配原值不符，示例（key,项目,分配）{gaps[:3]}。")
         people = [
@@ -216,9 +225,13 @@ def notebook(
         if formula_required and "excel" not in report:
             require(not (restore or audit), "未完成公式编制，不能审核。")
             result.update(
-                status="saved", notebook_id=store._save("notebooks", encode(new)), cells=list(program),
-                needs_excel=True, example_project=report["projects"][0], example_share=next(iter(report.get("shares", [])),None),
-                notice="原值已保存。下一步用新单元给 report 添加 excel 列公式及输入参数。通过后才可审核。"
+                status="saved",
+                notebook_id=store._save("notebooks", encode(new)),
+                cells=list(program),
+                needs_excel=True,
+                example_project=report["projects"][0],
+                example_share=next(iter(report.get("shares", [])), None),
+                notice="原值已保存。下一步用新单元给 report 添加 excel 列公式及输入参数。通过后才可审核。",
             )
             return result
         new["preview"] = digest(encode(report))
@@ -232,9 +245,22 @@ def notebook(
         sections = plan(bool(sums["share_count"]))
         result.update(
             preview_id=pid,
+            audit_domains=dict(
+                coverage=digest(encode(sorted(r["key"] for r in report["projects"]))),
+                rules=digest(
+                    encode(
+                        [
+                            report.get("digits", 2),
+                            sorted((r["key"], str(r["amount"])) for r in report["projects"]),
+                        ]
+                    )
+                ),
+            ),
             digits=report.get("digits", 2),
             review_policy=POLICY,
-            zero_challenge=bool(report.get("excel") and any(number(s["amount"])==0 for s in report.get("shares",[]))),
+            zero_challenge=bool(
+                report.get("excel") and any(number(s["amount"]) == 0 for s in report.get("shares", []))
+            ),
             controls=proof,
             review_id=review_id,
             passed=[c["section"] for c in completed],

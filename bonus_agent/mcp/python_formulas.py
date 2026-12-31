@@ -4,6 +4,7 @@ Only workbook-owned coordinates and known functions reach Excel. Never eval code
 
 import ast
 from collections import defaultdict
+from .python_layout import ownership
 from decimal import Decimal, ROUND_HALF_UP, localcontext
 import operator
 from openpyxl.utils import get_column_letter as col
@@ -43,6 +44,11 @@ def num(v):
         "数值超出工作簿精度范围",
     )
     return val
+
+
+def needs_literal(value):
+    """Excel criteria can coerce numeric strings and interpret comparison characters."""
+    return len(value) > 250 or any(s in value for s in "*?~<>=") or value[:1] in "0123456789+-."
 
 
 def node_name(node):
@@ -95,23 +101,13 @@ def parse(expr):
             return
         if isinstance(node, ast.BinOp) and type(node.op) in OPS:
             args = [node.left, node.right]
-        elif (
-            isinstance(node, ast.Compare)
-            and len(node.ops) == 1
-            and type(node.ops[0]) in OPS
-        ):
+        elif isinstance(node, ast.Compare) and len(node.ops) == 1 and type(node.ops[0]) in OPS:
             args = [node.left, *node.comparators]
-        elif isinstance(node, ast.UnaryOp) and isinstance(
-            node.op, (ast.USub, ast.UAdd)
-        ):
+        elif isinstance(node, ast.UnaryOp) and isinstance(node.op, (ast.USub, ast.UAdd)):
             args = [node.operand]
         elif isinstance(node, ast.IfExp):
             args = [node.test, node.body, node.orelse]
-        elif (
-            isinstance(node, ast.Call)
-            and isinstance(node.func, ast.Name)
-            and not node.keywords
-        ):
+        elif isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and not node.keywords:
             fn = node.func.id.upper()
             require(fn in ARITY, f"不支持函数 {fn}，可用 {list(ARITY)}")
             lo, hi = ARITY[fn]
@@ -148,9 +144,7 @@ def evalnode(node, ref, group, live=True):
     if isinstance(node, ast.UnaryOp):
         code, v = sub(node.operand)
         sign = -1 if isinstance(node.op, ast.USub) else 1
-        return ("(-" if sign < 0 else "(+") + code + ")", num(
-            v
-        ) * sign if live else None
+        return ("(-" if sign < 0 else "(+") + code + ")", num(v) * sign if live else None
     if isinstance(node, (ast.Compare, ast.BinOp)):
         cmp = isinstance(node, ast.Compare)
         a, x = sub(node.left)
@@ -244,13 +238,29 @@ def build(data):
             raise ValueError(f"列公式输入或精度不正确 {str(exc)[:140]}") from exc
 
 
-def _build(data):
+def _build(data, *, refresh=False):
     config = data["excel"]
     require(
         isinstance(config, dict)
         and not set(config)
-        - {"formulas", "share", "period", "totals", "drivers", "required"},
-        "excel 可用 formulas, share, period, totals, drivers, required",
+        - {
+            "formulas",
+            "share",
+            "period",
+            "totals",
+            "drivers",
+            "required",
+            "references",
+            "dimensions",
+            "evidence",
+        },
+        "excel 可用 formulas, share, period, totals, drivers, required, references, dimensions, evidence",
+    )
+    evidence = config.get("evidence", {})
+    require(
+        isinstance(evidence, dict)
+        and all(isinstance(k, str) and isinstance(v, str) and len(v) <= 1500 for k, v in evidence.items()),
+        "evidence 请用指标名对应简短的材料定位及规则",
     )
     pr = data["projects"]
     sh = data.get("shares", [])
@@ -289,8 +299,11 @@ def _build(data):
     totals = names("totals")
     drivers = names("drivers")
     require(drivers, "drivers 必须声明至少一个金额所依赖的可编辑数值输入列")
+    references = names("references") if "references" in config else drivers[1:]
+    require(not set(references) & set(raw), "references 指向源数据，不能指向计算结果")
     require(
-        set(names("required")) <= raw.keys(), "required 中声明的计算列必须全部提供公式"
+        set(names("required")) <= raw.keys() | set(references),
+        "required 中声明的计算列必须全部提供公式或来源引用",
     )
     nodes = {k: parse(v) for k, v in raw.items()}
     order, deps = ordered(nodes, set(loc))
@@ -302,9 +315,7 @@ def _build(data):
     require(period is None or period in pcols, "period 应指向项目中的期间列")
     if period:
         require(
-            all(
-                type(p.get(period)) in (str, int) and str(p[period]).strip() for p in pr
-            ),
+            all(type(p.get(period)) in (str, int) and str(p[period]).strip() for p in pr),
             "每一行都应有非空期间",
         )
         require(len(set(str(p[period]) for p in pr)) <= 240, "期间太多，请先归集")
@@ -322,14 +333,34 @@ def _build(data):
         except ArithmeticError:
             pass
     require(
-        set(drivers) <= numeric
-        and all(all(row[k] not in (None, "") for row in pr) for k in drivers),
+        set(drivers) <= numeric and all(all(row[k] not in (None, "") for row in pr) for k in drivers),
         "可编辑驱动列必须逐行提供数值",
     )
+    # SUMIFS grouping keys may be identifiers such as 0007. Never turn those
+    # identifiers or a textual reporting period into floating-point numbers.
+    grouped_keys = set()
+    for tree, _ in nodes.values():
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Call) and getattr(node.func, "id", "").upper() == "SUMBY":
+                grouped_keys.update(node_name(arg) for arg in node.args[1:])
+    for key in grouped_keys | {period}:
+        if key and key not in drivers and all(isinstance(row.get(key), str) for row in pr):
+            numeric.discard(key)
+    require(set(references) <= numeric, "references 请填写被公式引用的数值输入列")
+    for k in references:
+        require(
+            all(p.get(k) not in (None, "") for p in pr),
+            f"引用列 {k} 含空白。请先核实缺失记录的取值依据，或用单独的有效性标记区分缺失和零值。",
+        )
+    ast_share, srefs = parse(config.get("share")) if sh else (None, set())
+    layout = ownership(data, pcols, scols, nodes, deps, order, srefs, references)
+    scols = layout["sc"]
+    loc = {k: col(j) for j, k in enumerate(["amount"] + layout["pc"], 2)}
     matrix = [{} for row in pr]
     formulas = {}
     errors = []
     grouped = {}
+    literal_keys = set()
 
     def cell(i, k):
         if k in matrix[i]:
@@ -346,13 +377,18 @@ def _build(data):
         if keys not in grouped:
             lookup = defaultdict(Decimal)
             for j in range(len(pr)):
-                require(
-                    all(not any(s in str(cell(j, k)) for s in "*?~<>=") for k in by),
-                    "SUMBY 请改用不含 Excel 通配符或比较符的分组键",
-                )
+                for k in by:
+                    item = cell(j, k)
+                    require(item not in (None, ""), f"分组列 {k} 中存在没有归属的记录，请先核实原件")
+                    if isinstance(item, str) and needs_literal(item):
+                        literal_keys.add(keys)
                 lookup[key(j)] += num(cell(j, v))
             grouped[keys] = lookup
         area = lambda k: f"${loc[k]}$2:${loc[k]}${len(pr) + 1}"
+        if keys in literal_keys:
+            # SUMIFS treats '?' and '*' as wildcards and coerces some text IDs.
+            conditions = ",".join(f"--({area(k)}={loc[k]}{i + 2})" for k in by)
+            return f"SUMPRODUCT({conditions},{area(v)})", grouped[keys][key(i)]
         args = [area(v)]
         for k in by:
             args.extend([area(k), loc[k] + str(i + 2)])
@@ -361,35 +397,32 @@ def _build(data):
     def check(sheet, addr, key, k, expr, val, want):
         require(len(expr) < 8100, "公式过长，拆为多列")
         if not agree(val, want) and len(errors) < 5:
-            errors.append(
-                f"{key} {k} 公式得 {str(val)[:40]}，Python 为 {str(want)[:40]}"
-            )
+            errors.append(f"{key} {k} 公式得 {str(val)[:40]}，Python 为 {str(want)[:40]}")
         formulas[sheet, addr] = ("=" + expr, val)
 
+    for j, k in enumerate(references, 2):
+        for i, row in enumerate(pr, 2):
+            ref = f"'输入参数'!{col(j)}{i}"
+            value = row[k]
+            formulas["项目明细", loc[k] + str(i)] = ("=" + ref, num(value))
     for k in order:
         for i, row in enumerate(pr):
             try:
-                expr, val = evalnode(
-                    nodes[k][0], lambda f: (loc[f] + str(i + 2), cell(i, f)), group
-                )
+                expr, val = evalnode(nodes[k][0], lambda f: (loc[f] + str(i + 2), cell(i, f)), group)
                 matrix[i][k] = val
+                if refresh:
+                    row[k] = val
                 check("项目明细", loc[k] + str(i + 2), row["key"], k, expr, val, row[k])
             except (ArithmeticError, KeyError, ValueError, TypeError) as exc:
-                raise ValueError(
-                    f"第{i + 1}个项目 {k} 检查数值空白、除零或缺列，{exc}"
-                ) from exc
+                raise ValueError(f"第{i + 1}个项目 {k} 检查数值空白、除零或缺列，{exc}") from exc
     for k in totals:
         for i in range(len(pr)):
             num(cell(i, k))
         if k not in raw:
             numeric.add(k)
-    srefs = set()
     if sh:
-        ast_share, srefs = parse(config.get("share"))
         require(
-            "project" in srefs
-            and srefs - {"project"} <= set(scols)
-            and "project" not in scols,
+            "project" in srefs and srefs - {"project"} <= set(scols) and "project" not in scols,
             "share 须使用 project 关联项目金额，其他字段须是分配表实际列名",
         )
         position = {v["key"]: j for j, v in enumerate(pr)}
@@ -399,12 +432,15 @@ def _build(data):
                 return f"'项目明细'!B{j + 2}", matrix[j]["amount"]
             return col(scols.index(k) + 8) + str(i), num(item[k])
 
+        # Exercise the distribution formula on a copy. A term like
+        # (0 * project + cached_amount) passes a one-point equality test.
+        sensitivity = defaultdict(Decimal)
         for i, item in enumerate(sh, 2):
             j = position[item["key"]]
             try:
-                expr, val = evalnode(
-                    ast_share, byshare, lambda _: require(False, "share 不支持 SUMBY")
-                )
+                expr, val = evalnode(ast_share, byshare, lambda _: require(False, "share 不支持 SUMBY"))
+                if refresh:
+                    item["amount"] = val
                 check(
                     "分配明细",
                     "F" + str(i),
@@ -414,15 +450,25 @@ def _build(data):
                     val,
                     item["amount"],
                 )
+
+                def shifted(k):
+                    ref, value = byshare(k)
+                    return ref, value + Decimal(1) if k == "project" else value
+
+                changed = evalnode(ast_share, shifted, lambda _: require(False, "share 不支持 SUMBY"))[1]
+                sensitivity[j] += num(changed) - num(val)
             except (ArithmeticError, KeyError, ValueError, TypeError) as exc:
-                raise ValueError(
-                    f"分配第{i}行 share 引用的比例和参数应为数值，{exc}"
-                ) from exc
+                raise ValueError(f"分配第{i}行 share 引用的比例和参数应为数值，{exc}") from exc
+        require(
+            all(abs(change - 1) <= Decimal("1e-8") for change in sensitivity.values()),
+            "分配联动校验失败。将各项目金额增加 1 后，人员和待分配原值合计也应增加 1，请检查静态值、引用或比例。",
+        )
     require(
         not errors,
         "Excel 联动复算与原程序不一致，请修改计算或列公式。" + " | ".join(errors),
     )
     return dict(
+        **layout,
         formulas=formulas,
         numeric=numeric,
         share_inputs=srefs - {"project"},
@@ -432,7 +478,72 @@ def _build(data):
     )
 
 
+def simulate(data, key, field, value):
+    """Re-evaluate the dependency graph without ever changing a reviewed result."""
+    from .python_book import number, reconcile
+
+    build(data)
+    cfg = data["excel"]
+    require(field in cfg["drivers"], "只能修改已声明的原始驱动列")
+    projects = [row.copy() for row in data["projects"]]
+    rows = [p for p in projects if p["key"] == key]
+    require(len(rows) == 1, "项目编号不存在或不唯一")
+    try:
+        rows[0][field] = str(number(value))
+    except ArithmeticError as exc:
+        raise ValueError("试算输入必须是数值") from exc
+    trial = dict(data, projects=projects, shares=[s.copy() for s in data.get("shares", [])])
+    with localcontext() as context:
+        context.prec = 48
+        try:
+            _build(trial, refresh=True)
+        except ArithmeticError as exc:
+            raise ValueError("此输入使公式失效，请核对范围、分母和精度") from exc
+        trial["total"] = str(
+            sum(num(p["amount"]) for p in projects).quantize(
+                Decimal(1).scaleb(-data.get("digits", 2)), rounding=ROUND_HALF_UP
+            )
+        )
+    changed = {}
+    for left, right in zip(data["projects"], projects, strict=True):
+        for k in cfg["formulas"]:
+            if not agree(right[k], left[k]):
+                changed[k] = changed.get(k, 0) + 1
+    from .calculator import encode
+    import json
+
+    normalized = json.loads(encode(trial))
+    return dict(report=trial, totals=reconcile(normalized, bool(normalized["shares"])), changes=changed)
+
+
+def impact(store, result_id, key, field, value):
+    import json
+    from .calculator import encode
+
+    saved = json.loads(store._load("results", result_id))
+    require(saved.get("python_report", {}).get("excel"), "需提供已复核的联动报表版本")
+    data = saved["python_report"]
+    trial = simulate(data, key, field, value)
+    return json.loads(
+        encode(
+            dict(
+                status="simulated",
+                approved=False,
+                source=result_id,
+                field=field,
+                key=key,
+                original_total=data["total"],
+                total=trial["totals"]["total"],
+                named=trial["totals"]["named"],
+                pending=trial["totals"]["pending"],
+                changed_rows=trial["changes"],
+                message="仅按当前工作簿已绑定参数试算。若名单、关联关系或规则发生变化，应从原件重算。",
+            )
+        )
+    )
+
+
 GUIDE = """本阶段只补 Excel 联动，原 report 变量已保存。新建单元例如 excel_plan，必要时为每行补充数值输入、参数、计算原值，再赋 report['excel']，不要重做已有计算。不要调用文件 API。脚本示例（按本案实际列名和业务改写）：
 report['excel']={'drivers':['数量'],'formulas':{'基数':'数量*单价','amount':'ROUND(基数*系数,2)'},'period':'月份','totals':['基数'],'required':['基数'],'share':'project*角色比例*个人比例'}
-每个公式名必须是 projects 每行已有字段，列名精确一致。必填 drivers 是可编辑原始数值输入列名列表（如销售额），amount 公式必须通过依赖链引用它们。required 列出输出要求明确的所有计算列，formulas 逐列提供公式含 amount。不得用计算结果反推费率、冻结输入、只引用静态结果或用每行最终值代替公式。要按规则让基数、档位、系数、扣减等从原始数据和参数真正联动。行内复杂判断可新增多列，逐列校验原值，请用 Decimal 保留精度。各行输入、查表结果、档位参数、日期差、外部历史量等可放为显式字段。先核对原件中的报表要求。需要分期时用 period 指定期间列名。totals 填需分期和全期汇总的各项金额列名列表（自动汇总 amount），不要只给出静态 summary。有分配时须给 share 表达式，project 代表关联项目的 amount，其他变量是 shares 每行实际存在的数值列。没有分配则省略 share。角色分列、对账和人员跨期汇总由工具生成。
+dimensions 列明要保留的编号和标识字段。references 可列出须链接至输入参数表的数值输入（默认首个驱动留作行输入，其他驱动引用参数表）。未被公式使用的金额快照不作为结果列；不要自行重复角色金额列。evidence 可用指标名映射到原件位置和规则说明。每个公式名必须是 projects 每行已有字段，列名精确一致。必填 drivers 是可编辑原始数值输入列名列表（如销售额），amount 公式必须通过依赖链引用它们。required 列出输出要求明确的所有计算列，formulas 逐列提供公式含 amount。不得用计算结果反推费率、冻结输入、只引用静态结果或用每行最终值代替公式。要按规则让基数、档位、系数、扣减等从原始数据和参数真正联动。行内复杂判断可新增多列，逐列校验原值，请用 Decimal 保留精度。各行输入、查表结果、档位参数、日期差、外部历史量等可放为显式字段。先核对原件中的报表要求。需要分期时用 period 指定期间列名。totals 填需分期和全期汇总的各项金额列名列表（自动汇总 amount），不要只给出静态 summary。有分配时须给 share 表达式，project 代表关联项目的 amount，其他变量是 shares 每行实际存在的数值列。没有分配则省略 share。角色分列、对账和人员跨期汇总由工具生成。
 表达式为字符串，不加开头等号。不写单元格引用。使用 Python 形式 + - * /、== != > >= < <=、IF(条件,真值,假值)、AND、OR、ABS、MIN、MAX、ROUND(x,2)、SUMBY(数值列,分组列1,分组列2)对全表同组求和。非标字段名用 COL("原列名")。只能引用同行列名和常量。空白数值输入视为0，文本输出用 IF 条件和短字符串。若有缺失请显式设有无标记并按业务口径处理。若失败只改本单元重试，依据报错行的实际原值和公式定位原因。"""

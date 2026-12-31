@@ -250,6 +250,7 @@ def test_actual_http_recovery_and_export(tmp_path, monkeypatch):
         limit=1000000,
         secrets=None,
         model="fake",
+        review_model="independent",
         allocation=True,
         auto_export=True,
         consult=False,
@@ -316,6 +317,7 @@ report=dict(projects=projects,total=22,shares=shares,rounding="after_sum",excel=
         st = saved()
         i = len(st["events"])
         assert "qty" in str(req) and "item" in str(req)
+        assert req["model"] == ("independent" if i>=6 else "fake")
         if i == 2:
             assert st["steps"][1]["advance"] and st["outcomes"]["inputs"]["variables"]["weights"] == [
                 "dict",
@@ -347,7 +349,7 @@ report=dict(projects=projects,total=22,shares=shares,rounding="after_sum",excel=
         name, vals = steps[i]
         return dict(
             id=str(i),
-            model="fake",
+            model=req["model"],
             usage={},
             output=[dict(name=name, type="function_call", call_id=str(i), arguments=json.dumps(vals))],
         )

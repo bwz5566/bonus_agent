@@ -408,6 +408,14 @@ def create_app(root: str | Path, llm_factory: Callable[[], object], *, max_paral
         if role not in u["roles"]:
             raise HTTPException(403, f"需要角色 {role}（{ROLES[role]}）")
 
+    import os
+    session_enabled=bool(os.environ.get("BONUS_PYTHON_WEB_MODEL"))
+    if session_enabled:
+        if not os.environ.get("BONUS_PYTHON_WASI") or not os.environ.get("BONUS_PYTHON_WEB_LIMIT"):
+            raise ValueError("自主核算需要配置隔离 Python 运行包与单案上限。")
+        from bonus_agent.mcp.web_sessions import install as install_python_sessions
+        install_python_sessions(app,store,user,posted,need,max_parallel)
+
     if calculator:
         from starlette.concurrency import run_in_threadpool
         from bonus_core.calculator.tables import MAX_BYTES
@@ -518,6 +526,8 @@ def create_app(root: str | Path, llm_factory: Callable[[], object], *, max_paral
                 + f"<div class='wrap'><table><tr><th>场景</th><th>最新规则版本</th><th>说明</th></tr>{srows}</table></div>"
                   "<p class='mut'>这里列出可新建的场景。历史案卷仍可从上方列表打开。</p></section>"
                 + (f"<section><h2>新建</h2>{new}</section>" if new else ""))
+        if session_enabled and "editor" in u["roles"]:
+            body='<section><a href="/python">自主核算 · 上传原件、回答问题和下载报表</a></section>'+body
         return page("案卷", body, u)
 
     def _reclaim(cid,u):

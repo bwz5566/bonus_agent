@@ -241,6 +241,12 @@ def build_server(store):
 
     if os.environ.get("BONUS_PYTHON_WASI"):
         from .python_book import notebook
+        from .python_formulas import impact
+
+        @server.tool(structured_output=True)
+        async def bonus_python_impact(result_id:str,key:str,field:str,value:str) -> dict[str,Any]:
+            """在副本修改一个原始数值，返回受影响的公式和新合计。不能替换原结果、确认总额或发放。"""
+            return await run("impact",impact,store,result_id,key,field,value)
 
         @server.tool(structured_output=True)
         async def bonus_python(
@@ -250,7 +256,7 @@ def build_server(store):
             section: Literal["coverage","rules","allocation"] | None = None,
             decision_id: str = "", restore: bool = False, formula_required: bool = False,
         ) -> dict[str, Any]:
-            """隔离 CPython。传原件 revision 和上一成功 notebook_id。probe 临时查询，cells={单元名:代码} 保存或替换，null 删除。内置 table('S1',工作表名)、docs、files、D、money。report 含 projects 列表(key,amount)、total、可选 shares 列表(key,role,name,amount,pending)及 rounding='after_sum' 或 'line'。预览后带回 preview_id、review_id，按 next_section 提交 audit。coverage 对原件与 report 断言全量键集相等。rules 无 report，请从原件独立复算，逐项目调用 expect(key, amount)，包含零值。allocation 用原件对 report['shares'] 逐项断言姓名、角色及金额。restore=true 恢复检查点。decision_id 可绑定答复摘要。只有 verified 才能用 bonus_export 取未审批试算。"""
+            """隔离 CPython。传原件 revision 和上一成功 notebook_id。probe 临时查询，cells={单元名:代码} 保存或替换，null 删除。内置 table('S1',工作表名)、docs、files、D、money。report 含 projects 列表(key,amount)、total、可选 shares 列表(key,role,name,amount,pending)及 rounding='after_sum' 或 'line'。联动报表请传 formula_required=true。收到 needs_excel 时按提示补充 report["excel"]。预览后带回 preview_id、review_id，按 next_section 提交 audit。coverage 对原件与 report 断言全量键集相等。rules 无 report，请从原件独立复算，逐项目调用 expect(key, amount)，包含零值。allocation 用原件对 report['shares'] 逐项断言姓名、角色及金额。restore=true 恢复检查点。decision_id 可绑定答复摘要。只有 verified 才能用 bonus_export 取未审批试算。"""
             return await run("python",notebook,store,revision,notebook_id,cells,probe,audit,people_required,
                              preview_id,review_id,section,decision_id,restore,formula_required)
 

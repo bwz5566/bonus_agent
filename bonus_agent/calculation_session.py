@@ -55,15 +55,34 @@ class Meter:
     def _open(self):
         return sqlite3.connect(self.path, timeout=20)
 
+    @classmethod
+    def inspect(cls, path):
+        """Read the existing ledger without creating tables, locks for writing or new calls."""
+        uri = Path(path).resolve().as_uri() + "?mode=ro"
+        with closing(sqlite3.connect(uri, uri=True, timeout=2)) as c:
+            limit = c.execute("SELECT tokens FROM cap WHERE id=1").fetchone()[0]
+            result = cls._counts(c)
+            elapsed = c.execute("SELECT COALESCE(SUM(elapsed),0) FROM calls").fetchone()[0]
+            return dict(
+                **result,
+                limit=limit,
+                remaining=max(0, limit - result["used"] - result["reserved"]),
+                request_seconds=round(elapsed, 3),
+            )
+
     def summary(self, run=None):
         with closing(self._open()) as c:
-            sql = """SELECT COUNT(*),COALESCE(SUM(consumed),0),
+            return self._counts(c, run)
+
+    @staticmethod
+    def _counts(c, run=None):
+        sql = """SELECT COUNT(*),COALESCE(SUM(consumed),0),
                 COALESCE(SUM(CASE WHEN consumed IS NULL THEN reserved ELSE 0 END),0)
                 FROM calls"""
-            n, used, reserved = c.execute(
-                sql + (" WHERE run=?" if run else ""), (run,) if run else ()
-            ).fetchone()
-            return dict(calls=n, used=used, reserved=reserved)
+        n, used, reserved = c.execute(
+            sql + (" WHERE run=?" if run else ""), (run,) if run else ()
+        ).fetchone()
+        return dict(calls=n, used=used, reserved=reserved)
 
     def _limit(self, db, run):
         return db.execute("SELECT tokens FROM cap WHERE id=1").fetchone()[0]

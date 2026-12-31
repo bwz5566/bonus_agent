@@ -1,7 +1,9 @@
 """One CPython/WASI store per evaluation. No native Python fallback or host imports."""
 
+import atexit
 import io
 import json
+from time import thread_time
 import os
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -165,6 +167,14 @@ print(json.dumps(response,ensure_ascii=False,allow_nan=False))
 """
 
 
+class _Starved(ValueError):
+    """The thread barely ran before the wall timer fired. No output is reusable."""
+
+
+def _starved(elapsed_cpu, interrupted, received):
+    return interrupted and elapsed_cpu < 2 and not received
+
+
 class _VM:
     def __init__(self):
         import wasmtime as w
@@ -214,12 +224,19 @@ class _VM:
             store.set_wasi(wasi)
             linker.define_wasi()
             alarm = Timer(60, self.engine.increment_epoch)
+            started = thread_time()
             alarm.start()
             try:
                 linker.instantiate(store, self.module).exports(store)["_start"](store)
             except (w.Trap, w.ExitTrap, w.WasmtimeError) as exc:
+                interrupted = isinstance(exc, w.Trap) and exc.trap_code == w.TrapCode.INTERRUPT
+                cpu = thread_time() - started
+                if _starved(cpu, interrupted, buf):
+                    raise _Starved("本机繁忙，等待 60 秒后仍未获得足够的计算时间。") from None
+                if interrupted:
+                    raise ValueError("隔离 Python 执行超过 60 秒，请检查循环和重复扫描，按组建立索引。") from None
                 raise ValueError(
-                    "隔离 Python 已中断，请检查退出语句、内存、耗时或循环。" + str(exc)[-160:]
+                    "隔离 Python 已中断，请检查退出语句、内存、指令数或循环。" + str(exc)[-160:]
                 ) from None
             finally:
                 alarm.cancel()
@@ -240,4 +257,24 @@ def evaluate(**packet):
     with _LOCK:
         if _vm is None:
             _vm = _VM()
-        return _vm.evaluate(encode(packet))
+        payload = encode(packet)
+        try:
+            return _vm.evaluate(payload)
+        except _Starved:
+            # Read-only inputs and no external side effects. Keep the same per-run
+            # fuel, memory and wall limits. Never repeat a model request here.
+            return _vm.evaluate(payload)
+
+
+@atexit.register
+def _release():
+    global _vm
+    if _LOCK.acquire(blocking=False):
+        try:
+            if _vm is not None:
+                _vm.module.close()
+                _vm.engine.close()
+                _vm.lib.cleanup()
+                _vm = None
+        finally:
+            _LOCK.release()

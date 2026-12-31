@@ -709,8 +709,12 @@ async def make_frame(store, state, history, view, mode, available):
             and not memory.repeat_failure()
         )
         writing = "bonus_allocate" if task == "allocate" else "bonus_draft"
+        # A preliminary result has already been computed. Repeated reads at this
+        # point require a decision about the missing evidence, not another edit.
+        gap = bool(outcome.get("trial_id") and turns >= 2 and outcome["stage"] != "repair")
         commit = (
             can_focus
+            and not gap
             and task in {"bind", "compose", "identify", "execute", "repair", "allocate"}
             and any(t["name"] == writing for t in tools)
             and not (turns >= 5 and memory.decisions.stalled >= 2 and task != "repair")
@@ -724,7 +728,7 @@ async def make_frame(store, state, history, view, mode, available):
             can_focus
             and not commit
             and outcome["stage"] != "repair"
-            and ((outcome.get("trial_id") and turns >= 2) or turns >= 5)
+            and (gap or turns >= 5)
         )
         if deliberate:
             prompt = DECIDE + (
