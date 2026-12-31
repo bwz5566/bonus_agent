@@ -22,6 +22,88 @@ ORIGIN = "http://127.0.0.1:8123"
 DATA = b"job,qty\nL1,8\nL2,0\nL3,-2\n"
 
 
+def test_chunked_host_to_mcp_over_request_limit(python_peer, monkeypatch, tmp_path):
+    import asyncio
+    import json
+    from types import SimpleNamespace
+    from integrations import openwebui_bonus_uploader as uploader
+    peer, store = python_peer
+    raw = b"id,description\n" + b"".join(str(i).encode() + b"," + b"a"*7400 + b"\n" for i in range(780))
+    assert len(base64.b64encode(raw)) > 6 * 1024**2
+    path = tmp_path / "large.csv"
+    path.write_bytes(raw)
+    plugin = uploader.Tools()
+    plugin.valves.prefer_mcp = True
+    plugin.valves.openwebui_user_id = "bound"
+    rec = SimpleNamespace(id="f", filename=path.name, path=str(path), user_id="bound")
+    monkeypatch.setattr(uploader, "_storage", lambda: (SimpleNamespace(get_file_by_id=lambda k: rec),None))
+    monkeypatch.setattr(uploader, "_client", lambda *_: pytest.fail("no web password, no other connection"))
+    client = object()
+    calls = []
+
+    async def send(**kw):
+        assert len(kw["content_base64"]) <= 4 * 1024**2
+        result = peer.call("bonus_import", **kw)
+        calls.append(result)
+        return [dict(type="text",text=json.dumps(result))]
+
+    tool = dict(type="mcp", callable=send, client=client,
+                spec={"parameters":{"properties":{"part":{}}}})
+    reply = json.loads(asyncio.run(plugin.import_bonus_tables(
+        [path.name], __files__=[{"id":"f"}], __user__={"id":"bound"},
+        __metadata__={"tools":{"bonus_agent_bonus_import":tool}, "mcp_clients":{"bonus_agent":client}})))
+    assert reply["ok"] and len(calls) == 2 and "source_id" not in calls[0]
+    assert reply["tables"][0]["parts"] == len(calls)
+    assert store.source(calls[-1]["source_id"])["sheets"]["CSV"][-1][0] == "779"
+    assert calls[-1]["sha256"] == hashlib.sha256(raw).hexdigest()
+    assert not list((store.root / "incoming").glob("*.part"))
+
+
+def test_part_order_replay_and_integrity(tmp_path):
+    from bonus_agent.mcp import incoming
+    from bonus_core.engine.adaptive import ProgramError
+    store, other = Snapshots(tmp_path,"one"), Snapshots(tmp_path,"two")
+    chunk = b"x"*incoming.PART_BYTES
+    digest = hashlib.sha256(chunk+b"!").hexdigest()
+    def put(owner, offset, data, **kw):
+        meta = dict(sha256=digest, offset=offset, size=len(chunk)+1)
+        return owner.upload("data.txt",base64.b64encode(data).decode(),{**meta,**kw})
+    for kw in [dict(size=True),dict(size=51*1024**2),dict(sha256="../file"),dict(size=1)]:
+        with pytest.raises(ProgramError):
+            put(store,0,chunk,**kw)
+    first = put(store,0,chunk)
+    assert first["next_offset"] == len(chunk) and first == put(store,0,chunk)
+    for owner,off,body in [(other,len(chunk),b"!"),(store,0,b"z"*len(chunk)),(store,2,b"!"),(store,len(chunk),b"?")]:
+        with pytest.raises(ProgramError):
+            put(owner,off,body)
+    assert not list(store.root.glob("tables/*"))
+    assert not list(store.root.glob("incoming/*.part"))
+
+
+def test_role_labels_stay_with_notebook_and_replay(python_peer,monkeypatch):
+    from bonus_agent.mcp import python_book
+    peer, store = python_peer
+    sid = store.import_bytes("jobs.csv",DATA)["source_id"]
+    rev = peer.call("bonus_draft",sources={"S1":sid})["revision"]
+    label = {"inspector":"质检员", "owner":"责任人"}
+    def mock(**kwargs):
+        return {"report":dict(projects=[dict(key="x",amount=9)],total=9,rounding="line",
+               shares=[dict(key="x",role=role,name="Same",amount=val)
+                       for role,val in (("inspector",9),("责任人",0))])}
+    monkeypatch.setattr(python_book,"evaluate",mock)
+    args=dict(revision=rev,cells={"demo":"pass"},people_required=True)
+    out=peer.call("bonus_python",**args,role_labels=label)
+    assert out["status"]=="preview" and out["example_share"]["role"]=="质检员"
+    stored=__import__("json").loads(store._load("python_previews",out["preview_id"]))
+    assert [s["role"] for s in stored["report"]["shares"]]==["质检员","责任人"]
+    args["notebook_id"]=out["notebook_id"]
+    assert peer.call("bonus_python",**args)["preview_id"]==out["preview_id"]
+    for bad in ({"inspector":"审核人"},{"inspector":"owner","owner":"other"},{"a":"same","b":"same"},{}):
+        assert peer.call("bonus_python",**args,role_labels=bad)["status"]=="invalid"
+    del args["notebook_id"]
+    assert peer.call("bonus_python",**args,role_labels={"owner":"责任人"})["status"]=="invalid"
+
+
 @pytest.fixture
 def python_peer(tmp_path, monkeypatch):
     monkeypatch.setenv("BONUS_PUBLIC_WEB_URL", ORIGIN + "/")

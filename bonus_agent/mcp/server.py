@@ -24,6 +24,8 @@ Precision = Annotated[StrictInt, Field(ge=0, le=12)]
 
 
 def capabilities(*, python_enabled=False, origin=None):
+    from .incoming import PART_BYTES
+    from bonus_core.calculator.tables import MAX_BYTES
     route = dict(preferred_tool="bonus_calculate")
     if python_enabled:
         route.update(
@@ -31,6 +33,7 @@ def capabilities(*, python_enabled=False, origin=None):
             python=dict(
                 binding=dict(tool="bonus_draft", sources={"S1":"<source_id>"}, execute=False),
                 formula_required=True,
+                roles="首次分配在 bonus_python 传 role_labels，将原表或程序的角色代号对应到用户或制度的正式角色名称，后续核验和输出使用全称。",
                 steps="只绑定原件取得 revision。直接用 bonus_python 的 cells 编制和纠错，不需要在草稿填 metrics 或另跑 bonus_calculate。",
                 delivery="要求 Excel 时传 formula_required=true。按 next_section 从原件逐项核验，verified 后用 result_id 调用 bonus_read 和 bonus_export。",
                 views=["summary","objects","records","people","formulas"],
@@ -39,6 +42,8 @@ def capabilities(*, python_enabled=False, origin=None):
     return dict(
         **route,
         version=__version__,
+        file_import=dict(tool="bonus_import", part_bytes=PART_BYTES, max_bytes=MAX_BYTES,
+                         part_fields=["size", "offset", "sha256"]),
         download_origin=origin or None,
         protocol="bonus-calculator/1",
         planning=dict(protocol="bonus-plan/1",tool="bonus_plan",model_calls=False,
@@ -237,9 +242,9 @@ def build_server(store):
                          view,mode,available,frame_id,offset,precedents)
 
     @server.tool(structured_output=True)
-    async def bonus_import(name: str, content_base64: str) -> dict[str, Any]:
-        """保存 CSV/XLSX 或 DOCX/PPTX/TXT/MD 原件快照。只由宿主发送文件字节，返回 source_id、表清单或文档摘要。"""
-        return await run("import", store.upload, name, content_base64)
+    async def bonus_import(name: str, content_base64: str, part: dict[str, Any] | None = None) -> dict[str, Any]:
+        """宿主导入 CSV/XLSX/DOCX/PPTX/TXT/MD 原件。大文件按 3 MiB 顺序分段，每段传 part={size,offset,sha256}（整份字节数、本段字节偏移、整份摘要）。receiving 仅为进度，校验后才有 source_id。不要用模型转抄原件。"""
+        return await run("import", store.upload, name, content_base64, part)
 
     @server.tool(structured_output=True)
     async def bonus_source(revision: str, source: str, sheet: str | None = None,
@@ -278,10 +283,11 @@ def build_server(store):
             preview_id: str | None = None, review_id: str | None = None,
             section: Literal["coverage","rules","allocation"] | None = None,
             decision_id: str = "", restore: bool = False, formula_required: bool = False,
+            role_labels: dict[str, str] | None = None,
         ) -> dict[str, Any]:
-            """隔离 CPython。传原件 revision 和上一成功 notebook_id。probe 临时查询，cells={单元名:代码} 保存或替换，null 删除。内置 table('S1',工作表名)、docs、files、D、money。report 含 projects 列表(key,amount)、total、可选 shares 列表(key,role,name,amount,pending)及 rounding='after_sum' 或 'line'。联动报表请传 formula_required=true。收到 needs_excel 时按提示补充 report["excel"]。预览后带回 preview_id、review_id，按 next_section 提交 audit。coverage 对原件与 report 断言全量键集相等。rules 无 report，请从原件独立复算，逐项目调用 expect(key, amount)，包含零值。allocation 用原件对 report['shares'] 逐项断言姓名、角色及金额。restore=true 恢复检查点。decision_id 可绑定答复摘要。只有 verified 才能用 bonus_export 取未审批试算。"""
+            """隔离 CPython。首次分配传 role_labels={角色代号:制度或用户给定的角色全称}，后续沿用，复核比较全称。传原件 revision 和上一成功 notebook_id。probe 临时查询，cells={单元名:代码} 保存或替换，null 删除。内置 table('S1',工作表名)、docs、files、D、money。report 含 projects 列表(key,amount)、total、可选 shares 列表(key,role,name,amount,pending)及 rounding='after_sum' 或 'line'。联动报表请传 formula_required=true。收到 needs_excel 时按提示补充 report["excel"]。预览后带回 preview_id、review_id，按 next_section 提交 audit。coverage 对原件与 report 断言全量键集相等。rules 无 report，请从原件独立复算，逐项目调用 expect(key, amount)，包含零值。allocation 用原件对 report['shares'] 逐项断言姓名、角色及金额。restore=true 恢复检查点。decision_id 可绑定答复摘要。只有 verified 才能用 bonus_export 取未审批试算。"""
             return await run("python",notebook,store,revision,notebook_id,cells,probe,audit,people_required,
-                             preview_id,review_id,section,decision_id,restore,formula_required)
+                             preview_id,review_id,section,decision_id,restore,formula_required,role_labels)
 
     @server.tool(structured_output=True)
     async def bonus_rollup(result_id:str, group_by:list[str], measures:list[str],

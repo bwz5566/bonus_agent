@@ -89,8 +89,12 @@ class Snapshots:
             **(dict(blocks=len(source["blocks"]), images=source["images"]) if "blocks" in source else {}),
         )
 
-    def upload(self, name, content_base64):
-        return self.import_bytes(name, base64.b64decode(content_base64, validate=True))
+    def upload(self, name, content_base64, part=None):
+        raw = base64.b64decode(content_base64, validate=True)
+        if part is not None:
+            from .incoming import receive
+            return receive(self, name, raw, part)
+        return self.import_bytes(name, raw)
 
     def source(self, key):
         return json.loads(self._load("tables", key))

@@ -22,6 +22,7 @@ def read_report(state, result_id, view, offset, limit):
     shares = data.get("shares", [])
     if view == "summary":
         return dict(state["summary"], result_id=result_id, project_count=len(data["projects"]),
+                    role_labels=state.get("role_labels", {}),
                     share_count=len(shares), linked_formulas=bool(excel),
                     passed=[item["section"] for item in state.get("checks", [])],
                     controls=state.get("controls", {}))

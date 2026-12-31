@@ -1,5 +1,6 @@
 """Binary upload exercises the actual login, CSRF, file store and MCP manifest."""
 import asyncio
+import base64
 from contextlib import nullcontext
 import hashlib
 import json
@@ -8,6 +9,52 @@ from types import SimpleNamespace
 import pytest
 
 from integrations import openwebui_bonus_uploader as uploader
+
+
+@pytest.mark.parametrize("mode", ["ok","direct","wrong_client","not_mcp","rejected","bad_receipt","no_tool","bad_password","lost_reply","large"])
+def test_bound_mcp_on_connection_failure_only(upload, monkeypatch, mode):
+    original, args, rec, f = upload
+    plugin = uploader.Tools()
+    plugin.valves = original.valves
+    plugin.valves.prefer_mcp = mode in {"direct", "large"}
+    calls = []
+    if mode == "large":
+        f.write_bytes(b"0" * (5 * 1024**2))
+
+    def post(url, **kwargs):
+        if mode == "direct":
+            pytest.fail("MCP-first mode must not submit any login request")
+        if mode == "bad_password":
+            return SimpleNamespace(status_code=403)
+        if mode == "lost_reply":
+            raise uploader.httpx.ReadTimeout("sensitive details")
+        raise uploader.httpx.ConnectError("sensitive details")
+
+    async def send(name, content_base64):
+        calls.append((name, base64.b64decode(content_base64)))
+        info = dict(name=name, source_id="a"*64, sha256=hashlib.sha256(f.read_bytes()).hexdigest(), sheets={"CSV":3})
+        if mode == "bad_receipt":
+            info.update(sha256="1"*64)
+        if mode == "rejected":
+            info = {"status":"invalid","error":"sensitive details"}
+        return [dict(type="text", text=json.dumps(info))]
+
+    monkeypatch.setattr(uploader, "_client", lambda _:nullcontext(SimpleNamespace(post=post)))
+    live = object()
+    tool = dict(type="direct" if mode=="not_mcp" else "mcp", callable=send,
+                client=object() if mode=="wrong_client" else live)
+    args["__metadata__"] = {"tools": {} if mode=="no_tool" else {"bonus_agent_bonus_import":tool},
+                             "mcp_clients":{"bonus_agent":live}}
+    reply = asyncio.run(plugin.import_bonus_tables([rec.filename], **args))
+    assert "sensitive details" not in reply and plugin.valves.password not in reply
+    data = json.loads(reply)
+    assert data["ok"] == (mode in ("ok","direct"))
+    if mode == "direct":
+        assert data["transport"] == "bonus_agent_bonus_import" and "notice" not in data
+    if mode == "ok":
+        assert data["transport"] == "bonus_agent_bonus_import" and "ConnectError" in data["notice"]
+        assert data["tables"][0]["bytes"] == 6
+    assert calls == ([(rec.filename,b"sample")] if mode in ("ok","direct","bad_receipt","rejected") else [])
 
 
 @pytest.fixture

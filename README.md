@@ -1,6 +1,6 @@
 # 奖金计算智能体（bonus-agent）
 
-**[V1.0.1 稳定版](docs/release-v1.0.1.md)** · 发布标签 `v1.0.1` · [自主核算与独立复核](docs/python-mcp.md)
+**[V1.0.2 更新说明](docs/release-v1.0.2.md)** · [自主核算与独立复核](docs/python-mcp.md) · [Open WebUI 配置](docs/openwebui_agent.md)
 
 直接用普通 GPT 和本机 MCP 核算，请看[从原件到 Excel](docs/native-mcp.md)。可搭配仓库中的 bonus-calculation 技能，支持自然语言和多份原件，不依赖 Open WebUI 的自定义函数。独立网页原入口保留。
 

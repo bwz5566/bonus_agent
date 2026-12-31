@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "bonus-agent"
-version = "1.0.1"
+version = "1.0.2"
 description = "奖金计算智能体：规则 DSL、确定性计算引擎、规则抽取智能体与模型评测"
 requires-python = ">=3.11"
 dependencies = [

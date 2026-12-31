@@ -128,6 +128,20 @@ def reconcile(data, people_required):
         )
 
 
+def _role_map(prior, labels):
+    if labels is None:
+        return prior.get("role_labels")
+    require(isinstance(labels,dict) and 0 < len(labels) <= 100 and len(encode(labels)) <= 12000,
+            "role_labels 应为角色代号到正式名称的映射，不能是空表。")
+    require(all(_text(v) and v == v.strip() and len(v) <= 120
+                for pair in labels.items() for v in pair), "角色代号和名称请使用无首尾空白的短文本。")
+    require(len(set(labels.values())) == len(labels) and all(labels.get(v,v)==v for v in labels.values()),
+            "不同角色不能合并为同名，角色全称也不能再指向另一角色。请核实原文。")
+    require("role_labels" not in prior or prior["role_labels"] == labels,
+            "同一核算版本不能更换角色口径。请沿用已绑定名称；确需变更时另起版本重新核对。")
+    return dict(sorted(labels.items()))
+
+
 def notebook(
     store,
     revision,
@@ -142,6 +156,7 @@ def notebook(
     decision_id="",
     restore=False,
     formula_required=False,
+    role_labels=None,
 ):
     paper = load(store, revision)
     require(
@@ -156,6 +171,9 @@ def notebook(
         else dict(revision=revision, cells={})
     )
     require(prior["revision"] == revision, "程序与原件版本不同。")
+    roles = _role_map(prior, role_labels)
+    require(role_labels is None or cells or prior.get("role_labels") == roles,
+            "新增角色名称时请提交 cells 并重新核算，不能在读取或审核时更改。")
     formula_required = formula_required or prior.get("formula_required", False)
     program = prior["cells"].copy()
     for name, code in (cells or {}).items():
@@ -214,11 +232,20 @@ def notebook(
     if "bindings" in answer:
         result["bindings"] = answer["bindings"]
     new = dict(revision=revision, cells=program, runtime=SHA)
+    if roles:
+        new["role_labels"] = roles
+        result["role_labels"] = roles
     if formula_required:
         new["formula_required"] = True
     if "report" in answer:
         report = answer["report"]
         try:
+            if roles and isinstance(report, dict):
+                names = set(roles.values())
+                for r in rows(report.get("shares", [])):
+                    role = roles.get(r.get("role"), r.get("role"))
+                    require(role in names, f"分配角色 {str(role)[:100]} 未绑定。请核对本版 role_labels 与原文。")
+                    r["role"] = role
             sums = reconcile(report, people_required)
         except (ArithmeticError, TypeError, ValueError) as exc:
             return dict(result, status="invalid", error=f"report 对账失败，未提交。{str(exc)[:680]}")
@@ -289,6 +316,7 @@ def notebook(
         checks = outcome["checks"]
         snap = dict(
             review_policy=POLICY,
+            **({"role_labels":roles} if roles else {}),
             python_report=report,
             notebook_id=notebook_id,
             preview_id=pid,
