@@ -73,6 +73,20 @@ python tools/bonus_gpt.py --python --auto-export --allocation --work D:\bonus_da
 
 新复核方式标识为 `source-recount-v1`。旧版尚未完成的复核应保留预览，清空旧 `review_id` 从覆盖重审，配套客户端自动执行。复核结果的 `validation` 记录核对范围。默认由同一模型在隔离上下文另写脚本，仍可能两次理解错同一条制度。新案可指定同一服务商的另一模型复核。反例用于检查脚本能否发现特定错误，无法保证所有未出现的业务分支都正确。
 
+## 复核后读取与下载
+
+V1.0.1 起可直接用历史 Python 结果的 `result_id` 调用 `bonus_read`。预览和未完成的复核没有可交付的结果编号。读取不会执行模型脚本或更改已导出的工作簿。
+
+| view | 返回内容 |
+| --- | --- |
+| `summary` | 总额、项目数、角色明细数、复核分项、是否有联动公式。技术复核通过仍是未审批试算 |
+| `objects` | `projects` 原列，保留 `key`、`amount`、零值、负值与自定义字段 |
+| `records` | `shares` 中的每笔角色分配原值 |
+| `people` | 复用报表的人员、待分配及舍入规则，返回 `name`、`pending`、`raw`、`amount` |
+| `formulas` | 项目与分配的联动公式及可用依据。没有联动配置的历史报表返回空列表 |
+
+明细以 `offset=0` 开始，传下一页 `next_offset` 至空值。未提供的视图会提示适用范围。用原 revision 和 `bonus_source` 查原件。独立网页同进程部署可使用 `BONUS_PUBLIC_WEB_URL` 设置浏览器可达的奖金网页根地址。该地址必须可访问登录页面和受保护的下载路由，不能使用只有 MCP 的代理。只提供 `/mcp` 的服务仍由宿主分页取件。
+
 ## 编制、复核与恢复
 
 安装后 `bonus-session` 和 `python tools/bonus_gpt.py` 指向同一客户端。独立网页的自主核算入口也调用此客户端。旧网页案卷和已有直连 MCP 客户端可继续使用，不会自动迁移历史附件。

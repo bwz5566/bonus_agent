@@ -18,6 +18,7 @@ from tests.test_mcp_service import PW, Peer
 @pytest.fixture
 def calc(tmp_path, monkeypatch):
     monkeypatch.setenv("BONUS_AGENT_DISPATCH", "1")
+    monkeypatch.delenv("BONUS_PYTHON_WASI", raising=False)
     monkeypatch.delenv("BONUS_PUBLIC_WEB_URL", raising=False)
     store = Store(tmp_path)
     store.users.add("ops", PW, ["editor", "approver"])
@@ -72,6 +73,7 @@ def test_default_is_a_calculator(calc):
         assert calc.call(action, error=True)
     assert calc.call("bonus_calculate", plan={"scenario": "specific"})["status"] == "invalid"
     cap = calc.call("bonus_capabilities")
+    assert cap["preferred_tool"] == "bonus_calculate" and "python" not in cap
     assert not cap["model_calls"] and "days_between" in cap["operators"]
     result = calc.call("bonus_calculate", plan=cap["example"])
     assert result["status"] == "calculated" and result["reviewed"] is False

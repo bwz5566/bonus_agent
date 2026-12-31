@@ -10,7 +10,7 @@ from .calculator import digest, encode
 from .workpaper import load
 from .python_runtime import SHA, evaluate
 from .python_review import POLICY, plan, progress, review, snapshot
-from .python_formulas import build
+from .python_formulas import GUIDE, build
 
 
 def number(x):
@@ -232,6 +232,7 @@ def notebook(
                 example_project=report["projects"][0],
                 example_share=next(iter(report.get("shares", [])), None),
                 notice="原值已保存。下一步用新单元给 report 添加 excel 列公式及输入参数。通过后才可审核。",
+                excel_guide=GUIDE,
             )
             return result
         new["preview"] = digest(encode(report))

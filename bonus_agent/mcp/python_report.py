@@ -9,10 +9,40 @@ import xlsxwriter
 from openpyxl import load_workbook
 
 from bonus_core.calculator.tables import require
-from .calculator import digest, encode
+from .calculator import digest, encode, page
 from .python_book import reconcile, number
 from .workpaper import load
 from .python_projection import Projection
+
+
+def read_report(state, result_id, view, offset, limit):
+    """Read a saved result, never a preview or the untrusted notebook code."""
+    data = state["python_report"]
+    excel = data.get("excel", {})
+    shares = data.get("shares", [])
+    if view == "summary":
+        return dict(state["summary"], result_id=result_id, project_count=len(data["projects"]),
+                    share_count=len(shares), linked_formulas=bool(excel),
+                    passed=[item["section"] for item in state.get("checks", [])],
+                    controls=state.get("controls", {}))
+    if view == "objects":
+        rows = data["projects"]
+    elif view == "records":
+        rows = shares
+    elif view == "people":
+        # Same precision, identity and pending rules as the exported workbook.
+        rows = reconcile(data, False)["people"] if shares else []
+    elif view == "formulas":
+        evidence = excel.get("evidence", {})
+        rows = [dict(scope="projects", metric=name, expression=expr, evidence=evidence.get(name, ""))
+                for name, expr in excel.get("formulas", {}).items()]
+        if "share" in excel:
+            rows.append(dict(scope="shares", metric="amount", expression=excel["share"],
+                             evidence=evidence.get("share", "")))
+    else:
+        raise ValueError(f"Python 核算未单独保存 {view} 视图。请用 summary、objects、records、people 或 formulas。"
+                         "原件和筛选依据请用原 revision 调用 bonus_source 或 bonus_python 的 probe。")
+    return dict(result_id=result_id, view=view, stage="python", reviewed=False, **page(rows, offset, limit))
 
 
 def workbook(store, state, result_id):

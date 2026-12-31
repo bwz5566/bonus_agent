@@ -38,7 +38,7 @@ bonus-mcp --data "$HOME/bonus_calculations" --port 18080
 
 ### 不写专用程序，直接使用 Agent
 
-本版增加了[按核算目标推进的用法与验收条件](mcp_outcomes.md)，现有 15 个工具名称保持不变。
+本版增加了[按核算目标推进的用法与验收条件](mcp_outcomes.md)，现有 15 个工具名称保持不变。启用 [Python 模式](python-mcp.md)时额外提供 `bonus_python` 和 `bonus_python_impact`。此时新核算优先使用 Python，下面的工作稿编制步骤适用于传统表达式方案。
 
 在已连接 MCP 的 Agent 中启用仓库的 `bonus-calculation` Skill。宿主上传原件并用 `bonus_draft` 建立版本后，Agent 可以按以下顺序使用 `bonus_plan`。示例中的版本和问题编号都需替换成工具实际返回值。
 

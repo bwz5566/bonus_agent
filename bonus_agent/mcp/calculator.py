@@ -133,7 +133,7 @@ class Snapshots:
         def fetch(sid, view=None):
             if view is not None:
                 from .evidence import ready
-                state, root = self._pair(sid)
+                state, root = self._plan_pair(sid)
                 ready(root)
                 if view == "objects":
                     return (
@@ -226,6 +226,12 @@ class Snapshots:
         obj = self._snapshot(result_id)
         return obj, (self._snapshot(obj["summary"]["basis_id"]) if "allocation" in obj else obj)
 
+    def _plan_pair(self, result_id):
+        state, root = self._pair(result_id)
+        require("python_report" not in root,
+                "该编号是 Python 核算结果，不能套用表达式方案。用 bonus_read 查明细或公式，用 bonus_python 从原件复算。")
+        return state, root
+
     def _bindings(self, root, state):
         """Expose selected file columns only. Read from the same immutable inputs as compute."""
         fetch = self._inputs()
@@ -262,6 +268,9 @@ class Snapshots:
                 result_id=result_id, view=view, reviewed=False, **deepcopy(page(cached[3], offset, limit))
             )
         state, root = self._pair(result_id)
+        if "python_report" in state:
+            from .python_report import read_report
+            return read_report(state, result_id, view, offset, limit)
         if view == "summary":
             return dict(state["summary"], result_id=result_id)
         if view == "bindings":
@@ -319,7 +328,7 @@ class Snapshots:
 
     def trace(self, result_id, key, metric, offset, limit):
         from .evidence import resolve_name
-        _, root = self._pair(result_id)
+        _, root = self._plan_pair(result_id)
         metric = resolve_name(root, metric)
         basis = root["basis"]
         row = basis["projects"].get(key)

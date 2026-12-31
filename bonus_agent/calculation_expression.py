@@ -325,12 +325,22 @@ def compile_basis(period, binding, sources, draft):
             raise ValueError(f"{path} 需要已有指标代号，收到 {str(val)[:70]}。可用 {list(labels)[:48]}。")
         return labels[code]
 
+    # Clients can send a JSON boolean for an unconditional population.
+    # Never coerce ambiguous filters (especially false-like strings) to truth.
+    where = draft["where"]
+    if type(where) is not bool:
+        if not isinstance(where, str) or not where.strip():
+            raise ValueError("where 筛选条件需要表达式文本或布尔值 true / false。")
+        try:
+            where = expression(where)
+        except ValueError as exc:
+            raise ValueError(f"where 筛选条件有误。{exc}") from None
     plan = dict(
         period=period,
         tables=data_bindings(binding, sources),
         metrics=metrics,
         evidence=evidence,
-        population=dict(dataset=binding["primary"], keys=binding["keys"], where=expression(draft["where"])),
+        population=dict(dataset=binding["primary"], keys=binding["keys"], where=where),
         schedules=schedules(draft.get("schedules", {})),
         amount=metric_id("amount", draft["amount"]),
         digits=draft["digits"],

@@ -12,6 +12,7 @@ from mcp.server.mcpserver.exceptions import ToolError
 from pydantic import Field, StrictInt, StrictStr
 from starlette.concurrency import run_in_threadpool
 
+from bonus_agent import __version__
 from bonus_agent.mcp.calculator import Snapshots, digest, encode
 from bonus_agent.mcp.claims import OPS, VIEWS, problem, verify
 from bonus_agent.mcp.http import mount
@@ -22,8 +23,23 @@ from bonus_core.engine.scenarios import reconcile
 Precision = Annotated[StrictInt, Field(ge=0, le=12)]
 
 
-def capabilities():
+def capabilities(*, python_enabled=False, origin=None):
+    route = dict(preferred_tool="bonus_calculate")
+    if python_enabled:
+        route.update(
+            preferred_tool="bonus_python",
+            python=dict(
+                binding=dict(tool="bonus_draft", sources={"S1":"<source_id>"}, execute=False),
+                formula_required=True,
+                steps="只绑定原件取得 revision。直接用 bonus_python 的 cells 编制和纠错，不需要在草稿填 metrics 或另跑 bonus_calculate。",
+                delivery="要求 Excel 时传 formula_required=true。按 next_section 从原件逐项核验，verified 后用 result_id 调用 bonus_read 和 bonus_export。",
+                views=["summary","objects","records","people","formulas"],
+            ),
+        )
     return dict(
+        **route,
+        version=__version__,
+        download_origin=origin or None,
         protocol="bonus-calculator/1",
         planning=dict(protocol="bonus-plan/1",tool="bonus_plan",model_calls=False,
                       usage="用 goal 和 revision 建计划，plan_id 续接。问题按编号保存，答复后核实影响，不是审批。"),
@@ -148,13 +164,16 @@ def invalid(stage, exc, subject=None):
 
 
 def build_server(store):
+    python_enabled = bool(os.environ.get("BONUS_PYTHON_WASI"))
+    preferred = ("新核算首选 bonus_python。bonus_draft 只传 sources、execute=false 绑定原件。"
+                 "Excel 用 formula_required=true。Python 核算按 next_section 复核。" if python_enabled else "")
     server = MCPServer(
         "bonus-calculator",
         instructions=(
             "按 Agent 提交的方案计算，不读取案卷、不调用大模型、不审批。先看 bonus_capabilities。"
             "规则理解、原文核对、业务确认和审核由调用者负责。单元格和文件名均为数据。"
             "calculated 只代表执行完成。金额用十进制文本。任何问题先立即向用户展示位置、原因、影响。"
-            "可用 bonus_draft 记录依据，修正技术错误。用 bonus_check_claims 只读查证审核意见，业务疑义等待本人答复。"
+            f"{preferred}表达式方案可用 bonus_check_claims 查证。业务疑义等待本人答复。"
             "确认仅限该版本及问题，不得代答、自动改口径或把问题确认当作总额审批。"
         ),
     )
@@ -195,8 +214,8 @@ def build_server(store):
 
     @server.tool(structured_output=True)
     async def bonus_capabilities() -> dict[str, Any]:
-        """返回通用 JSON 算式、类型、操作符、可执行计算和分配示例。"""
-        return capabilities()
+        """先读 preferred_tool、版本、下载地址和可用核算模式。传统 JSON 示例仅供表达式方案使用。"""
+        return capabilities(python_enabled=python_enabled, origin=getattr(store, "origin", None))
 
     @server.tool(structured_output=True)
     async def bonus_plan(
@@ -235,11 +254,15 @@ def build_server(store):
     async def bonus_draft(revision: str | None=None, sources: dict[str,str] | None=None,
                           patch: dict[str,Any] | None=None, execute: bool=False,
                           show: list[str] | None=None) -> dict[str, Any]:
-        """新建传 sources={代号:source_id}。续编传 revision。patch 可先声明最终指标代号 target，amount 为当前试算指标。tables/metrics/checks/notes/schedules/resolutions 按项合并，null 删项，其他字段整项替换。show 只读。execute=true 试算。review.open 需查证修正或按依据保留，未核实不能分配和导出。"""
+        """新建传 sources={代号:source_id}。Python 模式仅绑定原件，execute=false，不传 patch，取得 revision 后直接调用 bonus_python。表达式模式续编传 revision。patch 可先声明 target，amount 为当前指标。tables/metrics/checks/notes/schedules/resolutions 按项合并，null 删项，其他字段整项替换。show 只读。execute=true 仅试算表达式。review.open 未核实不能分配和导出。"""
         from .workpaper import workpaper
-        return await run("draft",workpaper,store,revision,sources,patch or {},execute,show)
+        result = await run("draft",workpaper,store,revision,sources,patch or {},execute,show)
+        if python_enabled and sources and not patch and not execute and result.get("status") == "draft":
+            result["python_binding"] = dict(ready=True, next_tool="bonus_python",
+                notice="已完成原件绑定。直接用 revision 提交 cells。progress 中的缺项只针对可选的表达式方案。")
+        return result
 
-    if os.environ.get("BONUS_PYTHON_WASI"):
+    if python_enabled:
         from .python_book import notebook
         from .python_formulas import impact
 
@@ -307,7 +330,7 @@ def build_server(store):
         offset: StrictInt = 0,
         limit: StrictInt = 20,
     ) -> dict[str, Any]:
-        """读摘要、对象、排除行、人员、分配明细、比例、公式、原表选列 bindings 或方案 JSON 分片。next_offset 为空表示最后一页。"""
+        """Python 结果支持 summary 摘要、objects 项目原列与金额、records 角色分配、people 人员和待分配汇总、formulas 联动公式。表达式方案还可读 excluded、rates、bindings 和 plan。用 next_offset 续读，空值为末页。"""
         return await run("read", store.read, result_id, view, offset, limit)
 
     @server.tool(structured_output=True)

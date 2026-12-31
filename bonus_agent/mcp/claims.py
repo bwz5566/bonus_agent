@@ -128,7 +128,7 @@ def verify(store, claims, plan, result_id, view):
         from bonus_core.calculator.membership import Selection
         require(claims == [], "范围取证只接受空 claims，不能代替金额核对。")
         if result_id is not None:
-            state, root = store._pair(result_id)
+            state, root = store._plan_pair(result_id)
             plan = root["plan"]
         selection = Selection(plan, store._inputs())
         if result_id is not None:
@@ -138,7 +138,7 @@ def verify(store, claims, plan, result_id, view):
         return dict(selection.proof, result_id=result_id)
     require(view in ("objects", *VIEWS), "只能核对对象、分配明细或人员。")
     if result_id is not None:
-        state, root = store._pair(result_id)
+        state, root = store._plan_pair(result_id)
         plan = root["plan"]
     require(
         view == "objects" or (result_id is not None and "allocation" in state),
